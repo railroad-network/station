@@ -87,13 +87,10 @@ fn verify_log_at_startup(db: &Database) -> Result<()> {
             log.verify_tail_signatures(STARTUP_SIGNATURE_TAIL)?;
             Ok(entries)
         })
-        .map_err(|e| match e {
-            rrn_storage::Error::ChainBroken { seq, reason } => anyhow::anyhow!(
-                "the log does not verify at seq {seq} ({reason}); refusing to serve a tampered \
-                 or corrupted ledger — restore from a backup or a replica"
-            ),
-            other => anyhow::Error::new(other).context("verify the log"),
-        })?;
+        .context(
+            "the log does not verify; refusing to serve a ledger that may be tampered or \
+             corrupted — restore from a backup or a replica",
+        )?;
     tracing::info!(
         entries,
         elapsed_ms = started.elapsed().as_millis() as u64,

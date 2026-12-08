@@ -853,24 +853,35 @@ impl StagedRestore {
 
         let marker = dest.join(RESTORE_MARKER_FILE);
         write_fresh_marker(&marker)?;
-        sync_dest()?;
+        let swap = || -> Result<()> {
+            sync_dest()?;
 
-        for suffix in DB_SIDECAR_SUFFIXES {
-            remove_if_present(&dest.join(format!("{DB_FILE}{suffix}")))?;
-        }
-        install(DB_FILE)?;
-        if self.has_paired {
-            install(PAIRED_FILE)?;
-        } else {
-            remove_if_present(&dest.join(PAIRED_FILE))?;
-        }
-        if let Some(config_name) = self.summary.config_written_as {
-            install(config_name)?;
-        }
-        install(WALLET_FILE)?;
+            for suffix in DB_SIDECAR_SUFFIXES {
+                remove_if_present(&dest.join(format!("{DB_FILE}{suffix}")))?;
+            }
+            install(DB_FILE)?;
+            if self.has_paired {
+                install(PAIRED_FILE)?;
+            } else {
+                remove_if_present(&dest.join(PAIRED_FILE))?;
+            }
+            if let Some(config_name) = self.summary.config_written_as {
+                install(config_name)?;
+            }
+            install(WALLET_FILE)?;
 
-        sync_dest()?;
-        std::fs::remove_file(&marker).with_context(|| format!("remove {}", marker.display()))?;
+            sync_dest()?;
+            std::fs::remove_file(&marker).with_context(|| format!("remove {}", marker.display()))
+        };
+        swap().with_context(|| {
+            format!(
+                "the restore into {} stopped partway, so the directory is marked as an \
+                 interrupted restore ({RESTORE_MARKER_FILE}) and a station will refuse to start \
+                 there until a restore completes — fix the cause that follows and run the \
+                 restore again with --force",
+                dest.display()
+            )
+        })?;
         sync_dest()?;
         Ok(self.summary.address)
     }
@@ -1205,6 +1216,31 @@ mod tests {
             .join(RESTORE_MARKER_FILE)
             .symlink_metadata()
             .is_err());
+    }
+
+    #[test]
+    fn a_failed_swap_leaves_the_marker_and_says_how_to_finish() {
+        let src = tempfile::tempdir().unwrap();
+        seed_data_dir(src.path(), PASS);
+        let archive = src.path().join("out.rrnbak");
+        create_backup(src.path(), PASS, &archive, NOW).unwrap();
+
+        let dest = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dest.path().join(PAIRED_FILE)).unwrap();
+
+        let err = format!(
+            "{:#}",
+            restore_backup(&archive, dest.path(), PASS, ADOPT).unwrap_err()
+        );
+        assert!(err.contains("interrupted restore"), "{err}");
+        assert!(err.contains("--force"), "{err}");
+        assert!(err.contains(PAIRED_FILE), "{err}");
+        assert!(dest.path().join(RESTORE_MARKER_FILE).exists());
+        assert!(refuse_interrupted_restore(dest.path()).is_err());
+
+        std::fs::remove_dir(dest.path().join(PAIRED_FILE)).unwrap();
+        restore_backup(&archive, dest.path(), PASS, FORCE).unwrap();
+        assert!(!dest.path().join(RESTORE_MARKER_FILE).exists());
     }
 
     #[test]

@@ -350,8 +350,12 @@ with its own kind. The `DualWrapEnvelope` is unchanged. Every field is required:
    contiguous from entry 1, every entry's signature verifies, and the chain
    ends at the manifest's `log_seq` and `log_head`.
 
-**The swap.** Only then does the restore touch the destination. It writes an
-interrupted-restore marker (`.restore-in-progress`), removes stale SQLite
+**The swap.** Before these checks finish, the restore only prepares the
+destination: it creates the directory and its parents if they are missing,
+removes stale `.rrn-restore-*` staging entries, and builds the staging
+directory inside it. Nothing the station reads (the ledger, wallet, config, or
+paired-device list) is replaced until every check passes. Then the restore
+writes an interrupted-restore marker (`.restore-in-progress`), removes stale SQLite
 sidecars (`station.db-wal`, `-shm`, `-journal`), renames the staged files into
 place on the same filesystem, and removes the marker. Restored files are
 owner-only. While the marker exists a station refuses to start, and

@@ -171,8 +171,8 @@ async fn station_open_refuses_a_broken_chain() {
     flip_stored_byte(&db_path, 2, |blob| blob.len() - 1);
 
     let err = open_error(dir.path()).await;
-    assert!(err.contains("the log does not verify at seq 2"), "{err}");
     assert!(err.contains("refusing to serve"), "{err}");
+    assert!(err.contains("log chain broken at seq 2"), "{err}");
     assert!(!dir.path().join(SOCKET_FILE).exists(), "nothing is served");
 }
 
@@ -187,9 +187,26 @@ async fn station_open_refuses_a_forged_signature_in_the_tail() {
 
     let err = open_error(dir.path()).await;
     assert!(
-        err.contains("the log does not verify at seq 3 (signature does not verify)"),
+        err.contains("log chain broken at seq 3: signature does not verify"),
         "{err}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn station_open_gives_recovery_advice_for_an_undecodable_row() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    let db_path = dir.path().join(DB_FILE);
+    append_notes(&Database::open(&db_path).unwrap(), &Keypair::generate(), 3);
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute("UPDATE log_entries SET prev_hash = x'00' WHERE seq = 2", [])
+        .unwrap();
+
+    let err = open_error(dir.path()).await;
+    assert!(err.contains("corrupt stored state"), "{err}");
+    assert!(err.contains("restore from a backup or a replica"), "{err}");
+    assert!(!dir.path().join(SOCKET_FILE).exists(), "nothing is served");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
