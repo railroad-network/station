@@ -1,0 +1,6 @@
+# cargo-audit reads its ignores here, cargo-deny reads them from deny.toml.
+# Keep the two lists in step; deny.toml records why each entry is safe.
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0620", # curve25519-dalek AVX-512 backend: nightly-only on 4.1.3
+]
