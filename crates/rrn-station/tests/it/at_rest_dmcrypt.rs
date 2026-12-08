@@ -663,6 +663,74 @@ fn strict_guard_matches_only_this_containers_mapping() {
     );
 }
 
+/// The prompt `station encrypt-in-place` shows before it switches the config.
+const CONFIRM_PROMPT: &str = "type the last 6 characters of the VMK address";
+
+/// Runs `station encrypt-in-place` on a fresh plaintext station with `answer`
+/// as its whole stdin, and checks that it failed and left that station as it
+/// was. Returns the command's stderr.
+fn unconfirmed_migration_stderr(answer: &[u8]) -> String {
+    use std::io::Write as _;
+    require_dmcrypt();
+    let (_kps, holders) = holder_set(3);
+    let work = tempfile::tempdir().unwrap();
+    let boot = work.path().join("boot");
+    rrn_station::Station::init(&boot, "old-pass").unwrap();
+    let vol = TestVolume::at(work, boot.clone());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_station"))
+        .arg("--data-dir")
+        .arg(&boot)
+        .arg("encrypt-in-place")
+        .args(holders.iter().flat_map(|h| ["--holder", h.as_str()]))
+        .args(["--threshold", "2"])
+        .env("RRN_PASSPHRASE", "old-pass")
+        .env("RRN_NEW_PASSPHRASE", "new-pass")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(answer).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains(CONFIRM_PROMPT), "{stderr}");
+    assert!(
+        stderr.contains("the key shares were not confirmed"),
+        "{stderr}"
+    );
+    let config = std::fs::read_to_string(boot.join("config.toml")).unwrap();
+    assert!(!config.contains("at_rest = \"encrypted\""), "{config}");
+    assert!(boot.join("wallet.rrnwallet").exists(), "{stderr}");
+    assert!(boot.join("station.db").exists(), "{stderr}");
+    for gone in [&vol.container, &vol.state_dir, &boot.join("vmk.descriptor")] {
+        assert!(
+            !gone.exists(),
+            "{} must be torn down\n{stderr}",
+            gone.display()
+        );
+    }
+    stderr
+}
+
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn encrypt_in_place_refuses_to_switch_when_stdin_closes_unanswered() {
+    unconfirmed_migration_stderr(b"");
+}
+
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn encrypt_in_place_asks_again_after_a_wrong_confirmation() {
+    let stderr = unconfirmed_migration_stderr(b"zzzzzz\n");
+    assert!(
+        stderr.contains("That is not the end of the VMK address"),
+        "{stderr}"
+    );
+}
+
 /// Kills `station encrypt-in-place` at each of its secure-erase calls in turn
 /// (a `shred` stand-in first on PATH) until one run finishes. ADR-0024: a
 /// station whose config selects the encrypted profile must have shown every
@@ -730,13 +798,14 @@ fn a_killed_migration_never_selects_the_encrypted_profile_with_unconfirmed_share
             let _ = stdout.read_to_string(&mut out);
         });
         let mut stderr = String::new();
-        let mut confirmed = false;
+        let mut asked = false;
         for line in std::io::BufReader::new(child.stderr.take().unwrap()).lines() {
             let line = line.unwrap();
             if let Some(address) = line.strip_prefix("VMK address: ") {
                 let tail = &address[address.len() - 6..];
-                confirmed = writeln!(stdin, "{tail}").is_ok();
+                let _ = writeln!(stdin, "{tail}");
             }
+            asked |= line.contains(CONFIRM_PROMPT);
             stderr.push_str(&line);
             stderr.push('\n');
         }
@@ -748,9 +817,9 @@ fn a_killed_migration_never_selects_the_encrypted_profile_with_unconfirmed_share
         let shares_shown = stderr.matches(SHARD_QR_PREFIX).count();
         if config.contains("at_rest = \"encrypted\"") {
             assert!(
-                shares_shown == holders.len() && confirmed,
+                shares_shown == holders.len() && asked,
                 "killed at shred call {kill_at}: config.toml selects the encrypted profile \
-                 but {shares_shown} of {} shares were shown, confirmed = {confirmed}\n{stderr}",
+                 but {shares_shown} of {} shares were shown, confirmation asked = {asked}\n{stderr}",
                 holders.len()
             );
         } else {
