@@ -256,9 +256,6 @@ mod reference {
     }
 
     pub fn cosign_threshold(db: &Database, t: i64, seq: u64, st: &PublicKey) -> u32 {
-        if !in_grace_asof(db, t, seq, st) {
-            return DEFAULT_COSIGN_THRESHOLD;
-        }
         let n = grace_electorate_len(db, &founders(db), t, seq, st) as u32;
         DEFAULT_COSIGN_THRESHOLD.min(n.saturating_sub(1))
     }

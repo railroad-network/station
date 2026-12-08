@@ -45,7 +45,6 @@ use crate::vote::{Vote, VoteChoice, VOTE_KIND};
 use crate::window::{ProposalWindow, WINDOW_KIND};
 
 struct Electorate {
-    in_grace: bool,
     quorum_denominator: u32,
     /// Wider than the grace electorate, which also requires enrollment.
     eligible: HashSet<Address>,
@@ -72,19 +71,14 @@ impl Electorate {
             eligible.extend(founders.iter().copied());
         }
         Ok(Electorate {
-            in_grace,
             quorum_denominator,
             eligible,
         })
     }
 
-    /// ADR-0015 §3.
+    /// ADR-0039.
     fn cosign_threshold(&self) -> u32 {
-        if self.in_grace {
-            DEFAULT_COSIGN_THRESHOLD.min(self.quorum_denominator.saturating_sub(1))
-        } else {
-            DEFAULT_COSIGN_THRESHOLD
-        }
+        DEFAULT_COSIGN_THRESHOLD.min(self.quorum_denominator.saturating_sub(1))
     }
 }
 

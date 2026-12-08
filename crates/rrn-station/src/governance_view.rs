@@ -423,8 +423,8 @@ fn summarize(
     let id = &proposal.proposal_id;
     let records = state.records(id)?;
     let governing = charter_in_force(state.charter_timeline()?, records.open_seq);
-    // The publish bar clamps down during bootstrap grace (ADR-0015 § 3), so a
-    // small founder set is not shown as forever un-published. The electorate is
+    // The publish bar clamps to the electorate at every size (ADR-0039), so a
+    // small community is not shown as forever un-published. The electorate is
     // pinned at the proposal's open log position.
     let published = state
         .cosign_threshold(id)?
