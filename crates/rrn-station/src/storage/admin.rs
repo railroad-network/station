@@ -374,8 +374,10 @@ fn write_encrypted_config(
             threshold,
         }),
     };
-    config
-        .save(&data_dir.join(CONFIG_FILE))
+    // Atomic and fsynced: the migration erases the plaintext originals right
+    // after this, so the flip must be on disk before they go.
+    let text = toml::to_string_pretty(&config).context("serialize encrypted-profile config")?;
+    crate::fsutil::write_private_atomic(&data_dir.join(CONFIG_FILE), text.as_bytes())
         .context("write encrypted-profile config")?;
     Ok(())
 }
@@ -572,6 +574,8 @@ mod linux {
             }
         }
 
+        sync_container(enc).context("flush the encrypted container to disk before erase")?;
+
         // Only now — the migrated copy is verified good — flip the config to the
         // encrypted profile (holder set NOT persisted here). A crash between here and
         // the end of the erase below leaves a verified, mounted encrypted station but
@@ -596,6 +600,18 @@ mod linux {
         }
 
         Ok(shards)
+    }
+
+    /// Flushes the mounted filesystem and then the container file it lives in,
+    /// so a power loss after the erase that follows cannot take the encrypted
+    /// copy with it. The container's entry in the boot dir is flushed last.
+    fn sync_container(enc: &Layout) -> Result<()> {
+        use std::os::fd::AsRawFd as _;
+        let state_dir = std::fs::File::open(enc.state_dir())?;
+        nix::unistd::syncfs(state_dir.as_raw_fd())?;
+        std::fs::File::open(enc.container_path())?.sync_all()?;
+        crate::fsutil::fsync_dir(enc.boot_dir())?;
+        Ok(())
     }
 
     /// Best-effort teardown of a half-migrated container: unmount, close the crypt
