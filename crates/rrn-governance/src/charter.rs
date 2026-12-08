@@ -643,8 +643,6 @@ pub fn founder_charter(db: &Database) -> Result<Option<SignedCharter>, CharterEr
     Ok(root.0.map(|(_, signed)| signed))
 }
 
-/// The [`founder_charter`] of a log prefix: fed entries in log order, it holds the
-/// root in force after the last entry it saw.
 #[derive(Default)]
 pub(crate) struct FounderRoot(Option<(u64, SignedCharter)>);
 

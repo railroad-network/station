@@ -1856,8 +1856,7 @@ fn cosign_already_present(
 
 /// Whether the declaration at `decl_seq`, or a self-signed co-signature toward it
 /// before `crossing_record_seq`, reached the bar at its own pin
-/// counting signatures up to itself (ADR-0027 D1), judged by the founders and
-/// declaration percentage of the founder root in force at that position.
+/// counting signatures up to itself (ADR-0027 D1).
 fn an_earlier_candidate_crossed(
     log: &AppendLog,
     db: &Database,
