@@ -965,7 +965,20 @@ pub fn append_contract_termination(
     admits: &dyn Fn(&Listing, &Address) -> bool,
     now: i64,
 ) -> Result<LogEntry> {
-    let term = signed.payload;
+    check_contract_termination(log, &signed, station, admits)?;
+    Ok(log.append(signed, now)?)
+}
+
+/// The admission check [`append_contract_termination`] runs, without the append:
+/// the contract exists, has no termination yet, and the signer is the party the
+/// termination names. Returns the contract's records when all three hold.
+pub fn check_contract_termination(
+    log: &AppendLog,
+    signed: &SignedContractTermination,
+    station: &PublicKey,
+    admits: &dyn Fn(&Listing, &Address) -> bool,
+) -> Result<ContractRecords> {
+    let term = &signed.payload;
     let signer = Address::from_public_key(signed.signer);
 
     let Some(records) = contract_records(log, &term.contract_id, station, admits)? else {
@@ -978,11 +991,10 @@ pub fn append_contract_termination(
         }
         .into());
     }
-    if !terminator_entitled(&term, &signer, &records.contract) {
+    if !terminator_entitled(term, &signer, &records.contract) {
         return Err(ContractError::TerminationNotPermitted { signer }.into());
     }
-
-    Ok(log.append(signed, now)?)
+    Ok(records)
 }
 
 /// The four parties involved when a contract's buyer/provider disagree with its

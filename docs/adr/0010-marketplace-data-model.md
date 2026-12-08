@@ -400,14 +400,29 @@ choices: serve for free, or pay to leave. This section closes that residual.
 3. **Overdue periods are still owed.** The waiver removes only the penalty.
    The sweep still charges every period that falls due through the notice
    window, floor-checked against the buyer.
+4. **A provider's termination is appended only after the contract's due
+   periods are charged.** Both termination doors (the operator socket and the
+   member channel) charge every period due at the clock reading they stamp the
+   termination with, without the sweep's per-pass cap, and floor-checked against
+   the buyer as the sweep checks them. Without this, a period would read as
+   arrears from the moment it fell due until the next sweep charged it, and a
+   provider could time a termination into that window to escape the penalty from
+   a buyer who could pay. With it, a period the test in point 1 finds uncharged
+   is one the buyer's debt floor refused. If the ledger cannot be derived or a
+   charge cannot be appended, the door refuses the termination: a station fault
+   never becomes a waiver. A buyer's termination, and a termination the door
+   refuses, charge nothing. The maintainer added this point while reviewing the
+   change that appends this section.
 
-A period is billable from the moment it falls due until the sweep charges it.
-A provider termination admitted in that gap also waives the penalty, even when
-the buyer could pay. The gap is at least one sweep interval after each period
-boundary, longer after a station restart or a backlog of more than one sweep's
-cap, and a provider can see when the next period falls due. Charging due
-periods at the termination door would close the gap without changing point 1.
-That choice is left open.
+Two limits remain. Arrears is judged when the termination is admitted, not when
+it is signed (ADR-0022): a provider who signs a termination while the buyer is
+at the floor may still owe the penalty if the buyer regains headroom before the
+termination is admitted, so a client cannot promise the waiver at signing. And
+when the station clock steps backward, the log raises an entry's `created_at`
+to its predecessor's (ADR-0022 §6), so a period that falls due between the
+clock reading the door charged at and the raised admission time can still read
+as arrears. A provider cannot cause a clock step. This limit is recorded, not
+fixed.
 
 The station's contract detail view reports the outcome as `penalty_waived`, a
 read-side field. No signed record, wire format, fixture, or refusal slug

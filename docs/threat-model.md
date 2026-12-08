@@ -1098,14 +1098,22 @@ transition; the derivability of all state from the log.
   provider's early-termination penalty. A buyer can no longer spend down their
   own headroom so that the provider must serve for free or pay that buyer to
   leave. The overdue periods are still charged once the buyer has headroom.
-- *Residual risk:* the arrears test reads the station's clock at the
-  termination's admission, so a provider whose termination is admitted after a
-  period falls due and before the sweep charges it also escapes the penalty
-  from a buyer who could pay. The gap is at least the charge-sweep interval
-  (five minutes by default) after each period boundary, longer after a restart
-  (the first sweep tick is skipped) or a backlog over the per-sweep cap. The
-  contract view shows when the next period falls due, so a provider can aim
-  for it. A read replica reports every provider termination as
+  Both termination doors charge the contract's due periods before they append
+  a provider's termination, without the per-sweep cap and at the termination's
+  own clock reading, so what reads as arrears is a period the buyer's floor
+  refused, never one the sweep had yet to reach. A provider cannot time a
+  termination between a period boundary and the next sweep to keep the penalty
+  from a buyer who could pay. A ledger that cannot be derived, or a charge the
+  log refuses, refuses the termination instead of waiving the penalty.
+- *Residual risk:* arrears is judged when the termination is admitted, not
+  when it is signed (ADR-0022). A provider who signs a termination while the
+  buyer is at the floor may still owe the penalty if the buyer regains headroom
+  before the termination is admitted, so a client cannot promise the waiver at
+  signing. When the station clock steps backward, the log raises the
+  termination's `created_at` to the previous entry's (ADR-0022 §6), so a
+  period that falls due between the door's clock reading and that admission
+  time can still read as arrears; a provider cannot cause the clock step, and
+  this is recorded, not fixed. A read replica reports every provider termination as
   `penalty_waived`, because it counts none of the writer's charges; only the
   writer's view is authoritative. Contract terms are now bounded
   — at most 366 periods, each in 1..=49.99 Commons, so under the Tier-3 floor,
@@ -2477,9 +2485,9 @@ credit and never delivers.
   sweeps. The once-only early-termination penalty does not count toward the
   cap, and is levied only once the backlog has cleared — so whether a
   termination counts as early is the same however long the station was down.
-  Whether a provider's penalty is waived is not: a provider termination
-  admitted after downtime, before the first sweep charges the overdue periods,
-  reads as in arrears (ADR-0010 Clarification (2026-12-07)).
+  So is whether a provider's penalty is waived: a provider's termination
+  charges every overdue period at the door, without the cap, before it is
+  appended (ADR-0010 Clarification (2026-12-07) point 4).
 - *Mitigation (shipped):* **the schedule and the notice window run from
   admission (ADR-0022).** Period `i` falls due at the contract's admission plus
   `i` periods, and a termination takes effect at its own admission plus the
@@ -2510,8 +2518,9 @@ credit and never delivers.
   and uncharged owes no early-termination penalty (ADR-0010 Clarification
   (2026-12-07); see
   [unbounded debt](#elevation-of-privilege--unbounded-debt-adr-0018) for the
-  sweep-interval residual). The contract detail view reports it as
-  `penalty_waived`.
+  residuals). The termination doors charge the due periods first, so only a
+  period the buyer's floor refused counts. The contract detail view reports it
+  as `penalty_waived`.
 - *Residual risk:* an inquiry's TTL still runs on party timestamps
   (`opened_at`, `sent_at`) — only its arithmetic saturates — so a party can
   keep a quiet inquiry from reading stale by dating a message in the future.
