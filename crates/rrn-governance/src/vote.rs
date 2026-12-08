@@ -66,15 +66,14 @@ use std::collections::HashMap;
 
 use dcbor::prelude::*;
 use rrn_crypto::keypair::PublicKey;
-use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_storage::db::Database;
 use rrn_storage::log::{AppendLog, LogEntry};
 
+use crate::derive::GovernanceState;
 use crate::proposal::{
-    composite_at_position, effective_cosign_threshold, founder_set, is_eligible_asof,
-    proposal_records, ProposalError, ProposalId,
+    composite_at_position, founder_set, is_eligible_asof, ProposalError, ProposalId,
 };
 
 /// Discriminant carried in the `kind` field of a [`Vote`]'s canonical CBOR, so
@@ -115,94 +114,31 @@ pub struct Vote {
 /// A [`Vote`] signed by its voter — the record appended to the log.
 pub type SignedVote = SignedPayload<Vote>;
 
-/// Replays the log into the valid ballots on one proposal: voter to choice.
+/// The valid ballots on one proposal, voter to choice, from one derivation of
+/// the log ([`GovernanceState`]).
 ///
-/// Empty when the proposal is unknown to this log or has not published — a motion
+/// Empty when the proposal is unknown to this log or has not published: a motion
 /// that never opened for voting has no ballots that count. A ballot counts only
-/// when it is self-signed, lands within the proposal's window, and comes from an
-/// established member as of when it was cast; the first ballot a member casts wins
-/// and any later one from the same member is ignored (there is no vote-change in
-/// Phase 1). These are the same rules [`append_vote`] enforces, applied here so a
-/// gossiped entry that dodged the guards is not believed.
+/// when it is self-signed, logged after the proposal's open position, and from a
+/// member eligible at the electorate pin: the proposal's open position, or the
+/// emergency's activation for a compressed-path proposal (ADR-0023 §3c). The
+/// first ballot a member casts wins and a later one is ignored (there is no
+/// vote-change in Phase 1).
+///
+/// Replay does not re-apply the window's close. The write path
+/// ([`append_vote`]) admits a ballot only while the admitting station's own clock
+/// is inside the window, and replay trusts a ballot on the log, as the ledger
+/// trusts a settled record (ADR-0022 §2): `created_at` is re-stamped per replica,
+/// so a wall-clock re-gate would make a late-syncing replica drop ballots the
+/// admitting station accepted. (Residual: a raw-replicated ballot never gated by
+/// an honest station; see the threat model, `rrn-governance` STRIDE.)
 pub fn votes(
-    log: &AppendLog,
+    _log: &AppendLog,
     proposal_id: &ProposalId,
     db: &Database,
     station: &PublicKey,
 ) -> Result<HashMap<Address, VoteChoice>, VoteError> {
-    votes_before(log, proposal_id, db, station, u64::MAX)
-}
-
-/// [`votes`] counting only ballots logged before position `before`.
-pub(crate) fn votes_before(
-    log: &AppendLog,
-    proposal_id: &ProposalId,
-    db: &Database,
-    station: &PublicKey,
-    before: u64,
-) -> Result<HashMap<Address, VoteChoice>, VoteError> {
-    let records = proposal_records(log, proposal_id, db, station)?;
-    if records.proposal.is_none() {
-        return Ok(HashMap::new());
-    }
-    let (open_seq, open_time) = (records.open_seq, records.open_time);
-    if !records.is_published(effective_cosign_threshold(
-        db, open_time, open_seq, station,
-    )?) {
-        return Ok(HashMap::new());
-    }
-    // Ballot eligibility is pinned at the *emergency activation* position for a
-    // compressed-path proposal (ADR-0023 §3c) and at the proposal's own open
-    // position otherwise (ADR-0022). The ballot-after-open gate below still uses the
-    // proposal's own `open_seq` — ballots always follow the proposal.
-    let is_emergency = records
-        .proposal
-        .as_ref()
-        .is_some_and(|p| p.kind.is_emergency());
-    let (pin_time, pin_seq) =
-        crate::emergency::electorate_pin(db, is_emergency, open_time, open_seq, station)
-            .map_err(|e| ProposalError::Emergency(Box::new(e)))?;
-
-    let founders = founder_set(db)?;
-    let mut ballots: HashMap<Address, VoteChoice> = HashMap::new();
-    for entry in log.iter_from(1) {
-        let entry = entry?;
-        let Ok(vote) = from_canonical_bytes::<Vote>(&entry.payload.bytes) else {
-            continue;
-        };
-        if vote.proposal_id != *proposal_id {
-            continue;
-        }
-        if Address::from_public_key(entry.payload.signer) != vote.voter {
-            continue;
-        }
-        // A ballot is admitted *after* the proposal opens; an entry at or before the
-        // open position is never a ballot on this proposal (only reachable via
-        // gossip injection). Log *position* orders the log — not the re-stamped
-        // `created_at` — so this gate is replica-identical (ADR-0022).
-        if entry.seq <= open_seq || entry.seq >= before {
-            continue;
-        }
-        // The voting-window bound is enforced on the *write* path (`append_vote`,
-        // against the admitting station's own clock), just as the ledger gates
-        // settlement at admission and thereafter trusts the settled log record on
-        // replay (ADR-0022 §2). Replay does *not* re-apply a wall-clock close:
-        // `created_at` is re-stamped per replica, so re-gating here would make a
-        // late-syncing replica drop ballots the admitting station accepted and
-        // split the tally. A ballot on the log was admitted in-window by the station
-        // that took it; replay counts it. (Residual: a raw-replicated ballot never
-        // gated by an honest station — see threat-model, `rrn-governance` STRIDE.)
-        //
-        // Voter eligibility is pinned at the governing electorate position (the
-        // proposal's open, or the emergency's activation for a compressed proposal —
-        // §3c), not at the ballot's own admission.
-        if !is_eligible_asof(db, &founders, &vote.voter, pin_time, pin_seq, station)? {
-            continue;
-        }
-        // First ballot wins; a later one from the same voter is ignored.
-        ballots.entry(vote.voter).or_insert(vote.choice);
-    }
-    Ok(ballots)
+    Ok(GovernanceState::derive(db, station)?.votes(proposal_id)?)
 }
 
 /// Records a member's ballot on a proposal: appends the voter's signed [`Vote`].
@@ -227,14 +163,16 @@ pub fn append_vote(
         });
     }
 
-    let records = proposal_records(log, &vote.proposal_id, db, station)?;
+    let state = GovernanceState::derive(db, station)?;
+    let records = state.records(&vote.proposal_id)?;
     let Some(proposal) = records.proposal.as_ref() else {
         return Err(VoteError::UnknownProposal(vote.proposal_id));
     };
     let (open_seq, open_time) = (records.open_seq, records.open_time);
-    if !records.is_published(effective_cosign_threshold(
-        db, open_time, open_seq, station,
-    )?) {
+    if !state
+        .cosign_threshold(&vote.proposal_id)?
+        .is_some_and(|threshold| records.is_published(threshold))
+    {
         return Err(VoteError::ProposalNotPublished(vote.proposal_id));
     }
     // The ballot will be admitted at the monotone-clamped `now`; the window is on
@@ -276,7 +214,7 @@ pub fn append_vote(
         });
     }
 
-    if votes(log, &vote.proposal_id, db, station)?.contains_key(&vote.voter) {
+    if state.votes(&vote.proposal_id)?.contains_key(&vote.voter) {
         return Err(VoteError::AlreadyVoted {
             proposal_id: vote.proposal_id,
             voter: vote.voter,
@@ -408,6 +346,7 @@ mod tests {
     use crate::charter::{AmendmentRules, Charter, GovernanceStructure};
     use crate::proposal::{append_proposal, Proposal, ProposalCosign, ProposalKind};
     use rrn_crypto::keypair::Keypair;
+    use rrn_crypto::serialize::from_canonical_bytes;
     use rrn_crypto::serialize::to_canonical_bytes;
     use rrn_reputation::testutil::establish_members;
     use rrn_storage::migrations;

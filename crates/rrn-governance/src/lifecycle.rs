@@ -19,50 +19,45 @@ use rrn_crypto::keypair::Keypair;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
-use crate::proposal::{all_proposals, ProposalError, ProposalId};
-use crate::statute::{is_implemented, record_implementation};
-use crate::tally::{tally, ProposalOutcome};
+use crate::derive::{ConcludedMemo, GovernanceState};
+use crate::proposal::{Proposal, ProposalError, ProposalId};
+use crate::statute::record_implementation;
 
 /// Enacts every proposal that has passed and come due as of `now`, appending a
 /// station-signed enactment record for each. Returns the ids enacted this pass.
 ///
-/// A proposal is enacted when it has passed its vote, its `implementation_at` has
-/// arrived (`now >= implementation_at`), and it is not already enacted. A proposal
-/// that cannot be tallied yet — no Charter published, say — is simply left for a
-/// later tick rather than failing the sweep; only a failure to read the proposal
-/// set at all is surfaced.
+/// The sweep visits only [`GovernanceState::due_for_enactment`]: concluded,
+/// passed, `now >= implementation_at`, and not yet enacted. Each goes through the
+/// guarded [`record_implementation`]; one it refuses (a lost race, a frozen
+/// charter) is left for a later tick. With no Charter published nothing is due.
 pub fn enact_due(
     db: &Database,
     station: &Keypair,
     now: i64,
 ) -> Result<Vec<ProposalId>, LifecycleError> {
-    let station_pk = station.public_key();
-    let proposals = {
-        let log = AppendLog::new(db);
-        all_proposals(&log, db, &station_pk)?
-    };
+    let due = GovernanceState::derive(db, &station.public_key())?.due_for_enactment(now)?;
+    Ok(enact(db, station, now, due))
+}
 
+/// [`enact_due`] on a writer that keeps a [`ConcludedMemo`] across sweeps, so a
+/// sweep derives only the proposals still open.
+pub fn enact_due_with(
+    db: &Database,
+    station: &Keypair,
+    now: i64,
+    memo: &mut ConcludedMemo,
+) -> Result<Vec<ProposalId>, LifecycleError> {
+    let due = GovernanceState::derive_with(db, &station.public_key(), now, memo)?
+        .due_for_enactment(now)?;
+    Ok(enact(db, station, now, due))
+}
+
+fn enact(db: &Database, station: &Keypair, now: i64, due: Vec<Proposal>) -> Vec<ProposalId> {
     let mut log = AppendLog::new(db);
-    let mut enacted = Vec::new();
-    for proposal in proposals {
-        if is_implemented(&log, &proposal.proposal_id, &station_pk) {
-            continue;
-        }
-        // A proposal we cannot tally this tick (e.g. no Charter yet) is not due to
-        // be enacted; leave it for later rather than failing the whole sweep.
-        let Ok(counted) = tally(db, &proposal.proposal_id, now, &station_pk) else {
-            continue;
-        };
-        if counted.outcome != Some(ProposalOutcome::Passed) || now < proposal.implementation_at {
-            continue;
-        }
-        // The write path re-checks passage, due-ness, and non-duplication; a lost
-        // race just means we skip it and catch it on the next pass.
-        if record_implementation(&mut log, db, station, &proposal, now).is_ok() {
-            enacted.push(proposal.proposal_id);
-        }
-    }
-    Ok(enacted)
+    due.into_iter()
+        .filter(|p| record_implementation(&mut log, db, station, p, now).is_ok())
+        .map(|p| p.proposal_id)
+        .collect()
 }
 
 /// A reason the enactment sweep could not run to completion.
@@ -81,6 +76,7 @@ mod tests {
     };
     use crate::proposal::{append_proposal, Proposal, ProposalCosign, ProposalKind};
     use crate::statute::{record_implementation, StatuteError};
+    use crate::tally::ProposalOutcome;
     use crate::vote::{SignedVote, Vote, VoteChoice};
     use rrn_crypto::keypair::Keypair;
     use rrn_crypto::signed::SignedPayload;

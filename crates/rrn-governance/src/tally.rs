@@ -47,21 +47,13 @@
 //! when the ballots and the electorate are both frozen. A proposal that never
 //! published has no counting ballots and concludes [`Failed`](ProposalOutcome::Failed).
 
-use std::collections::HashMap;
-
 use rrn_crypto::keypair::PublicKey;
-use rrn_crypto::serialize::from_canonical_bytes;
-use rrn_reputation::staking::grace_electorate_asof;
 use rrn_storage::db::Database;
-use rrn_storage::log::AppendLog;
 
 use crate::charter::{Charter, CharterError};
-use crate::proposal::{
-    all_proposals, check_amendment_chains, proposal_records, Proposal, ProposalError, ProposalId,
-    ProposalKind, ProposalRecords,
-};
-use crate::statute::ProposalImplemented;
-use crate::vote::{votes_before, VoteChoice, VoteError};
+use crate::derive::GovernanceState;
+use crate::proposal::{ProposalError, ProposalId, ProposalKind};
+use crate::vote::VoteError;
 
 /// Whether a concluded proposal carried or fell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,16 +103,7 @@ pub fn tally(
     now: i64,
     station: &PublicKey,
 ) -> Result<VoteTally, TallyError> {
-    let timeline = charter_timeline(db, station)?;
-    if timeline.is_empty() {
-        return Err(TallyError::NoCharter);
-    }
-    let records = proposal_records(&AppendLog::new(db), proposal_id, db, station)?;
-    let Some(proposal) = records.proposal.as_ref() else {
-        return Err(TallyError::UnknownProposal(*proposal_id));
-    };
-    let governing = charter_in_force(&timeline, records.open_seq).ok_or(TallyError::NoCharter)?;
-    count_against(db, proposal, &records, now, governing, u64::MAX, station)
+    GovernanceState::derive(db, station)?.tally(proposal_id, now)
 }
 
 /// One Charter's span on the log: it is in force for every position after
@@ -153,66 +136,9 @@ pub fn charter_timeline(
     db: &Database,
     station: &PublicKey,
 ) -> Result<Vec<CharterEpoch>, TallyError> {
-    let Some(root) = crate::charter::founder_charter(db)? else {
-        return Ok(Vec::new());
-    };
-    let mut epochs = vec![CharterEpoch {
-        from_seq: 0,
-        charter: root.charter().clone(),
-    }];
-
-    let log = AppendLog::new(db);
-    let amendments: HashMap<ProposalId, Proposal> = all_proposals(&log, db, station)?
-        .into_iter()
-        .filter(|p| matches!(p.kind, ProposalKind::CharterAmendment { .. }))
-        .map(|p| (p.proposal_id, p))
-        .collect();
-    if amendments.is_empty() {
-        return Ok(epochs);
-    }
-
-    for entry in log.iter_from(1) {
-        let entry = entry?;
-        let Ok(record) = from_canonical_bytes::<ProposalImplemented>(&entry.payload.bytes) else {
-            continue;
-        };
-        if entry.payload.signer != *station {
-            continue;
-        }
-        let Some(p) = amendments.get(&record.proposal_id) else {
-            continue;
-        };
-        let ProposalKind::CharterAmendment { new_charter } = &p.kind else {
-            continue;
-        };
-        if record.implemented_at < p.implementation_at {
-            continue;
-        }
-        let records = proposal_records(&log, &p.proposal_id, db, station)?;
-        if records.open_seq >= entry.seq {
-            continue;
-        }
-        let Some(governing) = charter_in_force(&epochs, records.open_seq).cloned() else {
-            continue;
-        };
-        if concluded_outcome(db, &records, &governing, entry.seq, station)?
-            != Some(ProposalOutcome::Passed)
-        {
-            continue;
-        }
-        let current = &epochs[epochs.len() - 1].charter;
-        if new_charter.validate().is_err()
-            || check_amendment_chains(new_charter, &governing).is_err()
-            || check_amendment_chains(new_charter, current).is_err()
-        {
-            continue;
-        }
-        epochs.push(CharterEpoch {
-            from_seq: entry.seq,
-            charter: new_charter.clone(),
-        });
-    }
-    Ok(epochs)
+    Ok(GovernanceState::derive(db, station)?
+        .charter_timeline()?
+        .to_vec())
 }
 
 /// The Charter in force at log position `seq` in `timeline`: the last epoch that
@@ -232,7 +158,7 @@ pub fn charter_at(
     seq: u64,
     station: &PublicKey,
 ) -> Result<Option<Charter>, TallyError> {
-    Ok(charter_in_force(&charter_timeline(db, station)?, seq).cloned())
+    Ok(GovernanceState::derive(db, station)?.charter_at(seq)?)
 }
 
 /// The community's effective Charter: the last epoch of the
@@ -241,9 +167,7 @@ pub fn effective_charter(
     db: &Database,
     station: &PublicKey,
 ) -> Result<Option<Charter>, TallyError> {
-    Ok(charter_timeline(db, station)?
-        .pop()
-        .map(|epoch| epoch.charter))
+    Ok(GovernanceState::derive(db, station)?.effective_charter()?)
 }
 
 /// The `charter_hash` of the [effective Charter](effective_charter), or `None` if
@@ -254,114 +178,6 @@ pub fn effective_charter_hash(
     station: &PublicKey,
 ) -> Result<Option<rrn_crypto::hash::Hash>, TallyError> {
     Ok(effective_charter(db, station)?.map(|c| c.hash()))
-}
-
-/// The settled outcome of a proposal against `governing`, counting only ballots
-/// logged before position `ballots_before`.
-pub(crate) fn concluded_outcome(
-    db: &Database,
-    records: &ProposalRecords,
-    governing: &Charter,
-    ballots_before: u64,
-    station: &PublicKey,
-) -> Result<Option<ProposalOutcome>, TallyError> {
-    let Some(proposal) = records.proposal.as_ref() else {
-        return Ok(None);
-    };
-    let closed = proposal.voting_ends_at.saturating_add(1);
-    Ok(count_against(
-        db,
-        proposal,
-        records,
-        closed,
-        governing,
-        ballots_before,
-        station,
-    )?
-    .outcome)
-}
-
-/// Counts a proposal's ballots logged before `ballots_before`, as of `now`,
-/// against an explicit `governing` Charter, without resolving which Charter
-/// governs.
-fn count_against(
-    db: &Database,
-    proposal: &Proposal,
-    records: &ProposalRecords,
-    now: i64,
-    governing: &Charter,
-    ballots_before: u64,
-    station: &PublicKey,
-) -> Result<VoteTally, TallyError> {
-    let log = AppendLog::new(db);
-    let proposal_id = &proposal.proposal_id;
-
-    // A compressed-path proposal (an `Emergency` kind admitted under an active
-    // declaration) answers to the raised emergency quorum and pins its electorate at
-    // the emergency's activation position (ADR-0023 §3, §3c). Every other proposal
-    // keeps its ordinary thresholds and its own open position.
-    let emergency = if proposal.kind.is_emergency() {
-        crate::emergency::emergency_for_proposal(db, records.open_time, records.open_seq, station)
-            .map_err(|e| TallyError::Emergency(Box::new(e)))?
-    } else {
-        None
-    };
-    let (quorum_pct, approval_pct) = thresholds(&proposal.kind, governing, emergency.is_some());
-    let (pin_time, pin_seq) = match &emergency {
-        Some(e) => (e.activation_instant, e.activation_seq),
-        None => (records.open_time, records.open_seq),
-    };
-
-    let (mut yes, mut no, mut abstain) = (0u32, 0u32, 0u32);
-    for choice in votes_before(&log, proposal_id, db, station, ballots_before)?.into_values() {
-        match choice {
-            VoteChoice::Yes => yes += 1,
-            VoteChoice::No => no += 1,
-            VoteChoice::Abstain => abstain += 1,
-        }
-    }
-
-    // The electorate: established members, plus the genesis founders while the
-    // community is in bootstrap grace (ADR-0015). Pinned at the proposal's *open*
-    // log position, so it is replica-deterministic and cannot be packed
-    // by standing manufactured — even with a back-dated timestamp — after the
-    // proposal opens. A concluded quorum stays stable on replay.
-    let eligible =
-        grace_electorate_asof(db, &governing.founders, pin_time, pin_seq, station)?.len() as u32;
-    let participation = yes + no + abstain;
-    let decisive = yes + no;
-
-    // Integer comparisons, no floats: participation/eligible ≥ quorum_pct/100 and
-    // yes/decisive ≥ approval_pct/100, cross-multiplied.
-    let quorum_met = u64::from(participation) * 100 >= u64::from(quorum_pct) * u64::from(eligible);
-    // An emergency measure's approval bar is an *exact* two-thirds at its floor (a
-    // `u8` percent cannot spell 2/3), matching the declaration bar so the same
-    // co-present two-thirds can both declare and carry a measure over a lone dissent
-    // (ADR-0023 §3). `approval_pct` here is already floored by `thresholds`. Every
-    // other proposal kind keeps the literal cross-multiplied percent.
-    let approval_met = if proposal.kind.is_emergency() {
-        crate::emergency::emergency_measure_approved(yes, decisive, approval_pct)
-    } else {
-        decisive > 0 && u64::from(yes) * 100 >= u64::from(approval_pct) * u64::from(decisive)
-    };
-
-    let settled = if quorum_met && approval_met {
-        ProposalOutcome::Passed
-    } else {
-        ProposalOutcome::Failed
-    };
-    let outcome = (now > proposal.voting_ends_at).then_some(settled);
-
-    Ok(VoteTally {
-        proposal_id: *proposal_id,
-        yes_count: yes,
-        no_count: no,
-        abstain_count: abstain,
-        eligible_voters: eligible,
-        quorum_met,
-        approval_met,
-        outcome,
-    })
 }
 
 /// The `(quorum_pct, approval_pct)` the Charter sets for a proposal of this kind.
@@ -394,7 +210,7 @@ pub(crate) fn thresholds(
                 gs.statute_quorum_pct
             };
             // The approval bar is floored to two-thirds and, at that floor, read as
-            // an *exact* two-thirds of the decisive votes by `count_against` (via
+            // an *exact* two-thirds of the decisive votes by the tally (via
             // `emergency_measure_approved`) — never a literal 67 % (ADR-0023 §3,
             // aligned with the declaration bar).
             (quorum, gs.effective_emergency_threshold_pct())
@@ -436,7 +252,7 @@ mod tests {
     use super::*;
     use crate::charter::{create_charter, AmendmentRules, CharterParams, GovernanceStructure};
     use crate::proposal::{append_proposal, Proposal, ProposalCosign, ProposalKind};
-    use crate::vote::{SignedVote, Vote};
+    use crate::vote::{SignedVote, Vote, VoteChoice};
     use rrn_crypto::keypair::Keypair;
     use rrn_crypto::signed::SignedPayload;
     use rrn_identity::address::Address;

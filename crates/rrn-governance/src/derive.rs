@@ -19,6 +19,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::PublicKey;
@@ -94,6 +95,17 @@ impl Electorate {
     }
 }
 
+/// The co-sign threshold for a proposal opened at `(open_time, open_seq)`.
+pub(crate) fn cosign_threshold_at(
+    db: &Database,
+    founders: &[Address],
+    open_time: i64,
+    open_seq: u64,
+    station: &PublicKey,
+) -> Result<u32, ProposalError> {
+    Ok(Electorate::build(db, station, founders, open_time, open_seq)?.cosign_threshold())
+}
+
 /// A windowed proposal whose author signed it, before its author's eligibility is
 /// judged.
 struct Candidate {
@@ -124,7 +136,7 @@ enum Concluded {
     /// Its standing and its tally, whose `outcome` holds the settled result.
     Settled {
         as_of_seq: u64,
-        standing: Rc<Standing>,
+        standing: Arc<Standing>,
         tally: VoteTally,
     },
 }
@@ -221,7 +233,7 @@ pub struct GovernanceState<'a> {
     emergencies: Vec<ActiveEmergency>,
     memo: Option<MemoUse<'a>>,
     pins: RefCell<HashMap<(u64, i64), Rc<Electorate>>>,
-    standings: RefCell<HashMap<ProposalId, Option<Rc<Standing>>>>,
+    standings: RefCell<HashMap<ProposalId, Option<Arc<Standing>>>>,
     tallies: RefCell<HashMap<ProposalId, VoteTally>>,
     timeline: OnceCell<Vec<CharterEpoch>>,
 }
@@ -576,7 +588,7 @@ impl<'a> GovernanceState<'a> {
     fn authorized(
         &self,
         id: &ProposalId,
-    ) -> Result<Option<(&Candidate, Rc<Standing>)>, ProposalError> {
+    ) -> Result<Option<(&Candidate, Arc<Standing>)>, ProposalError> {
         let Some(c) = self.index.get(id).map(|&i| &self.candidates[i]) else {
             return Ok(None);
         };
@@ -591,13 +603,13 @@ impl<'a> GovernanceState<'a> {
             .is_some_and(|m| m.admission > c.proposal.voting_ends_at)
     }
 
-    fn memoized(&self, id: &ProposalId) -> Option<(Option<Rc<Standing>>, Option<VoteTally>)> {
+    fn memoized(&self, id: &ProposalId) -> Option<(Option<Arc<Standing>>, Option<VoteTally>)> {
         let m = self.memo.as_ref()?.memo.borrow();
         Some(match m.entries.get(id)? {
             Concluded::Unauthorized { .. } => (None, None),
             Concluded::Settled {
                 standing, tally, ..
-            } => (Some(Rc::clone(standing)), Some(*tally)),
+            } => (Some(Arc::clone(standing)), Some(*tally)),
         })
     }
 
@@ -627,7 +639,7 @@ impl<'a> GovernanceState<'a> {
     }
 
     /// `None` when the author was not eligible at the open position.
-    fn standing(&self, c: &Candidate) -> Result<Option<Rc<Standing>>, ProposalError> {
+    fn standing(&self, c: &Candidate) -> Result<Option<Arc<Standing>>, ProposalError> {
         let id = c.proposal.proposal_id;
         if let Some(s) = self.standings.borrow().get(&id) {
             return Ok(s.clone());
@@ -645,7 +657,7 @@ impl<'a> GovernanceState<'a> {
                         .map(|(_, a)| *a)
                         .filter(|a| *a != c.proposal.author && open.eligible.contains(a))
                         .collect();
-                    Some(Rc::new(Standing {
+                    Some(Arc::new(Standing {
                         cosign_threshold: open.cosign_threshold(),
                         cosigners,
                     }))
@@ -762,7 +774,7 @@ impl<'a> GovernanceState<'a> {
     fn settled(
         &self,
         c: &Candidate,
-        standing: &Rc<Standing>,
+        standing: &Arc<Standing>,
         governing: &Charter,
     ) -> Result<VoteTally, ProposalError> {
         let id = c.proposal.proposal_id;
@@ -776,7 +788,7 @@ impl<'a> GovernanceState<'a> {
                 if self.concluded(c) {
                     self.memoize(id, |as_of_seq| Concluded::Settled {
                         as_of_seq,
-                        standing: Rc::clone(standing),
+                        standing: Arc::clone(standing),
                         tally,
                     });
                 }
@@ -846,5 +858,124 @@ impl<'a> GovernanceState<'a> {
             });
         }
         Ok(epochs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::charter::{
+        create_charter, store_charter, AmendmentRules, CharterParams, GovernanceStructure,
+    };
+    use crate::proposal::{append_cosign, append_proposal};
+    use rrn_crypto::keypair::{Keypair, SecretKey};
+    use rrn_crypto::signed::SignedPayload;
+    use rrn_reputation::testutil::establish_members;
+    use rrn_storage::migrations;
+
+    const DAY: i64 = 86_400;
+    const NOW: i64 = 20 * 7 * DAY;
+
+    fn addr(kp: &Keypair) -> Address {
+        Address::from_public_key(kp.public_key())
+    }
+
+    /// Reads everything the sweep and the views read.
+    fn read_all(state: &GovernanceState<'_>, now: i64) -> Vec<(i64, u64)> {
+        let mut pins = Vec::new();
+        for p in state.proposals().unwrap() {
+            let records = state.records(&p.proposal_id).unwrap();
+            pins.push((records.open_time, records.open_seq));
+            state.phase(&p.proposal_id, now).unwrap();
+            state.tally(&p.proposal_id, now).unwrap();
+        }
+        state.enacted_statutes(now).unwrap();
+        state.due_for_enactment(now).unwrap();
+        pins
+    }
+
+    #[test]
+    fn one_pin_per_open_position() {
+        let db = Database::open_in_memory().unwrap();
+        migrations::run(&db).unwrap();
+        let station = Keypair::from_secret(SecretKey::from_bytes([0x5a; 32]));
+        let st = station.public_key();
+        let members = establish_members(&db, &station, 8, NOW);
+        let params = CharterParams {
+            version: 1,
+            community_id: "commons".into(),
+            founding_principles: vec![],
+            rights_floor: vec![],
+            governance_structure: GovernanceStructure::default(),
+            amendment_rules: AmendmentRules::default(),
+            founders: members[..3].iter().map(addr).collect(),
+            created_at: NOW,
+            previous_hash: None,
+        };
+        let signed = create_charter(params, &members[..3]).unwrap();
+        store_charter(&mut AppendLog::new(&db), &db, &station, signed, NOW).unwrap();
+        let charter = crate::tally::effective_charter(&db, &st).unwrap().unwrap();
+
+        let mut log = AppendLog::new(&db);
+        for round in 0..5 {
+            for (i, author) in members.iter().enumerate() {
+                let at = NOW + (round * 8 + i) as i64 * 60;
+                let p = Proposal::new(
+                    addr(author),
+                    format!("Motion {round}-{i}"),
+                    "Details.".into(),
+                    ProposalKind::Statute,
+                    at,
+                )
+                .unwrap();
+                append_proposal(
+                    &mut log,
+                    SignedPayload::sign(p.clone(), author),
+                    &db,
+                    &station,
+                    &charter,
+                    at,
+                )
+                .unwrap();
+                for k in 1..=3 {
+                    let c = &members[(i + k) % members.len()];
+                    let cosign = ProposalCosign {
+                        proposal_id: p.proposal_id,
+                        cosigner: addr(c),
+                        cosigned_at: at,
+                    };
+                    append_cosign(&mut log, SignedPayload::sign(cosign, c), &db, &st, at).unwrap();
+                }
+            }
+        }
+
+        let open = NOW + DAY;
+        let state = GovernanceState::derive(&db, &st).unwrap();
+        let pins: HashSet<(i64, u64)> = read_all(&state, open).into_iter().collect();
+        assert_eq!(
+            pins.len(),
+            40,
+            "8 authors × 5 statutes, each at its own open"
+        );
+        assert!(
+            state.pins_built() <= pins.len(),
+            "{} pins built",
+            state.pins_built()
+        );
+
+        let closed = NOW + 30 * DAY;
+        let mut memo = ConcludedMemo::default();
+        read_all(
+            &GovernanceState::derive_with(&db, &st, closed, &mut memo).unwrap(),
+            closed,
+        );
+        assert_eq!(memo.len(), 40, "one entry per concluded proposal");
+        let warm = GovernanceState::derive_with(&db, &st, closed, &mut memo).unwrap();
+        read_all(&warm, closed);
+        assert_eq!(
+            warm.pins_built(),
+            0,
+            "a warm memo answers every concluded proposal"
+        );
     }
 }
