@@ -11,6 +11,7 @@ use rrn_crypto::keypair::Keypair;
 use rrn_crypto::serialize::{from_canonical_bytes, to_canonical_bytes};
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
+use rrn_ledger::escrow::CertId;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 use rrn_storage::migrations;
@@ -517,12 +518,8 @@ fn a_markerless_gossip_crossing_is_not_activatable_by_a_later_front_door_cosign(
     );
 }
 
-fn de_establish_by_equivocation(db: &Database, st: &Keypair, member: &Keypair, at: i64) {
-    use rrn_ledger::escrow::{
-        CertificateRequest, EquivocationBasis, EquivocationRecord, EvidenceItem,
-        HeadroomCertificate,
-    };
-    use rrn_ledger::transaction::TransactionProposal;
+fn certify(db: &Database, st: &Keypair, member: &Keypair, at: i64) -> CertId {
+    use rrn_ledger::escrow::{CertificateRequest, HeadroomCertificate};
 
     let mut log = AppendLog::new(db);
     let req = CertificateRequest::new(addr(member), 500, 1, at);
@@ -531,6 +528,13 @@ fn de_establish_by_equivocation(db: &Database, st: &Keypair, member: &Keypair, a
     let cert = HeadroomCertificate::new(addr(member), 500, request_id, at, at + DAY);
     let cert_id = cert.cert_id;
     log.append(SignedPayload::sign(cert, st), at).unwrap();
+    cert_id
+}
+
+fn record_overspend(db: &Database, st: &Keypair, member: &Keypair, cert_id: CertId, at: i64) {
+    use rrn_ledger::escrow::{EquivocationBasis, EquivocationRecord, EvidenceItem};
+    use rrn_ledger::transaction::TransactionProposal;
+
     let spend = |nonce| {
         let p = TransactionProposal::new(
             addr(member),
@@ -551,11 +555,18 @@ fn de_establish_by_equivocation(db: &Database, st: &Keypair, member: &Keypair, a
         vec![spend(100), spend(101)],
         at,
     );
-    log.append(SignedPayload::sign(record, st), at).unwrap();
+    AppendLog::new(db)
+        .append(SignedPayload::sign(record, st), at)
+        .unwrap();
 }
 
-#[test]
-fn a_declaration_activates_after_the_electorate_shrinks() {
+#[derive(Clone, Copy)]
+enum Shrink {
+    Equivocation,
+    Revocation,
+}
+
+fn activates_after_a_shrink_directly_after_a_cosign(shrink: Shrink) {
     let db = fresh_db();
     let st = station();
     let t = 20 * rrn_reputation::testutil::WEEK;
@@ -564,6 +575,7 @@ fn a_declaration_activates_after_the_electorate_shrinks() {
     let (author, first, dropped, last) = (&members[0], &members[1], &members[2], &members[3]);
     assert_eq!(emergency::declaration_threshold(4, 67), 3);
     assert_eq!(emergency::declaration_threshold(3, 67), 2);
+    let cert_id = certify(&db, &st, dropped, t);
 
     let d = declare(&db, &st, author, DAY, t);
     cosign(&db, &st, first, d, t);
@@ -572,7 +584,12 @@ fn a_declaration_activates_after_the_electorate_shrinks() {
         "two of three is short of the bar"
     );
 
-    de_establish_by_equivocation(&db, &st, dropped, t + 1);
+    match shrink {
+        Shrink::Equivocation => record_overspend(&db, &st, dropped, cert_id, t),
+        Shrink::Revocation => {
+            rrn_reputation::testutil::revoke(&db, &st, &addr(dropped), t + 1);
+        }
+    }
     cosign(&db, &st, last, d, t + 2);
 
     assert!(
@@ -587,6 +604,16 @@ fn a_declaration_activates_after_the_electorate_shrinks() {
         }),
         "the station writes the activation attestation"
     );
+}
+
+#[test]
+fn a_declaration_activates_after_an_equivocation_directly_after_a_cosign() {
+    activates_after_a_shrink_directly_after_a_cosign(Shrink::Equivocation);
+}
+
+#[test]
+fn a_declaration_activates_after_a_revocation_directly_after_a_cosign() {
+    activates_after_a_shrink_directly_after_a_cosign(Shrink::Revocation);
 }
 
 // --- D3 idempotency ordering + negative replay of the refusal marker ---------
