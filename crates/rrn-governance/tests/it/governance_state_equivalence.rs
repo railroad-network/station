@@ -1234,7 +1234,16 @@ fn assert_matches_reference(world: &World, state: &GovernanceState<'_>, nows: &[
 }
 
 fn probe_instants(world: &World) -> Vec<i64> {
-    vec![world.now, world.now + 3 * DAY, world.now + 60 * DAY]
+    let mut nows = vec![world.now, world.now + 3 * DAY, world.now + 60 * DAY];
+    nows.extend(
+        reference::all_proposals(&world.db, &world.st())
+            .iter()
+            .filter(|p| p.implementation_at > p.voting_ends_at + 1)
+            .map(|p| p.voting_ends_at + 1),
+    );
+    nows.sort_unstable();
+    nows.dedup();
+    nows
 }
 
 proptest! {
