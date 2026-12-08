@@ -618,11 +618,6 @@ fn a_regressed_station_clock_cannot_slip_a_founder_charter_past_the_freeze() {
     );
 }
 
-// --- The freeze holds from the activation instant inclusive (ADR-0023 §3b) ---
-// Each test activates at `t0` and grows the tail no further, so every later
-// admission is clamped to the activation instant itself.
-
-/// A version-2 amendment of `charter` authored by `author`.
 fn amendment_of(charter: &Charter, author: &Keypair, at: i64) -> Proposal {
     let mut next = charter.clone();
     next.version = 2;
@@ -668,10 +663,9 @@ fn a_founder_charter_in_the_activation_second_is_frozen() {
     let t0 = 1_000_000;
     activate(&db, &st, &founders, t0);
 
-    // A regressed station clock clamps to the tail, which is the activation
-    // attestation itself: the admission instant equals the activation instant.
+    let regressed = t0 - 500_000;
     let v2 = founder_charter_v2(&db, &founders, GovernanceStructure::default());
-    let err = store_charter(&mut AppendLog::new(&db), &db, &st, v2, t0 - 500_000).unwrap_err();
+    let err = store_charter(&mut AppendLog::new(&db), &db, &st, v2, regressed).unwrap_err();
     assert!(
         matches!(err, CharterError::FrozenByEmergency { .. }),
         "{err:?}"
@@ -712,7 +706,6 @@ fn an_amendment_enactment_in_the_activation_second_is_deferred() {
         vote_prop(&db, f, &amendment, VoteChoice::Yes, t0 + 1);
     }
 
-    // The emergency activates in the very second the amendment comes due.
     let due = amendment.implementation_at;
     activate(&db, &st, &founders, due);
 
@@ -732,9 +725,6 @@ fn an_amendment_enactment_in_the_activation_second_is_deferred() {
 
 #[test]
 fn an_emergency_proposal_in_the_activation_second_is_not_compressed() {
-    // Window compression keeps the strict boundary: a record admitted in the
-    // activation second is not governed by the emergency, so its window is the
-    // ordinary one.
     let (db, founders, st) = three_founder_community();
     let charter = rrn_governance::tally::effective_charter(&db, &station().public_key())
         .unwrap()

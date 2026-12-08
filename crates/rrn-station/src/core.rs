@@ -3571,9 +3571,7 @@ impl Core {
     ///
     /// The station key signs only what it can show: the exact canonical encoding
     /// of a valid genesis Charter that names this station as a founder, and, when
-    /// the operator supplies one, whose hash is the one they expect. Requiring the
-    /// canonical encoding refuses any extra map key, so the signed bytes can never
-    /// also carry a `kind` that another station-signed record type would accept.
+    /// the operator supplies one, whose hash is the one they expect.
     fn m_governance_charter_sign(
         &self,
         req: &rpc::Request,

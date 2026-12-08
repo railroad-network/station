@@ -55,8 +55,10 @@
 //! write path, and [`proposal_records`] re-applies the very same rules in replay,
 //! so a record a gossiped entry smuggled past the guards is ignored rather than
 //! believed. Both read the log through one path, so they cannot drift apart.
+//! Two guards bound admission only and are not re-applied in replay: the
+//! per-author open-proposal cap and the §3b charter freeze (ADR-0023).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use dcbor::prelude::*;
 use rrn_crypto::hash::Hash;
@@ -92,7 +94,7 @@ pub const DEFAULT_COSIGN_THRESHOLD: u32 = 3;
 
 /// Most proposals one author may hold open at once. A proposal is open while its
 /// station-attested window has not closed at the admission instant; every kind
-/// counts. Bounds what one standing member can make the community derive.
+/// counts.
 pub const MAX_OPEN_PROPOSALS_PER_AUTHOR: usize = 5;
 
 /// Longest a proposal title may be, in bytes.
@@ -583,7 +585,6 @@ pub fn append_proposal(
     {
         return Err(ProposalError::AlreadyProposed(proposal.proposal_id));
     }
-    // A front-door bound only: replay trusts the log (ADR-0022 §2).
     let open = open_proposals_by(log, &proposal.author, open_time, &station_pk)?;
     if open >= MAX_OPEN_PROPOSALS_PER_AUTHOR {
         return Err(ProposalError::TooManyOpenProposals {
@@ -595,14 +596,10 @@ pub fn append_proposal(
 
     // Emergency-governance gates (ADR-0023), evaluated on the proposal's admission
     // `(open_time, open_seq)`. An emergency is *active for this admission* iff a
-    // declaration's span covers it; the window then compresses (§3a) and the
-    // measure is time-bounded (§1). The constitution freeze (§3b) is inclusive at
-    // the activation instant, so it reads its own predicate.
+    // declaration's span covers it.
     let active = active_emergency_at(db, open_time, open_seq, &station_pk)
         .map_err(|e| ProposalError::Emergency(Box::new(e)))?;
 
-    // §3b — charter freeze: no CharterAmendment is admitted while an emergency holds,
-    // from the activation instant inclusive.
     if matches!(proposal.kind, ProposalKind::CharterAmendment { .. })
         && freezing_emergency_at(db, open_time, open_seq, &station_pk)
             .map_err(|e| ProposalError::Emergency(Box::new(e)))?
@@ -657,9 +654,6 @@ pub fn append_proposal(
     Ok(entry)
 }
 
-/// How many proposals `author` signed whose station-attested window is still open
-/// at `at`: `voting_ends_at >= at`, the bound [`append_cosign`] admits up to. One
-/// pass over the log; the first station-signed window per proposal counts.
 fn open_proposals_by(
     log: &AppendLog,
     author: &Address,
@@ -667,7 +661,7 @@ fn open_proposals_by(
     station: &PublicKey,
 ) -> Result<usize, ProposalError> {
     let mut authored = HashSet::new();
-    let mut closes_at = std::collections::HashMap::new();
+    let mut closes_at = HashMap::new();
     for entry in log.iter_from(1) {
         let entry = entry?;
         if let Ok(proposal) = from_canonical_bytes::<Proposal>(&entry.payload.bytes) {
@@ -1463,8 +1457,6 @@ mod tests {
         );
         file(&mut log, other, NOW + 10, NOW + 10).expect("another author is unaffected");
 
-        // The first window is still open at its own close instant, and closed
-        // one second later.
         let closes = first.voting_ends_at;
         let err = file(&mut log, author, NOW + 11, closes).unwrap_err();
         assert!(

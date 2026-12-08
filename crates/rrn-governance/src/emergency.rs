@@ -700,12 +700,10 @@ impl ActiveEmergency {
     }
 
     /// Whether the §3b charter freeze holds for a record admitted at log position
-    /// `seq` and station-admission instant `admitted_at`. The same span as
-    /// [`governs`](Self::governs) except **inclusive** at the activation instant:
-    /// while the station clock sits at or behind that instant every admission is
-    /// clamped to it, so a strict bound would leave the charter doors open for as
-    /// long as the clock lags. A write-door predicate only; compression, the
-    /// electorate pin and replay keep [`governs`](Self::governs).
+    /// `seq` and station-admission instant `admitted_at`: the span of
+    /// [`governs`](Self::governs), inclusive at the activation instant (ADR-0023
+    /// §3b, 2026-12-08 clarification). Write-door checks only; compression, the
+    /// electorate pin and replay use [`governs`](Self::governs).
     pub fn freezes(&self, admitted_at: i64, seq: u64) -> bool {
         seq > self.activation_seq
             && self.activation_instant <= admitted_at
@@ -1308,8 +1306,8 @@ pub fn active_emergency_at(
 }
 
 /// The emergency, if any, whose §3b charter freeze holds for a record admitted at
-/// station instant `admitted_at` and log position `seq` ([`ActiveEmergency::freezes`],
-/// inclusive at the activation instant). The earliest-activated one if several do.
+/// station instant `admitted_at` and log position `seq` ([`ActiveEmergency::freezes`]).
+/// The earliest-activated one if several do.
 pub fn freezing_emergency_at(
     db: &Database,
     admitted_at: i64,
@@ -1321,10 +1319,8 @@ pub fn freezing_emergency_at(
         .find(|e| e.freezes(admitted_at, seq)))
 }
 
-/// Whether *any* emergency freezes the charter (declared, unlapsed, and within its
-/// scheduled span, the activation instant included) as of station instant `now` —
-/// the community-wide predicate the charter freeze keys off (ADR-0023 §3b).
-/// Independent of any one proposal's position.
+/// Whether *any* emergency freezes the charter ([`ActiveEmergency::freezes`]) at
+/// station instant `now`, regardless of log position (ADR-0023 §3b).
 pub fn is_emergency_active_now(
     db: &Database,
     now: i64,
@@ -1860,10 +1856,51 @@ fn cosign_already_present(
     Ok(false)
 }
 
-/// Whether the distinct eligible signatures toward `decl` among records at seq
-/// `<= upto_seq` reach the declaration bar, with eligibility and the electorate
-/// size both judged at `pin` `(time, seq)` — one candidate position's own pin
-/// (ADR-0027 D1).
+/// Whether the declaration at `decl_seq`, or a self-signed co-signature toward it
+/// before `crossing_record_seq`, reached the bar at its own pin
+/// `(created_at, seq + 1)` counting signatures up to itself (ADR-0027 D1).
+#[allow(clippy::too_many_arguments)]
+fn an_earlier_candidate_crossed(
+    log: &AppendLog,
+    db: &Database,
+    founders: &[Address],
+    decl: &EmergencyDeclaration,
+    decl_hash: &Hash,
+    decl_seq: u64,
+    crossing_record_seq: u64,
+    declaration_pct: u8,
+    station: &PublicKey,
+) -> Result<bool, EmergencyError> {
+    for entry in log.iter_from(decl_seq) {
+        let entry = entry?;
+        if entry.seq >= crossing_record_seq {
+            break;
+        }
+        let candidate = entry.seq == decl_seq
+            || from_canonical_bytes::<EmergencyCosign>(&entry.payload.bytes).is_ok_and(|c| {
+                c.declaration_hash == *decl_hash
+                    && Address::from_public_key(entry.payload.signer) == c.signer
+            });
+        if candidate
+            && crosses_at_pin(
+                log,
+                db,
+                founders,
+                decl,
+                decl_hash,
+                decl_seq,
+                (entry.created_at, entry.seq + 1),
+                entry.seq,
+                declaration_pct,
+                station,
+            )?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn crosses_at_pin(
     log: &AppendLog,
@@ -1905,16 +1942,9 @@ fn crosses_at_pin(
 /// `crossing_record_seq` is the seq of the record this front-door call just
 /// appended and is deciding on — the declaration (its author's signature) for
 /// [`append_declaration`], or the co-signature for [`append_cosign`]. The marker is
-/// written **only** when this record *is* the first crossing: the signatures up to
-/// it reach the bar at its own pin, and no earlier candidate (the declaration and
-/// each earlier self-signed co-signature toward it, in log order) reached the bar
-/// at *its* own pin `(created_at, seq + 1)`. Judging each position at its own pin
-/// is what lets a declaration whose electorate shrank while it gathered activate
-/// on the next co-signature that reaches the lowered bar; on the writer
-/// `created_at` is the station's own clamped admission clock (ADR-0027 D2), so the
-/// earlier verdicts are exactly the ones the front door reached then. If an
-/// earlier candidate did cross and carries no marker — a crossing record that
-/// reached the log by gossip
+/// written **only** when this record *is* the first crossing (ADR-0027 D1,
+/// 2026-12-08 clarification). If an earlier candidate crossed without a marker — a
+/// crossing record that reached the log by gossip
 /// [`append_raw`](rrn_storage::log::AppendLog::append_raw) rather than through this
 /// front door — the crossing is **markerless** and ADR-0027 D1b
 /// makes it *not activatable*: fail closed here, the same way replay does, so a
@@ -1960,10 +1990,6 @@ fn try_activate(
     let tail_seq = act_seq - 1;
     let (declaration_pct, max_renewals) = emergency_params(db)?;
 
-    // ADR-0027 D1: this record is the first crossing iff it reaches the bar at its
-    // own pin and no earlier candidate reached the bar at *its* own pin. An
-    // earlier crossing carries no marker here (a marked one returned above), so it
-    // is markerless and D1b fails closed.
     if !crosses_at_pin(
         &log,
         db,
@@ -1978,32 +2004,18 @@ fn try_activate(
     )? {
         return Ok(());
     }
-    for entry in log.iter_from(decl_seq) {
-        let entry = entry?;
-        if entry.seq >= crossing_record_seq {
-            break;
-        }
-        let candidate = entry.seq == decl_seq
-            || from_canonical_bytes::<EmergencyCosign>(&entry.payload.bytes).is_ok_and(|c| {
-                c.declaration_hash == *decl_hash
-                    && Address::from_public_key(entry.payload.signer) == c.signer
-            });
-        if candidate
-            && crosses_at_pin(
-                &log,
-                db,
-                &founders,
-                &decl,
-                decl_hash,
-                decl_seq,
-                (entry.created_at, entry.seq + 1),
-                entry.seq,
-                declaration_pct,
-                &station_pk,
-            )?
-        {
-            return Ok(());
-        }
+    if an_earlier_candidate_crossed(
+        &log,
+        db,
+        &founders,
+        &decl,
+        decl_hash,
+        decl_seq,
+        crossing_record_seq,
+        declaration_pct,
+        &station_pk,
+    )? {
+        return Ok(());
     }
 
     // ADR-0027 D2: fail closed on the TTL against the declaration's signed
