@@ -747,7 +747,7 @@ the ceremony as root interactively instead of via a service account.
 each key-holder's `rrn1…` address (they read it from their wallet app):
 
 ```sh
-station backup --out /media/<usb>/before-encrypt.rrnbak   # removable media — never the node's own disk
+station backup --out /media/<usb>/before-encrypt.rrnbak   # separate removable media — never the node's own card or disk
 station encrypt-in-place \
     --holder rrn1<alice> --holder rrn1<bob> --holder rrn1<carol> \
     --holder rrn1<dave>  --holder rrn1<erin> \
@@ -759,8 +759,11 @@ station encrypt-in-place \
 
 `encrypt-in-place` asks for a **new** station passphrase: the old one may have
 sat in `/etc/railroad/station.env` on this disk, and it still opens every
-archive made before the migration. Keep the pre-migration archive only until
-your first post-migration backup restores in a drill, then destroy it.
+archive made before the migration. Restoring a pre-migration archive brings
+back the wallet sealed under the old passphrase, and every archive made after
+that restore opens under the old passphrase again. Keep the pre-migration
+archive only until your first post-migration backup restores in a drill, then
+destroy it.
 
 Have each holder scan their QR **in person**. Their phone stores it as an
 ordinary recovery shard (it will read "a shard for `rrn1…`" — that is expected).
@@ -775,15 +778,17 @@ opens the wallet and every backup, so it must never sit on the unencrypted
 disk. Store it once, inside the volume, while the volume is unlocked:
 
 ```sh
-( umask 077; systemd-ask-password "Station passphrase:" > <state-dir>/station.passphrase )
+sudo -u railroad sh -c 'umask 077; systemd-ask-password "Station passphrase:" > <state-dir>/station.passphrase'
 ```
 
 In the systemd unit, replace the `EnvironmentFile=…` line with
 `Environment=RRN_PASSPHRASE_FILE=<state-dir>/station.passphrase`, and remove the
-old file if it exists: `sudo shred -u /etc/railroad/station.env`. `station run`
-refuses a passphrase file outside the mounted volume, and `station backup`
-refuses to write onto the node's own disk. You can also leave the variable
-unset and type the passphrase after each unlock.
+old file if it exists: `sudo shred -u /etc/railroad/station.env`. The file
+must belong to the `railroad` user, which is why the command above runs as
+that user. `station run` refuses a passphrase file outside the mounted volume,
+and `station backup` refuses a destination on the boot directory's filesystem
+or the root filesystem. You can also leave the variable unset and type the
+passphrase after each unlock.
 
 **Every boot from now on — the unlock ceremony.** After any power loss the
 station will not start until K holders help:
@@ -837,8 +842,10 @@ no longer opens anything.
 > (ledger, wallet, pairings), but not the boot-dir `config.toml` (peers, listen
 > address, tuning). Keep a copy of `config.toml` with your backups, or expect to
 > re-enter that configuration when you restore onto fresh hardware. `station
-> backup` refuses an `--out` path on the node's own disk (the boot dir's
-> filesystem or `/`): write archives to removable or off-node media.
+> backup` refuses an `--out` path on the boot directory's filesystem or the
+> root filesystem. It does not detect another partition of the same card or
+> disk (for example the FAT `/boot/firmware` partition), so write archives to
+> separate removable or off-node media.
 
 **If the station is seized anyway** — the recovery drill. Practice it before you
 need it:

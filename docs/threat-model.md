@@ -4535,10 +4535,19 @@ the boot-dir descriptor.
   station passphrase, which opens the wallet and every archive, comes from an
   owner-only file inside the mounted volume or is typed after unlock; a file
   elsewhere is refused, `encrypt-in-place` re-encrypts the wallet under a new
-  passphrase, and `station backup` refuses the node's unencrypted disk
-  (RRN-A-032). *Residual:* `RRN_PASSPHRASE` is still accepted (with a
-  warning), and the pre-migration wallet or a passphrase file once kept on the
-  root can survive on wear-levelled flash. Secure
+  passphrase, and `station backup` refuses the boot directory's filesystem and
+  the root filesystem (RRN-A-032). An `encrypt-in-place` interrupted before its
+  config switch is refused with the instruction to keep the plaintext station
+  and tear the container down; the migration flushes the container and the
+  config switch to disk before it erases anything. *Residual:* `RRN_PASSPHRASE`
+  is still accepted (with a warning), and the pre-migration wallet or a
+  passphrase file once kept on the root can survive on wear-levelled flash.
+  The backup check compares filesystems, not physical media: another partition
+  of the same card or disk, or a btrfs subvolume, is not detected, so the
+  operator must use separate media. Restoring a pre-migration archive with the
+  old passphrase brings back a wallet sealed under it, and later archives open
+  under the old passphrase again; the runbook's step to destroy pre-migration
+  archives is the mitigation. Secure
   erase of the old plaintext media is unreliable on wear-levelled flash/SD —
   destroy the card.
 

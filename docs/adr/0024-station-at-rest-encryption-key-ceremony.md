@@ -447,8 +447,8 @@ leftover check did not name (**RRN-A-049**). Under this profile:
   volume. `RRN_PASSPHRASE` is still accepted, as before, with a warning.
 - **`encrypt-in-place` re-encrypts the wallet under a new passphrase** inside
   the container. It refuses an empty passphrase or one equal to the old one.
-- **`station backup` refuses the node's unencrypted disk**: an output path on
-  the boot dir's filesystem or on `/`.
+- **`station backup` refuses the boot directory's filesystem and the root
+  filesystem**: an output path on either is refused, and so is one with `..`.
 - **SQLite temporary storage is in memory** on every connection, so a sort or
   `VACUUM` never spills ledger pages into a temp file outside the volume.
 - **The leftover check names every plaintext artifact** a crash can strand on
@@ -460,6 +460,13 @@ leftover check did not name (**RRN-A-049**). Under this profile:
 - **A container without its config fails closed.** A `state.img` or
   `vmk.descriptor` beside a missing or plaintext `config.toml` refuses `run`,
   `init` and `status`, and no default config is written over the evidence.
+  When the plaintext wallet and ledger are still beside it, the migration was
+  interrupted before its config switch: the refusal says to keep the
+  plaintext station and how to tear the container down, since that
+  container's key shares were never handed out.
+- **The migration is durable before it erases.** It flushes the mounted
+  volume and the container, writes the config switch atomically and fsyncs
+  it, and only then erases the plaintext originals.
 - Provisioning makes the throwaway keyslot passphrase in an owner-only `/dev/shm`
   dir, refuses with no fallback when `/dev/shm` is missing, and creates the
   container 0600 and the mounted state dir 0700.
@@ -467,6 +474,17 @@ leftover check did not name (**RRN-A-049**). Under this profile:
 *Residual:* the pre-migration wallet and any passphrase file once kept on the
 root can survive on wear-levelled flash after secure erase. Only a fresh medium
 removes them, which the runbook's "destroy the old media" step already says.
+
+*Residual:* the backup check compares filesystems, not physical media. Another
+partition of the same SD card or disk (for example a FAT `/boot/firmware`), or
+a btrfs subvolume, which reports a device number of its own, is not detected.
+The operator must write archives to separate media.
+
+*Residual:* restoring a pre-migration archive under the encrypted profile with
+the old passphrase brings back a wallet sealed under that passphrase, and every
+archive made afterwards opens under the old passphrase again. The mitigation is
+the runbook's step to destroy the pre-migration archives once a post-migration
+backup restores in a drill.
 
 ## Alternatives Considered
 
