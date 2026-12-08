@@ -606,7 +606,9 @@ authenticity of vouches (a forged vouch is a fake social relationship).
     24-byte nonce are generated per save.
   - *File permissions:* the wallet is written `0o600` (owner-only) on Unix, via
     an atomic write-to-temp-then-rename so a crash never leaves a truncated or
-    world-readable file at the real path.
+    world-readable file at the real path. The temp file is created `0o600` with
+    `create_new` after a stale one is removed, so there is no window in which it
+    has a wider mode (RRN-A-046). The recovery package is written the same way.
   - *Memory / debug:* `WalletContents` is `Zeroize + ZeroizeOnDrop` (the secret
     key is wiped on drop); the derived AEAD key and the decrypted plaintext
     buffer are explicitly zeroized after use; `WalletContents`' `Debug` redacts
@@ -1867,7 +1869,10 @@ core, a panic restarts the station (see the denial-of-service entry below).
   configured peer and feeds the station log entries.
 - *Mitigation:* the Unix socket is the authorization boundary — it is created
   with owner-only (`0o600`) permissions, so only the user who launched the
-  daemon can call it; there is no in-band CLI auth, by design. For the peer
+  daemon can call it; there is no in-band CLI auth, by design. The socket is
+  bound inside a data dir that `Station::open` narrows to `0o700` first, under
+  the daemon's `077` umask, so no other user can reach it between `bind` and
+  `chmod` (RRN-A-046). For the peer
   surface, the station role is the boundary (ADR-0020 §7 Clarification): the
   community's **writer never pulls** — it does not run the gossip client and
   refuses to start with a peer list — so a machine impersonating a peer has
@@ -4517,7 +4522,23 @@ the boot-dir descriptor.
   written **inside the container**, never the plaintext root: `station backup`
   snapshots via `VACUUM INTO` a temporary directory under the mounted state dir
   (tmpfs was considered and rejected — RAM-capped, with a silent `/tmp`
-  fallback), and the migration snapshots straight into the container. Secure
+  fallback), and the migration snapshots straight into the container. SQLite
+  temporary storage is in memory on every connection (`temp_store = MEMORY`),
+  so sorts and `VACUUM` never spill pages to a temp file (RRN-A-049).
+  `Station::open` refuses to serve while the boot dir holds any plaintext
+  leftover: the wallet and its save temp, the ledger and its WAL, SHM and
+  journal sidecars, the paired list and its save temp, both recovery packages,
+  the Reticulum and marketplace-index dirs, an interrupted restore's marker, or
+  a stranded backup-snapshot or restore-staging entry; the migration erases the
+  same list. A `state.img` or `vmk.descriptor` beside a missing or plaintext
+  config refuses to start rather than fall back to the plaintext profile. The
+  station passphrase, which opens the wallet and every archive, comes from an
+  owner-only file inside the mounted volume or is typed after unlock; a file
+  elsewhere is refused, `encrypt-in-place` re-encrypts the wallet under a new
+  passphrase, and `station backup` refuses the node's unencrypted disk
+  (RRN-A-032). *Residual:* `RRN_PASSPHRASE` is still accepted (with a
+  warning), and the pre-migration wallet or a passphrase file once kept on the
+  root can survive on wear-levelled flash. Secure
   erase of the old plaintext media is unreliable on wear-levelled flash/SD —
   destroy the card.
 

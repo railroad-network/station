@@ -222,8 +222,10 @@ stopped. That's the whole job: keep this process running.
 `station run` checks the whole ledger's hash chain at every start and refuses
 to serve one that does not verify.
 
-**Handling the passphrase in scripts.** `station run` also accepts the
-passphrase from the `RRN_PASSPHRASE` environment variable. Never write the
+**Handling the passphrase in scripts.** `station run` also reads the
+passphrase from a file named by `RRN_PASSPHRASE_FILE` (it must be mode 0600;
+one trailing newline is ignored), or from the `RRN_PASSPHRASE` environment
+variable. Never write the
 passphrase literally on a command line or in a script — it ends up in shell
 history and process listings. If you automate startup, fetch it from the OS
 secret store at the moment of use, e.g. on macOS:
@@ -236,7 +238,8 @@ security add-generic-password -a "$USER" -s rrn-station-passphrase -w
 RRN_PASSPHRASE=$(security find-generic-password -s rrn-station-passphrase -w) station run
 ```
 
-**Surviving reboots (Linux/Pi).** A minimal systemd service:
+**Surviving reboots (Linux/Pi), plaintext profile.** A minimal systemd
+service:
 
 ```ini
 # /etc/systemd/system/rrn-station.service
@@ -262,7 +265,8 @@ sudo systemctl enable --now rrn-station
 The `EnvironmentFile` holds the passphrase on disk readable by root only —
 an accepted pilot-grade trade-off so the station comes back by itself after a
 power cut. If that's not acceptable to your community, skip the service and
-start it by hand after each reboot.
+start it by hand after each reboot. Under the encrypted profile (§4.4) the
+passphrase must not live on this disk — see there.
 
 `Restart=on-failure` also matters while the station is up: if the station hits
 an internal error it stops on purpose (exit status 70) instead of carrying on
@@ -743,7 +747,7 @@ the ceremony as root interactively instead of via a service account.
 each key-holder's `rrn1…` address (they read it from their wallet app):
 
 ```sh
-station backup --out ~/before-encrypt.rrnbak        # keep this somewhere safe
+station backup --out /media/<usb>/before-encrypt.rrnbak   # removable media — never the node's own disk
 station encrypt-in-place \
     --holder rrn1<alice> --holder rrn1<bob> --holder rrn1<carol> \
     --holder rrn1<dave>  --holder rrn1<erin> \
@@ -753,6 +757,11 @@ station encrypt-in-place \
 #     wallet. The volume is left unlocked so you can `station run` right away.
 ```
 
+`encrypt-in-place` asks for a **new** station passphrase: the old one may have
+sat in `/etc/railroad/station.env` on this disk, and it still opens every
+archive made before the migration. Keep the pre-migration archive only until
+your first post-migration backup restores in a drill, then destroy it.
+
 Have each holder scan their QR **in person**. Their phone stores it as an
 ordinary recovery shard (it will read "a shard for `rrn1…`" — that is expected).
 
@@ -760,6 +769,21 @@ ordinary recovery shard (it will read "a shard for `rrn1…`" — that is expect
 plaintext files it moved, but secure erase is **unreliable on SD cards and other
 wear-levelled flash** — the old blocks may survive remapping. For a real threat
 model, physically destroy the card the station ran on before the migration.
+
+**Where the passphrase lives.** Under this profile the station passphrase
+opens the wallet and every backup, so it must never sit on the unencrypted
+disk. Store it once, inside the volume, while the volume is unlocked:
+
+```sh
+( umask 077; systemd-ask-password "Station passphrase:" > <state-dir>/station.passphrase )
+```
+
+In the systemd unit, replace the `EnvironmentFile=…` line with
+`Environment=RRN_PASSPHRASE_FILE=<state-dir>/station.passphrase`, and remove the
+old file if it exists: `sudo shred -u /etc/railroad/station.env`. `station run`
+refuses a passphrase file outside the mounted volume, and `station backup`
+refuses to write onto the node's own disk. You can also leave the variable
+unset and type the passphrase after each unlock.
 
 **Every boot from now on — the unlock ceremony.** After any power loss the
 station will not start until K holders help:
@@ -797,8 +821,8 @@ key onto a **new** container — `encrypt-in-place` refuses to run on a station 
 is already encrypted, so the rotation is a fresh migration:
 
 ```sh
-station unlock && station backup --out rotate.rrnbak   # while still unlocked
-station restore rotate.rrnbak --data-dir /path/to/fresh # a fresh, plaintext dir
+station unlock && station backup --out /media/<usb>/rotate.rrnbak   # while still unlocked
+station restore /media/<usb>/rotate.rrnbak --data-dir /path/to/fresh # a fresh, plaintext dir
 station --data-dir /path/to/fresh encrypt-in-place \
     --holder … --holder … --threshold 3               # new holders, new VMK
 cp <old-boot-dir>/config.toml /path/to/fresh/          # backups omit the boot config
@@ -812,7 +836,9 @@ no longer opens anything.
 > **Backups under the encrypted profile** cover everything *inside* the container
 > (ledger, wallet, pairings), but not the boot-dir `config.toml` (peers, listen
 > address, tuning). Keep a copy of `config.toml` with your backups, or expect to
-> re-enter that configuration when you restore onto fresh hardware.
+> re-enter that configuration when you restore onto fresh hardware. `station
+> backup` refuses an `--out` path on the node's own disk (the boot dir's
+> filesystem or `/`): write archives to removable or off-node media.
 
 **If the station is seized anyway** — the recovery drill. Practice it before you
 need it:
@@ -845,7 +871,9 @@ durability across a remount are exercised by the `at-rest-dmcrypt` test lane.
 > reboot until someone runs `station unlock`. That is expected — unlock is a
 > deliberate human step. Use `Restart=on-failure` (as the sample unit in §3 does)
 > and start the service *after* the ceremony, or leave it enabled and simply expect
-> the restart backoff until K holders have gathered.
+> the restart backoff until K holders have gathered. With
+> `RRN_PASSPHRASE_FILE` pointing inside the volume, the unit also fails until
+> unlock because the passphrase file is not there yet — also expected.
 
 ---
 
