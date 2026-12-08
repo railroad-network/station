@@ -61,7 +61,7 @@ use std::collections::HashSet;
 use dcbor::prelude::*;
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{Keypair, PublicKey};
-use rrn_crypto::serialize::to_canonical_bytes;
+use rrn_crypto::serialize::{from_canonical_bytes, to_canonical_bytes};
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_reputation::model::BAND_MEMBER_MIN;
@@ -73,7 +73,7 @@ use rrn_storage::log::{AppendLog, LogEntry};
 use crate::charter::{founder_charter, Charter, CharterError, VotingMechanism};
 use crate::derive::GovernanceState;
 use crate::emergency::{active_emergency_at, EmergencyError, EMERGENCY_UNDECLARED_MEASURE_GRACE};
-use crate::window::{build_window, window_for};
+use crate::window::{build_window, window_for, ProposalWindow};
 
 /// Discriminant carried in the `kind` field of a [`Proposal`]'s canonical CBOR,
 /// so log replay can tell a proposal apart from other records.
@@ -87,6 +87,11 @@ pub(crate) const COSIGN_KIND: &str = "rrn.gov.proposal_cosign";
 /// for voting. The task's default of three; the Charter carries no field to
 /// override it in Phase 1, so making it Charter-configurable is Phase 2.
 pub const DEFAULT_COSIGN_THRESHOLD: u32 = 3;
+
+/// Most proposals one author may hold open at once. A proposal is open while its
+/// station-attested window has not closed at the admission instant; every kind
+/// counts. Bounds what one standing member can make the community derive.
+pub const MAX_OPEN_PROPOSALS_PER_AUTHOR: usize = 5;
 
 /// Longest a proposal title may be, in bytes.
 pub const MAX_TITLE_BYTES: usize = 200;
@@ -576,6 +581,15 @@ pub fn append_proposal(
     {
         return Err(ProposalError::AlreadyProposed(proposal.proposal_id));
     }
+    // A front-door bound only: replay trusts the log (ADR-0022 §2).
+    let open = open_proposals_by(log, &proposal.author, open_time, &station_pk)?;
+    if open >= MAX_OPEN_PROPOSALS_PER_AUTHOR {
+        return Err(ProposalError::TooManyOpenProposals {
+            author: proposal.author,
+            open,
+            max: MAX_OPEN_PROPOSALS_PER_AUTHOR,
+        });
+    }
 
     // Emergency-governance gates (ADR-0023), evaluated on the proposal's admission
     // `(open_time, open_seq)`. An emergency is *active for this admission* iff a
@@ -633,6 +647,39 @@ pub fn append_proposal(
     );
     log.append(window, now)?;
     Ok(entry)
+}
+
+/// How many proposals `author` signed whose station-attested window is still open
+/// at `at`: `voting_ends_at >= at`, the bound [`append_cosign`] admits up to. One
+/// pass over the log; the first station-signed window per proposal counts.
+fn open_proposals_by(
+    log: &AppendLog,
+    author: &Address,
+    at: i64,
+    station: &PublicKey,
+) -> Result<usize, ProposalError> {
+    let mut authored = HashSet::new();
+    let mut closes_at = std::collections::HashMap::new();
+    for entry in log.iter_from(1) {
+        let entry = entry?;
+        if let Ok(proposal) = from_canonical_bytes::<Proposal>(&entry.payload.bytes) {
+            if proposal.author == *author
+                && Address::from_public_key(entry.payload.signer) == *author
+            {
+                authored.insert(proposal.proposal_id);
+            }
+        } else if let Ok(window) = from_canonical_bytes::<ProposalWindow>(&entry.payload.bytes) {
+            if entry.payload.signer == *station {
+                closes_at
+                    .entry(window.proposal_id)
+                    .or_insert(window.voting_ends_at);
+            }
+        }
+    }
+    Ok(authored
+        .iter()
+        .filter(|id| closes_at.get(*id).is_some_and(|ends| *ends >= at))
+        .count())
 }
 
 /// Records a member's endorsement of a proposal: appends the co-signer's signed
@@ -768,6 +815,18 @@ pub enum ProposalError {
     /// A proposal with this id is already on the log.
     #[error("proposal {0} is already on the log")]
     AlreadyProposed(ProposalId),
+    /// The author already holds [`MAX_OPEN_PROPOSALS_PER_AUTHOR`] open proposals.
+    #[error(
+        "author {author} already has {open} open proposals, the most one author may hold is {max}"
+    )]
+    TooManyOpenProposals {
+        /// The author.
+        author: Address,
+        /// Their proposals whose window is still open.
+        open: usize,
+        /// The limit.
+        max: usize,
+    },
     /// A CharterAmendment was raised while an emergency is active — the
     /// constitution is frozen for the emergency's life (ADR-0023 §3b).
     #[error("the charter is frozen while an emergency is active; amendments are refused")]
@@ -1369,6 +1428,43 @@ mod tests {
         .unwrap();
         let err = propose(&mut log, SignedPayload::sign(proposal, &author), &db, NOW).unwrap_err();
         assert!(matches!(err, ProposalError::AlreadyProposed(_)));
+    }
+
+    #[test]
+    fn a_sixth_open_proposal_by_one_author_is_refused() {
+        let db = fresh_db();
+        let members = establish_members(&db, &test_station(), 2, NOW);
+        let (author, other) = (&members[0], &members[1]);
+        let mut log = AppendLog::new(&db);
+        let file = |log: &mut AppendLog, who: &Keypair, created_at: i64, at: i64| {
+            let p = statute(who, created_at);
+            propose(log, SignedPayload::sign(p, who), &db, at)
+        };
+
+        let first = statute(author, NOW);
+        for i in 0..MAX_OPEN_PROPOSALS_PER_AUTHOR as i64 {
+            file(&mut log, author, NOW + i, NOW + i).unwrap();
+        }
+        let err = file(&mut log, author, NOW + 10, NOW + 10).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProposalError::TooManyOpenProposals { author: a, open: 5, max: 5 } if a == addr(author)
+            ),
+            "{err:?}"
+        );
+        file(&mut log, other, NOW + 10, NOW + 10).expect("another author is unaffected");
+
+        // The first window is still open at its own close instant, and closed
+        // one second later.
+        let closes = first.voting_ends_at;
+        let err = file(&mut log, author, NOW + 11, closes).unwrap_err();
+        assert!(
+            matches!(err, ProposalError::TooManyOpenProposals { open: 5, .. }),
+            "{err:?}"
+        );
+        file(&mut log, author, NOW + 12, closes + 1)
+            .expect("admits once the earliest window closes");
     }
 
     #[test]
