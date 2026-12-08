@@ -434,25 +434,13 @@ mod linux {
             );
         }
         if container.exists() || state_dir.exists() {
-            let still_mounted = volume::state_dir_is_live_mount(&state_dir).unwrap_or(false);
-            let hint = if still_mounted {
-                format!(
-                    " — the volume still appears mounted (a previous migration was interrupted); \
-                     unmount and tear it down first: `sudo umount {sd}`, `sudo cryptsetup close {m}`, \
-                     `sudo losetup -d $(losetup -j {c} | cut -d: -f1)`, then remove {c} and {sd}",
-                    sd = state_dir.display(),
-                    m = enc.mapping_name(),
-                    c = container.display(),
-                )
-            } else {
-                String::new()
-            };
             bail!(
-                "an encrypted container ({}) or state dir ({}) already exists; refusing to \
-                 overwrite{}",
+                "an encrypted container ({}) or state dir ({}) already exists: a previous \
+                 `encrypt-in-place` was interrupted, and the plaintext station here is intact — \
+                 keep it. {}",
                 container.display(),
                 state_dir.display(),
-                hint
+                crate::storage::layout::interrupted_migration_teardown(&boot)
             );
         }
 
@@ -773,6 +761,27 @@ mod tests {
             "{}",
             refusal()
         );
+    }
+
+    /// After a reboot the half-built container is no longer mounted, and the
+    /// retry must still say the plaintext station is intact and how to clear it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rerun_after_an_interrupted_migration_names_the_teardown() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::station::Station::init(dir.path(), "old-pass").unwrap();
+        std::fs::write(dir.path().join("state.img"), b"").unwrap();
+        std::fs::create_dir(dir.path().join(STATE_DIR_NAME)).unwrap();
+
+        let holders = vec!["rrn1unused".to_string(); 3];
+        let err = encrypt_in_place(dir.path(), "old-pass", "new-pass", &holders, 2)
+            .err()
+            .expect("a rerun over a half-built container is refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("was interrupted"), "{msg}");
+        assert!(msg.contains("plaintext station here is intact"), "{msg}");
+        assert!(msg.contains("cryptsetup close rrnstate-"), "{msg}");
+        assert!(msg.contains("rerun `station encrypt-in-place`"), "{msg}");
     }
 
     #[test]

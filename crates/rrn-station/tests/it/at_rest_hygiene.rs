@@ -76,3 +76,35 @@ async fn encrypted_artifacts_without_the_profile_fail_closed() {
         refused(Station::open(params(dir.path())).await.err().unwrap());
     }
 }
+
+/// `encrypt-in-place` died after provisioning but before it switched the
+/// config: the plaintext station is the only copy whose key still exists, so
+/// the refusal must say so and must not send the operator to an encrypted
+/// config, under which the leftover check would ask them to shred it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_migration_keeps_the_plaintext_station() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    write_config(dir.path());
+    std::fs::write(dir.path().join("state.img"), b"").unwrap();
+    std::fs::create_dir(dir.path().join("state")).unwrap();
+
+    let check = |err: anyhow::Error| {
+        let msg = format!("{err:#}");
+        assert!(msg.contains("was interrupted"), "{msg}");
+        assert!(
+            msg.contains("are intact and are the only usable copy"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("do not install an encrypted-profile config.toml"),
+            "{msg}"
+        );
+        assert!(!msg.contains("put back the boot-dir config.toml"), "{msg}");
+        assert!(msg.contains("rerun `station encrypt-in-place`"), "{msg}");
+    };
+    check(Station::open(params(dir.path())).await.err().unwrap());
+    check(admin::status(dir.path()).err().unwrap());
+    assert!(dir.path().join("wallet.rrnwallet").exists());
+    assert!(dir.path().join("station.db").exists());
+}

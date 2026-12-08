@@ -243,18 +243,58 @@ pub fn encrypted_artifacts_without_profile(
 }
 
 /// Fails when [`encrypted_artifacts_without_profile`] finds an artifact.
+///
+/// With the plaintext wallet and ledger still in `boot_dir`, the artifact is
+/// left by an `encrypt-in-place` that died before it switched `config.toml`:
+/// the plaintext station is the only copy whose key still exists, so the
+/// refusal says to keep it and tear the container down. Without them, the
+/// encrypted config was lost and has to be put back.
 pub fn refuse_encrypted_artifacts_without_profile(
     boot_dir: &Path,
     config: &StationConfig,
 ) -> Result<()> {
-    if let Some(path) = encrypted_artifacts_without_profile(boot_dir, config) {
+    let Some(path) = encrypted_artifacts_without_profile(boot_dir, config) else {
+        return Ok(());
+    };
+    if boot_dir.join(WALLET_FILE).exists() && boot_dir.join(DB_FILE).exists() {
         bail!(
-            "{} exists but config.toml does not select the encrypted profile — put back the \
-             boot-dir config.toml before starting; refusing to fall back to the plaintext profile",
-            path.display()
+            "{} exists beside a plaintext station: `station encrypt-in-place` was interrupted \
+             before it switched config.toml to the encrypted profile. The plaintext wallet and \
+             ledger in {} are intact and are the only usable copy — keep them, and do not \
+             install an encrypted-profile config.toml. {}",
+            path.display(),
+            boot_dir.display(),
+            interrupted_migration_teardown(boot_dir)
         );
     }
-    Ok(())
+    bail!(
+        "{} exists but config.toml does not select the encrypted profile — put back the \
+         boot-dir config.toml before starting; refusing to fall back to the plaintext profile",
+        path.display()
+    );
+}
+
+/// How to remove what an interrupted `encrypt-in-place` built in `boot_dir`
+/// (the container, its mapping and loop device, the descriptor and the mount
+/// point) so the plaintext station runs again. The container's key shares were
+/// never handed out, so nothing in it can be recovered.
+pub(crate) fn interrupted_migration_teardown(boot_dir: &Path) -> String {
+    let layout = Layout::encrypted(
+        boot_dir,
+        boot_dir.join(STATE_DIR_NAME),
+        boot_dir.join(CONTAINER_FILE),
+    );
+    format!(
+        "The half-built container cannot be opened again (its key shares were never shown). \
+         Tear it down as root: `umount {sd}` (if mounted), `cryptsetup close {m}` (if open), \
+         `losetup -d $(losetup -j {c} | cut -d: -f1)` (if attached), then \
+         `rm -f {c} {d}` and `rmdir {sd}`. The station then runs on the plaintext profile; \
+         rerun `station encrypt-in-place` to migrate.",
+        sd = layout.state_dir().display(),
+        m = layout.mapping_name(),
+        c = layout.container_path().display(),
+        d = layout.vmk_descriptor_path().display(),
+    )
 }
 
 #[cfg(test)]
