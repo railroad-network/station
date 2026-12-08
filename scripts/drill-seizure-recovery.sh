@@ -18,7 +18,7 @@
 #       dir — while a positive-control plaintext station DOES leak the same marker
 #       (so the sweep is proven to detect plaintext at all). It also asserts the
 #       LUKS header has ZERO keyslots (no wrapped key on the device), that
-#       `station backup` refuses the node's own disk, and that the migration
+#       `station backup` refuses the boot dir's filesystem, and that the migration
 #       re-keyed the wallet (only the new passphrase opens it).
 #
 # The interactive unlock ceremony (holder QR responses) and the crash/verify_chain
@@ -164,13 +164,13 @@ drill_encrypted() {
   grep -raq "$MARKER" "$BOOT/state" || fail "marker not found inside the mounted volume"
   pass "marker present inside the decrypted volume (as expected)"
 
-  info "backup refuses the node's own disk"
+  info "backup refuses the boot directory's filesystem"
   local refusal
   if refusal="$(RRN_PASSPHRASE="$RRN_NEW_PASSPHRASE" "$STATION" --data-dir "$BOOT" \
       backup --out "$BOOT/x.rrnbak" 2>&1 >/dev/null)"; then
     fail "station backup wrote onto the unencrypted boot dir"
   fi
-  grep -q "not the node's unencrypted disk" <<<"$refusal" \
+  grep -q "the boot directory's filesystem or the root filesystem" <<<"$refusal" \
     || fail "backup onto the boot dir failed for another reason: $refusal"
   [[ ! -e "$BOOT/x.rrnbak" ]] || fail "a refused backup left a file on the boot dir"
   pass "backup onto the boot dir refused"

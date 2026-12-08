@@ -424,11 +424,22 @@ pub fn create_backup(
     Ok(out_path.to_path_buf())
 }
 
-/// Refuses a backup destination on the node's own unencrypted disk (ADR-0024):
-/// the filesystem of `boot_dir` or of `/`. Judged by the nearest existing
-/// ancestor of `out_path`'s directory, where the archive is written: a symlink
-/// at `out_path` is replaced, not followed.
+/// Refuses a backup destination on the filesystem of `boot_dir` or of `/`
+/// (ADR-0024). Judged by the nearest existing ancestor of `out_path`'s
+/// directory, where the archive is written: a symlink at `out_path` is
+/// replaced, not followed. A path with `..` is refused, because the missing
+/// directories before it would let it climb out of the filesystem it was
+/// judged by. Another partition of the same physical medium is not detected.
 pub fn check_destination_off_boot_media(boot_dir: &Path, out_path: &Path) -> Result<()> {
+    if out_path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        bail!(
+            "the backup path {} contains `..` — pass it without `..`",
+            out_path.display()
+        );
+    }
     let absolute = if out_path.is_absolute() {
         out_path.to_path_buf()
     } else {
@@ -446,8 +457,9 @@ pub fn check_destination_off_boot_media(boot_dir: &Path, out_path: &Path) -> Res
             .with_context(|| format!("compare {} with {}", existing.display(), disk.display()))?
         {
             bail!(
-                "under the encrypted profile a backup must go to removable or off-node media, \
-                 not the node's unencrypted disk ({}) — pass --out on a mounted USB stick",
+                "under the encrypted profile a backup must not go to the boot directory's \
+                 filesystem or the root filesystem ({}) — pass --out on a mounted USB stick or \
+                 other separate media",
                 out_path.display()
             );
         }
@@ -1254,10 +1266,25 @@ mod tests {
         ] {
             let err = check_destination_off_boot_media(boot.path(), &out).unwrap_err();
             assert!(
-                format!("{err:#}").contains("not the node's unencrypted disk"),
+                format!("{err:#}")
+                    .contains("the boot directory's filesystem or the root filesystem"),
                 "{err:#}"
             );
         }
+    }
+
+    /// `/dev` is a filesystem of its own, and the missing directory under it
+    /// makes every ancestor past it look absent, so judging this path by its
+    /// nearest existing ancestor would accept it and write into the boot dir.
+    #[test]
+    fn a_destination_climbing_back_with_dot_dot_is_refused() {
+        let boot = tempfile::tempdir().unwrap();
+        let boot_abs = std::fs::canonicalize(boot.path()).unwrap();
+        let out = Path::new("/dev/rrn-missing/../..")
+            .join(boot_abs.strip_prefix("/").unwrap())
+            .join("x.rrnbak");
+        let err = check_destination_off_boot_media(boot.path(), &out).unwrap_err();
+        assert!(format!("{err:#}").contains("contains `..`"), "{err:#}");
     }
 
     #[cfg(unix)]
@@ -1268,7 +1295,7 @@ mod tests {
         std::os::unix::fs::symlink("/dev/null", &out).unwrap();
         let err = check_destination_off_boot_media(boot.path(), &out).unwrap_err();
         assert!(
-            format!("{err:#}").contains("not the node's unencrypted disk"),
+            format!("{err:#}").contains("the boot directory's filesystem or the root filesystem"),
             "{err:#}"
         );
     }
