@@ -4583,10 +4583,18 @@ the boot-dir descriptor.
   owner-only file inside the mounted volume or is typed after unlock; a file
   elsewhere is refused, `encrypt-in-place` re-encrypts the wallet under a new
   passphrase, and `station backup` refuses the boot directory's filesystem and
-  the root filesystem (RRN-A-032). An `encrypt-in-place` interrupted before its
-  config switch is refused with the instruction to keep the plaintext station
-  and tear the container down; the migration flushes the container and the
-  config switch to disk before it erases anything. *Residual:* `RRN_PASSPHRASE`
+  the root filesystem (RRN-A-032). `encrypt-in-place` shows every holder share
+  and waits for the operator to confirm that each holder stored theirs before
+  it switches the config (ADR-0024's Clarification on the shares), so a crash
+  at any point leaves either the plaintext station authoritative or an
+  encrypted station whose holders hold their shares; it tears the container
+  down only while the config still selects the plaintext profile. An
+  `encrypt-in-place` interrupted before its config switch is refused with the
+  instruction to keep the plaintext station and tear the container down; the
+  migration flushes the container and the config switch to disk before it
+  erases anything. *Residual:* the confirmation is the operator's word that
+  every holder stored their share, and a holder who loses one is tolerated
+  only up to `N − K` holders. `RRN_PASSPHRASE`
   is still accepted (with a warning), and the pre-migration wallet or a
   passphrase file once kept on the root can survive on wear-levelled flash.
   The backup check compares filesystems, not physical media: another partition

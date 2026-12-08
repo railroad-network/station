@@ -52,6 +52,24 @@ pass() { printf '  \033[32mPASS\033[0m  %s\n' "$1"; }
 info() { printf '  ....  %s\n' "$1"; }
 fail() { printf '  \033[31mFAIL\033[0m  %s\n' "$1" >&2; exit 1; }
 
+# Reads `encrypt-in-place` output on stdin into $2 and answers its key-share
+# confirmation once, through the fifo $1 that is the command's stdin. Fails
+# unless the command asked.
+confirm_vmk_shares() {
+  local fifo=$1 log=$2 line addr asked=""
+  exec 3>"$fifo"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    printf '%s\n' "$line" >>"$log"
+    if [[ -z "$asked" && "$line" == "VMK address: "* ]]; then
+      addr="${line#VMK address: }"
+      printf '%s\n' "${addr: -6}" >&3
+      exec 3>&-
+      asked=1
+    fi
+  done
+  [[ -n "$asked" ]]
+}
+
 cleanup() {
   # Best-effort teardown: unmount and close any dm-crypt mapping we opened.
   if [[ -n "$MAPPING" ]]; then
@@ -150,8 +168,15 @@ drill_encrypted() {
   # Run with a RELATIVE --data-dir from a different cwd, to exercise path resolution:
   # the paths written into config.toml must be absolute, or `station run`/`unlock`
   # would re-join a relative state_dir against the boot dir and never find the mount.
-  ( cd "$WORK" && "$STATION" --data-dir boot encrypt-in-place \
-      --holder "$h1" --holder "$h2" --holder "$h3" --threshold 2 ) >/dev/null
+  # The command shows the holder shares and waits for the operator to type the
+  # last 6 characters of the VMK address before it switches config.toml.
+  local fifo="$WORK/confirm.fifo" log="$WORK/encrypt-in-place.log"
+  mkfifo "$fifo"
+  ( cd "$WORK" && exec "$STATION" --data-dir boot encrypt-in-place \
+      --holder "$h1" --holder "$h2" --holder "$h3" --threshold 2 <"$fifo" 2>&1 >/dev/null ) \
+    | confirm_vmk_shares "$fifo" "$log" \
+    || fail "encrypt-in-place failed or never asked to confirm the key shares: $(tail -n 5 "$log")"
+  pass "encrypt-in-place asked to confirm the key shares, and finished once they were"
   [[ -f "$BOOT/state.img" ]] || fail "container was not provisioned"
   [[ -f "$BOOT/vmk.descriptor" ]] || fail "VMK descriptor not written"
   grep -Eq '^\s*state_dir\s*=\s*"/' "$BOOT/config.toml" \

@@ -744,7 +744,8 @@ testable key ceremony; a community that wants a smaller privileged surface can r
 the ceremony as root interactively instead of via a service account.
 
 **Turn it on — one-way migration.** Take a backup first, then migrate. You need
-each key-holder's `rrn1…` address (they read it from their wallet app):
+each key-holder's `rrn1…` address (they read it from their wallet app), and every
+key-holder must be present, with their phone, for the whole command:
 
 ```sh
 station backup --out /media/<usb>/before-encrypt.rrnbak   # separate removable media — never the node's own card or disk
@@ -753,8 +754,11 @@ station encrypt-in-place \
     --holder rrn1<dave>  --holder rrn1<erin> \
     --threshold 3
 #   → provisions the container, moves the wallet + ledger inside, splits the
-#     Volume Master Key 3-of-5, and prints a QR per holder to scan into their
-#     wallet. The volume is left unlocked so you can `station run` right away.
+#     Volume Master Key 3-of-5, prints a QR per holder to scan into their
+#     wallet, prints the VMK address, and waits. Type the last 6 characters of
+#     the VMK address once every holder has stored their QR. Only then does the
+#     station switch to the encrypted profile. The volume is left unlocked so
+#     you can `station run` right away.
 ```
 
 `encrypt-in-place` asks for a **new** station passphrase: the old one may have
@@ -767,6 +771,13 @@ destroy it.
 
 Have each holder scan their QR **in person**. Their phone stores it as an
 ordinary recovery shard (it will read "a shard for `rrn1…`" — that is expected).
+Do not type the address characters until every holder confirms the shard is
+stored: from the switch on, those shards are the only way to unlock the station.
+If a holder is missing or a scan fails, press Ctrl-D instead. The station stays
+on the plaintext profile with its wallet and ledger unchanged, the half-built
+container is removed, and the shares already printed become useless. The same
+holds if the command is interrupted before you confirm. Rerun it when everyone
+is there.
 
 **After migrating, destroy the old media.** `encrypt-in-place` securely erases the
 plaintext files it moved, but secure erase is **unreliable on SD cards and other

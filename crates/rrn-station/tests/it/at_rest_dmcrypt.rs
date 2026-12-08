@@ -32,6 +32,7 @@ use rrn_identity::recovery::ceremony::{self, RecoveryRequest};
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
+use rrn_station::config::AtRestProfile;
 use rrn_station::recovery::{HolderShard, REQUEST_QR_PREFIX, RESPONSE_PREFIX, SHARD_QR_PREFIX};
 use rrn_station::storage::vmk::{self, Vmk};
 use rrn_station::storage::volume::{self, DmCryptVolume, MountHelper, SudoCryptsetupHelper};
@@ -764,6 +765,95 @@ fn a_killed_migration_never_selects_the_encrypted_profile_with_unconfirmed_share
         }
     }
     panic!("the migration was still being killed after 20 erase calls");
+}
+
+/// The holders get their shares while config.toml still selects the plaintext
+/// profile, and only a confirmation lets the migration switch it (ADR-0024).
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn encrypt_in_place_switches_the_config_only_after_the_shares_are_confirmed() {
+    use rrn_station::storage::admin;
+    require_dmcrypt();
+    let (_kps, holders) = holder_set(3);
+    let work = tempfile::tempdir().unwrap();
+    let boot = work.path().join("boot");
+    rrn_station::Station::init(&boot, "old-pass").unwrap();
+    let _vol = TestVolume::at(work, boot.clone());
+    let profile = || {
+        let path = boot.join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        rrn_station::config::StationConfig::parse(&text, &path)
+            .unwrap()
+            .storage
+            .at_rest
+    };
+
+    let mut seen = None;
+    admin::encrypt_in_place(&boot, "old-pass", "new-pass", &holders, 2, &mut |armed| {
+        seen = Some((
+            profile(),
+            armed.vmk_address.clone(),
+            armed.threshold,
+            armed.shards.len(),
+        ));
+        Ok(())
+    })
+    .unwrap();
+
+    let descriptor = vmk::VmkDescriptor::load_from_file(&boot.join("vmk.descriptor")).unwrap();
+    assert_eq!(
+        seen,
+        Some((
+            AtRestProfile::Plaintext,
+            descriptor.vmk_address.to_string(),
+            2,
+            3
+        )),
+        "the shares are shown before the switch"
+    );
+    assert_eq!(profile(), AtRestProfile::Encrypted);
+    let report = admin::status(&boot).unwrap();
+    assert_eq!(report.encrypted.unwrap().total, Some(3));
+}
+
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn declining_the_shares_leaves_the_plaintext_station_unchanged() {
+    use rrn_station::storage::admin;
+    require_dmcrypt();
+    let (_kps, holders) = holder_set(3);
+    let work = tempfile::tempdir().unwrap();
+    let boot = work.path().join("boot");
+    rrn_station::Station::init(&boot, "old-pass").unwrap();
+    let vol = TestVolume::at(work, boot.clone());
+
+    let err = admin::encrypt_in_place(&boot, "old-pass", "new-pass", &holders, 2, &mut |_| {
+        anyhow::bail!("a holder is missing")
+    })
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("a holder is missing"),
+        "{err:#}"
+    );
+
+    let report = admin::status(&boot).unwrap();
+    assert_eq!(report.profile, "plaintext");
+    assert!(report.encrypted.is_none(), "no custody claim");
+    rrn_identity::wallet::WalletContents::load_from_file(
+        &boot.join("wallet.rrnwallet"),
+        "old-pass",
+    )
+    .expect("the plaintext wallet opens with the old passphrase");
+    assert!(boot.join("station.db").exists());
+    let mapping = Path::new("/dev/mapper").join(&vol.mapping);
+    for gone in [
+        &vol.container,
+        &vol.state_dir,
+        &boot.join("vmk.descriptor"),
+        &mapping,
+    ] {
+        assert!(!gone.exists(), "{} must be torn down", gone.display());
+    }
 }
 
 // ---------------------------------------------------------------------------

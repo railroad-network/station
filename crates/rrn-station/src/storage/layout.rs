@@ -246,9 +246,9 @@ pub fn encrypted_artifacts_without_profile(
 ///
 /// With the plaintext wallet and ledger still in `boot_dir`, the artifact is
 /// left by an `encrypt-in-place` that died before it switched `config.toml`:
-/// the plaintext station is the only copy whose key still exists, so the
-/// refusal says to keep it and tear the container down. Without them, the
-/// encrypted config was lost and has to be put back.
+/// the plaintext station is authoritative, so the refusal says to keep it and
+/// tear the container down. Without them, the encrypted config was lost and
+/// has to be put back.
 pub fn refuse_encrypted_artifacts_without_profile(
     boot_dir: &Path,
     config: &StationConfig,
@@ -276,8 +276,9 @@ pub fn refuse_encrypted_artifacts_without_profile(
 
 /// How to remove what an interrupted `encrypt-in-place` built in `boot_dir`
 /// (the container, its mapping and loop device, the descriptor and the mount
-/// point) so the plaintext station runs again. The container's key shares were
-/// never handed out, so nothing in it can be recovered.
+/// point) so the plaintext station runs again. The config never switched to it,
+/// so it holds nothing the plaintext station lacks, and any key shares already
+/// printed for it are useless once it is removed.
 pub(crate) fn interrupted_migration_teardown(boot_dir: &Path) -> String {
     let layout = Layout::encrypted(
         boot_dir,
@@ -285,8 +286,9 @@ pub(crate) fn interrupted_migration_teardown(boot_dir: &Path) -> String {
         boot_dir.join(CONTAINER_FILE),
     );
     format!(
-        "The half-built container cannot be opened again (its key shares were never shown). \
-         Tear it down as root: `umount {sd}` (if mounted), `cryptsetup close {m}` (if open), \
+        "The half-built container holds nothing the plaintext station lacks, and any key \
+         shares already printed for it are useless once it is removed. Tear it down as root: \
+         `umount {sd}` (if mounted), `cryptsetup close {m}` (if open), \
          `losetup -d $(losetup -j {c} | cut -d: -f1)` (if attached), then \
          `rm -f {c} {d}` and `rmdir {sd}`. The station then runs on the plaintext profile; \
          rerun `station encrypt-in-place` to migrate.",
