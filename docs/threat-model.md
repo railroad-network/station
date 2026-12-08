@@ -1021,11 +1021,18 @@ transition; the derivability of all state from the log.
   `escalation_of` applies the same two rules (after the dispute's admission
   seq, signed by the named initiator), and `dispute_responses` counts a response
   only when its signer is the named responder, so a forged record on a log copy
-  can neither claim a party's escalation or words nor block theirs (regression
+  can no longer put an escalation or words in a party's name, or hold the
+  escalation slot with an entry from before the dispute (regression
   coverage: `jury.rs::an_escalation_signed_by_someone_other_than_the_named_initiator_is_ignored`,
   `jury.rs::an_escalation_entry_before_the_dispute_does_not_count`, and the
   `rrn-ledger` unit test
   `engine::tests::a_response_signed_by_someone_other_than_the_named_responder_is_ignored`).
+  *Residual:* `escalation_of` checks the signer against the named initiator but
+  not that the initiator is a party. The writer's `open_escalation` refuses a
+  non-party initiator, but on a log copy a hostile peer fed to a replica, a
+  stranger's self-signed escalation still holds the slot there, and that
+  copy's view refuses the real party's escalation (`AlreadyEscalated`).
+  `decide` ignores a non-party initiator, so the jury path still runs.
   The equivocation ballot carries the same future-dating bound. Regression coverage:
   `jury.rs::a_late_juror_cannot_backdate_a_verdict_into_their_lapsed_seat`,
   `a_raw_appended_backdated_verdict_is_inert_on_replay`,
