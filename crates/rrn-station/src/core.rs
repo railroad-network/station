@@ -2489,7 +2489,7 @@ impl Core {
         let params: rpc::ContractTerminateParams = parse_params(req)?;
         let contract_id = parse_contract_id(&params.contract_id)
             .map_err(|(code, message)| rpc::RpcError { code, message })?;
-        let now = self.clock.now();
+        let now = self.admission_instant().map_err(internal)?;
         let station = self.station_keypair();
         let station_pk = station.public_key();
         let admits = self.inquiry_admits(now);
@@ -3156,9 +3156,10 @@ impl Core {
     }
 
     /// Before a provider's termination is appended, charges every period of its
-    /// contract due at `now`, so a period the termination finds uncharged is one
-    /// the buyer's debt floor refused, not one the sweep had yet to reach (ADR-0010
-    /// Clarification (2026-12-07)).
+    /// contract due at `now`, the termination's
+    /// [admission instant](Self::admission_instant), so a period the termination
+    /// finds uncharged is one the buyer's debt floor refused, not one the sweep
+    /// had yet to reach (ADR-0010 Clarification (2026-12-07)).
     fn charge_before_provider_termination(
         &self,
         records: &ContractRecords,
@@ -3227,6 +3228,16 @@ impl Core {
             .context("could not append a contract charge")?;
         floor.record(&charge);
         Ok(true)
+    }
+
+    /// The `created_at` the log will stamp an entry appended now: the clock
+    /// reading, raised to the tail's if the clock stepped backward (ADR-0022 §6).
+    /// A termination door charges and admits at this instant, so a period that
+    /// reads as due at the termination's admission was due when the door charged.
+    fn admission_instant(&self) -> anyhow::Result<i64> {
+        let now = self.clock.now();
+        let tail = AppendLog::new(&self.db).tail()?;
+        Ok(tail.map_or(now, |tail| now.max(tail.created_at)))
     }
 
     fn tail_seq(&self) -> u64 {
@@ -6953,7 +6964,9 @@ impl Core {
             )
         })?;
 
-        let now = self.clock.now();
+        let now = self
+            .admission_instant()
+            .map_err(|e| (rpc::INTERNAL_ERROR, format!("{e:#}")))?;
         let station_pk = self.wallet.address.public_key();
         let contract_id = signed.payload.contract_id;
         let admits = self.inquiry_admits(now);
@@ -13957,6 +13970,28 @@ mod tests {
     }
 
     #[test]
+    fn a_backward_clock_step_does_not_waive_a_solvent_buyers_penalty() {
+        for door in Door::ALL {
+            let mut c = DoorContract::on(test_core(), door, TerminatedBy::Provider);
+            assert_eq!(c.core.do_charge_contracts(), 1, "{door:?}: period 0");
+            c.core.clock.set(NOW + WEEK_SECS + 10);
+            enroll(&c.core, &Keypair::generate());
+            c.core.clock.set(NOW + WEEK_SECS - 10);
+            c.terminate(TerminatedBy::Provider).unwrap();
+
+            let termination_seq = c.termination_seq().unwrap();
+            let period_1_seq = c.charge_seqs().get(&1).copied();
+            assert!(
+                period_1_seq.is_some_and(|seq| seq < termination_seq),
+                "{door:?}: period 1 charged at {period_1_seq:?}, termination at {termination_seq}"
+            );
+            let detail = c.detail();
+            assert_eq!(detail["in_arrears"], false, "{door:?}");
+            assert_eq!(detail["penalty_waived"], false, "{door:?}");
+        }
+    }
+
+    #[test]
     fn a_provider_ending_at_the_door_while_the_buyer_is_at_the_floor_pays_no_penalty() {
         for door in Door::ALL {
             let mut c = DoorContract::on(test_core(), door, TerminatedBy::Provider);
@@ -14099,6 +14134,39 @@ mod tests {
 
             let (code, message) = c.terminate(TerminatedBy::Provider).unwrap_err();
             assert_eq!(code, rpc::INTERNAL_ERROR, "{door:?}: {message}");
+            assert_eq!(c.core.tail_seq(), before, "{door:?}: no termination lands");
+            assert_eq!(c.termination_seq(), None, "{door:?}");
+        }
+    }
+
+    #[test]
+    fn a_ledger_that_cannot_be_derived_blocks_a_provider_termination() {
+        for door in Door::ALL {
+            let mut c = DoorContract::period_1_just_due(test_core(), door, TerminatedBy::Provider);
+            let ghost_request = rrn_ledger::escrow::HeadroomCertificate::new(
+                Address::from_public_key(c.buyer.public_key()),
+                500,
+                rrn_ledger::escrow::RequestId(rrn_crypto::hash::Hash::of(b"ghost")),
+                NOW,
+                NOW + WEEK_SECS,
+            );
+            AppendLog::new(&c.core.db)
+                .append(
+                    rrn_crypto::signed::SignedPayload::sign(
+                        ghost_request,
+                        &c.core.station_keypair(),
+                    ),
+                    c.core.clock.now(),
+                )
+                .unwrap();
+            let before = c.core.tail_seq();
+
+            let (code, message) = c.terminate(TerminatedBy::Provider).unwrap_err();
+            assert_eq!(code, rpc::INTERNAL_ERROR, "{door:?}: {message}");
+            assert!(
+                message.contains("could not derive the ledger"),
+                "{door:?}: {message}"
+            );
             assert_eq!(c.core.tail_seq(), before, "{door:?}: no termination lands");
             assert_eq!(c.termination_seq(), None, "{door:?}");
         }

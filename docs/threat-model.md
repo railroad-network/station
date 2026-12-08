@@ -1100,7 +1100,7 @@ transition; the derivability of all state from the log.
   leave. The overdue periods are still charged once the buyer has headroom.
   Both termination doors charge the contract's due periods before they append
   a provider's termination, without the per-sweep cap and at the termination's
-  own clock reading, so what reads as arrears is a period the buyer's floor
+  admission instant, so what reads as arrears is a period the buyer's floor
   refused, never one the sweep had yet to reach. A provider cannot time a
   termination between a period boundary and the next sweep to keep the penalty
   from a buyer who could pay. A ledger that cannot be derived, or a charge the
@@ -1109,12 +1109,9 @@ transition; the derivability of all state from the log.
   when it is signed (ADR-0022). A provider who signs a termination while the
   buyer is at the floor may still owe the penalty if the buyer regains headroom
   before the termination is admitted, so a client cannot promise the waiver at
-  signing. When the station clock steps backward, the log raises the
-  termination's `created_at` to the previous entry's (ADR-0022 §6), so a
-  period that falls due between the door's clock reading and that admission
-  time can still read as arrears; a provider cannot cause the clock step, and
-  this is recorded, not fixed. A read replica reports every provider termination as
-  `penalty_waived`, because it counts none of the writer's charges; only the
+  signing. The door charges at the termination's admission instant, which the
+  log never places before its previous entry (ADR-0022 §6). A read replica
+  reports every provider termination as `penalty_waived`, because it counts none of the writer's charges; only the
   writer's view is authoritative. Contract terms are now bounded
   — at most 366 periods, each in 1..=49.99 Commons, so under the Tier-3 floor,
   and at most 24 period charges per contract per sweep (see

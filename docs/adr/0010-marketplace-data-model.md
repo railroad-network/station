@@ -402,9 +402,9 @@ choices: serve for free, or pay to leave. This section closes that residual.
    window, floor-checked against the buyer.
 4. **A provider's termination is appended only after the contract's due
    periods are charged.** Both termination doors (the operator socket and the
-   member channel) charge every period due at the clock reading they stamp the
-   termination with, without the sweep's per-pass cap, and floor-checked against
-   the buyer as the sweep checks them. Without this, a period would read as
+   member channel) charge every period due at the termination's admission
+   instant, without the sweep's per-pass cap, and floor-checked against the
+   buyer as the sweep checks them. Without this, a period would read as
    arrears from the moment it fell due until the next sweep charged it, and a
    provider could time a termination into that window to escape the penalty from
    a buyer who could pay. With it, a period the test in point 1 finds uncharged
@@ -414,15 +414,13 @@ choices: serve for free, or pay to leave. This section closes that residual.
    refuses, charge nothing. The maintainer added this point while reviewing the
    change that appends this section.
 
-Two limits remain. Arrears is judged when the termination is admitted, not when
+One limit remains. Arrears is judged when the termination is admitted, not when
 it is signed (ADR-0022): a provider who signs a termination while the buyer is
 at the floor may still owe the penalty if the buyer regains headroom before the
-termination is admitted, so a client cannot promise the waiver at signing. And
-when the station clock steps backward, the log raises an entry's `created_at`
-to its predecessor's (ADR-0022 §6), so a period that falls due between the
-clock reading the door charged at and the raised admission time can still read
-as arrears. A provider cannot cause a clock step. This limit is recorded, not
-fixed.
+termination is admitted, so a client cannot promise the waiver at signing. The
+door charges at the termination's admission instant, which the log never places
+before its previous entry (ADR-0022 §6), so a backward clock step cannot leave a
+due period uncharged at admission.
 
 The station's contract detail view reports the outcome as `penalty_waived`, a
 read-side field. No signed record, wire format, fixture, or refusal slug
