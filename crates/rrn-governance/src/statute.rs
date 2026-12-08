@@ -236,7 +236,9 @@ pub fn enacted_statutes(
         let Some(governing) = charter_in_force(&timeline, records.open_seq) else {
             continue;
         };
-        if concluded_outcome(db, &records, governing, station)? != Some(ProposalOutcome::Passed) {
+        if concluded_outcome(db, &records, governing, u64::MAX, station)?
+            != Some(ProposalOutcome::Passed)
+        {
             continue;
         }
         if matches!(proposal.kind, ProposalKind::CharterAmendment { .. })

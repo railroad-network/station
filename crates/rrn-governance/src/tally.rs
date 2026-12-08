@@ -61,7 +61,7 @@ use crate::proposal::{
     ProposalKind, ProposalRecords,
 };
 use crate::statute::ProposalImplemented;
-use crate::vote::{votes, VoteChoice, VoteError};
+use crate::vote::{votes_before, VoteChoice, VoteError};
 
 /// Whether a concluded proposal carried or fell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,7 +120,7 @@ pub fn tally(
         return Err(TallyError::UnknownProposal(*proposal_id));
     };
     let governing = charter_in_force(&timeline, records.open_seq).ok_or(TallyError::NoCharter)?;
-    count_against(db, proposal, &records, now, governing, station)
+    count_against(db, proposal, &records, now, governing, u64::MAX, station)
 }
 
 /// One Charter's span on the log: it is in force for every position after
@@ -142,7 +142,8 @@ pub struct CharterEpoch {
 /// station-signed [`ProposalImplemented`] record is read in log order, and the
 /// amendment it names folds in at that record's seq when all of these hold: the
 /// amendment is authorized and was enacted at or after its `implementation_at`;
-/// its concluded outcome under the Charter in force at its own open position is
+/// its concluded outcome under the Charter in force at its own open position,
+/// counting only the ballots logged before the enactment record, is
 /// [`Passed`](ProposalOutcome::Passed); its replacement passes
 /// [`Charter::validate`]; and the replacement chains
 /// ([`check_amendment_chains`]) onto both that Charter and the latest epoch. So
@@ -194,7 +195,9 @@ pub fn charter_timeline(
         let Some(governing) = charter_in_force(&epochs, records.open_seq).cloned() else {
             continue;
         };
-        if concluded_outcome(db, &records, &governing, station)? != Some(ProposalOutcome::Passed) {
+        if concluded_outcome(db, &records, &governing, entry.seq, station)?
+            != Some(ProposalOutcome::Passed)
+        {
             continue;
         }
         let current = &epochs[epochs.len() - 1].charter;
@@ -253,27 +256,41 @@ pub fn effective_charter_hash(
     Ok(effective_charter(db, station)?.map(|c| c.hash()))
 }
 
+/// The settled outcome of a proposal against `governing`, counting only ballots
+/// logged before position `ballots_before`.
 pub(crate) fn concluded_outcome(
     db: &Database,
     records: &ProposalRecords,
     governing: &Charter,
+    ballots_before: u64,
     station: &PublicKey,
 ) -> Result<Option<ProposalOutcome>, TallyError> {
     let Some(proposal) = records.proposal.as_ref() else {
         return Ok(None);
     };
     let closed = proposal.voting_ends_at.saturating_add(1);
-    Ok(count_against(db, proposal, records, closed, governing, station)?.outcome)
+    Ok(count_against(
+        db,
+        proposal,
+        records,
+        closed,
+        governing,
+        ballots_before,
+        station,
+    )?
+    .outcome)
 }
 
-/// Counts a proposal's ballots as of `now` against an explicit `governing`
-/// Charter, without resolving which Charter governs.
+/// Counts a proposal's ballots logged before `ballots_before`, as of `now`,
+/// against an explicit `governing` Charter, without resolving which Charter
+/// governs.
 fn count_against(
     db: &Database,
     proposal: &Proposal,
     records: &ProposalRecords,
     now: i64,
     governing: &Charter,
+    ballots_before: u64,
     station: &PublicKey,
 ) -> Result<VoteTally, TallyError> {
     let log = AppendLog::new(db);
@@ -296,7 +313,7 @@ fn count_against(
     };
 
     let (mut yes, mut no, mut abstain) = (0u32, 0u32, 0u32);
-    for choice in votes(&log, proposal_id, db, station)?.into_values() {
+    for choice in votes_before(&log, proposal_id, db, station, ballots_before)?.into_values() {
         match choice {
             VoteChoice::Yes => yes += 1,
             VoteChoice::No => no += 1,

@@ -130,6 +130,17 @@ pub fn votes(
     db: &Database,
     station: &PublicKey,
 ) -> Result<HashMap<Address, VoteChoice>, VoteError> {
+    votes_before(log, proposal_id, db, station, u64::MAX)
+}
+
+/// [`votes`] counting only ballots logged before position `before`.
+pub(crate) fn votes_before(
+    log: &AppendLog,
+    proposal_id: &ProposalId,
+    db: &Database,
+    station: &PublicKey,
+    before: u64,
+) -> Result<HashMap<Address, VoteChoice>, VoteError> {
     let records = proposal_records(log, proposal_id, db, station)?;
     if records.proposal.is_none() {
         return Ok(HashMap::new());
@@ -169,7 +180,7 @@ pub fn votes(
         // open position is never a ballot on this proposal (only reachable via
         // gossip injection). Log *position* orders the log — not the re-stamped
         // `created_at` — so this gate is replica-identical (ADR-0022).
-        if entry.seq <= open_seq {
+        if entry.seq <= open_seq || entry.seq >= before {
             continue;
         }
         // The voting-window bound is enforced on the *write* path (`append_vote`,
