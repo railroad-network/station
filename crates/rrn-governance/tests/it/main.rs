@@ -7,4 +7,5 @@
 mod cbor_fixtures;
 mod emergency_activation_ttl;
 mod emergency_governance;
+mod governance_state_equivalence;
 mod station_signer_pinning;

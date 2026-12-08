@@ -373,7 +373,11 @@ fn count_against(
 /// (`emergency_quorum_pct`, floored), so speed does not shrink the deciding body
 /// (ADR-0023 §3, "measure quorum"); an `Emergency` proposal raised with no active
 /// declaration keeps the ordinary statute quorum (its Phase-1 behaviour).
-fn thresholds(kind: &ProposalKind, charter: &Charter, under_emergency: bool) -> (u8, u8) {
+pub(crate) fn thresholds(
+    kind: &ProposalKind,
+    charter: &Charter,
+    under_emergency: bool,
+) -> (u8, u8) {
     let gs = &charter.governance_structure;
     match kind {
         ProposalKind::Statute | ProposalKind::AdministrativeRule { .. } => {

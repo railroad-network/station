@@ -261,7 +261,7 @@ impl Proposal {
 
     /// Checks the proposal's own rules — the ones that must hold no matter who
     /// signed it or when.
-    fn validate(&self) -> Result<(), ProposalError> {
+    pub(crate) fn validate(&self) -> Result<(), ProposalError> {
         if self.title.trim().is_empty() {
             return Err(ProposalError::EmptyTitle);
         }
