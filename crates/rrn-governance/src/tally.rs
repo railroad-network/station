@@ -252,7 +252,7 @@ pub enum TallyError {
 mod tests {
     use super::*;
     use crate::charter::{create_charter, AmendmentRules, CharterParams, GovernanceStructure};
-    use crate::proposal::{append_proposal, Proposal, ProposalCosign, ProposalKind};
+    use crate::proposal::{append_proposal, Proposal, ProposalCosign, ProposalKind, ProposalPhase};
     use crate::vote::{SignedVote, Vote, VoteChoice};
     use rrn_crypto::keypair::Keypair;
     use rrn_crypto::signed::SignedPayload;
@@ -963,11 +963,24 @@ mod tests {
 
     // --- Co-sign clamp at every electorate size (ADR-0039) -------------------
 
-    fn phase(db: &Database, id: &ProposalId) -> Option<crate::proposal::ProposalPhase> {
+    fn phase(db: &Database, id: &ProposalId) -> Option<ProposalPhase> {
         GovernanceState::derive(db, &test_station().public_key())
             .unwrap()
             .phase(id, NOW + 1)
             .unwrap()
+    }
+
+    fn cosign_threshold(db: &Database, id: &ProposalId) -> Option<u32> {
+        GovernanceState::derive(db, &test_station().public_key())
+            .unwrap()
+            .cosign_threshold(id)
+            .unwrap()
+    }
+
+    fn open_statute(log: &mut AppendLog, db: &Database, author: &Keypair) -> Proposal {
+        let proposal = statute(author, NOW);
+        propose(log, SignedPayload::sign(proposal.clone(), author), db, NOW).unwrap();
+        proposal
     }
 
     #[test]
@@ -996,13 +1009,13 @@ mod tests {
         append_cosign(&mut log, cosign(&members[1], &proposal, NOW), &db, NOW).unwrap();
         assert_eq!(
             phase(&db, &proposal.proposal_id),
-            Some(crate::proposal::ProposalPhase::Deliberation)
+            Some(ProposalPhase::Deliberation)
         );
 
         append_cosign(&mut log, cosign(&members[2], &proposal, NOW), &db, NOW).unwrap();
         assert_eq!(
             phase(&db, &proposal.proposal_id),
-            Some(crate::proposal::ProposalPhase::Voting)
+            Some(ProposalPhase::Voting)
         );
         append_vote(
             &mut log,
@@ -1011,6 +1024,85 @@ mod tests {
             NOW,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn four_established_members_still_need_three_cosigners() {
+        let db = fresh_db();
+        let founders: Vec<Keypair> = (0..2).map(|_| Keypair::generate()).collect();
+        publish_charter(&db, &founders);
+        let members = establish_members(&db, &test_station(), 4, NOW);
+        let mut log = AppendLog::new(&db);
+        let proposal = open_statute(&mut log, &db, &members[0]);
+        assert_eq!(cosign_threshold(&db, &proposal.proposal_id), Some(3));
+
+        for c in &members[1..3] {
+            append_cosign(&mut log, cosign(c, &proposal, NOW), &db, NOW).unwrap();
+        }
+        assert_eq!(
+            phase(&db, &proposal.proposal_id),
+            Some(ProposalPhase::Deliberation)
+        );
+        append_vote(
+            &mut log,
+            vote(&members[0], &proposal, VoteChoice::Yes, NOW),
+            &db,
+            NOW,
+        )
+        .unwrap_err();
+
+        append_cosign(&mut log, cosign(&members[3], &proposal, NOW), &db, NOW).unwrap();
+        assert_eq!(
+            phase(&db, &proposal.proposal_id),
+            Some(ProposalPhase::Voting)
+        );
+    }
+
+    #[test]
+    fn a_shrink_from_four_to_three_lowers_the_bar_only_for_new_proposals() {
+        let db = fresh_db();
+        let founders: Vec<Keypair> = (0..2).map(|_| Keypair::generate()).collect();
+        publish_charter(&db, &founders);
+        let members = establish_members(&db, &test_station(), 4, NOW);
+        let mut log = AppendLog::new(&db);
+        let before = open_statute(&mut log, &db, &members[0]);
+
+        rrn_reputation::testutil::revoke(&db, &test_station(), &addr(&members[3]), NOW);
+        let after = open_statute(&mut log, &db, &members[1]);
+
+        assert_eq!(
+            cosign_threshold(&db, &before.proposal_id),
+            Some(3),
+            "a proposal keeps the threshold pinned at its open"
+        );
+        assert_eq!(cosign_threshold(&db, &after.proposal_id), Some(2));
+
+        for c in [&members[0], &members[2]] {
+            append_cosign(&mut log, cosign(c, &after, NOW), &db, NOW).unwrap();
+        }
+        assert_eq!(phase(&db, &after.proposal_id), Some(ProposalPhase::Voting));
+    }
+
+    #[test]
+    fn a_shrink_from_three_to_two_resumes_grace_and_seats_the_founders() {
+        let db = fresh_db();
+        let founders: Vec<Keypair> = (0..2).map(|_| Keypair::generate()).collect();
+        publish_charter(&db, &founders);
+        let members = establish_members(&db, &test_station(), 3, NOW);
+        rrn_reputation::testutil::revoke(&db, &test_station(), &addr(&members[2]), NOW);
+        let mut log = AppendLog::new(&db);
+        let proposal = open_statute(&mut log, &db, &members[0]);
+
+        // min(3, |two founders ∪ two established| − 1).
+        assert_eq!(cosign_threshold(&db, &proposal.proposal_id), Some(3));
+
+        for c in [&founders[0], &founders[1], &members[1]] {
+            append_cosign(&mut log, cosign(c, &proposal, NOW), &db, NOW).unwrap();
+        }
+        assert_eq!(
+            phase(&db, &proposal.proposal_id),
+            Some(ProposalPhase::Voting)
+        );
     }
 
     // --- Errors --------------------------------------------------------------
