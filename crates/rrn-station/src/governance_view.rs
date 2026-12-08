@@ -130,8 +130,8 @@ pub struct ProposalDetail {
     /// never take effect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amendment_chains: Option<bool>,
-    /// For a charter amendment, every field the replacement changes, in a fixed
-    /// field order.
+    /// For a charter amendment, every field the replacement changes that an
+    /// amendment can change ([`charter_changes`]), in a fixed field order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub charter_changes: Vec<CharterChange>,
 }
@@ -232,13 +232,20 @@ fn charter_view_of(charter: &Charter) -> CharterView {
     }
 }
 
-/// Every field `to` changes from `from`, one entry per differing field, in a
-/// fixed order: the identity and text fields, the governance structure and the
-/// amendment rules in declaration order, then the founders and the lineage link.
+/// Fields an amendment cannot change: emergency legitimacy is judged on the
+/// founder charter's declaration bar and renewal cap (ADR-0023 Clarification
+/// 2026-09-09 (ii)), so an amendment that edits them changes nothing.
+const FOUNDER_GOVERNED: [&str; 2] = ["emergency_declaration_pct", "max_consecutive_renewals"];
+
+/// Every field `to` changes from `from` that an amendment can change, one entry
+/// per differing field, in a fixed order: the identity and text fields, the
+/// governance structure and the amendment rules in declaration order, then the
+/// founders and the lineage link.
 pub fn charter_changes(from: &Charter, to: &Charter) -> Vec<CharterChange> {
     charter_fields(from)
         .into_iter()
         .zip(charter_fields(to))
+        .filter(|((field, _), _)| !FOUNDER_GOVERNED.contains(field))
         .filter(|((_, before), (_, after))| before != after)
         .map(|((field, from), (_, to))| CharterChange {
             field: field.to_string(),
@@ -525,4 +532,34 @@ pub enum GovernanceViewError {
     /// A statutes read failed.
     #[error("statute: {0}")]
     Statute(#[from] rrn_governance::statute::StatuteError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn charter_changes_omit_the_founder_governed_emergency_bars() {
+        let from = Charter {
+            version: 1,
+            community_id: "commons".into(),
+            founding_principles: vec![],
+            rights_floor: vec![],
+            governance_structure: GovernanceStructure::default(),
+            amendment_rules: AmendmentRules::default(),
+            created_at: 0,
+            founders: vec![],
+            previous_hash: None,
+        };
+        let mut to = from.clone();
+        to.governance_structure.emergency_declaration_pct = 90;
+        to.governance_structure.max_consecutive_renewals = 0;
+        to.governance_structure.emergency_quorum_pct = 80;
+
+        let fields: Vec<String> = charter_changes(&from, &to)
+            .into_iter()
+            .map(|c| c.field)
+            .collect();
+        assert_eq!(fields, ["emergency_quorum_pct"]);
+    }
 }
