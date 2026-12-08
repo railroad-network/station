@@ -3,7 +3,7 @@
 ## Supported Versions
 
 **None.** Railroad Network is pre-audit, research-stage software. Phases 0
-through 2 are implemented and have had an internal AI-assisted security review
+through 2 are implemented and have had two internal AI-assisted security reviews
 (see [Audit status](README.md#audit-status)), but no independent professional
 audit. There are no supported releases and no release binaries; nothing here
 should be used to hold, transfer, or represent anything of real value.
@@ -38,8 +38,8 @@ the threat model states plainly what is *not* mitigated:
 
 - [`docs/security/audit-2026-10.md`](docs/security/audit-2026-10.md): the
   October 2026 internal review of everything through Phase 2 (five High
-  findings, fixes in progress), with each finding's failure scenario and a
-  dated update as each fix lands.
+  findings, all fixed; fixes for the rest in progress), with each finding's
+  failure scenario and a dated update as each fix lands.
 - [`docs/security/audit-2026-08.md`](docs/security/audit-2026-08.md): the
   August 2026 internal review, with each finding's failure scenario.
 - [`docs/security/phase-2-redteam.md`](docs/security/phase-2-redteam.md): the
