@@ -351,6 +351,6 @@ Status stays Accepted.*
   own clock on the writer (D2), with the founders and declaration percentage of the
   founder root in force at that candidate's position, the bar the front door applied.
   A shrinking electorate therefore no longer strands a declaration, whether it shrinks
-  through log evidence or through a founder-root replacement. A threshold an earlier candidate reached without a marker still fails
-  closed (D1b). Replay is unchanged and does not recompute firstness (D1a stays
-  rejected).
+  through log evidence or through a founder-root replacement. A threshold an earlier
+  candidate reached without a marker still fails closed (D1b). Replay is unchanged and
+  does not recompute firstness (D1a stays rejected).
