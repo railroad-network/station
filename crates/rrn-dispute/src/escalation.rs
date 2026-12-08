@@ -178,10 +178,13 @@ impl TryFrom<CBOR> for EscalationBallot {
     }
 }
 
-/// The open escalation on `tx_id`, if any — the **first** one appended (a dispute
-/// escalates at most once; the append gate refuses a second, and replay keeps the
-/// first regardless) — paired with its **admission time** (the log entry's
-/// `created_at`) and its **admission position** (the entry's `seq`).
+/// The open escalation on `tx_id`, if any — the **first** one admitted after the
+/// dispute and signed by its named initiator (a dispute escalates at most once; the
+/// append gate refuses a second, and replay keeps the first regardless) — paired
+/// with its **admission time** (the log entry's `created_at`) and its **admission
+/// position** (the entry's `seq`). Scans the log after `after_seq` (pass
+/// [`DisputedInfo::opened_seq`]; an escalation cannot precede the dispute it
+/// escalates).
 ///
 /// The admission time, not the initiator's signed `opened_at`, is what applicability
 /// and the sub-window key on; the admission *position* (`seq`) is what the electorate
@@ -193,17 +196,21 @@ impl TryFrom<CBOR> for EscalationBallot {
 pub fn escalation_of(
     db: &Database,
     tx_id: &TransactionId,
-    _after_seq: u64,
+    after_seq: u64,
 ) -> Result<Option<(EscalationRecord, i64, u64)>> {
     let log = AppendLog::new(db);
-    for entry in log.iter_from(1) {
+    for entry in log.iter_from(after_seq.saturating_add(1)) {
         let entry = entry?;
         let Ok(esc) = from_canonical_bytes::<EscalationRecord>(&entry.payload.bytes) else {
             continue;
         };
-        if esc.proposal_id == *tx_id {
-            return Ok(Some((esc, entry.created_at, entry.seq)));
+        if esc.proposal_id != *tx_id {
+            continue;
         }
+        if Address::from_public_key(entry.payload.signer) != esc.initiator {
+            continue;
+        }
+        return Ok(Some((esc, entry.created_at, entry.seq)));
     }
     Ok(None)
 }
