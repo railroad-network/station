@@ -636,26 +636,40 @@ pub fn store_charter_in(
 /// Deviation from the task sketch's non-optional return: a community may legally
 /// have no Charter yet (it is bootstrapping), which is an absence, not an error.
 pub fn founder_charter(db: &Database) -> Result<Option<SignedCharter>, CharterError> {
-    let log = AppendLog::new(db);
-    let mut best: Option<(u32, u64, SignedCharter)> = None;
-    for entry in log.iter_from(1) {
-        let entry = entry?;
+    let mut root = FounderRoot::default();
+    for entry in AppendLog::new(db).iter_from(1) {
+        root.observe(&entry?);
+    }
+    Ok(root.0.map(|(_, signed)| signed))
+}
+
+/// The [`founder_charter`] of a log prefix: fed entries in log order, it holds the
+/// root in force after the last entry it saw.
+#[derive(Default)]
+pub(crate) struct FounderRoot(Option<(u64, SignedCharter)>);
+
+impl FounderRoot {
+    pub(crate) fn observe(&mut self, entry: &LogEntry) {
         // Non-Charter entries (and any that no longer decode) are simply skipped.
         let Ok(signed) = from_canonical_bytes::<SignedCharter>(&entry.payload.bytes) else {
-            continue;
+            return;
         };
         if signed.verify_founders().is_err() {
-            continue;
+            return;
         }
         let version = signed.charter().version;
-        let supersedes = best
-            .as_ref()
-            .is_none_or(|(v, seq, _)| version > *v || (version == *v && entry.seq > *seq));
+        let supersedes = self.0.as_ref().is_none_or(|(seq, best)| {
+            let best = best.charter().version;
+            version > best || (version == best && entry.seq > *seq)
+        });
         if supersedes {
-            best = Some((version, entry.seq, signed));
+            self.0 = Some((entry.seq, signed));
         }
     }
-    Ok(best.map(|(_, _, signed)| signed))
+
+    pub(crate) fn charter(&self) -> Option<&Charter> {
+        self.0.as_ref().map(|(_, signed)| signed.charter())
+    }
 }
 
 /// The `charter_hash` of the [`founder_charter`], or `None` if none is published.

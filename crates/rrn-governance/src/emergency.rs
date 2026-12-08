@@ -55,7 +55,7 @@ use rrn_reputation::staking::grace_electorate_asof;
 use rrn_storage::db::Database;
 use rrn_storage::log::{AppendLog, LogEntry};
 
-use crate::charter::{founder_charter, CharterError};
+use crate::charter::{founder_charter, Charter, CharterError, FounderRoot};
 use crate::proposal::{founder_set, is_eligible_asof, ProposalError, ProposalKind};
 use crate::tally::TallyError;
 
@@ -1592,19 +1592,17 @@ fn next_admission(log: &AppendLog, now: i64) -> Result<(u64, i64), EmergencyErro
 /// these bars cannot be re-tuned mid-crisis. Falls back to the hard floors/ceiling
 /// if no Charter is published.
 fn emergency_params(db: &Database) -> Result<(u8, u32), EmergencyError> {
-    Ok(match founder_charter(db)? {
-        Some(c) => (
-            c.charter()
-                .governance_structure
-                .effective_emergency_declaration_pct(),
-            c.charter()
-                .governance_structure
-                .effective_max_consecutive_renewals(),
-        ),
-        None => (
-            EMERGENCY_DECLARATION_PCT_FLOOR,
-            MAX_CONSECUTIVE_RENEWALS_CEILING,
-        ),
+    let signed = founder_charter(db)?;
+    let root = signed.as_ref().map(|s| s.charter());
+    let max_renewals = root.map_or(MAX_CONSECUTIVE_RENEWALS_CEILING, |c| {
+        c.governance_structure.effective_max_consecutive_renewals()
+    });
+    Ok((declaration_pct_of(root), max_renewals))
+}
+
+fn declaration_pct_of(root: Option<&Charter>) -> u8 {
+    root.map_or(EMERGENCY_DECLARATION_PCT_FLOOR, |c| {
+        c.governance_structure.effective_emergency_declaration_pct()
     })
 }
 
@@ -1858,45 +1856,46 @@ fn cosign_already_present(
 
 /// Whether the declaration at `decl_seq`, or a self-signed co-signature toward it
 /// before `crossing_record_seq`, reached the bar at its own pin
-/// counting signatures up to itself (ADR-0027 D1).
-#[allow(clippy::too_many_arguments)]
+/// counting signatures up to itself (ADR-0027 D1), judged by the founders and
+/// declaration percentage of the founder root in force at that position.
 fn an_earlier_candidate_crossed(
     log: &AppendLog,
     db: &Database,
-    founders: &[Address],
     decl: &EmergencyDeclaration,
     decl_hash: &Hash,
     decl_seq: u64,
     crossing_record_seq: u64,
-    declaration_pct: u8,
     station: &PublicKey,
 ) -> Result<bool, EmergencyError> {
-    for entry in log.iter_from(decl_seq) {
+    let mut root = FounderRoot::default();
+    for entry in log.iter_from(1) {
         let entry = entry?;
         if entry.seq >= crossing_record_seq {
             break;
         }
         let candidate = entry.seq == decl_seq
-            || from_canonical_bytes::<EmergencyCosign>(&entry.payload.bytes).is_ok_and(|c| {
-                c.declaration_hash == *decl_hash
-                    && Address::from_public_key(entry.payload.signer) == c.signer
-            });
+            || (entry.seq > decl_seq
+                && from_canonical_bytes::<EmergencyCosign>(&entry.payload.bytes).is_ok_and(|c| {
+                    c.declaration_hash == *decl_hash
+                        && Address::from_public_key(entry.payload.signer) == c.signer
+                }));
         if candidate
             && crosses_at_pin(
                 log,
                 db,
-                founders,
+                root.charter().map_or(&[], |c| &c.founders),
                 decl,
                 decl_hash,
                 decl_seq,
                 (entry.created_at, entry.seq),
                 entry.seq,
-                declaration_pct,
+                declaration_pct_of(root.charter()),
                 station,
             )?
         {
             return Ok(true);
         }
+        root.observe(&entry);
     }
     Ok(false)
 }
@@ -2007,12 +2006,10 @@ fn try_activate(
     if an_earlier_candidate_crossed(
         &log,
         db,
-        &founders,
         &decl,
         decl_hash,
         decl_seq,
         crossing_record_seq,
-        declaration_pct,
         &station_pk,
     )? {
         return Ok(());
