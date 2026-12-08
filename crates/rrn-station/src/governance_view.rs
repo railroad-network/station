@@ -17,12 +17,16 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use rrn_crypto::keypair::PublicKey;
+use rrn_governance::charter::{AmendmentRules, Charter, GovernanceStructure, VotingMechanism};
 use rrn_governance::proposal::{
-    all_proposals, effective_cosign_threshold, phase, proposal_records, Proposal, ProposalId,
-    ProposalKind, ProposalPhase, DEFAULT_COSIGN_THRESHOLD,
+    all_proposals, check_amendment_chains, effective_cosign_threshold, phase, proposal_records,
+    Proposal, ProposalId, ProposalKind, ProposalPhase, DEFAULT_COSIGN_THRESHOLD,
 };
 use rrn_governance::statute::enacted_statutes;
-use rrn_governance::tally::{effective_charter, tally, ProposalOutcome, VoteTally};
+use rrn_governance::tally::{
+    charter_in_force, charter_timeline, effective_charter, tally, CharterEpoch, ProposalOutcome,
+    VoteTally,
+};
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
@@ -98,6 +102,13 @@ pub struct ProposalSummary {
     pub tally: TallyView,
     /// Whether the proposal has been enacted (in force).
     pub enacted: bool,
+    /// The hash of the Charter in force at the proposal's open position, whose
+    /// thresholds it answers to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governing_charter_hash: Option<String>,
+    /// For a charter amendment, the hash of the replacement Charter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_charter_hash: Option<String>,
 }
 
 /// One proposal in full: the summary plus its body and the addresses that have
@@ -111,6 +122,33 @@ pub struct ProposalDetail {
     pub body: String,
     /// The `rrn1…` addresses that have validly co-signed.
     pub cosigners: Vec<String>,
+    /// For a charter amendment, the replacement Charter it would put in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_charter: Option<CharterView>,
+    /// For a charter amendment, the hash of the Charter it amends: the one in
+    /// force at its open position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amends_charter_hash: Option<String>,
+    /// For a charter amendment, whether the replacement chains onto the Charter
+    /// it amends and keeps its founders and community id. One that does not can
+    /// never take effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amendment_chains: Option<bool>,
+    /// For a charter amendment, every field the replacement changes, in a fixed
+    /// field order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub charter_changes: Vec<CharterChange>,
+}
+
+/// One field a charter amendment changes, with its value before and after.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CharterChange {
+    /// The Charter field's name.
+    pub field: String,
+    /// Its value in the Charter being amended.
+    pub from: serde_json::Value,
+    /// Its value in the replacement.
+    pub to: serde_json::Value,
 }
 
 /// A proposal's counted ballots, flattened for the wire.
@@ -172,9 +210,13 @@ pub fn charter_view(
             cosign_threshold: DEFAULT_COSIGN_THRESHOLD,
         });
     };
+    Ok(charter_view_of(&charter))
+}
+
+fn charter_view_of(charter: &Charter) -> CharterView {
     let gs = &charter.governance_structure;
     let ar = &charter.amendment_rules;
-    Ok(CharterView {
+    CharterView {
         published: true,
         version: charter.version,
         charter_hash: Some(charter.hash().to_string()),
@@ -191,7 +233,89 @@ pub fn charter_view(
         charter_approval_pct: ar.charter_approval_pct,
         charter_deliberation_window_days: ar.charter_deliberation_window_days,
         cosign_threshold: DEFAULT_COSIGN_THRESHOLD,
-    })
+    }
+}
+
+/// Every field `to` changes from `from`, one entry per differing field, in a
+/// fixed order: the identity and text fields, the governance structure and the
+/// amendment rules in declaration order, then the founders and the lineage link.
+pub fn charter_changes(from: &Charter, to: &Charter) -> Vec<CharterChange> {
+    charter_fields(from)
+        .into_iter()
+        .zip(charter_fields(to))
+        .filter(|((_, before), (_, after))| before != after)
+        .map(|((field, from), (_, to))| CharterChange {
+            field: field.to_string(),
+            from,
+            to,
+        })
+        .collect()
+}
+
+fn charter_fields(c: &Charter) -> [(&'static str, serde_json::Value); 19] {
+    use serde_json::json;
+    let Charter {
+        version,
+        community_id,
+        founding_principles,
+        rights_floor,
+        governance_structure,
+        amendment_rules,
+        created_at: _,
+        founders,
+        previous_hash,
+    } = c;
+    let GovernanceStructure {
+        voting_mechanism,
+        statute_quorum_pct,
+        statute_approval_pct,
+        deliberation_window_days,
+        implementation_delay_days,
+        emergency_threshold_pct,
+        emergency_window_secs,
+        emergency_declaration_pct,
+        emergency_quorum_pct,
+        max_consecutive_renewals,
+    } = governance_structure;
+    let AmendmentRules {
+        charter_quorum_pct,
+        charter_approval_pct,
+        charter_deliberation_window_days,
+    } = amendment_rules;
+    let voting_mechanism = match voting_mechanism {
+        VotingMechanism::Direct => "direct",
+    };
+    let founders: Vec<String> = founders.iter().map(|a| a.to_string()).collect();
+    [
+        ("version", json!(version)),
+        ("community_id", json!(community_id)),
+        ("founding_principles", json!(founding_principles)),
+        ("rights_floor", json!(rights_floor)),
+        ("voting_mechanism", json!(voting_mechanism)),
+        ("statute_quorum_pct", json!(statute_quorum_pct)),
+        ("statute_approval_pct", json!(statute_approval_pct)),
+        ("deliberation_window_days", json!(deliberation_window_days)),
+        (
+            "implementation_delay_days",
+            json!(implementation_delay_days),
+        ),
+        ("emergency_threshold_pct", json!(emergency_threshold_pct)),
+        ("emergency_window_secs", json!(emergency_window_secs)),
+        (
+            "emergency_declaration_pct",
+            json!(emergency_declaration_pct),
+        ),
+        ("emergency_quorum_pct", json!(emergency_quorum_pct)),
+        ("max_consecutive_renewals", json!(max_consecutive_renewals)),
+        ("charter_quorum_pct", json!(charter_quorum_pct)),
+        ("charter_approval_pct", json!(charter_approval_pct)),
+        (
+            "charter_deliberation_window_days",
+            json!(charter_deliberation_window_days),
+        ),
+        ("founders", json!(founders)),
+        ("previous_hash", json!(previous_hash.map(|h| h.to_string()))),
+    ]
 }
 
 /// Every proposal on the log as browse rows, each with its phase and live tally,
@@ -204,9 +328,12 @@ pub fn proposals_view(
     let log = AppendLog::new(db);
     let proposals = all_proposals(&log, db, station)?;
     let enacted = enacted_ids(db, now, station)?;
+    let timeline = charter_timeline(db, station)?;
     let mut rows = Vec::with_capacity(proposals.len());
     for proposal in proposals {
-        rows.push(summarize(db, &log, &proposal, now, &enacted, station)?);
+        rows.push(summarize(
+            db, &log, &proposal, now, &enacted, &timeline, station,
+        )?);
     }
     Ok(rows)
 }
@@ -223,21 +350,36 @@ pub fn proposal_view(
     let Some(proposal) = records.proposal.clone() else {
         return Ok(None);
     };
+    let timeline = charter_timeline(db, station)?;
     let summary = summarize(
         db,
         &log,
         &proposal,
         now,
         &enacted_ids(db, now, station)?,
+        &timeline,
         station,
     )?;
     let mut cosigners: Vec<String> = records.cosigners.iter().map(|a| a.to_string()).collect();
     cosigners.sort();
-    Ok(Some(ProposalDetail {
+    let mut detail = ProposalDetail {
         summary,
         body: proposal.body.clone(),
         cosigners,
-    }))
+        new_charter: None,
+        amends_charter_hash: None,
+        amendment_chains: None,
+        charter_changes: Vec::new(),
+    };
+    if let ProposalKind::CharterAmendment { new_charter } = &proposal.kind {
+        detail.new_charter = Some(charter_view_of(new_charter));
+        if let Some(amends) = charter_in_force(&timeline, records.open_seq) {
+            detail.amends_charter_hash = Some(amends.hash().to_string());
+            detail.amendment_chains = Some(check_amendment_chains(new_charter, amends).is_ok());
+            detail.charter_changes = charter_changes(amends, new_charter);
+        }
+    }
+    Ok(Some(detail))
 }
 
 /// The statutes in force, derived from the log.
@@ -270,17 +412,17 @@ fn enacted_ids(
         .collect())
 }
 
-/// Builds a browse row for one proposal: its phase, co-signers, live tally, and
-/// whether it has been enacted.
 fn summarize(
     db: &Database,
     log: &AppendLog,
     proposal: &Proposal,
     now: i64,
     enacted: &HashSet<ProposalId>,
+    timeline: &[CharterEpoch],
     station: &PublicKey,
 ) -> Result<ProposalSummary, GovernanceViewError> {
     let records = proposal_records(log, &proposal.proposal_id, db, station)?;
+    let governing = charter_in_force(timeline, records.open_seq);
     // The publish bar clamps down during bootstrap grace (ADR-0015 § 3), so a
     // small founder set is not shown as forever un-published. The electorate is
     // pinned at the proposal's open log position.
@@ -309,6 +451,10 @@ fn summarize(
         ProposalKind::AdministrativeRule { scope } => Some(scope.clone()),
         _ => None,
     };
+    let new_charter_hash = match &proposal.kind {
+        ProposalKind::CharterAmendment { new_charter } => Some(new_charter.hash().to_string()),
+        _ => None,
+    };
     Ok(ProposalSummary {
         proposal_id: proposal.proposal_id.to_string(),
         author: proposal.author.to_string(),
@@ -323,6 +469,8 @@ fn summarize(
         cosigner_count: records.cosigner_count(),
         tally: tally_view,
         enacted,
+        governing_charter_hash: governing.map(|c| c.hash().to_string()),
+        new_charter_hash,
     })
 }
 

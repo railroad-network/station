@@ -256,3 +256,25 @@ engine (out of scope here). No credit-moving path means no ledger dependency.
 - `rrn-crypto::signed::SignedPayload` — the single-signer envelope
   `MultiSignedPayload` extends.
 - Threat model — `rrn-governance` § (to be populated at the governance exit criterion).
+
+## Clarifications
+
+*Clarifications record a narrower reading of the decision above; they do not
+change it. Status stays Accepted.*
+
+- **2026-12-08 — replacement charters are validated, chain onto the charter in
+  force, and proposals are judged under the charter of their open position.**
+  (i) Every Charter, a founder genesis or an amendment's replacement, must pass
+  `Charter::validate`: quorum percentages 1–100, approval percentages 50–100,
+  deliberation windows of at least a day, emergency percentages at most 100, a
+  non-empty founder set without duplicates, and version 1 exactly when there is no
+  `previous_hash`. §1's "the ADR fixes the shape, not the values" still holds
+  inside those bounds; they exclude only values under which the tally is
+  degenerate. (ii) §4's unchanged founder set is enforced, and `community_id` is
+  held fixed with it; a replacement must chain (`version + 1`, `previous_hash`)
+  onto the charter in force at its admission, or it is refused and never takes
+  effect. (iii) The charter in force is a function of log position: the founder
+  root, then each enacted amendment from the position of its station-signed
+  enactment record. A proposal answers to the charter in force at its open
+  position, the position ADR-0022 already pins its electorate at; once its window
+  closes its outcome is fixed.

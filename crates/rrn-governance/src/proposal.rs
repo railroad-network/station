@@ -163,9 +163,10 @@ pub enum ProposalKind {
         scope: String,
     },
     /// A replacement Charter, ratified through the vote lifecycle rather than a
-    /// fresh founder multisig (ADR-0012 § 4). The `new_charter` sets
-    /// `version = prior + 1` and links `previous_hash`; that lineage is checked
-    /// when the amendment is enacted, not when it is proposed.
+    /// fresh founder multisig (ADR-0012 § 4). The `new_charter` must pass
+    /// [`Charter::validate`] and chain onto the charter in force at admission
+    /// ([`check_amendment_chains`]); the fold re-checks both before it takes
+    /// effect.
     CharterAmendment {
         /// The full Charter that would supersede the current one on passage.
         new_charter: Charter,
@@ -254,7 +255,7 @@ impl Proposal {
 
     /// The content address of this proposal — the hash of its canonical bytes,
     /// which exclude `proposal_id` itself.
-    fn compute_id(&self) -> ProposalId {
+    pub(crate) fn compute_id(&self) -> ProposalId {
         ProposalId(Hash::of(&to_canonical_bytes(self.clone())))
     }
 
@@ -285,9 +286,34 @@ impl Proposal {
             if new_charter.governance_structure.voting_mechanism != VotingMechanism::Direct {
                 return Err(ProposalError::NonDirectVotingMechanism);
             }
+            new_charter
+                .validate()
+                .map_err(ProposalError::InvalidReplacementCharter)?;
         }
         Ok(())
     }
+}
+
+/// Whether an amendment's replacement Charter `new` may supersede `governing`
+/// (ADR-0012 § 4): it is the next version, names `governing` as its
+/// predecessor, and keeps the founding set (order included) and the community id.
+pub fn check_amendment_chains(new: &Charter, governing: &Charter) -> Result<(), ProposalError> {
+    let expected_previous = governing.hash();
+    if governing.version.checked_add(1) != Some(new.version)
+        || new.previous_hash != Some(expected_previous)
+    {
+        return Err(ProposalError::AmendmentDoesNotChain {
+            expected_version: governing.version.saturating_add(1),
+            expected_previous,
+        });
+    }
+    if new.founders != governing.founders {
+        return Err(ProposalError::AmendmentChangesFounders);
+    }
+    if new.community_id != governing.community_id {
+        return Err(ProposalError::AmendmentChangesCommunity);
+    }
+    Ok(())
 }
 
 /// A [`Proposal`] signed by its author — the record appended to the log.
@@ -645,11 +671,12 @@ pub fn all_proposals(
 /// its window on this admission (ADR-0022).
 ///
 /// Rejects a proposal whose signer is not its author, one that breaks its own
-/// rules, one whose author was not eligible at the proposal's *open* position, and
-/// one already on this log. `charter` is the effective Charter the window is
-/// computed against (the caller resolves it — governance unit tests pass a fixture
-/// directly, the station resolves [`crate::tally::effective_charter`]). Returns the
-/// proposal's own log entry.
+/// rules, an amendment that does not chain onto `charter`
+/// ([`check_amendment_chains`]), one whose author was not eligible at the
+/// proposal's *open* position, and one already on this log. `charter` is the
+/// effective Charter the window is computed against (the caller resolves it —
+/// governance unit tests pass a fixture directly, the station resolves
+/// [`crate::tally::effective_charter`]). Returns the proposal's own log entry.
 pub fn append_proposal(
     log: &mut AppendLog,
     signed: SignedProposal,
@@ -667,6 +694,9 @@ pub fn append_proposal(
         });
     }
     proposal.validate()?;
+    if let ProposalKind::CharterAmendment { new_charter } = &proposal.kind {
+        check_amendment_chains(new_charter, charter)?;
+    }
     let station_pk = station.public_key();
     // The proposal's open position is the admission it is about to receive: the
     // next seq, at the monotone-clamped admission time. Eligibility is judged
@@ -761,8 +791,8 @@ pub fn append_proposal(
 ///
 /// Rejects an endorsement whose signer is not its co-signer, one against a
 /// proposal this log has not seen, one from the author (who cannot endorse their
-/// own motion), one from a member without standing, and a repeat from a member
-/// who has already co-signed.
+/// own motion), one admitted after the proposal's window closed, one from a member
+/// without standing, and a repeat from a member who has already co-signed.
 pub fn append_cosign(
     log: &mut AppendLog,
     signed: SignedCosign,
@@ -784,6 +814,16 @@ pub fn append_cosign(
     };
     if cosign.cosigner == proposal.author {
         return Err(ProposalError::AuthorCannotCosign);
+    }
+    let admitted_at = match log.tail()? {
+        Some(t) => now.max(t.created_at),
+        None => now,
+    };
+    if admitted_at > proposal.voting_ends_at {
+        return Err(ProposalError::WindowClosed {
+            proposal_id: cosign.proposal_id,
+            voting_ends_at: proposal.voting_ends_at,
+        });
     }
     // Co-signer eligibility is pinned at the proposal's open position,
     // the same electorate replay counts, not the co-signer's own clock.
@@ -841,6 +881,24 @@ pub enum ProposalError {
     /// Phase 1 does not allow.
     #[error("a charter amendment must keep Direct voting in Phase 1")]
     NonDirectVotingMechanism,
+    /// A charter amendment's replacement Charter fails [`Charter::validate`].
+    #[error("the replacement charter is invalid: {0}")]
+    InvalidReplacementCharter(CharterError),
+    /// A charter amendment's replacement is not the next version of the charter
+    /// in force, or does not name it as its predecessor.
+    #[error("the replacement charter must be version {expected_version} with previous_hash {expected_previous}")]
+    AmendmentDoesNotChain {
+        /// The version the replacement must carry.
+        expected_version: u32,
+        /// The hash of the charter in force, which the replacement must name.
+        expected_previous: Hash,
+    },
+    /// A charter amendment's replacement changes the founding set.
+    #[error("a charter amendment may not change the founders")]
+    AmendmentChangesFounders,
+    /// A charter amendment's replacement changes the community id.
+    #[error("a charter amendment may not change the community id")]
+    AmendmentChangesCommunity,
     /// The envelope's signer is not the proposal's author.
     #[error("proposal signed by {signer}, but its author is {author}")]
     SignerNotAuthor {
@@ -888,6 +946,14 @@ pub enum ProposalError {
     /// The author tried to co-sign their own proposal.
     #[error("an author may not co-sign their own proposal")]
     AuthorCannotCosign,
+    /// The co-signature arrived after the proposal's window closed.
+    #[error("proposal {proposal_id} closed at {voting_ends_at}; it takes no more co-signatures")]
+    WindowClosed {
+        /// The proposal.
+        proposal_id: ProposalId,
+        /// When its window closed.
+        voting_ends_at: i64,
+    },
     /// The co-signer is not an established member as of when they co-signed.
     #[error("co-signer {cosigner} is not an established member (composite {composite:.2} < 2.0)")]
     CosignerNotEstablished {
@@ -1366,6 +1432,45 @@ mod tests {
     }
 
     #[test]
+    fn a_cosign_after_the_window_closes_is_refused() {
+        let db = fresh_db();
+        let members = establish_members(&db, &test_station(), 3, NOW);
+        let mut log = AppendLog::new(&db);
+        let proposal = statute(&members[0], NOW);
+        propose(
+            &mut log,
+            SignedPayload::sign(proposal.clone(), &members[0]),
+            &db,
+            NOW,
+        )
+        .unwrap();
+
+        let closes = proposal.voting_ends_at;
+        append_cosign(
+            &mut log,
+            cosign(&members[1], &proposal, closes),
+            &db,
+            closes,
+        )
+        .unwrap();
+        let err = append_cosign(
+            &mut log,
+            cosign(&members[2], &proposal, closes),
+            &db,
+            closes + 1,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProposalError::WindowClosed { proposal_id, voting_ends_at }
+                    if proposal_id == proposal.proposal_id && voting_ends_at == closes
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
     fn a_below_band_member_may_not_cosign() {
         let db = fresh_db();
         let author = establish_members(&db, &test_station(), 2, NOW)[0].clone();
@@ -1494,7 +1599,10 @@ mod tests {
                 scope: "workshop".into(),
             },
             ProposalKind::CharterAmendment {
-                new_charter: test_charter(),
+                new_charter: Charter {
+                    founders: vec![addr(&author)],
+                    ..test_charter()
+                },
             },
             ProposalKind::Emergency {
                 expires_at: NOW + MONTH,

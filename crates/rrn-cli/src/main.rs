@@ -1968,8 +1968,45 @@ fn render_proposal_detail(v: &serde_json::Value) -> String {
     if !d.cosigners.is_empty() {
         out.push_str(&format!("\n  endorsed by: {}", d.cosigners.join(", ")));
     }
+    out.push_str(&format!(
+        "\n  governed by: {}",
+        p.governing_charter_hash.as_deref().unwrap_or("—")
+    ));
+    if let (Some(new), Some(amends)) = (&d.new_charter, &d.amends_charter_hash) {
+        let from_version = d
+            .charter_changes
+            .iter()
+            .find(|c| c.field == "version")
+            .map_or_else(|| new.version.to_string(), |c| plain_json(&c.from));
+        out.push_str(&format!(
+            "\n  amends:     {amends} → {} (v{from_version} → v{})\n  chains:     {}",
+            new.charter_hash.as_deref().unwrap_or("—"),
+            new.version,
+            if d.amendment_chains == Some(true) {
+                "yes"
+            } else {
+                "no"
+            },
+        ));
+        for c in &d.charter_changes {
+            out.push_str(&format!(
+                "\n    {}: {} → {}",
+                c.field,
+                plain_json(&c.from),
+                plain_json(&c.to)
+            ));
+        }
+    }
     out.push_str(&format!("\n\n{}", d.body));
     out
+}
+
+fn plain_json(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => "—".to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// The statutes in force.
@@ -2652,6 +2689,77 @@ fn default_socket() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_proposal_detail_lists_charter_changes() {
+        let (v1, v2) = ("a1".repeat(32), "b2".repeat(32));
+        let tally = serde_json::json!({
+            "yes": 4, "no": 0, "abstain": 0, "eligible_voters": 4,
+            "quorum_met": true, "approval_met": true,
+        });
+        let amendment = serde_json::json!({
+            "proposal_id": "c3".repeat(32),
+            "author": "rrn1author",
+            "title": "Raise the statute bar",
+            "kind": "charter_amendment",
+            "created_at": 100,
+            "voting_ends_at": 200,
+            "implementation_at": 300,
+            "phase": "voting",
+            "published": true,
+            "cosigner_count": 3,
+            "tally": tally,
+            "enacted": false,
+            "governing_charter_hash": v1,
+            "new_charter_hash": v2,
+            "body": "Details.",
+            "cosigners": [],
+            "new_charter": {
+                "published": true, "version": 2, "charter_hash": v2,
+                "community_id": "commons", "founding_principles": [], "rights_floor": [],
+                "founders": ["rrn1founder"], "statute_quorum_pct": 30,
+                "statute_approval_pct": 60, "deliberation_window_days": 10,
+                "implementation_delay_days": 7, "emergency_threshold_pct": 67,
+                "charter_quorum_pct": 50, "charter_approval_pct": 75,
+                "charter_deliberation_window_days": 30, "cosign_threshold": 3,
+            },
+            "amends_charter_hash": v1,
+            "amendment_chains": true,
+            "charter_changes": [
+                { "field": "version", "from": 1, "to": 2 },
+                { "field": "statute_approval_pct", "from": 50, "to": 60 },
+                { "field": "deliberation_window_days", "from": 7, "to": 10 },
+                { "field": "previous_hash", "from": null, "to": v1 },
+            ],
+        });
+        let out = render_proposal_detail(&amendment);
+        let expected = format!(
+            "  governed by: {v1}\n  amends:     {v1} → {v2} (v1 → v2)\n  chains:     yes\n    version: 1 → 2\n    statute_approval_pct: 50 → 60\n    deliberation_window_days: 7 → 10\n    previous_hash: — → {v1}\n\nDetails."
+        );
+        assert!(out.ends_with(&expected), "{out}");
+
+        let mut broken = amendment.clone();
+        broken["amendment_chains"] = serde_json::json!(false);
+        assert!(render_proposal_detail(&broken).contains("\n  chains:     no\n"));
+
+        let mut statute = amendment;
+        for key in [
+            "new_charter",
+            "new_charter_hash",
+            "amends_charter_hash",
+            "amendment_chains",
+            "charter_changes",
+        ] {
+            statute.as_object_mut().unwrap().remove(key);
+        }
+        statute["kind"] = serde_json::json!("statute");
+        let out = render_proposal_detail(&statute);
+        assert!(
+            out.ends_with(&format!("  governed by: {v1}\n\nDetails.")),
+            "{out}"
+        );
+        assert!(!out.contains("amends:"));
+    }
 
     #[test]
     fn parses_valid_amounts() {
