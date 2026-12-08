@@ -631,6 +631,54 @@ fn a_declaration_activates_after_a_revocation_directly_after_a_cosign() {
     activates_after_a_shrink(Shrink::Revocation);
 }
 
+#[test]
+fn a_declaration_activates_after_a_founder_root_replacement_shrinks_the_electorate() {
+    let db = fresh_db();
+    let st = station();
+    let founders: Vec<Keypair> = (0..4).map(|_| Keypair::generate()).collect();
+    publish_charter(&db, &founders);
+    let t = 1_000_000;
+    assert_eq!(emergency::declaration_threshold(4, 67), 3);
+    assert_eq!(emergency::declaration_threshold(3, 67), 2);
+    let d = declare(&db, &st, &founders[0], DAY, t);
+    cosign(&db, &st, &founders[1], d, t);
+    assert!(!is_active(&db, d, t + 1), "two of four is short of three");
+
+    let remaining: Vec<Address> = founders[..3].iter().map(addr).collect();
+    let params = CharterParams {
+        version: 1,
+        community_id: "commons".into(),
+        founding_principles: vec![],
+        rights_floor: vec![],
+        governance_structure: GovernanceStructure::default(),
+        amendment_rules: AmendmentRules::default(),
+        founders: remaining.clone(),
+        created_at: 0,
+        previous_hash: None,
+    };
+    let replacement = create_charter(params, &founders[..3]).unwrap();
+    store_charter(&mut AppendLog::new(&db), &db, &st, replacement, t + 1).unwrap();
+    let electorate = rrn_reputation::staking::grace_electorate_asof(
+        &db,
+        &remaining,
+        t + 2,
+        u64::MAX,
+        &st.public_key(),
+    )
+    .unwrap();
+    assert_eq!(
+        electorate.len(),
+        3,
+        "the replacement root names three founders"
+    );
+    cosign(&db, &st, &founders[2], d, t + 2);
+
+    assert!(
+        is_active(&db, d, t + 3),
+        "three of three clears the lowered bar of two"
+    );
+}
+
 // --- D3 idempotency ordering + negative replay of the refusal marker ---------
 
 #[test]
