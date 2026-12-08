@@ -319,15 +319,16 @@ mod linux {
             bail!("this station is already running the encrypted profile");
         }
 
+        crate::backup::refuse_interrupted_restore(data_dir)?;
+
         // Refuse to migrate under a live daemon: it would keep appending to the
         // plaintext DB after the snapshot, and those records would be lost (and the
         // erase below would pull the file out from under it).
-        let sock = data_dir.join(crate::station::SOCKET_FILE);
-        if sock.exists() && std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+        if crate::station::daemon_socket_live(data_dir) {
             bail!(
                 "a station daemon appears to be running (its socket {} accepts connections) — \
                  stop it before `encrypt-in-place`",
-                sock.display()
+                data_dir.join(crate::station::SOCKET_FILE).display()
             );
         }
 

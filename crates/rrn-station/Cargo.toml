@@ -89,3 +89,5 @@ nix = { version = "0.29", features = ["signal"] }
 rrn-mobile-ffi = { path = "../rrn-mobile-ffi", version = "0.1" }
 # The shared ADR-0038 standing helpers (`establish_members`, ...).
 rrn-reputation = { path = "../rrn-reputation", version = "0.1", features = ["test-util"] }
+# Same spec as `rrn-storage`, so one SQLite is linked.
+rusqlite = { version = "0.41", features = ["bundled"] }

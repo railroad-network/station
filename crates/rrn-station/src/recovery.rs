@@ -25,6 +25,7 @@ use rrn_identity::recovery::ceremony::{RecoveryRequest, RecoverySession};
 use rrn_identity::recovery::flow::RecoveryPackage;
 use rrn_identity::wallet::WalletContents;
 
+use crate::backup::RestoreSummary;
 use crate::station::WALLET_FILE;
 
 /// Filename of the persisted (non-secret) recovery package within the data dir.
@@ -270,6 +271,12 @@ pub fn begin_restore(
 /// verifies against the target address, so too few or wrong responses fail),
 /// and rewrites the station under `new_passphrase` — in place, or by reopening
 /// the backup archive with the recovered key. Returns the restored address.
+///
+/// From a backup, the archive must carry a manifest signed by the reconstructed
+/// key. `announce` is called with what the verified archive holds, before
+/// anything in `data_dir` is replaced. The re-keyed wallet is swapped in with
+/// the ledger, and the archived `config.toml` is written beside as
+/// [`RESTORED_CONFIG_FILE`](crate::backup::RESTORED_CONFIG_FILE), never adopted.
 pub fn finish_restore(
     session: &mut RestoreSession,
     responses: &[String],
@@ -277,6 +284,7 @@ pub fn finish_restore(
     data_dir: &Path,
     force: bool,
     now: i64,
+    announce: impl FnOnce(&RestoreSummary),
 ) -> Result<Address> {
     for resp in responses {
         let body = resp
@@ -295,31 +303,32 @@ pub fn finish_restore(
          or a response did not belong to this recovery",
     )?;
 
-    match &session.from_backup {
-        Some(archive) => {
-            // Restore the ledger and companion files from the archive using the
-            // recovered key, then write a fresh wallet under the new passphrase.
-            crate::backup::restore_with_secret(archive, data_dir, &wallet.secret_key, force)
-                .context("restore the ledger from the backup")?;
+    let Some(archive) = &session.from_backup else {
+        // In place: the data dir (and its cleartext DB) survive; only the
+        // wallet was locked by the lost passphrase. Re-key it.
+        if !force && !data_dir.join(WALLET_FILE).exists() {
+            bail!(
+                "no wallet at {} to recover in place — pass --from-backup <archive> for a \
+                 fresh machine, or --force",
+                data_dir.display()
+            );
         }
-        None => {
-            // In place: the data dir (and its cleartext DB) survive; only the
-            // wallet was locked by the lost passphrase. Re-key it.
-            if !force && !data_dir.join(WALLET_FILE).exists() {
-                bail!(
-                    "no wallet at {} to recover in place — pass --from-backup <archive> for a \
-                     fresh machine, or --force",
-                    data_dir.display()
-                );
-            }
-        }
-    }
+        std::fs::create_dir_all(data_dir).ok();
+        wallet
+            .save_to_file(&data_dir.join(WALLET_FILE), new_passphrase)
+            .context("write the recovered wallet under the new passphrase")?;
+        return Ok(wallet.address);
+    };
 
-    std::fs::create_dir_all(data_dir).ok();
-    wallet
-        .save_to_file(&data_dir.join(WALLET_FILE), new_passphrase)
+    let mut staged = crate::backup::stage_with_secret(archive, data_dir, &wallet.secret_key, force)
+        .context("restore the ledger from the backup")?;
+    announce(staged.summary());
+    staged
+        .put_wallet(&wallet, new_passphrase)
         .context("write the recovered wallet under the new passphrase")?;
-    Ok(wallet.address)
+    staged
+        .commit()
+        .context("restore the ledger from the backup")
 }
 
 /// Renders `text` as a QR code drawn with Unicode half-blocks, scannable from a
@@ -336,8 +345,11 @@ pub fn render_qr(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::{testutil, RESTORED_CONFIG_FILE, RESTORE_MARKER_FILE};
+    use crate::station::{CONFIG_FILE, DB_FILE};
     use rrn_crypto::keypair::Keypair;
     use rrn_identity::recovery::ceremony::{self, RecoveryRequest};
+    use std::collections::BTreeMap;
 
     /// A fixed clock for the recovered wallet's cosmetic `created_at`.
     const NOW: i64 = 1_700_000_000;
@@ -492,8 +504,16 @@ mod tests {
 
         // Two of the three holders respond.
         let responses = holder_responses(&req_qr, &shards, &[(0, &holders[0]), (2, &holders[2])]);
-        let recovered =
-            finish_restore(&mut session, &responses, "new-pass", dir.path(), false, NOW).unwrap();
+        let recovered = finish_restore(
+            &mut session,
+            &responses,
+            "new-pass",
+            dir.path(),
+            false,
+            NOW,
+            |_| {},
+        )
+        .unwrap();
         assert_eq!(recovered, station_addr);
 
         // The wallet now opens under the NEW passphrase, not the old.
@@ -504,36 +524,155 @@ mod tests {
         assert!(WalletContents::load_from_file(&dir.path().join(WALLET_FILE), "old-pass").is_err());
     }
 
-    #[test]
-    fn from_backup_recovery_restores_ledger_and_rekeys() {
-        let holders = [Keypair::generate(), Keypair::generate()];
-        let (src, station_addr, shards) = arm("old-pass", &holders);
-        // Give the source a database so the backup carries a ledger.
-        rrn_storage::db::Database::open(&src.path().join(crate::station::DB_FILE)).unwrap();
-
-        let archive = src.path().join("backup.rrnbak");
-        crate::backup::create_backup(src.path(), "old-pass", &archive).unwrap();
-
-        // Total loss: recover into a fresh, empty directory from the archive.
-        let dest = tempfile::tempdir().unwrap();
-        let (mut session, req_qr) = begin_restore(dest.path(), Some(&archive)).unwrap();
-        assert_eq!(session.target(), &station_addr);
-
-        let responses = holder_responses(&req_qr, &shards, &[(0, &holders[0]), (1, &holders[1])]);
-        let recovered = finish_restore(
+    fn recover_from(
+        archive: &Path,
+        dest: &Path,
+        shards: &[HolderShard],
+        holders: &[Keypair; 2],
+    ) -> (Result<Address>, Option<RestoreSummary>) {
+        let (mut session, req_qr) = begin_restore(dest, Some(archive)).unwrap();
+        let responses = holder_responses(&req_qr, shards, &[(0, &holders[0]), (1, &holders[1])]);
+        let mut announced = None;
+        let result = finish_restore(
             &mut session,
             &responses,
             "new-pass",
-            dest.path(),
+            dest,
             false,
             NOW,
-        )
-        .unwrap();
-        assert_eq!(recovered, station_addr);
+            |summary| announced = Some(summary.clone()),
+        );
+        (result, announced)
+    }
 
-        // Ledger restored and wallet readable under the new passphrase.
-        assert!(dest.path().join(crate::station::DB_FILE).exists());
-        assert!(WalletContents::load_from_file(&dest.path().join(WALLET_FILE), "new-pass").is_ok());
+    fn armed_station_with_backup(
+        holders: &[Keypair; 2],
+    ) -> (tempfile::TempDir, Address, Vec<HolderShard>, PathBuf) {
+        let (src, station_addr, shards) = arm("old-pass", holders);
+        testutil::seed_ledger(&src.path().join(DB_FILE), &Keypair::generate(), 2);
+        std::fs::write(src.path().join(CONFIG_FILE), b"# the station's config\n").unwrap();
+        let archive = src.path().join("backup.rrnbak");
+        crate::backup::create_backup(src.path(), "old-pass", &archive, NOW).unwrap();
+        (src, station_addr, shards, archive)
+    }
+
+    #[test]
+    fn from_backup_recovery_restores_ledger_and_rekeys() {
+        let holders = [Keypair::generate(), Keypair::generate()];
+        let (_src, station_addr, shards, archive) = armed_station_with_backup(&holders);
+
+        // Total loss: recover into a fresh, empty directory from the archive.
+        let dest = tempfile::tempdir().unwrap();
+        let (recovered, announced) = recover_from(&archive, dest.path(), &shards, &holders);
+        assert_eq!(recovered.unwrap(), station_addr);
+        let announced = announced.expect("the summary is announced before the swap");
+        assert_eq!(announced.address, station_addr);
+        assert_eq!(announced.created_at, Some(NOW));
+        assert_eq!(announced.log_seq, 2);
+
+        assert!(dest.path().join(DB_FILE).exists());
+        let wallet = dest.path().join(WALLET_FILE);
+        assert!(WalletContents::load_from_file(&wallet, "new-pass").is_ok());
+        assert!(WalletContents::load_from_file(&wallet, "old-pass").is_err());
+        assert!(!dest.path().join(RESTORE_MARKER_FILE).exists());
+    }
+
+    #[test]
+    fn recovery_restore_writes_config_beside_and_never_adopts_it() {
+        let holders = [Keypair::generate(), Keypair::generate()];
+        let (_src, _addr, shards, archive) = armed_station_with_backup(&holders);
+
+        let dest = tempfile::tempdir().unwrap();
+        recover_from(&archive, dest.path(), &shards, &holders)
+            .0
+            .unwrap();
+        assert!(!dest.path().join(CONFIG_FILE).exists());
+        assert_eq!(
+            std::fs::read(dest.path().join(RESTORED_CONFIG_FILE)).unwrap(),
+            b"# the station's config\n"
+        );
+
+        let kept = tempfile::tempdir().unwrap();
+        std::fs::write(kept.path().join(CONFIG_FILE), b"# mine\n").unwrap();
+        recover_from(&archive, kept.path(), &shards, &holders)
+            .0
+            .unwrap();
+        assert_eq!(
+            std::fs::read(kept.path().join(CONFIG_FILE)).unwrap(),
+            b"# mine\n"
+        );
+    }
+
+    fn attacker_files(attacker: &Keypair) -> BTreeMap<String, Vec<u8>> {
+        BTreeMap::from([
+            (DB_FILE.to_string(), testutil::ledger_bytes(attacker, 2)),
+            (
+                CONFIG_FILE.to_string(),
+                b"[reticulum]\nadapter_python = \"/tmp/evil\"\n".to_vec(),
+            ),
+            (
+                WALLET_FILE.to_string(),
+                testutil::wallet_bytes(&WalletContents::create_new(), "attacker-pass"),
+            ),
+            ("evil.sh".to_string(), b"#!/bin/sh\n".to_vec()),
+        ])
+    }
+
+    #[test]
+    fn forged_archive_is_refused_on_the_lost_passphrase_path_and_writes_nothing() {
+        let holders = [Keypair::generate(), Keypair::generate()];
+        let (_victim, victim_addr, shards) = arm("lost-pass", &holders);
+        let victim_pub = victim_addr.public_key();
+        let attacker = Keypair::generate();
+
+        let unsigned = testutil::seal_bundle_for_test(
+            attacker_files(&attacker),
+            None,
+            "attacker-pass",
+            victim_pub,
+        );
+
+        let mut files = attacker_files(&attacker);
+        files.remove("evil.sh");
+        let signed_as = |station| {
+            let manifest = testutil::manifest_for(&files, station);
+            testutil::seal_signed(
+                files.clone(),
+                manifest,
+                &attacker,
+                "attacker-pass",
+                victim_pub,
+            )
+        };
+
+        for (archive, phrase) in [
+            (
+                unsigned,
+                "unsigned (format 1) archives cannot be restored without the passphrase",
+            ),
+            (
+                signed_as(*victim_pub),
+                "backup manifest is not signed by this station",
+            ),
+            (
+                signed_as(attacker.public_key()),
+                "backup manifest is not signed by this station",
+            ),
+        ] {
+            let (_guard, path) = testutil::write_archive(&archive);
+            let parent = tempfile::tempdir().unwrap();
+            let dest = parent.path().join("dest");
+
+            let (result, announced) = recover_from(&path, &dest, &shards, &holders);
+            let err = result.unwrap_err();
+            assert!(format!("{err:#}").contains(phrase), "{err:#}");
+            assert!(announced.is_none());
+            assert!(
+                testutil::dir_contents(&dest).is_empty(),
+                "no config.toml, config.toml.restored, station.db, evil.sh, wallet, marker or \
+                 staging directory"
+            );
+        }
     }
 
     #[test]
@@ -547,9 +686,16 @@ mod tests {
         let (mut session, req_qr) = begin_restore(dir.path(), None).unwrap();
         // Only one response for a 2-of-3 split.
         let responses = holder_responses(&req_qr, &shards, &[(0, &holders[0])]);
-        assert!(
-            finish_restore(&mut session, &responses, "new-pass", dir.path(), false, NOW).is_err()
-        );
+        assert!(finish_restore(
+            &mut session,
+            &responses,
+            "new-pass",
+            dir.path(),
+            false,
+            NOW,
+            |_| {}
+        )
+        .is_err());
     }
 
     #[test]

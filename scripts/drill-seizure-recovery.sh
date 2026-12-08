@@ -106,6 +106,11 @@ drill_plaintext() {
   pass "restored the same identity: $restored"
   [[ -f "$dest/station.db" ]] || fail "restored ledger missing"
   [[ -f "$dest/wallet.rrnwallet" ]] || fail "restored wallet missing"
+  [[ ! -e "$dest/station.db-wal" ]] || fail "a stale station.db-wal sits beside the restored ledger"
+  [[ ! -e "$dest/.restore-in-progress" ]] || fail "the interrupted-restore marker was left behind"
+  if compgen -G "$dest/.rrn-restore-*" >/dev/null; then
+    fail "a restore staging directory was left behind"
+  fi
   # The wallet still opens under the same passphrase (proven by a second backup).
   "$STATION" --data-dir "$dest" backup --out "$WORK/rebackup.rrnbak" >/dev/null \
     || fail "restored station's wallet does not open under the passphrase"

@@ -7,6 +7,7 @@
 #[cfg(target_os = "linux")]
 mod at_rest_dmcrypt;
 mod audit_regressions;
+mod backup_archive;
 mod backup_recover;
 mod cross_platform_channel;
 mod cross_platform_contract;
