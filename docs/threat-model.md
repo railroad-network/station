@@ -2906,8 +2906,9 @@ channel.
   sweep and phone reads cost O(N · open proposals) for a log of N entries; the
   sweep visits only passed, due, unenacted proposals. The memo is a cache: in
   memory only, empty after a restart, never read by an append guard or on a
-  replica, and cleared if the founder charter changes or a co-signature or ballot
-  for a memoized proposal is logged after it was memoized.
+  replica, and cleared if the founder charter or the emergency timeline changes,
+  or a co-signature or ballot for a memoized proposal is logged after it was
+  memoized.
 - *Residual risk:* each open proposal still costs a scoring context per request,
   so a colluding group of established members holding 5 open proposals each sets
   the per-request cost; the first derivation after a restart pays for every

@@ -146,12 +146,14 @@ impl Concluded {
 /// writer's admission instant has passed the proposal's `voting_ends_at`; from
 /// then on the writer admits no co-signature or ballot for it, its pins sit below
 /// the log tail, and the charter that governs it is fixed. The memo is cleared if
-/// the founder charter changes, or if the log shows a co-signature or ballot for a
-/// memoized proposal that arrived after it was memoized. A replica pulls ballots
-/// late, so it never keeps one; append guards never read one.
+/// the founder charter or the emergency timeline changes, or if the log shows a
+/// co-signature or ballot for a memoized proposal that arrived after it was
+/// memoized. A replica pulls ballots late, so it never keeps one; append guards
+/// never read one.
 #[derive(Default)]
 pub struct ConcludedMemo {
     root: Option<Hash>,
+    emergencies: Vec<ActiveEmergency>,
     entries: HashMap<ProposalId, Concluded>,
 }
 
@@ -169,6 +171,7 @@ impl ConcludedMemo {
     fn revalidate(
         &mut self,
         root: Option<Hash>,
+        emergencies: &[ActiveEmergency],
         cosigns: &HashMap<ProposalId, Vec<(u64, Address)>>,
         ballots: &HashMap<ProposalId, Vec<(u64, Address, VoteChoice)>>,
     ) {
@@ -181,9 +184,10 @@ impl ConcludedMemo {
                     .get(id)
                     .is_some_and(|b| b.iter().any(|(seq, ..)| *seq > as_of))
         });
-        if self.root != root || moved {
+        if self.root != root || self.emergencies != emergencies || moved {
             self.entries.clear();
             self.root = root;
+            self.emergencies = emergencies.to_vec();
         }
     }
 }
@@ -234,6 +238,7 @@ impl<'a> GovernanceState<'a> {
         let (mut state, tail) = Self::read(db, station)?;
         memo.revalidate(
             state.root.as_ref().map(Charter::hash),
+            &state.emergencies,
             &state.cosigns,
             &state.ballots,
         );
