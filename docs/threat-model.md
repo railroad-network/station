@@ -1017,8 +1017,16 @@ transition; the derivability of all state from the log.
   verdict or ballot put on the log without the gate is judged by the same rule
   (so a late one is inert), and
   `verdicts`/`escalation_ballots` count only entries after the dispute or
-  escalation they answer, signed by the juror or voter they name. The
-  equivocation ballot carries the same future-dating bound. Regression coverage:
+  escalation they answer, signed by the juror or voter they name.
+  `escalation_of` applies the same two rules (after the dispute's admission
+  seq, signed by the named initiator), and `dispute_responses` counts a response
+  only when its signer is the named responder, so a forged record on a log copy
+  can neither claim a party's escalation or words nor block theirs (regression
+  coverage: `jury.rs::an_escalation_signed_by_someone_other_than_the_named_initiator_is_ignored`,
+  `jury.rs::an_escalation_entry_before_the_dispute_does_not_count`, and the
+  `rrn-ledger` unit test
+  `engine::tests::a_response_signed_by_someone_other_than_the_named_responder_is_ignored`).
+  The equivocation ballot carries the same future-dating bound. Regression coverage:
   `jury.rs::a_late_juror_cannot_backdate_a_verdict_into_their_lapsed_seat`,
   `a_raw_appended_backdated_verdict_is_inert_on_replay`,
   `jurors_cannot_backdate_a_ruling_to_erase_the_appeal_window`,
