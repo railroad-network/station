@@ -174,7 +174,7 @@ pub fn open_escalation(
     if record.initiator != info.sender && record.initiator != info.receiver {
         return Err(Error::BadEscalation);
     }
-    if escalation_of(db, &record.proposal_id)?.is_some() {
+    if escalation_of(db, &record.proposal_id, info.opened_seq)?.is_some() {
         return Err(Error::AlreadyEscalated);
     }
     // Applicability is judged at the admission instant — the time the log will stamp
@@ -238,7 +238,7 @@ pub fn append_escalation_ballot(
 
     let info = disputed_info(db, &proposal_id, station)?;
     let (_escalation, esc_admitted_at, esc_seq) =
-        escalation_of(db, &proposal_id)?.ok_or(Error::NotEscalated)?;
+        escalation_of(db, &proposal_id, info.opened_seq)?.ok_or(Error::NotEscalated)?;
     let close = escalation_close(esc_admitted_at, &info, params);
 
     let electorate = escalation_electorate(db, founders, &info, esc_admitted_at, esc_seq, station)?;
@@ -321,7 +321,8 @@ fn decide(
 
     // A validly-opened escalation governs the outcome; a bogus or inapplicable one
     // is ignored, and the jury path resumes.
-    if let Some((escalation, esc_admitted_at, esc_seq)) = escalation_of(db, tx_id)? {
+    if let Some((escalation, esc_admitted_at, esc_seq)) = escalation_of(db, tx_id, info.opened_seq)?
+    {
         let by_party = escalation.initiator == info.sender || escalation.initiator == info.receiver;
         if by_party && escalation_applies(&escalation, esc_admitted_at, &info, &jury, params) {
             return decide_escalation(

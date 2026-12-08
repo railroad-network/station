@@ -1763,6 +1763,43 @@ mod tests {
     }
 
     #[test]
+    fn a_response_signed_by_someone_other_than_the_named_responder_is_ignored() {
+        let db = fresh_db();
+        let (alice, bob, station) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let mut engine = Engine::new(&db, station);
+        engine.enroll(&alice);
+        engine.enroll(&bob);
+        let cfg = SettlementConfig::uniform(10_000);
+
+        let id = disputed(&mut engine, &alice, &bob, &cfg);
+        let forged = SignedDisputeResponse::sign(
+            crate::dispute::DisputeResponse {
+                proposal_id: id,
+                responder: addr(&bob),
+                statement: "I never delivered anything".into(),
+                evidence_hash: None,
+                responded_at: 400,
+            },
+            &Keypair::generate(),
+        );
+        AppendLog::new(&db).append(forged, 400).unwrap();
+
+        assert!(crate::dispute::dispute_responses(&db, &id)
+            .unwrap()
+            .is_empty());
+        engine
+            .respond_to_dispute(signed_response(id, &bob, 500), 500)
+            .unwrap();
+        let responses = crate::dispute::dispute_responses(&db, &id).unwrap();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].responder, addr(&bob));
+    }
+
+    #[test]
     fn responding_requires_a_disputed_transaction() {
         let db = fresh_db();
         let (alice, bob, station) = (

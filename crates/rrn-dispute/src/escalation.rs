@@ -193,6 +193,7 @@ impl TryFrom<CBOR> for EscalationBallot {
 pub fn escalation_of(
     db: &Database,
     tx_id: &TransactionId,
+    _after_seq: u64,
 ) -> Result<Option<(EscalationRecord, i64, u64)>> {
     let log = AppendLog::new(db);
     for entry in log.iter_from(1) {

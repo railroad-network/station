@@ -237,7 +237,7 @@ pub fn dispute_view(
     // An open, applicable escalation, with its live electorate tally. Keyed on the
     // escalation's admission time, never the initiator's signed `opened_at`
     // (ADR-0022 §5), so this view matches the resolution path exactly.
-    let escalation = escalation_of(db, tx_id)?
+    let escalation = escalation_of(db, tx_id, info.opened_seq)?
         .map(
             |(esc, admitted_at, esc_seq)| -> rrn_dispute::Result<EscalationView> {
                 let closes_at = admitted_at
