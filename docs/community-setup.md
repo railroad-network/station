@@ -855,8 +855,9 @@ no longer opens anything.
 > re-enter that configuration when you restore onto fresh hardware. `station
 > backup` refuses an `--out` path on the boot directory's filesystem or the
 > root filesystem. It does not detect another partition of the same card or
-> disk (for example the FAT `/boot/firmware` partition), so write archives to
-> separate removable or off-node media.
+> disk (for example the FAT `/boot/firmware` partition), or a btrfs subvolume,
+> which has a device number of its own. Write archives to separate removable or
+> off-node media.
 
 **If the station is seized anyway** — the recovery drill. Practice it before you
 need it:
