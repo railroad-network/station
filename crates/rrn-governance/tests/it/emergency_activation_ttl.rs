@@ -517,6 +517,85 @@ fn a_markerless_gossip_crossing_is_not_activatable_by_a_later_front_door_cosign(
     );
 }
 
+// --- A shrinking electorate does not strand a declaration (D1) ---------------
+
+/// Puts a station-signed, evidence-verified certificate-overspend equivocation
+/// against `member` on the log at `at`: two 300-centi spends over a 500 cap.
+/// A proven equivocation zeroes both live reputation dimensions (ADR-0025).
+fn record_equivocation(db: &Database, st: &Keypair, member: &Keypair, at: i64) {
+    use rrn_ledger::escrow::{
+        CertificateRequest, EquivocationBasis, EquivocationRecord, EvidenceItem,
+        HeadroomCertificate,
+    };
+    use rrn_ledger::transaction::TransactionProposal;
+
+    let mut log = AppendLog::new(db);
+    let req = CertificateRequest::new(addr(member), 500, 1, at);
+    let request_id = req.request_id;
+    log.append(SignedPayload::sign(req, member), at).unwrap();
+    let cert = HeadroomCertificate::new(addr(member), 500, request_id, at, at + DAY);
+    let cert_id = cert.cert_id;
+    log.append(SignedPayload::sign(cert, st), at).unwrap();
+    let spend = |nonce| {
+        let p = TransactionProposal::new(
+            addr(member),
+            addr(&Keypair::generate()),
+            300,
+            None,
+            nonce,
+            1,
+            i64::MAX / 2,
+        )
+        .with_certificate(cert_id);
+        EvidenceItem::from_signed(&SignedPayload::sign(p, member))
+    };
+    let record = EquivocationRecord::new(
+        addr(member),
+        EquivocationBasis::CertOverspend,
+        Some(cert_id),
+        vec![spend(100), spend(101)],
+        at,
+    );
+    log.append(SignedPayload::sign(record, st), at).unwrap();
+}
+
+#[test]
+fn a_declaration_activates_after_the_electorate_shrinks() {
+    // Four established members: the bar is ceil(2*4/3) = 3. The declaration and
+    // one co-signature reach 2. A non-signer is then de-established by log
+    // evidence, so the electorate is 3 and the bar is 2. No earlier position
+    // crossed its own bar, so the next co-signature is the first crossing.
+    let db = fresh_db();
+    let st = station();
+    let t = 20 * rrn_reputation::testutil::WEEK;
+    let members = rrn_reputation::testutil::establish_members(&db, &st, 4, t);
+    publish_charter(&db, &members);
+    let (author, first, dropped, last) = (&members[0], &members[1], &members[2], &members[3]);
+
+    let d = declare(&db, &st, author, DAY, t);
+    cosign(&db, &st, first, d, t);
+    assert!(
+        !is_active(&db, d, t + 1),
+        "two of three is short of the bar"
+    );
+
+    record_equivocation(&db, &st, dropped, t + 1);
+    cosign(&db, &st, last, d, t + 2);
+
+    assert!(
+        is_active(&db, d, t + 3),
+        "the co-signature that crosses the lowered bar activates the declaration"
+    );
+    let log = AppendLog::new(&db);
+    assert!(
+        log.iter_from(1).any(|e| {
+            from_canonical_bytes::<EmergencyActivated>(&e.unwrap().payload.bytes)
+                .is_ok_and(|a| a.declaration_hash == d && a.activation_instant == t + 2)
+        }),
+        "the station writes the activation attestation"
+    );
+}
+
 // --- D3 idempotency ordering + negative replay of the refusal marker ---------
 
 #[test]

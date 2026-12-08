@@ -25,7 +25,7 @@ use rrn_governance::emergency::{
 use rrn_governance::proposal::{
     append_cosign, append_proposal, Proposal, ProposalCosign, ProposalError, ProposalKind,
 };
-use rrn_governance::statute::enacted_statutes;
+use rrn_governance::statute::{enacted_statutes, StatuteError};
 use rrn_governance::tally::{tally, ProposalOutcome};
 use rrn_governance::vote::{append_vote, Vote, VoteChoice};
 
@@ -616,6 +616,134 @@ fn a_regressed_station_clock_cannot_slip_a_founder_charter_past_the_freeze() {
         matches!(err, CharterError::FrozenByEmergency { .. }),
         "a regressed clock must not lift the freeze, got {err:?}"
     );
+}
+
+// --- The freeze holds from the activation instant inclusive (ADR-0023 §3b) ---
+// Each test activates at `t0` and grows the tail no further, so every later
+// admission is clamped to the activation instant itself.
+
+/// A version-2 amendment of `charter` authored by `author`.
+fn amendment_of(charter: &Charter, author: &Keypair, at: i64) -> Proposal {
+    let mut next = charter.clone();
+    next.version = 2;
+    next.previous_hash = Some(charter.hash());
+    Proposal::new(
+        addr(author),
+        "Amend in the first second".into(),
+        "Restructure power.".into(),
+        ProposalKind::CharterAmendment { new_charter: next },
+        at,
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_amendment_admitted_in_the_activation_second_is_frozen() {
+    let (db, founders, st) = three_founder_community();
+    let charter = rrn_governance::tally::effective_charter(&db, &station().public_key())
+        .unwrap()
+        .unwrap();
+    let t0 = 1_000_000;
+    activate(&db, &st, &founders, t0);
+
+    let amendment = amendment_of(&charter, &founders[0], t0);
+    let err = append_proposal(
+        &mut AppendLog::new(&db),
+        SignedPayload::sign(amendment, &founders[0]),
+        &db,
+        &st,
+        &charter,
+        t0,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ProposalError::CharterFrozenByEmergency),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_founder_charter_in_the_activation_second_is_frozen() {
+    let (db, founders, st) = three_founder_community();
+    let t0 = 1_000_000;
+    activate(&db, &st, &founders, t0);
+
+    // A regressed station clock clamps to the tail, which is the activation
+    // attestation itself: the admission instant equals the activation instant.
+    let v2 = founder_charter_v2(&db, &founders, GovernanceStructure::default());
+    let err = store_charter(&mut AppendLog::new(&db), &db, &st, v2, t0 - 500_000).unwrap_err();
+    assert!(
+        matches!(err, CharterError::FrozenByEmergency { .. }),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn an_amendment_enactment_in_the_activation_second_is_deferred() {
+    let (db, founders, st) = three_founder_community();
+    let charter = rrn_governance::tally::effective_charter(&db, &station().public_key())
+        .unwrap()
+        .unwrap();
+    let t0 = 1_000_000;
+    let p = amendment_of(&charter, &founders[0], t0);
+    let id = p.proposal_id;
+    append_proposal(
+        &mut AppendLog::new(&db),
+        SignedPayload::sign(p, &founders[0]),
+        &db,
+        &st,
+        &charter,
+        t0,
+    )
+    .unwrap();
+    let amendment = rrn_governance::proposal::proposal_records(
+        &AppendLog::new(&db),
+        &id,
+        &db,
+        &st.public_key(),
+    )
+    .unwrap()
+    .proposal
+    .unwrap();
+    for c in &founders[1..3] {
+        cosign_prop(&db, c, &amendment, t0);
+    }
+    for f in &founders {
+        vote_prop(&db, f, &amendment, VoteChoice::Yes, t0 + 1);
+    }
+
+    // The emergency activates in the very second the amendment comes due.
+    let due = amendment.implementation_at;
+    activate(&db, &st, &founders, due);
+
+    let err = rrn_governance::statute::record_implementation(
+        &mut AppendLog::new(&db),
+        &db,
+        &st,
+        &amendment,
+        due,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, StatuteError::CharterFrozenByEmergency(p) if p == id),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn an_emergency_proposal_in_the_activation_second_is_not_compressed() {
+    // Window compression keeps the strict boundary: a record admitted in the
+    // activation second is not governed by the emergency, so its window is the
+    // ordinary one.
+    let (db, founders, st) = three_founder_community();
+    let charter = rrn_governance::tally::effective_charter(&db, &station().public_key())
+        .unwrap()
+        .unwrap();
+    let t0 = 1_000_000;
+    activate(&db, &st, &founders, t0);
+
+    let p = propose_emergency(&db, &st, &charter, &founders[0], t0 + 3600, t0);
+    assert_eq!(p.voting_ends_at, t0 + 7 * DAY, "uncompressed 7-day window");
 }
 
 #[test]
