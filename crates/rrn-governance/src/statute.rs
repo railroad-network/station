@@ -188,7 +188,10 @@ pub fn record_implementation(
 /// Every proposal in force, derived from the log: for each enactment record, the
 /// proposal it names, kept only when that proposal genuinely passed under the
 /// Charter in force at its open position, and its enactment time was at or after
-/// its `implementation_at`. A later amendment changes neither answer.
+/// its `implementation_at`. A later amendment changes neither answer. A
+/// [`CharterAmendment`](ProposalKind::CharterAmendment) is kept only when its
+/// enactment record opened an epoch of the [`charter_timeline`], so a listed
+/// amendment is always one whose Charter took force.
 ///
 /// This is the queryable statutes surface. It re-derives legitimacy so a gossiped
 /// enactment record that should never have been written is not believed, and — for
@@ -234,6 +237,11 @@ pub fn enacted_statutes(
             continue;
         };
         if concluded_outcome(db, &records, governing, station)? != Some(ProposalOutcome::Passed) {
+            continue;
+        }
+        if matches!(proposal.kind, ProposalKind::CharterAmendment { .. })
+            && !timeline.iter().any(|epoch| epoch.from_seq == entry.seq)
+        {
             continue;
         }
         if out

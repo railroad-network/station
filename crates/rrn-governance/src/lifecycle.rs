@@ -1018,5 +1018,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(effective_charter(&db).unwrap().unwrap(), enacted_first);
+        assert_eq!(enacted_ids(&db, due + MONTH), vec![b.proposal_id]);
     }
 }
