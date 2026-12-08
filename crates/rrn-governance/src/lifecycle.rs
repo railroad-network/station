@@ -1020,4 +1020,66 @@ mod tests {
         assert_eq!(effective_charter(&db).unwrap().unwrap(), enacted_first);
         assert_eq!(enacted_ids(&db, due + MONTH), vec![b.proposal_id]);
     }
+
+    #[test]
+    fn an_enactment_logged_before_the_ballots_does_not_backdate_the_epoch() {
+        let db = fresh_db();
+        let station = test_station();
+        let members = establish_members(&db, &station, 5, NOW);
+        let v1 = genesis_body(&members, GovernanceStructure::default());
+        publish(&db, &members, &v1);
+
+        let v2 = amend(&v1, |c| c.governance_structure.statute_approval_pct = 75);
+        let amendment = proposal_at(
+            &members[0],
+            "Raise the statute bar",
+            ProposalKind::CharterAmendment { new_charter: v2 },
+            &v1,
+            NOW,
+        );
+        append_proposal(
+            &mut AppendLog::new(&db),
+            SignedPayload::sign(amendment.clone(), &members[0]),
+            &db,
+            &station,
+            &v1,
+            NOW,
+        )
+        .unwrap();
+        AppendLog::new(&db)
+            .append(
+                SignedPayload::sign(
+                    crate::statute::ProposalImplemented {
+                        proposal_id: amendment.proposal_id,
+                        implemented_at: amendment.implementation_at,
+                    },
+                    &station,
+                ),
+                NOW,
+            )
+            .unwrap();
+        let statute = proposal_at(&members[0], "Quiet hours", ProposalKind::Statute, &v1, NOW);
+        file_at(&db, &members, &statute, &v1, NOW, &SIXTY_PERCENT_YES);
+        let open_seq = crate::proposal::proposal_records(
+            &AppendLog::new(&db),
+            &statute.proposal_id,
+            &db,
+            &station.public_key(),
+        )
+        .unwrap()
+        .open_seq;
+
+        cosign_and_vote(&db, &members, &amendment, NOW, &[Yes; 5]);
+
+        assert_eq!(
+            crate::tally::charter_at(&db, open_seq, &station.public_key()).unwrap(),
+            Some(v1.clone()),
+            "ballots logged after the enactment record cannot move the epoch back"
+        );
+        assert_eq!(effective_charter(&db).unwrap().unwrap(), v1);
+        assert_eq!(
+            tally_at(&db, &statute, statute.voting_ends_at + 1).outcome,
+            Some(ProposalOutcome::Passed)
+        );
+    }
 }
