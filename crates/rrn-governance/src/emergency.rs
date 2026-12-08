@@ -1858,7 +1858,7 @@ fn cosign_already_present(
 
 /// Whether the declaration at `decl_seq`, or a self-signed co-signature toward it
 /// before `crossing_record_seq`, reached the bar at its own pin
-/// `(created_at, seq + 1)` counting signatures up to itself (ADR-0027 D1).
+/// counting signatures up to itself (ADR-0027 D1).
 #[allow(clippy::too_many_arguments)]
 fn an_earlier_candidate_crossed(
     log: &AppendLog,
@@ -1889,7 +1889,7 @@ fn an_earlier_candidate_crossed(
                 decl,
                 decl_hash,
                 decl_seq,
-                (entry.created_at, entry.seq + 1),
+                (entry.created_at, entry.seq),
                 entry.seq,
                 declaration_pct,
                 station,
