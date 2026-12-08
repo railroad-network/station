@@ -136,7 +136,8 @@ pub fn configured_vmk_threshold(data_dir: &Path) -> u8 {
 ///
 /// One trailing newline (`\n` or `\r\n`) is stripped and an empty passphrase is
 /// refused. On Unix the file must be an owner-only regular file, not a symlink,
-/// and every check runs on the one open handle that is read. Under the
+/// and every check runs on the one open handle that is read. The open does not
+/// block, so a FIFO at the path is refused rather than waited on. Under the
 /// encrypted profile the file must sit inside the mounted state volume
 /// (ADR-0024).
 pub fn read_passphrase_file(data_dir: &Path, path: &Path) -> Result<String> {
@@ -146,14 +147,21 @@ pub fn read_passphrase_file(data_dir: &Path, path: &Path) -> Result<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(nix::libc::O_NOFOLLOW);
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
     }
-    let mut file = options.open(path).with_context(|| {
-        format!(
-            "open the passphrase file {} (a symlink is refused)",
-            path.display()
-        )
-    })?;
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => {
+            bail!(
+                "the passphrase file {} is a symlink (refused)",
+                path.display()
+            )
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("open the passphrase file {}", path.display()))
+        }
+    };
     let meta = file
         .metadata()
         .with_context(|| format!("read the passphrase file {}", path.display()))?;
@@ -873,7 +881,22 @@ mod tests {
         let link = dir.path().join("linked.passphrase");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let err = format!("{:#}", read_passphrase_file(dir.path(), &link).unwrap_err());
-        assert!(err.contains("a symlink is refused"), "{err}");
+        assert!(err.contains("is a symlink (refused)"), "{err}");
+
+        let missing = dir.path().join("missing.passphrase");
+        let err = format!(
+            "{:#}",
+            read_passphrase_file(dir.path(), &missing).unwrap_err()
+        );
+        assert!(
+            err.contains("open the passphrase file") && !err.contains("symlink"),
+            "{err}"
+        );
+
+        let fifo = dir.path().join("fifo.passphrase");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+        let err = format!("{:#}", read_passphrase_file(dir.path(), &fifo).unwrap_err());
+        assert!(err.contains("is not a regular file"), "{err}");
 
         write("hunter2\n", 0o600);
         let text = "[network]\nlisten = \"127.0.0.1:7411\"\n[storage]\nat_rest = \"encrypted\"\n";
