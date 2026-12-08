@@ -136,7 +136,8 @@ pub fn configured_vmk_threshold(data_dir: &Path) -> u8 {
 ///
 /// One trailing newline (`\n` or `\r\n`) is stripped and an empty passphrase is
 /// refused. On Unix the file must be an owner-only regular file, not a symlink,
-/// and every check runs on the one open handle that is read. Under the
+/// and every check runs on the one open handle that is read. The open does not
+/// block, so a FIFO at the path is refused rather than waited on. Under the
 /// encrypted profile the file must sit inside the mounted state volume
 /// (ADR-0024).
 pub fn read_passphrase_file(data_dir: &Path, path: &Path) -> Result<String> {
@@ -146,14 +147,21 @@ pub fn read_passphrase_file(data_dir: &Path, path: &Path) -> Result<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(nix::libc::O_NOFOLLOW);
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
     }
-    let mut file = options.open(path).with_context(|| {
-        format!(
-            "open the passphrase file {} (a symlink is refused)",
-            path.display()
-        )
-    })?;
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => {
+            bail!(
+                "the passphrase file {} is a symlink or its path loops (refused)",
+                path.display()
+            )
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("open the passphrase file {}", path.display()))
+        }
+    };
     let meta = file
         .metadata()
         .with_context(|| format!("read the passphrase file {}", path.display()))?;
@@ -273,12 +281,27 @@ fn container_size_bytes(db_bytes: u64) -> u64 {
     (db_bytes.saturating_mul(4).saturating_add(256 * 1024 * 1024)).max(FLOOR)
 }
 
+/// A freshly armed VMK split, as [`encrypt_in_place`] hands it to the holders.
+pub struct ArmedVmk<'a> {
+    /// The VMK's derived `rrn1…` address, as the boot-dir descriptor records it.
+    pub vmk_address: String,
+    /// `K` — holders required to reconstruct.
+    pub threshold: u8,
+    /// One shard QR payload per holder.
+    pub shards: &'a [HolderShard],
+}
+
 /// `station encrypt-in-place` — migrate a plaintext station to the encrypted profile
 /// (ADR-0024 "Migration"): provision a keyslot-less container, move a consistent DB
 /// snapshot inside (never onto the plaintext root), re-encrypt the wallet inside
 /// under `new_passphrase`, arm the VMK split among `holders`, write the boot-dir
-/// descriptor, flip the config to the encrypted profile, and securely erase the
-/// plaintext originals. Returns the per-holder shard QR payloads to distribute.
+/// descriptor, hand the shares to `confirm_shares`, flip the config to the
+/// encrypted profile, and securely erase the plaintext originals.
+///
+/// `confirm_shares` must return `Ok` only once every holder has recorded their
+/// shard: from the config flip on, the shards are the only way to open the
+/// station. An `Err` from it aborts the migration with the plaintext station
+/// unchanged.
 ///
 /// Linux only. The volume is left **mounted** on success so the operator can start
 /// the daemon immediately; a later reboot needs a `station unlock` ceremony.
@@ -288,7 +311,8 @@ pub fn encrypt_in_place(
     new_passphrase: &str,
     holders: &[String],
     threshold: u8,
-) -> Result<Vec<HolderShard>> {
+    confirm_shares: &mut dyn FnMut(&ArmedVmk) -> Result<()>,
+) -> Result<()> {
     if new_passphrase.is_empty() {
         bail!("the new station passphrase must not be empty");
     }
@@ -301,11 +325,25 @@ pub fn encrypt_in_place(
     volume::ensure_platform_supported()?;
     #[cfg(target_os = "linux")]
     {
-        linux::encrypt_in_place(data_dir, passphrase, new_passphrase, holders, threshold)
+        linux::encrypt_in_place(
+            data_dir,
+            passphrase,
+            new_passphrase,
+            holders,
+            threshold,
+            confirm_shares,
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (data_dir, passphrase, new_passphrase, holders, threshold);
+        let _ = (
+            data_dir,
+            passphrase,
+            new_passphrase,
+            holders,
+            threshold,
+            confirm_shares,
+        );
         unreachable!("guarded by ensure_platform_supported")
     }
 }
@@ -433,7 +471,8 @@ mod linux {
         new_passphrase: &str,
         holders: &[String],
         threshold: u8,
-    ) -> Result<Vec<HolderShard>> {
+        confirm_shares: &mut dyn FnMut(&ArmedVmk) -> Result<()>,
+    ) -> Result<()> {
         let config = load_config(data_dir)?;
         if config.storage.at_rest == AtRestProfile::Encrypted {
             bail!("this station is already running the encrypted profile");
@@ -516,9 +555,10 @@ mod linux {
 
         // Everything past `provision` has mounted a container and attached a loop
         // device; a failure here would otherwise leave that orphan behind and the
-        // "already exists" guard would refuse the retry. Run the rest under a guard
-        // that tears the orphan down on error.
-        let outcome = migrate_after_provision(
+        // "already exists" guard would refuse the retry. Tear the orphan down on
+        // error, but only while config.toml still selects the plaintext profile:
+        // once the switch has landed, the container is the station.
+        let Err(err) = migrate_after_provision(
             data_dir,
             &plain,
             &enc,
@@ -528,17 +568,33 @@ mod linux {
             holders,
             threshold,
             &vmk,
-        );
-        if outcome.is_err() {
-            cleanup_orphan_container(&enc);
+            confirm_shares,
+        ) else {
+            return Ok(());
+        };
+        match load_config(data_dir).map(|c| c.storage.at_rest) {
+            Ok(AtRestProfile::Plaintext) => {
+                cleanup_orphan_container(&enc);
+                Err(err)
+            }
+            Ok(AtRestProfile::Encrypted) => Err(err.context(format!(
+                "{} selects the encrypted profile, so the container at {} is left in place",
+                data_dir.join(CONFIG_FILE).display(),
+                enc.container_path().display()
+            ))),
+            Err(read) => Err(err.context(format!(
+                "config.toml cannot be read ({read:#}), so the encrypted container {} is left \
+                 in place",
+                enc.container_path().display()
+            ))),
         }
-        outcome
     }
 
     /// The migration steps that run *after* the container is provisioned and mounted:
-    /// move state inside, arm the VMK, verify the migrated ledger, flip the config,
-    /// then securely erase the plaintext originals. Split out so [`encrypt_in_place`]
-    /// can tear down the mounted orphan if any of it fails.
+    /// move state inside, arm the VMK, verify the migrated ledger, have the holders
+    /// confirm their shares, flip the config, then securely erase the plaintext
+    /// originals. Split out so [`encrypt_in_place`] can tear down the mounted orphan
+    /// if any of it fails before the flip.
     #[allow(clippy::too_many_arguments)]
     fn migrate_after_provision(
         data_dir: &Path,
@@ -550,7 +606,8 @@ mod linux {
         holders: &[String],
         threshold: u8,
         vmk: &Vmk,
-    ) -> Result<Vec<HolderShard>> {
+        confirm_shares: &mut dyn FnMut(&ArmedVmk) -> Result<()>,
+    ) -> Result<()> {
         // Move state INSIDE the container — never onto the plaintext root.
         // 1. A consistent DB snapshot straight into the container (VACUUM INTO).
         rrn_storage::db::snapshot_to(&plain.db_path(), &enc.db_path())
@@ -585,41 +642,55 @@ mod linux {
             .context("write the VMK descriptor to the boot dir")?;
 
         // VERIFY the migrated ledger against the source BEFORE flipping the config or
-        // erasing the only other copy: the container's hash chain must verify and hold
-        // exactly as many entries as the plaintext original (ADR-0024 "…VACUUM INTO
-        // across, verify, then securely erase"). If this fails the config is still
-        // plaintext and the originals are intact, so the guard's teardown leaves a
-        // clean plaintext station.
-        {
-            let src = rrn_storage::db::Database::open(&plain.db_path())?;
-            let src_n = rrn_storage::log::AppendLog::new(&src)
-                .verify_chain()
-                .context("verify the source ledger before erase")?;
-            drop(src);
-            let dst = rrn_storage::db::Database::open(&enc.db_path())?;
-            let dst_n = rrn_storage::log::AppendLog::new(&dst)
-                .verify_chain()
-                .context("verify the migrated ledger before erase")?;
-            drop(dst);
-            if src_n != dst_n {
-                bail!(
-                    "migrated ledger has {dst_n} entries but the source has {src_n}; refusing to \
-                     erase the plaintext original (the container is mounted at {} — investigate)",
-                    enc.state_dir().display()
-                );
-            }
-        }
+        // erasing the only other copy (ADR-0024 "…VACUUM INTO across, verify, then
+        // securely erase"). If this fails the config is still plaintext and the
+        // originals are intact, so the guard's teardown leaves a clean plaintext
+        // station.
+        verify_migrated_ledger(plain, enc)?;
 
         sync_container(enc).context("flush the encrypted container to disk before erase")?;
 
-        // Only now — the migrated copy is verified good — flip the config to the
-        // encrypted profile (holder set NOT persisted here). A crash between here and
-        // the end of the erase below leaves a verified, mounted encrypted station but
-        // the still-un-erased plaintext originals (the whole ledger and wallet) on the
-        // boot dir — NOT harmless. `Station::open` detects that leftover on the next
-        // boot and refuses to run until the operator shreds it (see
-        // `boot_dir_plaintext_leftovers`).
-        write_encrypted_config(data_dir, config, enc, threshold)?;
+        // The flip below makes the shards the only key to the station, so the
+        // holders must have them first (ADR-0024, Clarification 2026-12-07 on the
+        // holder shares). Until the flip, a crash or a decline leaves the plaintext
+        // station authoritative.
+        confirm_shares(&ArmedVmk {
+            vmk_address: descriptor.vmk_address.to_string(),
+            threshold,
+            shards: &shards,
+        })?;
+        // The confirmation can take minutes, and meanwhile `station status` in
+        // another terminal tells the operator to tear down an interrupted
+        // migration. Switching onto a container that is gone would leave no
+        // station at all.
+        ensure_still_built(plain, enc, &descriptor.vmk_address).context(
+            "the encrypted station changed while the key shares were being confirmed, so \
+             nothing was switched: the plaintext station is intact",
+        )?;
+
+        // Only now — the migrated copy is verified good and the shares are held —
+        // flip the config to the encrypted profile (holder set NOT persisted here).
+        // A crash between here and the end of the erase below leaves a verified,
+        // mounted encrypted station but the still-un-erased plaintext originals (the
+        // whole ledger and wallet) on the boot dir — NOT harmless. `Station::open`
+        // detects that leftover on the next boot and refuses to run until the
+        // operator shreds it (see `boot_dir_plaintext_leftovers`).
+        if let Err(err) = write_encrypted_config(data_dir, config, enc, threshold) {
+            let switched =
+                load_config(data_dir).is_ok_and(|c| c.storage.at_rest == AtRestProfile::Encrypted);
+            if !switched {
+                return Err(err);
+            }
+            return Err(err.context(format!(
+                "the switch to the encrypted profile may not be on disk yet, and the holders \
+                 confirmed their key shares: the container is left mounted at {}. Run `sync`, \
+                 then check that {} still selects the encrypted profile before you securely \
+                 erase the plaintext station files left on the boot dir {} (e.g. `shred -u`)",
+                enc.state_dir().display(),
+                data_dir.join(CONFIG_FILE).display(),
+                enc.boot_dir().display()
+            )));
+        }
 
         // Erase exactly what the leftover check names, so a finished migration never
         // trips `Station::open`'s refusal. Secure erase is unreliable on
@@ -635,7 +706,60 @@ mod linux {
             }
         }
 
-        Ok(shards)
+        Ok(())
+    }
+
+    /// Fails unless the migrated ledger's hash chain verifies and holds exactly
+    /// as many entries as the plaintext original's.
+    fn verify_migrated_ledger(plain: &Layout, enc: &Layout) -> Result<()> {
+        let src = rrn_storage::db::Database::open(&plain.db_path())?;
+        let src_n = rrn_storage::log::AppendLog::new(&src)
+            .verify_chain()
+            .context("verify the source ledger before erase")?;
+        drop(src);
+        let dst = rrn_storage::db::Database::open(&enc.db_path())?;
+        let dst_n = rrn_storage::log::AppendLog::new(&dst)
+            .verify_chain()
+            .context("verify the migrated ledger before erase")?;
+        drop(dst);
+        if src_n != dst_n {
+            bail!(
+                "migrated ledger has {dst_n} entries but the source has {src_n}; refusing to \
+                 erase the plaintext original (the container is mounted at {} — investigate)",
+                enc.state_dir().display()
+            );
+        }
+        Ok(())
+    }
+
+    /// Fails unless the encrypted station whose shares were just confirmed is
+    /// still in place: the state dir mounted from this container's own crypt
+    /// mapping, the container file, a descriptor naming `vmk_address`, and a
+    /// ledger that still matches the source.
+    fn ensure_still_built(
+        plain: &Layout,
+        enc: &Layout,
+        vmk_address: &rrn_identity::address::Address,
+    ) -> Result<()> {
+        // Checked first: opening the ledger on an unmounted state dir would
+        // create an empty database on the plaintext root.
+        if !volume::state_dir_is_crypt_mount(enc.state_dir(), &enc.mapping_name())? {
+            bail!(
+                "{} is no longer mounted from the encrypted container",
+                enc.state_dir().display()
+            );
+        }
+        if !enc.container_path().is_file() {
+            bail!("the container {} is gone", enc.container_path().display());
+        }
+        let descriptor = VmkDescriptor::load_from_file(&enc.vmk_descriptor_path())?;
+        if descriptor.vmk_address != *vmk_address {
+            bail!(
+                "the VMK descriptor {} names another VMK",
+                enc.vmk_descriptor_path().display()
+            );
+        }
+        verify_migrated_ledger(plain, enc)
     }
 
     /// Flushes the mounted filesystem and then the container file it lives in,
@@ -811,7 +935,25 @@ mod tests {
         let link = dir.path().join("linked.passphrase");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let err = format!("{:#}", read_passphrase_file(dir.path(), &link).unwrap_err());
-        assert!(err.contains("a symlink is refused"), "{err}");
+        assert!(
+            err.contains("is a symlink or its path loops (refused)"),
+            "{err}"
+        );
+
+        let missing = dir.path().join("missing.passphrase");
+        let err = format!(
+            "{:#}",
+            read_passphrase_file(dir.path(), &missing).unwrap_err()
+        );
+        assert!(
+            err.contains("open the passphrase file") && !err.contains("symlink"),
+            "{err}"
+        );
+
+        let fifo = dir.path().join("fifo.passphrase");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+        let err = format!("{:#}", read_passphrase_file(dir.path(), &fifo).unwrap_err());
+        assert!(err.contains("is not a regular file"), "{err}");
 
         write("hunter2\n", 0o600);
         let text = "[network]\nlisten = \"127.0.0.1:7411\"\n[storage]\nat_rest = \"encrypted\"\n";
@@ -834,9 +976,10 @@ mod tests {
         std::fs::create_dir(dir.path().join(STATE_DIR_NAME)).unwrap();
 
         let holders = vec!["rrn1unused".to_string(); 3];
-        let err = encrypt_in_place(dir.path(), "old-pass", "new-pass", &holders, 2)
-            .err()
-            .expect("a rerun over a half-built container is refused");
+        let err = encrypt_in_place(dir.path(), "old-pass", "new-pass", &holders, 2, &mut |_| {
+            Ok(())
+        })
+        .expect_err("a rerun over a half-built container is refused");
         let msg = format!("{err:#}");
         assert!(msg.contains("was interrupted"), "{msg}");
         assert!(msg.contains("plaintext station here is intact"), "{msg}");
@@ -892,7 +1035,7 @@ mod tests {
     fn encrypt_in_place_refuses_an_empty_or_unchanged_new_passphrase() {
         let dir = tempfile::tempdir().unwrap();
         for (new, phrase) in [("", "must not be empty"), ("old", "must differ")] {
-            let Err(err) = encrypt_in_place(dir.path(), "old", new, &[], 2) else {
+            let Err(err) = encrypt_in_place(dir.path(), "old", new, &[], 2, &mut |_| Ok(())) else {
                 panic!("a new passphrase of {new:?} must be refused");
             };
             assert!(format!("{err:#}").contains(phrase), "{err:#}");

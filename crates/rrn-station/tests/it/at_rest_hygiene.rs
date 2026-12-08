@@ -78,9 +78,9 @@ async fn encrypted_artifacts_without_the_profile_fail_closed() {
 }
 
 /// `encrypt-in-place` died after provisioning but before it switched the
-/// config: the plaintext station is the only copy whose key still exists, so
-/// the refusal must say so and must not send the operator to an encrypted
-/// config, under which the leftover check would ask them to shred it.
+/// config: the plaintext station is authoritative, so the refusal must say so
+/// and must not send the operator to an encrypted config, under which the
+/// leftover check would ask them to shred it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interrupted_migration_keeps_the_plaintext_station() {
     let dir = tempfile::tempdir().unwrap();

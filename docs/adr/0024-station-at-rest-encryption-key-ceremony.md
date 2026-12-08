@@ -486,6 +486,58 @@ archive made afterwards opens under the old passphrase again. The mitigation is
 the runbook's step to destroy the pre-migration archives once a post-migration
 backup restores in a drill.
 
+## Clarification (2026-12-07) — no config switch until the holders hold their shares
+
+*Recorded by the maintainer; in force with the change that implements it.*
+
+"Migration and re-bootstrap" orders the migration (provision, arm the VMK
+split, move state inside, verify, securely erase) but does not say when the
+holders receive their shares. As built, `encrypt-in-place` switched
+`config.toml` to the encrypted profile and erased the plaintext originals
+before it printed the shares. A crash in that window left a station whose
+config selects the encrypted profile, whose plaintext copy was being erased,
+and whose VMK no holder had: after the next reboot no ceremony could unlock
+it, and `station status` still reported VMK custody. Review of the change that
+made the migration durable found this. Under this profile:
+
+- **No config switch until the shares are shown and confirmed.** After the
+  migrated ledger verifies and the container is flushed, `encrypt-in-place`
+  shows every holder share and the VMK address, and waits for the operator to
+  type the address's last 6 characters once every holder has scanned and
+  stored their share. It then checks again that the state dir is still
+  mounted from this container's mapping, that the container and a descriptor
+  naming the same VMK are in place, and that the migrated ledger still
+  verifies, because the wait can be long and the station can be torn down
+  meanwhile. Only then does it switch `config.toml` and erase the plaintext
+  originals. The holders must be present for the whole command.
+- **Until the switch, the plaintext station is authoritative.** A crash, an
+  interrupt, a declined confirmation, or end of input before confirmation
+  leaves `config.toml` on the plaintext profile and the plaintext wallet and
+  ledger intact. A declined confirmation or end of input also tears the
+  container down when it can be unmounted. A crash or an interrupt leaves it
+  in place (mounted, unless the machine restarted), and the
+  interrupted-migration refusal applies until the operator tears it down;
+  while a confirmation is still waiting, that refusal says to answer or
+  decline it rather than tear anything down. Shares already printed open only
+  the half-built container, so they are useless once it is torn down. This
+  replaces the reason the previous Clarification gives for the
+  interrupted-migration refusal ("that container's key shares were never
+  handed out"); the refusal still applies.
+- **Teardown happens only while `config.toml` selects the plaintext
+  profile.** A failure after the switch has landed (for example, the
+  directory fsync after the atomic rename) leaves the container in place: it
+  is the station. Because the switch may not have reached the disk, the
+  error says to run `sync` and confirm that `config.toml` selects the
+  encrypted profile before securely erasing the plaintext leftovers, an
+  erase `station run` then also requires. A `config.toml` that cannot be read also
+  leaves the container in place.
+- **`station status` reports VMK custody only under the encrypted profile**,
+  which now implies the holders confirmed their shares.
+
+*Residual:* the confirmation is the operator's word that every holder stored
+their share, not a proof. A holder who loses a share before the first ceremony
+is tolerated only up to `N − K` holders, as at any later boot.
+
 ## Alternatives Considered
 
 - **SQLCipher (transparent full-DB page encryption).** The reflexive choice, and

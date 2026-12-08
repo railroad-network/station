@@ -32,6 +32,7 @@ use rrn_identity::recovery::ceremony::{self, RecoveryRequest};
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
+use rrn_station::config::AtRestProfile;
 use rrn_station::recovery::{HolderShard, REQUEST_QR_PREFIX, RESPONSE_PREFIX, SHARD_QR_PREFIX};
 use rrn_station::storage::vmk::{self, Vmk};
 use rrn_station::storage::volume::{self, DmCryptVolume, MountHelper, SudoCryptsetupHelper};
@@ -87,8 +88,23 @@ impl TestVolume {
     fn provision(vmk: &Vmk) -> Self {
         let work = tempfile::tempdir().unwrap();
         let boot_dir = work.path().to_path_buf();
-        let container = boot_dir.join("state.img");
-        let state_dir = boot_dir.join("state");
+        let vol = Self::at(work, boot_dir);
+        let helper = SudoCryptsetupHelper;
+        helper
+            .provision(
+                &vol.container,
+                64 * 1024 * 1024,
+                &vmk.key_bytes(),
+                &vol.mapping,
+                &vol.state_dir,
+            )
+            .expect("provision container");
+        vol
+    }
+
+    /// The default-layout volume of the boot dir `boot_dir` inside `work`,
+    /// whether or not anything has provisioned it yet.
+    fn at(work: tempfile::TempDir, boot_dir: PathBuf) -> Self {
         // Canonicalize the boot dir before hashing, exactly as `Layout::mapping_name`
         // does, so this mount's mapping equals the one `Station::open`'s strict guard
         // recomputes even when TMPDIR resolves through a symlink.
@@ -97,21 +113,11 @@ impl TestVolume {
             "rrnstate-{}",
             &Hash::of(canonical.to_string_lossy().as_bytes()).to_hex()[..12]
         );
-        let helper = SudoCryptsetupHelper;
-        helper
-            .provision(
-                &container,
-                64 * 1024 * 1024,
-                &vmk.key_bytes(),
-                &mapping,
-                &state_dir,
-            )
-            .expect("provision container");
         TestVolume {
             _work: work,
+            container: boot_dir.join("state.img"),
+            state_dir: boot_dir.join("state"),
             boot_dir,
-            container,
-            state_dir,
             mapping,
         }
     }
@@ -655,6 +661,335 @@ fn strict_guard_matches_only_this_containers_mapping() {
         !volume::state_dir_is_crypt_mount(&vol.state_dir, "rrnstate-000000000000").unwrap(),
         "strict guard rejects a different mapping name at the same mount point"
     );
+}
+
+/// The prompt `station encrypt-in-place` shows before it switches the config.
+const CONFIRM_PROMPT: &str = "type the last 6 characters of the VMK address";
+
+/// Runs `station encrypt-in-place` on a fresh plaintext station with `answer`
+/// as its whole stdin, and checks that it failed and left that station as it
+/// was. Returns the command's stderr.
+fn unconfirmed_migration_stderr(answer: &[u8]) -> String {
+    use std::io::Write as _;
+    require_dmcrypt();
+    let (_kps, holders) = holder_set(3);
+    let work = tempfile::tempdir().unwrap();
+    let boot = work.path().join("boot");
+    rrn_station::Station::init(&boot, "old-pass").unwrap();
+    let vol = TestVolume::at(work, boot.clone());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_station"))
+        .arg("--data-dir")
+        .arg(&boot)
+        .arg("encrypt-in-place")
+        .args(holders.iter().flat_map(|h| ["--holder", h.as_str()]))
+        .args(["--threshold", "2"])
+        .env("RRN_PASSPHRASE", "old-pass")
+        .env("RRN_NEW_PASSPHRASE", "new-pass")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(answer).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains(CONFIRM_PROMPT), "{stderr}");
+    assert!(
+        stderr.contains("the key shares were not confirmed"),
+        "{stderr}"
+    );
+    let config = std::fs::read_to_string(boot.join("config.toml")).unwrap();
+    assert!(!config.contains("at_rest = \"encrypted\""), "{config}");
+    assert!(boot.join("wallet.rrnwallet").exists(), "{stderr}");
+    assert!(boot.join("station.db").exists(), "{stderr}");
+    for gone in [&vol.container, &vol.state_dir, &boot.join("vmk.descriptor")] {
+        assert!(
+            !gone.exists(),
+            "{} must be torn down\n{stderr}",
+            gone.display()
+        );
+    }
+    stderr
+}
+
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn encrypt_in_place_refuses_to_switch_when_stdin_closes_unanswered() {
+    unconfirmed_migration_stderr(b"");
+}
+
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn encrypt_in_place_asks_again_after_a_wrong_confirmation() {
+    let stderr = unconfirmed_migration_stderr(b"zzzzzz\n");
+    assert!(
+        stderr.contains("That is not the end of the VMK address"),
+        "{stderr}"
+    );
+}
+
+/// Kills `station encrypt-in-place` at each of its secure-erase calls in turn
+/// (a `shred` stand-in first on PATH) until one run finishes. ADR-0024: a
+/// station whose config selects the encrypted profile must have shown every
+/// holder share and had the operator confirm them, or no holder can unlock it.
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn a_killed_migration_never_selects_the_encrypted_profile_with_unconfirmed_shares() {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::ExitStatusExt as _;
+    require_dmcrypt();
+    let station = env!("CARGO_BIN_EXE_station");
+    let (_kps, holders) = holder_set(3);
+
+    for kill_at in 1..=20 {
+        let work = tempfile::tempdir().unwrap();
+        let boot = work.path().join("boot");
+        let fake = work.path().join("fake");
+        std::fs::create_dir(&fake).unwrap();
+        let init = Command::new(station)
+            .arg("--data-dir")
+            .arg(&boot)
+            .arg("init")
+            .env("RRN_PASSPHRASE", "old-pass")
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "init: {init:?}");
+        let vol = TestVolume::at(work, boot.clone());
+
+        let shred = fake.join("shred");
+        std::fs::write(
+            &shred,
+            format!(
+                "#!/bin/sh\n\
+                 c=$(cat {count} 2>/dev/null || echo 0); c=$((c+1)); echo $c > {count}\n\
+                 if [ $c -ge {kill_at} ]; then kill -9 $PPID; sleep 5; exit 1; fi\n\
+                 exec /usr/bin/shred \"$@\"\n",
+                count = fake.join("count").display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shred, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut child = Command::new(station)
+            .arg("--data-dir")
+            .arg(&boot)
+            .arg("encrypt-in-place")
+            .args(holders.iter().flat_map(|h| ["--holder", h.as_str()]))
+            .args(["--threshold", "2"])
+            .env("RRN_PASSPHRASE", "old-pass")
+            .env("RRN_NEW_PASSPHRASE", "new-pass")
+            .env(
+                "PATH",
+                format!("{}:{}", fake.display(), std::env::var("PATH").unwrap()),
+            )
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let drain_stdout = std::thread::spawn(move || {
+            let mut out = String::new();
+            let _ = stdout.read_to_string(&mut out);
+        });
+        let mut stderr = String::new();
+        let mut asked = false;
+        for line in std::io::BufReader::new(child.stderr.take().unwrap()).lines() {
+            let line = line.unwrap();
+            if let Some(address) = line.strip_prefix("VMK address: ") {
+                let tail = &address[address.len() - 6..];
+                let _ = writeln!(stdin, "{tail}");
+            }
+            asked |= line.contains(CONFIRM_PROMPT);
+            stderr.push_str(&line);
+            stderr.push('\n');
+        }
+        drop(stdin);
+        drain_stdout.join().unwrap();
+        let status = child.wait().unwrap();
+
+        let config = std::fs::read_to_string(boot.join("config.toml")).unwrap();
+        let shares_shown = stderr.matches(SHARD_QR_PREFIX).count();
+        if config.contains("at_rest = \"encrypted\"") {
+            assert!(
+                shares_shown == holders.len() && asked,
+                "killed at shred call {kill_at}: config.toml selects the encrypted profile \
+                 but {shares_shown} of {} shares were shown, confirmation asked = {asked}\n{stderr}",
+                holders.len()
+            );
+        } else {
+            assert!(boot.join("wallet.rrnwallet").exists(), "{stderr}");
+            assert!(boot.join("station.db").exists(), "{stderr}");
+        }
+        drop(vol);
+        if status.signal().is_none() {
+            assert!(status.success(), "{stderr}");
+            assert!(kill_at > 1, "the migration erased nothing");
+            return;
+        }
+    }
+    panic!("the migration was still being killed after 20 erase calls");
+}
+
+/// The holders get their shares while config.toml still selects the plaintext
+/// profile, and only a confirmation lets the migration switch it (ADR-0024).
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn encrypt_in_place_switches_the_config_only_after_the_shares_are_confirmed() {
+    use rrn_station::storage::admin;
+    require_dmcrypt();
+    let (_kps, holders) = holder_set(3);
+    let work = tempfile::tempdir().unwrap();
+    let boot = work.path().join("boot");
+    rrn_station::Station::init(&boot, "old-pass").unwrap();
+    let _vol = TestVolume::at(work, boot.clone());
+    let profile = || {
+        let path = boot.join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        rrn_station::config::StationConfig::parse(&text, &path)
+            .unwrap()
+            .storage
+            .at_rest
+    };
+
+    let mut seen = None;
+    admin::encrypt_in_place(&boot, "old-pass", "new-pass", &holders, 2, &mut |armed| {
+        seen = Some((
+            profile(),
+            armed.vmk_address.clone(),
+            armed.threshold,
+            armed.shards.len(),
+        ));
+        Ok(())
+    })
+    .unwrap();
+
+    let descriptor = vmk::VmkDescriptor::load_from_file(&boot.join("vmk.descriptor")).unwrap();
+    assert_eq!(
+        seen,
+        Some((
+            AtRestProfile::Plaintext,
+            descriptor.vmk_address.to_string(),
+            2,
+            3
+        )),
+        "the shares are shown before the switch"
+    );
+    assert_eq!(profile(), AtRestProfile::Encrypted);
+    let report = admin::status(&boot).unwrap();
+    assert_eq!(report.encrypted.unwrap().total, Some(3));
+}
+
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn declining_the_shares_leaves_the_plaintext_station_unchanged() {
+    use rrn_station::storage::admin;
+    require_dmcrypt();
+    let (_kps, holders) = holder_set(3);
+    let work = tempfile::tempdir().unwrap();
+    let boot = work.path().join("boot");
+    rrn_station::Station::init(&boot, "old-pass").unwrap();
+    let vol = TestVolume::at(work, boot.clone());
+
+    let err = admin::encrypt_in_place(&boot, "old-pass", "new-pass", &holders, 2, &mut |_| {
+        anyhow::bail!("a holder is missing")
+    })
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("a holder is missing"),
+        "{err:#}"
+    );
+
+    let report = admin::status(&boot).unwrap();
+    assert_eq!(report.profile, "plaintext");
+    assert!(report.encrypted.is_none(), "no custody claim");
+    rrn_identity::wallet::WalletContents::load_from_file(
+        &boot.join("wallet.rrnwallet"),
+        "old-pass",
+    )
+    .expect("the plaintext wallet opens with the old passphrase");
+    assert!(boot.join("station.db").exists());
+    let mapping = Path::new("/dev/mapper").join(&vol.mapping);
+    for gone in [
+        &vol.container,
+        &vol.state_dir,
+        &boot.join("vmk.descriptor"),
+        &mapping,
+    ] {
+        assert!(!gone.exists(), "{} must be torn down", gone.display());
+    }
+}
+
+/// While the confirmation prompt waits, `station status` tells an operator in
+/// another terminal to tear the half-built container down. Confirming after
+/// that must not switch the config onto a container that no longer exists.
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn confirming_after_the_container_was_torn_down_switches_nothing() {
+    use rrn_station::storage::admin;
+    require_dmcrypt();
+    let (_kps, holders) = holder_set(3);
+    // Each tamper returns the loop devices it orphaned, for the test to detach.
+    type Tamper = fn(&TestVolume) -> Vec<String>;
+    let tampers: [(&str, Tamper); 3] = [
+        ("the whole teardown", |vol| {
+            vol.close();
+            std::fs::remove_file(&vol.container).unwrap();
+            std::fs::remove_file(vol.boot_dir.join("vmk.descriptor")).unwrap();
+            std::fs::remove_dir(&vol.state_dir).unwrap();
+            Vec::new()
+        }),
+        // A busy `umount` the operator skipped past: the volume stays mounted.
+        ("the container file alone", |vol| {
+            let loops = loop_devices(&vol.container);
+            std::fs::remove_file(&vol.container).unwrap();
+            loops
+        }),
+        ("the descriptor alone", |vol| {
+            std::fs::remove_file(vol.boot_dir.join("vmk.descriptor")).unwrap();
+            Vec::new()
+        }),
+    ];
+    for (what, tamper) in tampers {
+        let work = tempfile::tempdir().unwrap();
+        let boot = work.path().join("boot");
+        rrn_station::Station::init(&boot, "old-pass").unwrap();
+        let vol = TestVolume::at(work, boot.clone());
+
+        let mut orphaned = Vec::new();
+        let result =
+            admin::encrypt_in_place(&boot, "old-pass", "new-pass", &holders, 2, &mut |_| {
+                orphaned = tamper(&vol);
+                Ok(())
+            });
+        for dev in &orphaned {
+            let _ = Command::new("sudo")
+                .args(["-n", "losetup", "-d", dev])
+                .output();
+        }
+        let err = result.expect_err(what);
+        assert!(
+            format!("{err:#}").contains("nothing was switched"),
+            "{what}: {err:#}"
+        );
+
+        let config = std::fs::read_to_string(boot.join("config.toml")).unwrap();
+        assert!(
+            !config.contains("at_rest = \"encrypted\""),
+            "{what}: {config}"
+        );
+        rrn_identity::wallet::WalletContents::load_from_file(
+            &boot.join("wallet.rrnwallet"),
+            "old-pass",
+        )
+        .unwrap_or_else(|e| panic!("{what}: the plaintext wallet must open: {e:#}"));
+        assert!(boot.join("station.db").exists(), "{what}");
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -120,7 +120,9 @@ enum Command {
     /// member-keyed LUKS container, move the wallet and ledger inside, and split the
     /// Volume Master Key across holders (ADR-0024). Linux only. One-way — keep a
     /// backup first, and destroy the old media afterward (secure erase is unreliable
-    /// on flash/SD).
+    /// on flash/SD). The holders must be present: their shares are shown, and the
+    /// operator must confirm every holder recorded theirs before the station
+    /// switches to the encrypted profile.
     EncryptInPlace {
         /// A VMK holder's `rrn1…` address. Repeat once per holder (N total).
         #[arg(long = "holder", required = true, value_name = "ADDRESS")]
@@ -320,19 +322,51 @@ fn cmd_encrypt_in_place(
          disk, and it keeps opening every backup made before the migration."
     );
     let new_passphrase = read_new_passphrase()?;
-    let shards = rrn_station::storage::admin::encrypt_in_place(
+    rrn_station::storage::admin::encrypt_in_place(
         data_dir,
         &passphrase,
         &new_passphrase,
         holders,
         threshold,
+        &mut |armed| {
+            print_holder_shards(armed.shards, armed.threshold);
+            eprintln!("VMK address: {}", armed.vmk_address);
+            confirm_shares_recorded(&armed.vmk_address)
+        },
     )?;
-    print_holder_shards(&shards, threshold);
     eprintln!(
         "Migration complete and the volume is mounted. Start the daemon with `station run`.\n\
          On the next reboot the volume is a locked brick until `station unlock`."
     );
     Ok(())
+}
+
+/// Waits for the operator to type the last 6 characters of `vmk_address` on
+/// stdin, the sign that every holder has stored their shard.
+fn confirm_shares_recorded(vmk_address: &str) -> Result<()> {
+    use std::io::BufRead;
+    let tail = &vmk_address[vmk_address.len().saturating_sub(6)..];
+    eprint!(
+        "The station switches to the encrypted profile next; from then on these shares are the \
+         only way to unlock it.\nOnce every holder has scanned and stored their share, type the \
+         last 6 characters of the VMK address: "
+    );
+    for line in std::io::stdin().lock().lines() {
+        if line
+            .context("read the confirmation")?
+            .trim()
+            .eq_ignore_ascii_case(tail)
+        {
+            return Ok(());
+        }
+        eprint!("That is not the end of the VMK address. Type its last 6 characters: ");
+    }
+    eprintln!();
+    anyhow::bail!(
+        "the key shares were not confirmed, so nothing was switched: the plaintext station is \
+         unchanged. Run `station status` to see whether the half-built container is still \
+         in place"
+    )
 }
 
 /// Reads holder `rrnrecover-resp:` response lines from stdin until a blank line.
