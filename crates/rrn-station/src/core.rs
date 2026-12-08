@@ -2635,7 +2635,9 @@ impl Core {
     }
 
     /// Appends a station-signed [`StockConsumed`] for a settled payment that is a
-    /// purchase the provider agreed to, and refreshes the listing in browse.
+    /// purchase the provider agreed to, and refreshes the listing in browse. The
+    /// settlement sweep reaches it, and so does a dispute that settles its
+    /// transaction (see [`Core::attest_settled_sale`]).
     ///
     /// The station signs this under its ADR-0005 authority, so it attests only
     /// what the provider consented to (ADR-0010 "Linking transactions to
@@ -2646,11 +2648,12 @@ impl Core {
     /// payment request, a price nobody agreed — consumes nothing. Only a listing
     /// still on offer that *tracks* stock is decremented at all.
     ///
-    /// `snapshot` is the sweep's pre-settle ledger view, which holds every
-    /// payment an earlier attestation names. The listing's attestations are
-    /// re-read on every call, so two payments settling in one sweep against one
-    /// agreement consume one unit. Declining to attest is not an error: the
-    /// settlement it follows already stands.
+    /// `snapshot` is a ledger view that holds this payment and every payment an
+    /// earlier attestation names: the sweep's pre-settle view, or the view after a
+    /// dispute settled. The listing's attestations are re-read on every call, so
+    /// two payments settling in one sweep against one agreement consume one unit.
+    /// Declining to attest is not an error: the settlement it follows already
+    /// stands.
     fn attest_sale(
         &mut self,
         claim: &SaleClaim,
@@ -2741,6 +2744,24 @@ impl Core {
         ) {
             Ok(_) => self.reindex_listing(&claim.listing_id),
             Err(e) => tracing::warn!(error = %e, "could not attest a sale"),
+        }
+    }
+
+    /// The snapshot is derived after the dispute settled the transaction, so it
+    /// holds the payment and every earlier attested one (ADR-0014 §5, §6).
+    fn attest_settled_sale(&mut self, tx_id: TransactionId, now: i64) {
+        let snapshot = match LedgerSnapshot::derive(
+            &AppendLog::new(&self.db),
+            &self.station_pubkey(),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, tx = ?tx_id, "could not read the log to attest a disputed sale");
+                return;
+            }
+        };
+        if let Some(claim) = snapshot.get(&tx_id).and_then(sale_claim) {
+            self.attest_sale(&claim, tx_id, &snapshot, now);
         }
     }
 
@@ -4078,10 +4099,15 @@ impl Core {
                 &anchor,
                 now,
             ) {
-                Ok(outcome) => resolved.push(rpc::DisputeResolvedRow {
-                    tx_id: id.0.to_string(),
-                    resolution: resolution_name(outcome).to_string(),
-                }),
+                Ok(outcome) => {
+                    if settles(outcome) {
+                        self.attest_settled_sale(id, now);
+                    }
+                    resolved.push(rpc::DisputeResolvedRow {
+                        tx_id: id.0.to_string(),
+                        resolution: resolution_name(outcome).to_string(),
+                    });
+                }
                 Err(e) if targeted => return Err(dispute_err(e)),
                 Err(e) => {
                     tracing::warn!(tx = ?id, error = %e, "dispute_resolve sweep: skipping failed dispute");
@@ -4478,7 +4504,12 @@ impl Core {
         for id in ids {
             match resolve(&self.db, &founders, &station, &id, &params, &anchor, now) {
                 Ok(Resolution::Pending) => {}
-                Ok(_) => resolved += 1,
+                Ok(outcome) => {
+                    resolved += 1;
+                    if settles(outcome) {
+                        self.attest_settled_sale(id, now);
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(tx = ?id, error = %e, "dispute resolution failed");
                 }
@@ -8214,6 +8245,21 @@ fn resolution_name(r: Resolution) -> &'static str {
     }
 }
 
+/// ADR-0014 §5, §6.
+fn settles(r: Resolution) -> bool {
+    match r {
+        Resolution::Rejected
+        | Resolution::Lapsed
+        | Resolution::EscalationRejected
+        | Resolution::EscalationLapsed => true,
+        Resolution::Upheld
+        | Resolution::EscalationUpheld
+        | Resolution::Pending
+        | Resolution::AwaitingAppeal
+        | Resolution::EscalationPending => false,
+    }
+}
+
 /// Parses the wire reason string for a `dispute_escalate` call into the typed
 /// [`EscalationReason`].
 fn parse_escalation_reason(s: &str) -> Result<EscalationReason, rpc::RpcError> {
@@ -8447,8 +8493,8 @@ fn proposal_of(state: &TransactionState) -> Option<&TransactionProposal> {
 }
 
 /// The sale a settled payment claims: the listing its payer signed into the
-/// proposal, and who paid whom how much. Only a claim — the settlement sweep
-/// attests it against the listing's agreed inquiries before consuming stock.
+/// proposal, and who paid whom how much. Only a claim — [`Core::attest_sale`]
+/// checks it against the listing's agreed inquiries before consuming stock.
 struct SaleClaim {
     listing_id: ListingId,
     buyer: Address,
