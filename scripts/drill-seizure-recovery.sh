@@ -165,9 +165,13 @@ drill_encrypted() {
   pass "marker present inside the decrypted volume (as expected)"
 
   info "backup refuses the node's own disk"
-  if "$STATION" --data-dir "$BOOT" backup --out "$BOOT/x.rrnbak" >/dev/null 2>&1; then
+  local refusal
+  if refusal="$(RRN_PASSPHRASE="$RRN_NEW_PASSPHRASE" "$STATION" --data-dir "$BOOT" \
+      backup --out "$BOOT/x.rrnbak" 2>&1 >/dev/null)"; then
     fail "station backup wrote onto the unencrypted boot dir"
   fi
+  grep -q "not the node's unencrypted disk" <<<"$refusal" \
+    || fail "backup onto the boot dir failed for another reason: $refusal"
   [[ ! -e "$BOOT/x.rrnbak" ]] || fail "a refused backup left a file on the boot dir"
   pass "backup onto the boot dir refused"
 
@@ -175,9 +179,11 @@ drill_encrypted() {
   RRN_PASSPHRASE="$RRN_NEW_PASSPHRASE" "$STATION" --data-dir "$BOOT" backup --out "$SHM_ARCHIVE" \
     >/dev/null 2>&1 || fail "backup to /dev/shm under the new passphrase failed"
   rm -f "$SHM_ARCHIVE"
-  if "$STATION" --data-dir "$BOOT" backup --out "$SHM_ARCHIVE" >/dev/null 2>&1; then
+  if refusal="$("$STATION" --data-dir "$BOOT" backup --out "$SHM_ARCHIVE" 2>&1 >/dev/null)"; then
     fail "the pre-migration passphrase still opens the migrated wallet"
   fi
+  grep -q "wrong passphrase" <<<"$refusal" \
+    || fail "the old-passphrase backup failed for another reason: $refusal"
   [[ ! -e "$SHM_ARCHIVE" ]] || fail "a refused backup left an archive in /dev/shm"
   pass "new passphrase opens the wallet; the old one does not"
 

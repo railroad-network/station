@@ -426,7 +426,8 @@ pub fn create_backup(
 
 /// Refuses a backup destination on the node's own unencrypted disk (ADR-0024):
 /// the filesystem of `boot_dir` or of `/`. Judged by the nearest existing
-/// ancestor of `out_path`, so a file not yet written is placed by its directory.
+/// ancestor of `out_path`'s directory, where the archive is written: a symlink
+/// at `out_path` is replaced, not followed.
 pub fn check_destination_off_boot_media(boot_dir: &Path, out_path: &Path) -> Result<()> {
     let absolute = if out_path.is_absolute() {
         out_path.to_path_buf()
@@ -437,6 +438,7 @@ pub fn check_destination_off_boot_media(boot_dir: &Path, out_path: &Path) -> Res
     };
     let existing = absolute
         .ancestors()
+        .skip(1)
         .find(|p| p.exists())
         .context("no part of the backup path exists")?;
     for disk in [boot_dir, Path::new("/")] {
@@ -1256,6 +1258,19 @@ mod tests {
                 "{err:#}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_destination_is_judged_by_its_directory() {
+        let boot = tempfile::tempdir().unwrap();
+        let out = boot.path().join("x.rrnbak");
+        std::os::unix::fs::symlink("/dev/null", &out).unwrap();
+        let err = check_destination_off_boot_media(boot.path(), &out).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not the node's unencrypted disk"),
+            "{err:#}"
+        );
     }
 
     #[cfg(target_os = "linux")]

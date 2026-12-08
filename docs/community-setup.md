@@ -1317,7 +1317,7 @@ on the docs site.
 ```sh
 # lifecycle
 station init                      # once: create identity + storage (prompts passphrase)
-station run                       # serve (prompts passphrase, or RRN_PASSPHRASE)
+station run                       # serve (prompts passphrase, or RRN_PASSPHRASE_FILE / RRN_PASSPHRASE)
 
 # phones
 station pair-mobile               # list pending pair requests + codes

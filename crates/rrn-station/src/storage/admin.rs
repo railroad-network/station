@@ -597,7 +597,10 @@ mod linux {
         // trips `Station::open`'s refusal. Secure erase is unreliable on
         // wear-levelled flash/SD; the caller must warn.
         for path in boot_dir_plaintext_leftovers(data_dir) {
-            if path.is_dir() {
+            let is_link = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink());
+            if is_link {
+                let _ = std::fs::remove_file(&path);
+            } else if path.is_dir() {
                 secure_erase_dir(&path);
             } else {
                 secure_erase(&path);
