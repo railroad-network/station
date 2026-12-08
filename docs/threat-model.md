@@ -2887,6 +2887,25 @@ channel.
   they cannot pass. The cosign threshold is a fixed constant, not Charter-tunable
   in Phase 1, so a community cannot raise its own spam bar.
 
+#### Governance derivation cost
+
+- *Threat:* every governance read and the hourly enactment sweep re-derive each
+  proposal from the log, so the one core thread spends time quadratic in the
+  number of proposals, and a member who files many proposals slows every phone
+  read and sweep.
+- *Mitigation (shipped):* a request derives governance state in one log pass plus
+  one scoring context per distinct electorate pin it touches, built lazily
+  (`rrn_governance::derive::GovernanceState`). An equivalence property test holds
+  it to the per-proposal derivation it replaced. The writer memoizes the settled
+  facts of every proposal whose window has closed (`ConcludedMemo`), so the hourly
+  sweep and phone reads cost O(N · open proposals) for a log of N entries; the
+  sweep visits only passed, due, unenacted proposals. The memo is a cache: in
+  memory only, empty after a restart, never read by an append guard or on a
+  replica, and cleared if the founder charter changes or a co-signature or ballot
+  for a memoized proposal is logged after it was memoized.
+- *Residual risk:* each open proposal still costs a scoring context per request,
+  and the first derivation after a restart pays for every proposal once.
+
 #### Vote buying and coercion
 
 - *Threat:* an actor pays members to vote a chosen way, or coerces/retaliates
