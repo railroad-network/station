@@ -312,7 +312,7 @@ fn provisioning_is_private_and_leaves_no_keyslot_passphrase() {
         "state dir owner"
     );
 
-    // Other lane tests provision concurrently and hold their own pass dir for a
+    // Other lane tests provision in parallel and hold their own pass dir for a
     // moment, so wait for /dev/shm to drain; a leaked dir never does.
     let leftovers = || -> Vec<String> {
         std::fs::read_dir("/dev/shm")

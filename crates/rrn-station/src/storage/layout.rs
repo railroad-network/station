@@ -229,9 +229,6 @@ impl Layout {
 /// The first encrypted-profile artifact (the container, then the VMK
 /// descriptor) present in `boot_dir` while `config` selects the plaintext
 /// profile, if any.
-///
-/// A lost or replaced `config.toml` reads as the plaintext default; starting on
-/// it would serve a fresh plaintext station beside the encrypted one.
 pub fn encrypted_artifacts_without_profile(
     boot_dir: &Path,
     config: &StationConfig,

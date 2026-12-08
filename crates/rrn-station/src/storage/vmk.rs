@@ -149,12 +149,10 @@ impl VmkDescriptor {
         })
     }
 
-    /// Writes the descriptor to `path` atomically and owner-only (fsynced temp
-    /// file + rename + directory fsync), so a power loss mid-write cannot leave a
-    /// truncated or zero-length descriptor — losing it would lock the
-    /// operator out of `begin_unlock` even with a valid quorum, since the descriptor
-    /// carries the VMK address the ceremony reconstructs against. Plain, not
-    /// encrypted — it is non-secret.
+    /// Writes the descriptor to `path` atomically and owner-only, so a power loss
+    /// cannot leave a truncated descriptor: losing it locks the operator out of
+    /// `begin_unlock` even with a valid quorum. Plain, not encrypted — it is
+    /// non-secret.
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
         crate::fsutil::write_private_atomic(path, &self.to_canonical_bytes())
             .with_context(|| format!("write VMK descriptor {}", path.display()))

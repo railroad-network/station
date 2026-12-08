@@ -195,9 +195,6 @@ impl RecoveryPackage {
 
     /// Writes the package to `path` as canonical CBOR, atomically and
     /// owner-only (`0o600` on Unix).
-    ///
-    /// Only the shards are encrypted; the package still names the identity and
-    /// its holders, so it is never readable by another user.
     pub fn save_to_file(&self, path: &Path) -> Result<(), RecoveryError> {
         crate::private_file::write_private_atomic(path, &to_canonical_bytes(self.clone()))?;
         Ok(())

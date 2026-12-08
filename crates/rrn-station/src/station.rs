@@ -140,11 +140,7 @@ impl Station {
         // refuse, and point at the real path (init plaintext elsewhere, then
         // `encrypt-in-place`).
         let config_path = data_dir.join(CONFIG_FILE);
-        let cfg = if config_path.exists() {
-            StationConfig::load_or_create(&config_path).context("load config")?
-        } else {
-            StationConfig::default_config()
-        };
+        let cfg = crate::storage::admin::load_config(data_dir).context("load config")?;
         refuse_encrypted_artifacts_without_profile(data_dir, &cfg)?;
         if cfg.storage.at_rest == crate::config::AtRestProfile::Encrypted {
             anyhow::bail!(
@@ -176,17 +172,13 @@ impl Station {
     pub async fn open(params: StationParams) -> Result<Station> {
         let data_dir = params.data_dir;
         // The `--data-dir` is the (unencrypted) boot dir; `config.toml` always lives
-        // here so a locked node can read it. A missing config beside a container must
-        // fail before `load_or_create` writes a plaintext default over the evidence.
+        // here so a locked node can read it.
+        let config = crate::storage::admin::load_config(&data_dir).context("load config")?;
+        refuse_encrypted_artifacts_without_profile(&data_dir, &config)?;
         let config_path = data_dir.join(CONFIG_FILE);
         if !config_path.exists() {
-            refuse_encrypted_artifacts_without_profile(
-                &data_dir,
-                &StationConfig::default_config(),
-            )?;
+            config.save(&config_path).context("write config")?;
         }
-        let config = StationConfig::load_or_create(&config_path).context("load config")?;
-        refuse_encrypted_artifacts_without_profile(&data_dir, &config)?;
 
         // Single-writer discipline (ADR-0020 §1/§7): a writer never pulls, so a
         // writer configured with peers is a misconfiguration — refuse fast with a
@@ -245,8 +237,6 @@ impl Station {
 
         crate::backup::refuse_interrupted_restore(layout.state_dir())?;
 
-        // The socket is bound into the boot dir and chmod'ed after; with both roots
-        // owner-only first, no other user can reach it in between.
         for dir in [layout.boot_dir(), layout.state_dir()] {
             if crate::fsutil::tighten_dir(dir)
                 .with_context(|| format!("narrow the mode of {}", dir.display()))?

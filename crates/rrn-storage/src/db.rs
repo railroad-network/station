@@ -110,8 +110,7 @@ pub fn snapshot_to(src: &Path, dest: &Path) -> Result<()> {
     );
     // A plain connection, not `Database::open`: opening through `from_conn`
     // would re-assert `journal_mode = WAL`, a write against a file another
-    // process may hold. All we need here is to read and copy, with `VACUUM`'s
-    // scratch space kept in memory like every other connection's.
+    // process may hold. All we need here is to read and copy.
     let conn = Connection::open(src)?;
     conn.execute_batch("PRAGMA temp_store = MEMORY;")?;
     conn.execute("VACUUM INTO ?1", [dest.to_string_lossy().as_ref()])?;

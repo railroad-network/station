@@ -1,7 +1,3 @@
-//! At-rest hygiene of a station's own directories (ADR-0024): the data dir and
-//! socket are owner-only after `open`, and a boot dir holding encrypted-profile
-//! artifacts without a config that selects that profile refuses to start.
-
 use std::path::Path;
 
 use rrn_station::station::{Station, StationParams};

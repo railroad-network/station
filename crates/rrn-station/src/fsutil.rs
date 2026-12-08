@@ -41,11 +41,8 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
 }
 
 /// Writes `bytes` to `path` atomically through a sibling `<path>.tmp` that is
-/// owner-only from the moment it exists, then fsyncs the parent directory.
-///
-/// A stale `.tmp` left by a crash is removed rather than written through, so
-/// its mode never carries over. A crash never leaves a half-written file at
-/// `path`.
+/// owner-only from the moment it exists, then fsyncs the parent directory. A
+/// stale `.tmp` left by a crash is replaced, never written through.
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
@@ -68,8 +65,7 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Narrows a directory this process's user owns to `0o700` when group or
 /// others have any access. Returns whether it changed the mode.
 ///
-/// A directory owned by another user is left alone with a warning: changing it
-/// is that user's call.
+/// A directory owned by another user is left alone with a warning.
 pub fn tighten_dir(path: &Path) -> io::Result<bool> {
     #[cfg(unix)]
     {

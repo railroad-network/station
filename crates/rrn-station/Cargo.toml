@@ -74,11 +74,8 @@ tempfile = "3"
 # for secret material; here only the transient VMK bytes need wiping.
 zeroize = { version = "1", features = ["derive"] }
 
-# Unix-only process and file-mode calls: SIGTERM to the supervised `rnsd`
-# sidecar for a graceful stop before SIGKILL (tokio's `Child` only exposes
-# SIGKILL), the daemon's 077 umask (`fs`), and the effective uid that decides
-# whether the station may narrow a directory's mode (`user`). MIT-licensed
-# (allow-listed).
+# Unix only. SIGTERM lets the `rnsd` sidecar stop gracefully before SIGKILL
+# (tokio's `Child` can only send SIGKILL). MIT-licensed (allow-listed).
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["fs", "signal", "user"] }
 

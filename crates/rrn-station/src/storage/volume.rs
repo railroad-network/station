@@ -338,9 +338,9 @@ impl SudoCryptsetupHelper {
         state_dir: &Path,
     ) -> Result<()> {
         use std::io::Write as _;
-        // 1. A tmpfs dir for the throwaway keyslot passphrase (step 3), made first
-        //    so a host without `/dev/shm` fails before any container exists. There
-        //    is no fallback: a temp dir elsewhere may be persistent storage.
+        // 1. A tmpfs dir for the throwaway keyslot passphrase (step 3), made before
+        //    the container so a host without `/dev/shm` fails first. No fallback:
+        //    any other temp dir may be persistent storage.
         let pass_dir = {
             use std::os::unix::fs::PermissionsExt;
             tempfile::Builder::new()
@@ -355,7 +355,7 @@ impl SudoCryptsetupHelper {
                 })?
         };
 
-        // A sparse, owner-only container file of the requested size.
+        // A sparse container file of the requested size.
         {
             let f = crate::fsutil::create_private_file(container_path)?;
             f.set_len(size_bytes)?;
@@ -372,8 +372,7 @@ impl SudoCryptsetupHelper {
         }
         let loop_dev = String::from_utf8_lossy(&out.stdout).trim().to_string();
 
-        // 3. A throwaway keyslot passphrase, kept in the owner-only tmpfs dir from
-        //    step 1; its keyslot is killed in step 5 and the file is dropped.
+        // 3. A throwaway keyslot passphrase, in the tmpfs dir from step 1.
         let pass_file = pass_dir.path().join("throwaway");
         // A random throwaway passphrase; its keyslot is killed in step 5, so its only
         // job is to satisfy `luksFormat`, which requires a keyslot.

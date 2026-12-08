@@ -8,10 +8,9 @@
 //!   configured peer list, and exit.
 //!
 //! The passphrase is read from the owner-only file named by
-//! `RRN_PASSPHRASE_FILE`, else the `RRN_PASSPHRASE` environment variable, else
-//! prompted without echo (via `rpassword`). The variables are how systemd, CI
-//! and the demo scripts drive the station non-interactively; under the
-//! encrypted profile the file must live inside the mounted state volume.
+//! `RRN_PASSPHRASE_FILE` (inside the mounted state volume under the encrypted
+//! profile), else the `RRN_PASSPHRASE` environment variable, else prompted
+//! without echo (via `rpassword`).
 
 #![forbid(unsafe_code)]
 
@@ -205,8 +204,8 @@ enum PeersCmd {
 }
 
 fn main() -> Result<()> {
-    // Everything the station creates is private to its user, including files a
-    // library or SQLite creates with the default mode.
+    // SQLite creates its database `0644` less the umask
+    // (`SQLITE_DEFAULT_FILE_PERMISSIONS` in `os_unix.c`).
     #[cfg(unix)]
     nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
     init_tracing();
@@ -541,8 +540,6 @@ fn ops_dir(data_dir: &std::path::Path) -> Result<PathBuf> {
 
 struct OpsTarget {
     dir: PathBuf,
-    /// Under the encrypted profile `dir` is the mounted state dir, and the
-    /// station reads `config.toml` from the boot dir instead.
     encrypted: bool,
 }
 
@@ -870,9 +867,8 @@ fn cmd_recovery_restore(
     Ok(())
 }
 
-/// Reads a new wallet passphrase (for a recovered wallet, or the re-key of
-/// `encrypt-in-place`): from `RRN_NEW_PASSPHRASE`, or prompted (twice, without
-/// echo).
+/// Reads a new wallet passphrase: from `RRN_NEW_PASSPHRASE`, or prompted
+/// (twice, without echo).
 fn read_new_passphrase() -> Result<String> {
     if let Ok(p) = std::env::var("RRN_NEW_PASSPHRASE") {
         return Ok(p);
@@ -908,8 +904,6 @@ fn default_backup_path() -> PathBuf {
     ))
 }
 
-/// The station passphrase: `RRN_PASSPHRASE_FILE`, then `RRN_PASSPHRASE`, then a
-/// prompt.
 fn read_run_passphrase(data_dir: &std::path::Path) -> Result<String> {
     if let Some(path) = std::env::var_os("RRN_PASSPHRASE_FILE") {
         return rrn_station::storage::admin::read_passphrase_file(

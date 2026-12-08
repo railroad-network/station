@@ -21,7 +21,7 @@ use crate::storage::volume;
 /// Reads `config.toml` from `data_dir` **without creating it** — so read-only
 /// operations like `status` never write a config into an empty directory. A missing
 /// file yields the default (plaintext) config.
-fn load_config(data_dir: &Path) -> Result<StationConfig> {
+pub(crate) fn load_config(data_dir: &Path) -> Result<StationConfig> {
     let path = data_dir.join(CONFIG_FILE);
     match std::fs::read_to_string(&path) {
         Ok(text) => Ok(StationConfig::parse(&text, &path)?),
@@ -136,8 +136,7 @@ pub fn configured_vmk_threshold(data_dir: &Path) -> u8 {
 ///
 /// One trailing newline (`\n` or `\r\n`) is stripped and an empty passphrase is
 /// refused. On Unix the file must be owner-only. Under the encrypted profile the
-/// file must sit inside the mounted state volume: a passphrase on the unencrypted
-/// root opens the wallet and every backup archive (ADR-0024).
+/// file must sit inside the mounted state volume (ADR-0024).
 pub fn read_passphrase_file(data_dir: &Path, path: &Path) -> Result<String> {
     let meta = std::fs::metadata(path)
         .with_context(|| format!("read the passphrase file {}", path.display()))?;
@@ -182,21 +181,13 @@ pub fn read_passphrase_file(data_dir: &Path, path: &Path) -> Result<String> {
 }
 
 /// Plaintext station files and directories that must never sit on the
-/// (unencrypted) boot dir under the encrypted profile.
+/// (unencrypted) boot dir under the encrypted profile, including stranded
+/// backup-snapshot (`.rrn-snap-*`) and restore-staging (`.rrn-restore-*`)
+/// entries. Only entries directly in the boot dir are checked.
 ///
-/// That is the wallet and its save temp, the ledger DB and its WAL, SHM and
-/// rollback-journal sidecars, the paired-mobiles list and its save temp, both
-/// recovery packages, the Reticulum and marketplace-index dirs, an interrupted
-/// restore's marker, and every backup-snapshot (`.rrn-snap-*`) or restore-staging
-/// (`.rrn-restore-*`) entry a crash can strand.
-///
-/// A non-empty result means an `encrypt-in-place` or another operation on the
-/// boot dir was interrupted before its plaintext was erased, so ledger or wallet
-/// data is still in the clear there, defeating the brick property.
-/// [`Station::open`](crate::station::Station::open) refuses to run while any
-/// remain. Only entries directly in the boot dir are checked; the state dir is
-/// never descended into and can never equal the boot dir (`Layout::resolve`
-/// refuses that), so a legitimately-mounted volume never trips this.
+/// A non-empty result means an operation on the boot dir was interrupted before
+/// its plaintext was erased. [`Station::open`](crate::station::Station::open)
+/// refuses to run while any remain.
 pub fn boot_dir_plaintext_leftovers(boot_dir: &Path) -> Vec<std::path::PathBuf> {
     use crate::backup::{RESTORE_MARKER_FILE, SNAPSHOT_PREFIX, STAGING_PREFIX};
     use crate::station::{DB_FILE, LISTING_INDEX_DIR, PAIRED_FILE, WALLET_FILE};
@@ -252,10 +243,6 @@ fn container_size_bytes(db_bytes: u64) -> u64 {
 /// under `new_passphrase`, arm the VMK split among `holders`, write the boot-dir
 /// descriptor, flip the config to the encrypted profile, and securely erase the
 /// plaintext originals. Returns the per-holder shard QR payloads to distribute.
-///
-/// The re-key matters because the plaintext profile's unit file kept `passphrase`
-/// on this disk; without it, every archive made after the migration would open
-/// under a passphrase that may survive on the unencrypted medium.
 ///
 /// Linux only. The volume is left **mounted** on success so the operator can start
 /// the daemon immediately; a later reboot needs a `station unlock` ceremony.
@@ -542,12 +529,12 @@ mod linux {
         // 1. A consistent DB snapshot straight into the container (VACUUM INTO).
         rrn_storage::db::snapshot_to(&plain.db_path(), &enc.db_path())
             .context("snapshot the ledger into the encrypted container")?;
-        // 2. The wallet, re-encrypted under the new passphrase: the old one may sit
-        //    on this disk, and a verbatim copy would keep opening under it.
+        // 2. The wallet, re-encrypted under the new passphrase (ADR-0024,
+        //    Clarification 2026-12-07).
         wallet
             .save_to_file(&enc.wallet_path(), new_passphrase)
             .context("re-encrypt the wallet inside the container")?;
-        // 3. Optional companions, owner-only whatever the originals' mode.
+        // 3. Optional companions.
         if plain.paired_path().exists() {
             copy_private(&plain.paired_path(), &enc.paired_path()).context("move paired list")?;
         }
@@ -606,13 +593,9 @@ mod linux {
         // `boot_dir_plaintext_leftovers`).
         write_encrypted_config(data_dir, config, enc, threshold)?;
 
-        // Securely erase the plaintext originals and everything else the leftover
-        // check names: the wallet and ledger, the recovery package (it names every
-        // station-key trustee), the Reticulum dir (the adapter's identity key), the
-        // marketplace index (listing text), and any snapshot, staging dir, journal
-        // or temp file a crash stranded. Erasing exactly that list means a finished
-        // migration never trips `Station::open`'s leftover refusal. The caller must
-        // warn that secure erase is unreliable on wear-levelled flash/SD.
+        // Erase exactly what the leftover check names, so a finished migration never
+        // trips `Station::open`'s refusal. Secure erase is unreliable on
+        // wear-levelled flash/SD; the caller must warn.
         for path in boot_dir_plaintext_leftovers(data_dir) {
             if path.is_dir() {
                 secure_erase_dir(&path);
@@ -703,8 +686,7 @@ mod linux {
         crate::fsutil::write_private_atomic(dst, &std::fs::read(src)?)
     }
 
-    /// A minimal recursive directory copy (used to move the Reticulum dir inside),
-    /// owner-only like [`copy_private`].
+    /// A minimal recursive directory copy, owner-only like [`copy_private`].
     fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         crate::fsutil::create_private_dir_all(dst)?;
         for entry in std::fs::read_dir(src)? {

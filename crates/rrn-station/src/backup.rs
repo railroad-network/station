@@ -424,13 +424,9 @@ pub fn create_backup(
     Ok(out_path.to_path_buf())
 }
 
-/// Refuses a backup destination on the node's own unencrypted disk: the
-/// filesystem of `boot_dir` or of `/`. Judged by the nearest existing ancestor
-/// of `out_path`, so a file not yet written is placed by its directory.
-///
-/// Under the encrypted profile an archive is the ledger and wallet under the
-/// station passphrase; on the unencrypted disk it would outlive a seized,
-/// locked volume (ADR-0024).
+/// Refuses a backup destination on the node's own unencrypted disk (ADR-0024):
+/// the filesystem of `boot_dir` or of `/`. Judged by the nearest existing
+/// ancestor of `out_path`, so a file not yet written is placed by its directory.
 pub fn check_destination_off_boot_media(boot_dir: &Path, out_path: &Path) -> Result<()> {
     let absolute = if out_path.is_absolute() {
         out_path.to_path_buf()
