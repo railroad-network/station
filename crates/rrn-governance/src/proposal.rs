@@ -72,7 +72,9 @@ use rrn_storage::log::{AppendLog, LogEntry};
 
 use crate::charter::{founder_charter, Charter, CharterError, VotingMechanism};
 use crate::derive::GovernanceState;
-use crate::emergency::{active_emergency_at, EmergencyError, EMERGENCY_UNDECLARED_MEASURE_GRACE};
+use crate::emergency::{
+    active_emergency_at, freezing_emergency_at, EmergencyError, EMERGENCY_UNDECLARED_MEASURE_GRACE,
+};
 use crate::window::{build_window, window_for, ProposalWindow};
 
 /// Discriminant carried in the `kind` field of a [`Proposal`]'s canonical CBOR,
@@ -593,13 +595,19 @@ pub fn append_proposal(
 
     // Emergency-governance gates (ADR-0023), evaluated on the proposal's admission
     // `(open_time, open_seq)`. An emergency is *active for this admission* iff a
-    // declaration's span covers it; the window then compresses (§3a), and the
-    // constitution is frozen (§3b) and the measure is time-bounded (§1).
+    // declaration's span covers it; the window then compresses (§3a) and the
+    // measure is time-bounded (§1). The constitution freeze (§3b) is inclusive at
+    // the activation instant, so it reads its own predicate.
     let active = active_emergency_at(db, open_time, open_seq, &station_pk)
         .map_err(|e| ProposalError::Emergency(Box::new(e)))?;
 
-    // §3b — charter freeze: no CharterAmendment is admitted while an emergency holds.
-    if matches!(proposal.kind, ProposalKind::CharterAmendment { .. }) && active.is_some() {
+    // §3b — charter freeze: no CharterAmendment is admitted while an emergency holds,
+    // from the activation instant inclusive.
+    if matches!(proposal.kind, ProposalKind::CharterAmendment { .. })
+        && freezing_emergency_at(db, open_time, open_seq, &station_pk)
+            .map_err(|e| ProposalError::Emergency(Box::new(e)))?
+            .is_some()
+    {
         return Err(ProposalError::CharterFrozenByEmergency);
     }
 

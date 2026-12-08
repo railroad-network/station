@@ -562,7 +562,7 @@ fn check_charter_freeze(
             None => now,
         };
         if let Some(active) =
-            crate::emergency::active_emergency_at(db, admitted_at, u64::MAX, station)
+            crate::emergency::freezing_emergency_at(db, admitted_at, u64::MAX, station)
                 .map_err(|e| CharterError::Emergency(Box::new(e)))?
         {
             return Err(CharterError::FrozenByEmergency {

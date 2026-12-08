@@ -699,6 +699,20 @@ impl ActiveEmergency {
             && self.lapsed_at_seq.is_none_or(|lapse| seq < lapse)
     }
 
+    /// Whether the §3b charter freeze holds for a record admitted at log position
+    /// `seq` and station-admission instant `admitted_at`. The same span as
+    /// [`governs`](Self::governs) except **inclusive** at the activation instant:
+    /// while the station clock sits at or behind that instant every admission is
+    /// clamped to it, so a strict bound would leave the charter doors open for as
+    /// long as the clock lags. A write-door predicate only; compression, the
+    /// electorate pin and replay keep [`governs`](Self::governs).
+    pub fn freezes(&self, admitted_at: i64, seq: u64) -> bool {
+        seq > self.activation_seq
+            && self.activation_instant <= admitted_at
+            && admitted_at <= self.scheduled_expiry
+            && self.lapsed_at_seq.is_none_or(|lapse| seq < lapse)
+    }
+
     /// Whether this emergency is in force *as a community-wide state* as of station
     /// instant `now`: activated at or before `now`, not past its scheduled expiry,
     /// and not ended by a lapse. Unlike [`governs`](Self::governs) — which positions
@@ -1293,15 +1307,30 @@ pub fn active_emergency_at(
         .find(|e| e.governs(admitted_at, seq)))
 }
 
-/// Whether *any* emergency is active (declared, unlapsed, and within its scheduled
-/// span) as of station instant `now` — the community-wide predicate the charter
-/// freeze keys off (ADR-0023 §3b). Independent of any one proposal's position.
+/// The emergency, if any, whose §3b charter freeze holds for a record admitted at
+/// station instant `admitted_at` and log position `seq` ([`ActiveEmergency::freezes`],
+/// inclusive at the activation instant). The earliest-activated one if several do.
+pub fn freezing_emergency_at(
+    db: &Database,
+    admitted_at: i64,
+    seq: u64,
+    station: &PublicKey,
+) -> Result<Option<ActiveEmergency>, EmergencyError> {
+    Ok(emergency_timeline(db, station)?
+        .into_iter()
+        .find(|e| e.freezes(admitted_at, seq)))
+}
+
+/// Whether *any* emergency freezes the charter (declared, unlapsed, and within its
+/// scheduled span, the activation instant included) as of station instant `now` —
+/// the community-wide predicate the charter freeze keys off (ADR-0023 §3b).
+/// Independent of any one proposal's position.
 pub fn is_emergency_active_now(
     db: &Database,
     now: i64,
     station: &PublicKey,
 ) -> Result<bool, EmergencyError> {
-    Ok(active_emergency_at(db, now, u64::MAX, station)?.is_some())
+    Ok(freezing_emergency_at(db, now, u64::MAX, station)?.is_some())
 }
 
 /// A declaration's activation status, as re-derived from the log (ADR-0027).
