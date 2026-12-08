@@ -3256,6 +3256,15 @@ implementation, and adds two station-signed record kinds
   stays as defence in depth (`emergency_activation_ttl.rs`). The residual below
   (a replica's own derived views are empty until it knows the writer's key) is the
   remaining, contained consequence.
+- *Residual risk — a disowned activation leaves a declaration open.* The writer
+  judges each earlier candidate under the founder root in force at its position,
+  but replay judges a past activation under the current root. If a founder-root
+  replacement after an emergency ends makes replay drop that activation, the
+  declaration shows `Pending` again and can never activate a second time: its
+  earlier candidate still crossed under the old root, so the writer fails closed.
+  Until the 7-day declaration TTL, the co-sign door keeps admitting co-signatures
+  toward it that cannot take effect. It needs a founder-root replacement inside
+  that window.
 
 ## Mobile client (Phase 1)
 
