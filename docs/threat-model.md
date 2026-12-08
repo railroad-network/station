@@ -2186,7 +2186,10 @@ credit and never delivers.
   still pass the listing's requirements today, so a real sale never fails to
   consume stock. Every other listing-linked payment settles normally and consumes
   nothing; the attestations are re-read per payment, so two payments against one
-  agreement in one sweep take one unit. Tested in `rrn-station`'s core tests.
+  agreement in one sweep take one unit. A payment that settles because its
+  dispute was rejected or lapsed is attested by the same rule when the dispute
+  resolves (ADR-0014 §5, §6); an upheld dispute voids the transfer and consumes
+  nothing. Tested in `rrn-station`'s core tests.
 - *Residual risk:* attestations already on a log stand — replay still counts every
   station-signed `StockConsumed`, and station-signed history is not rewritten.
   `listing_id` on a proposal remains an unvalidated claim at admission (the
@@ -2195,7 +2198,9 @@ credit and never delivers.
   neither is a negative-priced commons pool paid as a subsidy (a payment request,
   never a purchase). The
   agreement must exist when the payment settles, not before the payment in log
-  order.
+  order. A dispute can outlast its listing: a disputed sale that settles after
+  the listing expired, sold out, or closed consumes no stock. Disputed sales
+  resolved before this change stay un-attested; nothing backfills them.
 
 #### Tampering — the derived index disagreeing with the log
 
