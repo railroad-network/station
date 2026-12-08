@@ -154,7 +154,7 @@ pub fn read_passphrase_file(data_dir: &Path, path: &Path) -> Result<String> {
         #[cfg(unix)]
         Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => {
             bail!(
-                "the passphrase file {} is a symlink (refused)",
+                "the passphrase file {} is a symlink or its path loops (refused)",
                 path.display()
             )
         }
@@ -578,11 +578,12 @@ mod linux {
                 Err(err)
             }
             Ok(AtRestProfile::Encrypted) => Err(err.context(format!(
-                "config.toml already selects the encrypted profile and the holders confirmed \
-                 their key shares: the volume mounted at {} is authoritative. Securely erase \
-                 the plaintext station files left on the boot dir {} (e.g. `shred -u`) before \
-                 `station run`",
+                "the switch to the encrypted profile may not be on disk yet, and the holders \
+                 confirmed their key shares: the container is left mounted at {}. Run `sync`, \
+                 then check that {} still selects the encrypted profile before you securely \
+                 erase the plaintext station files left on the boot dir {} (e.g. `shred -u`)",
                 enc.state_dir().display(),
+                data_dir.join(CONFIG_FILE).display(),
                 enc.boot_dir().display()
             ))),
             Err(read) => Err(err.context(format!(
@@ -923,7 +924,10 @@ mod tests {
         let link = dir.path().join("linked.passphrase");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let err = format!("{:#}", read_passphrase_file(dir.path(), &link).unwrap_err());
-        assert!(err.contains("is a symlink (refused)"), "{err}");
+        assert!(
+            err.contains("is a symlink or its path loops (refused)"),
+            "{err}"
+        );
 
         let missing = dir.path().join("missing.passphrase");
         let err = format!(
