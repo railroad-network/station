@@ -25,6 +25,10 @@ use crate::rpc_client::{read_line_bounded, LineError, LOCAL_REQUEST_LINE_LIMIT};
 
 /// Binds a Unix listener at `path`, replacing any stale socket file, and sets
 /// owner-only (`0o600`) permissions on it.
+///
+/// The socket exists with the umask's mode until the `chmod`. Callers bind into
+/// a directory that is already owner-only (`0o700`), and the daemon runs under a
+/// `077` umask, so no other user can connect in that window.
 pub fn bind(path: &Path) -> anyhow::Result<UnixListener> {
     // A leftover socket from a previous run would make bind fail with EADDRINUSE.
     if path.exists() {

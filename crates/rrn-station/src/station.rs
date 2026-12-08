@@ -33,7 +33,7 @@ use crate::clock::Clock;
 use crate::config::StationConfig;
 use crate::core::{Core, CoreHandle};
 use crate::dtn_loop::{DtnLoop, DtnOutbound};
-use crate::storage::layout::Layout;
+use crate::storage::layout::{refuse_encrypted_artifacts_without_profile, Layout};
 use crate::storage::volume;
 use crate::{gossip, mdns, mobile_server, paired, server};
 
@@ -126,7 +126,7 @@ impl Station {
     /// encrypted wallet, initializes the database, and writes a default config.
     /// Returns the new identity's address. Errors if a wallet already exists.
     pub fn init(data_dir: &Path, passphrase: &str) -> Result<Address> {
-        std::fs::create_dir_all(data_dir)
+        crate::fsutil::create_private_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
 
         let wallet_path = data_dir.join(WALLET_FILE);
@@ -140,16 +140,15 @@ impl Station {
         // refuse, and point at the real path (init plaintext elsewhere, then
         // `encrypt-in-place`).
         let config_path = data_dir.join(CONFIG_FILE);
-        if config_path.exists() {
-            let cfg = StationConfig::load_or_create(&config_path).context("load config")?;
-            if cfg.storage.at_rest == crate::config::AtRestProfile::Encrypted {
-                anyhow::bail!(
-                    "{} selects the encrypted at-rest profile; `station init` only bootstraps a \
-                     plaintext station. Initialise a plaintext station and run \
-                     `station encrypt-in-place` to migrate (ADR-0024).",
-                    config_path.display()
-                );
-            }
+        let cfg = crate::storage::admin::load_config(data_dir).context("load config")?;
+        refuse_encrypted_artifacts_without_profile(data_dir, &cfg)?;
+        if cfg.storage.at_rest == crate::config::AtRestProfile::Encrypted {
+            anyhow::bail!(
+                "{} selects the encrypted at-rest profile; `station init` only bootstraps a \
+                 plaintext station. Initialise a plaintext station and run \
+                 `station encrypt-in-place` to migrate (ADR-0024).",
+                config_path.display()
+            );
         }
 
         let wallet = WalletContents::create_new();
@@ -174,8 +173,12 @@ impl Station {
         let data_dir = params.data_dir;
         // The `--data-dir` is the (unencrypted) boot dir; `config.toml` always lives
         // here so a locked node can read it.
-        let config =
-            StationConfig::load_or_create(&data_dir.join(CONFIG_FILE)).context("load config")?;
+        let config = crate::storage::admin::load_config(&data_dir).context("load config")?;
+        refuse_encrypted_artifacts_without_profile(&data_dir, &config)?;
+        let config_path = data_dir.join(CONFIG_FILE);
+        if !config_path.exists() {
+            config.save(&config_path).context("write config")?;
+        }
 
         // Single-writer discipline (ADR-0020 §1/§7): a writer never pulls, so a
         // writer configured with peers is a misconfiguration — refuse fast with a
@@ -233,6 +236,17 @@ impl Station {
         }
 
         crate::backup::refuse_interrupted_restore(layout.state_dir())?;
+
+        for dir in [layout.boot_dir(), layout.state_dir()] {
+            if crate::fsutil::tighten_dir(dir)
+                .with_context(|| format!("narrow the mode of {}", dir.display()))?
+            {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    "the directory was readable by other users; narrowed it to 0700"
+                );
+            }
+        }
 
         let db = Database::open(&layout.db_path()).context("open database")?;
         migrations::run(&db).context("run migrations")?;

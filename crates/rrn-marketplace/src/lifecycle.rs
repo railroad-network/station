@@ -737,8 +737,7 @@ pub fn append_listing_closed(
 }
 
 /// Records a station-attested sale against a listing: appends a
-/// [`StockConsumed`] the settlement sweep signs when a listing-linked payment
-/// settles. Only the station may sign it (ADR-0005), and only against a listing
+/// [`StockConsumed`] the station signs when a listing-linked payment settles. Only the station may sign it (ADR-0005), and only against a listing
 /// this log has seen created.
 ///
 /// Intentionally does not check capacity or double-consumption: [`state_of`]

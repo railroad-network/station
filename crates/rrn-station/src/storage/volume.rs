@@ -337,9 +337,27 @@ impl SudoCryptsetupHelper {
         mapping: &str,
         state_dir: &Path,
     ) -> Result<()> {
-        // 1. Create a sparse container file of the requested size.
+        use std::io::Write as _;
+        // 1. A tmpfs dir for the throwaway keyslot passphrase (step 3), made before
+        //    the container so a host without `/dev/shm` fails first. No fallback:
+        //    any other temp dir may be persistent storage.
+        let pass_dir = {
+            use std::os::unix::fs::PermissionsExt;
+            tempfile::Builder::new()
+                .prefix("rrn-vmk-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in("/dev/shm")
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "cannot provision: /dev/shm (tmpfs) is unavailable; the throwaway keyslot \
+                         passphrase must never touch persistent storage ({e})"
+                    )
+                })?
+        };
+
+        // A sparse container file of the requested size.
         {
-            let f = std::fs::File::create(container_path)?;
+            let f = crate::fsutil::create_private_file(container_path)?;
             f.set_len(size_bytes)?;
         }
         // 2. Attach a loop device.
@@ -354,12 +372,7 @@ impl SudoCryptsetupHelper {
         }
         let loop_dev = String::from_utf8_lossy(&out.stdout).trim().to_string();
 
-        // 3. A throwaway keyslot passphrase, kept in tmpfs (/dev/shm), never on the
-        //    persistent root; it is killed in step 5 and the file is dropped.
-        let pass_dir = tempfile::Builder::new()
-            .prefix("rrn-vmk-")
-            .tempdir_in("/dev/shm")
-            .or_else(|_| tempfile::tempdir())?;
+        // 3. A throwaway keyslot passphrase, in the tmpfs dir from step 1.
         let pass_file = pass_dir.path().join("throwaway");
         // A random throwaway passphrase; its keyslot is killed in step 5, so its only
         // job is to satisfy `luksFormat`, which requires a keyslot.
@@ -369,7 +382,7 @@ impl SudoCryptsetupHelper {
                 .to_bytes(),
         )
         .to_hex();
-        std::fs::write(&pass_file, throwaway.as_bytes())?;
+        crate::fsutil::create_private_file(&pass_file)?.write_all(throwaway.as_bytes())?;
         let pass_file_str = pass_file.to_string_lossy().to_string();
 
         // 4. Format with the VMK as the volume key (fed on stdin) plus a throwaway
@@ -461,7 +474,7 @@ impl SudoCryptsetupHelper {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        std::fs::create_dir_all(state_dir)?;
+        crate::fsutil::create_private_dir_all(state_dir)?;
         // The filesystem holds only the daemon's data; it should never carry device
         // nodes, setuid binaries, or executables, so harden the mount against them.
         let out = Self::sudo(&["mount", "-o", "nodev,nosuid,noexec", &mapper])
@@ -487,6 +500,11 @@ impl SudoCryptsetupHelper {
                     "chown of the mounted state dir failed: {}",
                     String::from_utf8_lossy(&out.stderr).trim()
                 );
+            }
+            // A fresh ext4 root is 0755; only the daemon's user may enter it.
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700))?;
             }
         } else {
             bail!("could not determine uid/gid to own the mounted state dir");

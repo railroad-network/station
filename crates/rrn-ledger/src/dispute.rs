@@ -250,8 +250,9 @@ impl TryFrom<CBOR> for DisputeResponse {
 /// A thin replay read, like the dispute layer's verdict scan: whether a response
 /// *counts* — its signer is a party who had not already responded — was decided
 /// when it was appended (see
-/// [`respond_to_dispute`](crate::engine::Engine::respond_to_dispute)), so a reader
-/// can take the log at face value here. A non-response log entry fails the CBOR
+/// [`respond_to_dispute`](crate::engine::Engine::respond_to_dispute)). Like the
+/// other dispute readers, it still re-checks the signer and skips a response whose
+/// signer is not the named responder. A non-response log entry fails the CBOR
 /// decode and is skipped.
 pub fn dispute_responses(
     db: &Database,
@@ -264,9 +265,13 @@ pub fn dispute_responses(
         let Ok(response) = from_canonical_bytes::<DisputeResponse>(&entry.payload.bytes) else {
             continue;
         };
-        if response.proposal_id == *tx_id {
-            out.push(response);
+        if response.proposal_id != *tx_id {
+            continue;
         }
+        if Address::from_public_key(entry.payload.signer) != response.responder {
+            continue;
+        }
+        out.push(response);
     }
     Ok(out)
 }

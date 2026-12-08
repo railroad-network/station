@@ -313,7 +313,7 @@ pub fn finish_restore(
                 data_dir.display()
             );
         }
-        std::fs::create_dir_all(data_dir).ok();
+        crate::fsutil::create_private_dir_all(data_dir).ok();
         wallet
             .save_to_file(&data_dir.join(WALLET_FILE), new_passphrase)
             .context("write the recovered wallet under the new passphrase")?;

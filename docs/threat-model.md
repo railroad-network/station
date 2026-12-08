@@ -606,7 +606,9 @@ authenticity of vouches (a forged vouch is a fake social relationship).
     24-byte nonce are generated per save.
   - *File permissions:* the wallet is written `0o600` (owner-only) on Unix, via
     an atomic write-to-temp-then-rename so a crash never leaves a truncated or
-    world-readable file at the real path.
+    world-readable file at the real path. The temp file is created `0o600` with
+    `create_new` after a stale one is removed, so there is no window in which it
+    has a wider mode (RRN-A-046). The recovery package is written the same way.
   - *Memory / debug:* `WalletContents` is `Zeroize + ZeroizeOnDrop` (the secret
     key is wiped on drop); the derived AEAD key and the decrypted plaintext
     buffer are explicitly zeroized after use; `WalletContents`' `Debug` redacts
@@ -1017,8 +1019,23 @@ transition; the derivability of all state from the log.
   verdict or ballot put on the log without the gate is judged by the same rule
   (so a late one is inert), and
   `verdicts`/`escalation_ballots` count only entries after the dispute or
-  escalation they answer, signed by the juror or voter they name. The
-  equivocation ballot carries the same future-dating bound. Regression coverage:
+  escalation they answer, signed by the juror or voter they name.
+  `escalation_of` applies the same two rules (after the dispute's admission
+  seq, signed by the named initiator), and `dispute_responses` counts a response
+  only when its signer is the named responder, so a forged record on a log copy
+  can no longer put an escalation or words in a party's name, or hold the
+  escalation slot with an entry from before the dispute (regression
+  coverage: `jury.rs::an_escalation_signed_by_someone_other_than_the_named_initiator_is_ignored`,
+  `jury.rs::an_escalation_entry_before_the_dispute_does_not_count`, and the
+  `rrn-ledger` unit test
+  `engine::tests::a_response_signed_by_someone_other_than_the_named_responder_is_ignored`).
+  *Residual:* `escalation_of` checks the signer against the named initiator but
+  not that the initiator is a party. The writer's `open_escalation` refuses a
+  non-party initiator, but on a log copy a hostile peer fed to a replica, a
+  stranger's self-signed escalation still holds the slot there, and that
+  copy's view refuses the real party's escalation (`AlreadyEscalated`).
+  `decide` ignores a non-party initiator, so the jury path still runs.
+  The equivocation ballot carries the same future-dating bound. Regression coverage:
   `jury.rs::a_late_juror_cannot_backdate_a_verdict_into_their_lapsed_seat`,
   `a_raw_appended_backdated_verdict_is_inert_on_replay`,
   `jurors_cannot_backdate_a_ruling_to_erase_the_appeal_window`,
@@ -1880,7 +1897,10 @@ core, a panic restarts the station (see the denial-of-service entry below).
   configured peer and feeds the station log entries.
 - *Mitigation:* the Unix socket is the authorization boundary — it is created
   with owner-only (`0o600`) permissions, so only the user who launched the
-  daemon can call it; there is no in-band CLI auth, by design. For the peer
+  daemon can call it; there is no in-band CLI auth, by design. The socket is
+  bound inside a data dir that `Station::open` narrows to `0o700` first, under
+  the daemon's `077` umask, so no other user can reach it between `bind` and
+  `chmod` (RRN-A-046). For the peer
   surface, the station role is the boundary (ADR-0020 §7 Clarification): the
   community's **writer never pulls** — it does not run the gossip client and
   refuses to start with a peer list — so a machine impersonating a peer has
@@ -2199,7 +2219,10 @@ credit and never delivers.
   still pass the listing's requirements today, so a real sale never fails to
   consume stock. Every other listing-linked payment settles normally and consumes
   nothing; the attestations are re-read per payment, so two payments against one
-  agreement in one sweep take one unit. Tested in `rrn-station`'s core tests.
+  agreement in one sweep take one unit. A payment that settles because its
+  dispute was rejected or lapsed is attested by the same rule when the dispute
+  resolves (ADR-0014 §5, §6); an upheld dispute voids the transfer and consumes
+  nothing. Tested in `rrn-station`'s core tests.
 - *Residual risk:* attestations already on a log stand — replay still counts every
   station-signed `StockConsumed`, and station-signed history is not rewritten.
   `listing_id` on a proposal remains an unvalidated claim at admission (the
@@ -2208,7 +2231,9 @@ credit and never delivers.
   neither is a negative-priced commons pool paid as a subsidy (a payment request,
   never a purchase). The
   agreement must exist when the payment settles, not before the payment in log
-  order.
+  order. A dispute can outlast its listing: a disputed sale that settles after
+  the listing expired, sold out, or closed consumes no stock. Disputed sales
+  resolved before this change stay un-attested; nothing backfills them.
 
 #### Tampering — the derived index disagreeing with the log
 
@@ -4538,7 +4563,32 @@ the boot-dir descriptor.
   written **inside the container**, never the plaintext root: `station backup`
   snapshots via `VACUUM INTO` a temporary directory under the mounted state dir
   (tmpfs was considered and rejected — RAM-capped, with a silent `/tmp`
-  fallback), and the migration snapshots straight into the container. Secure
+  fallback), and the migration snapshots straight into the container. SQLite
+  temporary storage is in memory on every connection (`temp_store = MEMORY`),
+  so sorts and `VACUUM` never spill pages to a temp file (RRN-A-049).
+  `Station::open` refuses to serve while the boot dir holds any plaintext
+  leftover: the wallet and its save temp, the ledger and its WAL, SHM and
+  journal sidecars, the paired list and its save temp, both recovery packages,
+  the Reticulum and marketplace-index dirs, an interrupted restore's marker, or
+  a stranded backup-snapshot or restore-staging entry; the migration erases the
+  same list. A `state.img` or `vmk.descriptor` beside a missing or plaintext
+  config refuses to start rather than fall back to the plaintext profile. The
+  station passphrase, which opens the wallet and every archive, comes from an
+  owner-only file inside the mounted volume or is typed after unlock; a file
+  elsewhere is refused, `encrypt-in-place` re-encrypts the wallet under a new
+  passphrase, and `station backup` refuses the boot directory's filesystem and
+  the root filesystem (RRN-A-032). An `encrypt-in-place` interrupted before its
+  config switch is refused with the instruction to keep the plaintext station
+  and tear the container down; the migration flushes the container and the
+  config switch to disk before it erases anything. *Residual:* `RRN_PASSPHRASE`
+  is still accepted (with a warning), and the pre-migration wallet or a
+  passphrase file once kept on the root can survive on wear-levelled flash.
+  The backup check compares filesystems, not physical media: another partition
+  of the same card or disk, or a btrfs subvolume, is not detected, so the
+  operator must use separate media. Restoring a pre-migration archive with the
+  old passphrase brings back a wallet sealed under it, and later archives open
+  under the old passphrase again; the runbook's step to destroy pre-migration
+  archives is the mitigation. Secure
   erase of the old plaintext media is unreliable on wear-levelled flash/SD —
   destroy the card.
 

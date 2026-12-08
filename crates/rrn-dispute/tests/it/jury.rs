@@ -1469,8 +1469,8 @@ fn a_back_dated_vouch_cannot_pack_the_escalation_electorate() {
         &test_station().public_key(),
     )
     .unwrap();
-    let (_esc, esc_at, esc_seq) = escalation_of(&db, &tx).unwrap().unwrap();
     let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
+    let (_esc, esc_at, esc_seq) = escalation_of(&db, &tx, info.opened_seq).unwrap().unwrap();
 
     // The electorate is the lone eligible member (both parties recused).
     let before = escalation_electorate(
@@ -1758,7 +1758,8 @@ fn a_late_voter_cannot_backdate_an_escalation_ballot() {
     AppendLog::new(&db)
         .append(signed_ballot(&tx, &lone, true, T + 90), T + 150)
         .unwrap();
-    let (_, _, esc_seq) = escalation_of(&db, &tx).unwrap().unwrap();
+    let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
+    let (_, _, esc_seq) = escalation_of(&db, &tx, info.opened_seq).unwrap().unwrap();
     assert_eq!(
         escalation_ballots(&db, &tx, esc_seq)
             .unwrap()
@@ -1917,7 +1918,8 @@ fn an_escalation_ballot_signed_by_someone_other_than_the_named_voter_is_ignored(
     );
     AppendLog::new(&db).append(forged, T + 10).unwrap();
 
-    let (_, _, esc_seq) = escalation_of(&db, &tx).unwrap().unwrap();
+    let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
+    let (_, _, esc_seq) = escalation_of(&db, &tx, info.opened_seq).unwrap().unwrap();
     assert!(escalation_ballots(&db, &tx, esc_seq).unwrap().is_empty());
     // `lone` can still cast their own ballot.
     append_escalation_ballot(
@@ -1926,6 +1928,82 @@ fn an_escalation_ballot_signed_by_someone_other_than_the_named_voter_is_ignored(
         &p,
         signed_ballot(&tx, &lone, false, T + 11),
         T + 11,
+        &test_station().public_key(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_escalation_signed_by_someone_other_than_the_named_initiator_is_ignored() {
+    let db = fresh_db();
+    let (alice, _bob, _lone, tx) = cannot_seat_setup(&db);
+    let p = esc_params();
+
+    let forged = SignedEscalation::sign(
+        EscalationRecord {
+            proposal_id: tx,
+            initiator: addr(&alice),
+            reason: EscalationReason::CannotSeat,
+            opened_at: T + 5,
+        },
+        &Keypair::generate(),
+    );
+    AppendLog::new(&db).append(forged, T + 5).unwrap();
+
+    let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
+    assert!(escalation_of(&db, &tx, info.opened_seq).unwrap().is_none());
+    open_escalation(
+        &db,
+        &[],
+        &p,
+        ANCHOR,
+        signed_escalation(&tx, &alice, EscalationReason::CannotSeat, T + 6),
+        T + 6,
+        &test_station().public_key(),
+    )
+    .unwrap();
+    let (esc, esc_at, _) = escalation_of(&db, &tx, info.opened_seq).unwrap().unwrap();
+    assert_eq!((esc.initiator, esc_at), (addr(&alice), T + 6));
+}
+
+#[test]
+fn an_escalation_entry_before_the_dispute_does_not_count() {
+    let db = fresh_db();
+    let members = establish_members(&db, &test_station(), 3, T);
+    let [alice, bob, _lone] = <[Keypair; 3]>::try_from(members).ok().unwrap();
+    let tx = TransactionProposal::new(
+        addr(&alice),
+        addr(&bob),
+        CANNOT_SEAT_TX_CENTI,
+        None,
+        0,
+        1,
+        i64::MAX / 2,
+    )
+    .id;
+
+    AppendLog::new(&db)
+        .append(
+            signed_escalation(&tx, &alice, EscalationReason::CannotSeat, T),
+            T,
+        )
+        .unwrap();
+    assert_eq!(
+        append_disputed(&db, &alice, &bob, CANNOT_SEAT_TX_CENTI, T),
+        tx
+    );
+
+    let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
+    assert!(escalation_of(&db, &tx, 0).unwrap().is_some());
+    assert!(escalation_of(&db, &tx, info.opened_seq).unwrap().is_none());
+
+    open_escalation(
+        &db,
+        &[],
+        &esc_params(),
+        ANCHOR,
+        signed_escalation(&tx, &alice, EscalationReason::CannotSeat, T + 5),
+        T + 5,
         &test_station().public_key(),
     )
     .unwrap();

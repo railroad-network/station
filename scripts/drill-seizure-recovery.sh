@@ -17,7 +17,9 @@
 #       marker appears NOWHERE in the raw container bytes or the unencrypted boot
 #       dir — while a positive-control plaintext station DOES leak the same marker
 #       (so the sweep is proven to detect plaintext at all). It also asserts the
-#       LUKS header has ZERO keyslots (no wrapped key on the device).
+#       LUKS header has ZERO keyslots (no wrapped key on the device), that
+#       `station backup` refuses the boot dir's filesystem, and that the migration
+#       re-keyed the wallet (only the new passphrase opens it).
 #
 # The interactive unlock ceremony (holder QR responses) and the crash/verify_chain
 # invariants are exercised by the Rust lane `tests/it/at_rest_dmcrypt.rs`, which has
@@ -44,6 +46,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/rrn-drill.XXXXXX")"
 export RRN_PASSPHRASE="drill-passphrase"
 STATION=""
 MAPPING=""
+SHM_ARCHIVE="/dev/shm/rrn-drill-$$.rrnbak"
 
 pass() { printf '  \033[32mPASS\033[0m  %s\n' "$1"; }
 info() { printf '  ....  %s\n' "$1"; }
@@ -62,6 +65,7 @@ cleanup() {
     done
   fi
   rm -rf "$WORK" 2>/dev/null || true
+  rm -f "$SHM_ARCHIVE" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -141,7 +145,8 @@ drill_encrypted() {
   local h1 h2 h3; h1="$(new_address)"; h2="$(new_address)"; h3="$(new_address)"
   [[ -n "$h1$h2$h3" ]] || fail "could not generate holder addresses"
 
-  info "encrypt-in-place (provision keyslot-less LUKS2 container + arm VMK 2-of-3)"
+  info "encrypt-in-place (provision keyslot-less LUKS2 container + arm VMK 2-of-3, re-key the wallet)"
+  export RRN_NEW_PASSPHRASE="drill-new-passphrase"
   # Run with a RELATIVE --data-dir from a different cwd, to exercise path resolution:
   # the paths written into config.toml must be absolute, or `station run`/`unlock`
   # would re-join a relative state_dir against the boot dir and never find the mount.
@@ -158,6 +163,29 @@ drill_encrypted() {
   # The marker is present in the mounted (decrypted) view…
   grep -raq "$MARKER" "$BOOT/state" || fail "marker not found inside the mounted volume"
   pass "marker present inside the decrypted volume (as expected)"
+
+  info "backup refuses the boot directory's filesystem"
+  local refusal
+  if refusal="$(RRN_PASSPHRASE="$RRN_NEW_PASSPHRASE" "$STATION" --data-dir "$BOOT" \
+      backup --out "$BOOT/x.rrnbak" 2>&1 >/dev/null)"; then
+    fail "station backup wrote onto the unencrypted boot dir"
+  fi
+  grep -q "the boot directory's filesystem or the root filesystem" <<<"$refusal" \
+    || fail "backup onto the boot dir failed for another reason: $refusal"
+  [[ ! -e "$BOOT/x.rrnbak" ]] || fail "a refused backup left a file on the boot dir"
+  pass "backup onto the boot dir refused"
+
+  info "the migration re-keyed the wallet: only the new passphrase opens it"
+  RRN_PASSPHRASE="$RRN_NEW_PASSPHRASE" "$STATION" --data-dir "$BOOT" backup --out "$SHM_ARCHIVE" \
+    >/dev/null 2>&1 || fail "backup to /dev/shm under the new passphrase failed"
+  rm -f "$SHM_ARCHIVE"
+  if refusal="$("$STATION" --data-dir "$BOOT" backup --out "$SHM_ARCHIVE" 2>&1 >/dev/null)"; then
+    fail "the pre-migration passphrase still opens the migrated wallet"
+  fi
+  grep -q "wrong passphrase" <<<"$refusal" \
+    || fail "the old-passphrase backup failed for another reason: $refusal"
+  [[ ! -e "$SHM_ARCHIVE" ]] || fail "a refused backup left an archive in /dev/shm"
+  pass "new passphrase opens the wallet; the old one does not"
 
   info "SEIZE: power off — unmount + close the dm-crypt mapping"
   sudo umount "$BOOT/state"

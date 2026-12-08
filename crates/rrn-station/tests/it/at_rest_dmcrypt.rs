@@ -292,6 +292,120 @@ fn provisioning_leaves_zero_keyslots() {
 
 #[test]
 #[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn provisioning_is_private_and_leaves_no_keyslot_passphrase() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    require_dmcrypt();
+    let vmk = Vmk::generate();
+    let vol = TestVolume::provision(&vmk);
+
+    let container = std::fs::metadata(&vol.container).unwrap();
+    assert_eq!(container.permissions().mode() & 0o777, 0o600, "state.img");
+    let state = std::fs::metadata(&vol.state_dir).unwrap();
+    assert_eq!(
+        state.permissions().mode() & 0o777,
+        0o700,
+        "mounted state dir"
+    );
+    assert_eq!(
+        state.uid(),
+        nix::unistd::geteuid().as_raw(),
+        "state dir owner"
+    );
+
+    // Other lane tests provision in parallel and hold their own pass dir for a
+    // moment, so wait for /dev/shm to drain; a leaked dir never does.
+    let leftovers = || -> Vec<String> {
+        std::fs::read_dir("/dev/shm")
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("rrn-vmk-"))
+            .collect()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !leftovers().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert_eq!(
+        leftovers(),
+        Vec::<String>::new(),
+        "keyslot passphrase dir left in /dev/shm"
+    );
+}
+
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn passphrase_file_must_live_inside_the_mounted_volume() {
+    use std::os::unix::fs::PermissionsExt;
+    require_dmcrypt();
+    let vmk = Vmk::generate();
+    let vol = TestVolume::provision(&vmk);
+    let cfg = format!(
+        "[network]\nlisten = \"127.0.0.1:0\"\n[storage]\nat_rest = \"encrypted\"\n\
+         [storage.encrypted]\nstate_dir = \"{}\"\ncontainer_path = \"{}\"\n",
+        vol.state_dir.display(),
+        vol.container.display()
+    );
+    std::fs::write(vol.boot_dir.join("config.toml"), cfg).unwrap();
+    let write_secret = |path: &Path| {
+        std::fs::write(path, "pw\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+
+    let inside = vol.state_dir.join("station.passphrase");
+    write_secret(&inside);
+    assert_eq!(
+        rrn_station::storage::admin::read_passphrase_file(&vol.boot_dir, &inside).unwrap(),
+        "pw"
+    );
+
+    let outside = vol.boot_dir.join("station.passphrase");
+    write_secret(&outside);
+    let err =
+        rrn_station::storage::admin::read_passphrase_file(&vol.boot_dir, &outside).unwrap_err();
+    assert!(
+        format!("{err:#}").contains(&format!(
+            "under the encrypted profile the passphrase file must live inside the mounted state \
+             volume ({})",
+            vol.state_dir.display()
+        )),
+        "{err:#}"
+    );
+}
+
+/// A boot dir whose config names another station's mounted volume as its state
+/// dir: the mount is live dm-crypt, but not this boot dir's mapping, so a
+/// passphrase file on it is refused exactly as `Station::open` would refuse
+/// the volume.
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn passphrase_file_on_another_mapping_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    require_dmcrypt();
+    let vmk = Vmk::generate();
+    let vol = TestVolume::provision(&vmk);
+    let other_boot = tempfile::tempdir().unwrap();
+    let cfg = format!(
+        "[network]\nlisten = \"127.0.0.1:0\"\n[storage]\nat_rest = \"encrypted\"\n\
+         [storage.encrypted]\nstate_dir = \"{}\"\ncontainer_path = \"{}\"\n",
+        vol.state_dir.display(),
+        vol.container.display()
+    );
+    std::fs::write(other_boot.path().join("config.toml"), cfg).unwrap();
+    let secret = vol.state_dir.join("station.passphrase");
+    std::fs::write(&secret, "pw\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let err =
+        rrn_station::storage::admin::read_passphrase_file(other_boot.path(), &secret).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("must live inside the mounted state volume"),
+        "{err:#}"
+    );
+}
+
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
 fn boot_ceremony_reconstructs_the_key_and_opens_the_volume() {
     require_dmcrypt();
     let vmk = Vmk::generate();

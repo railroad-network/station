@@ -6,6 +6,7 @@
 //! `cargo test -p rrn-station --test it <name>`.
 #[cfg(target_os = "linux")]
 mod at_rest_dmcrypt;
+mod at_rest_hygiene;
 mod audit_regressions;
 mod backup_archive;
 mod backup_recover;
