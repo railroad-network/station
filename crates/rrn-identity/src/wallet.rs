@@ -510,8 +510,16 @@ mod tests {
         let stale = dir.path().join("id.rrnwallet.tmp");
         std::fs::write(&stale, b"junk from an interrupted save").unwrap();
         std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut held = std::fs::File::open(&stale).unwrap();
 
         sample_contents().save_to_file(&path, PASS).unwrap();
+
+        let mut seen = Vec::new();
+        std::io::Read::read_to_end(&mut held, &mut seen).unwrap();
+        assert_eq!(
+            seen, b"junk from an interrupted save",
+            "a reader holding the stale temp open must not see the wallet"
+        );
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "mode was {mode:o}");

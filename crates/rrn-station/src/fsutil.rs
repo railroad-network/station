@@ -185,8 +185,16 @@ mod tests {
         let stale = dir.path().join("list.json.tmp");
         std::fs::write(&stale, b"left by a crash").unwrap();
         std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut held = File::open(&stale).unwrap();
 
         write_private_atomic(&path, b"fresh").unwrap();
+
+        let mut seen = Vec::new();
+        std::io::Read::read_to_end(&mut held, &mut seen).unwrap();
+        assert_eq!(
+            seen, b"left by a crash",
+            "the stale temp is replaced, not reused"
+        );
 
         assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
