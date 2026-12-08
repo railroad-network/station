@@ -2885,8 +2885,8 @@ channel.
   window has not closed at the admission instant, every kind included, and refuses
   a sixth with `TooManyOpenProposals` (`rejected` over DTN). The bound is a
   front-door rule; replay does not re-apply it.
-- *Residual risk:* each open proposal still costs a context per request; a
-  colluding group of established members can hold 5 each. Co-signature submission
+- *Residual risk:* a colluding group of established members can hold 5 open
+  proposals each. Co-signature submission
   has no per-identity rate limit, and un-cosigned proposals still occupy the log
   and the derived list even though they cannot pass. The cosign threshold is a
   fixed constant, not Charter-tunable in Phase 1, so a community cannot raise its
@@ -2909,7 +2909,9 @@ channel.
   replica, and cleared if the founder charter changes or a co-signature or ballot
   for a memoized proposal is logged after it was memoized.
 - *Residual risk:* each open proposal still costs a scoring context per request,
-  and the first derivation after a restart pays for every proposal once.
+  so a colluding group of established members holding 5 open proposals each sets
+  the per-request cost; the first derivation after a restart pays for every
+  proposal once.
 
 #### Vote buying and coercion
 
