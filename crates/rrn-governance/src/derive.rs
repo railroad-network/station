@@ -45,7 +45,7 @@ use crate::vote::{Vote, VoteChoice, VOTE_KIND};
 use crate::window::{ProposalWindow, WINDOW_KIND};
 
 struct Electorate {
-    quorum_denominator: u32,
+    electorate_size: u32,
     /// Wider than the grace electorate, which also requires enrollment.
     eligible: HashSet<Address>,
 }
@@ -60,7 +60,7 @@ impl Electorate {
     ) -> Result<Self, ProposalError> {
         let ctx = ScoringContext::new(db, station, max_seq)?;
         let in_grace = ctx.established_member_count(at_time) < BOOTSTRAP_GRACE_THRESHOLD;
-        let quorum_denominator = ctx.grace_electorate(founders, at_time).len() as u32;
+        let electorate_size = ctx.grace_electorate(founders, at_time).len() as u32;
         let mut eligible: HashSet<Address> = ctx
             .known_addresses()
             .iter()
@@ -71,14 +71,14 @@ impl Electorate {
             eligible.extend(founders.iter().copied());
         }
         Ok(Electorate {
-            quorum_denominator,
+            electorate_size,
             eligible,
         })
     }
 
     /// ADR-0039.
     fn cosign_threshold(&self) -> u32 {
-        DEFAULT_COSIGN_THRESHOLD.min(self.quorum_denominator.saturating_sub(1))
+        DEFAULT_COSIGN_THRESHOLD.min(self.electorate_size.saturating_sub(1))
     }
 }
 
@@ -706,7 +706,7 @@ impl<'a> GovernanceState<'a> {
             }
         }
         let (pin_time, pin_seq) = self.ballot_pin(c);
-        let eligible = self.electorate(pin_time, pin_seq)?.quorum_denominator;
+        let eligible = self.electorate(pin_time, pin_seq)?.electorate_size;
         let participation = yes + no + abstain;
         let decisive = yes + no;
         let quorum_met =

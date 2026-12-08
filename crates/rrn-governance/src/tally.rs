@@ -961,8 +961,6 @@ mod tests {
         assert_eq!(t.outcome, Some(ProposalOutcome::Passed));
     }
 
-    // --- Co-sign clamp at every electorate size (ADR-0039) -------------------
-
     fn phase(db: &Database, id: &ProposalId) -> Option<ProposalPhase> {
         GovernanceState::derive(db, &test_station().public_key())
             .unwrap()
@@ -990,14 +988,7 @@ mod tests {
         publish_charter(&db, &founders);
         let members = establish_members(&db, &test_station(), 3, NOW);
         let mut log = AppendLog::new(&db);
-        let proposal = statute(&members[0], NOW);
-        propose(
-            &mut log,
-            SignedPayload::sign(proposal.clone(), &members[0]),
-            &db,
-            NOW,
-        )
-        .unwrap();
+        let proposal = open_statute(&mut log, &db, &members[0]);
 
         let err =
             append_cosign(&mut log, cosign(&founders[1], &proposal, NOW), &db, NOW).unwrap_err();
@@ -1093,7 +1084,6 @@ mod tests {
         let mut log = AppendLog::new(&db);
         let proposal = open_statute(&mut log, &db, &members[0]);
 
-        // min(3, |two founders ∪ two established| − 1).
         assert_eq!(cosign_threshold(&db, &proposal.proposal_id), Some(3));
 
         for c in [&founders[0], &founders[1], &members[1]] {

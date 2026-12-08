@@ -433,18 +433,12 @@ pub(crate) fn founder_set(db: &Database) -> Result<Vec<Address>, ProposalError> 
 }
 
 /// The co-sign threshold in force for a proposal opened at `(open_time, open_seq)`
-/// (ADR-0039, position-pinned).
+/// (ADR-0039).
 ///
-/// It is [`DEFAULT_COSIGN_THRESHOLD`] clamped down to the number of *other*
-/// eligible members: the electorate as of the proposal's *open* log position
-/// (founders ∪ established members in grace, the established set outside it),
-/// minus one for the author, who cannot co-sign their own motion. The same rule
-/// holds at every electorate size, so neither a small founder set nor a community
-/// of exactly three established members is held to a bar it can never clear. A
-/// one-member community publishes with zero co-signers; the threshold only relaxes
-/// downward, never above the configured value. Judging the electorate at the open
-/// position (not the author clock) keeps the threshold replica-deterministic and
-/// unpackable after the proposal opens.
+/// It is [`DEFAULT_COSIGN_THRESHOLD`] clamped down to the size of the electorate
+/// as of the proposal's *open* log position (founders ∪ established members in
+/// grace, the established set outside it) minus one for the author, who cannot
+/// co-sign their own motion.
 pub fn effective_cosign_threshold(
     db: &Database,
     open_time: i64,
