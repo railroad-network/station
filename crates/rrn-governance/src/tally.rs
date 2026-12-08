@@ -961,6 +961,58 @@ mod tests {
         assert_eq!(t.outcome, Some(ProposalOutcome::Passed));
     }
 
+    // --- Co-sign clamp at every electorate size (ADR-0039) -------------------
+
+    fn phase(db: &Database, id: &ProposalId) -> Option<crate::proposal::ProposalPhase> {
+        GovernanceState::derive(db, &test_station().public_key())
+            .unwrap()
+            .phase(id, NOW + 1)
+            .unwrap()
+    }
+
+    #[test]
+    fn three_established_members_publish_with_two_cosigners() {
+        let db = fresh_db();
+        let founders: Vec<Keypair> = (0..2).map(|_| Keypair::generate()).collect();
+        publish_charter(&db, &founders);
+        let members = establish_members(&db, &test_station(), 3, NOW);
+        let mut log = AppendLog::new(&db);
+        let proposal = statute(&members[0], NOW);
+        propose(
+            &mut log,
+            SignedPayload::sign(proposal.clone(), &members[0]),
+            &db,
+            NOW,
+        )
+        .unwrap();
+
+        let err =
+            append_cosign(&mut log, cosign(&founders[1], &proposal, NOW), &db, NOW).unwrap_err();
+        assert!(
+            matches!(err, ProposalError::CosignerNotEstablished { .. }),
+            "{err:?}"
+        );
+
+        append_cosign(&mut log, cosign(&members[1], &proposal, NOW), &db, NOW).unwrap();
+        assert_eq!(
+            phase(&db, &proposal.proposal_id),
+            Some(crate::proposal::ProposalPhase::Deliberation)
+        );
+
+        append_cosign(&mut log, cosign(&members[2], &proposal, NOW), &db, NOW).unwrap();
+        assert_eq!(
+            phase(&db, &proposal.proposal_id),
+            Some(crate::proposal::ProposalPhase::Voting)
+        );
+        append_vote(
+            &mut log,
+            vote(&members[0], &proposal, VoteChoice::Yes, NOW),
+            &db,
+            NOW,
+        )
+        .unwrap();
+    }
+
     // --- Errors --------------------------------------------------------------
 
     #[test]
