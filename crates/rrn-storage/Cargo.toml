@@ -11,7 +11,7 @@ description = "Local storage for Railroad Network: SQLite persistence, CRDTs, an
 # Embedded SQLite. `bundled` compiles the SQLite C amalgamation in-tree — no
 # system libsqlite3 dependency, reproducible across platforms. Spec pinned 0.31;
 # 0.40 is the current stable (the Connection/PRAGMA API used here is unchanged).
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 # Crypto layer: SignedPayload, Hash, PublicKey — the log builds on these.
 # Path + version (not path alone) so the internal dep isn't a `*` wildcard,
 # which `cargo deny` rejects for publishable crates.
