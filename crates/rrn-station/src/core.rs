@@ -36,6 +36,7 @@ use rrn_governance::charter::{
     create_charter, founder_charter, latest_charter, root_founder_charter, store_charter_in,
     store_pending_charter_in, CharterParams, SignedCharter,
 };
+use rrn_governance::derive::ConcludedMemo;
 use rrn_governance::emergency::{self, EmergencyCosign, EmergencyDeclaration, EmergencyLapse};
 use rrn_governance::proposal::{
     append_cosign, append_proposal, Proposal, ProposalCosign, ProposalId, ProposalKind,
@@ -743,6 +744,11 @@ pub struct Core {
     /// chain it pulls over gossip (`do_append_entries`). Set from
     /// `[network] role`; a bare test core is a writer.
     role: crate::config::StationRole,
+    /// The settled facts of every governance proposal whose window has closed, so
+    /// the enactment sweep and the governance views derive only open proposals.
+    /// A cache: in memory only, empty after a restart, and read only on a writer
+    /// (a replica pulls ballots late).
+    governance_memo: std::cell::RefCell<ConcludedMemo>,
 }
 
 /// Default DTN receipt retention (30 days), matching `[dtn]
@@ -785,6 +791,7 @@ impl Core {
             dtn_outbound: None,
             binding_dir: None,
             role: crate::config::StationRole::Writer,
+            governance_memo: std::cell::RefCell::default(),
         }
     }
 
@@ -3358,10 +3365,21 @@ impl Core {
         ok(&governance_view::charter_view(&self.db, station).map_err(internal)?)
     }
 
+    /// The writer's concluded-proposal memo; a replica derives without one.
+    fn governance_memo(&self) -> Option<std::cell::RefMut<'_, ConcludedMemo>> {
+        (self.role == crate::config::StationRole::Writer).then(|| self.governance_memo.borrow_mut())
+    }
+
     fn m_governance_proposals(&self) -> Result<serde_json::Value, rpc::RpcError> {
         let station = self.wallet.address.public_key();
-        let proposals = governance_view::proposals_view(&self.db, self.clock.now(), station)
-            .map_err(internal)?;
+        let mut memo = self.governance_memo();
+        let proposals = governance_view::proposals_view(
+            &self.db,
+            self.clock.now(),
+            station,
+            memo.as_deref_mut(),
+        )
+        .map_err(internal)?;
         Ok(serde_json::json!({ "proposals": proposals }))
     }
 
@@ -3372,8 +3390,15 @@ impl Core {
         let params: rpc::GovProposalParams = parse_params(req)?;
         let id = parse_proposal_id(&params.proposal_id)?;
         let station = self.wallet.address.public_key();
-        match governance_view::proposal_view(&self.db, &id, self.clock.now(), station)
-            .map_err(internal)?
+        let mut memo = self.governance_memo();
+        match governance_view::proposal_view(
+            &self.db,
+            &id,
+            self.clock.now(),
+            station,
+            memo.as_deref_mut(),
+        )
+        .map_err(internal)?
         {
             Some(detail) => ok(&detail),
             None => Err(invalid_params(format!(
@@ -3385,8 +3410,14 @@ impl Core {
 
     fn m_governance_statutes(&self) -> Result<serde_json::Value, rpc::RpcError> {
         let station = self.wallet.address.public_key();
-        let statutes = governance_view::statutes_view(&self.db, self.clock.now(), station)
-            .map_err(internal)?;
+        let mut memo = self.governance_memo();
+        let statutes = governance_view::statutes_view(
+            &self.db,
+            self.clock.now(),
+            station,
+            memo.as_deref_mut(),
+        )
+        .map_err(internal)?;
         Ok(serde_json::json!({ "statutes": statutes }))
     }
 
@@ -4528,7 +4559,13 @@ impl Core {
     fn do_enact_governance(&mut self) -> usize {
         let now = self.clock.now();
         let station = self.station_keypair();
-        match rrn_governance::lifecycle::enact_due(&self.db, &station, now) {
+        let swept = match self.governance_memo() {
+            Some(mut memo) => {
+                rrn_governance::lifecycle::enact_due_with(&self.db, &station, now, &mut memo)
+            }
+            None => rrn_governance::lifecycle::enact_due(&self.db, &station, now),
+        };
+        match swept {
             Ok(enacted) => enacted.len(),
             Err(e) => {
                 tracing::warn!(error = %e, "governance enactment sweep failed");
