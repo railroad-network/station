@@ -190,6 +190,17 @@ mod reference {
         None
     }
 
+    fn proposal_seq(db: &Database, id: &ProposalId, st: &PublicKey) -> Option<u64> {
+        entries(db)
+            .into_iter()
+            .find(|entry| {
+                from_canonical_bytes::<Proposal>(&entry.payload.bytes).is_ok_and(|p| {
+                    p.proposal_id == *id && authorized(db, &p, &entry.payload.signer, st).is_some()
+                })
+            })
+            .map(|entry| entry.seq)
+    }
+
     pub fn proposal_records(db: &Database, id: &ProposalId, st: &PublicKey) -> ProposalRecords {
         records_with_cosigns_before(db, id, st, u64::MAX)
     }
@@ -443,7 +454,9 @@ mod reference {
                 continue;
             }
             let records = proposal_records(db, &p.proposal_id, st);
-            if records.open_seq >= seq {
+            if proposal_seq(db, &p.proposal_id, st).is_none_or(|s| s >= seq)
+                || records.open_seq >= seq
+            {
                 continue;
             }
             let Some(governing) = charter_in_force(&epochs, records.open_seq).cloned() else {

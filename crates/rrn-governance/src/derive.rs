@@ -100,6 +100,7 @@ pub(crate) fn cosign_threshold_at(
 
 struct Candidate {
     proposal: Proposal,
+    proposal_seq: u64,
     open_seq: u64,
     open_time: i64,
 }
@@ -252,7 +253,7 @@ impl<'a> GovernanceState<'a> {
         db: &'a Database,
         station: &PublicKey,
     ) -> Result<(Self, Option<(u64, i64)>), ProposalError> {
-        let mut proposals: Vec<Proposal> = Vec::new();
+        let mut proposals: Vec<(Proposal, u64)> = Vec::new();
         let mut seen: HashSet<ProposalId> = HashSet::new();
         let mut windows: HashMap<ProposalId, (ProposalWindow, u64)> = HashMap::new();
         let mut cosigns: HashMap<ProposalId, Vec<(u64, Address)>> = HashMap::new();
@@ -281,7 +282,7 @@ impl<'a> GovernanceState<'a> {
                         && p.validate().is_ok()
                         && seen.insert(p.proposal_id)
                     {
-                        proposals.push(p);
+                        proposals.push((p, entry.seq));
                     }
                 }
                 COSIGN_KIND => {
@@ -342,12 +343,13 @@ impl<'a> GovernanceState<'a> {
 
         let candidates: Vec<Candidate> = proposals
             .into_iter()
-            .filter_map(|mut proposal| {
+            .filter_map(|(mut proposal, proposal_seq)| {
                 let (w, open_seq) = windows.get(&proposal.proposal_id)?;
                 proposal.voting_ends_at = w.voting_ends_at;
                 proposal.implementation_at = w.implementation_at;
                 Some(Candidate {
                     proposal,
+                    proposal_seq,
                     open_seq: *open_seq,
                     open_time: w.admitted_at,
                 })
@@ -780,7 +782,10 @@ impl<'a> GovernanceState<'a> {
             let ProposalKind::CharterAmendment { new_charter } = &c.proposal.kind else {
                 continue;
             };
-            if record.implemented_at < c.proposal.implementation_at || c.open_seq >= *seq {
+            if record.implemented_at < c.proposal.implementation_at
+                || c.proposal_seq >= *seq
+                || c.open_seq >= *seq
+            {
                 continue;
             }
             let Some(standing) = self.standing(c)? else {

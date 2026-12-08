@@ -125,8 +125,9 @@ pub struct CharterEpoch {
 /// station-signed [`ProposalImplemented`](crate::statute::ProposalImplemented)
 /// record is read in log order, and the amendment it names folds in at that
 /// record's seq when all of these hold: the amendment is authorized and was
-/// enacted at or after its `implementation_at`; its concluded outcome under the
-/// Charter in force at its own open position, counting only the ballots logged
+/// enacted at or after its `implementation_at`; its proposal record and window
+/// precede the enactment record; its concluded outcome under the Charter in force
+/// at its own open position, counting only the co-signatures and ballots logged
 /// before the enactment record, is [`Passed`](ProposalOutcome::Passed); its
 /// replacement passes [`Charter::validate`]; and the replacement chains
 /// ([`check_amendment_chains`](crate::proposal::check_amendment_chains)) onto both

@@ -2974,9 +2974,9 @@ channel.
   refuses one that does not, the enactment write path will not record it, and
   the charter timeline skips it. The timeline folds an amendment into force at
   its station-signed enactment record only if it re-derives as Passed under the
-  charter in force at its own open position, counting only the co-signatures and
-  ballots logged before that record, and chains onto both that charter and the
-  latest one. The proposal view and `rrn governance show` carry the
+  charter in force at its own open position, judged only on records logged
+  before that record (its proposal record, window, co-signatures, and ballots),
+  and chains onto both that charter and the latest one. The proposal view and `rrn governance show` carry the
   replacement charter, its hash, the charter it amends, whether it chains, and a
   field-by-field change list, so a member sees what they are voting in.
 - *Residual risk (TOFU):* founding is **trust-on-first-use** — the first Charter
