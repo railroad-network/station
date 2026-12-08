@@ -515,22 +515,25 @@ mod reference {
         out
     }
 
-    pub fn enact_due(db: &Database, station: &Keypair, now: i64) {
-        let st = station.public_key();
-        let implemented: HashSet<ProposalId> = implementations(db, &st)
+    pub fn due_for_enactment(db: &Database, now: i64, st: &PublicKey) -> Vec<Proposal> {
+        let implemented: HashSet<ProposalId> = implementations(db, st)
             .into_iter()
             .map(|(_, r)| r.proposal_id)
             .collect();
-        for p in all_proposals(db, &st) {
-            if implemented.contains(&p.proposal_id) {
-                continue;
-            }
-            let Ok(t) = tally(db, &p.proposal_id, now, &st) else {
-                continue;
-            };
-            if t.outcome == Some(ProposalOutcome::Passed) && now >= p.implementation_at {
-                let _ = record_implementation(&mut AppendLog::new(db), db, station, &p, now);
-            }
+        all_proposals(db, st)
+            .into_iter()
+            .filter(|p| {
+                !implemented.contains(&p.proposal_id)
+                    && now >= p.implementation_at
+                    && tally(db, &p.proposal_id, now, st)
+                        .is_ok_and(|t| t.outcome == Some(ProposalOutcome::Passed))
+            })
+            .collect()
+    }
+
+    pub fn enact_due(db: &Database, station: &Keypair, now: i64) {
+        for p in due_for_enactment(db, now, &station.public_key()) {
+            let _ = record_implementation(&mut AppendLog::new(db), db, station, &p, now);
         }
     }
 }
@@ -1208,6 +1211,11 @@ fn assert_matches_reference(world: &World, state: &GovernanceState<'_>, nows: &[
             state.enacted_statutes(now).unwrap(),
             reference::enacted_statutes(db, now, &st),
             "enacted_statutes at {now}"
+        );
+        assert_eq!(
+            state.due_for_enactment(now).unwrap(),
+            reference::due_for_enactment(db, now, &st),
+            "due_for_enactment at {now}"
         );
     }
 }
