@@ -1248,4 +1248,101 @@ mod tests {
             "a memo derive answers as a fresh derive does"
         );
     }
+
+    #[test]
+    fn a_declaration_logged_after_its_activation_marker_does_not_leave_the_memo_stale() {
+        use crate::derive::{ConcludedMemo, GovernanceState};
+        use crate::emergency::{
+            EmergencyActivated, EmergencyCosign, EmergencyDeclaration, EmergencyDeclarationAdmitted,
+        };
+
+        let db = fresh_db();
+        let station = test_station();
+        let st = station.public_key();
+        let members = establish_members(&db, &station, 5, NOW);
+        let v1 = genesis_body(&members, GovernanceStructure::default());
+        publish(&db, &members, &v1);
+
+        let declaration = EmergencyDeclaration {
+            community_id: "commons".into(),
+            author: addr(&members[0]),
+            reason: "storm".into(),
+            scope: "flood".into(),
+            duration_secs: 7 * DAY,
+            stated_renewal_index: 0,
+            previous_declaration_hash: None,
+            created_at: NOW - 10,
+        };
+        let hash = declaration.hash();
+        let mut log = AppendLog::new(&db);
+        log.append(
+            SignedPayload::sign(
+                EmergencyDeclarationAdmitted {
+                    declaration_hash: hash,
+                    admitted_at: NOW - 10,
+                },
+                &station,
+            ),
+            NOW - 10,
+        )
+        .unwrap();
+        for m in &members[1..] {
+            log.append(
+                SignedPayload::sign(
+                    EmergencyCosign {
+                        declaration_hash: hash,
+                        signer: addr(m),
+                    },
+                    m,
+                ),
+                NOW - 5,
+            )
+            .unwrap();
+        }
+        log.append(
+            SignedPayload::sign(
+                EmergencyActivated {
+                    declaration_hash: hash,
+                    activation_instant: NOW - 1,
+                    scheduled_expiry: NOW - 1 + 7 * DAY,
+                    renewal_count: 0,
+                },
+                &station,
+            ),
+            NOW - 1,
+        )
+        .unwrap();
+
+        let measure = proposal_at(
+            &members[0],
+            "Ration water",
+            ProposalKind::Emergency {
+                expires_at: NOW + 3 * DAY,
+            },
+            &v1,
+            NOW,
+        );
+        file_at(&db, &members, &measure, &v1, NOW, &[Yes, Yes]);
+
+        let concluded = measure.voting_ends_at + 1;
+        let mut memo = ConcludedMemo::default();
+        GovernanceState::derive_with(&db, &st, concluded, &mut memo)
+            .unwrap()
+            .tally(&measure.proposal_id, concluded)
+            .unwrap();
+        assert_eq!(memo.len(), 1, "the concluded measure is memoized");
+
+        AppendLog::new(&db)
+            .append(SignedPayload::sign(declaration, &members[0]), concluded)
+            .unwrap();
+
+        let fresh = GovernanceState::derive(&db, &st).unwrap();
+        let fresh_tally = fresh.tally(&measure.proposal_id, concluded).unwrap();
+        let memoized = GovernanceState::derive_with(&db, &st, concluded, &mut memo).unwrap();
+        assert_eq!(
+            memoized.tally(&measure.proposal_id, concluded).unwrap(),
+            fresh_tally,
+            "a memo derive answers as a fresh derive does"
+        );
+    }
 }
