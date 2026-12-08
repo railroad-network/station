@@ -856,6 +856,43 @@ fn declining_the_shares_leaves_the_plaintext_station_unchanged() {
     }
 }
 
+/// While the confirmation prompt waits, `station status` tells an operator in
+/// another terminal to tear the half-built container down. Confirming after
+/// that must not switch the config onto a container that no longer exists.
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn confirming_after_the_container_was_torn_down_switches_nothing() {
+    use rrn_station::storage::admin;
+    require_dmcrypt();
+    let (_kps, holders) = holder_set(3);
+    let work = tempfile::tempdir().unwrap();
+    let boot = work.path().join("boot");
+    rrn_station::Station::init(&boot, "old-pass").unwrap();
+    let vol = TestVolume::at(work, boot.clone());
+
+    let err = admin::encrypt_in_place(&boot, "old-pass", "new-pass", &holders, 2, &mut |_| {
+        vol.close();
+        std::fs::remove_file(&vol.container).unwrap();
+        std::fs::remove_file(boot.join("vmk.descriptor")).unwrap();
+        std::fs::remove_dir(&vol.state_dir).unwrap();
+        Ok(())
+    })
+    .expect_err("a confirmation for a torn-down container must not complete the migration");
+    assert!(
+        format!("{err:#}").contains("nothing was switched"),
+        "{err:#}"
+    );
+
+    let report = admin::status(&boot).unwrap();
+    assert_eq!(report.profile, "plaintext");
+    rrn_identity::wallet::WalletContents::load_from_file(
+        &boot.join("wallet.rrnwallet"),
+        "old-pass",
+    )
+    .expect("the plaintext wallet opens with the old passphrase");
+    assert!(boot.join("station.db").exists());
+}
+
 // ---------------------------------------------------------------------------
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {

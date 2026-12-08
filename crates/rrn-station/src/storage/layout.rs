@@ -286,8 +286,10 @@ pub(crate) fn interrupted_migration_teardown(boot_dir: &Path) -> String {
         boot_dir.join(CONTAINER_FILE),
     );
     format!(
-        "The half-built container holds nothing the plaintext station lacks, and any key \
-         shares already printed for it are useless once it is removed. Tear it down as root: \
+        "If `station encrypt-in-place` is still waiting for its key-share confirmation in \
+         another terminal, do not tear anything down: answer it there or press Ctrl-D. \
+         Otherwise, the half-built container holds nothing the plaintext station lacks, and any \
+         key shares already printed for it are useless once it is removed. Tear it down as root: \
          `umount {sd}` (if mounted), `cryptsetup close {m}` (if open), \
          `losetup -d $(losetup -j {c} | cut -d: -f1)` (if attached), then \
          `rm -f {c} {d}` and `rmdir {sd}`. The station then runs on the plaintext profile; \

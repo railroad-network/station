@@ -645,30 +645,11 @@ mod linux {
             .context("write the VMK descriptor to the boot dir")?;
 
         // VERIFY the migrated ledger against the source BEFORE flipping the config or
-        // erasing the only other copy: the container's hash chain must verify and hold
-        // exactly as many entries as the plaintext original (ADR-0024 "…VACUUM INTO
-        // across, verify, then securely erase"). If this fails the config is still
-        // plaintext and the originals are intact, so the guard's teardown leaves a
-        // clean plaintext station.
-        {
-            let src = rrn_storage::db::Database::open(&plain.db_path())?;
-            let src_n = rrn_storage::log::AppendLog::new(&src)
-                .verify_chain()
-                .context("verify the source ledger before erase")?;
-            drop(src);
-            let dst = rrn_storage::db::Database::open(&enc.db_path())?;
-            let dst_n = rrn_storage::log::AppendLog::new(&dst)
-                .verify_chain()
-                .context("verify the migrated ledger before erase")?;
-            drop(dst);
-            if src_n != dst_n {
-                bail!(
-                    "migrated ledger has {dst_n} entries but the source has {src_n}; refusing to \
-                     erase the plaintext original (the container is mounted at {} — investigate)",
-                    enc.state_dir().display()
-                );
-            }
-        }
+        // erasing the only other copy (ADR-0024 "…VACUUM INTO across, verify, then
+        // securely erase"). If this fails the config is still plaintext and the
+        // originals are intact, so the guard's teardown leaves a clean plaintext
+        // station.
+        verify_migrated_ledger(plain, enc)?;
 
         sync_container(enc).context("flush the encrypted container to disk before erase")?;
 
@@ -681,6 +662,14 @@ mod linux {
             threshold,
             shards: &shards,
         })?;
+        // The confirmation can take minutes, and meanwhile `station status` in
+        // another terminal tells the operator to tear down an interrupted
+        // migration. Switching onto a container that is gone would leave no
+        // station at all.
+        ensure_still_built(plain, enc, &descriptor.vmk_address).context(
+            "the encrypted station changed while the key shares were being confirmed, so \
+             nothing was switched: the plaintext station is intact",
+        )?;
 
         // Only now — the migrated copy is verified good and the shares are held —
         // flip the config to the encrypted profile (holder set NOT persisted here).
@@ -706,6 +695,59 @@ mod linux {
         }
 
         Ok(())
+    }
+
+    /// Fails unless the migrated ledger's hash chain verifies and holds exactly
+    /// as many entries as the plaintext original's.
+    fn verify_migrated_ledger(plain: &Layout, enc: &Layout) -> Result<()> {
+        let src = rrn_storage::db::Database::open(&plain.db_path())?;
+        let src_n = rrn_storage::log::AppendLog::new(&src)
+            .verify_chain()
+            .context("verify the source ledger before erase")?;
+        drop(src);
+        let dst = rrn_storage::db::Database::open(&enc.db_path())?;
+        let dst_n = rrn_storage::log::AppendLog::new(&dst)
+            .verify_chain()
+            .context("verify the migrated ledger before erase")?;
+        drop(dst);
+        if src_n != dst_n {
+            bail!(
+                "migrated ledger has {dst_n} entries but the source has {src_n}; refusing to \
+                 erase the plaintext original (the container is mounted at {} — investigate)",
+                enc.state_dir().display()
+            );
+        }
+        Ok(())
+    }
+
+    /// Fails unless the encrypted station whose shares were just confirmed is
+    /// still in place: the state dir mounted from this container's own crypt
+    /// mapping, the container file, a descriptor naming `vmk_address`, and a
+    /// ledger that still matches the source.
+    fn ensure_still_built(
+        plain: &Layout,
+        enc: &Layout,
+        vmk_address: &rrn_identity::address::Address,
+    ) -> Result<()> {
+        // Checked first: opening the ledger on an unmounted state dir would
+        // create an empty database on the plaintext root.
+        if !volume::state_dir_is_crypt_mount(enc.state_dir(), &enc.mapping_name())? {
+            bail!(
+                "{} is no longer mounted from the encrypted container",
+                enc.state_dir().display()
+            );
+        }
+        if !enc.container_path().is_file() {
+            bail!("the container {} is gone", enc.container_path().display());
+        }
+        let descriptor = VmkDescriptor::load_from_file(&enc.vmk_descriptor_path())?;
+        if descriptor.vmk_address != *vmk_address {
+            bail!(
+                "the VMK descriptor {} names another VMK",
+                enc.vmk_descriptor_path().display()
+            );
+        }
+        verify_migrated_ledger(plain, enc)
     }
 
     /// Flushes the mounted filesystem and then the container file it lives in,
