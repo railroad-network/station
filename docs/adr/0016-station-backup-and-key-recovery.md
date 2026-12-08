@@ -304,6 +304,94 @@ ten-character code sees a code that never matches a new requester's. That
 failure is the safe one: the holder declines, and must update the app before
 responding.
 
+## Clarification (2026-12-07) — archives are authenticated, not only encrypted
+
+*Ratified by the maintainer on 2026-12-07, including the refusal of unsigned
+archives on the lost-passphrase path; in force with the change that implements
+it. Closes RRN-A-031 and RRN-A-047 of the October 2026 audit.*
+
+The Decision says "the security of the archive is unchanged from a single-wrap
+design". That holds for **confidentiality** only. Wrap (2) is an anonymous
+sealed box: anyone who knows the station's address can make one, so an archive
+that opens under the station's secret key proves nothing about who made it. The
+passphrase wrap does authenticate its maker, to anyone who does not hold the
+passphrase. The lost-passphrase path has only wrap (2), and it wrote whatever
+files the archive carried.
+
+**The manifest.** From bundle format 2, the bundle inside the ciphertext carries
+a manifest signed by the station key, a `SignedPayload` over canonical dCBOR
+with its own kind. The `DualWrapEnvelope` is unchanged. Every field is required:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | text | `rrn.station.backup_manifest` |
+| `v` | integer | `2` |
+| `station` | 32 bytes | the station's public key |
+| `created_at` | integer | the station's clock when the backup was taken |
+| `log_seq` | integer | `seq` of the last log entry in the archived ledger, `0` if empty |
+| `log_head` | 32 bytes | `content_hash` of that entry, all-zero if empty |
+| `files` | map | file name → `{len, blake3}` |
+
+`created_at` is testimony for the operator to read. No check uses it.
+
+**What a restore verifies, in order, before it writes to the destination:**
+
+1. The envelope opens.
+2. The manifest's signature verifies under the station key the envelope names,
+   and the manifest names that same key. On the lost-passphrase path that key
+   must also be the public key of the secret the holders reconstructed.
+3. The bundle's file names equal the manifest's, include `station.db` and
+   `wallet.rrnwallet`, and are all among the four files this ADR lists. Any
+   other name refuses the whole archive.
+4. Every file's length and BLAKE3 digest match the manifest.
+5. On the passphrase path, the archived wallet opens under the passphrase and
+   holds the archive's station key.
+6. In a staging directory inside the destination, the ledger's hash chain is
+   contiguous from entry 1, every entry's signature verifies, and the chain
+   ends at the manifest's `log_seq` and `log_head`.
+
+**The swap.** Before these checks finish, the restore only prepares the
+destination: it creates the directory and its parents if they are missing,
+removes stale `.rrn-restore-*` staging entries, and builds the staging
+directory inside it. Nothing the station reads (the ledger, wallet, config, or
+paired-device list) is replaced until every check passes. Then the restore
+writes an interrupted-restore marker (`.restore-in-progress`), removes stale SQLite
+sidecars (`station.db-wal`, `-shm`, `-journal`), renames the staged files into
+place on the same filesystem, and removes the marker. Restored files are
+owner-only. While the marker exists a station refuses to start, and
+`station backup` and `station encrypt-in-place` refuse to run; running the
+restore again with `--force` finishes it. A forced restore over a directory whose recovery
+package belongs to a different station is refused. A restore is refused while a
+daemon is serving on the data directory.
+
+**`config.toml`.** The lost-passphrase path never adopts the archived
+`config.toml`: it is written beside as `config.toml.restored` for the operator
+to review. The config names executables the daemon runs, so it is adopted only
+on the passphrase path, and only under the plaintext profile, where the restore
+target is the directory the config is read from.
+
+**Archives made before this change.** A format-1 bundle has no manifest. The
+passphrase path still accepts one, with a warning, and applies checks 3, 5 and 6
+and the swap. The lost-passphrase path **refuses** it: an unsigned archive on
+that path is exactly the forgery. This breaks compatibility for anyone who lost
+the passphrase and holds only an old archive. No real-value archives exist
+before the pilot, and the runbook tells operators to take a fresh backup after
+they upgrade.
+
+**At every start.** The station verifies the whole hash chain and its
+contiguity, and the signatures of the last 1,024 entries, before it serves, and
+refuses a log that does not verify. Every signature is verified at restore
+rather than at every start, because that costs one Ed25519 verification per
+entry.
+
+**What this does not close.** A genuine *older* archive can be put in place of a
+newer one. It verifies, and the operator sees the rollback only as the backup
+time and ledger length the restore prints. Anyone who holds the station key,
+which includes anyone who holds the passphrase and the wallet file, can sign a
+manifest as the station. `prev_hash` and `seq` are unsigned, so someone who can
+write the database can still remove an entry and renumber and re-link the rest;
+only members' receipts or a replica reveal that.
+
 ## Alternatives Considered
 
 - **Encrypt the archive under the passphrase only.** Simplest, and rejected as

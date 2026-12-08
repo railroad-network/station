@@ -412,28 +412,92 @@ impl<'a> AppendLog<'a> {
         Ok(out)
     }
 
-    /// Re-reads the whole log and checks every link: each entry's stored
-    /// `content_hash` must equal the Blake3 of its payload bytes, and its
-    /// `prev_hash` must equal the previous entry's `content_hash` (zero for the
-    /// first). Returns the last verified `seq`, or errors at the first break.
-    /// O(N); Phase 0 logs are small.
+    /// Re-reads the whole log and checks every link: `seq` must count up from 1
+    /// with no gap, each entry's stored `content_hash` must equal the Blake3 of
+    /// its payload bytes, and its `prev_hash` must equal the previous entry's
+    /// `content_hash` (zero for the first). Returns the last verified `seq`, or
+    /// errors at the first break. O(N) hashes, streamed one row at a time.
+    ///
+    /// Signatures are not checked here; see
+    /// [`verify_chain_deep`](Self::verify_chain_deep).
     pub fn verify_chain(&self) -> Result<u64> {
-        let mut expected_prev = zero_hash();
-        let mut last_seq = 0u64;
-        for entry in self.collect_from(1) {
-            let entry = entry?;
-            let recomputed = Hash::of(&entry.payload.bytes);
-            if recomputed != entry.content_hash {
-                return Err(Error::ChainBroken {
-                    seq: entry.seq,
-                    reason: "content_hash does not match payload".into(),
-                });
+        self.verify_from(WalkStart::FirstEntry, SignatureCheck::Skip)
+    }
+
+    /// [`verify_chain`](Self::verify_chain) plus every entry's signature over
+    /// its stored bytes. O(N) Ed25519 verifications, so this is for a restore
+    /// or an audit, not for every start.
+    pub fn verify_chain_deep(&self) -> Result<u64> {
+        self.verify_from(WalkStart::FirstEntry, SignatureCheck::Verify)
+    }
+
+    /// Checks the last `n` entries: contiguous `seq`, content hashes, links and
+    /// signatures. The first entry of the window is linked against the stored
+    /// `content_hash` of the entry before it. Returns the tail `seq`.
+    pub fn verify_tail_signatures(&self, n: u64) -> Result<u64> {
+        let tail: Option<i64> =
+            self.db
+                .conn()
+                .query_row("SELECT MAX(seq) FROM log_entries", [], |row| row.get(0))?;
+        let tail = tail.unwrap_or(0).max(0) as u64;
+        let before = tail.saturating_sub(n);
+        if before == 0 {
+            return self.verify_from(WalkStart::FirstEntry, SignatureCheck::Verify);
+        }
+        let stored: Option<Vec<u8>> = self
+            .db
+            .conn()
+            .query_row(
+                "SELECT content_hash FROM log_entries WHERE seq = ?1",
+                [before as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(stored) = stored else {
+            return Err(Error::ChainBroken {
+                seq: before + 1,
+                reason: "sequence gap".into(),
+            });
+        };
+        self.verify_from(
+            WalkStart::After {
+                seq: before,
+                content_hash: hash_from_col(&stored, "content_hash")?,
+            },
+            SignatureCheck::Verify,
+        )
+    }
+
+    fn verify_from(&self, start: WalkStart, signatures: SignatureCheck) -> Result<u64> {
+        let (prev_seq, prev_hash, lowest_row) = match start {
+            WalkStart::FirstEntry => (0, zero_hash(), i64::MIN),
+            WalkStart::After { seq, content_hash } => (seq, content_hash, seq as i64 + 1),
+        };
+        let conn = self.db.conn();
+        let mut stmt = conn.prepare(
+            "SELECT seq, prev_hash, content_hash, payload, created_at \
+             FROM log_entries WHERE seq >= ?1 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map([lowest_row], row_to_raw)?;
+        let mut last_seq = prev_seq;
+        let mut expected_prev = prev_hash;
+        for row in rows {
+            let entry = decode_entry(row?)?;
+            let broken = |reason: &str| Error::ChainBroken {
+                seq: entry.seq,
+                reason: reason.into(),
+            };
+            if entry.seq != last_seq + 1 {
+                return Err(broken("sequence gap"));
+            }
+            if Hash::of(&entry.payload.bytes) != entry.content_hash {
+                return Err(broken("content_hash does not match payload"));
             }
             if entry.prev_hash != expected_prev {
-                return Err(Error::ChainBroken {
-                    seq: entry.seq,
-                    reason: "prev_hash does not match previous entry".into(),
-                });
+                return Err(broken("prev_hash does not match previous entry"));
+            }
+            if signatures == SignatureCheck::Verify && entry.payload.verify().is_err() {
+                return Err(broken("signature does not verify"));
             }
             expected_prev = entry.content_hash;
             last_seq = entry.seq;
@@ -464,6 +528,21 @@ impl<'a> AppendLog<'a> {
         rows.map(|r| r.map_err(Error::from).and_then(decode_entry))
             .collect()
     }
+}
+
+/// Where a chain walk begins.
+enum WalkStart {
+    /// At the first entry. The walk reads every row, so one planted at `seq`
+    /// zero or below is met first and fails the contiguity check.
+    FirstEntry,
+    /// After an entry taken on trust, linking the next one to its stored hash.
+    After { seq: u64, content_hash: Hash },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignatureCheck {
+    Skip,
+    Verify,
 }
 
 /// A set of appends committed to the log in a single SQLite transaction
@@ -783,6 +862,126 @@ mod tests {
 
         let err = AppendLog::new(&db).verify_chain().unwrap_err();
         assert!(matches!(err, Error::ChainBroken { seq: 2, .. }), "{err:?}");
+    }
+
+    fn three_note_log() -> Database {
+        let db = fresh_log_db();
+        let kp = Keypair::generate();
+        let mut log = AppendLog::new(&db);
+        for n in 1..=3 {
+            append_note(&mut log, &kp, n);
+        }
+        db
+    }
+
+    fn forge_signature(db: &Database, seq: i64) {
+        let mut blob: Vec<u8> = db
+            .conn()
+            .query_row(
+                "SELECT payload FROM log_entries WHERE seq = ?1",
+                [seq],
+                |r| r.get(0),
+            )
+            .unwrap();
+        blob[SIGNER_LEN] ^= 0x01;
+        db.conn()
+            .execute(
+                "UPDATE log_entries SET payload = ?1 WHERE seq = ?2",
+                rusqlite::params![blob, seq],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn verify_chain_detects_a_relinked_sequence_gap() {
+        let db = three_note_log();
+        let first_hash = AppendLog::new(&db).get(1).unwrap().unwrap().content_hash;
+        db.conn()
+            .execute("DELETE FROM log_entries WHERE seq = 2", [])
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE log_entries SET prev_hash = ?1 WHERE seq = 3",
+                [first_hash.to_bytes().as_slice()],
+            )
+            .unwrap();
+
+        let err = AppendLog::new(&db).verify_chain().unwrap_err();
+        assert!(
+            matches!(&err, Error::ChainBroken { seq: 3, reason } if reason == "sequence gap"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn verify_chain_refuses_a_row_below_the_first_sequence_number() {
+        let db = three_note_log();
+        db.conn()
+            .execute(
+                "INSERT INTO log_entries (seq, prev_hash, content_hash, payload, created_at) \
+                 SELECT 0, prev_hash, content_hash, payload, created_at FROM log_entries \
+                 WHERE seq = 3",
+                [],
+            )
+            .unwrap();
+        let err = AppendLog::new(&db).verify_chain().unwrap_err();
+        assert!(
+            matches!(&err, Error::ChainBroken { seq: 0, reason } if reason == "sequence gap"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn verify_chain_deep_catches_a_forged_signature_the_hash_chain_misses() {
+        let db = three_note_log();
+        forge_signature(&db, 2);
+
+        let log = AppendLog::new(&db);
+        assert_eq!(log.verify_chain().unwrap(), 3);
+        let err = log.verify_chain_deep().unwrap_err();
+        assert!(
+            matches!(&err, Error::ChainBroken { seq: 2, reason } if reason == "signature does not verify"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn verify_tail_signatures_bounds_the_window() {
+        let db = fresh_log_db();
+        let kp = Keypair::generate();
+        {
+            let mut log = AppendLog::new(&db);
+            for n in 1..=5 {
+                append_note(&mut log, &kp, n);
+            }
+        }
+        forge_signature(&db, 1);
+
+        let log = AppendLog::new(&db);
+        assert_eq!(log.verify_tail_signatures(2).unwrap(), 5);
+        assert_eq!(log.verify_tail_signatures(0).unwrap(), 5);
+        let err = log.verify_tail_signatures(5).unwrap_err();
+        assert!(matches!(err, Error::ChainBroken { seq: 1, .. }), "{err:?}");
+        assert!(log.verify_tail_signatures(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn verify_tail_signatures_links_the_window_to_its_predecessor() {
+        let db = three_note_log();
+        db.conn()
+            .execute(
+                "UPDATE log_entries SET prev_hash = ?1 WHERE seq = 3",
+                [Hash::of(b"not the real prev").to_bytes().as_slice()],
+            )
+            .unwrap();
+        let err = AppendLog::new(&db).verify_tail_signatures(1).unwrap_err();
+        assert!(matches!(err, Error::ChainBroken { seq: 3, .. }), "{err:?}");
+    }
+
+    #[test]
+    fn verify_tail_signatures_on_an_empty_log_is_zero() {
+        let db = fresh_log_db();
+        assert_eq!(AppendLog::new(&db).verify_tail_signatures(8).unwrap(), 0);
     }
 
     #[test]

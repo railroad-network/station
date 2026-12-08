@@ -520,18 +520,65 @@ fn cmd_peers_list(data_dir: &std::path::Path) -> Result<()> {
 /// the volume is locked, so a restore can never write a plaintext wallet or database
 /// onto the unencrypted boot dir (ADR-0024).
 fn ops_dir(data_dir: &std::path::Path) -> Result<PathBuf> {
+    Ok(ops_target(data_dir)?.dir)
+}
+
+struct OpsTarget {
+    dir: PathBuf,
+    /// False under the encrypted profile: `dir` is then the mounted state dir,
+    /// and the station reads `config.toml` from the boot dir instead.
+    config_is_read_from_dir: bool,
+}
+
+fn ops_target(data_dir: &std::path::Path) -> Result<OpsTarget> {
     let report = rrn_station::storage::admin::status(data_dir)?;
-    if report.profile == "encrypted" {
-        let enc = report.encrypted.expect("encrypted status present");
-        if !enc.mounted {
-            anyhow::bail!(
-                "the encrypted state volume is locked — run `station unlock` before this command \
-                 (the wallet and ledger live inside the container)"
-            );
-        }
-        Ok(PathBuf::from(enc.state_dir))
-    } else {
-        Ok(data_dir.to_path_buf())
+    let Some(enc) = report.encrypted else {
+        return Ok(OpsTarget {
+            dir: data_dir.to_path_buf(),
+            config_is_read_from_dir: true,
+        });
+    };
+    if !enc.mounted {
+        anyhow::bail!(
+            "the encrypted state volume is locked — run `station unlock` before this command \
+             (the wallet and ledger live inside the container)"
+        );
+    }
+    Ok(OpsTarget {
+        dir: PathBuf::from(enc.state_dir),
+        config_is_read_from_dir: false,
+    })
+}
+
+fn refuse_under_live_daemon(data_dir: &std::path::Path) -> Result<()> {
+    if rrn_station::station::daemon_socket_live(data_dir) {
+        anyhow::bail!(
+            "a station daemon appears to be running (its socket {} accepts connections) — \
+             stop it before restoring",
+            data_dir.join(SOCKET_FILE).display()
+        );
+    }
+    Ok(())
+}
+
+fn print_restore_summary(summary: &rrn_station::backup::RestoreSummary) {
+    eprintln!("Archive verified for station {}", summary.address);
+    match summary.created_at {
+        Some(created_at) => eprintln!(
+            "  signed backup taken at {created_at} (unix), ledger at entry {}",
+            summary.log_seq
+        ),
+        None => eprintln!(
+            "  WARNING: unsigned archive (format {}), made before backups were signed; \
+             ledger at entry {}. Take a fresh backup once the station is running.",
+            summary.format, summary.log_seq
+        ),
+    }
+    if summary.config_written_as == Some(rrn_station::backup::RESTORED_CONFIG_FILE) {
+        eprintln!(
+            "  the archived config is not adopted: it is written beside as {} for you to review",
+            rrn_station::backup::RESTORED_CONFIG_FILE
+        );
     }
 }
 
@@ -663,7 +710,7 @@ fn cmd_backup(data_dir: &std::path::Path, out: Option<PathBuf>) -> Result<()> {
     let out_path = out.unwrap_or_else(default_backup_path);
     let passphrase = read_run_passphrase()?;
     let dir = ops_dir(data_dir)?;
-    let written = rrn_station::backup::create_backup(&dir, &passphrase, &out_path)?;
+    let written = rrn_station::backup::create_backup(&dir, &passphrase, &out_path, now_secs())?;
     println!("{}", written.display());
     eprintln!("Backed up station to {}", written.display());
     eprintln!("Keep this file safe: it holds the ledger and the (encrypted) wallet.");
@@ -672,11 +719,19 @@ fn cmd_backup(data_dir: &std::path::Path, out: Option<PathBuf>) -> Result<()> {
 
 /// `station restore <archive> [--force]` — restore a station into the data dir.
 fn cmd_restore(data_dir: &std::path::Path, archive: &std::path::Path, force: bool) -> Result<()> {
+    refuse_under_live_daemon(data_dir)?;
     let passphrase = read_run_passphrase()?;
-    let dir = ops_dir(data_dir)?;
-    let address = rrn_station::backup::restore_backup(archive, &dir, &passphrase, force)?;
+    let target = ops_target(data_dir)?;
+    let options = rrn_station::backup::RestoreOptions {
+        force,
+        adopt_config: target.config_is_read_from_dir,
+    };
+    let staged =
+        rrn_station::backup::stage_with_passphrase(archive, &target.dir, &passphrase, options)?;
+    print_restore_summary(staged.summary());
+    let address = staged.commit()?;
     println!("{address}");
-    eprintln!("Restored station {address} into {}", dir.display());
+    eprintln!("Restored station {address} into {}", target.dir.display());
     eprintln!("Start it with `station run` (the search index rebuilds on first run).");
     Ok(())
 }
@@ -738,6 +793,7 @@ fn cmd_recovery_restore(
 ) -> Result<()> {
     use std::io::BufRead;
 
+    refuse_under_live_daemon(data_dir)?;
     let dir = ops_dir(data_dir)?;
     let (mut session, request_qr) = rrn_station::recovery::begin_restore(&dir, from_backup)?;
     eprintln!("Recovering station {}", session.target());
@@ -787,6 +843,7 @@ fn cmd_recovery_restore(
         &dir,
         force,
         now_secs(),
+        print_restore_summary,
     )?;
     println!("{address}");
     eprintln!("Recovered station {address}. Start it with `station run` using the new passphrase.");

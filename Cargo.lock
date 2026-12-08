@@ -2040,6 +2040,7 @@ dependencies = [
  "rrn-protocol",
  "rrn-reputation",
  "rrn-storage",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

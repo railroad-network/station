@@ -22,6 +22,7 @@ use rrn_identity::wallet::WalletContents;
 use rrn_ledger::settlement::SettlementConfig;
 use rrn_marketplace::search::SearchIndex;
 use rrn_storage::db::Database;
+use rrn_storage::log::AppendLog;
 use rrn_storage::migrations;
 
 use rrn_protocol::airtime::AirtimeBudget;
@@ -56,6 +57,47 @@ pub const PAIRED_FILE: &str = "paired_mobiles.json";
 /// A derived cache, not data: per ADR-0010 deleting this directory is a
 /// supported repair, and the core rebuilds it from the log at startup.
 pub const LISTING_INDEX_DIR: &str = "marketplace_index";
+
+/// How many entries at the tail of the log have their signatures verified at
+/// every start. The whole hash chain is checked every time; every signature is
+/// checked when a backup is restored.
+pub const STARTUP_SIGNATURE_TAIL: u64 = 1024;
+
+/// Whether a station daemon is serving on the socket in `boot_dir`. A socket
+/// file nothing listens on, left by a crash, does not count.
+pub fn daemon_socket_live(boot_dir: &Path) -> bool {
+    let socket = boot_dir.join(SOCKET_FILE);
+    #[cfg(unix)]
+    {
+        socket.exists() && std::os::unix::net::UnixStream::connect(&socket).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket;
+        false
+    }
+}
+
+fn verify_log_at_startup(db: &Database) -> Result<()> {
+    let started = std::time::Instant::now();
+    let log = AppendLog::new(db);
+    let entries = log
+        .verify_chain()
+        .and_then(|entries| {
+            log.verify_tail_signatures(STARTUP_SIGNATURE_TAIL)?;
+            Ok(entries)
+        })
+        .context(
+            "the log does not verify; refusing to serve a ledger that may be tampered or \
+             corrupted — restore from a backup or a replica",
+        )?;
+    tracing::info!(
+        entries,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "verified the log"
+    );
+    Ok(())
+}
 
 /// Inputs needed to bring a station up.
 pub struct StationParams {
@@ -190,8 +232,11 @@ impl Station {
             }
         }
 
+        crate::backup::refuse_interrupted_restore(layout.state_dir())?;
+
         let db = Database::open(&layout.db_path()).context("open database")?;
         migrations::run(&db).context("run migrations")?;
+        verify_log_at_startup(&db)?;
 
         let wallet = WalletContents::load_from_file(&layout.wallet_path(), &params.passphrase)
             .context("open wallet (wrong passphrase, or run `station init` first)")?;
