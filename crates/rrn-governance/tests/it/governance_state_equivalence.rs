@@ -191,6 +191,15 @@ mod reference {
     }
 
     pub fn proposal_records(db: &Database, id: &ProposalId, st: &PublicKey) -> ProposalRecords {
+        records_with_cosigns_before(db, id, st, u64::MAX)
+    }
+
+    fn records_with_cosigns_before(
+        db: &Database,
+        id: &ProposalId,
+        st: &PublicKey,
+        before: u64,
+    ) -> ProposalRecords {
         let Some((proposal, open_seq, open_time)) = find_proposal(db, id, st) else {
             return ProposalRecords::default();
         };
@@ -203,6 +212,7 @@ mod reference {
             if c.proposal_id != *id
                 || Address::from_public_key(entry.payload.signer) != c.cosigner
                 || c.cosigner == proposal.author
+                || entry.seq >= before
             {
                 continue;
             }
@@ -260,7 +270,7 @@ mod reference {
         st: &PublicKey,
         before: u64,
     ) -> HashMap<Address, VoteChoice> {
-        let records = proposal_records(db, id, st);
+        let records = records_with_cosigns_before(db, id, st, before);
         let Some(proposal) = records.proposal.as_ref() else {
             return HashMap::new();
         };

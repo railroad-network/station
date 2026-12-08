@@ -789,12 +789,21 @@ impl<'a> GovernanceState<'a> {
             let Some(governing) = charter_in_force(&epochs, c.open_seq).cloned() else {
                 continue;
             };
+            let cosigns = self.cosigns.get(&record.proposal_id).into_iter().flatten();
+            let late_cosign = cosigns.clone().any(|(s, _)| s >= seq);
             let late_ballot = self
                 .ballots
                 .get(&record.proposal_id)
                 .is_some_and(|b| b.iter().any(|(s, ..)| s >= seq));
-            let tally = if late_ballot {
-                self.count(c, &standing, &governing, *seq)?
+            let tally = if late_cosign || late_ballot {
+                let before_enactment = Standing {
+                    cosign_threshold: standing.cosign_threshold,
+                    cosigners: cosigns
+                        .filter(|(s, a)| s < seq && standing.cosigners.contains(a))
+                        .map(|(_, a)| *a)
+                        .collect(),
+                };
+                self.count(c, &before_enactment, &governing, *seq)?
             } else {
                 self.settled(c, &standing, &governing)?
             };
