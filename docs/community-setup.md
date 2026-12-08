@@ -219,6 +219,9 @@ station run
 It prompts for the passphrase (typed invisibly) and then serves until
 stopped. That's the whole job: keep this process running.
 
+`station run` checks the whole ledger's hash chain at every start and refuses
+to serve one that does not verify.
+
 **Handling the passphrase in scripts.** `station run` also accepts the
 passphrase from the `RRN_PASSPHRASE` environment variable. Never write the
 passphrase literally on a command line or in a script — it ends up in shell
@@ -554,6 +557,13 @@ Because the archive is encrypted, it is safe to copy anywhere convenient —
 a USB stick in a drawer, another machine, a cloud drive. What it is *not*
 safe to do is keep the only copy on the station machine itself.
 
+Restore checks that the archive was signed by this station's key and verifies
+every ledger entry before it replaces anything; a forged or damaged archive is
+refused and the directory is left as it was. Stop the station before you
+restore: `station restore` refuses while one is running on the data directory.
+If a restore is cut short (a power loss, say), the station refuses to start
+until you run the same restore again with `--force`.
+
 A pilot-grade routine:
 
 - **Weekly**, and additionally before any software upgrade: run
@@ -632,6 +642,11 @@ to relay over chat if a holder can't attend, as long as you trust the
 request QR reached them intact.) With enough responses in, you choose a
 **new passphrase** and the station is yours again. Take a fresh backup
 immediately — the old archives still answer only to the old key wrapping.
+
+`--from-backup` restores the ledger and pairings; the archived `config.toml` is
+written beside as `config.toml.restored` for you to review — it is never adopted
+automatically. Archives made before this release are unsigned and the
+lost-passphrase path refuses them: take a fresh backup after upgrading.
 
 ### 4.3 The disaster table
 

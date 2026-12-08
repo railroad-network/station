@@ -378,11 +378,21 @@ of committed writes.
   excising a transaction.
 - *Mitigation:* the append-only log chains each entry to the Blake3
   `content_hash` of the previous one (`prev_hash`), so any in-place edit,
-  reorder, or deletion breaks the chain and is detected by
-  `AppendLog::verify_chain`. The ledger reads no balance table; every balance,
+  reorder, or deletion breaks the chain. The station checks it before it
+  serves: at every start `AppendLog::verify_chain` walks the whole log, one row
+  at a time, and requires `seq` to count up from 1 with every content hash and
+  link intact, and `verify_tail_signatures` verifies the signatures of the last
+  1,024 entries. A log that fails either check is not served. When a backup is
+  restored, `verify_chain_deep` verifies every entry's signature as well, before
+  the restored ledger replaces anything. The ledger reads no balance table; every balance,
   including the one the debt floor reads, is derived from the log on each
   operation, so there is no derived balance row to tamper with — the log wins. Append operations are wrapped in a single SQLite transaction
   so an entry is never half-written.
+- *Residual:* `prev_hash` and `seq` are unsigned, so an attacker with write
+  access can excise an entry and renumber and re-link the rest; admission times
+  are outside the chain; only members' receipts or a replica detect that. A
+  forged signature older than the last 1,024 entries is found at the next
+  restore, not at the next start.
 - *Threat (schema drift):* the on-disk schema silently diverges from the code's
   expectations — a hand-edited table, a skipped or reordered migration, a partly
   applied migration.
@@ -1895,6 +1905,45 @@ core, a panic restarts the station (see the denial-of-service entry below).
   is one writer, so a fork is a Phase 3 inter-community question. The local DB
   is plaintext on disk under the default profile (the encrypted profile,
   ADR-0024, is the alternative).
+
+#### Tampering — backup archives and restore
+
+- *Assets:* the ledger, wallet, pairings and config a restore installs, and the
+  data directory it installs them into. The restored `config.toml` names the
+  executables the daemon runs, so a restore is also a code-execution surface.
+- *Threat (forged archive):* an archive's second key wrap is an anonymous sealed
+  box to the station's public key, so it authenticates nobody. Anyone who knows
+  the station's address can build an archive that opens under the station's
+  secret key, replace the real one where it is kept, and wait for a
+  lost-passphrase recovery to restore it.
+- *Mitigation:* every archive carries a manifest signed by the station key
+  (ADR-0016, Clarification 2026-12-07) that names each file with its length and
+  BLAKE3 digest and the tail of the log. Both restore paths verify the signature
+  against the station key the archive names. The lost-passphrase path also
+  requires that key to be the one the holders reconstructed, and refuses an
+  archive with no manifest. Only `station.db`, `wallet.rrnwallet`,
+  `paired_mobiles.json` and `config.toml` are accepted; any other name refuses
+  the whole archive. The lost-passphrase path never installs the archived
+  config: it is written beside as `config.toml.restored`.
+- *Threat (damaged or half-applied restore):* a restore that overwrites files in
+  place can stop half way, and a stale `station.db-wal` beside a restored
+  database is replayed into it.
+- *Mitigation:* the archive is unpacked into an owner-only staging directory
+  inside the destination, where the ledger's chain, contiguity and every entry's
+  signature are verified. A failure removes the staging directory and leaves the
+  destination as it was. The swap is renames on one filesystem under an
+  interrupted-restore marker, after the stale SQLite sidecars are removed, and
+  while the marker exists the station refuses to start, to back up, or to
+  migrate to the encrypted profile. Restored files are
+  owner-only. A restore is refused while a daemon serves on the data directory,
+  and a forced restore is refused over a directory whose recovery package
+  belongs to another station.
+- *Residual:* a genuine older archive can be substituted for a newer one
+  (rollback); it verifies, and the operator sees it only as the backup time and
+  ledger length the restore prints. A passphrase holder who also has the wallet
+  file holds the station key and can sign a manifest as the station. An archive
+  made before manifests existed is still accepted with the passphrase, where the
+  passphrase wrap authenticates it.
 
 #### Repudiation
 
