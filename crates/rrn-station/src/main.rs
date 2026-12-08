@@ -7,9 +7,11 @@
 //! - `peers list` — print the role, who the chain is served to, and the
 //!   configured peer list, and exit.
 //!
-//! The passphrase is read without echo (via `rpassword`), or from the
-//! `RRN_PASSPHRASE` environment variable when set — the latter is how CI and the
-//! demo script drive `init`/`run` non-interactively.
+//! The passphrase is read from the owner-only file named by
+//! `RRN_PASSPHRASE_FILE`, else the `RRN_PASSPHRASE` environment variable, else
+//! prompted without echo (via `rpassword`). The variables are how systemd, CI
+//! and the demo scripts drive the station non-interactively; under the
+//! encrypted profile the file must live inside the mounted state volume.
 
 #![forbid(unsafe_code)]
 
@@ -309,13 +311,23 @@ fn cmd_encrypt_in_place(
     eprintln!(
         "This migrates {} to the encrypted at-rest profile. It is one-way: after it \n\
          succeeds, the station only starts after a `station unlock` boot ceremony.\n\
-         Make a backup FIRST (`station backup`), and plan to physically destroy the old\n\
-         media — secure erase is unreliable on flash/SD.\n",
+         Make a backup FIRST (`station backup --out` onto removable media), and plan to\n\
+         physically destroy the old media — secure erase is unreliable on flash/SD.\n",
         data_dir.display()
     );
-    let passphrase = read_run_passphrase()?;
-    let shards =
-        rrn_station::storage::admin::encrypt_in_place(data_dir, &passphrase, holders, threshold)?;
+    let passphrase = read_run_passphrase(data_dir)?;
+    eprintln!(
+        "Choose a NEW station passphrase. The current one may be stored on this unencrypted\n\
+         disk, and it keeps opening every backup made before the migration."
+    );
+    let new_passphrase = read_new_passphrase()?;
+    let shards = rrn_station::storage::admin::encrypt_in_place(
+        data_dir,
+        &passphrase,
+        &new_passphrase,
+        holders,
+        threshold,
+    )?;
     print_holder_shards(&shards, threshold);
     eprintln!(
         "Migration complete and the volume is mounted. Start the daemon with `station run`.\n\
@@ -478,7 +490,7 @@ fn cmd_init(data_dir: &std::path::Path) -> Result<()> {
 
 /// `station run` — open the dir and serve until a shutdown signal.
 fn cmd_run(data_dir: &std::path::Path) -> Result<()> {
-    let passphrase = read_run_passphrase()?;
+    let passphrase = read_run_passphrase(data_dir)?;
     let runtime = tokio::runtime::Runtime::new().context("build tokio runtime")?;
     runtime.block_on(async move {
         let station = Station::open(StationParams {
@@ -529,9 +541,9 @@ fn ops_dir(data_dir: &std::path::Path) -> Result<PathBuf> {
 
 struct OpsTarget {
     dir: PathBuf,
-    /// False under the encrypted profile: `dir` is then the mounted state dir,
-    /// and the station reads `config.toml` from the boot dir instead.
-    config_is_read_from_dir: bool,
+    /// Under the encrypted profile `dir` is the mounted state dir, and the
+    /// station reads `config.toml` from the boot dir instead.
+    encrypted: bool,
 }
 
 fn ops_target(data_dir: &std::path::Path) -> Result<OpsTarget> {
@@ -539,7 +551,7 @@ fn ops_target(data_dir: &std::path::Path) -> Result<OpsTarget> {
     let Some(enc) = report.encrypted else {
         return Ok(OpsTarget {
             dir: data_dir.to_path_buf(),
-            config_is_read_from_dir: true,
+            encrypted: false,
         });
     };
     if !enc.mounted {
@@ -550,7 +562,7 @@ fn ops_target(data_dir: &std::path::Path) -> Result<OpsTarget> {
     }
     Ok(OpsTarget {
         dir: PathBuf::from(enc.state_dir),
-        config_is_read_from_dir: false,
+        encrypted: true,
     })
 }
 
@@ -712,9 +724,13 @@ fn cmd_enroll(
 /// `station backup [--out FILE]` — write an encrypted backup archive.
 fn cmd_backup(data_dir: &std::path::Path, out: Option<PathBuf>) -> Result<()> {
     let out_path = out.unwrap_or_else(default_backup_path);
-    let passphrase = read_run_passphrase()?;
-    let dir = ops_dir(data_dir)?;
-    let written = rrn_station::backup::create_backup(&dir, &passphrase, &out_path, now_secs())?;
+    let target = ops_target(data_dir)?;
+    if target.encrypted {
+        rrn_station::backup::check_destination_off_boot_media(data_dir, &out_path)?;
+    }
+    let passphrase = read_run_passphrase(data_dir)?;
+    let written =
+        rrn_station::backup::create_backup(&target.dir, &passphrase, &out_path, now_secs())?;
     println!("{}", written.display());
     eprintln!("Backed up station to {}", written.display());
     eprintln!("Keep this file safe: it holds the ledger and the (encrypted) wallet.");
@@ -724,11 +740,11 @@ fn cmd_backup(data_dir: &std::path::Path, out: Option<PathBuf>) -> Result<()> {
 /// `station restore <archive> [--force]` — restore a station into the data dir.
 fn cmd_restore(data_dir: &std::path::Path, archive: &std::path::Path, force: bool) -> Result<()> {
     refuse_under_live_daemon(data_dir)?;
-    let passphrase = read_run_passphrase()?;
+    let passphrase = read_run_passphrase(data_dir)?;
     let target = ops_target(data_dir)?;
     let options = rrn_station::backup::RestoreOptions {
         force,
-        adopt_config: target.config_is_read_from_dir,
+        adopt_config: !target.encrypted,
     };
     let staged =
         rrn_station::backup::stage_with_passphrase(archive, &target.dir, &passphrase, options)?;
@@ -742,7 +758,7 @@ fn cmd_restore(data_dir: &std::path::Path, archive: &std::path::Path, force: boo
 
 /// `station recovery setup` — split the key across holders and print shard QRs.
 fn cmd_recovery_setup(data_dir: &std::path::Path, holders: &[String], threshold: u8) -> Result<()> {
-    let passphrase = read_run_passphrase()?;
+    let passphrase = read_run_passphrase(data_dir)?;
     let dir = ops_dir(data_dir)?;
     let shards = rrn_station::recovery::setup(&dir, &passphrase, holders, threshold)?;
     eprintln!(
@@ -854,8 +870,9 @@ fn cmd_recovery_restore(
     Ok(())
 }
 
-/// Reads a new passphrase for a recovered wallet: from `RRN_NEW_PASSPHRASE`, or
-/// prompted (twice, without echo).
+/// Reads a new wallet passphrase (for a recovered wallet, or the re-key of
+/// `encrypt-in-place`): from `RRN_NEW_PASSPHRASE`, or prompted (twice, without
+/// echo).
 fn read_new_passphrase() -> Result<String> {
     if let Ok(p) = std::env::var("RRN_NEW_PASSPHRASE") {
         return Ok(p);
@@ -891,11 +908,28 @@ fn default_backup_path() -> PathBuf {
     ))
 }
 
-fn read_run_passphrase() -> Result<String> {
-    match std::env::var("RRN_PASSPHRASE") {
-        Ok(p) => Ok(p),
-        Err(_) => rpassword::prompt_password("Wallet passphrase: ").context("read passphrase"),
+/// The station passphrase: `RRN_PASSPHRASE_FILE`, then `RRN_PASSPHRASE`, then a
+/// prompt.
+fn read_run_passphrase(data_dir: &std::path::Path) -> Result<String> {
+    if let Some(path) = std::env::var_os("RRN_PASSPHRASE_FILE") {
+        return rrn_station::storage::admin::read_passphrase_file(
+            data_dir,
+            std::path::Path::new(&path),
+        );
     }
+    if let Ok(p) = std::env::var("RRN_PASSPHRASE") {
+        let encrypted = rrn_station::storage::admin::status(data_dir)
+            .is_ok_and(|report| report.encrypted.is_some());
+        if encrypted {
+            eprintln!(
+                "warning: the passphrase came from the environment; if it is stored on the \
+                 unencrypted root it opens every backup — use RRN_PASSPHRASE_FILE inside the \
+                 volume (ADR-0024)"
+            );
+        }
+        return Ok(p);
+    }
+    rpassword::prompt_password("Wallet passphrase: ").context("read passphrase")
 }
 
 /// Resolves once Ctrl-C or SIGTERM arrives.

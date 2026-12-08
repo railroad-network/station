@@ -424,6 +424,39 @@ pub fn create_backup(
     Ok(out_path.to_path_buf())
 }
 
+/// Refuses a backup destination on the node's own unencrypted disk: the
+/// filesystem of `boot_dir` or of `/`. Judged by the nearest existing ancestor
+/// of `out_path`, so a file not yet written is placed by its directory.
+///
+/// Under the encrypted profile an archive is the ledger and wallet under the
+/// station passphrase; on the unencrypted disk it would outlive a seized,
+/// locked volume (ADR-0024).
+pub fn check_destination_off_boot_media(boot_dir: &Path, out_path: &Path) -> Result<()> {
+    let absolute = if out_path.is_absolute() {
+        out_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("read the working directory")?
+            .join(out_path)
+    };
+    let existing = absolute
+        .ancestors()
+        .find(|p| p.exists())
+        .context("no part of the backup path exists")?;
+    for disk in [boot_dir, Path::new("/")] {
+        if fsutil::same_filesystem(existing, disk)
+            .with_context(|| format!("compare {} with {}", existing.display(), disk.display()))?
+        {
+            bail!(
+                "under the encrypted profile a backup must go to removable or off-node media, \
+                 not the node's unencrypted disk ({}) — pass --out on a mounted USB stick",
+                out_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// How a restore treats its destination.
 #[derive(Clone, Copy, Debug)]
 pub struct RestoreOptions {
@@ -1212,6 +1245,29 @@ mod tests {
         let mode = std::fs::metadata(&archive).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "mode was {mode:o}");
         assert!(!stale.exists());
+    }
+
+    #[test]
+    fn destination_on_the_boot_filesystem_is_refused() {
+        let boot = tempfile::tempdir().unwrap();
+        for out in [
+            boot.path().join("x.rrnbak"),
+            boot.path().join("not/yet/made/x.rrnbak"),
+        ] {
+            let err = check_destination_off_boot_media(boot.path(), &out).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("not the node's unencrypted disk"),
+                "{err:#}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn destination_on_another_filesystem_is_accepted() {
+        let boot = tempfile::tempdir().unwrap();
+        check_destination_off_boot_media(boot.path(), Path::new("/dev/shm/rrn-test.rrnbak"))
+            .unwrap();
     }
 
     #[test]

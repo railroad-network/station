@@ -97,11 +97,19 @@ pub fn tighten_dir(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// Whether `a` and `b` are on the same filesystem (the same `st_dev`).
-#[cfg(unix)]
+/// Whether `a` and `b` are on the same filesystem (the same `st_dev`). Fails
+/// where there is no `st_dev` to compare.
 pub fn same_filesystem(a: &Path, b: &Path) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    Ok(std::fs::metadata(a)?.dev() == std::fs::metadata(b)?.dev())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(std::fs::metadata(a)?.dev() == std::fs::metadata(b)?.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 }
 
 /// Flushes a directory's entries to disk, which is what makes a create, rename
