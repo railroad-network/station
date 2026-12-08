@@ -33,7 +33,7 @@
 //! same "the log is canonical, replay re-checks it" discipline the rest of
 //! governance follows. The bare structural check [`is_implemented`] is used only
 //! where a cheap "has this already been enacted?" is needed (the sweep's
-//! idempotency and the amendment fold), never as proof a statute is in force.
+//! idempotency), never as proof a statute is in force.
 
 use dcbor::prelude::*;
 use rrn_crypto::keypair::{Keypair, PublicKey};
@@ -42,8 +42,12 @@ use rrn_crypto::signed::SignedPayload;
 use rrn_storage::db::Database;
 use rrn_storage::log::{AppendLog, LogEntry};
 
-use crate::proposal::{proposal_records, Proposal, ProposalError, ProposalId, ProposalKind};
-use crate::tally::{tally, ProposalOutcome, TallyError};
+use crate::proposal::{
+    check_amendment_chains, proposal_records, Proposal, ProposalError, ProposalId, ProposalKind,
+};
+use crate::tally::{
+    charter_in_force, charter_timeline, concluded_outcome, tally, ProposalOutcome, TallyError,
+};
 
 /// Discriminant carried in the `kind` field of a [`ProposalImplemented`]'s
 /// canonical CBOR, so log replay can tell an enactment record apart.
@@ -80,8 +84,8 @@ pub struct EnactedStatute {
 
 /// The enactment record for `proposal_id`, if the log carries a structurally valid
 /// one. A cheap existence check — it does *not* re-verify the proposal passed — so
-/// it is used only for the sweep's idempotency and the amendment fold, never as
-/// proof a statute is in force. Use [`enacted_statutes`] for that.
+/// it is used only for the sweep's idempotency, never as proof a statute is in
+/// force. Use [`enacted_statutes`] for that.
 pub(crate) fn implementation_of(
     log: &AppendLog,
     proposal_id: &ProposalId,
@@ -120,8 +124,10 @@ pub(crate) fn is_implemented(
 ///
 /// The guard on the write path. Rejects a proposal that has not passed its vote,
 /// one whose implementation time has not yet arrived (`now < implementation_at`),
-/// and one already enacted. `now` is the enacting time and is recorded as
-/// `implemented_at`.
+/// one already enacted, and an amendment whose replacement no longer chains onto
+/// the effective Charter or the Charter in force at its open, so every enactment it
+/// writes is one the charter fold accepts. `now` is the enacting time and is
+/// recorded as `implemented_at`.
 pub fn record_implementation(
     log: &mut AppendLog,
     db: &Database,
@@ -160,6 +166,18 @@ pub fn record_implementation(
             now,
         });
     }
+    if let ProposalKind::CharterAmendment { new_charter } = &proposal.kind {
+        let timeline = charter_timeline(db, &station_pk)?;
+        let open_seq = proposal_records(log, &proposal.proposal_id, db, &station_pk)?.open_seq;
+        let chains = |governing: Option<&crate::charter::Charter>| {
+            governing.is_some_and(|g| check_amendment_chains(new_charter, g).is_ok())
+        };
+        if !chains(charter_in_force(&timeline, open_seq))
+            || !chains(timeline.last().map(|e| &e.charter))
+        {
+            return Err(StatuteError::AmendmentDoesNotChain(proposal.proposal_id));
+        }
+    }
     let record = ProposalImplemented {
         proposal_id: proposal.proposal_id,
         implemented_at: now,
@@ -168,8 +186,9 @@ pub fn record_implementation(
 }
 
 /// Every proposal in force, derived from the log: for each enactment record, the
-/// proposal it names, kept only when that proposal genuinely passed and its
-/// enactment time was at or after its `implementation_at`.
+/// proposal it names, kept only when that proposal genuinely passed under the
+/// Charter in force at its open position, and its enactment time was at or after
+/// its `implementation_at`. A later amendment changes neither answer.
 ///
 /// This is the queryable statutes surface. It re-derives legitimacy so a gossiped
 /// enactment record that should never have been written is not believed, and — for
@@ -182,6 +201,7 @@ pub fn enacted_statutes(
     station: &PublicKey,
 ) -> Result<Vec<EnactedStatute>, StatuteError> {
     let log = AppendLog::new(db);
+    let timeline = charter_timeline(db, station)?;
     let mut out = Vec::new();
     for entry in log.iter_from(1) {
         let entry = entry?;
@@ -194,8 +214,8 @@ pub fn enacted_statutes(
             continue;
         }
         // The enactment must name a proposal this log holds as authorized...
-        let Some(proposal) = proposal_records(&log, &record.proposal_id, db, station)?.proposal
-        else {
+        let records = proposal_records(&log, &record.proposal_id, db, station)?;
+        let Some(proposal) = records.proposal.clone() else {
             continue;
         };
         // ...that genuinely passed, at or after its implementation time.
@@ -210,9 +230,10 @@ pub fn enacted_statutes(
                 continue;
             }
         }
-        if tally(db, &record.proposal_id, record.implemented_at, station)?.outcome
-            != Some(ProposalOutcome::Passed)
-        {
+        let Some(governing) = charter_in_force(&timeline, records.open_seq) else {
+            continue;
+        };
+        if concluded_outcome(db, &records, governing, station)? != Some(ProposalOutcome::Passed) {
             continue;
         }
         if out
@@ -253,6 +274,10 @@ pub enum StatuteError {
     /// constitution is frozen for the emergency's life (ADR-0023 §3b).
     #[error("amendment {0} enactment is deferred: the charter is frozen during an emergency")]
     CharterFrozenByEmergency(ProposalId),
+    /// A CharterAmendment's replacement does not chain onto the effective Charter
+    /// or the Charter in force at its open, so enacting it could never take effect.
+    #[error("amendment {0} does not chain onto the charter in force; it cannot take effect")]
+    AmendmentDoesNotChain(ProposalId),
     /// An error deriving emergency-governance state (ADR-0023).
     #[error("emergency: {0}")]
     Emergency(#[from] Box<crate::emergency::EmergencyError>),

@@ -224,6 +224,73 @@ impl Charter {
     pub fn hash(&self) -> Hash {
         Hash::of(&to_canonical_bytes(self.clone()))
     }
+
+    /// The rules every Charter must meet, a founder genesis or an amendment's
+    /// replacement alike: a non-empty founding set without duplicates, version 1
+    /// exactly when there is no `previous_hash`, and governance parameters inside
+    /// the bounds where the tally means something (ADR-0012 Clarification). The
+    /// parameters this does not bound are clamped where they are used.
+    pub fn validate(&self) -> Result<(), CharterError> {
+        if self.founders.is_empty() {
+            return Err(CharterError::NoFounders);
+        }
+        let mut declared = HashSet::with_capacity(self.founders.len());
+        if !self.founders.iter().all(|f| declared.insert(*f)) {
+            return Err(CharterError::DuplicateFounder);
+        }
+        let has_previous = self.previous_hash.is_some();
+        if self.version == 0 || (self.version == 1) == has_previous {
+            return Err(CharterError::BadLineage {
+                version: self.version,
+                has_previous,
+            });
+        }
+        let gs = &self.governance_structure;
+        let ar = &self.amendment_rules;
+        let bounds = [
+            ("statute_quorum_pct", gs.statute_quorum_pct, 1, 100),
+            ("charter_quorum_pct", ar.charter_quorum_pct, 1, 100),
+            ("statute_approval_pct", gs.statute_approval_pct, 50, 100),
+            ("charter_approval_pct", ar.charter_approval_pct, 50, 100),
+            (
+                "deliberation_window_days",
+                gs.deliberation_window_days,
+                1,
+                255,
+            ),
+            (
+                "charter_deliberation_window_days",
+                ar.charter_deliberation_window_days,
+                1,
+                255,
+            ),
+            (
+                "emergency_threshold_pct",
+                gs.emergency_threshold_pct,
+                0,
+                100,
+            ),
+            (
+                "emergency_declaration_pct",
+                gs.emergency_declaration_pct,
+                0,
+                100,
+            ),
+            ("emergency_quorum_pct", gs.emergency_quorum_pct, 0, 100),
+        ];
+        for (field, value, min, max) in bounds {
+            let value = i64::from(value);
+            if !(min..=max).contains(&value) {
+                return Err(CharterError::ParameterOutOfRange {
+                    field,
+                    value,
+                    min,
+                    max,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The inputs to [`create_charter`]. Mirrors [`Charter`] minus the parts the
@@ -271,6 +338,27 @@ pub enum CharterError {
     /// The same founder was listed more than once in the founding set.
     #[error("the founding set names the same founder more than once")]
     DuplicateFounder,
+    /// The version and `previous_hash` disagree: version 1 has no predecessor,
+    /// and every later version names one.
+    #[error("charter version {version} with has_previous = {has_previous} breaks the lineage")]
+    BadLineage {
+        /// The charter's version.
+        version: u32,
+        /// Whether it names a `previous_hash`.
+        has_previous: bool,
+    },
+    /// A governance parameter is outside the bounds every charter must meet.
+    #[error("{field} is {value}, outside {min}..={max}")]
+    ParameterOutOfRange {
+        /// The parameter's field name.
+        field: &'static str,
+        /// The value the charter sets.
+        value: i64,
+        /// The lowest value allowed.
+        min: i64,
+        /// The highest value allowed.
+        max: i64,
+    },
     /// A signing keypair is not among the declared founders.
     #[error("a signer is not one of the declared founders")]
     NonFounderSigner,
@@ -330,21 +418,6 @@ pub fn create_charter(
     params: CharterParams,
     signers: &[Keypair],
 ) -> Result<SignedCharter, CharterError> {
-    if params.founders.is_empty() {
-        return Err(CharterError::NoFounders);
-    }
-    let mut declared = HashSet::with_capacity(params.founders.len());
-    for founder in &params.founders {
-        if !declared.insert(*founder) {
-            return Err(CharterError::DuplicateFounder);
-        }
-    }
-    for kp in signers {
-        if !declared.contains(&Address::from_public_key(kp.public_key())) {
-            return Err(CharterError::NonFounderSigner);
-        }
-    }
-
     let charter = Charter {
         version: params.version,
         community_id: params.community_id,
@@ -356,6 +429,15 @@ pub fn create_charter(
         founders: params.founders,
         previous_hash: params.previous_hash,
     };
+    charter.validate()?;
+    for kp in signers {
+        if !charter
+            .founders
+            .contains(&Address::from_public_key(kp.public_key()))
+        {
+            return Err(CharterError::NonFounderSigner);
+        }
+    }
     Ok(SignedCharter(MultiSignedPayload::sign(charter, signers)))
 }
 
@@ -499,10 +581,10 @@ fn check_charter_freeze(
 /// writer (ADR-0020) — since the §3b freeze below is judged against that key's
 /// emergency timeline.
 ///
-/// Rejects a Charter that does not clear the founder threshold, and — while an
-/// emergency holds — any founder charter that would land on an existing root
-/// (ADR-0023 §3b; see [`check_charter_freeze`]). Nothing is written on either
-/// refusal.
+/// Rejects a Charter that fails [`Charter::validate`], one that does not clear
+/// the founder threshold, and — while an emergency holds — any founder charter
+/// that would land on an existing root (ADR-0023 §3b; see
+/// [`check_charter_freeze`]). Nothing is written on any refusal.
 pub fn store_charter(
     log: &mut AppendLog,
     db: &Database,
@@ -510,6 +592,7 @@ pub fn store_charter(
     charter: SignedCharter,
     now: i64,
 ) -> Result<LogEntry, CharterError> {
+    charter.charter().validate()?;
     charter.verify_founders()?;
     check_charter_freeze(log, db, &publisher.public_key(), now)?;
     Ok(log.append(SignedPayload::sign(charter, publisher), now)?)
@@ -526,6 +609,7 @@ pub fn store_charter_in(
     charter: SignedCharter,
     now: i64,
 ) -> Result<LogEntry, CharterError> {
+    charter.charter().validate()?;
     charter.verify_founders()?;
     check_charter_freeze(&AppendLog::new(db), db, &publisher.public_key(), now)?;
     Ok(batch.append(SignedPayload::sign(charter, publisher), now)?)
@@ -592,7 +676,8 @@ pub fn founder_charter_hash(db: &Database) -> Result<Option<Hash>, CharterError>
 /// lands here, not in [`store_charter`] — so it carries the same ADR-0023 §3b
 /// freeze ([`check_charter_freeze`]): once a root exists, no ceremony may publish a
 /// replacement root while an emergency holds. `publisher` must be the station key
-/// (see [`store_charter`]). Genesis is unaffected (no root yet).
+/// (see [`store_charter`]). Genesis is unaffected (no root yet). Like every door,
+/// it refuses a Charter that fails [`Charter::validate`].
 pub fn store_pending_charter(
     log: &mut AppendLog,
     db: &Database,
@@ -600,6 +685,7 @@ pub fn store_pending_charter(
     charter: SignedCharter,
     now: i64,
 ) -> Result<LogEntry, CharterError> {
+    charter.charter().validate()?;
     check_charter_freeze(log, db, &publisher.public_key(), now)?;
     Ok(log.append(SignedPayload::sign(charter, publisher), now)?)
 }
@@ -614,6 +700,7 @@ pub fn store_pending_charter_in(
     charter: SignedCharter,
     now: i64,
 ) -> Result<LogEntry, CharterError> {
+    charter.charter().validate()?;
     check_charter_freeze(&AppendLog::new(db), db, &publisher.public_key(), now)?;
     Ok(batch.append(SignedPayload::sign(charter, publisher), now)?)
 }
@@ -1023,6 +1110,7 @@ mod tests {
         let second = founder_keys(2);
         let mut params = params_for(&second);
         params.version = 2;
+        params.previous_hash = Some(v1.charter_hash());
         let v2 = create_charter(params, &second).unwrap();
         store_charter(&mut AppendLog::new(&db), &db, &station, v2.clone(), 200).unwrap();
 
@@ -1213,6 +1301,150 @@ mod tests {
         assert!(matches!(
             create_charter(params_for(&founders), &[outsider]),
             Err(CharterError::NonFounderSigner)
+        ));
+    }
+
+    #[test]
+    fn charter_validate_bounds_every_parameter() {
+        let founders = founder_keys(3);
+        let base = || {
+            create_charter(params_for(&founders), &founders)
+                .unwrap()
+                .charter()
+                .clone()
+        };
+        base().validate().unwrap();
+
+        type Setter = fn(&mut Charter, u8);
+        let bounded: [(&str, Setter, u8, u8); 9] = [
+            (
+                "statute_quorum_pct",
+                |c, v| c.governance_structure.statute_quorum_pct = v,
+                1,
+                100,
+            ),
+            (
+                "charter_quorum_pct",
+                |c, v| c.amendment_rules.charter_quorum_pct = v,
+                1,
+                100,
+            ),
+            (
+                "statute_approval_pct",
+                |c, v| c.governance_structure.statute_approval_pct = v,
+                50,
+                100,
+            ),
+            (
+                "charter_approval_pct",
+                |c, v| c.amendment_rules.charter_approval_pct = v,
+                50,
+                100,
+            ),
+            (
+                "deliberation_window_days",
+                |c, v| c.governance_structure.deliberation_window_days = v,
+                1,
+                255,
+            ),
+            (
+                "charter_deliberation_window_days",
+                |c, v| c.amendment_rules.charter_deliberation_window_days = v,
+                1,
+                255,
+            ),
+            (
+                "emergency_threshold_pct",
+                |c, v| c.governance_structure.emergency_threshold_pct = v,
+                0,
+                100,
+            ),
+            (
+                "emergency_declaration_pct",
+                |c, v| c.governance_structure.emergency_declaration_pct = v,
+                0,
+                100,
+            ),
+            (
+                "emergency_quorum_pct",
+                |c, v| c.governance_structure.emergency_quorum_pct = v,
+                0,
+                100,
+            ),
+        ];
+        for (name, set, min, max) in bounded {
+            for ok in [min, max] {
+                let mut c = base();
+                set(&mut c, ok);
+                assert!(c.validate().is_ok(), "{name} = {ok} is in range");
+            }
+            let outside = [min.checked_sub(1), max.checked_add(1)];
+            for bad in outside.into_iter().flatten() {
+                let mut c = base();
+                set(&mut c, bad);
+                assert!(
+                    matches!(
+                        c.validate(),
+                        Err(CharterError::ParameterOutOfRange { field, value, min: lo, max: hi })
+                            if field == name && value == i64::from(bad)
+                                && lo == i64::from(min) && hi == i64::from(max)
+                    ),
+                    "{name} = {bad} is refused"
+                );
+            }
+        }
+
+        // The parameters left unbounded are clamped where they are used.
+        let mut c = base();
+        c.governance_structure.implementation_delay_days = 0;
+        c.governance_structure.emergency_window_secs = 0;
+        c.governance_structure.max_consecutive_renewals = u32::MAX;
+        c.validate().unwrap();
+
+        let mut c = base();
+        c.founders.clear();
+        assert!(matches!(c.validate(), Err(CharterError::NoFounders)));
+        let mut c = base();
+        c.founders.push(c.founders[0]);
+        assert!(matches!(c.validate(), Err(CharterError::DuplicateFounder)));
+
+        let mut c = base();
+        c.previous_hash = Some(Hash::of(b"a predecessor"));
+        assert!(matches!(
+            c.validate(),
+            Err(CharterError::BadLineage {
+                version: 1,
+                has_previous: true
+            })
+        ));
+        let mut c = base();
+        c.version = 2;
+        assert!(matches!(
+            c.validate(),
+            Err(CharterError::BadLineage {
+                version: 2,
+                has_previous: false
+            })
+        ));
+        let mut c = base();
+        c.version = 0;
+        c.previous_hash = Some(Hash::of(b"a predecessor"));
+        assert!(matches!(
+            c.validate(),
+            Err(CharterError::BadLineage {
+                version: 0,
+                has_previous: true
+            })
+        ));
+
+        let mut params = params_for(&founders);
+        params.governance_structure.statute_approval_pct = 49;
+        assert!(matches!(
+            create_charter(params, &founders),
+            Err(CharterError::ParameterOutOfRange {
+                field: "statute_approval_pct",
+                ..
+            })
         ));
     }
 

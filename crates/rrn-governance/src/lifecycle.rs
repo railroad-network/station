@@ -200,16 +200,18 @@ mod tests {
         p
     }
 
-    /// Drop-in for the old `append_proposal(log, signed, db, at)`. All test
-    /// charters use default windows (`charter_body`), so a default charter for the
-    /// attestation matches every proposal's populated window.
+    /// Drop-in for the old `append_proposal(log, signed, db, at)`, admitting under
+    /// the effective charter so an amendment chains onto it. All test charters
+    /// here use default windows, so the attestation matches every proposal's
+    /// populated window.
     fn propose(
         log: &mut AppendLog,
         signed: crate::proposal::SignedProposal,
         db: &Database,
         at: i64,
     ) -> Result<rrn_storage::log::LogEntry, crate::proposal::ProposalError> {
-        append_proposal(log, signed, db, &test_station(), &charter_body(1, None), at)
+        let charter = effective_charter(db).unwrap().expect("a published charter");
+        append_proposal(log, signed, db, &test_station(), &charter, at)
     }
 
     /// The fixed station key the tests' window/enactment attestations are signed by,
@@ -386,7 +388,10 @@ mod tests {
         let v1 = charter_body(1, None);
 
         // A v2 that chains to v1.
-        let v2 = charter_body(2, Some(v1_hash));
+        let v2 = Charter {
+            founders: members.iter().map(addr).collect(),
+            ..charter_body(2, Some(v1_hash))
+        };
         let v2_hash = v2.hash();
         let amendment = with_window(
             Proposal::new(
@@ -427,7 +432,10 @@ mod tests {
         let v1_hash = publish_genesis(&db, &members);
         let v1 = charter_body(1, None);
 
-        let v2 = charter_body(2, Some(v1_hash));
+        let v2 = Charter {
+            founders: members.iter().map(addr).collect(),
+            ..charter_body(2, Some(v1_hash))
+        };
         let amendment = with_window(
             Proposal::new(
                 addr(&members[0]),
@@ -717,6 +725,18 @@ mod tests {
             Some(ProposalOutcome::Passed),
             "60% clears the 50% bar in force when the statute opened"
         );
+        let open_seq = crate::proposal::proposal_records(
+            &AppendLog::new(&db),
+            &statute.proposal_id,
+            &db,
+            &station.public_key(),
+        )
+        .unwrap()
+        .open_seq;
+        assert_eq!(
+            crate::tally::charter_at(&db, open_seq, &station.public_key()).unwrap(),
+            Some(v1)
+        );
     }
 
     #[test]
@@ -816,6 +836,15 @@ mod tests {
                 .is_empty(),
             "an amendment that changes the founders is never enacted"
         );
+        let err = record_implementation(
+            &mut AppendLog::new(&db),
+            &db,
+            &station,
+            &amendment,
+            amendment.implementation_at,
+        )
+        .unwrap_err();
+        assert!(matches!(err, StatuteError::AmendmentDoesNotChain(_)));
 
         AppendLog::new(&db)
             .append(
@@ -834,5 +863,207 @@ mod tests {
             v1,
             "a station-signed enactment of it does not move the charter either"
         );
+    }
+
+    /// Builds a proposal without [`Proposal::new`]'s validation, the way a record
+    /// that predates a rule can sit on the log. The CBOR round trip derives its id.
+    fn unvalidated(author: &Keypair, kind: ProposalKind, governing: &Charter, at: i64) -> Proposal {
+        let raw = Proposal {
+            proposal_id: ProposalId(rrn_crypto::hash::Hash::from_bytes([0; 32])),
+            author: addr(author),
+            title: "Amend the charter".into(),
+            body: "Details.".into(),
+            kind,
+            created_at: at,
+            voting_ends_at: 0,
+            implementation_at: 0,
+        };
+        let p = rrn_crypto::serialize::from_canonical_bytes(
+            &rrn_crypto::serialize::to_canonical_bytes(raw),
+        )
+        .unwrap();
+        with_window(p, governing, at)
+    }
+
+    /// Appends `proposal` and a genuine station window for it, bypassing
+    /// [`append_proposal`]'s admission checks.
+    fn log_raw(db: &Database, author: &Keypair, proposal: &Proposal, governing: &Charter, at: i64) {
+        let mut log = AppendLog::new(db);
+        let entry = log
+            .append(SignedPayload::sign(proposal.clone(), author), at)
+            .unwrap();
+        let window = crate::window::build_window(
+            &test_station(),
+            proposal.proposal_id,
+            &proposal.kind,
+            governing,
+            entry.created_at,
+            None,
+        );
+        log.append(window, at).unwrap();
+    }
+
+    #[test]
+    fn append_proposal_refuses_a_bad_replacement_charter() {
+        let db = fresh_db();
+        let members = establish_members(&db, &test_station(), 4, NOW);
+        let v1 = genesis_body(&members, GovernanceStructure::default());
+        publish(&db, &members, &v1);
+
+        let refusal = |new_charter: Charter| {
+            let p = unvalidated(
+                &members[0],
+                ProposalKind::CharterAmendment { new_charter },
+                &v1,
+                NOW,
+            );
+            append_proposal(
+                &mut AppendLog::new(&db),
+                SignedPayload::sign(p, &members[0]),
+                &db,
+                &test_station(),
+                &v1,
+                NOW,
+            )
+            .unwrap_err()
+        };
+
+        for bad in [0, 101] {
+            let err = refusal(amend(&v1, |c| {
+                c.governance_structure.statute_approval_pct = bad
+            }));
+            assert!(
+                matches!(
+                    err,
+                    ProposalError::InvalidReplacementCharter(
+                        crate::charter::CharterError::ParameterOutOfRange {
+                            field: "statute_approval_pct",
+                            ..
+                        }
+                    )
+                ),
+                "approval {bad}: {err:?}"
+            );
+        }
+        let err = refusal(amend(&v1, |c| c.previous_hash = Some(c.hash())));
+        assert!(
+            matches!(err, ProposalError::AmendmentDoesNotChain { expected_version: 2, expected_previous } if expected_previous == v1.hash()),
+            "{err:?}"
+        );
+        let err = refusal(amend(&v1, |c| c.version = 3));
+        assert!(
+            matches!(err, ProposalError::AmendmentDoesNotChain { .. }),
+            "{err:?}"
+        );
+        let err = refusal(amend(&v1, |c| c.founders.reverse()));
+        assert!(
+            matches!(err, ProposalError::AmendmentChangesFounders),
+            "{err:?}"
+        );
+        let err = refusal(amend(&v1, |c| c.community_id = "elsewhere".into()));
+        assert!(
+            matches!(err, ProposalError::AmendmentChangesCommunity),
+            "{err:?}"
+        );
+
+        assert!(crate::proposal::all_proposals(
+            &AppendLog::new(&db),
+            &db,
+            &test_station().public_key()
+        )
+        .unwrap()
+        .is_empty());
+    }
+
+    #[test]
+    fn a_logged_amendment_with_an_invalid_replacement_is_skipped_on_replay() {
+        let db = fresh_db();
+        let members = establish_members(&db, &test_station(), 4, NOW);
+        let v1 = genesis_body(&members, GovernanceStructure::default());
+        publish(&db, &members, &v1);
+
+        let zero_bar = amend(&v1, |c| c.governance_structure.statute_approval_pct = 0);
+        let p = unvalidated(
+            &members[0],
+            ProposalKind::CharterAmendment {
+                new_charter: zero_bar,
+            },
+            &v1,
+            NOW,
+        );
+        log_raw(&db, &members[0], &p, &v1, NOW);
+
+        assert!(crate::window::window_of(
+            &AppendLog::new(&db),
+            &p.proposal_id,
+            &test_station().public_key()
+        )
+        .is_some());
+        assert!(crate::proposal::all_proposals(
+            &AppendLog::new(&db),
+            &db,
+            &test_station().public_key()
+        )
+        .unwrap()
+        .is_empty());
+    }
+
+    #[test]
+    fn two_amendments_to_one_version_first_enacted_wins() {
+        let db = fresh_db();
+        let station = test_station();
+        let members = establish_members(&db, &station, 4, NOW);
+        let v1 = genesis_body(&members, GovernanceStructure::default());
+        publish(&db, &members, &v1);
+
+        let filed_first = amend(&v1, |c| c.rights_floor = vec!["exit".into()]);
+        let enacted_first = amend(&v1, |c| c.rights_floor = vec!["voice".into()]);
+        let a = proposal_at(
+            &members[0],
+            "Guarantee exit",
+            ProposalKind::CharterAmendment {
+                new_charter: filed_first,
+            },
+            &v1,
+            NOW,
+        );
+        let b = proposal_at(
+            &members[0],
+            "Guarantee voice",
+            ProposalKind::CharterAmendment {
+                new_charter: enacted_first.clone(),
+            },
+            &v1,
+            NOW,
+        );
+        file_at(&db, &members, &a, &v1, NOW, &[Yes; 4]);
+        file_at(&db, &members, &b, &v1, NOW, &[Yes; 4]);
+        assert_eq!(a.implementation_at, b.implementation_at);
+
+        let due = b.implementation_at;
+        record_implementation(&mut AppendLog::new(&db), &db, &station, &b, due).unwrap();
+        let err =
+            record_implementation(&mut AppendLog::new(&db), &db, &station, &a, due).unwrap_err();
+        assert!(
+            matches!(err, StatuteError::AmendmentDoesNotChain(_)),
+            "{err:?}"
+        );
+        assert!(enact_due(&db, &station, due + MONTH).unwrap().is_empty());
+
+        // A station-signed enactment of the other one, however it got there, does
+        // not fold either: it no longer chains onto the charter in force.
+        AppendLog::new(&db)
+            .append(
+                SignedPayload::sign(
+                    crate::statute::ProposalImplemented {
+                        proposal_id: a.proposal_id,
+                        implemented_at: due,
+                    },
+                    &station,
+                ),
+                due,
+            )
+            .unwrap();
+        assert_eq!(effective_charter(&db).unwrap().unwrap(), enacted_first);
     }
 }

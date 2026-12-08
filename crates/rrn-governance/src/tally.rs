@@ -47,16 +47,20 @@
 //! when the ballots and the electorate are both frozen. A proposal that never
 //! published has no counting ballots and concludes [`Failed`](ProposalOutcome::Failed).
 
+use std::collections::HashMap;
+
 use rrn_crypto::keypair::PublicKey;
+use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_reputation::staking::grace_electorate_asof;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
 use crate::charter::{Charter, CharterError};
 use crate::proposal::{
-    all_proposals, proposal_records, Proposal, ProposalError, ProposalId, ProposalKind,
+    all_proposals, check_amendment_chains, proposal_records, Proposal, ProposalError, ProposalId,
+    ProposalKind, ProposalRecords,
 };
-use crate::statute::is_implemented;
+use crate::statute::ProposalImplemented;
 use crate::vote::{votes, VoteChoice, VoteError};
 
 /// Whether a concluded proposal carried or fell.
@@ -91,84 +95,155 @@ pub struct VoteTally {
     pub outcome: Option<ProposalOutcome>,
 }
 
-/// Tallies a proposal's ballots as of `now`, against the community's effective
-/// Charter.
+/// Tallies a proposal's ballots as of `now`, against the Charter in force at the
+/// proposal's open position.
 ///
-/// Resolves the governing thresholds from the [effective Charter](effective_charter)
-/// — the founder root plus any enacted amendments — so a proposal answers to the
-/// numbers actually in force when it is counted. Returns
-/// [`TallyError::UnknownProposal`] if the log has no authorized record of the
-/// proposal, and [`TallyError::NoCharter`] if no Charter has been published to
-/// supply the thresholds.
+/// The thresholds come from the Charter in force at the proposal's open seq
+/// ([`charter_at`]), so an amendment enacted after the proposal opened neither
+/// raises nor lowers its bars, and a concluded outcome stays fixed (ADR-0012
+/// Clarification). Returns
+/// [`TallyError::NoCharter`] if no Charter has been published to supply the
+/// thresholds, and [`TallyError::UnknownProposal`] if the log has no authorized
+/// record of the proposal.
 pub fn tally(
     db: &Database,
     proposal_id: &ProposalId,
     now: i64,
     station: &PublicKey,
 ) -> Result<VoteTally, TallyError> {
-    let charter = effective_charter(db, station)?.ok_or(TallyError::NoCharter)?;
-    count_against(db, proposal_id, now, &charter, station)
+    let timeline = charter_timeline(db, station)?;
+    if timeline.is_empty() {
+        return Err(TallyError::NoCharter);
+    }
+    let records = proposal_records(&AppendLog::new(db), proposal_id, db, station)?;
+    let Some(proposal) = records.proposal.as_ref() else {
+        return Err(TallyError::UnknownProposal(*proposal_id));
+    };
+    let governing = charter_in_force(&timeline, records.open_seq).ok_or(TallyError::NoCharter)?;
+    count_against(db, proposal, &records, now, governing, station)
 }
 
-/// The community's effective Charter: the [founder root](crate::charter::founder_charter)
-/// with every enacted amendment folded on top in lineage order, or `None` if no
-/// Charter has been published yet.
+/// One Charter's span on the log: it is in force for every position after
+/// `from_seq`, until the next epoch begins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CharterEpoch {
+    /// The seq of the record that put this Charter in force: `0` for the founder
+    /// root, which governs the whole log, and the station-signed enactment
+    /// record's seq for an amendment.
+    pub from_seq: u64,
+    /// The Charter in force from that position.
+    pub charter: Charter,
+}
+
+/// The community's Charters in the order they took force, or empty if no Charter
+/// has been published yet.
 ///
-/// An amendment folds in only when it has been enacted — a [`ProposalImplemented`](crate::statute::ProposalImplemented)
-/// record for it exists ([`is_implemented`]) — *and* re-derives as passed when
-/// tallied against the Charter it amends, chaining by `version + 1` and
-/// `previous_hash`. The authority for an amendment is the vote, not a founder
-/// signature, so its passage is re-verified here rather than trusted (ADR-0012 § 4).
-/// Each fold strictly raises the version, so the walk terminates.
+/// Epoch 0 is the [founder root](crate::charter::founder_charter). Then each
+/// station-signed [`ProposalImplemented`] record is read in log order, and the
+/// amendment it names folds in at that record's seq when all of these hold: the
+/// amendment is authorized and was enacted at or after its `implementation_at`;
+/// its concluded outcome under the Charter in force at its own open position is
+/// [`Passed`](ProposalOutcome::Passed); its replacement passes
+/// [`Charter::validate`]; and the replacement chains
+/// ([`check_amendment_chains`]) onto both that Charter and the latest epoch. So
+/// the first amendment enacted for a version wins, and a later one for the same
+/// version no longer chains.
 ///
-/// The amendment is judged against the *prior* Charter — the one already in hand —
-/// never against [`tally`] (which would resolve the effective Charter again), so
-/// there is no recursion.
+/// The open position precedes the enactment, so the Charter an amendment answers
+/// to is always among the epochs already built: no call re-enters this function.
+pub fn charter_timeline(
+    db: &Database,
+    station: &PublicKey,
+) -> Result<Vec<CharterEpoch>, TallyError> {
+    let Some(root) = crate::charter::founder_charter(db)? else {
+        return Ok(Vec::new());
+    };
+    let mut epochs = vec![CharterEpoch {
+        from_seq: 0,
+        charter: root.charter().clone(),
+    }];
+
+    let log = AppendLog::new(db);
+    let amendments: HashMap<ProposalId, Proposal> = all_proposals(&log, db, station)?
+        .into_iter()
+        .filter(|p| matches!(p.kind, ProposalKind::CharterAmendment { .. }))
+        .map(|p| (p.proposal_id, p))
+        .collect();
+    if amendments.is_empty() {
+        return Ok(epochs);
+    }
+
+    for entry in log.iter_from(1) {
+        let entry = entry?;
+        let Ok(record) = from_canonical_bytes::<ProposalImplemented>(&entry.payload.bytes) else {
+            continue;
+        };
+        if entry.payload.signer != *station {
+            continue;
+        }
+        let Some(p) = amendments.get(&record.proposal_id) else {
+            continue;
+        };
+        let ProposalKind::CharterAmendment { new_charter } = &p.kind else {
+            continue;
+        };
+        if record.implemented_at < p.implementation_at {
+            continue;
+        }
+        let records = proposal_records(&log, &p.proposal_id, db, station)?;
+        if records.open_seq >= entry.seq {
+            continue;
+        }
+        let Some(governing) = charter_in_force(&epochs, records.open_seq).cloned() else {
+            continue;
+        };
+        if concluded_outcome(db, &records, &governing, station)? != Some(ProposalOutcome::Passed) {
+            continue;
+        }
+        let current = &epochs[epochs.len() - 1].charter;
+        if new_charter.validate().is_err()
+            || check_amendment_chains(new_charter, &governing).is_err()
+            || check_amendment_chains(new_charter, current).is_err()
+        {
+            continue;
+        }
+        epochs.push(CharterEpoch {
+            from_seq: entry.seq,
+            charter: new_charter.clone(),
+        });
+    }
+    Ok(epochs)
+}
+
+/// The Charter in force at log position `seq` in `timeline`: the last epoch that
+/// began before it.
+pub fn charter_in_force(timeline: &[CharterEpoch], seq: u64) -> Option<&Charter> {
+    timeline
+        .iter()
+        .rev()
+        .find(|epoch| epoch.from_seq < seq)
+        .map(|epoch| &epoch.charter)
+}
+
+/// The Charter in force at log position `seq`, or `None` if no Charter has been
+/// published. See [`charter_timeline`].
+pub fn charter_at(
+    db: &Database,
+    seq: u64,
+    station: &PublicKey,
+) -> Result<Option<Charter>, TallyError> {
+    Ok(charter_in_force(&charter_timeline(db, station)?, seq).cloned())
+}
+
+/// The community's effective Charter: the last epoch of the
+/// [timeline](charter_timeline), or `None` if no Charter has been published yet.
 pub fn effective_charter(
     db: &Database,
     station: &PublicKey,
 ) -> Result<Option<Charter>, TallyError> {
-    let Some(root) = crate::charter::founder_charter(db)? else {
-        return Ok(None);
-    };
-    let mut current = root.charter().clone();
-    let mut current_hash = root.charter_hash();
-
-    let log = AppendLog::new(db);
-    let amendments: Vec<Proposal> = all_proposals(&log, db, station)?
-        .into_iter()
-        .filter(|p| matches!(p.kind, ProposalKind::CharterAmendment { .. }))
-        .collect();
-
-    loop {
-        let mut advanced = false;
-        for p in &amendments {
-            let ProposalKind::CharterAmendment { new_charter } = &p.kind else {
-                continue;
-            };
-            if new_charter.version != current.version + 1
-                || new_charter.previous_hash != Some(current_hash)
-                || !is_implemented(&log, &p.proposal_id, station)
-            {
-                continue;
-            }
-            // Re-derive passage against the Charter this amendment supersedes.
-            let passed = count_against(db, &p.proposal_id, p.implementation_at, &current, station)?
-                .outcome
-                == Some(ProposalOutcome::Passed);
-            if !passed {
-                continue;
-            }
-            current_hash = new_charter.hash();
-            current = new_charter.clone();
-            advanced = true;
-            break;
-        }
-        if !advanced {
-            break;
-        }
-    }
-    Ok(Some(current))
+    Ok(charter_timeline(db, station)?
+        .pop()
+        .map(|epoch| epoch.charter))
 }
 
 /// The `charter_hash` of the [effective Charter](effective_charter), or `None` if
@@ -181,25 +256,38 @@ pub fn effective_charter_hash(
     Ok(effective_charter(db, station)?.map(|c| c.hash()))
 }
 
+/// The outcome a proposal concluded with under `governing`: its count the instant
+/// after its window closed. Ballots and the electorate are frozen by then, so the
+/// answer never changes with the instant it is asked at.
+pub(crate) fn concluded_outcome(
+    db: &Database,
+    records: &ProposalRecords,
+    governing: &Charter,
+    station: &PublicKey,
+) -> Result<Option<ProposalOutcome>, TallyError> {
+    let Some(proposal) = records.proposal.as_ref() else {
+        return Ok(None);
+    };
+    let closed = proposal.voting_ends_at.saturating_add(1);
+    Ok(count_against(db, proposal, records, closed, governing, station)?.outcome)
+}
+
 /// Counts a proposal's ballots as of `now` against an explicit `governing`
 /// Charter, without resolving which Charter governs.
 ///
-/// The counting core behind [`tally`]; kept separate so [`effective_charter`] can
-/// judge an amendment against the Charter it amends without re-entering charter
-/// resolution.
+/// The counting core behind [`tally`]; kept separate so [`charter_timeline`] can
+/// judge an amendment against the Charter in force at its open without
+/// re-entering charter resolution.
 fn count_against(
     db: &Database,
-    proposal_id: &ProposalId,
+    proposal: &Proposal,
+    records: &ProposalRecords,
     now: i64,
     governing: &Charter,
     station: &PublicKey,
 ) -> Result<VoteTally, TallyError> {
     let log = AppendLog::new(db);
-
-    let records = proposal_records(&log, proposal_id, db, station)?;
-    let Some(proposal) = records.proposal.as_ref() else {
-        return Err(TallyError::UnknownProposal(*proposal_id));
-    };
+    let proposal_id = &proposal.proposal_id;
 
     // A compressed-path proposal (an `Emergency` kind admitted under an active
     // declaration) answers to the raised emergency quorum and pins its electorate at
@@ -327,6 +415,9 @@ pub enum TallyError {
     /// An error deriving emergency-governance state (ADR-0023).
     #[error("emergency: {0}")]
     Emergency(#[from] Box<crate::emergency::EmergencyError>),
+    /// A storage/log error while reading the enactment records.
+    #[error("storage: {0}")]
+    Storage(#[from] rrn_storage::Error),
 }
 
 #[cfg(test)]
@@ -825,8 +916,13 @@ mod tests {
         let author = members[0].clone();
         let mut log = AppendLog::new(&db);
 
-        let mut next = test_charter_body();
+        let genesis = Charter {
+            founders: members.iter().map(addr).collect(),
+            ..test_charter_body()
+        };
+        let mut next = genesis.clone();
         next.version = 2;
+        next.previous_hash = Some(genesis.hash());
         let amendment = with_window(
             Proposal::new(
                 addr(&author),
@@ -838,10 +934,12 @@ mod tests {
             .unwrap(),
             NOW,
         );
-        propose(
+        append_proposal(
             &mut log,
             SignedPayload::sign(amendment.clone(), &author),
             &db,
+            &test_station(),
+            &genesis,
             NOW,
         )
         .unwrap();

@@ -1673,10 +1673,11 @@ fn is_active_at_is_inclusive_at_the_activation_instant() {
 }
 
 /// A community-renaming amendment must not silently make emergencies
-/// un-declarable. `append_declaration` checks the declaration's community against
-/// the **genesis** charter (which `emergency_timeline` also anchors on), so a
-/// declaration naming the founding community is still accepted and activates after
-/// the effective charter has been renamed.
+/// un-declarable. An amendment may not change the community id, so admission
+/// refuses one; a copy logged straight onto the log passes its vote but never takes
+/// effect. `append_declaration` checks the declaration's community against the
+/// **genesis** charter (which `emergency_timeline` also anchors on), so a
+/// declaration naming the founding community is still accepted and activates.
 #[test]
 fn a_community_rename_amendment_does_not_break_emergency_declaration() {
     let (db, founders, st) = three_founder_community();
@@ -1685,7 +1686,6 @@ fn a_community_rename_amendment_does_not_break_emergency_declaration() {
         .unwrap();
     let t0 = 1_000_000;
 
-    // Enact a v2 amendment that renames the community.
     let mut v2 = charter.clone();
     v2.version = 2;
     v2.previous_hash = Some(charter.hash());
@@ -1699,17 +1699,21 @@ fn a_community_rename_amendment_does_not_break_emergency_declaration() {
     )
     .unwrap();
     let amendment_id = p.proposal_id;
+    let signed = SignedPayload::sign(p, &founders[0]);
     {
         let mut log = AppendLog::new(&db);
-        append_proposal(
-            &mut log,
-            SignedPayload::sign(p, &founders[0]),
-            &db,
+        let err = append_proposal(&mut log, signed.clone(), &db, &st, &charter, t0).unwrap_err();
+        assert!(matches!(err, ProposalError::AmendmentChangesCommunity));
+        let entry = log.append(signed.clone(), t0).unwrap();
+        let window = rrn_governance::window::build_window(
             &st,
+            amendment_id,
+            &signed.payload.kind,
             &charter,
-            t0,
-        )
-        .unwrap();
+            entry.created_at,
+            None,
+        );
+        log.append(window, t0).unwrap();
     }
     let amendment = rrn_governance::proposal::proposal_records(
         &AppendLog::new(&db),
@@ -1727,18 +1731,20 @@ fn a_community_rename_amendment_does_not_break_emergency_declaration() {
         vote_prop(&db, f, &amendment, VoteChoice::Yes, t0 + 1);
     }
     let due = amendment.implementation_at;
-    rrn_governance::lifecycle::enact_due(&db, &st, due).unwrap();
+    assert!(rrn_governance::lifecycle::enact_due(&db, &st, due)
+        .unwrap()
+        .is_empty());
     assert_eq!(
         rrn_governance::tally::effective_charter(&db, &station().public_key())
             .unwrap()
             .unwrap()
             .community_id,
-        "renamed",
-        "the effective community has been renamed"
+        "commons",
+        "a rename amendment never takes effect"
     );
 
-    // A declaration naming the *renamed* (effective) community is refused — the
-    // genesis community is the anchor.
+    // A declaration naming the *renamed* community is refused — the genesis
+    // community is the anchor.
     let bad = EmergencyDeclaration {
         community_id: "renamed".into(),
         author: addr(&founders[0]),
@@ -1770,7 +1776,7 @@ fn a_community_rename_amendment_does_not_break_emergency_declaration() {
         emergency::active_emergency_at(&db, due + 1, u64::MAX, &station().public_key())
             .unwrap()
             .is_some(),
-        "an emergency in the founding community still activates after a rename"
+        "an emergency in the founding community still activates after a rename attempt"
     );
 }
 
