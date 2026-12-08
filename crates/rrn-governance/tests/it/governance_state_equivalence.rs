@@ -1,13 +1,3 @@
-//! Equivalence oracle for the one-pass governance derivation.
-//!
-//! [`GovernanceState`] answers every governance read from one log pass and one
-//! scoring context per electorate pin. `reference` keeps the per-proposal
-//! derivation it replaced, written against public APIs only and never calling the
-//! derivation under test. Generated logs mix established and unestablished
-//! members, every proposal kind (amendments with bad lineage and changed founders
-//! included), front-door and raw co-signatures and ballots, enactment sweeps,
-//! forged station records, junk, and emergencies; every read must agree.
-
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -41,7 +31,6 @@ const DAY: i64 = 86_400;
 const WEEK: i64 = 7 * DAY;
 const T0: i64 = 20 * WEEK;
 
-/// Property-test case budget: `PROPTEST_CASES` if set, else `default_cases`.
 fn cases(default_cases: u32) -> ProptestConfig {
     let cases = std::env::var("PROPTEST_CASES")
         .ok()
@@ -53,8 +42,6 @@ fn cases(default_cases: u32) -> ProptestConfig {
     }
 }
 
-/// The per-proposal derivation the one-pass state replaced, with the charter fold
-/// counting only ballots logged before an amendment's enactment record.
 mod reference {
     use super::*;
     use rrn_governance::charter::{founder_charter, VotingMechanism};
@@ -72,9 +59,6 @@ mod reference {
     use rrn_reputation::scoring::ReputationScorer;
     use rrn_reputation::staking;
 
-    // The reputation reads below are pure functions of the log prefix `[1, seq]`,
-    // which an append never changes, so each answer is cached for the case. A
-    // stale answer could only make the reference disagree, never agree falsely.
     type GraceKey = (Vec<Address>, i64, u64);
 
     thread_local! {
@@ -83,7 +67,6 @@ mod reference {
         static GRACE: RefCell<HashMap<GraceKey, usize>> = RefCell::default();
     }
 
-    /// Forgets the cached reads; called for every fresh log.
     pub fn reset() {
         COMPOSITE.with(|c| c.borrow_mut().clear());
         IN_GRACE.with(|c| c.borrow_mut().clear());
@@ -170,7 +153,6 @@ mod reference {
         }
     }
 
-    /// An authorized proposal on the log, windowed, with its open position.
     fn authorized(
         db: &Database,
         p: &Proposal,
@@ -523,8 +505,6 @@ mod reference {
         out
     }
 
-    /// The sweep: every passed, due, unenacted proposal, through the guarded write
-    /// door.
     pub fn enact_due(db: &Database, station: &Keypair, now: i64) {
         let st = station.public_key();
         let implemented: HashSet<ProposalId> = implementations(db, &st)
@@ -593,15 +573,12 @@ enum Op {
         choice: u8,
         raw: bool,
     },
-    /// A proposal, then a rally of every member behind it.
     Campaign {
         author: usize,
         kind: Kind,
         raw: bool,
         yes_mask: u8,
     },
-    /// The members after the author co-sign, then every member votes: yes where
-    /// `yes_mask` has the member's bit set, no otherwise.
     Rally {
         target: usize,
         cosigners: usize,
@@ -638,7 +615,6 @@ struct Plan {
     delay_days: u8,
     approval_pct: u8,
     ops: Vec<Op>,
-    /// Whether the plan ends with a wait past every window and a sweep.
     settle: bool,
 }
 
@@ -716,12 +692,10 @@ fn plan_strategy(ops: std::ops::Range<usize>) -> impl Strategy<Value = Plan> {
     })
 }
 
-/// A log under construction from a [`Plan`].
 struct World {
     db: Database,
     station: Keypair,
     members: Vec<Keypair>,
-    /// Every proposal appended, in filing order.
     filed: Vec<Proposal>,
     now: i64,
     next_seed: u8,
@@ -784,7 +758,6 @@ impl World {
         }
     }
 
-    /// Waits past every window and sweeps, when the plan says to.
     fn finish(&mut self, plan: &Plan) {
         if plan.settle {
             self.now += 4 * DAY;
@@ -1103,7 +1076,6 @@ impl World {
         self.filed.push(p);
     }
 
-    /// Declares an emergency and has every member co-sign it.
     fn declare(&mut self) {
         let now = self.now;
         let members = self.members.clone();
@@ -1146,7 +1118,6 @@ impl World {
         }
     }
 
-    /// Every proposal id on the log, from any proposal entry, authorized or not.
     fn proposal_ids(&self) -> Vec<ProposalId> {
         let mut seen = HashSet::new();
         self.log()
@@ -1175,8 +1146,6 @@ fn assert_records_eq(got: &ProposalRecords, want: &ProposalRecords, id: &Proposa
     assert_eq!(got.open_time, want.open_time, "open_time {id}");
 }
 
-/// Every read of `state` equals the reference derivation of `world`'s log at
-/// each of `nows`.
 fn assert_matches_reference(world: &World, state: &GovernanceState<'_>, nows: &[i64]) {
     let db = &world.db;
     let st = world.st();
@@ -1277,7 +1246,6 @@ proptest! {
     }
 }
 
-/// Reads everything a writer's sweep and views read, so the memo fills.
 fn touch(state: &GovernanceState<'_>, now: i64) {
     for p in state.proposals().unwrap() {
         let _ = state.tally(&p.proposal_id, now);

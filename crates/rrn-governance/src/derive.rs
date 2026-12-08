@@ -44,15 +44,10 @@ use crate::tally::{
 use crate::vote::{Vote, VoteChoice, VOTE_KIND};
 use crate::window::{ProposalWindow, WINDOW_KIND};
 
-/// The governing electorate at one pin position, kept after its scoring context
-/// is dropped.
 struct Electorate {
     in_grace: bool,
-    /// The size of the grace electorate: the quorum denominator.
-    size: u32,
-    /// Every address eligible to author, co-sign or vote at this pin: a composite
-    /// at or above the Member band, or a founder while in grace. Wider than the
-    /// grace electorate, which also requires enrollment.
+    quorum_denominator: u32,
+    /// Wider than the grace electorate, which also requires enrollment.
     eligible: HashSet<Address>,
 }
 
@@ -66,8 +61,7 @@ impl Electorate {
     ) -> Result<Self, ProposalError> {
         let ctx = ScoringContext::new(db, station, max_seq)?;
         let in_grace = ctx.established_member_count(at_time) < BOOTSTRAP_GRACE_THRESHOLD;
-        let size = ctx.grace_electorate(founders, at_time).len() as u32;
-        // An address outside the known set has no evidence and scores empty.
+        let quorum_denominator = ctx.grace_electorate(founders, at_time).len() as u32;
         let mut eligible: HashSet<Address> = ctx
             .known_addresses()
             .iter()
@@ -79,23 +73,21 @@ impl Electorate {
         }
         Ok(Electorate {
             in_grace,
-            size,
+            quorum_denominator,
             eligible,
         })
     }
 
-    /// ADR-0015 §3: the configured threshold, clamped during grace to the other
-    /// members of the electorate.
+    /// ADR-0015 §3.
     fn cosign_threshold(&self) -> u32 {
         if self.in_grace {
-            DEFAULT_COSIGN_THRESHOLD.min(self.size.saturating_sub(1))
+            DEFAULT_COSIGN_THRESHOLD.min(self.quorum_denominator.saturating_sub(1))
         } else {
             DEFAULT_COSIGN_THRESHOLD
         }
     }
 }
 
-/// The co-sign threshold for a proposal opened at `(open_time, open_seq)`.
 pub(crate) fn cosign_threshold_at(
     db: &Database,
     founders: &[Address],
@@ -106,17 +98,12 @@ pub(crate) fn cosign_threshold_at(
     Ok(Electorate::build(db, station, founders, open_time, open_seq)?.cosign_threshold())
 }
 
-/// A windowed proposal whose author signed it, before its author's eligibility is
-/// judged.
 struct Candidate {
-    /// Window fields populated from the station attestation.
     proposal: Proposal,
     open_seq: u64,
     open_time: i64,
 }
 
-/// What an authorized proposal gathered: its co-sign bar and the co-signers that
-/// count toward it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Standing {
     cosign_threshold: u32,
@@ -129,11 +116,10 @@ impl Standing {
     }
 }
 
-/// A proposal settled once its window closed.
 enum Concluded {
-    /// Its author was not eligible at its open position.
-    Unauthorized { as_of_seq: u64 },
-    /// Its standing and its tally, whose `outcome` holds the settled result.
+    Unauthorized {
+        as_of_seq: u64,
+    },
     Settled {
         as_of_seq: u64,
         standing: Arc<Standing>,
@@ -154,7 +140,7 @@ impl Concluded {
 /// The settled facts of every proposal whose window has closed, kept by a writer
 /// across requests so a sweep or a view derives only the proposals still open.
 ///
-/// A cache and nothing more: held in memory, never persisted, empty after a
+/// A cache: held in memory, never persisted, empty after a
 /// restart, and rebuilt by the next derivation. An entry is written only once the
 /// writer's admission instant has passed the proposal's `voting_ends_at`; from
 /// then on the writer admits no co-signature or ballot for it, its pins sit below
@@ -179,9 +165,6 @@ impl ConcludedMemo {
         self.entries.is_empty()
     }
 
-    /// Clears the memo when its entries no longer describe the log: the founder
-    /// charter changed, or a co-signature or ballot for a memoized proposal was
-    /// logged after it was memoized.
     fn revalidate(
         &mut self,
         root: Option<Hash>,
@@ -204,8 +187,6 @@ impl ConcludedMemo {
     }
 }
 
-/// The writer's memo and the admission instant that decides which proposals have
-/// concluded.
 struct MemoUse<'a> {
     memo: RefCell<&'a mut ConcludedMemo>,
     admission: i64,
@@ -216,19 +197,12 @@ struct MemoUse<'a> {
 pub struct GovernanceState<'a> {
     db: &'a Database,
     station: PublicKey,
-    /// The founder root's founders, who join the electorate during grace.
     founders: Vec<Address>,
-    /// The founder root: the highest-version founder-authorized Charter.
     root: Option<Charter>,
-    /// Windowed, author-signed, valid proposals in log order of their first
-    /// author-signed entry.
     candidates: Vec<Candidate>,
     index: HashMap<ProposalId, usize>,
-    /// Self-signed co-signatures per proposal, in log order.
     cosigns: HashMap<ProposalId, Vec<(u64, Address)>>,
-    /// Self-signed ballots per proposal, in log order.
     ballots: HashMap<ProposalId, Vec<(u64, Address, VoteChoice)>>,
-    /// Station-signed enactment records, in log order.
     enactments: Vec<(u64, ProposalImplemented)>,
     emergencies: Vec<ActiveEmergency>,
     memo: Option<MemoUse<'a>>,
@@ -274,7 +248,6 @@ impl<'a> GovernanceState<'a> {
         Ok(state)
     }
 
-    /// The one log pass. Returns the state and the tail's `(seq, created_at)`.
     fn read(
         db: &'a Database,
         station: &PublicKey,
@@ -503,7 +476,7 @@ impl<'a> GovernanceState<'a> {
         Ok(charter_in_force(self.charter_timeline()?, seq).cloned())
     }
 
-    /// The last epoch of the timeline.
+    /// The Charter of the timeline's last epoch.
     pub fn effective_charter(&self) -> Result<Option<Charter>, ProposalError> {
         Ok(self.charter_timeline()?.last().map(|e| e.charter.clone()))
     }
@@ -595,9 +568,7 @@ impl<'a> GovernanceState<'a> {
         Ok(self.standing(c)?.map(|s| (c, s)))
     }
 
-    /// Whether `c` had concluded by the writer's admission instant. Always false
-    /// without a memo.
-    fn concluded(&self, c: &Candidate) -> bool {
+    fn memoizable(&self, c: &Candidate) -> bool {
         self.memo
             .as_ref()
             .is_some_and(|m| m.admission > c.proposal.voting_ends_at)
@@ -638,7 +609,6 @@ impl<'a> GovernanceState<'a> {
         Ok(e)
     }
 
-    /// `None` when the author was not eligible at the open position.
     fn standing(&self, c: &Candidate) -> Result<Option<Arc<Standing>>, ProposalError> {
         let id = c.proposal.proposal_id;
         if let Some(s) = self.standings.borrow().get(&id) {
@@ -662,7 +632,7 @@ impl<'a> GovernanceState<'a> {
                         cosigners,
                     }))
                 } else {
-                    if self.concluded(c) {
+                    if self.memoizable(c) {
                         self.memoize(id, |as_of_seq| Concluded::Unauthorized { as_of_seq });
                     }
                     None
@@ -673,9 +643,7 @@ impl<'a> GovernanceState<'a> {
         Ok(standing)
     }
 
-    /// The `(time, seq)` ballot eligibility and the quorum denominator are pinned
-    /// at: an emergency's activation for an `Emergency` proposal it governs
-    /// (ADR-0023 §3c), the proposal's open position otherwise.
+    /// ADR-0023 §3c.
     fn ballot_pin(&self, c: &Candidate) -> (i64, u64) {
         match self.governing_emergency(c) {
             Some(e) => (e.activation_instant, e.activation_seq),
@@ -692,8 +660,6 @@ impl<'a> GovernanceState<'a> {
             .find(|e| e.governs(c.open_time, c.open_seq))
     }
 
-    /// The counted ballots logged before position `before`: self-signed, after the
-    /// open position, from a voter eligible at the ballot pin, first ballot wins.
     fn counted(
         &self,
         c: &Candidate,
@@ -720,8 +686,6 @@ impl<'a> GovernanceState<'a> {
         Ok(counted)
     }
 
-    /// Counts `c`'s ballots logged before `before` against `governing`. The
-    /// returned `outcome` is the settled result, whatever the instant.
     fn count(
         &self,
         c: &Candidate,
@@ -741,7 +705,7 @@ impl<'a> GovernanceState<'a> {
             }
         }
         let (pin_time, pin_seq) = self.ballot_pin(c);
-        let eligible = self.electorate(pin_time, pin_seq)?.size;
+        let eligible = self.electorate(pin_time, pin_seq)?.quorum_denominator;
         let participation = yes + no + abstain;
         let decisive = yes + no;
         let quorum_met =
@@ -768,9 +732,7 @@ impl<'a> GovernanceState<'a> {
         })
     }
 
-    /// [`count`](Self::count) over every ballot, cached for the request and, once
-    /// concluded, in the writer's memo. `governing` must be the charter in force
-    /// at `c`'s open position.
+    /// `governing` must be the charter in force at `c`'s open position.
     fn settled(
         &self,
         c: &Candidate,
@@ -785,7 +747,7 @@ impl<'a> GovernanceState<'a> {
             Some((_, Some(tally))) => tally,
             _ => {
                 let tally = self.count(c, standing, governing, u64::MAX)?;
-                if self.concluded(c) {
+                if self.memoizable(c) {
                     self.memoize(id, |as_of_seq| Concluded::Settled {
                         as_of_seq,
                         standing: Arc::clone(standing),
@@ -799,12 +761,6 @@ impl<'a> GovernanceState<'a> {
         Ok(tally)
     }
 
-    /// The charter fold: the founder root, then each station-signed enactment of
-    /// an authorized amendment, in log order, that was enacted at or after its
-    /// `implementation_at`, opened before the enactment record, passed under the
-    /// charter in force at its open counting only ballots logged before the
-    /// enactment record, and whose valid replacement chains onto both that charter
-    /// and the latest epoch.
     fn fold(&self) -> Result<Vec<CharterEpoch>, ProposalError> {
         let Some(root) = &self.root else {
             return Ok(Vec::new());
@@ -880,7 +836,6 @@ mod tests {
         Address::from_public_key(kp.public_key())
     }
 
-    /// Reads everything the sweep and the views read.
     fn read_all(state: &GovernanceState<'_>, now: i64) -> Vec<(i64, u64)> {
         let mut pins = Vec::new();
         for p in state.proposals().unwrap() {

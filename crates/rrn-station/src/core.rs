@@ -744,10 +744,7 @@ pub struct Core {
     /// chain it pulls over gossip (`do_append_entries`). Set from
     /// `[network] role`; a bare test core is a writer.
     role: crate::config::StationRole,
-    /// The settled facts of every governance proposal whose window has closed, so
-    /// the enactment sweep and the governance views derive only open proposals.
-    /// A cache: in memory only, empty after a restart, and read only on a writer
-    /// (a replica pulls ballots late).
+    /// The writer's concluded-proposal cache; a replica never reads it.
     governance_memo: std::cell::RefCell<ConcludedMemo>,
 }
 
@@ -3365,7 +3362,6 @@ impl Core {
         ok(&governance_view::charter_view(&self.db, station).map_err(internal)?)
     }
 
-    /// The writer's concluded-proposal memo; a replica derives without one.
     fn governance_memo(&self) -> Option<std::cell::RefMut<'_, ConcludedMemo>> {
         (self.role == crate::config::StationRole::Writer).then(|| self.governance_memo.borrow_mut())
     }

@@ -187,7 +187,8 @@ pub fn record_implementation(
 /// Charter in force at its open position, and its enactment time was at or after
 /// its `implementation_at`. A later amendment changes neither answer. A
 /// [`CharterAmendment`](ProposalKind::CharterAmendment) is kept only when its
-/// enactment record opened an epoch of the [`charter_timeline`], so a listed
+/// enactment record opened an epoch of the
+/// [`charter_timeline`](crate::tally::charter_timeline), so a listed
 /// amendment is always one whose Charter took force.
 ///
 /// This is the queryable statutes surface. It re-derives legitimacy so a gossiped

@@ -232,9 +232,7 @@ fn charter_view_of(charter: &Charter) -> CharterView {
     }
 }
 
-/// Fields an amendment cannot change: emergency legitimacy is judged on the
-/// founder charter's declaration bar and renewal cap (ADR-0023 Clarification
-/// 2026-09-09 (ii)), so an amendment that edits them changes nothing.
+/// ADR-0023 Clarification 2026-09-09 (ii).
 const FOUNDER_GOVERNED: [&str; 2] = ["emergency_declaration_pct", "max_consecutive_renewals"];
 
 /// Every field `to` changes from `from` that an amendment can change, one entry
@@ -321,8 +319,6 @@ fn charter_fields(c: &Charter) -> [(&'static str, serde_json::Value); 19] {
     ]
 }
 
-/// One derivation of the log for a request: memoizing concluded proposals when
-/// the caller is a writer that keeps a `memo`.
 fn derive<'a>(
     db: &'a Database,
     station: &PublicKey,
@@ -407,8 +403,6 @@ pub fn statutes_view(
         .collect())
 }
 
-/// The content addresses of every proposal in force, computed once so a browse
-/// listing does not re-derive the statutes view per row.
 fn enacted_ids(
     state: &GovernanceState<'_>,
     now: i64,

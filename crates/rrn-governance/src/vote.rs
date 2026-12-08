@@ -125,13 +125,10 @@ pub type SignedVote = SignedPayload<Vote>;
 /// first ballot a member casts wins and a later one is ignored (there is no
 /// vote-change in Phase 1).
 ///
-/// Replay does not re-apply the window's close. The write path
-/// ([`append_vote`]) admits a ballot only while the admitting station's own clock
-/// is inside the window, and replay trusts a ballot on the log, as the ledger
-/// trusts a settled record (ADR-0022 §2): `created_at` is re-stamped per replica,
-/// so a wall-clock re-gate would make a late-syncing replica drop ballots the
-/// admitting station accepted. (Residual: a raw-replicated ballot never gated by
-/// an honest station; see the threat model, `rrn-governance` STRIDE.)
+/// Replay does not re-apply the window's close: [`append_vote`] admits a ballot
+/// only while the admitting station's clock is inside the window, and replay
+/// trusts a ballot on the log (ADR-0022 §1, §2). Residual: a raw-replicated
+/// ballot no honest station gated; see the threat model, `rrn-governance`.
 pub fn votes(
     _log: &AppendLog,
     proposal_id: &ProposalId,
