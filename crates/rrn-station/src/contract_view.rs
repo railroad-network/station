@@ -90,13 +90,19 @@ pub struct ContractDetailView {
     /// Which party ended it, when it ended by termination: `buyer` or `provider`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminated_by: Option<&'static str>,
-    /// Whether it ended before its natural end (so the penalty applied), when
-    /// `state` is `ended` by termination.
+    /// Whether it ended before its natural end (so the penalty applied unless
+    /// `penalty_waived`), when `state` is `ended` by termination.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_early: Option<bool>,
     /// Unix seconds it ended, when `state` is `ended`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<i64>,
+    /// Whether the provider ended the contract while a period was due and
+    /// uncharged, which waives any early-termination penalty (ADR-0010
+    /// Clarification 2026-12-07). On the writer it is fixed once the termination
+    /// is admitted; a read replica cannot count the writer's charges and reads
+    /// every provider termination as waived.
+    pub penalty_waived: bool,
 }
 
 /// One contract as a list row: enough to list and route, not the full status.
@@ -134,9 +140,14 @@ pub struct ContractRow {
 }
 
 /// Shapes one contract's records into the detail view at `now`, given how many
-/// periods the ledger has charged. The caller has already checked the viewer is a
-/// party; this only shapes.
-pub fn detail(records: &ContractRecords, periods_charged: u32, now: i64) -> ContractDetailView {
+/// periods the ledger has charged and whether the provider's penalty is waived.
+/// The caller has already checked the viewer is a party; this only shapes.
+pub fn detail(
+    records: &ContractRecords,
+    periods_charged: u32,
+    penalty_waived: bool,
+    now: i64,
+) -> ContractDetailView {
     let terms = &records.contract.terms;
     let state = records.state(now, periods_charged);
     let mut view = ContractDetailView {
@@ -164,6 +175,7 @@ pub fn detail(records: &ContractRecords, periods_charged: u32, now: i64) -> Cont
         terminated_by: None,
         ended_early: None,
         ended_at: None,
+        penalty_waived,
     };
     match state {
         ContractState::Active {

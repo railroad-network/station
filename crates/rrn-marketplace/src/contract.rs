@@ -509,6 +509,9 @@ pub struct ContractRecords {
     /// When the station admitted the termination, set together with
     /// [`terminated`](Self::terminated). The notice window runs from here.
     pub termination_admitted_at: Option<i64>,
+    /// The termination's log position, set together with
+    /// [`terminated`](Self::terminated).
+    pub termination_seq: Option<u64>,
 }
 
 impl ContractRecords {
@@ -519,6 +522,7 @@ impl ContractRecords {
             terminated: None,
             admitted_at,
             termination_admitted_at: None,
+            termination_seq: None,
         }
     }
 
@@ -598,6 +602,24 @@ impl ContractRecords {
             .is_some_and(|effective_at| effective_at < self.natural_end_at())
     }
 
+    /// Whether the provider ended the contract while it was in arrears, so no
+    /// early-termination penalty is levied (ADR-0010 Clarification 2026-12-07).
+    ///
+    /// In arrears means a period was due and uncharged when the termination was
+    /// admitted. The caller counts `charges_before_termination`, the real periods
+    /// charged at log positions before [`termination_seq`](Self::termination_seq).
+    pub fn provider_penalty_waived(&self, charges_before_termination: u32) -> bool {
+        match (self.terminated, self.termination_admitted_at) {
+            (Some(term), Some(admitted_at)) => {
+                term.terminated_by == TerminatedBy::Provider
+                    && self
+                        .next_due_charge(admitted_at, charges_before_termination)
+                        .is_some()
+            }
+            _ => false,
+        }
+    }
+
     /// Where the contract stands at `now`, given how many periods the ledger has
     /// charged so far.
     ///
@@ -645,7 +667,8 @@ pub enum EndReason {
     Terminated {
         /// Which party asked.
         by: TerminatedBy,
-        /// Whether it ended before its natural end (so the penalty applies).
+        /// Whether it ended before its natural end (so the penalty applies,
+        /// unless [`ContractRecords::provider_penalty_waived`]).
         early: bool,
     },
 }
@@ -859,6 +882,7 @@ fn scan(
             {
                 records.terminated = Some(term);
                 records.termination_admitted_at = Some(entry.created_at);
+                records.termination_seq = Some(entry.seq);
             }
         }
     }
@@ -2080,5 +2104,72 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(records.terminated.is_none());
+    }
+
+    #[test]
+    fn arrears_at_termination_counts_only_earlier_charges() {
+        use rrn_ledger::contract::{ContractCharge, ContractRef};
+
+        let db = open_log_db();
+        let mut log = AppendLog::new(&db);
+        let provider = Keypair::generate();
+        let buyer = Keypair::generate();
+        let station = Keypair::generate();
+        let listing = publish(&mut log, &provider);
+        let inquiry_id = agree_inquiry(&mut log, &buyer, &provider, &station, &listing);
+        let signed = contract_of(&buyer, &provider, inquiry_id, &listing, terms(PRICE));
+        let contract_id = signed.payload.contract_id;
+        append_service_contract(&mut log, signed, &station.public_key(), &admit_all(), NOW)
+            .unwrap();
+        let charge = |period_index: u32, at: i64| {
+            SignedPayload::sign(
+                ContractCharge {
+                    contract_ref: ContractRef(contract_id.to_bytes()),
+                    buyer: Address::from_public_key(buyer.public_key()),
+                    provider: Address::from_public_key(provider.public_key()),
+                    amount_centi: PRICE,
+                    period_index,
+                    charged_at: at,
+                },
+                &station,
+            )
+        };
+
+        log.append(charge(0, NOW), NOW).unwrap();
+        let terminated_at = NOW + WEEK + 100;
+        append_contract_termination(
+            &mut log,
+            termination_of(
+                &provider,
+                contract_id,
+                TerminatedBy::Provider,
+                terminated_at,
+            ),
+            &station.public_key(),
+            &admit_all(),
+            terminated_at,
+        )
+        .unwrap();
+        log.append(charge(1, NOW + 2 * WEEK), NOW + 2 * WEEK)
+            .unwrap();
+
+        let records = contract_records(&log, &contract_id, &station.public_key(), &admit_all())
+            .unwrap()
+            .unwrap();
+        let termination_seq = records.termination_seq.unwrap();
+        let charge_seqs: Vec<u64> = log
+            .iter_from(1)
+            .map(|e| e.unwrap())
+            .filter(|e| from_canonical_bytes::<ContractCharge>(&e.payload.bytes).is_ok())
+            .map(|e| e.seq)
+            .collect();
+        let before = charge_seqs.iter().filter(|&&seq| seq < termination_seq);
+        assert_eq!(before.count(), 1, "{charge_seqs:?} vs {termination_seq}");
+
+        assert!(records.provider_penalty_waived(1));
+        assert!(
+            !records.provider_penalty_waived(2),
+            "the later catch-up charge must not clear the arrears"
+        );
     }
 }

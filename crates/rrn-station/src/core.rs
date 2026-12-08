@@ -2538,7 +2538,7 @@ impl Core {
             .ok_or_else(|| internal("contract vanished after termination"))?;
             let charged = charged_periods_by_contract(&log, &self.station_pubkey());
             let periods_charged =
-                periods_charged_of(&charged, &contract_id, records.total_periods());
+                charged_of(&charged, &contract_id).periods(records.total_periods());
             records.state(now, periods_charged).tag()
         };
         ok(&rpc::ContractStateResult {
@@ -2991,12 +2991,8 @@ impl Core {
         let mut appended = 0;
         for (id, records) in contracts {
             let contract_ref = ContractRef(id.to_bytes());
-            let already = charged.get(&contract_ref).cloned().unwrap_or_default();
-
-            // A real period's index is `< total_periods`; the penalty rides a
-            // sentinel index so it never counts as a period nor collides with one.
-            let total = records.total_periods();
-            let mut periods_charged = already.iter().filter(|&&p| p < total).count() as u32;
+            let already = charged_of(&charged, &id);
+            let mut periods_charged = already.periods(records.total_periods());
 
             // Catch up periods due since the last sweep — after downtime a
             // contract can owe several at once — but at most
@@ -3041,8 +3037,9 @@ impl Core {
             // makes the outcome the same however long the station was down.
             let penalty = records.contract.terms.early_termination_penalty_centi;
             let backlog_clear = records.next_due_charge(now, periods_charged).is_none();
-            let penalty_due =
-                penalty > 0 && backlog_clear && !already.contains(&PENALTY_PERIOD_INDEX);
+            let waived =
+                records.provider_penalty_waived(already.periods_before_termination(&records));
+            let penalty_due = penalty > 0 && backlog_clear && !already.penalty_charged && !waived;
             if penalty_due {
                 if let ContractState::Ended {
                     reason: EndReason::Terminated { by, early: true },
@@ -7193,9 +7190,13 @@ impl Core {
         {
             Some(records) if records.buyer() == viewer || records.provider() == viewer => {
                 let charged = charged_periods_by_contract(&log, &self.station_pubkey());
-                let periods_charged =
-                    periods_charged_of(&charged, &contract_id, records.total_periods());
-                ok(&contract_view::detail(&records, periods_charged, now))
+                let charged = charged_of(&charged, &contract_id);
+                ok(&contract_view::detail(
+                    &records,
+                    charged.periods(records.total_periods()),
+                    records.provider_penalty_waived(charged.periods_before_termination(&records)),
+                    now,
+                ))
             }
             _ => Err(invalid_params("no such contract for this member")),
         }
@@ -7213,7 +7214,7 @@ impl Core {
             .map_err(internal)?;
         let charged = charged_periods_by_contract(&log, &self.station_pubkey());
         let paired = all.into_iter().map(|(id, records)| {
-            let periods_charged = periods_charged_of(&charged, &id, records.total_periods());
+            let periods_charged = charged_of(&charged, &id).periods(records.total_periods());
             (records, periods_charged)
         });
         let rows = contract_view::my_contracts(paired, &viewer, now);
@@ -8291,18 +8292,6 @@ const PENALTY_PERIOD_INDEX: u32 = u32::MAX;
 /// count toward it, and is levied only once that backlog has cleared.
 const MAX_CHARGES_PER_CONTRACT_PER_SWEEP: u32 = 24;
 
-/// The set of period indices already charged for each contract, in one log pass.
-///
-/// This is where the station reads back `periods_charged` — the count the
-/// contract crate takes as an input rather than deriving — so the charge sweep
-/// and every state read agree on what the ledger has actually billed.
-///
-/// A contract charge is station-signed (ADR-0005); only a charge whose envelope
-/// signer is the community `station` counts. A forged charge injected via gossip
-/// `append_raw` must not be read as billed — otherwise it would suppress the
-/// genuine charge the sweep owes (the station would see the period already charged
-/// and never debit the buyer), the inverse of the inert behavior the pin exists to
-/// give. Mirrors the pin in `ledger_view::balance_of`, which reads the same record.
 /// What one charge sweep's floor checks read: the ledger snapshot, derived the
 /// first time a charge is due, and each party's balance movement from the charges
 /// this sweep has appended since.
@@ -8326,37 +8315,74 @@ impl SweepFloor {
     }
 }
 
+#[derive(Clone, Default)]
+struct ChargedPeriods {
+    first_charge_seq_by_period: BTreeMap<u32, u64>,
+    penalty_charged: bool,
+}
+
+impl ChargedPeriods {
+    fn periods(&self, total: u32) -> u32 {
+        self.first_charge_seq_by_period.range(..total).count() as u32
+    }
+
+    fn periods_before_termination(
+        &self,
+        records: &rrn_marketplace::contract::ContractRecords,
+    ) -> u32 {
+        let Some(termination_seq) = records.termination_seq else {
+            return 0;
+        };
+        self.first_charge_seq_by_period
+            .range(..records.total_periods())
+            .filter(|&(_, &seq)| seq < termination_seq)
+            .count() as u32
+    }
+}
+
+/// The period indices already charged for each contract, with their log
+/// positions, in one log pass.
+///
+/// This is where the station reads back `periods_charged` — the count the
+/// contract crate takes as an input rather than deriving — so the charge sweep
+/// and every state read agree on what the ledger has actually billed.
+///
+/// A contract charge is station-signed (ADR-0005); only a charge whose envelope
+/// signer is the community `station` counts. A forged charge injected via gossip
+/// `append_raw` must not be read as billed — otherwise it would suppress the
+/// genuine charge the sweep owes (the station would see the period already charged
+/// and never debit the buyer), the inverse of the inert behavior the pin exists to
+/// give. Mirrors the pin in `ledger_view::balance_of`, which reads the same record.
 fn charged_periods_by_contract(
     log: &AppendLog,
     station: &PublicKey,
-) -> BTreeMap<ContractRef, BTreeSet<u32>> {
-    let mut map: BTreeMap<ContractRef, BTreeSet<u32>> = BTreeMap::new();
+) -> BTreeMap<ContractRef, ChargedPeriods> {
+    let mut map: BTreeMap<ContractRef, ChargedPeriods> = BTreeMap::new();
     for entry in log.iter_from(1) {
         let Ok(entry) = entry else { continue };
         if entry.payload.signer != *station {
             continue;
         }
         if let Ok(charge) = from_canonical_bytes::<ContractCharge>(&entry.payload.bytes) {
-            map.entry(charge.contract_ref)
-                .or_default()
-                .insert(charge.period_index);
+            let charged = map.entry(charge.contract_ref).or_default();
+            if charge.period_index == PENALTY_PERIOD_INDEX {
+                charged.penalty_charged = true;
+            } else {
+                charged
+                    .first_charge_seq_by_period
+                    .entry(charge.period_index)
+                    .or_insert(entry.seq);
+            }
         }
     }
     map
 }
 
-/// How many real periods a contract has been charged, from a
-/// [`charged_periods_by_contract`] map. The penalty's sentinel index is excluded
-/// so it never counts as a period, matching what the charge sweep counts.
-fn periods_charged_of(
-    charged: &BTreeMap<ContractRef, BTreeSet<u32>>,
-    id: &ContractId,
-    total: u32,
-) -> u32 {
+fn charged_of(charged: &BTreeMap<ContractRef, ChargedPeriods>, id: &ContractId) -> ChargedPeriods {
     charged
         .get(&ContractRef(id.to_bytes()))
-        .map(|periods| periods.iter().filter(|&&p| p < total).count() as u32)
-        .unwrap_or(0)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// The station's current SMS sender registry, derived from the log's
@@ -13233,8 +13259,11 @@ mod tests {
         let provider_addr = Address::from_public_key(provider.public_key());
         let buyer_addr = Address::from_public_key(buyer.public_key());
 
-        // Terminated 100s after admission: notice closes at NOW + DAY + 100, so
-        // periods 0 and 1 bill and the penalty falls due after them.
+        // Period 0 is charged, then the contract is terminated 100s after
+        // admission: notice closes at NOW + DAY + 100, so period 1 also bills and
+        // the penalty falls due after it. Charging period 0 first keeps the
+        // contract out of arrears, which would waive the provider's penalty.
+        assert_eq!(core.do_charge_contracts(), 1);
         core.clock.set(NOW + 100);
         append_contract_termination(
             &mut AppendLog::new(&core.db),
@@ -13252,7 +13281,7 @@ mod tests {
         )
         .unwrap();
         core.clock.set(NOW + DAY);
-        assert_eq!(core.do_charge_contracts(), 2);
+        assert_eq!(core.do_charge_contracts(), 1);
         // +10.00 of income, so a 29.00 spend projects to -19.00.
         floor_checked_spend(&core, &provider, 2_900, 0).unwrap();
 
@@ -13277,6 +13306,140 @@ mod tests {
         assert_eq!(
             ledger_view::balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
             -2 * CONTRACT_PRICE + CONTRACT_PENALTY
+        );
+    }
+
+    /// Whether the buyer has paid every due period when the termination lands.
+    #[derive(Clone, Copy, PartialEq)]
+    enum BuyerAtTermination {
+        UpToDate,
+        /// A pending spend holds period 1 at the buyer's floor until it expires.
+        InArrears,
+    }
+
+    struct EndedContract {
+        core: Core,
+        detail: serde_json::Value,
+        buyer: Address,
+        provider: Address,
+    }
+
+    impl EndedContract {
+        fn balance(&self, who: &Address) -> i64 {
+            ledger_view::balance_of(&self.core.db, who, &self.core.station_pubkey()).unwrap()
+        }
+    }
+
+    /// A weekly contract, terminated by `by` 100s after period 1 falls due and
+    /// run past the notice window (`NOW + 2 weeks + 100`): periods 0..=2 bill
+    /// and the termination is early.
+    fn end_a_contract_a_week_in(by: TerminatedBy, buyer_was: BuyerAtTermination) -> EndedContract {
+        let behind = buyer_was == BuyerAtTermination::InArrears;
+        let mut core = test_core();
+        let (provider, buyer) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &provider);
+        let contract_id = seed_contract(&core, &provider, &buyer);
+        let cid = hex(&contract_id.to_bytes());
+        let buyer_addr = Address::from_public_key(buyer.public_key());
+        assert_eq!(core.do_charge_contracts(), 1, "period 0");
+
+        core.clock.set(NOW + WEEK_SECS);
+        if behind {
+            // 5.00 charged and an 11.00 spend pending leave 4.00 of headroom.
+            floor_checked_spend(&core, &buyer, 1_100, 0).unwrap();
+        }
+        assert_eq!(core.do_charge_contracts(), usize::from(!behind));
+
+        let terminated_at = NOW + WEEK_SECS + 100;
+        core.clock.set(terminated_at);
+        append_contract_termination(
+            &mut AppendLog::new(&core.db),
+            rrn_crypto::signed::SignedPayload::sign(
+                ContractTermination {
+                    contract_id,
+                    terminated_by: by,
+                    requested_at: terminated_at,
+                },
+                if by == TerminatedBy::Buyer {
+                    &buyer
+                } else {
+                    &provider
+                },
+            ),
+            &core.station_pubkey(),
+            &|_: &Listing, _: &Address| true,
+            terminated_at,
+        )
+        .unwrap();
+        let detail = core.run_contract_detail(&cid, buyer_addr).unwrap();
+        assert_eq!(detail["in_arrears"], behind);
+        let waived_at_termination = detail["penalty_waived"].clone();
+
+        core.clock.set(after_spend_expiry(NOW + WEEK_SECS));
+        assert_eq!(
+            core.do_charge_contracts(),
+            usize::from(behind),
+            "the catch-up charges period 1"
+        );
+        core.clock.set(NOW + 2 * WEEK_SECS + 101);
+        let waived = by == TerminatedBy::Provider && behind;
+        assert_eq!(
+            core.do_charge_contracts(),
+            if waived { 1 } else { 2 },
+            "period 2, and the penalty unless waived"
+        );
+        core.clock.set(NOW + 10 * WEEK_SECS);
+        assert_eq!(core.do_charge_contracts(), 0, "nothing is levied later");
+
+        let detail = core.run_contract_detail(&cid, buyer_addr).unwrap();
+        assert_eq!(detail["state"], "ended");
+        assert_eq!(detail["ended_early"], true);
+        assert_eq!(detail["periods_charged"], 3);
+        assert_eq!(
+            detail["penalty_waived"], waived_at_termination,
+            "the waiver is fixed when the termination is admitted"
+        );
+        EndedContract {
+            core,
+            detail,
+            buyer: buyer_addr,
+            provider: Address::from_public_key(provider.public_key()),
+        }
+    }
+
+    #[test]
+    fn a_provider_ending_an_in_arrears_contract_pays_no_penalty() {
+        let ended = end_a_contract_a_week_in(TerminatedBy::Provider, BuyerAtTermination::InArrears);
+        assert_eq!(ended.detail["penalty_waived"], true);
+        assert_eq!(ended.balance(&ended.provider), 3 * CONTRACT_PRICE);
+        assert_eq!(ended.balance(&ended.buyer), -3 * CONTRACT_PRICE);
+    }
+
+    #[test]
+    fn a_provider_ending_an_up_to_date_contract_still_pays() {
+        let ended = end_a_contract_a_week_in(TerminatedBy::Provider, BuyerAtTermination::UpToDate);
+        assert_eq!(ended.detail["penalty_waived"], false);
+        assert_eq!(
+            ended.balance(&ended.provider),
+            3 * CONTRACT_PRICE - CONTRACT_PENALTY
+        );
+        assert_eq!(
+            ended.balance(&ended.buyer),
+            -3 * CONTRACT_PRICE + CONTRACT_PENALTY
+        );
+    }
+
+    #[test]
+    fn a_buyer_ending_an_in_arrears_contract_still_pays() {
+        let ended = end_a_contract_a_week_in(TerminatedBy::Buyer, BuyerAtTermination::InArrears);
+        assert_eq!(ended.detail["penalty_waived"], false);
+        assert_eq!(
+            ended.balance(&ended.provider),
+            3 * CONTRACT_PRICE + CONTRACT_PENALTY
+        );
+        assert_eq!(
+            ended.balance(&ended.buyer),
+            -3 * CONTRACT_PRICE - CONTRACT_PENALTY
         );
     }
 
