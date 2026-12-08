@@ -74,12 +74,10 @@ tempfile = "3"
 # for secret material; here only the transient VMK bytes need wiping.
 zeroize = { version = "1", features = ["derive"] }
 
-# Send SIGTERM to the supervised `rnsd` sidecar for a graceful stop before
-# SIGKILL — tokio's `Child` only exposes SIGKILL (`start_kill`). Unix
-# only (the sidecar is a POSIX daemon; `rnsd` is not a Windows service), and the
-# `signal` feature is the whole of what we use. MIT-licensed (allow-listed).
+# Unix only. SIGTERM lets the `rnsd` sidecar stop gracefully before SIGKILL
+# (tokio's `Child` can only send SIGKILL). MIT-licensed (allow-listed).
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.29", features = ["signal"] }
+nix = { version = "0.29", features = ["fs", "signal", "user"] }
 
 [dev-dependencies]
 # Only for the cross-platform vouch fixture generator (tests/it/cross_platform_vouch.rs):

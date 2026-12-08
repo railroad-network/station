@@ -427,6 +427,65 @@ decision:
 - The algorithm and test vectors are pinned once, for every ceremony, in
   `docs/spec/vmk-boot-ceremony.md`.
 
+## Clarification (2026-12-07) — the station passphrase and plaintext temporaries
+
+*Recorded by the maintainer; in force with the change that implements it.*
+
+The two-root layout promises "no station passphrase on the plaintext boot
+medium", but the boot ceremony was only half of where that passphrase went. The
+runbook's systemd unit read `RRN_PASSPHRASE` from a file on the unencrypted
+root, every backup archive is sealed under that passphrase, and the migration
+copied the wallet verbatim, so the passphrase that once sat on the root kept
+opening the migrated wallet and every later archive. The internal security
+review of October 2026 found this (**RRN-A-032**), along with files the station
+created readable by other users (**RRN-A-046**) and plaintext temporaries the
+leftover check did not name (**RRN-A-049**). Under this profile:
+
+- **The passphrase is supplied from a file inside the mounted volume or typed
+  after unlock.** `RRN_PASSPHRASE_FILE` names an owner-only file; every verb
+  that needs the passphrase refuses a file that is not on the mounted state
+  volume. `RRN_PASSPHRASE` is still accepted, as before, with a warning.
+- **`encrypt-in-place` re-encrypts the wallet under a new passphrase** inside
+  the container. It refuses an empty passphrase or one equal to the old one.
+- **`station backup` refuses the boot directory's filesystem and the root
+  filesystem**: an output path on either is refused, and so is one with `..`.
+- **SQLite temporary storage is in memory** on every connection, so a sort or
+  `VACUUM` never spills ledger pages into a temp file outside the volume.
+- **The leftover check names every plaintext artifact** a crash can strand on
+  the boot dir: the wallet and its save temp, the ledger and its WAL, SHM and
+  rollback-journal sidecars, the paired list and its save temp, both recovery
+  packages, the Reticulum and marketplace-index dirs, an interrupted restore's
+  marker, and every backup-snapshot or restore-staging entry. The migration
+  erases the same list.
+- **A container without its config fails closed.** A `state.img` or
+  `vmk.descriptor` beside a missing or plaintext `config.toml` refuses `run`,
+  `init` and `status`, and no default config is written over the evidence.
+  When the plaintext wallet and ledger are still beside it, the migration was
+  interrupted before its config switch: the refusal says to keep the
+  plaintext station and how to tear the container down, since that
+  container's key shares were never handed out.
+- **The migration is durable before it erases.** It flushes the mounted
+  volume and the container, writes the config switch atomically and fsyncs
+  it, and only then erases the plaintext originals.
+- Provisioning makes the throwaway keyslot passphrase in an owner-only `/dev/shm`
+  dir, refuses with no fallback when `/dev/shm` is missing, and creates the
+  container 0600 and the mounted state dir 0700.
+
+*Residual:* the pre-migration wallet and any passphrase file once kept on the
+root can survive on wear-levelled flash after secure erase. Only a fresh medium
+removes them, which the runbook's "destroy the old media" step already says.
+
+*Residual:* the backup check compares filesystems, not physical media. Another
+partition of the same SD card or disk (for example a FAT `/boot/firmware`), or
+a btrfs subvolume, which reports a device number of its own, is not detected.
+The operator must write archives to separate media.
+
+*Residual:* restoring a pre-migration archive under the encrypted profile with
+the old passphrase brings back a wallet sealed under that passphrase, and every
+archive made afterwards opens under the old passphrase again. The mitigation is
+the runbook's step to destroy the pre-migration archives once a post-migration
+backup restores in a drill.
+
 ## Alternatives Considered
 
 - **SQLCipher (transparent full-DB page encryption).** The reflexive choice, and

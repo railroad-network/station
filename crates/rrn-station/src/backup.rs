@@ -71,7 +71,12 @@ pub const RESTORED_CONFIG_FILE: &str = "config.toml.restored";
 /// and not finished. A station refuses to start while it exists.
 pub const RESTORE_MARKER_FILE: &str = ".restore-in-progress";
 
-const STAGING_PREFIX: &str = ".rrn-restore-";
+/// Name prefix of the owner-only directory a restore stages its files in,
+/// inside the destination.
+pub const STAGING_PREFIX: &str = ".rrn-restore-";
+/// Name prefix of the owner-only directory a backup snapshots the ledger into,
+/// inside the data dir.
+pub const SNAPSHOT_PREFIX: &str = ".rrn-snap-";
 
 const ALLOWED_FILES: [&str; 4] = [DB_FILE, WALLET_FILE, PAIRED_FILE, CONFIG_FILE];
 
@@ -356,8 +361,14 @@ pub fn create_backup(
     // card — when `/dev/shm` was unavailable, defeating the invariant. Under the
     // plaintext profile the database already lives here unencrypted, so a transient
     // sibling snapshot leaks nothing new.
-    let snap_dir = tempfile::Builder::new()
-        .prefix(".rrn-snap-")
+    let mut snap_builder = tempfile::Builder::new();
+    snap_builder.prefix(SNAPSHOT_PREFIX);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        snap_builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let snap_dir = snap_builder
         .tempdir_in(data_dir)
         .with_context(|| format!("create temp dir for db snapshot in {}", data_dir.display()))?;
     let snap_path = snap_dir.path().join("snapshot.db");
@@ -407,10 +418,53 @@ pub fn create_backup(
             std::fs::create_dir_all(parent).ok();
         }
     }
-    std::fs::write(out_path, archive_bytes)
+    fsutil::write_private_atomic(out_path, &archive_bytes)
         .with_context(|| format!("write backup to {}", out_path.display()))?;
 
     Ok(out_path.to_path_buf())
+}
+
+/// Refuses a backup destination on the filesystem of `boot_dir` or of `/`
+/// (ADR-0024). Judged by the nearest existing ancestor of `out_path`'s
+/// directory, where the archive is written: a symlink at `out_path` is
+/// replaced, not followed. A path with `..` is refused, because the missing
+/// directories before it would let it climb out of the filesystem it was
+/// judged by. Another partition of the same physical medium is not detected.
+pub fn check_destination_off_boot_media(boot_dir: &Path, out_path: &Path) -> Result<()> {
+    if out_path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        bail!(
+            "the backup path {} contains `..` — pass it without `..`",
+            out_path.display()
+        );
+    }
+    let absolute = if out_path.is_absolute() {
+        out_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("read the working directory")?
+            .join(out_path)
+    };
+    let existing = absolute
+        .ancestors()
+        .skip(1)
+        .find(|p| p.exists())
+        .context("no part of the backup path exists")?;
+    for disk in [boot_dir, Path::new("/")] {
+        if fsutil::same_filesystem(existing, disk)
+            .with_context(|| format!("compare {} with {}", existing.display(), disk.display()))?
+        {
+            bail!(
+                "under the encrypted profile a backup must not go to the boot directory's \
+                 filesystem or the root filesystem ({}) — pass --out on a mounted USB stick or \
+                 other separate media",
+                out_path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// How a restore treats its destination.
@@ -1182,6 +1236,76 @@ mod tests {
             restore_backup(&archive, dest.path(), "pw", FORCE).is_ok(),
             "--force overwrites"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_is_written_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let src = tempfile::tempdir().unwrap();
+        seed_data_dir(src.path(), PASS);
+        let out = tempfile::tempdir().unwrap();
+        let archive = out.path().join("b.rrnbak");
+        let stale = out.path().join("b.rrnbak.tmp");
+        std::fs::write(&stale, b"left by a crash").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        create_backup(src.path(), PASS, &archive, NOW).unwrap();
+
+        let mode = std::fs::metadata(&archive).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode was {mode:o}");
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn destination_on_the_boot_filesystem_is_refused() {
+        let boot = tempfile::tempdir().unwrap();
+        for out in [
+            boot.path().join("x.rrnbak"),
+            boot.path().join("not/yet/made/x.rrnbak"),
+        ] {
+            let err = check_destination_off_boot_media(boot.path(), &out).unwrap_err();
+            assert!(
+                format!("{err:#}")
+                    .contains("the boot directory's filesystem or the root filesystem"),
+                "{err:#}"
+            );
+        }
+    }
+
+    /// `/dev` is a filesystem of its own, and the missing directory under it
+    /// makes every ancestor past it look absent, so judging this path by its
+    /// nearest existing ancestor would accept it and write into the boot dir.
+    #[test]
+    fn a_destination_climbing_back_with_dot_dot_is_refused() {
+        let boot = tempfile::tempdir().unwrap();
+        let boot_abs = std::fs::canonicalize(boot.path()).unwrap();
+        let out = Path::new("/dev/rrn-missing/../..")
+            .join(boot_abs.strip_prefix("/").unwrap())
+            .join("x.rrnbak");
+        let err = check_destination_off_boot_media(boot.path(), &out).unwrap_err();
+        assert!(format!("{err:#}").contains("contains `..`"), "{err:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_destination_is_judged_by_its_directory() {
+        let boot = tempfile::tempdir().unwrap();
+        let out = boot.path().join("x.rrnbak");
+        std::os::unix::fs::symlink("/dev/null", &out).unwrap();
+        let err = check_destination_off_boot_media(boot.path(), &out).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the boot directory's filesystem or the root filesystem"),
+            "{err:#}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn destination_on_another_filesystem_is_accepted() {
+        let boot = tempfile::tempdir().unwrap();
+        check_destination_off_boot_media(boot.path(), Path::new("/dev/shm/rrn-test.rrnbak"))
+            .unwrap();
     }
 
     #[test]

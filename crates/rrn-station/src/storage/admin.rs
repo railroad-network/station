@@ -14,14 +14,14 @@ use anyhow::{bail, Context, Result};
 use crate::config::{AtRestProfile, EncryptedSection, StationConfig, StorageSection};
 use crate::recovery::HolderShard;
 use crate::station::CONFIG_FILE;
-use crate::storage::layout::{Layout, STATE_DIR_NAME};
+use crate::storage::layout::{Layout, CONTAINER_FILE, STATE_DIR_NAME};
 use crate::storage::vmk::{self, UnlockSession, VmkDescriptor};
 use crate::storage::volume;
 
 /// Reads `config.toml` from `data_dir` **without creating it** — so read-only
 /// operations like `status` never write a config into an empty directory. A missing
 /// file yields the default (plaintext) config.
-fn load_config(data_dir: &Path) -> Result<StationConfig> {
+pub(crate) fn load_config(data_dir: &Path) -> Result<StationConfig> {
     let path = data_dir.join(CONFIG_FILE);
     match std::fs::read_to_string(&path) {
         Ok(text) => Ok(StationConfig::parse(&text, &path)?),
@@ -74,6 +74,7 @@ fn encrypted_state_dir(data_dir: &Path, config: &StationConfig) -> std::path::Pa
 /// is mounted and the VMK descriptor's parameters. Works on any platform.
 pub fn status(data_dir: &Path) -> Result<StatusReport> {
     let config = load_config(data_dir)?;
+    crate::storage::layout::refuse_encrypted_artifacts_without_profile(data_dir, &config)?;
     match config.storage.at_rest {
         AtRestProfile::Plaintext => Ok(StatusReport {
             profile: "plaintext",
@@ -131,29 +132,136 @@ pub fn configured_vmk_threshold(data_dir: &Path) -> u8 {
         .unwrap_or_else(|| EncryptedSection::default().threshold)
 }
 
-/// Plaintext station files that must never sit on the (unencrypted) boot dir under
-/// the encrypted profile: the wallet, the ledger DB, and its WAL/SHM sidecars.
+/// Reads the station passphrase from the file at `path` (`RRN_PASSPHRASE_FILE`).
 ///
-/// A non-empty result means an `encrypt-in-place` was interrupted after the config
-/// was flipped to `encrypted` but before the plaintext originals were erased — so the
-/// whole ledger and wallet are still in the clear on the boot dir, defeating the
-/// brick property. [`Station::open`](crate::station::Station::open) refuses to run
-/// while any remain. Only the four fixed filenames directly in the boot dir are
-/// checked; the state dir is never descended into and can never equal the boot dir
-/// (`Layout::resolve` refuses that), so a legitimately-mounted volume — whose
-/// wallet/db live under the state dir — never trips this.
+/// One trailing newline (`\n` or `\r\n`) is stripped and an empty passphrase is
+/// refused. On Unix the file must be an owner-only regular file, not a symlink,
+/// and every check runs on the one open handle that is read. Under the
+/// encrypted profile the file must sit inside the mounted state volume
+/// (ADR-0024).
+pub fn read_passphrase_file(data_dir: &Path, path: &Path) -> Result<String> {
+    use std::io::Read as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path).with_context(|| {
+        format!(
+            "open the passphrase file {} (a symlink is refused)",
+            path.display()
+        )
+    })?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("read the passphrase file {}", path.display()))?;
+    if !meta.is_file() {
+        bail!(
+            "the passphrase file {} is not a regular file",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            bail!(
+                "passphrase file must be mode 0600 ({} is {mode:o})",
+                path.display()
+            );
+        }
+    }
+    let config = load_config(data_dir)?;
+    if config.storage.at_rest == AtRestProfile::Encrypted {
+        let state_dir = encrypted_state_dir(data_dir, &config);
+        let mapping =
+            Layout::encrypted(data_dir, &state_dir, data_dir.join(CONTAINER_FILE)).mapping_name();
+        let inside = volume::state_dir_is_crypt_mount(&state_dir, &mapping)?
+            && same_device(&meta, &state_dir)?;
+        if !inside {
+            bail!(
+                "under the encrypted profile the passphrase file must live inside the mounted \
+                 state volume ({})",
+                state_dir.display()
+            );
+        }
+    }
+    let mut text = zeroize::Zeroizing::new(String::with_capacity(meta.len() as usize + 1));
+    file.read_to_string(&mut text)
+        .with_context(|| format!("read the passphrase file {}", path.display()))?;
+    let passphrase = text
+        .strip_suffix('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .unwrap_or(&text);
+    if passphrase.is_empty() {
+        bail!("the passphrase file {} is empty", path.display());
+    }
+    Ok(passphrase.to_string())
+}
+
+/// Whether the opened file's metadata names the filesystem `dir` is on.
+fn same_device(file: &std::fs::Metadata, dir: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(file.dev() == std::fs::metadata(dir)?.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, dir);
+        Ok(false)
+    }
+}
+
+/// Plaintext station files and directories that must never sit on the
+/// (unencrypted) boot dir under the encrypted profile, including stranded
+/// backup-snapshot (`.rrn-snap-*`) and restore-staging (`.rrn-restore-*`)
+/// entries. Only entries directly in the boot dir are checked.
+///
+/// A non-empty result means an operation on the boot dir was interrupted before
+/// its plaintext was erased. [`Station::open`](crate::station::Station::open)
+/// refuses to run while any remain.
 pub fn boot_dir_plaintext_leftovers(boot_dir: &Path) -> Vec<std::path::PathBuf> {
-    use crate::station::{DB_FILE, WALLET_FILE};
-    [
+    use crate::backup::{RESTORE_MARKER_FILE, SNAPSHOT_PREFIX, STAGING_PREFIX};
+    use crate::station::{DB_FILE, LISTING_INDEX_DIR, PAIRED_FILE, WALLET_FILE};
+    use crate::storage::layout::{RECOVERY_FILE, RETICULUM_DIR, VMK_PACKAGE_FILE};
+    let names = [
         WALLET_FILE.to_string(),
+        format!("{WALLET_FILE}.tmp"),
         DB_FILE.to_string(),
         format!("{DB_FILE}-wal"),
         format!("{DB_FILE}-shm"),
-    ]
-    .into_iter()
-    .map(|n| boot_dir.join(n))
-    .filter(|p| p.exists())
-    .collect()
+        format!("{DB_FILE}-journal"),
+        PAIRED_FILE.to_string(),
+        format!("{PAIRED_FILE}.tmp"),
+        RECOVERY_FILE.to_string(),
+        VMK_PACKAGE_FILE.to_string(),
+        RETICULUM_DIR.to_string(),
+        LISTING_INDEX_DIR.to_string(),
+        RESTORE_MARKER_FILE.to_string(),
+    ];
+    let mut found: Vec<_> = names
+        .into_iter()
+        .map(|n| boot_dir.join(n))
+        .filter(|p| p.exists())
+        .collect();
+    if let Ok(entries) = std::fs::read_dir(boot_dir) {
+        let mut stranded: Vec<_> = entries
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with(SNAPSHOT_PREFIX) || name.starts_with(STAGING_PREFIX)
+            })
+            .map(|e| e.path())
+            .collect();
+        stranded.sort();
+        found.extend(stranded);
+    }
+    found
 }
 
 /// Container size for a fresh migration: room for the ledger to grow well past its
@@ -166,28 +274,38 @@ fn container_size_bytes(db_bytes: u64) -> u64 {
 }
 
 /// `station encrypt-in-place` — migrate a plaintext station to the encrypted profile
-/// (ADR-0024 "Migration"): provision a keyslot-less container, move the wallet and a
-/// consistent DB snapshot inside (never onto the plaintext root), arm the VMK split
-/// among `holders`, write the boot-dir descriptor, flip the config to the encrypted
-/// profile, and securely erase the plaintext originals. Returns the per-holder shard
-/// QR payloads to distribute.
+/// (ADR-0024 "Migration"): provision a keyslot-less container, move a consistent DB
+/// snapshot inside (never onto the plaintext root), re-encrypt the wallet inside
+/// under `new_passphrase`, arm the VMK split among `holders`, write the boot-dir
+/// descriptor, flip the config to the encrypted profile, and securely erase the
+/// plaintext originals. Returns the per-holder shard QR payloads to distribute.
 ///
 /// Linux only. The volume is left **mounted** on success so the operator can start
 /// the daemon immediately; a later reboot needs a `station unlock` ceremony.
 pub fn encrypt_in_place(
     data_dir: &Path,
     passphrase: &str,
+    new_passphrase: &str,
     holders: &[String],
     threshold: u8,
 ) -> Result<Vec<HolderShard>> {
+    if new_passphrase.is_empty() {
+        bail!("the new station passphrase must not be empty");
+    }
+    if new_passphrase == passphrase {
+        bail!(
+            "the new station passphrase must differ from the current one: the current one may \
+             have been stored on this unencrypted disk"
+        );
+    }
     volume::ensure_platform_supported()?;
     #[cfg(target_os = "linux")]
     {
-        linux::encrypt_in_place(data_dir, passphrase, holders, threshold)
+        linux::encrypt_in_place(data_dir, passphrase, new_passphrase, holders, threshold)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (data_dir, passphrase, holders, threshold);
+        let _ = (data_dir, passphrase, new_passphrase, holders, threshold);
         unreachable!("guarded by ensure_platform_supported")
     }
 }
@@ -292,8 +410,10 @@ fn write_encrypted_config(
             threshold,
         }),
     };
-    config
-        .save(&data_dir.join(CONFIG_FILE))
+    // Atomic and fsynced: the migration erases the plaintext originals right
+    // after this, so the flip must be on disk before they go.
+    let text = toml::to_string_pretty(&config).context("serialize encrypted-profile config")?;
+    crate::fsutil::write_private_atomic(&data_dir.join(CONFIG_FILE), text.as_bytes())
         .context("write encrypted-profile config")?;
     Ok(())
 }
@@ -301,7 +421,6 @@ fn write_encrypted_config(
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use crate::station::DB_FILE;
     use crate::storage::layout::RETICULUM_DIR;
     use crate::storage::vmk::Vmk;
     use crate::storage::volume::{MountHelper, SudoCryptsetupHelper};
@@ -311,6 +430,7 @@ mod linux {
     pub fn encrypt_in_place(
         data_dir: &Path,
         passphrase: &str,
+        new_passphrase: &str,
         holders: &[String],
         threshold: u8,
     ) -> Result<Vec<HolderShard>> {
@@ -352,32 +472,21 @@ mod linux {
             );
         }
         if container.exists() || state_dir.exists() {
-            let still_mounted = volume::state_dir_is_live_mount(&state_dir).unwrap_or(false);
-            let hint = if still_mounted {
-                format!(
-                    " — the volume still appears mounted (a previous migration was interrupted); \
-                     unmount and tear it down first: `sudo umount {sd}`, `sudo cryptsetup close {m}`, \
-                     `sudo losetup -d $(losetup -j {c} | cut -d: -f1)`, then remove {c} and {sd}",
-                    sd = state_dir.display(),
-                    m = enc.mapping_name(),
-                    c = container.display(),
-                )
-            } else {
-                String::new()
-            };
             bail!(
-                "an encrypted container ({}) or state dir ({}) already exists; refusing to \
-                 overwrite{}",
+                "an encrypted container ({}) or state dir ({}) already exists: a previous \
+                 `encrypt-in-place` was interrupted, and the plaintext station here is intact — \
+                 keep it. {}",
                 container.display(),
                 state_dir.display(),
-                hint
+                crate::storage::layout::interrupted_migration_teardown(&boot)
             );
         }
 
         // Verify the passphrase up front by opening the wallet (and prove it is a
         // real station wallet) before doing anything destructive.
-        rrn_identity::wallet::WalletContents::load_from_file(&plain.wallet_path(), passphrase)
-            .context("open wallet (wrong passphrase, or not a station data dir)")?;
+        let wallet =
+            rrn_identity::wallet::WalletContents::load_from_file(&plain.wallet_path(), passphrase)
+                .context("open wallet (wrong passphrase, or not a station data dir)")?;
 
         // Validate the holder set/threshold BEFORE any block operation: a bad
         // `--holder`/`--threshold` must fail here, not after `provision` has mounted a
@@ -409,8 +518,17 @@ mod linux {
         // device; a failure here would otherwise leave that orphan behind and the
         // "already exists" guard would refuse the retry. Run the rest under a guard
         // that tears the orphan down on error.
-        let outcome =
-            migrate_after_provision(data_dir, &plain, &enc, config, holders, threshold, &vmk);
+        let outcome = migrate_after_provision(
+            data_dir,
+            &plain,
+            &enc,
+            config,
+            &wallet,
+            new_passphrase,
+            holders,
+            threshold,
+            &vmk,
+        );
         if outcome.is_err() {
             cleanup_orphan_container(&enc);
         }
@@ -421,11 +539,14 @@ mod linux {
     /// move state inside, arm the VMK, verify the migrated ledger, flip the config,
     /// then securely erase the plaintext originals. Split out so [`encrypt_in_place`]
     /// can tear down the mounted orphan if any of it fails.
+    #[allow(clippy::too_many_arguments)]
     fn migrate_after_provision(
         data_dir: &Path,
         plain: &Layout,
         enc: &Layout,
         config: StationConfig,
+        wallet: &rrn_identity::wallet::WalletContents,
+        new_passphrase: &str,
         holders: &[String],
         threshold: u8,
         vmk: &Vmk,
@@ -434,16 +555,17 @@ mod linux {
         // 1. A consistent DB snapshot straight into the container (VACUUM INTO).
         rrn_storage::db::snapshot_to(&plain.db_path(), &enc.db_path())
             .context("snapshot the ledger into the encrypted container")?;
-        // 2. The wallet verbatim (already passphrase-encrypted; moved for brick
-        //    protection so the boot ceremony needs no station passphrase on the
-        //    plaintext medium).
-        std::fs::copy(plain.wallet_path(), enc.wallet_path()).context("move wallet inside")?;
+        // 2. The wallet, re-encrypted under the new passphrase (ADR-0024,
+        //    Clarification 2026-12-07).
+        wallet
+            .save_to_file(&enc.wallet_path(), new_passphrase)
+            .context("re-encrypt the wallet inside the container")?;
         // 3. Optional companions.
         if plain.paired_path().exists() {
-            std::fs::copy(plain.paired_path(), enc.paired_path()).context("move paired list")?;
+            copy_private(&plain.paired_path(), &enc.paired_path()).context("move paired list")?;
         }
         if plain.recovery_path().exists() {
-            std::fs::copy(plain.recovery_path(), enc.recovery_path())
+            copy_private(&plain.recovery_path(), &enc.recovery_path())
                 .context("move station recovery package")?;
         }
         let plain_reticulum = data_dir.join(RETICULUM_DIR);
@@ -488,6 +610,8 @@ mod linux {
             }
         }
 
+        sync_container(enc).context("flush the encrypted container to disk before erase")?;
+
         // Only now — the migrated copy is verified good — flip the config to the
         // encrypted profile (holder set NOT persisted here). A crash between here and
         // the end of the erase below leaves a verified, mounted encrypted station but
@@ -497,30 +621,33 @@ mod linux {
         // `boot_dir_plaintext_leftovers`).
         write_encrypted_config(data_dir, config, enc, threshold)?;
 
-        // Securely erase the plaintext originals. Note the caller must warn that
-        // secure erase is unreliable on wear-levelled flash/SD.
-        secure_erase(&plain.wallet_path());
-        secure_erase(&plain.db_path());
-        secure_erase(&data_dir.join(format!("{DB_FILE}-wal")));
-        secure_erase(&data_dir.join(format!("{DB_FILE}-shm")));
-        if plain.paired_path().exists() {
-            secure_erase(&plain.paired_path());
+        // Erase exactly what the leftover check names, so a finished migration never
+        // trips `Station::open`'s refusal. Secure erase is unreliable on
+        // wear-levelled flash/SD; the caller must warn.
+        for path in boot_dir_plaintext_leftovers(data_dir) {
+            let is_link = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink());
+            if is_link {
+                let _ = std::fs::remove_file(&path);
+            } else if path.is_dir() {
+                secure_erase_dir(&path);
+            } else {
+                secure_erase(&path);
+            }
         }
-        // The station recovery package names every station-key trustee — the same
-        // "coercion-target map" ADR-0024 keeps off the boot dir — so shred it, not
-        // just unlink it, once its copy is safe inside the container.
-        if plain.recovery_path().exists() {
-            secure_erase(&plain.recovery_path());
-        }
-        // The Reticulum directory holds the adapter's identity secret key; shred its
-        // files rather than a plain remove.
-        secure_erase_dir(&plain_reticulum);
-        // The marketplace index carries listing/need text that would otherwise leak
-        // (ADR-0024 — the reason it lives inside the container); shred it too, even
-        // though it is rebuilt from the log inside the container on the next run.
-        secure_erase_dir(&data_dir.join(crate::station::LISTING_INDEX_DIR));
 
         Ok(shards)
+    }
+
+    /// Flushes the mounted filesystem and then the container file it lives in,
+    /// so a power loss after the erase that follows cannot take the encrypted
+    /// copy with it. The container's entry in the boot dir is flushed last.
+    fn sync_container(enc: &Layout) -> Result<()> {
+        use std::os::fd::AsRawFd as _;
+        let state_dir = std::fs::File::open(enc.state_dir())?;
+        nix::unistd::syncfs(state_dir.as_raw_fd())?;
+        std::fs::File::open(enc.container_path())?.sync_all()?;
+        crate::fsutil::fsync_dir(enc.boot_dir())?;
+        Ok(())
     }
 
     /// Best-effort teardown of a half-migrated container: unmount, close the crypt
@@ -596,9 +723,15 @@ mod linux {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A minimal recursive directory copy (used to move the Reticulum dir inside).
+    /// Copies `src` to a new owner-only file at `dst`. `std::fs::copy` would carry
+    /// the source's (possibly world-readable) mode over.
+    fn copy_private(src: &Path, dst: &Path) -> std::io::Result<()> {
+        crate::fsutil::write_private_atomic(dst, &std::fs::read(src)?)
+    }
+
+    /// A minimal recursive directory copy, owner-only like [`copy_private`].
     fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(dst)?;
+        crate::fsutil::create_private_dir_all(dst)?;
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
             let ty = entry.file_type()?;
@@ -606,7 +739,7 @@ mod linux {
             if ty.is_dir() {
                 copy_dir_recursive(&entry.path(), &to)?;
             } else {
-                std::fs::copy(entry.path(), &to)?;
+                copy_private(&entry.path(), &to)?;
             }
         }
         Ok(())
@@ -642,6 +775,128 @@ mod tests {
         assert!(enc.vmk_address.is_none());
         assert!(!enc.mounted);
         assert!(enc.state_dir.ends_with("state"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passphrase_file_rules() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("station.passphrase");
+        let write = |text: &str, mode: u32| {
+            std::fs::write(&file, text).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let refusal = || format!("{:#}", read_passphrase_file(dir.path(), &file).unwrap_err());
+
+        write("hunter2\n", 0o644);
+        assert!(refusal().contains("must be mode 0600"), "{}", refusal());
+
+        write("hunter2\n", 0o600);
+        assert_eq!(read_passphrase_file(dir.path(), &file).unwrap(), "hunter2");
+        write("hunter2\r\n", 0o600);
+        assert_eq!(read_passphrase_file(dir.path(), &file).unwrap(), "hunter2");
+        write("two trailing\n\n", 0o600);
+        assert_eq!(
+            read_passphrase_file(dir.path(), &file).unwrap(),
+            "two trailing\n"
+        );
+
+        write("\n", 0o600);
+        assert!(refusal().contains("is empty"), "{}", refusal());
+
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, "hunter2\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("linked.passphrase");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = format!("{:#}", read_passphrase_file(dir.path(), &link).unwrap_err());
+        assert!(err.contains("a symlink is refused"), "{err}");
+
+        write("hunter2\n", 0o600);
+        let text = "[network]\nlisten = \"127.0.0.1:7411\"\n[storage]\nat_rest = \"encrypted\"\n";
+        std::fs::write(dir.path().join(CONFIG_FILE), text).unwrap();
+        assert!(
+            refusal().contains("must live inside the mounted state volume"),
+            "{}",
+            refusal()
+        );
+    }
+
+    /// After a reboot the half-built container is no longer mounted, and the
+    /// retry must still say the plaintext station is intact and how to clear it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rerun_after_an_interrupted_migration_names_the_teardown() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::station::Station::init(dir.path(), "old-pass").unwrap();
+        std::fs::write(dir.path().join("state.img"), b"").unwrap();
+        std::fs::create_dir(dir.path().join(STATE_DIR_NAME)).unwrap();
+
+        let holders = vec!["rrn1unused".to_string(); 3];
+        let err = encrypt_in_place(dir.path(), "old-pass", "new-pass", &holders, 2)
+            .err()
+            .expect("a rerun over a half-built container is refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("was interrupted"), "{msg}");
+        assert!(msg.contains("plaintext station here is intact"), "{msg}");
+        assert!(msg.contains("cryptsetup close rrnstate-"), "{msg}");
+        assert!(msg.contains("rerun `station encrypt-in-place`"), "{msg}");
+    }
+
+    #[test]
+    fn leftover_detection_covers_snapshots_journals_and_companions() {
+        let files = [
+            "wallet.rrnwallet",
+            "wallet.rrnwallet.tmp",
+            "station.db",
+            "station.db-wal",
+            "station.db-shm",
+            "station.db-journal",
+            "paired_mobiles.json",
+            "paired_mobiles.json.tmp",
+            "recovery.rrnrecovery",
+            "vmk.rrnrecovery",
+            ".restore-in-progress",
+            ".rrn-restore-not-a-directory",
+        ];
+        let dirs = [
+            "reticulum",
+            "marketplace_index",
+            ".rrn-snap-abc",
+            ".rrn-restore-xyz",
+        ];
+        for name in files.iter().chain(&dirs) {
+            let boot = tempfile::tempdir().unwrap();
+            for keep in ["config.toml", "state.img", "vmk.descriptor", "station.sock"] {
+                std::fs::write(boot.path().join(keep), b"").unwrap();
+            }
+            std::fs::create_dir(boot.path().join("state")).unwrap();
+            assert!(boot_dir_plaintext_leftovers(boot.path()).is_empty());
+
+            let path = boot.path().join(name);
+            if dirs.contains(name) {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, b"plaintext").unwrap();
+            }
+            assert_eq!(
+                boot_dir_plaintext_leftovers(boot.path()),
+                vec![path],
+                "{name} must be reported"
+            );
+        }
+    }
+
+    #[test]
+    fn encrypt_in_place_refuses_an_empty_or_unchanged_new_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        for (new, phrase) in [("", "must not be empty"), ("old", "must differ")] {
+            let Err(err) = encrypt_in_place(dir.path(), "old", new, &[], 2) else {
+                panic!("a new passphrase of {new:?} must be refused");
+            };
+            assert!(format!("{err:#}").contains(phrase), "{err:#}");
+        }
     }
 
     #[test]

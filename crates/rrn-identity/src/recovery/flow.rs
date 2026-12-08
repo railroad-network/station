@@ -193,13 +193,10 @@ impl RecoveryPackage {
         Self::create(wallet, new_holder_pubkeys, new_threshold)
     }
 
-    /// Writes the package to `path` as canonical CBOR.
-    ///
-    /// The package is not encrypted as a whole (only its shards are), so this is
-    /// an ordinary write — no passphrase, no special permissions required.
+    /// Writes the package to `path` as canonical CBOR, atomically and
+    /// owner-only (`0o600` on Unix).
     pub fn save_to_file(&self, path: &Path) -> Result<(), RecoveryError> {
-        let bytes = to_canonical_bytes(self.clone());
-        std::fs::write(path, bytes)?;
+        crate::private_file::write_private_atomic(path, &to_canonical_bytes(self.clone()))?;
         Ok(())
     }
 
@@ -489,6 +486,26 @@ mod tests {
             .collect();
         let recovered = reconstruct_wallet(&loaded, &decrypted).unwrap();
         assert_eq!(recovered.address, wallet.address);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_package_is_saved_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (wallet, holders) = wallet_and_holders(3);
+        let package = RecoveryPackage::create(&wallet, &holder_pubkeys(&holders), 2).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alice.rrnrecovery");
+        let stale = dir.path().join("alice.rrnrecovery.tmp");
+        std::fs::write(&stale, b"junk").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        package.save_to_file(&path).unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode was {mode:o}");
+        assert!(!stale.exists(), "no .tmp may remain after a save");
+        assert_eq!(RecoveryPackage::load_from_file(&path).unwrap(), package);
     }
 
     #[test]
