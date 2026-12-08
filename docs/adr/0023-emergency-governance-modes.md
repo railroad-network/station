@@ -1072,3 +1072,12 @@ the second is implemented (option A) with its reading recorded here.*
   activation instant is frozen. The edge was not one tick: while the station clock sits
   at or behind the activation instant every admission is clamped to it. The freeze is a
   write-door rule, so replay is unchanged.
+
+## Amended by ADR-0039 (Accepted, 2026-12-08)
+
+[ADR-0039](0039-cosign-threshold-clamps-at-every-electorate-size.md) clamps the co-sign
+publication threshold to `min(DEFAULT_COSIGN_THRESHOLD, |electorate| − 1)` at every
+electorate size. Where this ADR's publication gate says `DEFAULT_COSIGN_THRESHOLD = 3`
+outside grace, an emergency proposal in a community of exactly three established members
+now publishes on the other two members' co-signatures. The declaration threshold and every
+other rule here are unchanged.
