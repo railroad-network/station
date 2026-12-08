@@ -46,8 +46,9 @@ written; the threat model, design overview, and docs site use the new one.
 
 Two internal AI-assisted security reviews are done: `docs/security/audit-2026-08.md`
 (Phase 0–1 surface, no High-severity findings) and `docs/security/audit-2026-10.md`
-(everything through Phase 2 at `791db58`: **5 High**, 20 Medium, 15 Low, 1 Info — fixes
-in progress; until they land, the High findings are open). The Phase 2 surface also has a
+(everything through Phase 2 at `791db58`: **5 High**, 20 Medium, 15 Low, 1 Info). All
+five High findings are fixed; fixes for the rest are in progress, and a finding with no
+dated fix Update in the report is still open. The Phase 2 surface also has a
 red-team checklist (`docs/security/phase-2-redteam.md`); the independent professional
 audit is still pending. **Do not use with real value.**
 

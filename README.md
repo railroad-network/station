@@ -7,8 +7,9 @@
 > Phases 0 and 1 landed before it. What remains before anyone should trust this
 > with real value: the 90-day community pilot, two human-gated hardware
 > sign-offs, and an independent professional security audit. The second
-> internal AI-assisted review (October 2026) found five High-severity issues
-> that are open until their fixes land (see [Audit status](#audit-status)).
+> internal AI-assisted review (October 2026) found five High-severity issues.
+> All five are fixed, and fixes for its Medium and Low findings are in progress
+> (see [Audit status](#audit-status)).
 > **Do not use with real value.**
 
 **Railroad Network** is a platform for self-organizing communities: a
@@ -243,8 +244,9 @@ Info. The Highs: a malformed unauthenticated pairing request halts the writer;
 one member's contract can make the charge sweep loop without bound; negative
 prices are accepted; the delay-tolerant door admits debits from keys that were
 never enrolled; and established standing can be manufactured in one settlement
-window. Six findings were reproduced by running a test. **Until each fix lands,
-those findings are open.** The full report, with a failure scenario per finding
+window. Six findings were reproduced by running a test. **All five High
+findings are fixed.** A finding with no dated fix update in the report is still
+open. The full report, with a failure scenario per finding
 and a remediation order, is
 [`docs/security/audit-2026-10.md`](docs/security/audit-2026-10.md); each
 finding gets a dated update there when its fix merges.
