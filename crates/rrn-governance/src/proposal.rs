@@ -255,7 +255,7 @@ impl Proposal {
 
     /// The content address of this proposal — the hash of its canonical bytes,
     /// which exclude `proposal_id` itself.
-    fn compute_id(&self) -> ProposalId {
+    pub(crate) fn compute_id(&self) -> ProposalId {
         ProposalId(Hash::of(&to_canonical_bytes(self.clone())))
     }
 
@@ -815,8 +815,6 @@ pub fn append_cosign(
     if cosign.cosigner == proposal.author {
         return Err(ProposalError::AuthorCannotCosign);
     }
-    // Judged at the admission instant this entry will carry, so a concluded
-    // proposal's inputs stay closed (replay trusts the log, ADR-0022 §2).
     let admitted_at = match log.tail()? {
         Some(t) => now.max(t.created_at),
         None => now,

@@ -200,10 +200,6 @@ mod tests {
         p
     }
 
-    /// Drop-in for the old `append_proposal(log, signed, db, at)`, admitting under
-    /// the effective charter so an amendment chains onto it. All test charters
-    /// here use default windows, so the attestation matches every proposal's
-    /// populated window.
     fn propose(
         log: &mut AppendLog,
         signed: crate::proposal::SignedProposal,
@@ -476,10 +472,9 @@ mod tests {
             .is_empty());
     }
 
-    // --- Outcomes judged under the charter of their time (ADR-0012 § 4) -------
-
     const DAY: i64 = 86_400;
     use VoteChoice::{No, Yes};
+    const SIXTY_PERCENT_YES: [VoteChoice; 5] = [Yes, Yes, Yes, No, No];
 
     fn genesis_body(founders: &[Keypair], governance_structure: GovernanceStructure) -> Charter {
         Charter {
@@ -489,7 +484,6 @@ mod tests {
         }
     }
 
-    /// Founder-signs and appends `body` as the genesis charter.
     fn publish(db: &Database, founders: &[Keypair], body: &Charter) {
         let params = CharterParams {
             version: body.version,
@@ -509,7 +503,6 @@ mod tests {
             .unwrap();
     }
 
-    /// The next charter in `prior`'s lineage, with `edit` applied.
     fn amend(prior: &Charter, edit: impl FnOnce(&mut Charter)) -> Charter {
         let mut next = prior.clone();
         next.version = prior.version + 1;
@@ -529,8 +522,6 @@ mod tests {
         with_window(p, governing, at)
     }
 
-    /// Co-signs `proposal` with `members[1..4]` and has `members[i]` cast
-    /// `choices[i]`, all at `at`.
     fn cosign_and_vote(
         db: &Database,
         members: &[Keypair],
@@ -547,8 +538,6 @@ mod tests {
         }
     }
 
-    /// Files `proposal` (author `members[0]`) through the guarded write path under
-    /// `governing`, then co-signs and votes it.
     fn file_at(
         db: &Database,
         members: &[Keypair],
@@ -595,9 +584,8 @@ mod tests {
         );
         publish(&db, &members, &v1);
 
-        // 3 yes / 2 no is 60%: short of v1's 75% bar.
         let statute = proposal_at(&members[0], "Quiet hours", ProposalKind::Statute, &v1, NOW);
-        file_at(&db, &members, &statute, &v1, NOW, &[Yes, Yes, Yes, No, No]);
+        file_at(&db, &members, &statute, &v1, NOW, &SIXTY_PERCENT_YES);
         let v2 = amend(&v1, |c| c.governance_structure.statute_approval_pct = 50);
         let amendment = proposal_at(
             &members[0],
@@ -621,7 +609,6 @@ mod tests {
             50
         );
 
-        // 60% clears the new 50% bar, but the statute was decided under 75%.
         let later = amendment.implementation_at + MONTH;
         assert!(
             !enact_due(&db, &station, later)
@@ -644,9 +631,8 @@ mod tests {
         let v1 = genesis_body(&members, GovernanceStructure::default());
         publish(&db, &members, &v1);
 
-        // 3 yes / 2 no is 60%: over v1's 50% bar.
         let statute = proposal_at(&members[0], "Quiet hours", ProposalKind::Statute, &v1, NOW);
-        file_at(&db, &members, &statute, &v1, NOW, &[Yes, Yes, Yes, No, No]);
+        file_at(&db, &members, &statute, &v1, NOW, &SIXTY_PERCENT_YES);
         let v2 = amend(&v1, |c| c.governance_structure.statute_approval_pct = 75);
         let amendment = proposal_at(
             &members[0],
@@ -697,7 +683,6 @@ mod tests {
         );
         file_at(&db, &members, &amendment, &v1, NOW, &[Yes; 5]);
 
-        // The statute opens under v1, and the amendment is enacted mid-window.
         let opened = amendment.implementation_at - 4 * DAY;
         let statute = proposal_at(
             &members[0],
@@ -706,14 +691,7 @@ mod tests {
             &v1,
             opened,
         );
-        file_at(
-            &db,
-            &members,
-            &statute,
-            &v1,
-            opened,
-            &[Yes, Yes, Yes, No, No],
-        );
+        file_at(&db, &members, &statute, &v1, opened, &SIXTY_PERCENT_YES);
         assert!(statute.voting_ends_at > amendment.implementation_at);
         assert_eq!(
             enact_due(&db, &station, amendment.implementation_at).unwrap(),
@@ -799,8 +777,6 @@ mod tests {
         let v1 = genesis_body(&members, GovernanceStructure::default());
         publish(&db, &members, &v1);
 
-        // Logged straight onto the log with a genuine station window, as a record
-        // that predates the admission check would be.
         let v2 = amend(&v1, |c| c.founders.truncate(4));
         let amendment = proposal_at(
             &members[0],
@@ -809,21 +785,7 @@ mod tests {
             &v1,
             NOW,
         );
-        {
-            let mut log = AppendLog::new(&db);
-            let entry = log
-                .append(SignedPayload::sign(amendment.clone(), &members[0]), NOW)
-                .unwrap();
-            let window = crate::window::build_window(
-                &station,
-                amendment.proposal_id,
-                &amendment.kind,
-                &v1,
-                entry.created_at,
-                None,
-            );
-            log.append(window, NOW).unwrap();
-        }
+        log_raw(&db, &members[0], &amendment, &v1, NOW);
         cosign_and_vote(&db, &members, &amendment, NOW, &[Yes; 5]);
         assert_eq!(
             tally_at(&db, &amendment, amendment.voting_ends_at + 1).outcome,
@@ -865,10 +827,8 @@ mod tests {
         );
     }
 
-    /// Builds a proposal without [`Proposal::new`]'s validation, the way a record
-    /// that predates a rule can sit on the log. The CBOR round trip derives its id.
     fn unvalidated(author: &Keypair, kind: ProposalKind, governing: &Charter, at: i64) -> Proposal {
-        let raw = Proposal {
+        let mut p = Proposal {
             proposal_id: ProposalId(rrn_crypto::hash::Hash::from_bytes([0; 32])),
             author: addr(author),
             title: "Amend the charter".into(),
@@ -878,15 +838,10 @@ mod tests {
             voting_ends_at: 0,
             implementation_at: 0,
         };
-        let p = rrn_crypto::serialize::from_canonical_bytes(
-            &rrn_crypto::serialize::to_canonical_bytes(raw),
-        )
-        .unwrap();
+        p.proposal_id = p.compute_id();
         with_window(p, governing, at)
     }
 
-    /// Appends `proposal` and a genuine station window for it, bypassing
-    /// [`append_proposal`]'s admission checks.
     fn log_raw(db: &Database, author: &Keypair, proposal: &Proposal, governing: &Charter, at: i64) {
         let mut log = AppendLog::new(db);
         let entry = log
@@ -1050,8 +1005,6 @@ mod tests {
         );
         assert!(enact_due(&db, &station, due + MONTH).unwrap().is_empty());
 
-        // A station-signed enactment of the other one, however it got there, does
-        // not fold either: it no longer chains onto the charter in force.
         AppendLog::new(&db)
             .append(
                 SignedPayload::sign(

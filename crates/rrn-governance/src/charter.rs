@@ -228,8 +228,7 @@ impl Charter {
     /// The rules every Charter must meet, a founder genesis or an amendment's
     /// replacement alike: a non-empty founding set without duplicates, version 1
     /// exactly when there is no `previous_hash`, and governance parameters inside
-    /// the bounds where the tally means something (ADR-0012 Clarification). The
-    /// parameters this does not bound are clamped where they are used.
+    /// the bounds where the tally means something (ADR-0012 Clarification).
     pub fn validate(&self) -> Result<(), CharterError> {
         if self.founders.is_empty() {
             return Err(CharterError::NoFounders);
@@ -1394,7 +1393,6 @@ mod tests {
             }
         }
 
-        // The parameters left unbounded are clamped where they are used.
         let mut c = base();
         c.governance_structure.implementation_delay_days = 0;
         c.governance_structure.emergency_window_secs = 0;

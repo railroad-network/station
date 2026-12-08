@@ -148,9 +148,6 @@ pub struct CharterEpoch {
 /// ([`check_amendment_chains`]) onto both that Charter and the latest epoch. So
 /// the first amendment enacted for a version wins, and a later one for the same
 /// version no longer chains.
-///
-/// The open position precedes the enactment, so the Charter an amendment answers
-/// to is always among the epochs already built: no call re-enters this function.
 pub fn charter_timeline(
     db: &Database,
     station: &PublicKey,
@@ -256,9 +253,6 @@ pub fn effective_charter_hash(
     Ok(effective_charter(db, station)?.map(|c| c.hash()))
 }
 
-/// The outcome a proposal concluded with under `governing`: its count the instant
-/// after its window closed. Ballots and the electorate are frozen by then, so the
-/// answer never changes with the instant it is asked at.
 pub(crate) fn concluded_outcome(
     db: &Database,
     records: &ProposalRecords,
@@ -274,10 +268,6 @@ pub(crate) fn concluded_outcome(
 
 /// Counts a proposal's ballots as of `now` against an explicit `governing`
 /// Charter, without resolving which Charter governs.
-///
-/// The counting core behind [`tally`]; kept separate so [`charter_timeline`] can
-/// judge an amendment against the Charter in force at its open without
-/// re-entering charter resolution.
 fn count_against(
     db: &Database,
     proposal: &Proposal,

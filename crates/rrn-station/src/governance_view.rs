@@ -213,7 +213,6 @@ pub fn charter_view(
     Ok(charter_view_of(&charter))
 }
 
-/// A Charter as a view.
 fn charter_view_of(charter: &Charter) -> CharterView {
     let gs = &charter.governance_structure;
     let ar = &charter.amendment_rules;
@@ -253,8 +252,6 @@ pub fn charter_changes(from: &Charter, to: &Charter) -> Vec<CharterChange> {
         .collect()
 }
 
-/// A Charter's compared fields in [`charter_changes`]'s order. Destructured
-/// field by field, so a new Charter field does not compile until it is listed.
 fn charter_fields(c: &Charter) -> [(&'static str, serde_json::Value); 19] {
     use serde_json::json;
     let Charter {
@@ -334,7 +331,9 @@ pub fn proposals_view(
     let timeline = charter_timeline(db, station)?;
     let mut rows = Vec::with_capacity(proposals.len());
     for proposal in proposals {
-        rows.push(summarize(db, &log, &proposal, now, &enacted, &timeline, station)?.0);
+        rows.push(summarize(
+            db, &log, &proposal, now, &enacted, &timeline, station,
+        )?);
     }
     Ok(rows)
 }
@@ -352,7 +351,7 @@ pub fn proposal_view(
         return Ok(None);
     };
     let timeline = charter_timeline(db, station)?;
-    let (summary, governing) = summarize(
+    let summary = summarize(
         db,
         &log,
         &proposal,
@@ -374,7 +373,7 @@ pub fn proposal_view(
     };
     if let ProposalKind::CharterAmendment { new_charter } = &proposal.kind {
         detail.new_charter = Some(charter_view_of(new_charter));
-        if let Some(amends) = governing {
+        if let Some(amends) = charter_in_force(&timeline, records.open_seq) {
             detail.amends_charter_hash = Some(amends.hash().to_string());
             detail.amendment_chains = Some(check_amendment_chains(new_charter, amends).is_ok());
             detail.charter_changes = charter_changes(amends, new_charter);
@@ -413,18 +412,15 @@ fn enacted_ids(
         .collect())
 }
 
-/// Builds a browse row for one proposal: its phase, co-signers, live tally,
-/// whether it has been enacted, and the Charter it answers to. Also returns that
-/// Charter, which the detail view compares an amendment against.
-fn summarize<'t>(
+fn summarize(
     db: &Database,
     log: &AppendLog,
     proposal: &Proposal,
     now: i64,
     enacted: &HashSet<ProposalId>,
-    timeline: &'t [CharterEpoch],
+    timeline: &[CharterEpoch],
     station: &PublicKey,
-) -> Result<(ProposalSummary, Option<&'t Charter>), GovernanceViewError> {
+) -> Result<ProposalSummary, GovernanceViewError> {
     let records = proposal_records(log, &proposal.proposal_id, db, station)?;
     let governing = charter_in_force(timeline, records.open_seq);
     // The publish bar clamps down during bootstrap grace (ADR-0015 § 3), so a
@@ -459,7 +455,7 @@ fn summarize<'t>(
         ProposalKind::CharterAmendment { new_charter } => Some(new_charter.hash().to_string()),
         _ => None,
     };
-    let summary = ProposalSummary {
+    Ok(ProposalSummary {
         proposal_id: proposal.proposal_id.to_string(),
         author: proposal.author.to_string(),
         title: proposal.title.clone(),
@@ -475,8 +471,7 @@ fn summarize<'t>(
         enacted,
         governing_charter_hash: governing.map(|c| c.hash().to_string()),
         new_charter_hash,
-    };
-    Ok((summary, governing))
+    })
 }
 
 fn tally_view(t: &VoteTally) -> TallyView {

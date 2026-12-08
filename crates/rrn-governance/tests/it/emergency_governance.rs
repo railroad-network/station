@@ -1673,11 +1673,7 @@ fn is_active_at_is_inclusive_at_the_activation_instant() {
 }
 
 /// A community-renaming amendment must not silently make emergencies
-/// un-declarable. An amendment may not change the community id, so admission
-/// refuses one; a copy logged straight onto the log passes its vote but never takes
-/// effect. `append_declaration` checks the declaration's community against the
-/// **genesis** charter (which `emergency_timeline` also anchors on), so a
-/// declaration naming the founding community is still accepted and activates.
+/// un-declarable.
 #[test]
 fn a_community_rename_amendment_does_not_break_emergency_declaration() {
     let (db, founders, st) = three_founder_community();
@@ -1743,8 +1739,6 @@ fn a_community_rename_amendment_does_not_break_emergency_declaration() {
         "a rename amendment never takes effect"
     );
 
-    // A declaration naming the *renamed* community is refused — the genesis
-    // community is the anchor.
     let bad = EmergencyDeclaration {
         community_id: "renamed".into(),
         author: addr(&founders[0]),

@@ -2001,7 +2001,6 @@ fn render_proposal_detail(v: &serde_json::Value) -> String {
     out
 }
 
-/// A JSON value as a person reads it: a string unquoted, null as a dash.
 fn plain_json(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),
