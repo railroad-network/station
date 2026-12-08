@@ -2922,11 +2922,10 @@ channel.
   hid real ballots or resurrected withdrawn ones would change a tally (see
   [Log fork / rollback](#log-fork--rollback)). The eligible-voter denominator is
   pinned at the proposal's open log position (ADR-0022 §5) so a concluded outcome
-  stays stable as the community grows, but the per-kind thresholds are read
-  from the *current* effective Charter at tally time rather than snapshotted at
-  proposal creation, so an amendment that lands mid-flight can shift the bar a
-  proposal is judged against (a known simplification; the amendment window
-  itself defaults to 30 days).
+  stays stable as the community grows, and the per-kind thresholds are read from
+  the charter in force at the proposal's open position, so a concluded outcome is
+  fixed; a later amendment can neither enact a failed proposal nor remove an
+  enacted one (ADR-0012 Clarification, 2026-12-08).
 
 #### Illegitimate Charter founding and amendment capture
 
@@ -2939,18 +2938,31 @@ channel.
   list does not help — and its `charter_hash` is the Blake3 of the body,
   independent of the signatures. Amendments do not get a second ratification path:
   a `CharterAmendment` proposal runs through the ordinary vote lifecycle at the
-  Charter thresholds (default 50% quorum / 75% approval), and `effective_charter`
-  folds an amendment into force only if it was actually enacted *and* re-derives
-  as Passed against the **prior** Charter, chaining `previous_hash` and
-  `version + 1`; strictly increasing versions make the fold terminate.
+  Charter thresholds (default 50% quorum / 75% approval). Every Charter, a
+  genesis or an amendment's replacement, must pass `Charter::validate`: quorum
+  percentages 1–100, approval percentages 50–100, deliberation windows of at
+  least a day, emergency percentages at most 100, a non-empty founder set without
+  duplicates, and version 1 exactly when there is no `previous_hash`. A
+  replacement must keep the founders and the community id and chain onto the
+  charter in force at its admission (`version + 1`, `previous_hash`); admission
+  refuses one that does not, the enactment write path will not record it, and
+  the charter timeline skips it. The timeline folds an amendment into force at
+  its station-signed enactment record only if it re-derives as Passed under the
+  charter in force at its own open position and chains onto both that charter
+  and the latest one. The proposal view and `rrn governance show` carry the
+  replacement charter, its hash, the charter it amends, whether it chains, and a
+  field-by-field change list, so a member sees what they are voting in.
 - *Residual risk (TOFU):* founding is **trust-on-first-use** — the first Charter
   that clears its own founder threshold defines who the founders are, with no
   prior authority to check it against. Whoever publishes the genesis Charter for a
   community effectively names its founders; this is by design (a community has no
   root of trust before its Charter) but means Charter legitimacy rests on
-  first-writer honesty plus out-of-band social agreement. Two competing enacted
-  amendments to the same version resolve first-found-wins; principled conflict
-  resolution is Phase 3.
+  first-writer honesty plus out-of-band social agreement. Of two competing
+  amendments to the same version, the first enacted (by log position) wins; the
+  other no longer chains and is never enacted. Principled conflict resolution is
+  Phase 3.
+- *Residual risk:* a founder re-root is still selected over the whole log, not by
+  position (the station refuses a second genesis).
 
 #### Founder key disclosure at multi-founder genesis
 
