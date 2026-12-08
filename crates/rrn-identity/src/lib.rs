@@ -35,6 +35,7 @@ pub mod attestation;
 pub mod envelope;
 pub mod human_code;
 pub mod pairing;
+mod private_file;
 pub mod recovery;
 pub mod sealed;
 pub mod vouch;

@@ -2,8 +2,10 @@
 //!
 //! [`Database`] wraps a single [`rusqlite::Connection`] configured for our
 //! access pattern: WAL journaling (concurrent readers alongside one writer,
-//! crash-safe) and enforced foreign keys (off by default in SQLite — it must be
-//! turned on for every connection).
+//! crash-safe), enforced foreign keys (off by default in SQLite — it must be
+//! turned on for every connection), and temporary tables and indices kept in
+//! memory, so sorts and `VACUUM` never spill plaintext into a temp file outside
+//! the data directory.
 //!
 //! Every operation is traced at `trace` level so a full session can be replayed
 //! from logs when debugging.
@@ -43,10 +45,14 @@ impl Database {
 
     /// Applies the standard PRAGMA configuration to a freshly opened connection.
     fn from_conn(conn: Connection) -> Result<Self> {
-        tracing::trace!("configuring connection: journal_mode=WAL, foreign_keys=ON");
-        // `foreign_keys` is a connection-level setting and is OFF by default in
-        // SQLite — it must be set on every connection, not just at create time.
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+        tracing::trace!(
+            "configuring connection: journal_mode=WAL, foreign_keys=ON, temp_store=MEMORY"
+        );
+        // `foreign_keys` and `temp_store` are connection-level settings — they
+        // must be set on every connection, not just at create time.
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;",
+        )?;
         Ok(Self { conn })
     }
 
@@ -75,6 +81,14 @@ impl Database {
             .query_row("PRAGMA foreign_keys", [], |row| row.get::<_, bool>(0))?;
         Ok(on)
     }
+
+    /// Returns the connection's `temp_store` setting (`2` is `MEMORY`).
+    pub fn temp_store(&self) -> Result<i64> {
+        let mode = self
+            .conn
+            .query_row("PRAGMA temp_store", [], |row| row.get::<_, i64>(0))?;
+        Ok(mode)
+    }
 }
 
 /// Writes a consistent snapshot of the database at `src` to a fresh file at
@@ -96,8 +110,10 @@ pub fn snapshot_to(src: &Path, dest: &Path) -> Result<()> {
     );
     // A plain connection, not `Database::open`: opening through `from_conn`
     // would re-assert `journal_mode = WAL`, a write against a file another
-    // process may hold. All we need here is to read and copy.
+    // process may hold. All we need here is to read and copy, with `VACUUM`'s
+    // scratch space kept in memory like every other connection's.
     let conn = Connection::open(src)?;
+    conn.execute_batch("PRAGMA temp_store = MEMORY;")?;
     conn.execute("VACUUM INTO ?1", [dest.to_string_lossy().as_ref()])?;
     Ok(())
 }
@@ -129,6 +145,16 @@ mod tests {
         assert!(db.foreign_keys().unwrap());
         drop(db);
         // WAL leaves -wal/-shm sidecar files; clean the whole dir.
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn temp_store_is_memory() {
+        let dir = std::env::temp_dir().join(format!("rrn-storage-temp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("test.db")).unwrap();
+        assert_eq!(db.temp_store().unwrap(), 2, "temp_store must be MEMORY");
+        drop(db);
         std::fs::remove_dir_all(&dir).ok();
     }
 

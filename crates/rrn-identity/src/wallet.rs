@@ -286,16 +286,12 @@ impl WalletContents {
 
     /// Encrypts and writes the wallet to `path`, atomically.
     ///
-    /// Writes to a sibling `*.tmp` file, fsyncs it, sets `0o600` permissions,
-    /// then renames it over `path` — `rename` is atomic within a filesystem, so
-    /// a crash mid-write never leaves a half-written wallet at `path`.
+    /// Writes a sibling `*.tmp` file created `0o600`, fsyncs it, then renames
+    /// it over `path`: the file is never readable by another user, and a crash
+    /// mid-write never leaves a half-written wallet at `path`.
     pub fn save_to_file(&self, path: &Path, passphrase: &str) -> Result<()> {
         let encrypted = EncryptedWallet::encrypt(self, passphrase)?;
-        let bytes = to_canonical_bytes(encrypted);
-
-        let tmp = tmp_path(path);
-        write_private(&tmp, &bytes)?;
-        std::fs::rename(&tmp, path)?;
+        crate::private_file::write_private_atomic(path, &to_canonical_bytes(encrypted))?;
         Ok(())
     }
 
@@ -409,28 +405,6 @@ impl Drop for WalletContents {
 
 impl ZeroizeOnDrop for WalletContents {}
 
-/// `path` with a `.tmp` suffix appended, for atomic write-then-rename.
-fn tmp_path(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(".tmp");
-    PathBuf::from(s)
-}
-
-/// Writes `bytes` to `path`, fsyncs, and restricts permissions to owner
-/// read/write (`0o600`) on Unix.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write as _;
-    let mut file = std::fs::File::create(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
-}
-
 fn now_secs() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -525,6 +499,24 @@ mod tests {
         sample_contents().save_to_file(&path, PASS).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "mode was {:o}", mode & 0o777);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_world_readable_temp_file_is_replaced_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id.rrnwallet");
+        let stale = dir.path().join("id.rrnwallet.tmp");
+        std::fs::write(&stale, b"junk from an interrupted save").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        sample_contents().save_to_file(&path, PASS).unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode was {mode:o}");
+        assert!(!stale.exists(), "no .tmp may remain after a save");
+        WalletContents::load_from_file(&path, PASS).unwrap();
     }
 
     #[test]
