@@ -467,4 +467,372 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+
+    // --- Outcomes judged under the charter of their time (ADR-0012 § 4) -------
+
+    const DAY: i64 = 86_400;
+    use VoteChoice::{No, Yes};
+
+    fn genesis_body(founders: &[Keypair], governance_structure: GovernanceStructure) -> Charter {
+        Charter {
+            governance_structure,
+            founders: founders.iter().map(addr).collect(),
+            ..charter_body(1, None)
+        }
+    }
+
+    /// Founder-signs and appends `body` as the genesis charter.
+    fn publish(db: &Database, founders: &[Keypair], body: &Charter) {
+        let params = CharterParams {
+            version: body.version,
+            community_id: body.community_id.clone(),
+            founding_principles: body.founding_principles.clone(),
+            rights_floor: body.rights_floor.clone(),
+            governance_structure: body.governance_structure.clone(),
+            amendment_rules: body.amendment_rules.clone(),
+            founders: body.founders.clone(),
+            created_at: body.created_at,
+            previous_hash: body.previous_hash,
+        };
+        let signed = create_charter(params, founders).unwrap();
+        assert_eq!(signed.charter_hash(), body.hash());
+        AppendLog::new(db)
+            .append(SignedPayload::sign(signed, &founders[0]), 0)
+            .unwrap();
+    }
+
+    /// The next charter in `prior`'s lineage, with `edit` applied.
+    fn amend(prior: &Charter, edit: impl FnOnce(&mut Charter)) -> Charter {
+        let mut next = prior.clone();
+        next.version = prior.version + 1;
+        next.previous_hash = Some(prior.hash());
+        edit(&mut next);
+        next
+    }
+
+    fn proposal_at(
+        author: &Keypair,
+        title: &str,
+        kind: ProposalKind,
+        governing: &Charter,
+        at: i64,
+    ) -> Proposal {
+        let p = Proposal::new(addr(author), title.into(), "Details.".into(), kind, at).unwrap();
+        with_window(p, governing, at)
+    }
+
+    /// Co-signs `proposal` with `members[1..4]` and has `members[i]` cast
+    /// `choices[i]`, all at `at`.
+    fn cosign_and_vote(
+        db: &Database,
+        members: &[Keypair],
+        proposal: &Proposal,
+        at: i64,
+        choices: &[VoteChoice],
+    ) {
+        let mut log = AppendLog::new(db);
+        for c in &members[1..4] {
+            append_cosign(&mut log, cosign(c, proposal, at), db, at).unwrap();
+        }
+        for (m, choice) in members.iter().zip(choices) {
+            append_vote(&mut log, vote(m, proposal, *choice, at), db, at).unwrap();
+        }
+    }
+
+    /// Files `proposal` (author `members[0]`) through the guarded write path under
+    /// `governing`, then co-signs and votes it.
+    fn file_at(
+        db: &Database,
+        members: &[Keypair],
+        proposal: &Proposal,
+        governing: &Charter,
+        at: i64,
+        choices: &[VoteChoice],
+    ) {
+        append_proposal(
+            &mut AppendLog::new(db),
+            SignedPayload::sign(proposal.clone(), &members[0]),
+            db,
+            &test_station(),
+            governing,
+            at,
+        )
+        .unwrap();
+        cosign_and_vote(db, members, proposal, at, choices);
+    }
+
+    fn tally_at(db: &Database, proposal: &Proposal, now: i64) -> crate::tally::VoteTally {
+        crate::tally::tally(db, &proposal.proposal_id, now, &test_station().public_key()).unwrap()
+    }
+
+    fn enacted_ids(db: &Database, now: i64) -> Vec<ProposalId> {
+        enacted_statutes(db, now)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.proposal.proposal_id)
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_statute_is_not_enacted_after_the_bar_is_lowered() {
+        let db = fresh_db();
+        let station = test_station();
+        let members = establish_members(&db, &station, 5, NOW);
+        let v1 = genesis_body(
+            &members,
+            GovernanceStructure {
+                statute_approval_pct: 75,
+                ..GovernanceStructure::default()
+            },
+        );
+        publish(&db, &members, &v1);
+
+        // 3 yes / 2 no is 60%: short of v1's 75% bar.
+        let statute = proposal_at(&members[0], "Quiet hours", ProposalKind::Statute, &v1, NOW);
+        file_at(&db, &members, &statute, &v1, NOW, &[Yes, Yes, Yes, No, No]);
+        let v2 = amend(&v1, |c| c.governance_structure.statute_approval_pct = 50);
+        let amendment = proposal_at(
+            &members[0],
+            "Lower the statute bar",
+            ProposalKind::CharterAmendment { new_charter: v2 },
+            &v1,
+            NOW,
+        );
+        file_at(&db, &members, &amendment, &v1, NOW, &[Yes; 5]);
+
+        assert_eq!(
+            enact_due(&db, &station, amendment.implementation_at).unwrap(),
+            vec![amendment.proposal_id]
+        );
+        assert_eq!(
+            effective_charter(&db)
+                .unwrap()
+                .unwrap()
+                .governance_structure
+                .statute_approval_pct,
+            50
+        );
+
+        // 60% clears the new 50% bar, but the statute was decided under 75%.
+        let later = amendment.implementation_at + MONTH;
+        assert!(
+            !enact_due(&db, &station, later)
+                .unwrap()
+                .contains(&statute.proposal_id),
+            "a lowered bar must not enact a statute that already failed"
+        );
+        assert!(!enacted_ids(&db, later).contains(&statute.proposal_id));
+        assert_eq!(
+            tally_at(&db, &statute, later).outcome,
+            Some(ProposalOutcome::Failed)
+        );
+    }
+
+    #[test]
+    fn raising_the_bar_does_not_remove_an_enacted_statute() {
+        let db = fresh_db();
+        let station = test_station();
+        let members = establish_members(&db, &station, 5, NOW);
+        let v1 = genesis_body(&members, GovernanceStructure::default());
+        publish(&db, &members, &v1);
+
+        // 3 yes / 2 no is 60%: over v1's 50% bar.
+        let statute = proposal_at(&members[0], "Quiet hours", ProposalKind::Statute, &v1, NOW);
+        file_at(&db, &members, &statute, &v1, NOW, &[Yes, Yes, Yes, No, No]);
+        let v2 = amend(&v1, |c| c.governance_structure.statute_approval_pct = 75);
+        let amendment = proposal_at(
+            &members[0],
+            "Raise the statute bar",
+            ProposalKind::CharterAmendment { new_charter: v2 },
+            &v1,
+            NOW,
+        );
+        file_at(&db, &members, &amendment, &v1, NOW, &[Yes; 5]);
+
+        assert_eq!(
+            enact_due(&db, &station, statute.implementation_at).unwrap(),
+            vec![statute.proposal_id]
+        );
+        assert_eq!(
+            enact_due(&db, &station, amendment.implementation_at).unwrap(),
+            vec![amendment.proposal_id]
+        );
+        assert_eq!(
+            effective_charter(&db)
+                .unwrap()
+                .unwrap()
+                .governance_structure
+                .statute_approval_pct,
+            75
+        );
+        assert!(
+            enacted_ids(&db, amendment.implementation_at + MONTH).contains(&statute.proposal_id),
+            "a raised bar must not remove a statute enacted under the old one"
+        );
+    }
+
+    #[test]
+    fn a_statute_open_across_an_amendment_is_judged_under_the_charter_at_its_open() {
+        let db = fresh_db();
+        let station = test_station();
+        let members = establish_members(&db, &station, 5, NOW);
+        let v1 = genesis_body(&members, GovernanceStructure::default());
+        publish(&db, &members, &v1);
+
+        let v2 = amend(&v1, |c| c.governance_structure.statute_approval_pct = 75);
+        let amendment = proposal_at(
+            &members[0],
+            "Raise the statute bar",
+            ProposalKind::CharterAmendment { new_charter: v2 },
+            &v1,
+            NOW,
+        );
+        file_at(&db, &members, &amendment, &v1, NOW, &[Yes; 5]);
+
+        // The statute opens under v1, and the amendment is enacted mid-window.
+        let opened = amendment.implementation_at - 4 * DAY;
+        let statute = proposal_at(
+            &members[0],
+            "Quiet hours",
+            ProposalKind::Statute,
+            &v1,
+            opened,
+        );
+        file_at(
+            &db,
+            &members,
+            &statute,
+            &v1,
+            opened,
+            &[Yes, Yes, Yes, No, No],
+        );
+        assert!(statute.voting_ends_at > amendment.implementation_at);
+        assert_eq!(
+            enact_due(&db, &station, amendment.implementation_at).unwrap(),
+            vec![amendment.proposal_id]
+        );
+
+        assert_eq!(
+            tally_at(&db, &statute, statute.voting_ends_at + 1).outcome,
+            Some(ProposalOutcome::Passed),
+            "60% clears the 50% bar in force when the statute opened"
+        );
+    }
+
+    #[test]
+    fn an_amendment_under_a_zero_delay_charter_takes_effect() {
+        let db = fresh_db();
+        let station = test_station();
+        let members = establish_members(&db, &station, 5, NOW);
+        let v1 = genesis_body(&members, GovernanceStructure::default());
+        publish(&db, &members, &v1);
+
+        let v2 = amend(&v1, |c| {
+            c.governance_structure.implementation_delay_days = 0
+        });
+        let to_v2 = proposal_at(
+            &members[0],
+            "No implementation delay",
+            ProposalKind::CharterAmendment {
+                new_charter: v2.clone(),
+            },
+            &v1,
+            NOW,
+        );
+        file_at(&db, &members, &to_v2, &v1, NOW, &[Yes; 5]);
+        assert_eq!(
+            enact_due(&db, &station, to_v2.implementation_at).unwrap(),
+            vec![to_v2.proposal_id]
+        );
+        assert_eq!(effective_charter(&db).unwrap().unwrap(), v2);
+
+        let v3 = amend(&v2, |c| c.rights_floor = vec!["exit".into()]);
+        let opened = to_v2.implementation_at + DAY;
+        let to_v3 = proposal_at(
+            &members[0],
+            "Guarantee exit",
+            ProposalKind::CharterAmendment {
+                new_charter: v3.clone(),
+            },
+            &v2,
+            opened,
+        );
+        assert_eq!(to_v3.implementation_at, to_v3.voting_ends_at);
+        file_at(&db, &members, &to_v3, &v2, opened, &[Yes; 5]);
+        assert_eq!(
+            enact_due(&db, &station, to_v3.voting_ends_at + 1).unwrap(),
+            vec![to_v3.proposal_id]
+        );
+
+        assert_eq!(
+            effective_charter(&db).unwrap().unwrap(),
+            v3,
+            "an amendment enacted under a zero-delay charter takes effect"
+        );
+    }
+
+    #[test]
+    fn an_amendment_that_changes_the_founders_never_takes_effect() {
+        let db = fresh_db();
+        let station = test_station();
+        let members = establish_members(&db, &station, 5, NOW);
+        let v1 = genesis_body(&members, GovernanceStructure::default());
+        publish(&db, &members, &v1);
+
+        // Logged straight onto the log with a genuine station window, as a record
+        // that predates the admission check would be.
+        let v2 = amend(&v1, |c| c.founders.truncate(4));
+        let amendment = proposal_at(
+            &members[0],
+            "Drop a founder",
+            ProposalKind::CharterAmendment { new_charter: v2 },
+            &v1,
+            NOW,
+        );
+        {
+            let mut log = AppendLog::new(&db);
+            let entry = log
+                .append(SignedPayload::sign(amendment.clone(), &members[0]), NOW)
+                .unwrap();
+            let window = crate::window::build_window(
+                &station,
+                amendment.proposal_id,
+                &amendment.kind,
+                &v1,
+                entry.created_at,
+                None,
+            );
+            log.append(window, NOW).unwrap();
+        }
+        cosign_and_vote(&db, &members, &amendment, NOW, &[Yes; 5]);
+        assert_eq!(
+            tally_at(&db, &amendment, amendment.voting_ends_at + 1).outcome,
+            Some(ProposalOutcome::Passed)
+        );
+
+        assert!(
+            enact_due(&db, &station, amendment.implementation_at)
+                .unwrap()
+                .is_empty(),
+            "an amendment that changes the founders is never enacted"
+        );
+
+        AppendLog::new(&db)
+            .append(
+                SignedPayload::sign(
+                    crate::statute::ProposalImplemented {
+                        proposal_id: amendment.proposal_id,
+                        implemented_at: amendment.implementation_at,
+                    },
+                    &station,
+                ),
+                amendment.implementation_at,
+            )
+            .unwrap();
+        assert_eq!(
+            effective_charter(&db).unwrap().unwrap(),
+            v1,
+            "a station-signed enactment of it does not move the charter either"
+        );
+    }
 }
