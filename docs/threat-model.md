@@ -2877,9 +2877,16 @@ channel.
   *distinct established* members other than the author co-sign it (`append_cosign`
   + `proposal_records`). A motion nobody else with standing will endorse never
   opens for voting, so the flood a lone attacker can create is un-cosigned noise
-  that `phase` leaves in Deliberation. During bootstrap grace the threshold is
-  clamped to `min(3, electorate − 1)` (`effective_cosign_threshold`), so a
-  one-member electorate publishes with no co-signers — the ADR-0015 grace cost.
+  that `phase` leaves in Deliberation. At every electorate size the threshold is
+  clamped to `min(3, electorate − 1)` (`effective_cosign_threshold`, ADR-0039),
+  read at the proposal's open log position. During grace a one-member electorate
+  publishes with no co-signers, the ADR-0015 grace cost. Outside grace a
+  community of exactly three established members publishes on the other two
+  members' co-signatures; with four or more the bar is three. The threshold is
+  derived, not stored, so a proposal that opened at exactly three established
+  members with two co-signatures reads as published once a station runs this
+  rule. Until both are upgraded, a writer and a replica disagree about such a
+  proposal.
   An author may hold at most `MAX_OPEN_PROPOSALS_PER_AUTHOR` (5) open proposals at
   once: `append_proposal` counts the author's proposals whose station-attested
   window has not closed at the admission instant, every kind included, and refuses
@@ -4885,7 +4892,8 @@ entry citing its ADR or the section that owns it.
 - **Governance has a thin spam bound, no ballot secrecy, and a capturable bootstrap
   electorate.** A standing member may hold at most five open proposals, but a
   colluding group of established members can hold five each; the
-  cosign threshold is a fixed constant (clamped *down* during grace); ballots
+  cosign threshold is a fixed constant, clamped *down* to the electorate at
+  every size (ADR-0039) and not Charter-tunable; ballots
   carry the voter's address in clear; a one- or two-member electorate trivially
   passes statutes (ADR-0012, ADR-0015); an enacted statute is only *recorded*
   as in force. See [`rrn-governance`](#rrn-governance).
