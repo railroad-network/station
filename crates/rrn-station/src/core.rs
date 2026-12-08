@@ -15476,6 +15476,131 @@ mod tests {
         assert_eq!(detail["body"], "No power tools after 9pm.");
     }
 
+    #[test]
+    fn a_charter_amendment_detail_shows_the_replacement_and_its_changes() {
+        let mut core = established_core();
+        let members = rrn_reputation::testutil::establish_members(
+            &core.db,
+            &core.station_keypair(),
+            4,
+            TEN_MONTHS,
+        );
+        call(
+            &mut core,
+            "governance_init_charter",
+            serde_json::json!({ "community_id": "commons" }),
+        );
+        let v1 = effective_charter(&core.db, core.wallet.address.public_key())
+            .unwrap()
+            .unwrap();
+        let mut v2 = v1.clone();
+        v2.version = 2;
+        v2.previous_hash = Some(v1.hash());
+        v2.governance_structure.statute_approval_pct = 60;
+        v2.governance_structure.deliberation_window_days = 10;
+
+        let submit = |core: &mut Core, kind: ProposalKind, title: &str| {
+            let proposal = Proposal::new(
+                gaddr(&members[0]),
+                title.into(),
+                "Details.".into(),
+                kind,
+                TEN_MONTHS,
+            )
+            .unwrap();
+            let env = envelope(
+                &members[0],
+                "governance_submit_proposal",
+                serde_json::json!({ "signed_proposal": record_hex(proposal.clone(), &members[0]) }),
+            );
+            core.route_channel_method(&env).unwrap();
+            proposal.proposal_id.to_string()
+        };
+        let amendment = submit(
+            &mut core,
+            ProposalKind::CharterAmendment {
+                new_charter: v2.clone(),
+            },
+            "Raise the statute bar",
+        );
+        let statute = submit(&mut core, ProposalKind::Statute, "Quiet hours");
+
+        let detail = call(
+            &mut core,
+            "governance_proposal",
+            serde_json::json!({ "proposal_id": amendment }),
+        );
+        assert_eq!(detail["kind"], "charter_amendment");
+        assert_eq!(detail["new_charter"]["version"], 2);
+        assert_eq!(detail["new_charter"]["statute_approval_pct"], 60);
+        assert_eq!(detail["new_charter_hash"], v2.hash().to_string());
+        assert_eq!(detail["new_charter"]["charter_hash"], v2.hash().to_string());
+        assert_eq!(detail["amends_charter_hash"], v1.hash().to_string());
+        assert_eq!(detail["governing_charter_hash"], v1.hash().to_string());
+        assert_eq!(detail["amendment_chains"], true);
+        assert_eq!(
+            detail["charter_changes"],
+            serde_json::json!([
+                { "field": "version", "from": 1, "to": 2 },
+                { "field": "statute_approval_pct", "from": 50, "to": 60 },
+                { "field": "deliberation_window_days", "from": 7, "to": 10 },
+                { "field": "previous_hash", "from": null, "to": v1.hash().to_string() },
+            ])
+        );
+
+        let listed = call(&mut core, "governance_proposals", serde_json::json!({}));
+        let rows = listed["proposals"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["governing_charter_hash"], v1.hash().to_string());
+        }
+        let statute_row = rows.iter().find(|r| r["proposal_id"] == statute).unwrap();
+        let keys: std::collections::BTreeSet<&str> = statute_row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "proposal_id",
+                "author",
+                "title",
+                "kind",
+                "created_at",
+                "voting_ends_at",
+                "implementation_at",
+                "phase",
+                "published",
+                "cosigner_count",
+                "tally",
+                "enacted",
+                "governing_charter_hash",
+            ]
+            .into_iter()
+            .collect(),
+            "a statute row gains only the governing charter hash"
+        );
+        let statute_detail = call(
+            &mut core,
+            "governance_proposal",
+            serde_json::json!({ "proposal_id": statute }),
+        );
+        for absent in [
+            "new_charter",
+            "new_charter_hash",
+            "amends_charter_hash",
+            "amendment_chains",
+            "charter_changes",
+        ] {
+            assert!(
+                statute_detail.get(absent).is_none(),
+                "{absent} on a statute"
+            );
+        }
+    }
+
     // --- station-originated DTN push (ADR-0013, ADR-0020) -----------------
 
     /// The record-list hash (push id) of a bundle of entries — what receipt
