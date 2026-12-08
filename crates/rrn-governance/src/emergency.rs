@@ -1860,6 +1860,39 @@ fn cosign_already_present(
     Ok(false)
 }
 
+/// Whether the distinct eligible signatures toward `decl` among records at seq
+/// `<= upto_seq` reach the declaration bar, with eligibility and the electorate
+/// size both judged at `pin` `(time, seq)` — one candidate position's own pin
+/// (ADR-0027 D1).
+#[allow(clippy::too_many_arguments)]
+fn crosses_at_pin(
+    log: &AppendLog,
+    db: &Database,
+    founders: &[Address],
+    decl: &EmergencyDeclaration,
+    decl_hash: &Hash,
+    decl_seq: u64,
+    (pin_time, pin_seq): (i64, u64),
+    upto_seq: u64,
+    declaration_pct: u8,
+    station: &PublicKey,
+) -> Result<bool, EmergencyError> {
+    let n = grace_electorate_asof(db, founders, pin_time, pin_seq, station)?.len();
+    let sigs = eligible_signatures(
+        log,
+        db,
+        founders,
+        decl_hash,
+        &decl.author,
+        decl_seq,
+        pin_time,
+        pin_seq,
+        upto_seq,
+        station,
+    )?;
+    Ok(crossing_seq(&sigs, declaration_threshold(n, declaration_pct)).is_some())
+}
+
 /// Evaluates the just-appended crossing record (visible uncommitted in `batch`'s
 /// open transaction) and, if it is the declaration's **first threshold crossing**,
 /// writes the station marker into the **same** batch (ADR-0027 D1/D1b):
@@ -1872,11 +1905,18 @@ fn cosign_already_present(
 /// `crossing_record_seq` is the seq of the record this front-door call just
 /// appended and is deciding on — the declaration (its author's signature) for
 /// [`append_declaration`], or the co-signature for [`append_cosign`]. The marker is
-/// written **only** when the threshold-th distinct signature sits at that seq, i.e.
-/// this record *is* the first crossing. If the count already reached the threshold
-/// at an earlier position that carries no marker — a crossing record that reached
-/// the log by gossip [`append_raw`](rrn_storage::log::AppendLog::append_raw) rather
-/// than through this front door — the crossing is **markerless** and ADR-0027 D1b
+/// written **only** when this record *is* the first crossing: the signatures up to
+/// it reach the bar at its own pin, and no earlier candidate (the declaration and
+/// each earlier self-signed co-signature toward it, in log order) reached the bar
+/// at *its* own pin `(created_at, seq + 1)`. Judging each position at its own pin
+/// is what lets a declaration whose electorate shrank while it gathered activate
+/// on the next co-signature that reaches the lowered bar; on the writer
+/// `created_at` is the station's own clamped admission clock (ADR-0027 D2), so the
+/// earlier verdicts are exactly the ones the front door reached then. If an
+/// earlier candidate did cross and carries no marker — a crossing record that
+/// reached the log by gossip
+/// [`append_raw`](rrn_storage::log::AppendLog::append_raw) rather than through this
+/// front door — the crossing is **markerless** and ADR-0027 D1b
 /// makes it *not activatable*: fail closed here, the same way replay does, so a
 /// bypassed crossing can never be revived by a later front-door co-signature. (The
 /// broader "gossip ingest bypasses every front-door gate" surface — eligibility,
@@ -1920,30 +1960,50 @@ fn try_activate(
     let tail_seq = act_seq - 1;
     let (declaration_pct, max_renewals) = emergency_params(db)?;
 
-    let n = grace_electorate_asof(db, &founders, act_time, act_seq, &station.public_key())?.len();
-    let threshold = declaration_threshold(n, declaration_pct);
-    let sigs = eligible_signatures(
+    // ADR-0027 D1: this record is the first crossing iff it reaches the bar at its
+    // own pin and no earlier candidate reached the bar at *its* own pin. An
+    // earlier crossing carries no marker here (a marked one returned above), so it
+    // is markerless and D1b fails closed.
+    if !crosses_at_pin(
         &log,
         db,
         &founders,
+        &decl,
         decl_hash,
-        &decl.author,
         decl_seq,
-        act_time,
-        act_seq,
+        (act_time, act_seq),
         tail_seq,
-        &station.public_key(),
-    )?;
-    match crossing_seq(&sigs, threshold) {
-        // This front-door record *is* the first crossing — write its marker.
-        Some(cross) if cross == crossing_record_seq => {}
-        // The threshold was already reached at an earlier position that carries no
-        // marker (a crossing record admitted by gossip `append_raw`, bypassing this
-        // front door). ADR-0027 D1b: a markerless crossing is not activatable — fail
-        // closed, so no later front-door co-signature can revive it.
-        Some(_) => return Ok(()),
-        // Not the crossing yet.
-        None => return Ok(()),
+        declaration_pct,
+        &station_pk,
+    )? {
+        return Ok(());
+    }
+    for entry in log.iter_from(decl_seq) {
+        let entry = entry?;
+        if entry.seq >= crossing_record_seq {
+            break;
+        }
+        let candidate = entry.seq == decl_seq
+            || from_canonical_bytes::<EmergencyCosign>(&entry.payload.bytes).is_ok_and(|c| {
+                c.declaration_hash == *decl_hash
+                    && Address::from_public_key(entry.payload.signer) == c.signer
+            });
+        if candidate
+            && crosses_at_pin(
+                &log,
+                db,
+                &founders,
+                &decl,
+                decl_hash,
+                decl_seq,
+                (entry.created_at, entry.seq + 1),
+                entry.seq,
+                declaration_pct,
+                &station_pk,
+            )?
+        {
+            return Ok(());
+        }
     }
 
     // ADR-0027 D2: fail closed on the TTL against the declaration's signed
