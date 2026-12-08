@@ -84,6 +84,7 @@ scheme (ADR-0017 renumbered: Phase 2 is now single-community resilience).
 | [0036](0036-predictive-matching-v0.md) | Predictive matching, version 0 | Accepted |
 | [0037](0037-localization-codes-on-the-wire-readers-translate.md) | Localization: the wire carries codes, readers translate | Accepted |
 | [0038](0038-enrollment-and-standing-accrual.md) | Enrollment: who may go into debt and whose activity earns standing | Accepted |
+| [0039](0039-cosign-threshold-clamps-at-every-electorate-size.md) | The co-sign threshold clamps to the electorate at every size | Accepted |
 
 See also [`docs/threat-model.md`](../threat-model.md) for the project's living
 threat model, which references decisions recorded here, and the docs site's

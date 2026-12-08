@@ -232,16 +232,12 @@ composite ≥ 2.0, and not the station identity (§12). "Adds no sybil surface"
 stays true of seating founders, but grace *ending* was manipulable until
 ADR-0038. The predicate and threshold are unchanged.
 
-## Clarifications
+## Amended by ADR-0039 (Accepted, 2026-12-08)
 
-*Clarifications record a narrower reading of the decision above; they do not
-change it. Status stays Accepted.*
-
-**2026-12-08 — the co-sign clamp applies outside grace.** *Proposed — awaiting
-ratification.* §3 clamps the co-sign threshold to `min(threshold, |electorate| − 1)`
-during grace so no community is deadlocked by a bar it cannot clear. The same
-deadlock exists at exactly three established members just outside grace: the
-author cannot co-sign and only two others exist, while the founders have just
-left the electorate. The clamp therefore applies at every electorate size. At
-three established members a proposal publishes with the other two; at four or
-more the configured threshold applies unchanged.
+[ADR-0039](0039-cosign-threshold-clamps-at-every-electorate-size.md) replaces the
+last sentence of §3's co-signing bullet. The co-sign threshold clamps to
+`min(threshold, |electorate| − 1)` at every electorate size, not only during
+grace, so a community of exactly three established members publishes a proposal
+on the other two members' co-signatures. With four or more the configured
+threshold applies, as before. The grace predicate, the grace threshold and the
+electorate are unchanged.
