@@ -2635,7 +2635,9 @@ impl Core {
     }
 
     /// Appends a station-signed [`StockConsumed`] for a settled payment that is a
-    /// purchase the provider agreed to, and refreshes the listing in browse.
+    /// purchase the provider agreed to, and refreshes the listing in browse. The
+    /// settlement sweep reaches it, and so does a dispute that settles its
+    /// transaction (see [`Core::attest_settled_sale`]).
     ///
     /// The station signs this under its ADR-0005 authority, so it attests only
     /// what the provider consented to (ADR-0010 "Linking transactions to
@@ -2646,11 +2648,12 @@ impl Core {
     /// payment request, a price nobody agreed — consumes nothing. Only a listing
     /// still on offer that *tracks* stock is decremented at all.
     ///
-    /// `snapshot` is the sweep's pre-settle ledger view, which holds every
-    /// payment an earlier attestation names. The listing's attestations are
-    /// re-read on every call, so two payments settling in one sweep against one
-    /// agreement consume one unit. Declining to attest is not an error: the
-    /// settlement it follows already stands.
+    /// `snapshot` is a ledger view that holds this payment and every payment an
+    /// earlier attestation names: the sweep's pre-settle view, or the view after a
+    /// dispute settled. The listing's attestations are re-read on every call, so
+    /// two payments settling in one sweep against one agreement consume one unit.
+    /// Declining to attest is not an error: the settlement it follows already
+    /// stands.
     fn attest_sale(
         &mut self,
         claim: &SaleClaim,
@@ -2741,6 +2744,24 @@ impl Core {
         ) {
             Ok(_) => self.reindex_listing(&claim.listing_id),
             Err(e) => tracing::warn!(error = %e, "could not attest a sale"),
+        }
+    }
+
+    /// The snapshot is derived after the dispute settled the transaction, so it
+    /// holds the payment and every earlier attested one (ADR-0014 §5, §6).
+    fn attest_settled_sale(&mut self, tx_id: TransactionId, now: i64) {
+        let snapshot = match LedgerSnapshot::derive(
+            &AppendLog::new(&self.db),
+            &self.station_pubkey(),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, tx = ?tx_id, "could not read the log to attest a disputed sale");
+                return;
+            }
+        };
+        if let Some(claim) = snapshot.get(&tx_id).and_then(sale_claim) {
+            self.attest_sale(&claim, tx_id, &snapshot, now);
         }
     }
 
@@ -4078,10 +4099,15 @@ impl Core {
                 &anchor,
                 now,
             ) {
-                Ok(outcome) => resolved.push(rpc::DisputeResolvedRow {
-                    tx_id: id.0.to_string(),
-                    resolution: resolution_name(outcome).to_string(),
-                }),
+                Ok(outcome) => {
+                    if settles(outcome) {
+                        self.attest_settled_sale(id, now);
+                    }
+                    resolved.push(rpc::DisputeResolvedRow {
+                        tx_id: id.0.to_string(),
+                        resolution: resolution_name(outcome).to_string(),
+                    });
+                }
                 Err(e) if targeted => return Err(dispute_err(e)),
                 Err(e) => {
                     tracing::warn!(tx = ?id, error = %e, "dispute_resolve sweep: skipping failed dispute");
@@ -4478,7 +4504,12 @@ impl Core {
         for id in ids {
             match resolve(&self.db, &founders, &station, &id, &params, &anchor, now) {
                 Ok(Resolution::Pending) => {}
-                Ok(_) => resolved += 1,
+                Ok(outcome) => {
+                    resolved += 1;
+                    if settles(outcome) {
+                        self.attest_settled_sale(id, now);
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(tx = ?id, error = %e, "dispute resolution failed");
                 }
@@ -8214,6 +8245,21 @@ fn resolution_name(r: Resolution) -> &'static str {
     }
 }
 
+/// ADR-0014 §5, §6.
+fn settles(r: Resolution) -> bool {
+    match r {
+        Resolution::Rejected
+        | Resolution::Lapsed
+        | Resolution::EscalationRejected
+        | Resolution::EscalationLapsed => true,
+        Resolution::Upheld
+        | Resolution::EscalationUpheld
+        | Resolution::Pending
+        | Resolution::AwaitingAppeal
+        | Resolution::EscalationPending => false,
+    }
+}
+
 /// Parses the wire reason string for a `dispute_escalate` call into the typed
 /// [`EscalationReason`].
 fn parse_escalation_reason(s: &str) -> Result<EscalationReason, rpc::RpcError> {
@@ -8447,8 +8493,8 @@ fn proposal_of(state: &TransactionState) -> Option<&TransactionProposal> {
 }
 
 /// The sale a settled payment claims: the listing its payer signed into the
-/// proposal, and who paid whom how much. Only a claim — the settlement sweep
-/// attests it against the listing's agreed inquiries before consuming stock.
+/// proposal, and who paid whom how much. Only a claim — [`Core::attest_sale`]
+/// checks it against the listing's agreed inquiries before consuming stock.
 struct SaleClaim {
     listing_id: ListingId,
     buyer: Address,
@@ -12561,6 +12607,15 @@ mod tests {
         provider: &Keypair,
         agreed: Option<i64>,
     ) -> (Listing, rrn_marketplace::inquiry::InquiryId) {
+        seed_station_inquiry_until(core, provider, agreed, Some(NOW + 10_000))
+    }
+
+    fn seed_station_inquiry_until(
+        core: &Core,
+        provider: &Keypair,
+        agreed: Option<i64>,
+        expires_at: Option<i64>,
+    ) -> (Listing, rrn_marketplace::inquiry::InquiryId) {
         let station = core.station_keypair();
         let station_pk = station.public_key();
         let admit_all = |_: &Listing, _: &Address| true;
@@ -12591,7 +12646,7 @@ mod tests {
             1,
             false,
             NOW - 100,
-            Some(NOW + 10_000),
+            expires_at,
         )
         .unwrap();
 
@@ -12969,6 +13024,226 @@ mod tests {
         assert!(is_settled(&core, &tx));
         assert_eq!(attestations(&core, &listing), 0);
         assert_eq!(stock_left(&core, &listing), 12);
+    }
+
+    fn dispute_as_station(core: &mut Core, tx_id: TransactionId) {
+        let raised = call(
+            core,
+            "dispute_raise",
+            serde_json::json!({ "tx_id": tx_id.0.to_string(), "reason": "never delivered" }),
+        );
+        assert_eq!(raised["state"], "Disputed");
+    }
+
+    fn lapse_over_rpc(core: &mut Core) -> String {
+        core.clock
+            .advance(rrn_dispute::DEFAULT_DISPUTE_WINDOW_SECONDS + 1);
+        resolve_over_rpc(core)
+    }
+
+    fn seat_founder_jury(core: &mut Core) -> Vec<Keypair> {
+        let founders: Vec<Keypair> = (0..3).map(|_| Keypair::generate()).collect();
+        call(
+            core,
+            "governance_init_charter",
+            serde_json::json!({
+                "community_id": "commons",
+                "founder_secrets_hex": founders
+                    .iter()
+                    .map(|k| hex(&k.secret_key().to_bytes()))
+                    .collect::<Vec<_>>(),
+            }),
+        );
+        founders
+    }
+
+    fn rule_as(core: &Core, juror: &Keypair, tx_id: TransactionId, uphold: bool) {
+        let now = core.clock.now();
+        let verdict = JurorVerdict {
+            proposal_id: tx_id,
+            juror: Address::from_public_key(juror.public_key()),
+            uphold,
+            cast_at: now,
+        };
+        append_verdict(
+            &core.db,
+            &core.dispute_founders().unwrap(),
+            &core.dispute_params(),
+            &core.dispute_anchor(),
+            SignedVerdict::sign(verdict, juror),
+            now,
+            &core.station_pubkey(),
+        )
+        .unwrap();
+    }
+
+    fn jury_rules_on_a_purchase(core: &mut Core, uphold: bool) -> (Listing, TransactionId) {
+        let jurors = seat_founder_jury(core);
+        let provider = Keypair::generate();
+        let (listing, inquiry_id) = seed_station_inquiry_until(core, &provider, Some(400), None);
+        let tx = settle_and_confirm(core, &provider, &inquiry_id);
+        dispute_as_station(core, tx);
+        rule_as(core, &jurors[0], tx, uphold);
+        rule_as(core, &jurors[1], tx, uphold);
+        core.clock
+            .advance(rrn_dispute::DEFAULT_APPEAL_WINDOW_SECONDS + 1);
+        (listing, tx)
+    }
+
+    fn resolve_over_rpc(core: &mut Core) -> String {
+        let resolved = call(core, "dispute_resolve", serde_json::json!({}));
+        resolved["resolved"][0]["resolution"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn a_purchase_settled_by_a_lapsed_dispute_consumes_one_unit() {
+        let mut core = test_core();
+        let provider = Keypair::generate();
+        let (listing, inquiry_id) = seed_station_inquiry_until(&core, &provider, Some(400), None);
+        let tx = settle_and_confirm(&mut core, &provider, &inquiry_id);
+        dispute_as_station(&mut core, tx);
+
+        assert_eq!(lapse_over_rpc(&mut core), "lapsed");
+        assert!(is_settled(&core, &tx));
+        assert_eq!(attestations(&core, &listing), 1);
+        assert_eq!(stock_left(&core, &listing), 11);
+    }
+
+    #[test]
+    fn a_purchase_settled_by_the_resolution_timer_consumes_one_unit() {
+        let mut core = test_core();
+        let provider = Keypair::generate();
+        let (listing, inquiry_id) = seed_station_inquiry_until(&core, &provider, Some(400), None);
+        let tx = settle_and_confirm(&mut core, &provider, &inquiry_id);
+        dispute_as_station(&mut core, tx);
+
+        core.clock
+            .advance(rrn_dispute::DEFAULT_DISPUTE_WINDOW_SECONDS + 1);
+        assert_eq!(core.do_resolve_disputes(), 1);
+        assert!(is_settled(&core, &tx));
+        assert_eq!(attestations(&core, &listing), 1);
+        assert_eq!(stock_left(&core, &listing), 11);
+    }
+
+    #[test]
+    fn a_purchase_settled_by_a_lapsed_escalation_consumes_one_unit() {
+        let mut core = test_core();
+        let provider = Keypair::generate();
+        let (listing, inquiry_id) = seed_station_inquiry_until(&core, &provider, Some(400), None);
+        let tx = settle_and_confirm(&mut core, &provider, &inquiry_id);
+        dispute_as_station(&mut core, tx);
+        call(
+            &mut core,
+            "dispute_escalate",
+            serde_json::json!({ "tx_id": tx.0.to_string(), "reason": "cannot_seat" }),
+        );
+
+        core.clock
+            .advance(rrn_dispute::DEFAULT_ESCALATION_WINDOW_SECONDS + 1);
+        assert_eq!(resolve_over_rpc(&mut core), "escalation_lapsed");
+        assert!(is_settled(&core, &tx));
+        assert_eq!(attestations(&core, &listing), 1);
+        assert_eq!(stock_left(&core, &listing), 11);
+    }
+
+    #[test]
+    fn a_sweep_attested_sale_and_a_dispute_settled_one_against_one_agreement_take_one_unit() {
+        let mut core = test_core();
+        let provider = Keypair::generate();
+        let (listing, inquiry_id) = seed_station_inquiry_until(&core, &provider, Some(400), None);
+        let first = settle_and_confirm(&mut core, &provider, &inquiry_id);
+        let station = core.station_keypair();
+        let second = pay_naming_listing(&core, &station, &provider, 400, &listing);
+        dispute_as_station(&mut core, second);
+        assert_eq!(sweep_after_window(&mut core), 1);
+        assert!(is_settled(&core, &first));
+        assert_eq!(attestations(&core, &listing), 1);
+
+        assert_eq!(lapse_over_rpc(&mut core), "lapsed");
+        assert!(is_settled(&core, &second));
+        assert_eq!(attestations(&core, &listing), 1);
+        assert_eq!(stock_left(&core, &listing), 11);
+    }
+
+    #[test]
+    fn a_purchase_settled_by_a_rejected_dispute_consumes_one_unit() {
+        let mut core = test_core();
+        let (listing, tx) = jury_rules_on_a_purchase(&mut core, false);
+        assert_eq!(resolve_over_rpc(&mut core), "rejected");
+        assert!(is_settled(&core, &tx));
+        assert_eq!(attestations(&core, &listing), 1);
+        assert_eq!(stock_left(&core, &listing), 11);
+    }
+
+    #[test]
+    fn an_upheld_dispute_consumes_no_stock() {
+        let mut core = test_core();
+        let (listing, tx) = jury_rules_on_a_purchase(&mut core, true);
+        assert_eq!(resolve_over_rpc(&mut core), "upheld");
+        assert!(matches!(
+            rrn_ledger::state::LedgerSnapshot::derive(
+                &AppendLog::new(&core.db),
+                &core.station_pubkey()
+            )
+            .unwrap()
+            .get(&tx),
+            Some(TransactionState::Cancelled { .. })
+        ));
+        assert_eq!(attestations(&core, &listing), 0);
+        assert_eq!(stock_left(&core, &listing), 12);
+    }
+
+    #[test]
+    fn a_disputed_payment_that_is_not_an_agreed_purchase_consumes_no_stock() {
+        let mut core = test_core();
+        let provider = Keypair::generate();
+        let (listing, _) = seed_station_inquiry_until(&core, &provider, Some(400), None);
+        let (a1, a2) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &a1);
+        enroll(&core, &a2);
+        let tx = pay_naming_listing(&core, &a1, &a2, 1, &listing);
+        let now = core.clock.now();
+        let dispute = DisputeRecord {
+            proposal_id: tx,
+            raiser: Address::from_public_key(a1.public_key()),
+            reason: "never delivered".into(),
+            evidence_hash: None,
+            opened_at: now,
+        };
+        Engine::new(&core.db, core.station_keypair())
+            .raise_dispute(SignedDispute::sign(dispute, &a1), &core.settlement, now)
+            .unwrap();
+
+        assert_eq!(lapse_over_rpc(&mut core), "lapsed");
+        assert!(is_settled(&core, &tx));
+        assert_eq!(attestations(&core, &listing), 0);
+        assert_eq!(stock_left(&core, &listing), 12);
+    }
+
+    #[test]
+    fn a_disputed_sale_settling_after_the_listing_expired_consumes_nothing() {
+        let mut core = test_core();
+        let provider = Keypair::generate();
+        let (listing, inquiry_id) = seed_station_inquiry(&core, &provider, Some(400));
+        let tx = settle_and_confirm(&mut core, &provider, &inquiry_id);
+        dispute_as_station(&mut core, tx);
+
+        assert_eq!(lapse_over_rpc(&mut core), "lapsed");
+        assert!(matches!(
+            rrn_marketplace::lifecycle::compute_state(
+                &AppendLog::new(&core.db),
+                &listing.id,
+                &core.station_pubkey(),
+                core.clock.now(),
+            )
+            .unwrap(),
+            Some(ListingState::Expired { .. })
+        ));
+        assert!(is_settled(&core, &tx));
+        assert_eq!(attestations(&core, &listing), 0);
     }
 
     /// A spend of `amount` from `kp` at `nonce`, through the engine directly at
