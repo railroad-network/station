@@ -55,8 +55,10 @@
 //! write path, and [`proposal_records`] re-applies the very same rules in replay,
 //! so a record a gossiped entry smuggled past the guards is ignored rather than
 //! believed. Both read the log through one path, so they cannot drift apart.
+//! Two guards bound admission only and are not re-applied in replay: the
+//! per-author open-proposal cap and the §3b charter freeze (ADR-0023).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use dcbor::prelude::*;
 use rrn_crypto::hash::Hash;
@@ -66,13 +68,16 @@ use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_reputation::model::BAND_MEMBER_MIN;
 use rrn_reputation::scoring::ReputationScorer;
-use rrn_reputation::staking::{grace_electorate_asof, in_grace_asof};
+use rrn_reputation::staking::in_grace_asof;
 use rrn_storage::db::Database;
 use rrn_storage::log::{AppendLog, LogEntry};
 
 use crate::charter::{founder_charter, Charter, CharterError, VotingMechanism};
-use crate::emergency::{active_emergency_at, EmergencyError, EMERGENCY_UNDECLARED_MEASURE_GRACE};
-use crate::window::{build_window, window_and_seq_of, window_for};
+use crate::derive::GovernanceState;
+use crate::emergency::{
+    active_emergency_at, freezing_emergency_at, EmergencyError, EMERGENCY_UNDECLARED_MEASURE_GRACE,
+};
+use crate::window::{build_window, window_for, ProposalWindow};
 
 /// Discriminant carried in the `kind` field of a [`Proposal`]'s canonical CBOR,
 /// so log replay can tell a proposal apart from other records.
@@ -86,6 +91,11 @@ pub(crate) const COSIGN_KIND: &str = "rrn.gov.proposal_cosign";
 /// for voting. The task's default of three; the Charter carries no field to
 /// override it in Phase 1, so making it Charter-configurable is Phase 2.
 pub const DEFAULT_COSIGN_THRESHOLD: u32 = 3;
+
+/// Most proposals one author may hold open at once. A proposal is open while its
+/// station-attested window has not closed at the admission instant; every kind
+/// counts.
+pub const MAX_OPEN_PROPOSALS_PER_AUTHOR: usize = 5;
 
 /// Longest a proposal title may be, in bytes.
 pub const MAX_TITLE_BYTES: usize = 200;
@@ -209,7 +219,7 @@ pub struct Proposal {
     /// Unix seconds the deliberation/voting window closes. **Not signed and not
     /// author-set**: derived from the station's admission of the proposal and
     /// carried in the [`crate::window::ProposalWindow`] attestation, populated
-    /// onto this struct by [`find_proposal`] on replay. Zero on a freshly
+    /// onto this struct by [`proposal_records`] on replay. Zero on a freshly
     /// constructed or just-decoded proposal until populated.
     pub voting_ends_at: i64,
     /// Unix seconds a passed proposal takes effect. Same provenance as
@@ -237,7 +247,7 @@ impl Proposal {
         // (ADR-0022): they are derived from the station's *admission* of
         // this proposal and carried in the station-signed [`crate::window::ProposalWindow`]
         // attestation, then populated back onto this struct on replay
-        // ([`find_proposal`]). At construction/sign time they are placeholder zeros.
+        // ([`proposal_records`]). At construction/sign time they are placeholder zeros.
         let mut proposal = Proposal {
             proposal_id: ProposalId(Hash::from_bytes([0u8; 32])),
             author,
@@ -261,7 +271,7 @@ impl Proposal {
 
     /// Checks the proposal's own rules — the ones that must hold no matter who
     /// signed it or when.
-    fn validate(&self) -> Result<(), ProposalError> {
+    pub(crate) fn validate(&self) -> Result<(), ProposalError> {
         if self.title.trim().is_empty() {
             return Err(ProposalError::EmptyTitle);
         }
@@ -423,29 +433,19 @@ pub(crate) fn founder_set(db: &Database) -> Result<Vec<Address>, ProposalError> 
 }
 
 /// The co-sign threshold in force for a proposal opened at `(open_time, open_seq)`
-/// (ADR-0015 § 3, position-pinned).
+/// (ADR-0039).
 ///
-/// Outside bootstrap grace this is the configured [`DEFAULT_COSIGN_THRESHOLD`].
-/// **During grace** it clamps down to the number of *other* eligible members — the
-/// grace electorate as of the proposal's *open* log position, minus one for the
-/// author, who cannot co-sign their own motion — so a founder set too small to
-/// field the full threshold (a solo- or two-founder genesis) is not deadlocked by
-/// a bar it can never clear. A one-member community publishes with zero
-/// co-signers; the threshold only relaxes downward, never above the configured
-/// value. Judging the electorate at the open position (not the author clock) keeps
-/// the threshold replica-deterministic and unpackable after the proposal opens.
+/// It is [`DEFAULT_COSIGN_THRESHOLD`] clamped down to the size of the electorate
+/// as of the proposal's *open* log position (founders ∪ established members in
+/// grace, the established set outside it) minus one for the author, who cannot
+/// co-sign their own motion.
 pub fn effective_cosign_threshold(
     db: &Database,
     open_time: i64,
     open_seq: u64,
     station: &PublicKey,
 ) -> Result<u32, ProposalError> {
-    if !in_grace_asof(db, open_time, open_seq, station)? {
-        return Ok(DEFAULT_COSIGN_THRESHOLD);
-    }
-    let electorate =
-        grace_electorate_asof(db, &founder_set(db)?, open_time, open_seq, station)?.len() as u32;
-    Ok(DEFAULT_COSIGN_THRESHOLD.min(electorate.saturating_sub(1)))
+    crate::derive::cosign_threshold_at(db, &founder_set(db)?, open_time, open_seq, station)
 }
 
 /// The composite reputation `address` held at `at_time`, computed from the log
@@ -485,185 +485,35 @@ pub(crate) fn is_eligible_asof(
     Ok(in_grace_asof(db, at_time, max_seq, station)? && founders.contains(address))
 }
 
-/// Finds a proposal's authorized record without caring about its co-signatures.
+/// The proposal and its valid co-signatures, from one derivation of the log
+/// ([`GovernanceState`]).
 ///
-/// Skips any entry that is not a proposal, one whose id does not match, one not
-/// signed by its own author, one that breaks its own rules, one with no station
-/// window attestation yet, and one whose author was not an established member as of
-/// its **open position** — the same gate [`append_proposal`] applies, so replay
-/// reaches the write path's verdict. Returns the authorized proposal with its
-/// window fields populated from the station attestation, plus its *open* position
-/// `(open_seq, open_time)` — the attestation's seq and attested admission instant
-/// (ADR-0022), never the author's `created_at`.
-fn find_proposal(
-    log: &AppendLog,
-    proposal_id: &ProposalId,
-    db: &Database,
-    station: &PublicKey,
-) -> Result<Option<(Proposal, u64, i64)>, ProposalError> {
-    let founders = founder_set(db)?;
-    for entry in log.iter_from(1) {
-        let entry = entry?;
-        let Ok(mut proposal) = from_canonical_bytes::<Proposal>(&entry.payload.bytes) else {
-            continue;
-        };
-        if proposal.proposal_id != *proposal_id {
-            continue;
-        }
-        if Address::from_public_key(entry.payload.signer) != proposal.author {
-            continue;
-        }
-        if proposal.validate().is_err() {
-            continue;
-        }
-        // The window comes from the station's signed attestation, the one
-        // replica-identical statement of this proposal's admission (ADR-0022 §1).
-        // A proposal with no attestation is not yet windowed — not authorized to
-        // read — so skip it rather than fall back to this replica's re-stamped
-        // `entry.created_at`, which differs per replica and would split the derived
-        // window, electorate, and outcome across replicas. The
-        // attestation's own signer is pinned to the station.
-        let Some((w, open_seq)) = window_and_seq_of(log, proposal_id, station) else {
-            continue;
-        };
-        proposal.voting_ends_at = w.voting_ends_at;
-        proposal.implementation_at = w.implementation_at;
-        // The proposal's open position is the *attestation's* seq (ADR-0022 §5,
-        // "the attestation's log seq") and the station-attested admission instant —
-        // never `entry.created_at`, which each replica re-stamps on receipt, nor the
-        // author's own proposal entry (a peer can pre-inject those bytes early, but
-        // not forge the station's attestation). The author must have been eligible
-        // at that open position.
-        let open_time = w.admitted_at;
-        if !is_eligible_asof(
-            db,
-            &founders,
-            &proposal.author,
-            open_time,
-            open_seq,
-            station,
-        )? {
-            continue;
-        }
-        return Ok(Some((proposal, open_seq, open_time)));
-    }
-    Ok(None)
-}
-
-/// Collects the proposal and its valid co-signatures in one replay of the log.
-///
-/// Returns empty records for a proposal this log has never seen authorized. A
-/// co-signature counts only when it is self-signed, from someone other than the
-/// author, and from an established member as of when it was signed — the same
-/// rules [`append_cosign`] enforces, applied here so a gossiped entry that dodged
-/// the guards is not believed.
+/// Returns empty records for a proposal this log has never seen authorized: one
+/// not self-signed by its author, one that breaks its own rules, one with no
+/// station window attestation, or one whose author was not eligible at its open
+/// position. A co-signature counts only when it is self-signed, from someone
+/// other than the author, and from a member eligible at the proposal's open
+/// position, the same rules [`append_cosign`] enforces, applied here so a
+/// gossiped entry that dodged the guards is not believed.
 pub fn proposal_records(
-    log: &AppendLog,
+    _log: &AppendLog,
     proposal_id: &ProposalId,
     db: &Database,
     station: &PublicKey,
 ) -> Result<ProposalRecords, ProposalError> {
-    let Some((proposal, open_seq, open_time)) = find_proposal(log, proposal_id, db, station)?
-    else {
-        return Ok(ProposalRecords::default());
-    };
-    let author = proposal.author;
-    let founders = founder_set(db)?;
-
-    let mut cosigners = HashSet::new();
-    for entry in log.iter_from(1) {
-        let entry = entry?;
-        let Ok(cosign) = from_canonical_bytes::<ProposalCosign>(&entry.payload.bytes) else {
-            continue;
-        };
-        if cosign.proposal_id != *proposal_id {
-            continue;
-        }
-        if Address::from_public_key(entry.payload.signer) != cosign.cosigner {
-            continue;
-        }
-        if cosign.cosigner == author {
-            continue;
-        }
-        // Eligibility is pinned at the proposal's open position: the
-        // co-signing electorate is frozen when the proposal opens, so standing
-        // manufactured during the window does not admit a co-signer.
-        if !is_eligible_asof(
-            db,
-            &founders,
-            &cosign.cosigner,
-            open_time,
-            open_seq,
-            station,
-        )? {
-            continue;
-        }
-        cosigners.insert(cosign.cosigner);
-    }
-
-    Ok(ProposalRecords {
-        proposal: Some(proposal),
-        cosigners,
-        open_seq,
-        open_time,
-    })
+    GovernanceState::derive(db, station)?.records(proposal_id)
 }
 
-/// Every authorized proposal on the log, most-recent-first by log order, each
-/// appearing once.
+/// Every authorized proposal on the log, in log order, each appearing once.
 ///
-/// Applies the same authorization the [`find_proposal`] read path does — self-
-/// signed by its author, valid by its own rules, carrying a station window
-/// attestation, author established as of its open position — so a gossiped entry
-/// that dodged the guards is not returned. The
-/// enactment sweep ([`crate::lifecycle::enact_due`]) walks this to find the passed
-/// proposals it is due to put into force.
+/// Applies the same authorization as [`proposal_records`], so a gossiped entry
+/// that dodged the guards is not returned.
 pub fn all_proposals(
-    log: &AppendLog,
+    _log: &AppendLog,
     db: &Database,
     station: &PublicKey,
 ) -> Result<Vec<Proposal>, ProposalError> {
-    let founders = founder_set(db)?;
-    let mut seen = HashSet::new();
-    let mut proposals = Vec::new();
-    for entry in log.iter_from(1) {
-        let entry = entry?;
-        let Ok(mut proposal) = from_canonical_bytes::<Proposal>(&entry.payload.bytes) else {
-            continue;
-        };
-        if Address::from_public_key(entry.payload.signer) != proposal.author {
-            continue;
-        }
-        if proposal.validate().is_err() {
-            continue;
-        }
-        // The window (and the admission instant it carries) comes from the station
-        // attestation, never this replica's re-stamped `created_at`; a proposal
-        // with no attestation is not yet windowed and is not returned. The
-        // attestation's own signer is pinned to the station.
-        let Some((w, open_seq)) = window_and_seq_of(log, &proposal.proposal_id, station) else {
-            continue;
-        };
-        proposal.voting_ends_at = w.voting_ends_at;
-        proposal.implementation_at = w.implementation_at;
-        // Author eligibility at the proposal's open position: the attestation's seq
-        // and the attested admission instant (ADR-0022 §5).
-        let open_time = w.admitted_at;
-        if !is_eligible_asof(
-            db,
-            &founders,
-            &proposal.author,
-            open_time,
-            open_seq,
-            station,
-        )? {
-            continue;
-        }
-        if seen.insert(proposal.proposal_id) {
-            proposals.push(proposal);
-        }
-    }
-    Ok(proposals)
+    GovernanceState::derive(db, station)?.proposals()
 }
 
 /// Publishes an author's proposal: appends the author-signed [`Proposal`], then
@@ -700,7 +550,7 @@ pub fn append_proposal(
     let station_pk = station.public_key();
     // The proposal's open position is the admission it is about to receive: the
     // next seq, at the monotone-clamped admission time. Eligibility is judged
-    // there, matching the replay path (find_proposal), not the author's clock.
+    // there, matching the replay path (proposal_records), not the author's clock.
     let (open_seq, open_time) = match log.tail()? {
         Some(t) => (t.seq + 1, now.max(t.created_at)),
         None => (1, now),
@@ -724,19 +574,32 @@ pub fn append_proposal(
             )?,
         });
     }
-    if find_proposal(log, &proposal.proposal_id, db, &station_pk)?.is_some() {
+    if proposal_records(log, &proposal.proposal_id, db, &station_pk)?
+        .proposal
+        .is_some()
+    {
         return Err(ProposalError::AlreadyProposed(proposal.proposal_id));
+    }
+    let open = open_proposals_by(log, &proposal.author, open_time, &station_pk)?;
+    if open >= MAX_OPEN_PROPOSALS_PER_AUTHOR {
+        return Err(ProposalError::TooManyOpenProposals {
+            author: proposal.author,
+            open,
+            max: MAX_OPEN_PROPOSALS_PER_AUTHOR,
+        });
     }
 
     // Emergency-governance gates (ADR-0023), evaluated on the proposal's admission
     // `(open_time, open_seq)`. An emergency is *active for this admission* iff a
-    // declaration's span covers it; the window then compresses (§3a), and the
-    // constitution is frozen (§3b) and the measure is time-bounded (§1).
+    // declaration's span covers it.
     let active = active_emergency_at(db, open_time, open_seq, &station_pk)
         .map_err(|e| ProposalError::Emergency(Box::new(e)))?;
 
-    // §3b — charter freeze: no CharterAmendment is admitted while an emergency holds.
-    if matches!(proposal.kind, ProposalKind::CharterAmendment { .. }) && active.is_some() {
+    if matches!(proposal.kind, ProposalKind::CharterAmendment { .. })
+        && freezing_emergency_at(db, open_time, open_seq, &station_pk)
+            .map_err(|e| ProposalError::Emergency(Box::new(e)))?
+            .is_some()
+    {
         return Err(ProposalError::CharterFrozenByEmergency);
     }
 
@@ -784,6 +647,36 @@ pub fn append_proposal(
     );
     log.append(window, now)?;
     Ok(entry)
+}
+
+fn open_proposals_by(
+    log: &AppendLog,
+    author: &Address,
+    at: i64,
+    station: &PublicKey,
+) -> Result<usize, ProposalError> {
+    let mut authored = HashSet::new();
+    let mut closes_at = HashMap::new();
+    for entry in log.iter_from(1) {
+        let entry = entry?;
+        if let Ok(proposal) = from_canonical_bytes::<Proposal>(&entry.payload.bytes) {
+            if proposal.author == *author
+                && Address::from_public_key(entry.payload.signer) == *author
+            {
+                authored.insert(proposal.proposal_id);
+            }
+        } else if let Ok(window) = from_canonical_bytes::<ProposalWindow>(&entry.payload.bytes) {
+            if entry.payload.signer == *station {
+                closes_at
+                    .entry(window.proposal_id)
+                    .or_insert(window.voting_ends_at);
+            }
+        }
+    }
+    Ok(authored
+        .iter()
+        .filter(|id| closes_at.get(*id).is_some_and(|ends| *ends >= at))
+        .count())
 }
 
 /// Records a member's endorsement of a proposal: appends the co-signer's signed
@@ -919,6 +812,18 @@ pub enum ProposalError {
     /// A proposal with this id is already on the log.
     #[error("proposal {0} is already on the log")]
     AlreadyProposed(ProposalId),
+    /// The author already holds [`MAX_OPEN_PROPOSALS_PER_AUTHOR`] open proposals.
+    #[error(
+        "author {author} already has {open} open proposals, the most one author may hold is {max}"
+    )]
+    TooManyOpenProposals {
+        /// The author.
+        author: Address,
+        /// Their proposals whose window is still open.
+        open: usize,
+        /// The limit.
+        max: usize,
+    },
     /// A CharterAmendment was raised while an emergency is active — the
     /// constitution is frozen for the emergency's life (ADR-0023 §3b).
     #[error("the charter is frozen while an emergency is active; amendments are refused")]
@@ -1114,6 +1019,7 @@ mod tests {
     use super::*;
     use crate::charter::{AmendmentRules, GovernanceStructure};
     use rrn_crypto::keypair::Keypair;
+    use rrn_crypto::serialize::from_canonical_bytes;
     use rrn_reputation::testutil::establish_members;
     use rrn_storage::migrations;
 
@@ -1199,8 +1105,8 @@ mod tests {
         log: &AppendLog,
         proposal_id: &ProposalId,
         db: &Database,
-    ) -> Result<Option<(Proposal, u64, i64)>, ProposalError> {
-        super::find_proposal(log, proposal_id, db, &test_station().public_key())
+    ) -> Result<Option<Proposal>, ProposalError> {
+        Ok(proposal_records(log, proposal_id, db)?.proposal)
     }
     fn proposal_records(
         log: &AppendLog,
@@ -1519,6 +1425,41 @@ mod tests {
         .unwrap();
         let err = propose(&mut log, SignedPayload::sign(proposal, &author), &db, NOW).unwrap_err();
         assert!(matches!(err, ProposalError::AlreadyProposed(_)));
+    }
+
+    #[test]
+    fn a_sixth_open_proposal_by_one_author_is_refused() {
+        let db = fresh_db();
+        let members = establish_members(&db, &test_station(), 2, NOW);
+        let (author, other) = (&members[0], &members[1]);
+        let mut log = AppendLog::new(&db);
+        let file = |log: &mut AppendLog, who: &Keypair, created_at: i64, at: i64| {
+            let p = statute(who, created_at);
+            propose(log, SignedPayload::sign(p, who), &db, at)
+        };
+
+        let first = statute(author, NOW);
+        for i in 0..MAX_OPEN_PROPOSALS_PER_AUTHOR as i64 {
+            file(&mut log, author, NOW + i, NOW + i).unwrap();
+        }
+        let err = file(&mut log, author, NOW + 10, NOW + 10).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProposalError::TooManyOpenProposals { author: a, open: 5, max: 5 } if a == addr(author)
+            ),
+            "{err:?}"
+        );
+        file(&mut log, other, NOW + 10, NOW + 10).expect("another author is unaffected");
+
+        let closes = first.voting_ends_at;
+        let err = file(&mut log, author, NOW + 11, closes).unwrap_err();
+        assert!(
+            matches!(err, ProposalError::TooManyOpenProposals { open: 5, .. }),
+            "{err:?}"
+        );
+        file(&mut log, author, NOW + 12, closes + 1)
+            .expect("admits once the earliest window closes");
     }
 
     #[test]

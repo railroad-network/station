@@ -18,17 +18,13 @@ use serde::{Deserialize, Serialize};
 
 use rrn_crypto::keypair::PublicKey;
 use rrn_governance::charter::{AmendmentRules, Charter, GovernanceStructure, VotingMechanism};
+use rrn_governance::derive::{ConcludedMemo, GovernanceState};
 use rrn_governance::proposal::{
-    all_proposals, check_amendment_chains, effective_cosign_threshold, phase, proposal_records,
-    Proposal, ProposalId, ProposalKind, ProposalPhase, DEFAULT_COSIGN_THRESHOLD,
+    check_amendment_chains, Proposal, ProposalId, ProposalKind, ProposalPhase,
+    DEFAULT_COSIGN_THRESHOLD,
 };
-use rrn_governance::statute::enacted_statutes;
-use rrn_governance::tally::{
-    charter_in_force, charter_timeline, effective_charter, tally, CharterEpoch, ProposalOutcome,
-    VoteTally,
-};
+use rrn_governance::tally::{charter_in_force, effective_charter, ProposalOutcome, VoteTally};
 use rrn_storage::db::Database;
-use rrn_storage::log::AppendLog;
 
 /// The community's constitution as a reader sees it: the effective Charter
 /// (founder root plus any enacted amendment) and its governing thresholds.
@@ -134,8 +130,8 @@ pub struct ProposalDetail {
     /// never take effect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amendment_chains: Option<bool>,
-    /// For a charter amendment, every field the replacement changes, in a fixed
-    /// field order.
+    /// For a charter amendment, every field the replacement changes that an
+    /// amendment can change ([`charter_changes`]), in a fixed field order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub charter_changes: Vec<CharterChange>,
 }
@@ -213,7 +209,7 @@ pub fn charter_view(
     Ok(charter_view_of(&charter))
 }
 
-fn charter_view_of(charter: &Charter) -> CharterView {
+pub(crate) fn charter_view_of(charter: &Charter) -> CharterView {
     let gs = &charter.governance_structure;
     let ar = &charter.amendment_rules;
     CharterView {
@@ -236,13 +232,18 @@ fn charter_view_of(charter: &Charter) -> CharterView {
     }
 }
 
-/// Every field `to` changes from `from`, one entry per differing field, in a
-/// fixed order: the identity and text fields, the governance structure and the
-/// amendment rules in declaration order, then the founders and the lineage link.
+/// ADR-0023 Clarification 2026-09-09 (ii).
+const FOUNDER_GOVERNED: [&str; 2] = ["emergency_declaration_pct", "max_consecutive_renewals"];
+
+/// Every field `to` changes from `from` that an amendment can change, one entry
+/// per differing field, in a fixed order: the identity and text fields, the
+/// governance structure and the amendment rules in declaration order, then the
+/// founders and the lineage link.
 pub fn charter_changes(from: &Charter, to: &Charter) -> Vec<CharterChange> {
     charter_fields(from)
         .into_iter()
         .zip(charter_fields(to))
+        .filter(|((field, _), _)| !FOUNDER_GOVERNED.contains(field))
         .filter(|((_, before), (_, after))| before != after)
         .map(|((field, from), (_, to))| CharterChange {
             field: field.to_string(),
@@ -318,24 +319,33 @@ fn charter_fields(c: &Charter) -> [(&'static str, serde_json::Value); 19] {
     ]
 }
 
+fn derive<'a>(
+    db: &'a Database,
+    station: &PublicKey,
+    now: i64,
+    memo: Option<&'a mut ConcludedMemo>,
+) -> Result<GovernanceState<'a>, GovernanceViewError> {
+    Ok(match memo {
+        Some(memo) => GovernanceState::derive_with(db, station, now, memo)?,
+        None => GovernanceState::derive(db, station)?,
+    })
+}
+
 /// Every proposal on the log as browse rows, each with its phase and live tally,
-/// most-recent-first (the order [`all_proposals`] returns).
+/// in log order (the order [`GovernanceState::proposals`] returns).
 pub fn proposals_view(
     db: &Database,
     now: i64,
     station: &PublicKey,
+    memo: Option<&mut ConcludedMemo>,
 ) -> Result<Vec<ProposalSummary>, GovernanceViewError> {
-    let log = AppendLog::new(db);
-    let proposals = all_proposals(&log, db, station)?;
-    let enacted = enacted_ids(db, now, station)?;
-    let timeline = charter_timeline(db, station)?;
-    let mut rows = Vec::with_capacity(proposals.len());
-    for proposal in proposals {
-        rows.push(summarize(
-            db, &log, &proposal, now, &enacted, &timeline, station,
-        )?);
-    }
-    Ok(rows)
+    let state = derive(db, station, now, memo)?;
+    let enacted = enacted_ids(&state, now)?;
+    state
+        .proposals()?
+        .iter()
+        .map(|proposal| summarize(&state, proposal, now, &enacted))
+        .collect()
 }
 
 /// One proposal in full, or `None` if the log has no authorized record of it.
@@ -344,22 +354,14 @@ pub fn proposal_view(
     proposal_id: &ProposalId,
     now: i64,
     station: &PublicKey,
+    memo: Option<&mut ConcludedMemo>,
 ) -> Result<Option<ProposalDetail>, GovernanceViewError> {
-    let log = AppendLog::new(db);
-    let records = proposal_records(&log, proposal_id, db, station)?;
-    let Some(proposal) = records.proposal.clone() else {
+    let state = derive(db, station, now, memo)?;
+    let records = state.records(proposal_id)?;
+    let Some(proposal) = records.proposal.as_ref() else {
         return Ok(None);
     };
-    let timeline = charter_timeline(db, station)?;
-    let summary = summarize(
-        db,
-        &log,
-        &proposal,
-        now,
-        &enacted_ids(db, now, station)?,
-        &timeline,
-        station,
-    )?;
+    let summary = summarize(&state, proposal, now, &enacted_ids(&state, now)?)?;
     let mut cosigners: Vec<String> = records.cosigners.iter().map(|a| a.to_string()).collect();
     cosigners.sort();
     let mut detail = ProposalDetail {
@@ -373,7 +375,7 @@ pub fn proposal_view(
     };
     if let ProposalKind::CharterAmendment { new_charter } = &proposal.kind {
         detail.new_charter = Some(charter_view_of(new_charter));
-        if let Some(amends) = charter_in_force(&timeline, records.open_seq) {
+        if let Some(amends) = charter_in_force(state.charter_timeline()?, records.open_seq) {
             detail.amends_charter_hash = Some(amends.hash().to_string());
             detail.amendment_chains = Some(check_amendment_chains(new_charter, amends).is_ok());
             detail.charter_changes = charter_changes(amends, new_charter);
@@ -387,8 +389,10 @@ pub fn statutes_view(
     db: &Database,
     now: i64,
     station: &PublicKey,
+    memo: Option<&mut ConcludedMemo>,
 ) -> Result<Vec<StatuteSummary>, GovernanceViewError> {
-    Ok(enacted_statutes(db, now, station)?
+    Ok(derive(db, station, now, memo)?
+        .enacted_statutes(now)?
         .into_iter()
         .map(|s| StatuteSummary {
             proposal_id: s.proposal.proposal_id.to_string(),
@@ -399,42 +403,37 @@ pub fn statutes_view(
         .collect())
 }
 
-/// The content addresses of every proposal in force, computed once so a browse
-/// listing does not re-derive the (tally-heavy) statutes view per row.
 fn enacted_ids(
-    db: &Database,
+    state: &GovernanceState<'_>,
     now: i64,
-    station: &PublicKey,
 ) -> Result<HashSet<ProposalId>, GovernanceViewError> {
-    Ok(enacted_statutes(db, now, station)?
+    Ok(state
+        .enacted_statutes(now)?
         .into_iter()
         .map(|s| s.proposal.proposal_id)
         .collect())
 }
 
 fn summarize(
-    db: &Database,
-    log: &AppendLog,
+    state: &GovernanceState<'_>,
     proposal: &Proposal,
     now: i64,
     enacted: &HashSet<ProposalId>,
-    timeline: &[CharterEpoch],
-    station: &PublicKey,
 ) -> Result<ProposalSummary, GovernanceViewError> {
-    let records = proposal_records(log, &proposal.proposal_id, db, station)?;
-    let governing = charter_in_force(timeline, records.open_seq);
-    // The publish bar clamps down during bootstrap grace (ADR-0015 § 3), so a
-    // small founder set is not shown as forever un-published. The electorate is
-    // pinned at the proposal's open log position.
-    let threshold = effective_cosign_threshold(db, records.open_time, records.open_seq, station)?;
-    let published = records.is_published(threshold);
-    let phase = phase(&records, threshold, now)
+    let id = &proposal.proposal_id;
+    let records = state.records(id)?;
+    let governing = charter_in_force(state.charter_timeline()?, records.open_seq);
+    let published = state
+        .cosign_threshold(id)?
+        .is_some_and(|threshold| records.is_published(threshold));
+    let phase = state
+        .phase(id, now)?
         .map(phase_name)
         .unwrap_or("concluded")
         .to_string();
     // A tally needs a published Charter; before one exists (bootstrapping) there is
     // nothing to count against, so show an empty tally rather than failing the row.
-    let tally_view = match tally(db, &proposal.proposal_id, now, station) {
+    let tally_view = match state.tally(id, now) {
         Ok(t) => tally_view(&t),
         Err(_) => TallyView {
             yes: 0,
@@ -446,7 +445,7 @@ fn summarize(
             outcome: None,
         },
     };
-    let enacted = enacted.contains(&proposal.proposal_id);
+    let enacted = enacted.contains(id);
     let scope = match &proposal.kind {
         ProposalKind::AdministrativeRule { scope } => Some(scope.clone()),
         _ => None,
@@ -456,7 +455,7 @@ fn summarize(
         _ => None,
     };
     Ok(ProposalSummary {
-        proposal_id: proposal.proposal_id.to_string(),
+        proposal_id: id.to_string(),
         author: proposal.author.to_string(),
         title: proposal.title.clone(),
         kind: kind_name(&proposal.kind).to_string(),
@@ -524,4 +523,34 @@ pub enum GovernanceViewError {
     /// A statutes read failed.
     #[error("statute: {0}")]
     Statute(#[from] rrn_governance::statute::StatuteError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn charter_changes_omit_the_founder_governed_emergency_bars() {
+        let from = Charter {
+            version: 1,
+            community_id: "commons".into(),
+            founding_principles: vec![],
+            rights_floor: vec![],
+            governance_structure: GovernanceStructure::default(),
+            amendment_rules: AmendmentRules::default(),
+            created_at: 0,
+            founders: vec![],
+            previous_hash: None,
+        };
+        let mut to = from.clone();
+        to.governance_structure.emergency_declaration_pct = 90;
+        to.governance_structure.max_consecutive_renewals = 0;
+        to.governance_structure.emergency_quorum_pct = 80;
+
+        let fields: Vec<String> = charter_changes(&from, &to)
+            .into_iter()
+            .map(|c| c.field)
+            .collect();
+        assert_eq!(fields, ["emergency_quorum_pct"]);
+    }
 }

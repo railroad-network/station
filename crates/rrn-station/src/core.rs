@@ -36,6 +36,7 @@ use rrn_governance::charter::{
     create_charter, founder_charter, latest_charter, root_founder_charter, store_charter_in,
     store_pending_charter_in, CharterParams, SignedCharter,
 };
+use rrn_governance::derive::ConcludedMemo;
 use rrn_governance::emergency::{self, EmergencyCosign, EmergencyDeclaration, EmergencyLapse};
 use rrn_governance::proposal::{
     append_cosign, append_proposal, Proposal, ProposalCosign, ProposalId, ProposalKind,
@@ -743,6 +744,8 @@ pub struct Core {
     /// chain it pulls over gossip (`do_append_entries`). Set from
     /// `[network] role`; a bare test core is a writer.
     role: crate::config::StationRole,
+    /// The writer's concluded-proposal cache; a replica never reads it.
+    governance_memo: std::cell::RefCell<ConcludedMemo>,
 }
 
 /// Default DTN receipt retention (30 days), matching `[dtn]
@@ -785,6 +788,7 @@ impl Core {
             dtn_outbound: None,
             binding_dir: None,
             role: crate::config::StationRole::Writer,
+            governance_memo: std::cell::RefCell::default(),
         }
     }
 
@@ -3358,10 +3362,20 @@ impl Core {
         ok(&governance_view::charter_view(&self.db, station).map_err(internal)?)
     }
 
+    fn governance_memo(&self) -> Option<std::cell::RefMut<'_, ConcludedMemo>> {
+        (self.role == crate::config::StationRole::Writer).then(|| self.governance_memo.borrow_mut())
+    }
+
     fn m_governance_proposals(&self) -> Result<serde_json::Value, rpc::RpcError> {
         let station = self.wallet.address.public_key();
-        let proposals = governance_view::proposals_view(&self.db, self.clock.now(), station)
-            .map_err(internal)?;
+        let mut memo = self.governance_memo();
+        let proposals = governance_view::proposals_view(
+            &self.db,
+            self.clock.now(),
+            station,
+            memo.as_deref_mut(),
+        )
+        .map_err(internal)?;
         Ok(serde_json::json!({ "proposals": proposals }))
     }
 
@@ -3372,8 +3386,15 @@ impl Core {
         let params: rpc::GovProposalParams = parse_params(req)?;
         let id = parse_proposal_id(&params.proposal_id)?;
         let station = self.wallet.address.public_key();
-        match governance_view::proposal_view(&self.db, &id, self.clock.now(), station)
-            .map_err(internal)?
+        let mut memo = self.governance_memo();
+        match governance_view::proposal_view(
+            &self.db,
+            &id,
+            self.clock.now(),
+            station,
+            memo.as_deref_mut(),
+        )
+        .map_err(internal)?
         {
             Some(detail) => ok(&detail),
             None => Err(invalid_params(format!(
@@ -3385,8 +3406,14 @@ impl Core {
 
     fn m_governance_statutes(&self) -> Result<serde_json::Value, rpc::RpcError> {
         let station = self.wallet.address.public_key();
-        let statutes = governance_view::statutes_view(&self.db, self.clock.now(), station)
-            .map_err(internal)?;
+        let mut memo = self.governance_memo();
+        let statutes = governance_view::statutes_view(
+            &self.db,
+            self.clock.now(),
+            station,
+            memo.as_deref_mut(),
+        )
+        .map_err(internal)?;
         Ok(serde_json::json!({ "statutes": statutes }))
     }
 
@@ -3537,10 +3564,14 @@ impl Core {
     }
 
     /// `governance_charter_sign` — sign a Charter body's canonical bytes with this
-    /// station's own wallet, returning the `(signer, signature)` pair. A founder
-    /// station runs this on the body the coordinator shares (its `body_hex`) and
-    /// hands the signature back — the CLI counterpart of a phone signing over the
-    /// channel. It signs the supplied bytes and does not itself touch the log.
+    /// station's own wallet, returning the `(signer, signature)` pair with the
+    /// charter it signed. A founder station runs this on the body the coordinator
+    /// shares (its `body_hex`) and hands the signature back — the CLI counterpart
+    /// of a phone signing over the channel. It does not itself touch the log.
+    ///
+    /// The station key signs only what it can show: the exact canonical encoding
+    /// of a valid genesis Charter that names this station as a founder, and, when
+    /// the operator supplies one, whose hash is the one they expect.
     fn m_governance_charter_sign(
         &self,
         req: &rpc::Request,
@@ -3548,12 +3579,40 @@ impl Core {
         let params: rpc::GovCharterSignParams = parse_params(req)?;
         let body = unhex(params.charter_body_hex.trim())
             .ok_or_else(|| invalid_params("charter_body_hex is not valid hex"))?;
-        // Round-trips the body so a mistyped blob is caught, not silently signed.
-        from_canonical_bytes::<rrn_governance::charter::Charter>(&body)
+        let charter = from_canonical_bytes::<rrn_governance::charter::Charter>(&body)
             .map_err(|_| invalid_params("charter_body_hex is not a valid Charter body"))?;
+        if to_canonical_bytes(charter.clone()) != body {
+            return Err(invalid_params(
+                "charter_body_hex is not the canonical encoding of a Charter",
+            ));
+        }
+        charter
+            .validate()
+            .map_err(|e| invalid_params(format!("the charter is invalid: {e}")))?;
+        if charter.version != 1 || charter.previous_hash.is_some() {
+            return Err(invalid_params(
+                "only a genesis Charter body can be founder-signed",
+            ));
+        }
+        if !charter.founders.contains(&self.wallet.address) {
+            return Err(invalid_params(
+                "this station is not a declared founder of that Charter",
+            ));
+        }
+        let charter_hash = charter.hash();
+        if let Some(expected) = &params.expected_charter_hash {
+            if !expected.trim().eq_ignore_ascii_case(&charter_hash.to_hex()) {
+                return Err(invalid_params(format!(
+                    "the charter hashes to {charter_hash}, not the expected {}",
+                    expected.trim()
+                )));
+            }
+        }
         let station = self.station_keypair();
         let signature = station.sign(&body);
         ok(&rpc::GovCharterSignResult {
+            charter_hash: charter_hash.to_hex(),
+            charter: governance_view::charter_view_of(&charter),
             signer_pubkey_hex: hex(&station.public_key().to_bytes()),
             signature_hex: hex(&signature.to_bytes()),
         })
@@ -4528,7 +4587,13 @@ impl Core {
     fn do_enact_governance(&mut self) -> usize {
         let now = self.clock.now();
         let station = self.station_keypair();
-        match rrn_governance::lifecycle::enact_due(&self.db, &station, now) {
+        let swept = match self.governance_memo() {
+            Some(mut memo) => {
+                rrn_governance::lifecycle::enact_due_with(&self.db, &station, now, &mut memo)
+            }
+            None => rrn_governance::lifecycle::enact_due(&self.db, &station, now),
+        };
+        match swept {
             Ok(enacted) => enacted.len(),
             Err(e) => {
                 tracing::warn!(error = %e, "governance enactment sweep failed");
@@ -15261,6 +15326,88 @@ mod tests {
         // The station wallet is the sole founder of a solo bootstrap.
         assert_eq!(c["founders"].as_array().unwrap().len(), 1);
         assert_eq!(c["founders"][0], core.wallet.address.to_string());
+    }
+
+    #[test]
+    fn charter_sign_refuses_what_it_cannot_show() {
+        use rrn_governance::charter::{AmendmentRules, Charter, GovernanceStructure};
+        let mut core = test_core();
+        let genesis = Charter {
+            version: 1,
+            community_id: "commons".into(),
+            founding_principles: vec!["mutual aid".into()],
+            rights_floor: vec![],
+            governance_structure: GovernanceStructure::default(),
+            amendment_rules: AmendmentRules::default(),
+            created_at: 0,
+            founders: vec![core.wallet.address],
+            previous_hash: None,
+        };
+        let refusal = |core: &mut Core, body: Vec<u8>, expected: Option<String>| {
+            call_err(
+                core,
+                "governance_charter_sign",
+                serde_json::json!({
+                    "charter_body_hex": hex(&body),
+                    "expected_charter_hash": expected,
+                }),
+            )
+            .message
+        };
+
+        let mut smuggled = match dcbor::CBOR::from(genesis.clone()).into_case() {
+            dcbor::CBORCase::Map(map) => map,
+            _ => unreachable!("a charter encodes as a map"),
+        };
+        smuggled.insert("kind", "rrn.ledger.settlement");
+        let msg = refusal(
+            &mut core,
+            to_canonical_bytes(dcbor::CBOR::from(smuggled)),
+            None,
+        );
+        assert!(msg.contains("not the canonical encoding"), "{msg}");
+
+        let mut amendment = genesis.clone();
+        amendment.version = 2;
+        amendment.previous_hash = Some(genesis.hash());
+        let msg = refusal(&mut core, to_canonical_bytes(amendment), None);
+        assert!(msg.contains("only a genesis Charter"), "{msg}");
+
+        let mut elsewhere = genesis.clone();
+        elsewhere.founders = vec![Address::from_public_key(Keypair::generate().public_key())];
+        let msg = refusal(&mut core, to_canonical_bytes(elsewhere), None);
+        assert!(msg.contains("not a declared founder"), "{msg}");
+
+        let msg = refusal(
+            &mut core,
+            to_canonical_bytes(genesis.clone()),
+            Some("00".repeat(32)),
+        );
+        assert!(msg.contains("not the expected"), "{msg}");
+
+        let mut out_of_range = genesis.clone();
+        out_of_range.governance_structure.statute_quorum_pct = 0;
+        let msg = refusal(&mut core, to_canonical_bytes(out_of_range), None);
+        assert!(msg.contains("statute_quorum_pct"), "{msg}");
+
+        let body = to_canonical_bytes(genesis.clone());
+        let r = call(
+            &mut core,
+            "governance_charter_sign",
+            serde_json::json!({
+                "charter_body_hex": hex(&body),
+                "expected_charter_hash": genesis.hash().to_hex(),
+            }),
+        );
+        assert_eq!(r["charter_hash"], genesis.hash().to_hex());
+        assert_eq!(r["charter"]["version"], 1);
+        assert_eq!(r["charter"]["community_id"], "commons");
+        assert_eq!(r["charter"]["founders"][0], core.wallet.address.to_string());
+        let signature = parse_signature_hex(r["signature_hex"].as_str().unwrap()).unwrap();
+        core.station_keypair()
+            .public_key()
+            .verify(&body, &signature)
+            .expect("the signature covers the shown body");
     }
 
     #[test]

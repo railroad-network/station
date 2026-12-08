@@ -274,3 +274,81 @@ async fn cli_drives_daemon() {
     station.shutdown().await;
     result.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn charter_sign_renders_the_charter_before_the_signature() {
+    use rrn_governance::charter::{AmendmentRules, Charter, GovernanceStructure};
+
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    write_config(dir.path(), 0);
+    let station = Station::open(StationParams {
+        data_dir: dir.path().to_path_buf(),
+        passphrase: PASSPHRASE.into(),
+        clock: Clock::manual(1_000),
+    })
+    .await
+    .unwrap();
+    let socket = station.socket_path().to_path_buf();
+
+    let result = tokio::task::spawn_blocking(move || {
+        let me: rrn_identity::address::Address = rrn(&socket, &["whoami"]).parse().unwrap();
+        let charter = Charter {
+            version: 1,
+            community_id: "riverbend".into(),
+            founding_principles: vec![],
+            rights_floor: vec![],
+            governance_structure: GovernanceStructure::default(),
+            amendment_rules: AmendmentRules::default(),
+            created_at: 0,
+            founders: vec![me],
+            previous_hash: None,
+        };
+        let body: String = rrn_crypto::serialize::to_canonical_bytes(charter.clone())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let hash = charter.hash().to_hex();
+
+        let out = rrn(
+            &socket,
+            &[
+                "governance",
+                "charter-sign",
+                "--body",
+                &body,
+                "--expect-hash",
+                &hash,
+            ],
+        );
+        let shown = out.find("riverbend — charter v1").expect(&out);
+        let hashed = out.find(&format!("hash:      {hash}")).expect(&out);
+        let pubkey = out.find("pubkey    ").expect(&out);
+        let signature = out.find("signature ").expect(&out);
+        assert!(
+            shown < hashed && hashed < pubkey && pubkey < signature,
+            "{out}"
+        );
+
+        let mismatch = Command::new(RRN)
+            .arg("--socket")
+            .arg(&socket)
+            .args(["governance", "charter-sign", "--body", &body])
+            .args(["--expect-hash", &"00".repeat(32)])
+            .output()
+            .expect("spawn rrn");
+        assert!(
+            !mismatch.status.success(),
+            "a hash mismatch must be refused"
+        );
+        assert!(
+            String::from_utf8_lossy(&mismatch.stderr).contains("not the expected"),
+            "stderr: {}",
+            String::from_utf8_lossy(&mismatch.stderr)
+        );
+    })
+    .await;
+
+    station.shutdown().await;
+    result.unwrap();
+}

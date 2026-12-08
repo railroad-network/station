@@ -586,11 +586,17 @@ enum GovernanceCmd {
     /// the Charter body (`body_hex`) a station founder signs with `charter-sign`.
     CharterStatus,
     /// Sign a shared Charter body with this station's wallet, printing the
-    /// `(pubkey, signature)` a station founder hands back to the coordinator.
+    /// charter and its hash, then the `(pubkey, signature)` a station founder
+    /// hands back to the coordinator. Only a genesis charter that names this
+    /// station as a founder is signed.
     CharterSign {
         /// The Charter body's canonical bytes, hex (the coordinator's `body_hex`).
         #[arg(long = "body")]
         body_hex: String,
+        /// Sign only if the charter hashes to this (hex), as the coordinator
+        /// announced it.
+        #[arg(long = "expect-hash")]
+        expect_hash: Option<String>,
     },
     /// Add a founder's collected signature to the pending Charter (a station
     /// founder's `charter-sign` output), publishing it if the threshold is met.
@@ -1386,16 +1392,20 @@ async fn cmd_governance(
             let v = client.call("governance_pending_charter", json!({})).await?;
             emit(fmt, &v, || Ok(render_pending_charter(&v)))
         }
-        GovernanceCmd::CharterSign { body_hex } => {
+        GovernanceCmd::CharterSign {
+            body_hex,
+            expect_hash,
+        } => {
             let v = client
                 .call(
                     "governance_charter_sign",
-                    json!({ "charter_body_hex": body_hex }),
+                    json!({ "charter_body_hex": body_hex, "expected_charter_hash": expect_hash }),
                 )
                 .await?;
             emit(fmt, &v, || {
                 Ok(format!(
-                    "pubkey    {}\nsignature {}",
+                    "{}\n\npubkey    {}\nsignature {}",
+                    render_charter(&v["charter"]),
                     v["signer_pubkey_hex"].as_str().unwrap_or(""),
                     v["signature_hex"].as_str().unwrap_or(""),
                 ))

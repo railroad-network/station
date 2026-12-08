@@ -11,6 +11,7 @@ use rrn_crypto::keypair::Keypair;
 use rrn_crypto::serialize::{from_canonical_bytes, to_canonical_bytes};
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
+use rrn_ledger::escrow::CertId;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 use rrn_storage::migrations;
@@ -514,6 +515,167 @@ fn a_markerless_gossip_crossing_is_not_activatable_by_a_later_front_door_cosign(
     assert!(
         !is_active(&db, d, t0 + 3),
         "the writer does not activate a markerless crossing via a later front-door co-sign"
+    );
+}
+
+fn certify(db: &Database, st: &Keypair, member: &Keypair, at: i64) -> CertId {
+    use rrn_ledger::escrow::{CertificateRequest, HeadroomCertificate};
+
+    let mut log = AppendLog::new(db);
+    let req = CertificateRequest::new(addr(member), 500, 1, at);
+    let request_id = req.request_id;
+    log.append(SignedPayload::sign(req, member), at).unwrap();
+    let cert = HeadroomCertificate::new(addr(member), 500, request_id, at, at + DAY);
+    let cert_id = cert.cert_id;
+    log.append(SignedPayload::sign(cert, st), at).unwrap();
+    cert_id
+}
+
+fn record_overspend(db: &Database, st: &Keypair, member: &Keypair, cert_id: CertId, at: i64) {
+    use rrn_ledger::escrow::{EquivocationBasis, EquivocationRecord, EvidenceItem};
+    use rrn_ledger::transaction::TransactionProposal;
+
+    let spend = |nonce| {
+        let p = TransactionProposal::new(
+            addr(member),
+            addr(&Keypair::generate()),
+            300,
+            None,
+            nonce,
+            1,
+            i64::MAX / 2,
+        )
+        .with_certificate(cert_id);
+        EvidenceItem::from_signed(&SignedPayload::sign(p, member))
+    };
+    let record = EquivocationRecord::new(
+        addr(member),
+        EquivocationBasis::CertOverspend,
+        Some(cert_id),
+        vec![spend(100), spend(101)],
+        at,
+    );
+    AppendLog::new(db)
+        .append(SignedPayload::sign(record, st), at)
+        .unwrap();
+}
+
+#[derive(Clone, Copy)]
+enum Shrink {
+    Equivocation,
+    EquivocationAfterAnotherEntry,
+    Revocation,
+}
+
+fn activates_after_a_shrink(shrink: Shrink) {
+    let db = fresh_db();
+    let st = station();
+    let t = 20 * rrn_reputation::testutil::WEEK;
+    let members = rrn_reputation::testutil::establish_members(&db, &st, 4, t);
+    publish_charter(&db, &members);
+    let (author, first, dropped, last) = (&members[0], &members[1], &members[2], &members[3]);
+    assert_eq!(emergency::declaration_threshold(4, 67), 3);
+    assert_eq!(emergency::declaration_threshold(3, 67), 2);
+    let cert_id = certify(&db, &st, dropped, t);
+
+    let d = declare(&db, &st, author, DAY, t);
+    cosign(&db, &st, first, d, t);
+    assert!(
+        !is_active(&db, d, t + 1),
+        "two of three is short of the bar"
+    );
+
+    match shrink {
+        Shrink::Equivocation => record_overspend(&db, &st, dropped, cert_id, t),
+        Shrink::EquivocationAfterAnotherEntry => {
+            certify(&db, &st, author, t);
+            record_overspend(&db, &st, dropped, cert_id, t + 1);
+        }
+        Shrink::Revocation => {
+            rrn_reputation::testutil::revoke(&db, &st, &addr(dropped), t + 1);
+        }
+    }
+    let electorate =
+        rrn_reputation::staking::grace_electorate_asof(&db, &[], t + 2, u64::MAX, &st.public_key())
+            .unwrap();
+    assert_eq!(electorate.len(), 3, "the shrink leaves three members");
+    assert!(!electorate.contains(&addr(dropped)));
+    cosign(&db, &st, last, d, t + 2);
+
+    assert!(
+        is_active(&db, d, t + 3),
+        "the co-signature that crosses the lowered bar activates the declaration"
+    );
+    let log = AppendLog::new(&db);
+    assert!(
+        log.iter_from(1).any(|e| {
+            from_canonical_bytes::<EmergencyActivated>(&e.unwrap().payload.bytes)
+                .is_ok_and(|a| a.declaration_hash == d && a.activation_instant == t + 2)
+        }),
+        "the station writes the activation attestation"
+    );
+}
+
+#[test]
+fn a_declaration_activates_after_the_electorate_shrinks() {
+    activates_after_a_shrink(Shrink::EquivocationAfterAnotherEntry);
+}
+
+#[test]
+fn a_declaration_activates_after_an_equivocation_directly_after_a_cosign() {
+    activates_after_a_shrink(Shrink::Equivocation);
+}
+
+#[test]
+fn a_declaration_activates_after_a_revocation_directly_after_a_cosign() {
+    activates_after_a_shrink(Shrink::Revocation);
+}
+
+#[test]
+fn a_declaration_activates_after_a_founder_root_replacement_shrinks_the_electorate() {
+    let db = fresh_db();
+    let st = station();
+    let founders: Vec<Keypair> = (0..4).map(|_| Keypair::generate()).collect();
+    publish_charter(&db, &founders);
+    let t = 1_000_000;
+    assert_eq!(emergency::declaration_threshold(4, 67), 3);
+    assert_eq!(emergency::declaration_threshold(3, 67), 2);
+    let d = declare(&db, &st, &founders[0], DAY, t);
+    cosign(&db, &st, &founders[1], d, t);
+    assert!(!is_active(&db, d, t + 1), "two of four is short of three");
+
+    let remaining: Vec<Address> = founders[..3].iter().map(addr).collect();
+    let params = CharterParams {
+        version: 1,
+        community_id: "commons".into(),
+        founding_principles: vec![],
+        rights_floor: vec![],
+        governance_structure: GovernanceStructure::default(),
+        amendment_rules: AmendmentRules::default(),
+        founders: remaining.clone(),
+        created_at: 0,
+        previous_hash: None,
+    };
+    let replacement = create_charter(params, &founders[..3]).unwrap();
+    store_charter(&mut AppendLog::new(&db), &db, &st, replacement, t + 1).unwrap();
+    let electorate = rrn_reputation::staking::grace_electorate_asof(
+        &db,
+        &remaining,
+        t + 2,
+        u64::MAX,
+        &st.public_key(),
+    )
+    .unwrap();
+    assert_eq!(
+        electorate.len(),
+        3,
+        "the replacement root names three founders"
+    );
+    cosign(&db, &st, &founders[2], d, t + 2);
+
+    assert!(
+        is_active(&db, d, t + 3),
+        "three of three clears the lowered bar of two"
     );
 }
 

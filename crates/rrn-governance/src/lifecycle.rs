@@ -19,50 +19,45 @@ use rrn_crypto::keypair::Keypair;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
-use crate::proposal::{all_proposals, ProposalError, ProposalId};
-use crate::statute::{is_implemented, record_implementation};
-use crate::tally::{tally, ProposalOutcome};
+use crate::derive::{ConcludedMemo, GovernanceState};
+use crate::proposal::{Proposal, ProposalError, ProposalId};
+use crate::statute::record_implementation;
 
 /// Enacts every proposal that has passed and come due as of `now`, appending a
 /// station-signed enactment record for each. Returns the ids enacted this pass.
 ///
-/// A proposal is enacted when it has passed its vote, its `implementation_at` has
-/// arrived (`now >= implementation_at`), and it is not already enacted. A proposal
-/// that cannot be tallied yet — no Charter published, say — is simply left for a
-/// later tick rather than failing the sweep; only a failure to read the proposal
-/// set at all is surfaced.
+/// The sweep visits only [`GovernanceState::due_for_enactment`]: concluded,
+/// passed, `now >= implementation_at`, and not yet enacted. Each goes through the
+/// guarded [`record_implementation`]; one it refuses (a lost race, a frozen
+/// charter) is left for a later tick. With no Charter published nothing is due.
 pub fn enact_due(
     db: &Database,
     station: &Keypair,
     now: i64,
 ) -> Result<Vec<ProposalId>, LifecycleError> {
-    let station_pk = station.public_key();
-    let proposals = {
-        let log = AppendLog::new(db);
-        all_proposals(&log, db, &station_pk)?
-    };
+    let due = GovernanceState::derive(db, &station.public_key())?.due_for_enactment(now)?;
+    Ok(enact(db, station, now, due))
+}
 
+/// [`enact_due`] on a writer that keeps a [`ConcludedMemo`] across sweeps, so a
+/// sweep derives only the proposals still open.
+pub fn enact_due_with(
+    db: &Database,
+    station: &Keypair,
+    now: i64,
+    memo: &mut ConcludedMemo,
+) -> Result<Vec<ProposalId>, LifecycleError> {
+    let due = GovernanceState::derive_with(db, &station.public_key(), now, memo)?
+        .due_for_enactment(now)?;
+    Ok(enact(db, station, now, due))
+}
+
+fn enact(db: &Database, station: &Keypair, now: i64, due: Vec<Proposal>) -> Vec<ProposalId> {
     let mut log = AppendLog::new(db);
-    let mut enacted = Vec::new();
-    for proposal in proposals {
-        if is_implemented(&log, &proposal.proposal_id, &station_pk) {
-            continue;
-        }
-        // A proposal we cannot tally this tick (e.g. no Charter yet) is not due to
-        // be enacted; leave it for later rather than failing the whole sweep.
-        let Ok(counted) = tally(db, &proposal.proposal_id, now, &station_pk) else {
-            continue;
-        };
-        if counted.outcome != Some(ProposalOutcome::Passed) || now < proposal.implementation_at {
-            continue;
-        }
-        // The write path re-checks passage, due-ness, and non-duplication; a lost
-        // race just means we skip it and catch it on the next pass.
-        if record_implementation(&mut log, db, station, &proposal, now).is_ok() {
-            enacted.push(proposal.proposal_id);
-        }
-    }
-    Ok(enacted)
+    due.into_iter()
+        .filter(|p| record_implementation(&mut log, db, station, p, now).is_ok())
+        .map(|p| p.proposal_id)
+        .collect()
 }
 
 /// A reason the enactment sweep could not run to completion.
@@ -81,6 +76,7 @@ mod tests {
     };
     use crate::proposal::{append_proposal, Proposal, ProposalCosign, ProposalKind};
     use crate::statute::{record_implementation, StatuteError};
+    use crate::tally::ProposalOutcome;
     use crate::vote::{SignedVote, Vote, VoteChoice};
     use rrn_crypto::keypair::Keypair;
     use rrn_crypto::signed::SignedPayload;
@@ -1019,5 +1015,334 @@ mod tests {
             .unwrap();
         assert_eq!(effective_charter(&db).unwrap().unwrap(), enacted_first);
         assert_eq!(enacted_ids(&db, due + MONTH), vec![b.proposal_id]);
+    }
+
+    #[test]
+    fn an_enactment_logged_before_the_ballots_does_not_backdate_the_epoch() {
+        let db = fresh_db();
+        let station = test_station();
+        let members = establish_members(&db, &station, 5, NOW);
+        let v1 = genesis_body(&members, GovernanceStructure::default());
+        publish(&db, &members, &v1);
+
+        let v2 = amend(&v1, |c| c.governance_structure.statute_approval_pct = 75);
+        let amendment = proposal_at(
+            &members[0],
+            "Raise the statute bar",
+            ProposalKind::CharterAmendment { new_charter: v2 },
+            &v1,
+            NOW,
+        );
+        append_proposal(
+            &mut AppendLog::new(&db),
+            SignedPayload::sign(amendment.clone(), &members[0]),
+            &db,
+            &station,
+            &v1,
+            NOW,
+        )
+        .unwrap();
+        AppendLog::new(&db)
+            .append(
+                SignedPayload::sign(
+                    crate::statute::ProposalImplemented {
+                        proposal_id: amendment.proposal_id,
+                        implemented_at: amendment.implementation_at,
+                    },
+                    &station,
+                ),
+                NOW,
+            )
+            .unwrap();
+        let statute = proposal_at(&members[0], "Quiet hours", ProposalKind::Statute, &v1, NOW);
+        file_at(&db, &members, &statute, &v1, NOW, &SIXTY_PERCENT_YES);
+        let open_seq = crate::proposal::proposal_records(
+            &AppendLog::new(&db),
+            &statute.proposal_id,
+            &db,
+            &station.public_key(),
+        )
+        .unwrap()
+        .open_seq;
+
+        cosign_and_vote(&db, &members, &amendment, NOW, &[Yes; 5]);
+
+        assert_eq!(
+            crate::tally::charter_at(&db, open_seq, &station.public_key()).unwrap(),
+            Some(v1.clone()),
+            "ballots logged after the enactment record cannot move the epoch back"
+        );
+        assert_eq!(effective_charter(&db).unwrap().unwrap(), v1);
+        assert_eq!(
+            tally_at(&db, &statute, statute.voting_ends_at + 1).outcome,
+            Some(ProposalOutcome::Passed)
+        );
+    }
+
+    #[test]
+    fn cosigns_logged_after_the_enactment_record_do_not_backdate_the_epoch() {
+        use crate::derive::{ConcludedMemo, GovernanceState};
+
+        let db = fresh_db();
+        let station = test_station();
+        let st = station.public_key();
+        let members = establish_members(&db, &station, 5, NOW);
+        let v1 = genesis_body(&members, GovernanceStructure::default());
+        publish(&db, &members, &v1);
+
+        let v2 = amend(&v1, |c| c.governance_structure.statute_approval_pct = 75);
+        let amendment = proposal_at(
+            &members[0],
+            "Raise the statute bar",
+            ProposalKind::CharterAmendment { new_charter: v2 },
+            &v1,
+            NOW,
+        );
+        append_proposal(
+            &mut AppendLog::new(&db),
+            SignedPayload::sign(amendment.clone(), &members[0]),
+            &db,
+            &station,
+            &v1,
+            NOW,
+        )
+        .unwrap();
+        let mut log = AppendLog::new(&db);
+        for m in &members {
+            log.append(vote(m, &amendment, Yes, NOW), NOW).unwrap();
+        }
+        log.append(
+            SignedPayload::sign(
+                crate::statute::ProposalImplemented {
+                    proposal_id: amendment.proposal_id,
+                    implemented_at: amendment.implementation_at,
+                },
+                &station,
+            ),
+            NOW,
+        )
+        .unwrap();
+        let statute = proposal_at(&members[0], "Quiet hours", ProposalKind::Statute, &v1, NOW);
+        file_at(&db, &members, &statute, &v1, NOW, &SIXTY_PERCENT_YES);
+
+        let concluded = statute.voting_ends_at + 1;
+        let mut memo = ConcludedMemo::default();
+        GovernanceState::derive_with(&db, &st, concluded, &mut memo)
+            .unwrap()
+            .tally(&statute.proposal_id, concluded)
+            .unwrap();
+        assert_eq!(memo.len(), 1, "the concluded statute is memoized");
+
+        let mut log = AppendLog::new(&db);
+        for c in &members[1..4] {
+            append_cosign(&mut log, cosign(c, &amendment, concluded), &db, concluded).unwrap();
+        }
+
+        let fresh = GovernanceState::derive(&db, &st).unwrap();
+        assert_eq!(
+            fresh.effective_charter().unwrap(),
+            Some(v1),
+            "co-signatures logged after the enactment record cannot move the epoch back"
+        );
+        assert_eq!(
+            fresh
+                .tally(&statute.proposal_id, concluded)
+                .unwrap()
+                .outcome,
+            Some(ProposalOutcome::Passed)
+        );
+        let memoized = GovernanceState::derive_with(&db, &st, concluded, &mut memo).unwrap();
+        assert_eq!(
+            memoized.charter_timeline().unwrap(),
+            fresh.charter_timeline().unwrap()
+        );
+        assert_eq!(
+            memoized.tally(&statute.proposal_id, concluded).unwrap(),
+            fresh.tally(&statute.proposal_id, concluded).unwrap(),
+            "a memo derive answers as a fresh derive does"
+        );
+    }
+
+    #[test]
+    fn a_proposal_record_logged_after_the_enactment_record_does_not_backdate_the_epoch() {
+        use crate::derive::{ConcludedMemo, GovernanceState};
+
+        let db = fresh_db();
+        let station = test_station();
+        let st = station.public_key();
+        let members = establish_members(&db, &station, 5, NOW);
+        let v1 = genesis_body(&members, GovernanceStructure::default());
+        publish(&db, &members, &v1);
+
+        let v2 = amend(&v1, |c| c.governance_structure.statute_approval_pct = 75);
+        let amendment = proposal_at(
+            &members[0],
+            "Raise the statute bar",
+            ProposalKind::CharterAmendment { new_charter: v2 },
+            &v1,
+            NOW,
+        );
+        let mut log = AppendLog::new(&db);
+        let window = crate::window::build_window(
+            &station,
+            amendment.proposal_id,
+            &amendment.kind,
+            &v1,
+            NOW,
+            None,
+        );
+        log.append(window, NOW).unwrap();
+        for c in &members[1..4] {
+            log.append(cosign(c, &amendment, NOW), NOW).unwrap();
+        }
+        for m in &members {
+            log.append(vote(m, &amendment, Yes, NOW), NOW).unwrap();
+        }
+        log.append(
+            SignedPayload::sign(
+                crate::statute::ProposalImplemented {
+                    proposal_id: amendment.proposal_id,
+                    implemented_at: amendment.implementation_at,
+                },
+                &station,
+            ),
+            NOW,
+        )
+        .unwrap();
+        let statute = proposal_at(&members[0], "Quiet hours", ProposalKind::Statute, &v1, NOW);
+        file_at(&db, &members, &statute, &v1, NOW, &SIXTY_PERCENT_YES);
+
+        let concluded = statute.voting_ends_at + 1;
+        let mut memo = ConcludedMemo::default();
+        GovernanceState::derive_with(&db, &st, concluded, &mut memo)
+            .unwrap()
+            .tally(&statute.proposal_id, concluded)
+            .unwrap();
+        assert_eq!(memo.len(), 1, "the concluded statute is memoized");
+
+        AppendLog::new(&db)
+            .append(SignedPayload::sign(amendment, &members[0]), concluded)
+            .unwrap();
+
+        let fresh = GovernanceState::derive(&db, &st).unwrap();
+        assert_eq!(
+            fresh.effective_charter().unwrap(),
+            Some(v1),
+            "a proposal record logged after the enactment record cannot move the epoch back"
+        );
+        assert_eq!(
+            fresh
+                .tally(&statute.proposal_id, concluded)
+                .unwrap()
+                .outcome,
+            Some(ProposalOutcome::Passed)
+        );
+        let memoized = GovernanceState::derive_with(&db, &st, concluded, &mut memo).unwrap();
+        assert_eq!(
+            memoized.charter_timeline().unwrap(),
+            fresh.charter_timeline().unwrap()
+        );
+        assert_eq!(
+            memoized.tally(&statute.proposal_id, concluded).unwrap(),
+            fresh.tally(&statute.proposal_id, concluded).unwrap(),
+            "a memo derive answers as a fresh derive does"
+        );
+    }
+
+    #[test]
+    fn a_declaration_logged_after_its_activation_marker_does_not_leave_the_memo_stale() {
+        use crate::derive::{ConcludedMemo, GovernanceState};
+        use crate::emergency::{
+            EmergencyActivated, EmergencyCosign, EmergencyDeclaration, EmergencyDeclarationAdmitted,
+        };
+
+        let db = fresh_db();
+        let station = test_station();
+        let st = station.public_key();
+        let members = establish_members(&db, &station, 5, NOW);
+        let v1 = genesis_body(&members, GovernanceStructure::default());
+        publish(&db, &members, &v1);
+
+        let declaration = EmergencyDeclaration {
+            community_id: "commons".into(),
+            author: addr(&members[0]),
+            reason: "storm".into(),
+            scope: "flood".into(),
+            duration_secs: 7 * DAY,
+            stated_renewal_index: 0,
+            previous_declaration_hash: None,
+            created_at: NOW - 10,
+        };
+        let hash = declaration.hash();
+        let mut log = AppendLog::new(&db);
+        log.append(
+            SignedPayload::sign(
+                EmergencyDeclarationAdmitted {
+                    declaration_hash: hash,
+                    admitted_at: NOW - 10,
+                },
+                &station,
+            ),
+            NOW - 10,
+        )
+        .unwrap();
+        for m in &members[1..] {
+            log.append(
+                SignedPayload::sign(
+                    EmergencyCosign {
+                        declaration_hash: hash,
+                        signer: addr(m),
+                    },
+                    m,
+                ),
+                NOW - 5,
+            )
+            .unwrap();
+        }
+        log.append(
+            SignedPayload::sign(
+                EmergencyActivated {
+                    declaration_hash: hash,
+                    activation_instant: NOW - 1,
+                    scheduled_expiry: NOW - 1 + 7 * DAY,
+                    renewal_count: 0,
+                },
+                &station,
+            ),
+            NOW - 1,
+        )
+        .unwrap();
+
+        let measure = proposal_at(
+            &members[0],
+            "Ration water",
+            ProposalKind::Emergency {
+                expires_at: NOW + 3 * DAY,
+            },
+            &v1,
+            NOW,
+        );
+        file_at(&db, &members, &measure, &v1, NOW, &[Yes, Yes]);
+
+        let concluded = measure.voting_ends_at + 1;
+        let mut memo = ConcludedMemo::default();
+        GovernanceState::derive_with(&db, &st, concluded, &mut memo)
+            .unwrap()
+            .tally(&measure.proposal_id, concluded)
+            .unwrap();
+        assert_eq!(memo.len(), 1, "the concluded measure is memoized");
+
+        AppendLog::new(&db)
+            .append(SignedPayload::sign(declaration, &members[0]), concluded)
+            .unwrap();
+
+        let fresh = GovernanceState::derive(&db, &st).unwrap();
+        let fresh_tally = fresh.tally(&measure.proposal_id, concluded).unwrap();
+        let memoized = GovernanceState::derive_with(&db, &st, concluded, &mut memo).unwrap();
+        assert_eq!(
+            memoized.tally(&measure.proposal_id, concluded).unwrap(),
+            fresh_tally,
+            "a memo derive answers as a fresh derive does"
+        );
     }
 }

@@ -1063,3 +1063,21 @@ the second is implemented (option A) with its reading recorded here.*
     member, not about a bare majority: the smallest majority `⌊N/2⌋+1` actually reaches the
     two-thirds bar at N ∈ {3, 4, 6} — the author-plus-one at N = 3 is exactly such a case —
     and only falls short of it at N = 5 and every N ≥ 7.)
+
+- **2026-12-08 — the charter freeze holds from the activation instant inclusive.** The
+  2026-09-09 reading (i) — a record admitted in the exact second of activation is
+  ungoverned — still governs window compression and the electorate pin. It does not
+  govern the §3b freeze: an amendment, its enactment, or a replacement founder charter
+  admitted after the activation attestation at an admission instant equal to the
+  activation instant is frozen. The edge was not one tick: while the station clock sits
+  at or behind the activation instant every admission is clamped to it. The freeze is a
+  write-door rule, so replay is unchanged.
+
+## Amended by ADR-0039 (Accepted, 2026-12-08)
+
+[ADR-0039](0039-cosign-threshold-clamps-at-every-electorate-size.md) clamps the co-sign
+publication threshold to `min(DEFAULT_COSIGN_THRESHOLD, |electorate| − 1)` at every
+electorate size. Where this ADR's publication gate says `DEFAULT_COSIGN_THRESHOLD = 3`
+outside grace, an emergency proposal in a community of exactly three established members
+now publishes on the other two members' co-signatures. The declaration threshold and every
+other rule here are unchanged.

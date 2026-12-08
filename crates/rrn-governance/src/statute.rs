@@ -42,12 +42,9 @@ use rrn_crypto::signed::SignedPayload;
 use rrn_storage::db::Database;
 use rrn_storage::log::{AppendLog, LogEntry};
 
-use crate::proposal::{
-    check_amendment_chains, proposal_records, Proposal, ProposalError, ProposalId, ProposalKind,
-};
-use crate::tally::{
-    charter_in_force, charter_timeline, concluded_outcome, tally, ProposalOutcome, TallyError,
-};
+use crate::derive::GovernanceState;
+use crate::proposal::{check_amendment_chains, Proposal, ProposalError, ProposalId, ProposalKind};
+use crate::tally::{charter_in_force, ProposalOutcome, TallyError};
 
 /// Discriminant carried in the `kind` field of a [`ProposalImplemented`]'s
 /// canonical CBOR, so log replay can tell an enactment record apart.
@@ -155,8 +152,8 @@ pub fn record_implementation(
     {
         return Err(StatuteError::CharterFrozenByEmergency(proposal.proposal_id));
     }
-    if tally(db, &proposal.proposal_id, now, &station_pk)?.outcome != Some(ProposalOutcome::Passed)
-    {
+    let state = GovernanceState::derive(db, &station_pk)?;
+    if state.tally(&proposal.proposal_id, now)?.outcome != Some(ProposalOutcome::Passed) {
         return Err(StatuteError::NotPassed(proposal.proposal_id));
     }
     if now < proposal.implementation_at {
@@ -167,12 +164,12 @@ pub fn record_implementation(
         });
     }
     if let ProposalKind::CharterAmendment { new_charter } = &proposal.kind {
-        let timeline = charter_timeline(db, &station_pk)?;
-        let open_seq = proposal_records(log, &proposal.proposal_id, db, &station_pk)?.open_seq;
+        let timeline = state.charter_timeline()?;
+        let open_seq = state.records(&proposal.proposal_id)?.open_seq;
         let chains = |governing: Option<&crate::charter::Charter>| {
             governing.is_some_and(|g| check_amendment_chains(new_charter, g).is_ok())
         };
-        if !chains(charter_in_force(&timeline, open_seq))
+        if !chains(charter_in_force(timeline, open_seq))
             || !chains(timeline.last().map(|e| &e.charter))
         {
             return Err(StatuteError::AmendmentDoesNotChain(proposal.proposal_id));
@@ -190,7 +187,8 @@ pub fn record_implementation(
 /// Charter in force at its open position, and its enactment time was at or after
 /// its `implementation_at`. A later amendment changes neither answer. A
 /// [`CharterAmendment`](ProposalKind::CharterAmendment) is kept only when its
-/// enactment record opened an epoch of the [`charter_timeline`], so a listed
+/// enactment record opened an epoch of the
+/// [`charter_timeline`](crate::tally::charter_timeline), so a listed
 /// amendment is always one whose Charter took force.
 ///
 /// This is the queryable statutes surface. It re-derives legitimacy so a gossiped
@@ -203,59 +201,7 @@ pub fn enacted_statutes(
     now: i64,
     station: &PublicKey,
 ) -> Result<Vec<EnactedStatute>, StatuteError> {
-    let log = AppendLog::new(db);
-    let timeline = charter_timeline(db, station)?;
-    let mut out = Vec::new();
-    for entry in log.iter_from(1) {
-        let entry = entry?;
-        let Ok(record) = from_canonical_bytes::<ProposalImplemented>(&entry.payload.bytes) else {
-            continue;
-        };
-        // A non-station enactment record is skipped — a forged one never
-        // enters the in-force set.
-        if entry.payload.signer != *station {
-            continue;
-        }
-        // The enactment must name a proposal this log holds as authorized...
-        let records = proposal_records(&log, &record.proposal_id, db, station)?;
-        let Some(proposal) = records.proposal.clone() else {
-            continue;
-        };
-        // ...that genuinely passed, at or after its implementation time.
-        if record.implemented_at < proposal.implementation_at {
-            continue;
-        }
-        // §1 — an Emergency measure lapses at its `expires_at`: past that it has no
-        // effect, so it drops out of the in-force set (enforced kind-wide, whether it
-        // passed on the compressed path or the ordinary Emergency path).
-        if let ProposalKind::Emergency { expires_at } = proposal.kind {
-            if now > expires_at {
-                continue;
-            }
-        }
-        let Some(governing) = charter_in_force(&timeline, records.open_seq) else {
-            continue;
-        };
-        if concluded_outcome(db, &records, governing, station)? != Some(ProposalOutcome::Passed) {
-            continue;
-        }
-        if matches!(proposal.kind, ProposalKind::CharterAmendment { .. })
-            && !timeline.iter().any(|epoch| epoch.from_seq == entry.seq)
-        {
-            continue;
-        }
-        if out
-            .iter()
-            .any(|s: &EnactedStatute| s.proposal.proposal_id == proposal.proposal_id)
-        {
-            continue;
-        }
-        out.push(EnactedStatute {
-            proposal,
-            implemented_at: record.implemented_at,
-        });
-    }
-    Ok(out)
+    Ok(GovernanceState::derive(db, station)?.enacted_statutes(now)?)
 }
 
 /// A reason an enactment could not be recorded, or a stored record could not be

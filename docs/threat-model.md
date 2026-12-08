@@ -2877,15 +2877,49 @@ channel.
   *distinct established* members other than the author co-sign it (`append_cosign`
   + `proposal_records`). A motion nobody else with standing will endorse never
   opens for voting, so the flood a lone attacker can create is un-cosigned noise
-  that `phase` leaves in Deliberation. During bootstrap grace the threshold is
-  clamped to `min(3, electorate − 1)` (`effective_cosign_threshold`), so a
-  one-member electorate publishes with no co-signers — the ADR-0015 grace cost.
-- *Residual risk:* there is **no per-identity rate limit** on proposal or
-  co-signature submission yet, so an established member (or a colluding cosigned
-  group of them) can still author many proposals and consume community attention;
-  un-cosigned proposals also still occupy the log and the derived list even though
-  they cannot pass. The cosign threshold is a fixed constant, not Charter-tunable
-  in Phase 1, so a community cannot raise its own spam bar.
+  that `phase` leaves in Deliberation. At every electorate size the threshold is
+  clamped to `min(3, electorate − 1)` (`effective_cosign_threshold`, ADR-0039),
+  read at the proposal's open log position. During grace a one-member electorate
+  publishes with no co-signers, the ADR-0015 grace cost. Outside grace a
+  community of exactly three established members publishes on the other two
+  members' co-signatures; with four or more the bar is three. The threshold is
+  derived, not stored, so a proposal that opened at exactly three established
+  members with two co-signatures reads as published once a station runs this
+  rule. Until both are upgraded, a writer and a replica disagree about such a
+  proposal.
+  An author may hold at most `MAX_OPEN_PROPOSALS_PER_AUTHOR` (5) open proposals at
+  once: `append_proposal` counts the author's proposals whose station-attested
+  window has not closed at the admission instant, every kind included, and refuses
+  a sixth with `TooManyOpenProposals` (`rejected` over DTN). The bound is a
+  front-door rule; replay does not re-apply it.
+- *Residual risk:* a colluding group of established members can hold 5 open
+  proposals each. Co-signature submission
+  has no per-identity rate limit, and un-cosigned proposals still occupy the log
+  and the derived list even though they cannot pass. The cosign threshold is a
+  fixed constant, not Charter-tunable in Phase 1, so a community cannot raise its
+  own spam bar.
+
+#### Governance derivation cost
+
+- *Threat:* every governance read and the hourly enactment sweep re-derive each
+  proposal from the log, so the one core thread spends time quadratic in the
+  number of proposals, and a member who files many proposals slows every phone
+  read and sweep.
+- *Mitigation (shipped):* a request derives governance state in one log pass plus
+  one scoring context per distinct electorate pin it touches, built lazily
+  (`rrn_governance::derive::GovernanceState`). An equivalence property test holds
+  it to the per-proposal derivation it replaced. The writer memoizes the settled
+  facts of every proposal whose window has closed (`ConcludedMemo`), so the hourly
+  sweep and phone reads cost O(N · open proposals) for a log of N entries; the
+  sweep visits only passed, due, unenacted proposals. The memo is a cache: in
+  memory only, empty after a restart, never read by an append guard or on a
+  replica, and cleared if the founder charter or the emergency timeline changes,
+  or a co-signature or ballot for a memoized proposal is logged after it was
+  memoized.
+- *Residual risk:* each open proposal still costs a scoring context per request,
+  so a colluding group of established members holding 5 open proposals each sets
+  the per-request cost; the first derivation after a restart pays for every
+  proposal once.
 
 #### Vote buying and coercion
 
@@ -2948,9 +2982,11 @@ channel.
   refuses one that does not, the enactment write path will not record it, and
   the charter timeline skips it. The timeline folds an amendment into force at
   its station-signed enactment record only if it re-derives as Passed under the
-  charter in force at its own open position and chains onto both that charter
-  and the latest one. The proposal view and `rrn governance show` carry the
-  replacement charter, its hash, the charter it amends, whether it chains, and a
+  charter in force at its own open position, judged only on records logged
+  before that record (its proposal record, window, co-signatures, and ballots),
+  and chains onto both that charter and the latest one. The proposal view and
+  `rrn governance show` carry the replacement charter, its hash, the charter it
+  amends, whether it chains, and a
   field-by-field change list, so a member sees what they are voting in.
 - *Residual risk (TOFU):* founding is **trust-on-first-use** — the first Charter
   that clears its own founder threshold defines who the founders are, with no
@@ -2977,6 +3013,16 @@ channel.
   founder-signing ceremony, where each founder signs on their own device and only
   signatures are collected, is Phase 3. The solo-bootstrap default (station wallet
   as sole founder, threshold 1) avoids the issue entirely.
+- *Mitigation (shipped), a station founder signing a shared body:* `rrn governance
+  charter-sign` (`governance_charter_sign`) makes the station key sign a body the
+  coordinator shares, so it signs only what it can show. The bytes must be exactly
+  the canonical encoding of a Charter (an extra map key is refused, so the signed
+  bytes can never also carry a `kind` another station-signed record type would
+  accept; every station-signed record type requires its `kind`), the charter must
+  pass `Charter::validate`, it must be a genesis (version 1, no `previous_hash`), and
+  it must name this station as a founder. With `--expect-hash` the charter must
+  hash to the value the coordinator announced. The CLI prints the rendered charter
+  and its hash above the pubkey and signature.
 
 #### Enactment forgery
 
@@ -3028,11 +3074,13 @@ then lapses* — and withhold every adjacent one.
   back-dated earlier (legal under ADR-0022 §3) cannot enter the pinned set — closing
   the "declare, then manufacture members, then vote" path.
 - *Tampering — restructuring under cover of crisis.* The charter is frozen on
-  **both** doors while an emergency holds: a `CharterAmendment` is refused at
-  admission (`CharterFrozenByEmergency`) and its enactment deferred until lapse
-  (`record_implementation` / `enact_due`), and a replacement founder-authorized
-  charter is refused at admission on **both** founder-charter write doors
-  (`CharterError::FrozenByEmergency` via `check_charter_freeze`, called by
+  **both** doors while an emergency holds, inclusive of the activation instant
+  (`ActiveEmergency::freezes`; window compression and the electorate pin keep the
+  strict boundary of ADR-0023's 2026-09-09 reading): a `CharterAmendment` is
+  refused at admission (`CharterFrozenByEmergency`) and its enactment deferred
+  until lapse (`record_implementation` / `enact_due`), and a replacement
+  founder-authorized charter is refused at admission on **both** founder-charter
+  write doors (`CharterError::FrozenByEmergency` via `check_charter_freeze`, called by
   `charter::store_charter` and the ceremony's `store_pending_charter`, judged at
   the monotone-clamped admission instant). `founder_charter` selects the highest
   version, ties broken by the later seq, so the guard keys on "a root already
@@ -3215,6 +3263,15 @@ implementation, and adds two station-signed record kinds
   stays as defence in depth (`emergency_activation_ttl.rs`). The residual below
   (a replica's own derived views are empty until it knows the writer's key) is the
   remaining, contained consequence.
+- *Residual risk — a disowned activation leaves a declaration open.* The writer
+  judges each earlier candidate under the founder root in force at its position,
+  but replay judges a past activation under the current root. If a founder-root
+  replacement after an emergency ends makes replay drop that activation, the
+  declaration shows `Pending` again and can never activate a second time: its
+  earlier candidate still crossed under the old root, so the writer fails closed.
+  Until the 7-day declaration TTL, the co-sign door keeps admitting co-signatures
+  toward it that cannot take effect. It needs a founder-root replacement inside
+  that window.
 
 ## Mobile client (Phase 1)
 
@@ -4832,9 +4889,11 @@ entry citing its ADR or the section that owns it.
   still anchor enrolled identities, each at a capped rate (see [Sybil clusters and
   manufactured standing](#sybil-clusters-and-manufactured-standing)). Statistical
   graph analysis is Phase 3.
-- **Governance has no spam bound, no ballot secrecy, and a capturable bootstrap
-  electorate.** Nothing rate-limits proposals from a standing member; the
-  cosign threshold is a fixed constant (clamped *down* during grace); ballots
+- **Governance has a thin spam bound, no ballot secrecy, and a capturable bootstrap
+  electorate.** A standing member may hold at most five open proposals, but a
+  colluding group of established members can hold five each; the
+  cosign threshold is a fixed constant, clamped *down* to the electorate at
+  every size (ADR-0039) and not Charter-tunable; ballots
   carry the voter's address in clear; a one- or two-member electorate trivially
   passes statutes (ADR-0012, ADR-0015); an enacted statute is only *recorded*
   as in force. See [`rrn-governance`](#rrn-governance).
@@ -4911,8 +4970,9 @@ entry citing its ADR or the section that owns it.
   unreachable peer can cost, but no surface — bundle submission, receipt fetch,
   marketplace, governance, vouches, the socket, the peer port — limits how
   *often* one identity may call it. The transport-level exceptions are the SMS
-  per-sender cap and the LoRa airtime budget. The pairing gate bounds *who*, not
-  *how often*; at pilot scale that is the accepted bound. A replica pulls in
+  per-sender cap and the LoRa airtime budget; governance bounds how many
+  proposals one author holds open (five), not how often they call. The pairing
+  gate bounds *who*, not *how often*; at pilot scale that is the accepted bound. A replica pulls in
   bounded pages from an in-memory cursor, so a replica restart re-pulls the chain
   once; `seen_outbox_*`/`outbox_forks` are never
   pruned; O(N) replay has no snapshotting.

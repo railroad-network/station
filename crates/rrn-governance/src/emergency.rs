@@ -55,7 +55,7 @@ use rrn_reputation::staking::grace_electorate_asof;
 use rrn_storage::db::Database;
 use rrn_storage::log::{AppendLog, LogEntry};
 
-use crate::charter::{founder_charter, CharterError};
+use crate::charter::{founder_charter, Charter, CharterError, FounderRoot};
 use crate::proposal::{founder_set, is_eligible_asof, ProposalError, ProposalKind};
 use crate::tally::TallyError;
 
@@ -699,6 +699,18 @@ impl ActiveEmergency {
             && self.lapsed_at_seq.is_none_or(|lapse| seq < lapse)
     }
 
+    /// Whether the §3b charter freeze holds for a record admitted at log position
+    /// `seq` and station-admission instant `admitted_at`: the span of
+    /// [`governs`](Self::governs), inclusive at the activation instant (ADR-0023
+    /// §3b, 2026-12-08 clarification). Write-door checks only; compression, the
+    /// electorate pin and replay use [`governs`](Self::governs).
+    pub fn freezes(&self, admitted_at: i64, seq: u64) -> bool {
+        seq > self.activation_seq
+            && self.activation_instant <= admitted_at
+            && admitted_at <= self.scheduled_expiry
+            && self.lapsed_at_seq.is_none_or(|lapse| seq < lapse)
+    }
+
     /// Whether this emergency is in force *as a community-wide state* as of station
     /// instant `now`: activated at or before `now`, not past its scheduled expiry,
     /// and not ended by a lapse. Unlike [`governs`](Self::governs) — which positions
@@ -1293,15 +1305,28 @@ pub fn active_emergency_at(
         .find(|e| e.governs(admitted_at, seq)))
 }
 
-/// Whether *any* emergency is active (declared, unlapsed, and within its scheduled
-/// span) as of station instant `now` — the community-wide predicate the charter
-/// freeze keys off (ADR-0023 §3b). Independent of any one proposal's position.
+/// The emergency, if any, whose §3b charter freeze holds for a record admitted at
+/// station instant `admitted_at` and log position `seq` ([`ActiveEmergency::freezes`]).
+/// The earliest-activated one if several do.
+pub fn freezing_emergency_at(
+    db: &Database,
+    admitted_at: i64,
+    seq: u64,
+    station: &PublicKey,
+) -> Result<Option<ActiveEmergency>, EmergencyError> {
+    Ok(emergency_timeline(db, station)?
+        .into_iter()
+        .find(|e| e.freezes(admitted_at, seq)))
+}
+
+/// Whether *any* emergency freezes the charter ([`ActiveEmergency::freezes`]) at
+/// station instant `now`, regardless of log position (ADR-0023 §3b).
 pub fn is_emergency_active_now(
     db: &Database,
     now: i64,
     station: &PublicKey,
 ) -> Result<bool, EmergencyError> {
-    Ok(active_emergency_at(db, now, u64::MAX, station)?.is_some())
+    Ok(freezing_emergency_at(db, now, u64::MAX, station)?.is_some())
 }
 
 /// A declaration's activation status, as re-derived from the log (ADR-0027).
@@ -1567,19 +1592,17 @@ fn next_admission(log: &AppendLog, now: i64) -> Result<(u64, i64), EmergencyErro
 /// these bars cannot be re-tuned mid-crisis. Falls back to the hard floors/ceiling
 /// if no Charter is published.
 fn emergency_params(db: &Database) -> Result<(u8, u32), EmergencyError> {
-    Ok(match founder_charter(db)? {
-        Some(c) => (
-            c.charter()
-                .governance_structure
-                .effective_emergency_declaration_pct(),
-            c.charter()
-                .governance_structure
-                .effective_max_consecutive_renewals(),
-        ),
-        None => (
-            EMERGENCY_DECLARATION_PCT_FLOOR,
-            MAX_CONSECUTIVE_RENEWALS_CEILING,
-        ),
+    let signed = founder_charter(db)?;
+    let root = signed.as_ref().map(|s| s.charter());
+    let max_renewals = root.map_or(MAX_CONSECUTIVE_RENEWALS_CEILING, |c| {
+        c.governance_structure.effective_max_consecutive_renewals()
+    });
+    Ok((declaration_pct_of(root), max_renewals))
+}
+
+fn declaration_pct_of(root: Option<&Charter>) -> u8 {
+    root.map_or(EMERGENCY_DECLARATION_PCT_FLOOR, |c| {
+        c.governance_structure.effective_emergency_declaration_pct()
     })
 }
 
@@ -1831,6 +1854,80 @@ fn cosign_already_present(
     Ok(false)
 }
 
+/// Whether the declaration at `decl_seq`, or a self-signed co-signature toward it
+/// before `crossing_record_seq`, reached the bar at its own pin
+/// counting signatures up to itself (ADR-0027 D1).
+fn an_earlier_candidate_crossed(
+    log: &AppendLog,
+    db: &Database,
+    decl: &EmergencyDeclaration,
+    decl_hash: &Hash,
+    decl_seq: u64,
+    crossing_record_seq: u64,
+    station: &PublicKey,
+) -> Result<bool, EmergencyError> {
+    let mut root = FounderRoot::default();
+    for entry in log.iter_from(1) {
+        let entry = entry?;
+        if entry.seq >= crossing_record_seq {
+            break;
+        }
+        let candidate = entry.seq == decl_seq
+            || (entry.seq > decl_seq
+                && from_canonical_bytes::<EmergencyCosign>(&entry.payload.bytes).is_ok_and(|c| {
+                    c.declaration_hash == *decl_hash
+                        && Address::from_public_key(entry.payload.signer) == c.signer
+                }));
+        if candidate
+            && crosses_at_pin(
+                log,
+                db,
+                root.charter().map_or(&[], |c| &c.founders),
+                decl,
+                decl_hash,
+                decl_seq,
+                (entry.created_at, entry.seq),
+                entry.seq,
+                declaration_pct_of(root.charter()),
+                station,
+            )?
+        {
+            return Ok(true);
+        }
+        root.observe(&entry);
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn crosses_at_pin(
+    log: &AppendLog,
+    db: &Database,
+    founders: &[Address],
+    decl: &EmergencyDeclaration,
+    decl_hash: &Hash,
+    decl_seq: u64,
+    (pin_time, pin_seq): (i64, u64),
+    upto_seq: u64,
+    declaration_pct: u8,
+    station: &PublicKey,
+) -> Result<bool, EmergencyError> {
+    let n = grace_electorate_asof(db, founders, pin_time, pin_seq, station)?.len();
+    let sigs = eligible_signatures(
+        log,
+        db,
+        founders,
+        decl_hash,
+        &decl.author,
+        decl_seq,
+        pin_time,
+        pin_seq,
+        upto_seq,
+        station,
+    )?;
+    Ok(crossing_seq(&sigs, declaration_threshold(n, declaration_pct)).is_some())
+}
+
 /// Evaluates the just-appended crossing record (visible uncommitted in `batch`'s
 /// open transaction) and, if it is the declaration's **first threshold crossing**,
 /// writes the station marker into the **same** batch (ADR-0027 D1/D1b):
@@ -1843,11 +1940,11 @@ fn cosign_already_present(
 /// `crossing_record_seq` is the seq of the record this front-door call just
 /// appended and is deciding on — the declaration (its author's signature) for
 /// [`append_declaration`], or the co-signature for [`append_cosign`]. The marker is
-/// written **only** when the threshold-th distinct signature sits at that seq, i.e.
-/// this record *is* the first crossing. If the count already reached the threshold
-/// at an earlier position that carries no marker — a crossing record that reached
-/// the log by gossip [`append_raw`](rrn_storage::log::AppendLog::append_raw) rather
-/// than through this front door — the crossing is **markerless** and ADR-0027 D1b
+/// written **only** when this record *is* the first crossing (ADR-0027 D1,
+/// 2026-12-08 clarification). If an earlier candidate crossed without a marker — a
+/// crossing record that reached the log by gossip
+/// [`append_raw`](rrn_storage::log::AppendLog::append_raw) rather than through this
+/// front door — the crossing is **markerless** and ADR-0027 D1b
 /// makes it *not activatable*: fail closed here, the same way replay does, so a
 /// bypassed crossing can never be revived by a later front-door co-signature. (The
 /// broader "gossip ingest bypasses every front-door gate" surface — eligibility,
@@ -1891,30 +1988,30 @@ fn try_activate(
     let tail_seq = act_seq - 1;
     let (declaration_pct, max_renewals) = emergency_params(db)?;
 
-    let n = grace_electorate_asof(db, &founders, act_time, act_seq, &station.public_key())?.len();
-    let threshold = declaration_threshold(n, declaration_pct);
-    let sigs = eligible_signatures(
+    if !crosses_at_pin(
         &log,
         db,
         &founders,
+        &decl,
         decl_hash,
-        &decl.author,
         decl_seq,
-        act_time,
-        act_seq,
+        (act_time, act_seq),
         tail_seq,
-        &station.public_key(),
-    )?;
-    match crossing_seq(&sigs, threshold) {
-        // This front-door record *is* the first crossing — write its marker.
-        Some(cross) if cross == crossing_record_seq => {}
-        // The threshold was already reached at an earlier position that carries no
-        // marker (a crossing record admitted by gossip `append_raw`, bypassing this
-        // front door). ADR-0027 D1b: a markerless crossing is not activatable — fail
-        // closed, so no later front-door co-signature can revive it.
-        Some(_) => return Ok(()),
-        // Not the crossing yet.
-        None => return Ok(()),
+        declaration_pct,
+        &station_pk,
+    )? {
+        return Ok(());
+    }
+    if an_earlier_candidate_crossed(
+        &log,
+        db,
+        &decl,
+        decl_hash,
+        decl_seq,
+        crossing_record_seq,
+        &station_pk,
+    )? {
+        return Ok(());
     }
 
     // ADR-0027 D2: fail closed on the TTL against the declaration's signed

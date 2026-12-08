@@ -34,6 +34,7 @@
 #![warn(missing_docs)]
 
 pub mod charter;
+pub mod derive;
 pub mod emergency;
 pub mod lifecycle;
 pub mod proposal;

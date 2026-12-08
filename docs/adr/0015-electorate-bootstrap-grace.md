@@ -231,3 +231,13 @@ member* as enrolled, anchored through the founder chain of trust, effective
 composite ≥ 2.0, and not the station identity (§12). "Adds no sybil surface"
 stays true of seating founders, but grace *ending* was manipulable until
 ADR-0038. The predicate and threshold are unchanged.
+
+## Amended by ADR-0039 (Accepted, 2026-12-08)
+
+[ADR-0039](0039-cosign-threshold-clamps-at-every-electorate-size.md) replaces the
+last sentence of §3's co-signing bullet. The co-sign threshold clamps to
+`min(threshold, |electorate| − 1)` at every electorate size, not only during
+grace, so a community of exactly three established members publishes a proposal
+on the other two members' co-signatures. With four or more the configured
+threshold applies, as before. The grace predicate, the grace threshold and the
+electorate are unchanged.
