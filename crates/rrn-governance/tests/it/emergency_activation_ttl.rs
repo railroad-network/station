@@ -563,10 +563,11 @@ fn record_overspend(db: &Database, st: &Keypair, member: &Keypair, cert_id: Cert
 #[derive(Clone, Copy)]
 enum Shrink {
     Equivocation,
+    EquivocationAfterAnotherEntry,
     Revocation,
 }
 
-fn activates_after_a_shrink_directly_after_a_cosign(shrink: Shrink) {
+fn activates_after_a_shrink(shrink: Shrink) {
     let db = fresh_db();
     let st = station();
     let t = 20 * rrn_reputation::testutil::WEEK;
@@ -586,10 +587,19 @@ fn activates_after_a_shrink_directly_after_a_cosign(shrink: Shrink) {
 
     match shrink {
         Shrink::Equivocation => record_overspend(&db, &st, dropped, cert_id, t),
+        Shrink::EquivocationAfterAnotherEntry => {
+            certify(&db, &st, author, t);
+            record_overspend(&db, &st, dropped, cert_id, t + 1);
+        }
         Shrink::Revocation => {
             rrn_reputation::testutil::revoke(&db, &st, &addr(dropped), t + 1);
         }
     }
+    let electorate =
+        rrn_reputation::staking::grace_electorate_asof(&db, &[], t + 2, u64::MAX, &st.public_key())
+            .unwrap();
+    assert_eq!(electorate.len(), 3, "the shrink leaves three members");
+    assert!(!electorate.contains(&addr(dropped)));
     cosign(&db, &st, last, d, t + 2);
 
     assert!(
@@ -607,13 +617,18 @@ fn activates_after_a_shrink_directly_after_a_cosign(shrink: Shrink) {
 }
 
 #[test]
+fn a_declaration_activates_after_the_electorate_shrinks() {
+    activates_after_a_shrink(Shrink::EquivocationAfterAnotherEntry);
+}
+
+#[test]
 fn a_declaration_activates_after_an_equivocation_directly_after_a_cosign() {
-    activates_after_a_shrink_directly_after_a_cosign(Shrink::Equivocation);
+    activates_after_a_shrink(Shrink::Equivocation);
 }
 
 #[test]
 fn a_declaration_activates_after_a_revocation_directly_after_a_cosign() {
-    activates_after_a_shrink_directly_after_a_cosign(Shrink::Revocation);
+    activates_after_a_shrink(Shrink::Revocation);
 }
 
 // --- D3 idempotency ordering + negative replay of the refusal marker ---------
