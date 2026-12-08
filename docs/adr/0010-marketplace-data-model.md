@@ -371,6 +371,53 @@ subsidy rule, are unchanged. This narrows the Services pricing rule for one
 sub-case. It changes neither the decision nor the Status, and adds no wire
 format.
 
+## Clarification (2026-12-07) — provider termination of an in-arrears contract
+
+*Decided by the maintainer on 2026-10-12, while ratifying ADR-0018
+Clarification (2026-10-12) point 2. In force with the change that appends this
+section.*
+
+ADR-0018 Clarification (2026-10-12) point 2 holds back a contract charge that
+would take its debtor below the debt floor, and the charge sweep levies an
+early-termination penalty only once every billable period is charged. Point 2
+records the residual: a provider who ends a contract the buyer has stopped
+paying still owes the penalty, and pays it to that buyer once the overdue
+periods clear. A buyer could spend their own headroom to leave the provider two
+choices: serve for free, or pay to leave. This section closes that residual.
+
+1. **Whether a contract was in arrears at its termination is decided from the
+   log, by position.** Take the termination entry's log position and its
+   admission time (the entry's `created_at`, ADR-0022 §1). Count the
+   station-signed charges for the contract that carry a real period index (not
+   the penalty's) at log positions before the termination entry. The contract
+   was in arrears if, at the admission time and with that many periods charged,
+   a period is billable. No party timestamp enters the test (ADR-0022 §3, §5),
+   and no charge appended after the termination entry changes it.
+2. **A provider who ends an in-arrears contract owes no early-termination
+   penalty.** The charge sweep never appends that penalty and never retries it.
+   A buyer who ends a contract, and a provider who ends one that is not in
+   arrears, owe the penalty as before.
+3. **Overdue periods are still owed.** The waiver removes only the penalty.
+   The sweep still charges every period that falls due through the notice
+   window, floor-checked against the buyer.
+
+A period is billable from the moment it falls due until the sweep charges it.
+A provider termination admitted in that gap also waives the penalty, even when
+the buyer could pay. The gap is at least one sweep interval after each period
+boundary, longer after a station restart or a backlog of more than one sweep's
+cap, and a provider can see when the next period falls due. Charging due
+periods at the termination door would close the gap without changing point 1.
+That choice is left open.
+
+The station's contract detail view reports the outcome as `penalty_waived`, a
+read-side field. No signed record, wire format, fixture, or refusal slug
+changes. The verdict is a function of the log and its admission times, so the
+writer derives the same answer on every replay. A read replica does not: it
+re-stamps admission times (ADR-0022 §1) and counts no charge the writer signed
+(ADR-0020 Clarification 2026-09-14), so it reads every provider termination as
+waived. Only the writer's view is authoritative. The ledger effect, a penalty
+charge or its absence, is on the chain and replays everywhere.
+
 ## Alternatives Considered
 
 - **Listings in a mutable SQLite table, log only the transactions.** The obvious

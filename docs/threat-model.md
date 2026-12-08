@@ -1074,10 +1074,23 @@ transition; the derivability of all state from the log.
   provider owes), counting the charges that sweep already appended. A charge
   that does not fit is not appended; it is retried on later sweeps while due,
   and the contract views report the contract `in_arrears`.
-- *Residual risk:* a provider who ends an in-arrears contract early still owes
-  the penalty; because the penalty waits for the overdue periods to be charged,
-  they pay it to the buyer who fell behind once that buyer has headroom again.
-  A waiver is a tracked follow-up. Contract terms are now bounded
+- *Mitigation (shipped):* **a provider who ends an in-arrears contract owes no
+  penalty** (ADR-0010 Clarification (2026-12-07)). If a period was due and
+  uncharged when the provider's termination was admitted, counting only the
+  charges before the termination's log position, the sweep never levies the
+  provider's early-termination penalty. A buyer can no longer spend down their
+  own headroom so that the provider must serve for free or pay that buyer to
+  leave. The overdue periods are still charged once the buyer has headroom.
+- *Residual risk:* the arrears test reads the station's clock at the
+  termination's admission, so a provider whose termination is admitted after a
+  period falls due and before the sweep charges it also escapes the penalty
+  from a buyer who could pay. The gap is at least the charge-sweep interval
+  (five minutes by default) after each period boundary, longer after a restart
+  (the first sweep tick is skipped) or a backlog over the per-sweep cap. The
+  contract view shows when the next period falls due, so a provider can aim
+  for it. A read replica reports every provider termination as
+  `penalty_waived`, because it counts none of the writer's charges; only the
+  writer's view is authoritative. Contract terms are now bounded
   — at most 366 periods, each in 1..=49.99 Commons, so under the Tier-3 floor,
   and at most 24 period charges per contract per sweep (see
   [Recurring contracts and the charge sweep](#recurring-contracts-and-the-charge-sweep)).
@@ -2438,8 +2451,10 @@ credit and never delivers.
   charges per contract; a longer backlog after downtime lands over successive
   sweeps. The once-only early-termination penalty does not count toward the
   cap, and is levied only once the backlog has cleared — so whether a
-  termination counts as early, and owes the penalty, is the same however long
-  the station was down.
+  termination counts as early is the same however long the station was down.
+  Whether a provider's penalty is waived is not: a provider termination
+  admitted after downtime, before the first sweep charges the overdue periods,
+  reads as in arrears (ADR-0010 Clarification (2026-12-07)).
 - *Mitigation (shipped):* **the schedule and the notice window run from
   admission (ADR-0022).** Period `i` falls due at the contract's admission plus
   `i` periods, and a termination takes effect at its own admission plus the
@@ -2466,6 +2481,12 @@ credit and never delivers.
   or penalty is checked against its debtor before it is appended, so a buyer
   with several contracts is held at the floor across all of them. A held-back
   period is retried while due and shows as `in_arrears`.
+- *Mitigation (shipped):* a provider who ends a contract while a period is due
+  and uncharged owes no early-termination penalty (ADR-0010 Clarification
+  (2026-12-07); see
+  [unbounded debt](#elevation-of-privilege--unbounded-debt-adr-0018) for the
+  sweep-interval residual). The contract detail view reports it as
+  `penalty_waived`.
 - *Residual risk:* an inquiry's TTL still runs on party timestamps
   (`opened_at`, `sent_at`) — only its arithmetic saturates — so a party can
   keep a quiet inquiry from reading stale by dating a message in the future.
