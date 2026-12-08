@@ -364,7 +364,8 @@ fn confirm_shares_recorded(vmk_address: &str) -> Result<()> {
     eprintln!();
     anyhow::bail!(
         "the key shares were not confirmed, so nothing was switched: the plaintext station is \
-         unchanged and the half-built container is removed"
+         unchanged. Run `station status` to see whether the half-built container is still \
+         in place"
     )
 }
 

@@ -775,12 +775,13 @@ Do not type the address characters until every holder confirms the shard is
 stored: from the switch on, those shards are the only way to unlock the station.
 If a holder is missing or a scan fails, press Ctrl-D instead. The station stays
 on the plaintext profile with its wallet and ledger unchanged, the half-built
-container is removed, and the shares already printed become useless. Rerun it
-when everyone is there.
+container is removed, and the shares already printed become useless. (If a shell
+or process still holds the volume open, the container stays; `station status`
+then prints the teardown.) Rerun it when everyone is there.
 
 Ctrl-D is the only clean way out. If the command stops before you confirm
 (Ctrl-C, a crash, a power loss), the plaintext station is still intact, but the
-half-built container stays mounted beside it. `station status`, `station run`
+half-built container stays beside it, mounted unless the machine restarted. `station status`, `station run`
 and a rerun of `encrypt-in-place` then refuse until you run the teardown that
 `station status` prints. While the prompt is waiting, `station status` in
 another terminal prints the same refusal: do not tear anything down then.

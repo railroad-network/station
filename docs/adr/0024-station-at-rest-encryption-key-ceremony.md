@@ -514,7 +514,8 @@ made the migration durable found this. Under this profile:
   interrupt, a declined confirmation, or end of input before confirmation
   leaves `config.toml` on the plaintext profile and the plaintext wallet and
   ledger intact. A declined confirmation or end of input also tears the
-  container down. A crash or an interrupt leaves it mounted, and the
+  container down when it can be unmounted. A crash or an interrupt leaves it
+  in place (mounted, unless the machine restarted), and the
   interrupted-migration refusal applies until the operator tears it down;
   while a confirmation is still waiting, that refusal says to answer or
   decline it rather than tear anything down. Shares already printed open only

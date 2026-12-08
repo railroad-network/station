@@ -934,32 +934,62 @@ fn confirming_after_the_container_was_torn_down_switches_nothing() {
     use rrn_station::storage::admin;
     require_dmcrypt();
     let (_kps, holders) = holder_set(3);
-    let work = tempfile::tempdir().unwrap();
-    let boot = work.path().join("boot");
-    rrn_station::Station::init(&boot, "old-pass").unwrap();
-    let vol = TestVolume::at(work, boot.clone());
+    // Each tamper returns the loop devices it orphaned, for the test to detach.
+    type Tamper = fn(&TestVolume) -> Vec<String>;
+    let tampers: [(&str, Tamper); 3] = [
+        ("the whole teardown", |vol| {
+            vol.close();
+            std::fs::remove_file(&vol.container).unwrap();
+            std::fs::remove_file(vol.boot_dir.join("vmk.descriptor")).unwrap();
+            std::fs::remove_dir(&vol.state_dir).unwrap();
+            Vec::new()
+        }),
+        // A busy `umount` the operator skipped past: the volume stays mounted.
+        ("the container file alone", |vol| {
+            let loops = loop_devices(&vol.container);
+            std::fs::remove_file(&vol.container).unwrap();
+            loops
+        }),
+        ("the descriptor alone", |vol| {
+            std::fs::remove_file(vol.boot_dir.join("vmk.descriptor")).unwrap();
+            Vec::new()
+        }),
+    ];
+    for (what, tamper) in tampers {
+        let work = tempfile::tempdir().unwrap();
+        let boot = work.path().join("boot");
+        rrn_station::Station::init(&boot, "old-pass").unwrap();
+        let vol = TestVolume::at(work, boot.clone());
 
-    let err = admin::encrypt_in_place(&boot, "old-pass", "new-pass", &holders, 2, &mut |_| {
-        vol.close();
-        std::fs::remove_file(&vol.container).unwrap();
-        std::fs::remove_file(boot.join("vmk.descriptor")).unwrap();
-        std::fs::remove_dir(&vol.state_dir).unwrap();
-        Ok(())
-    })
-    .expect_err("a confirmation for a torn-down container must not complete the migration");
-    assert!(
-        format!("{err:#}").contains("nothing was switched"),
-        "{err:#}"
-    );
+        let mut orphaned = Vec::new();
+        let result =
+            admin::encrypt_in_place(&boot, "old-pass", "new-pass", &holders, 2, &mut |_| {
+                orphaned = tamper(&vol);
+                Ok(())
+            });
+        for dev in &orphaned {
+            let _ = Command::new("sudo")
+                .args(["-n", "losetup", "-d", dev])
+                .output();
+        }
+        let err = result.expect_err(what);
+        assert!(
+            format!("{err:#}").contains("nothing was switched"),
+            "{what}: {err:#}"
+        );
 
-    let report = admin::status(&boot).unwrap();
-    assert_eq!(report.profile, "plaintext");
-    rrn_identity::wallet::WalletContents::load_from_file(
-        &boot.join("wallet.rrnwallet"),
-        "old-pass",
-    )
-    .expect("the plaintext wallet opens with the old passphrase");
-    assert!(boot.join("station.db").exists());
+        let config = std::fs::read_to_string(boot.join("config.toml")).unwrap();
+        assert!(
+            !config.contains("at_rest = \"encrypted\""),
+            "{what}: {config}"
+        );
+        rrn_identity::wallet::WalletContents::load_from_file(
+            &boot.join("wallet.rrnwallet"),
+            "old-pass",
+        )
+        .unwrap_or_else(|e| panic!("{what}: the plaintext wallet must open: {e:#}"));
+        assert!(boot.join("station.db").exists(), "{what}");
+    }
 }
 
 // ---------------------------------------------------------------------------

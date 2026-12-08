@@ -578,13 +578,9 @@ mod linux {
                 Err(err)
             }
             Ok(AtRestProfile::Encrypted) => Err(err.context(format!(
-                "the switch to the encrypted profile may not be on disk yet, and the holders \
-                 confirmed their key shares: the container is left mounted at {}. Run `sync`, \
-                 then check that {} still selects the encrypted profile before you securely \
-                 erase the plaintext station files left on the boot dir {} (e.g. `shred -u`)",
-                enc.state_dir().display(),
+                "{} selects the encrypted profile, so the container at {} is left in place",
                 data_dir.join(CONFIG_FILE).display(),
-                enc.boot_dir().display()
+                enc.container_path().display()
             ))),
             Err(read) => Err(err.context(format!(
                 "config.toml cannot be read ({read:#}), so the encrypted container {} is left \
@@ -679,7 +675,22 @@ mod linux {
         // whole ledger and wallet) on the boot dir — NOT harmless. `Station::open`
         // detects that leftover on the next boot and refuses to run until the
         // operator shreds it (see `boot_dir_plaintext_leftovers`).
-        write_encrypted_config(data_dir, config, enc, threshold)?;
+        if let Err(err) = write_encrypted_config(data_dir, config, enc, threshold) {
+            let switched =
+                load_config(data_dir).is_ok_and(|c| c.storage.at_rest == AtRestProfile::Encrypted);
+            if !switched {
+                return Err(err);
+            }
+            return Err(err.context(format!(
+                "the switch to the encrypted profile may not be on disk yet, and the holders \
+                 confirmed their key shares: the container is left mounted at {}. Run `sync`, \
+                 then check that {} still selects the encrypted profile before you securely \
+                 erase the plaintext station files left on the boot dir {} (e.g. `shred -u`)",
+                enc.state_dir().display(),
+                data_dir.join(CONFIG_FILE).display(),
+                enc.boot_dir().display()
+            )));
+        }
 
         // Erase exactly what the leftover check names, so a finished migration never
         // trips `Station::open`'s refusal. Secure erase is unreliable on
