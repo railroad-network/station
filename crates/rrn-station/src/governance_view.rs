@@ -209,7 +209,7 @@ pub fn charter_view(
     Ok(charter_view_of(&charter))
 }
 
-fn charter_view_of(charter: &Charter) -> CharterView {
+pub(crate) fn charter_view_of(charter: &Charter) -> CharterView {
     let gs = &charter.governance_structure;
     let ar = &charter.amendment_rules;
     CharterView {

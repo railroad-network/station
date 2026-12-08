@@ -1163,11 +1163,20 @@ pub struct GovAddCharterSignatureParams {
 pub struct GovCharterSignParams {
     /// The Charter body's canonical bytes, hex-encoded (the coordinator's `body_hex`).
     pub charter_body_hex: String,
+    /// The charter hash the operator expects, hex-encoded. When present the body
+    /// is signed only if it hashes to exactly this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_charter_hash: Option<String>,
 }
 
-/// `governance_charter_sign` result — this station's founder signature.
+/// `governance_charter_sign` result — this station's founder signature, and the
+/// charter it signed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GovCharterSignResult {
+    /// The signed charter's hash, hex-encoded.
+    pub charter_hash: String,
+    /// The signed charter, for display.
+    pub charter: crate::governance_view::CharterView,
     /// This station's public key, hex-encoded.
     pub signer_pubkey_hex: String,
     /// Its signature over the supplied Charter body, hex-encoded.
