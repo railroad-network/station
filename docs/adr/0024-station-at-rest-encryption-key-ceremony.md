@@ -504,23 +504,32 @@ made the migration durable found this. Under this profile:
   migrated ledger verifies and the container is flushed, `encrypt-in-place`
   shows every holder share and the VMK address, and waits for the operator to
   type the address's last 6 characters once every holder has scanned and
-  stored their share. Only then does it switch `config.toml` and erase the
-  plaintext originals. The holders must be present for the whole command.
-- **Until the switch, the plaintext station is authoritative.** A crash, a
-  declined confirmation, or end of input before confirmation leaves
-  `config.toml` on the plaintext profile and the plaintext wallet and ledger
-  intact. Shares already printed open only the half-built container, so they
-  are useless once it is torn down. This replaces the reason the previous
-  Clarification gives for the interrupted-migration refusal ("that
-  container's key shares were never handed out"); the refusal itself is
-  unchanged.
+  stored their share. It then checks again that the state dir is still
+  mounted from this container's mapping, that the container and a descriptor
+  naming the same VMK are in place, and that the migrated ledger still
+  verifies, because the wait can be long and the station can be torn down
+  meanwhile. Only then does it switch `config.toml` and erase the plaintext
+  originals. The holders must be present for the whole command.
+- **Until the switch, the plaintext station is authoritative.** A crash, an
+  interrupt, a declined confirmation, or end of input before confirmation
+  leaves `config.toml` on the plaintext profile and the plaintext wallet and
+  ledger intact. A declined confirmation or end of input also tears the
+  container down. A crash or an interrupt leaves it mounted, and the
+  interrupted-migration refusal applies until the operator tears it down;
+  while a confirmation is still waiting, that refusal says to answer or
+  decline it rather than tear anything down. Shares already printed open only
+  the half-built container, so they are useless once it is torn down. This
+  replaces the reason the previous Clarification gives for the
+  interrupted-migration refusal ("that container's key shares were never
+  handed out"); the refusal still applies.
 - **Teardown happens only while `config.toml` selects the plaintext
   profile.** A failure after the switch has landed (for example, the
   directory fsync after the atomic rename) leaves the container in place: it
-  is the station. The error says the mounted volume is authoritative and the
-  plaintext leftovers must be securely erased, as `station run` then also
-  says. A `config.toml` that cannot be read also leaves the container in
-  place.
+  is the station. Because the switch may not have reached the disk, the
+  error says to run `sync` and confirm that `config.toml` selects the
+  encrypted profile before securely erasing the plaintext leftovers, an
+  erase `station run` then also requires. A `config.toml` that cannot be read also
+  leaves the container in place.
 - **`station status` reports VMK custody only under the encrypted profile**,
   which now implies the holders confirmed their shares.
 

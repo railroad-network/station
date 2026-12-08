@@ -775,9 +775,16 @@ Do not type the address characters until every holder confirms the shard is
 stored: from the switch on, those shards are the only way to unlock the station.
 If a holder is missing or a scan fails, press Ctrl-D instead. The station stays
 on the plaintext profile with its wallet and ledger unchanged, the half-built
-container is removed, and the shares already printed become useless. The same
-holds if the command is interrupted before you confirm. Rerun it when everyone
-is there.
+container is removed, and the shares already printed become useless. Rerun it
+when everyone is there.
+
+Ctrl-D is the only clean way out. If the command stops before you confirm
+(Ctrl-C, a crash, a power loss), the plaintext station is still intact, but the
+half-built container stays mounted beside it. `station status`, `station run`
+and a rerun of `encrypt-in-place` then refuse until you run the teardown that
+`station status` prints. While the prompt is waiting, `station status` in
+another terminal prints the same refusal: do not tear anything down then.
+Answer the prompt or press Ctrl-D.
 
 **After migrating, destroy the old media.** `encrypt-in-place` securely erases the
 plaintext files it moved, but secure erase is **unreliable on SD cards and other

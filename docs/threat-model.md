@@ -4587,10 +4587,13 @@ the boot-dir descriptor.
   and waits for the operator to confirm that each holder stored theirs before
   it switches the config (ADR-0024's Clarification on the shares), so a crash
   at any point leaves either the plaintext station authoritative or an
-  encrypted station whose holders hold their shares; it tears the container
-  down only while the config still selects the plaintext profile. An
-  `encrypt-in-place` interrupted before its config switch is refused with the
-  instruction to keep the plaintext station and tear the container down; the
+  encrypted station whose holders hold their shares. After the confirmation it
+  re-checks that the container, its descriptor and the migrated ledger are
+  still in place, so a teardown during the wait cannot be followed by a switch
+  onto nothing; it tears the container down only while the config still
+  selects the plaintext profile. An `encrypt-in-place` interrupted before its
+  config switch is refused with the instruction to keep the plaintext station
+  and tear the container down, unless its confirmation is still waiting; the
   migration flushes the container and the config switch to disk before it
   erases anything. *Residual:* the confirmation is the operator's word that
   every holder stored their share, and a holder who loses one is tolerated
