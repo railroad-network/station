@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use crate::config::{AtRestProfile, EncryptedSection, StationConfig, StorageSection};
 use crate::recovery::HolderShard;
 use crate::station::CONFIG_FILE;
-use crate::storage::layout::{Layout, STATE_DIR_NAME};
+use crate::storage::layout::{Layout, CONTAINER_FILE, STATE_DIR_NAME};
 use crate::storage::vmk::{self, UnlockSession, VmkDescriptor};
 use crate::storage::volume;
 
@@ -135,11 +135,34 @@ pub fn configured_vmk_threshold(data_dir: &Path) -> u8 {
 /// Reads the station passphrase from the file at `path` (`RRN_PASSPHRASE_FILE`).
 ///
 /// One trailing newline (`\n` or `\r\n`) is stripped and an empty passphrase is
-/// refused. On Unix the file must be owner-only. Under the encrypted profile the
-/// file must sit inside the mounted state volume (ADR-0024).
+/// refused. On Unix the file must be an owner-only regular file, not a symlink,
+/// and every check runs on the one open handle that is read. Under the
+/// encrypted profile the file must sit inside the mounted state volume
+/// (ADR-0024).
 pub fn read_passphrase_file(data_dir: &Path, path: &Path) -> Result<String> {
-    let meta = std::fs::metadata(path)
+    use std::io::Read as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path).with_context(|| {
+        format!(
+            "open the passphrase file {} (a symlink is refused)",
+            path.display()
+        )
+    })?;
+    let meta = file
+        .metadata()
         .with_context(|| format!("read the passphrase file {}", path.display()))?;
+    if !meta.is_file() {
+        bail!(
+            "the passphrase file {} is not a regular file",
+            path.display()
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -151,13 +174,13 @@ pub fn read_passphrase_file(data_dir: &Path, path: &Path) -> Result<String> {
             );
         }
     }
-    #[cfg(not(unix))]
-    let _ = meta;
     let config = load_config(data_dir)?;
     if config.storage.at_rest == AtRestProfile::Encrypted {
         let state_dir = encrypted_state_dir(data_dir, &config);
-        let inside = volume::state_dir_is_live_mount(&state_dir)?
-            && crate::fsutil::same_filesystem(path, &state_dir)?;
+        let mapping =
+            Layout::encrypted(data_dir, &state_dir, data_dir.join(CONTAINER_FILE)).mapping_name();
+        let inside = volume::state_dir_is_crypt_mount(&state_dir, &mapping)?
+            && same_device(&meta, &state_dir)?;
         if !inside {
             bail!(
                 "under the encrypted profile the passphrase file must live inside the mounted \
@@ -166,10 +189,9 @@ pub fn read_passphrase_file(data_dir: &Path, path: &Path) -> Result<String> {
             );
         }
     }
-    let text = zeroize::Zeroizing::new(
-        std::fs::read_to_string(path)
-            .with_context(|| format!("read the passphrase file {}", path.display()))?,
-    );
+    let mut text = zeroize::Zeroizing::new(String::with_capacity(meta.len() as usize + 1));
+    file.read_to_string(&mut text)
+        .with_context(|| format!("read the passphrase file {}", path.display()))?;
     let passphrase = text
         .strip_suffix('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
@@ -178,6 +200,20 @@ pub fn read_passphrase_file(data_dir: &Path, path: &Path) -> Result<String> {
         bail!("the passphrase file {} is empty", path.display());
     }
     Ok(passphrase.to_string())
+}
+
+/// Whether the opened file's metadata names the filesystem `dir` is on.
+fn same_device(file: &std::fs::Metadata, dir: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(file.dev() == std::fs::metadata(dir)?.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, dir);
+        Ok(false)
+    }
 }
 
 /// Plaintext station files and directories that must never sit on the
@@ -768,6 +804,14 @@ mod tests {
 
         write("\n", 0o600);
         assert!(refusal().contains("is empty"), "{}", refusal());
+
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, "hunter2\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("linked.passphrase");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = format!("{:#}", read_passphrase_file(dir.path(), &link).unwrap_err());
+        assert!(err.contains("a symlink is refused"), "{err}");
 
         write("hunter2\n", 0o600);
         let text = "[network]\nlisten = \"127.0.0.1:7411\"\n[storage]\nat_rest = \"encrypted\"\n";

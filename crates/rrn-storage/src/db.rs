@@ -108,13 +108,18 @@ pub fn snapshot_to(src: &Path, dest: &Path) -> Result<()> {
         dest = %dest.display(),
         "snapshotting database via VACUUM INTO"
     );
-    // A plain connection, not `Database::open`: opening through `from_conn`
-    // would re-assert `journal_mode = WAL`, a write against a file another
-    // process may hold. All we need here is to read and copy.
-    let conn = Connection::open(src)?;
-    conn.execute_batch("PRAGMA temp_store = MEMORY;")?;
+    let conn = snapshot_source(src)?;
     conn.execute("VACUUM INTO ?1", [dest.to_string_lossy().as_ref()])?;
     Ok(())
+}
+
+/// The connection [`snapshot_to`] reads through. A plain connection, not
+/// `Database::open`: opening through `from_conn` would re-assert
+/// `journal_mode = WAL`, a write against a file another process may hold.
+fn snapshot_source(src: &Path) -> Result<Connection> {
+    let conn = Connection::open(src)?;
+    conn.execute_batch("PRAGMA temp_store = MEMORY;")?;
+    Ok(conn)
 }
 
 #[cfg(test)]
@@ -155,6 +160,24 @@ mod tests {
         assert_eq!(db.temp_store().unwrap(), 2, "temp_store must be MEMORY");
         drop(db);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn snapshot_reads_with_temp_store_in_memory() {
+        let dir = std::env::temp_dir().join(format!("rrn-storage-snaptemp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("live.db");
+        drop(Database::open(&src).unwrap());
+        let conn = snapshot_source(&src).unwrap();
+        let mode: i64 = conn
+            .query_row("PRAGMA temp_store", [], |row| row.get(0))
+            .unwrap();
+        drop(conn);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(
+            mode, 2,
+            "the snapshot connection's temp_store must be MEMORY"
+        );
     }
 
     #[test]
