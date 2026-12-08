@@ -87,8 +87,23 @@ impl TestVolume {
     fn provision(vmk: &Vmk) -> Self {
         let work = tempfile::tempdir().unwrap();
         let boot_dir = work.path().to_path_buf();
-        let container = boot_dir.join("state.img");
-        let state_dir = boot_dir.join("state");
+        let vol = Self::at(work, boot_dir);
+        let helper = SudoCryptsetupHelper;
+        helper
+            .provision(
+                &vol.container,
+                64 * 1024 * 1024,
+                &vmk.key_bytes(),
+                &vol.mapping,
+                &vol.state_dir,
+            )
+            .expect("provision container");
+        vol
+    }
+
+    /// The default-layout volume of the boot dir `boot_dir` inside `work`,
+    /// whether or not anything has provisioned it yet.
+    fn at(work: tempfile::TempDir, boot_dir: PathBuf) -> Self {
         // Canonicalize the boot dir before hashing, exactly as `Layout::mapping_name`
         // does, so this mount's mapping equals the one `Station::open`'s strict guard
         // recomputes even when TMPDIR resolves through a symlink.
@@ -97,21 +112,11 @@ impl TestVolume {
             "rrnstate-{}",
             &Hash::of(canonical.to_string_lossy().as_bytes()).to_hex()[..12]
         );
-        let helper = SudoCryptsetupHelper;
-        helper
-            .provision(
-                &container,
-                64 * 1024 * 1024,
-                &vmk.key_bytes(),
-                &mapping,
-                &state_dir,
-            )
-            .expect("provision container");
         TestVolume {
             _work: work,
+            container: boot_dir.join("state.img"),
+            state_dir: boot_dir.join("state"),
             boot_dir,
-            container,
-            state_dir,
             mapping,
         }
     }
@@ -655,6 +660,110 @@ fn strict_guard_matches_only_this_containers_mapping() {
         !volume::state_dir_is_crypt_mount(&vol.state_dir, "rrnstate-000000000000").unwrap(),
         "strict guard rejects a different mapping name at the same mount point"
     );
+}
+
+/// Kills `station encrypt-in-place` at each of its secure-erase calls in turn
+/// (a `shred` stand-in first on PATH) until one run finishes. ADR-0024: a
+/// station whose config selects the encrypted profile must have shown every
+/// holder share and had the operator confirm them, or no holder can unlock it.
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn a_killed_migration_never_selects_the_encrypted_profile_with_unconfirmed_shares() {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::ExitStatusExt as _;
+    require_dmcrypt();
+    let station = env!("CARGO_BIN_EXE_station");
+    let (_kps, holders) = holder_set(3);
+
+    for kill_at in 1..=20 {
+        let work = tempfile::tempdir().unwrap();
+        let boot = work.path().join("boot");
+        let fake = work.path().join("fake");
+        std::fs::create_dir(&fake).unwrap();
+        let init = Command::new(station)
+            .arg("--data-dir")
+            .arg(&boot)
+            .arg("init")
+            .env("RRN_PASSPHRASE", "old-pass")
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "init: {init:?}");
+        let vol = TestVolume::at(work, boot.clone());
+
+        let shred = fake.join("shred");
+        std::fs::write(
+            &shred,
+            format!(
+                "#!/bin/sh\n\
+                 c=$(cat {count} 2>/dev/null || echo 0); c=$((c+1)); echo $c > {count}\n\
+                 if [ $c -ge {kill_at} ]; then kill -9 $PPID; sleep 5; exit 1; fi\n\
+                 exec /usr/bin/shred \"$@\"\n",
+                count = fake.join("count").display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shred, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut child = Command::new(station)
+            .arg("--data-dir")
+            .arg(&boot)
+            .arg("encrypt-in-place")
+            .args(holders.iter().flat_map(|h| ["--holder", h.as_str()]))
+            .args(["--threshold", "2"])
+            .env("RRN_PASSPHRASE", "old-pass")
+            .env("RRN_NEW_PASSPHRASE", "new-pass")
+            .env(
+                "PATH",
+                format!("{}:{}", fake.display(), std::env::var("PATH").unwrap()),
+            )
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let drain_stdout = std::thread::spawn(move || {
+            let mut out = String::new();
+            let _ = stdout.read_to_string(&mut out);
+        });
+        let mut stderr = String::new();
+        let mut confirmed = false;
+        for line in std::io::BufReader::new(child.stderr.take().unwrap()).lines() {
+            let line = line.unwrap();
+            if let Some(address) = line.strip_prefix("VMK address: ") {
+                let tail = &address[address.len() - 6..];
+                confirmed = writeln!(stdin, "{tail}").is_ok();
+            }
+            stderr.push_str(&line);
+            stderr.push('\n');
+        }
+        drop(stdin);
+        drain_stdout.join().unwrap();
+        let status = child.wait().unwrap();
+
+        let config = std::fs::read_to_string(boot.join("config.toml")).unwrap();
+        let shares_shown = stderr.matches(SHARD_QR_PREFIX).count();
+        if config.contains("at_rest = \"encrypted\"") {
+            assert!(
+                shares_shown == holders.len() && confirmed,
+                "killed at shred call {kill_at}: config.toml selects the encrypted profile \
+                 but {shares_shown} of {} shares were shown, confirmed = {confirmed}\n{stderr}",
+                holders.len()
+            );
+        } else {
+            assert!(boot.join("wallet.rrnwallet").exists(), "{stderr}");
+            assert!(boot.join("station.db").exists(), "{stderr}");
+        }
+        drop(vol);
+        if status.signal().is_none() {
+            assert!(status.success(), "{stderr}");
+            assert!(kill_at > 1, "the migration erased nothing");
+            return;
+        }
+    }
+    panic!("the migration was still being killed after 20 erase calls");
 }
 
 // ---------------------------------------------------------------------------
