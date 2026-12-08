@@ -226,6 +226,40 @@ impl Layout {
     }
 }
 
+/// The first encrypted-profile artifact (the container, then the VMK
+/// descriptor) present in `boot_dir` while `config` selects the plaintext
+/// profile, if any.
+///
+/// A lost or replaced `config.toml` reads as the plaintext default; starting on
+/// it would serve a fresh plaintext station beside the encrypted one.
+pub fn encrypted_artifacts_without_profile(
+    boot_dir: &Path,
+    config: &StationConfig,
+) -> Option<PathBuf> {
+    if config.storage.at_rest != AtRestProfile::Plaintext {
+        return None;
+    }
+    [CONTAINER_FILE, VMK_DESCRIPTOR_FILE]
+        .into_iter()
+        .map(|name| boot_dir.join(name))
+        .find(|path| path.exists())
+}
+
+/// Fails when [`encrypted_artifacts_without_profile`] finds an artifact.
+pub fn refuse_encrypted_artifacts_without_profile(
+    boot_dir: &Path,
+    config: &StationConfig,
+) -> Result<()> {
+    if let Some(path) = encrypted_artifacts_without_profile(boot_dir, config) {
+        bail!(
+            "{} exists but config.toml does not select the encrypted profile — put back the \
+             boot-dir config.toml before starting; refusing to fall back to the plaintext profile",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

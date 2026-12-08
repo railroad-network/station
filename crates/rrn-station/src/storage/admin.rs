@@ -74,6 +74,7 @@ fn encrypted_state_dir(data_dir: &Path, config: &StationConfig) -> std::path::Pa
 /// is mounted and the VMK descriptor's parameters. Works on any platform.
 pub fn status(data_dir: &Path) -> Result<StatusReport> {
     let config = load_config(data_dir)?;
+    crate::storage::layout::refuse_encrypted_artifacts_without_profile(data_dir, &config)?;
     match config.storage.at_rest {
         AtRestProfile::Plaintext => Ok(StatusReport {
             profile: "plaintext",

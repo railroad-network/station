@@ -203,6 +203,10 @@ enum PeersCmd {
 }
 
 fn main() -> Result<()> {
+    // Everything the station creates is private to its user, including files a
+    // library or SQLite creates with the default mode.
+    #[cfg(unix)]
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
     init_tracing();
     let cli = Cli::parse();
     let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);

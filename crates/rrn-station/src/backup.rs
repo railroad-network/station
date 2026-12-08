@@ -71,7 +71,12 @@ pub const RESTORED_CONFIG_FILE: &str = "config.toml.restored";
 /// and not finished. A station refuses to start while it exists.
 pub const RESTORE_MARKER_FILE: &str = ".restore-in-progress";
 
-const STAGING_PREFIX: &str = ".rrn-restore-";
+/// Name prefix of the owner-only directory a restore stages its files in,
+/// inside the destination.
+pub const STAGING_PREFIX: &str = ".rrn-restore-";
+/// Name prefix of the owner-only directory a backup snapshots the ledger into,
+/// inside the data dir.
+pub const SNAPSHOT_PREFIX: &str = ".rrn-snap-";
 
 const ALLOWED_FILES: [&str; 4] = [DB_FILE, WALLET_FILE, PAIRED_FILE, CONFIG_FILE];
 
@@ -356,8 +361,14 @@ pub fn create_backup(
     // card — when `/dev/shm` was unavailable, defeating the invariant. Under the
     // plaintext profile the database already lives here unencrypted, so a transient
     // sibling snapshot leaks nothing new.
-    let snap_dir = tempfile::Builder::new()
-        .prefix(".rrn-snap-")
+    let mut snap_builder = tempfile::Builder::new();
+    snap_builder.prefix(SNAPSHOT_PREFIX);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        snap_builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let snap_dir = snap_builder
         .tempdir_in(data_dir)
         .with_context(|| format!("create temp dir for db snapshot in {}", data_dir.display()))?;
     let snap_path = snap_dir.path().join("snapshot.db");
@@ -407,7 +418,7 @@ pub fn create_backup(
             std::fs::create_dir_all(parent).ok();
         }
     }
-    std::fs::write(out_path, archive_bytes)
+    fsutil::write_private_atomic(out_path, &archive_bytes)
         .with_context(|| format!("write backup to {}", out_path.display()))?;
 
     Ok(out_path.to_path_buf())
@@ -1182,6 +1193,25 @@ mod tests {
             restore_backup(&archive, dest.path(), "pw", FORCE).is_ok(),
             "--force overwrites"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_is_written_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let src = tempfile::tempdir().unwrap();
+        seed_data_dir(src.path(), PASS);
+        let out = tempfile::tempdir().unwrap();
+        let archive = out.path().join("b.rrnbak");
+        let stale = out.path().join("b.rrnbak.tmp");
+        std::fs::write(&stale, b"left by a crash").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        create_backup(src.path(), PASS, &archive, NOW).unwrap();
+
+        let mode = std::fs::metadata(&archive).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode was {mode:o}");
+        assert!(!stale.exists());
     }
 
     #[test]

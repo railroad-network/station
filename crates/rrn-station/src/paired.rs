@@ -109,9 +109,9 @@ impl PairedMobiles {
         })
     }
 
-    /// Writes the list back to disk, atomically (temp file + rename) so a crash
-    /// mid-write cannot leave a truncated list that would silently unpair
-    /// everyone.
+    /// Writes the list back to disk, owner-only and atomically (temp file +
+    /// rename) so a crash mid-write cannot leave a truncated list that would
+    /// silently unpair everyone.
     pub fn save(&self) -> anyhow::Result<()> {
         let stored = Stored {
             mobiles: self.mobiles.values().cloned().collect(),
@@ -125,11 +125,8 @@ impl PairedMobiles {
                 .collect(),
         };
         let json = serde_json::to_string_pretty(&stored)?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, json).map_err(|e| anyhow::anyhow!("write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path)
-            .map_err(|e| anyhow::anyhow!("rename into {}: {e}", self.path.display()))?;
-        Ok(())
+        crate::fsutil::write_private_atomic(&self.path, json.as_bytes())
+            .map_err(|e| anyhow::anyhow!("write {}: {e}", self.path.display()))
     }
 
     /// Records a mobile as paired at `now` (Unix seconds), replacing any prior
@@ -209,6 +206,22 @@ mod tests {
         let paired = PairedMobiles::load(dir.path()).unwrap();
         assert!(paired.list().is_empty());
         assert!(!paired.contains("rrn1anything"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_list_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp_dir();
+        let mut paired = PairedMobiles::load(dir.path()).unwrap();
+        paired.add("rrn1alice".to_string(), 1_000);
+        paired.save().unwrap();
+        let mode = std::fs::metadata(dir.path().join(FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "mode was {mode:o}");
     }
 
     #[test]
