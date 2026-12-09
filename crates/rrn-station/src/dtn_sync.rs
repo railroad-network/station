@@ -273,8 +273,19 @@ struct CachedSend {
 struct InboundState {
     source: Endpoint,
     last_request_at: i64,
-    requests_sent: u32,
+    requests_since_progress: u32,
     missing_at_last_request: usize,
+}
+
+impl InboundState {
+    /// Restarts the request count when chunks arrived since the last request.
+    /// Only a shrinking `missing` counts: a duplicate chunk does not re-arm a
+    /// payload that has spent its cap.
+    fn reset_on_progress(&mut self, missing_now: usize) {
+        if missing_now < self.missing_at_last_request {
+            self.requests_since_progress = 0;
+        }
+    }
 }
 
 /// The delay-tolerant sync engine over one carrier (module docs).
@@ -351,7 +362,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
                 .get_mut(&payload_id)
                 .filter(|state| &state.source == to)
             {
-                state.requests_sent = state.requests_sent.saturating_sub(1);
+                state.requests_since_progress = state.requests_since_progress.saturating_sub(1);
             }
         }
     }
@@ -547,7 +558,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
                                     self.inbound.entry(pid).or_insert(InboundState {
                                         source: from.clone(),
                                         last_request_at: i64::MIN,
-                                        requests_sent: 0,
+                                        requests_since_progress: 0,
                                         missing_at_last_request: usize::MAX,
                                     });
                                 }
@@ -689,12 +700,10 @@ impl<T: FrameTransport> DtnSyncer<T> {
                     continue;
                 }
             };
-            if missing.len() < state.missing_at_last_request {
-                state.requests_sent = 0;
-            }
+            state.reset_on_progress(missing.len());
             let due = now.saturating_sub(state.last_request_at)
-                >= backoff_secs(interval, state.requests_sent);
-            if state.requests_sent >= MAX_REQUESTS_PER_PAYLOAD
+                >= backoff_secs(interval, state.requests_since_progress);
+            if state.requests_since_progress >= MAX_REQUESTS_PER_PAYLOAD
                 || !due
                 || self
                     .pending_control
@@ -703,7 +712,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
                 continue;
             }
             state.last_request_at = now;
-            state.requests_sent += 1;
+            state.requests_since_progress += 1;
             state.missing_at_last_request = missing.len();
             missing.truncate(cap);
             requests.push((state.source.clone(), *pid, missing));
