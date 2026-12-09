@@ -92,7 +92,23 @@ pub enum ControlFrame {
     },
 }
 
+/// Which control frame is queued for a payload: at most one of each per peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ControlKey {
+    RequestMissing([u8; 32]),
+    Ack([u8; 32]),
+}
+
 impl ControlFrame {
+    fn key(&self) -> ControlKey {
+        match self {
+            ControlFrame::RequestMissing { payload_id, .. } => {
+                ControlKey::RequestMissing(*payload_id)
+            }
+            ControlFrame::Ack { payload_id } => ControlKey::Ack(*payload_id),
+        }
+    }
+
     /// Encodes the control frame to wire bytes.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(48);
@@ -275,11 +291,10 @@ pub struct DtnSyncer<T: FrameTransport> {
     /// set, so a receiver re-requesting faster than a slow carrier can drain
     /// cannot pile duplicate resends into the pacer (an unbounded-queue bug).
     pending: HashSet<(Endpoint, [u8; 32], u16)>,
-    /// Request-missing control frames currently queued-not-sent, keyed by
-    /// `(peer, payload_id)` — so at most one outstanding request per payload sits
-    /// in the pacer at a time (control frames, like data chunks, must not pile up
-    /// on a slow carrier).
-    pending_requests: HashSet<(Endpoint, [u8; 32])>,
+    /// Control frames currently queued-not-sent — so at most one request and
+    /// one ack per peer and payload sits in the pacer at a time, and a flood of
+    /// duplicate chunks cannot fill the control queue with re-acks.
+    pending_control: HashSet<(Endpoint, ControlKey)>,
     /// Receiver-side tracking, keyed by `payload_id`.
     inbound: HashMap<[u8; 32], InboundState>,
 }
@@ -297,7 +312,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
             max_frame_bytes,
             outbound: HashMap::new(),
             pending: HashSet::new(),
-            pending_requests: HashSet::new(),
+            pending_control: HashSet::new(),
             inbound: HashMap::new(),
         }
     }
@@ -309,7 +324,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
         };
         match outcome {
             Some(Enqueued::AcceptedDroppedOldest { to, bytes }) => {
-                self.forget_in_flight(&to, &bytes);
+                self.forget_unsent(&to, &bytes);
                 true
             }
             Some(Enqueued::Accepted) => true,
@@ -320,10 +335,34 @@ impl<T: FrameTransport> DtnSyncer<T> {
     fn forget_in_flight(&mut self, to: &Endpoint, frame: &[u8]) {
         if let Some((pid, idx)) = framing::frame_ids(frame) {
             self.pending.remove(&(to.clone(), pid, idx));
-        } else if let Some(ControlFrame::RequestMissing { payload_id, .. }) =
-            ControlFrame::decode(frame)
+        } else if let Some(ctrl) = ControlFrame::decode(frame) {
+            self.pending_control.remove(&(to.clone(), ctrl.key()));
+        }
+    }
+
+    /// A frame left the pacer without going on air (the control queue dropped
+    /// it, or the adapter reported it dropped). A request that never went out
+    /// gives back its count, so it does not spend the payload's cap.
+    fn forget_unsent(&mut self, to: &Endpoint, frame: &[u8]) {
+        self.forget_in_flight(to, frame);
+        if let Some(ControlFrame::RequestMissing { payload_id, .. }) = ControlFrame::decode(frame) {
+            if let Some(state) = self
+                .inbound
+                .get_mut(&payload_id)
+                .filter(|state| &state.source == to)
+            {
+                state.requests_sent = state.requests_sent.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Queues `ctrl` for `to` unless the same request or ack is already queued.
+    fn enqueue_control_frame(&mut self, to: &Endpoint, ctrl: ControlFrame) {
+        let key = (to.clone(), ctrl.key());
+        if !self.pending_control.contains(&key)
+            && self.enqueue_frame(Lane::Control, to, ctrl.encode())
         {
-            self.pending_requests.remove(&(to.clone(), payload_id));
+            self.pending_control.insert(key);
         }
     }
 
@@ -472,7 +511,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
                         .is_some_and(|c| c.lane == Lane::Control)
                 });
             self.sender.refund(frame.len(), control);
-            self.forget_in_flight(&to, &frame);
+            self.forget_unsent(&to, &frame);
         }
 
         // 2. Drain arrivals and dispatch.
@@ -601,8 +640,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
     }
 
     fn enqueue_ack(&mut self, to: &Endpoint, payload_id: [u8; 32]) {
-        let ack = ControlFrame::Ack { payload_id }.encode();
-        let _ = self.enqueue_frame(Lane::Control, to, ack);
+        self.enqueue_control_frame(to, ControlFrame::Ack { payload_id });
     }
 
     /// A payload finished reassembling: strip its kind tag, ack the sender, and
@@ -658,8 +696,8 @@ impl<T: FrameTransport> DtnSyncer<T> {
             if state.requests_sent >= MAX_REQUESTS_PER_PAYLOAD
                 || !due
                 || self
-                    .pending_requests
-                    .contains(&(state.source.clone(), *pid))
+                    .pending_control
+                    .contains(&(state.source.clone(), ControlKey::RequestMissing(*pid)))
             {
                 continue;
             }
@@ -673,14 +711,13 @@ impl<T: FrameTransport> DtnSyncer<T> {
             self.inbound.remove(&pid);
         }
         for (to, payload_id, missing) in requests {
-            let frame = ControlFrame::RequestMissing {
-                payload_id,
-                missing,
-            }
-            .encode();
-            if self.enqueue_frame(Lane::Control, &to, frame) {
-                self.pending_requests.insert((to, payload_id));
-            }
+            self.enqueue_control_frame(
+                &to,
+                ControlFrame::RequestMissing {
+                    payload_id,
+                    missing,
+                },
+            );
         }
     }
 
@@ -1213,6 +1250,57 @@ mod tests {
         assert_eq!(station.outbound_cached(), 1);
         station.tick(REPLY_CACHE_TTL_SECS + 1).unwrap();
         assert_eq!(station.outbound_cached(), 0);
+    }
+
+    /// Requests an honest peer's stalled 3-chunk partial earns while `flood`
+    /// feeds the station one frame per second for 2 h, then in the 2 h after.
+    fn requests_to_an_honest_partial(flood: impl Fn(i64) -> Option<Vec<u8>>) -> (usize, usize) {
+        let (mut station, net) = lora_station(SyncConfig::default());
+        let evil = net.endpoint("evil");
+        let honest = net.endpoint("honest");
+        let to_station = Endpoint::new("station");
+        let chunks = framing::chunk(&[5; 1_200], LoraSection::default().frame_bytes).unwrap();
+        assert!(chunks.len() >= 3);
+        honest.send(&to_station, chunks[0].clone()).unwrap();
+        let mut during = 0;
+        for now in 1..=7_200 {
+            if let Some(frame) = flood(now) {
+                evil.send(&to_station, frame).unwrap();
+            }
+            station.tick(now).unwrap();
+            during += requests_received(&honest);
+        }
+        let mut after = 0;
+        for now in 7_201..=14_400 {
+            station.tick(now).unwrap();
+            after += requests_received(&honest);
+        }
+        (during, after)
+    }
+
+    fn one_chunk_payload(n: i64) -> Vec<u8> {
+        framing::chunk(&n.to_be_bytes(), LoraSection::default().frame_bytes)
+            .unwrap()
+            .swap_remove(0)
+    }
+
+    #[test]
+    fn a_duplicate_chunk_flood_does_not_crowd_out_requests() {
+        let (quiet, _) = requests_to_an_honest_partial(|_| None);
+        let (flooded, _) = requests_to_an_honest_partial(|_| Some(one_chunk_payload(0)));
+        assert_eq!(
+            flooded, quiet,
+            "re-acks of one completed payload queue once, not once per duplicate"
+        );
+    }
+
+    #[test]
+    fn requests_dropped_unsent_do_not_count_toward_the_cap() {
+        let (_, after) = requests_to_an_honest_partial(|now| Some(one_chunk_payload(now)));
+        assert!(
+            after > 0,
+            "requests the control queue dropped unsent still spent the payload's cap"
+        );
     }
 
     #[test]
