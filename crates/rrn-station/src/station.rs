@@ -570,6 +570,7 @@ impl Station {
                 tcp_peers: config.sidecar.tcp_peers.clone(),
                 rnode: config.lora.rnode.clone(),
                 shutdown_grace: Duration::from_secs(crate::sidecar::SHUTDOWN_GRACE_SECS),
+                env: crate::sidecar::ChildEnv::inherit(),
             };
             tracing::info!(
                 rnsd = %config.sidecar.rnsd_path,
@@ -604,6 +605,7 @@ impl Station {
                     sustained_bytes_per_sec: Some(
                         config.lora.budget().sustained_bytes_per_sec as u32,
                     ),
+                    env: crate::sidecar::ChildEnv::inherit(),
                 };
                 // The loop waits for the sidecar to be `Running` before spawning
                 // the adapter (which attaches to `rnsd`'s shared instance and would

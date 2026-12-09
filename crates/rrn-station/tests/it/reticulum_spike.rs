@@ -142,6 +142,7 @@ fn boot_rnsd(config_dir: PathBuf) -> Node {
         tcp_peers: vec![],
         rnode: None,
         shutdown_grace: Duration::from_secs(5),
+        env: sidecar::ChildEnv::inherit(),
     };
     let state = Arc::new(ConnectivityState::new(vec![], "127.0.0.1:0".into(), false));
     let (shutdown, rx) = watch::channel(false);

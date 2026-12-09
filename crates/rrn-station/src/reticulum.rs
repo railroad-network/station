@@ -20,12 +20,12 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::{Arc, Mutex};
 
 use rrn_protocol::transport::{Endpoint, FrameTransport, TransportError, TransportProfile};
 
-use crate::sidecar::child_env;
+use crate::sidecar::{child_command, ChildEnv};
 
 type Inbox = Arc<Mutex<VecDeque<(Endpoint, Vec<u8>)>>>;
 
@@ -135,6 +135,8 @@ pub struct AdapterConfig {
     pub max_frame_bytes: usize,
     /// Advisory sustained throughput for the airtime budgeter, or `None`.
     pub sustained_bytes_per_sec: Option<u32>,
+    /// The environment the adapter starts with.
+    pub env: ChildEnv,
 }
 
 /// A [`FrameTransport`] backed by the supervised Reticulum LXMF adapter.
@@ -158,9 +160,7 @@ pub struct ReticulumTransport {
 impl ReticulumTransport {
     /// Spawns the adapter and starts draining its output.
     pub fn spawn(cfg: AdapterConfig) -> std::io::Result<Self> {
-        let mut child = Command::new(&cfg.python)
-            .env_clear()
-            .envs(child_env(std::env::vars_os()))
+        let mut child = child_command(&cfg.python, &cfg.env)
             .arg(&cfg.script)
             .arg("--config")
             .arg(&cfg.config_dir)
@@ -370,8 +370,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn adapter_child_does_not_inherit_the_wallet_passphrase() {
+        use crate::sidecar::tests::{assert_child_env_is_scrubbed, test_env_with_passphrase};
         use std::os::unix::fs::PermissionsExt;
-        std::env::set_var("RRN_PASSPHRASE", "sentinel-adapter");
         let dir = tempfile::tempdir().unwrap();
         let python = dir.path().join("python");
         std::fs::write(
@@ -387,6 +387,7 @@ mod tests {
             identity_path: dir.path().join("identity"),
             max_frame_bytes: 500,
             sustained_bytes_per_sec: None,
+            env: ChildEnv::from_source(test_env_with_passphrase()),
         })
         .unwrap();
         let env_file = dir.path().join("env.txt");
@@ -396,11 +397,7 @@ mod tests {
         }
         transport.shutdown();
         let env = std::fs::read_to_string(&env_file).expect("fake adapter wrote its env");
-        assert!(env.contains("PATH="), "PATH missing from the adapter env");
-        assert!(
-            !env.contains("sentinel"),
-            "adapter inherited the passphrase"
-        );
+        assert_child_env_is_scrubbed(&env, "adapter");
     }
 
     #[test]
