@@ -401,10 +401,7 @@ mod tests {
     }
 
     /// Stands in for `RNS` and `LXMF` so the production adapter runs without a
-    /// radio: only `11…11` is a recallable identity, and shortly after start a
-    /// burst of forged messages arrives, then one validated message. Each path
-    /// request is logged to `__PATH_LOG__`, and `time.monotonic` is a fake clock
-    /// the burst advances past the adapter's per-sender window.
+    /// radio.
     const STUB_RETICULUM: &str = r#"
 import runpy, sys, threading, time, types
 
@@ -533,8 +530,12 @@ runpy.run_path("__ADAPTER__", run_name="__main__")
             ],
             "notices name the parsed destination, and the reader outlives a padded one"
         );
-        // PATH_REQUESTS_PER_MINUTE in lxmf_adapter.py.
-        let per_minute = 6;
+        let per_minute = std::fs::read_to_string(&adapter)
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("PATH_REQUESTS_PER_MINUTE = "))
+            .and_then(|n| n.trim().parse::<usize>().ok())
+            .expect("the adapter names PATH_REQUESTS_PER_MINUTE");
         let requested = std::fs::read_to_string(&path_log).unwrap_or_default();
         let requests_for =
             |source: &str| requested.lines().filter(|l| l.starts_with(source)).count();

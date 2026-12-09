@@ -35,7 +35,7 @@
 //! The control lane holds two FIFOs ([`ControlClass`]): acks go only when no
 //! [`ControlClass::Transfer`] frame waits, so a peer that completes many small
 //! payloads cannot crowd out the requests and replies other peers are owed. A
-//! full control queue never evicts its head, which may be saving up tokens.
+//! full control queue drops the oldest frame behind its head, never the head.
 
 use std::collections::VecDeque;
 
@@ -147,8 +147,8 @@ pub struct QueueCaps {
     /// Max queued [`Priority::Bulk`] frames before the **oldest** is dropped to
     /// make room.
     pub bulk: usize,
-    /// Max queued frames in each [`ControlClass`] queue before the oldest frame
-    /// behind the head is dropped to make room. Every control frame is
+    /// Max queued frames in each [`ControlClass`] queue (at least 2) before the
+    /// oldest frame behind the head is dropped to make room. Every control frame is
     /// regenerable: requests recur, acks are re-sent on a duplicate chunk, reply
     /// receipts are cached.
     pub control: usize,
@@ -241,7 +241,6 @@ pub struct PacedSender {
     last_refill: i64,
     /// One FIFO per class, indexed by `Priority as usize`.
     queues: [VecDeque<Frame>; 3],
-    /// One FIFO per control class, indexed by `ControlClass as usize`.
     control: [VecDeque<Frame>; 2],
     /// Count of bulk frames dropped to make room, for observability.
     dropped_bulk: u64,
@@ -335,10 +334,8 @@ impl PacedSender {
         }
         let q = &mut self.control[class as usize];
         let mut outcome = Enqueued::Accepted;
-        if q.len() >= self.caps.control {
-            // The head may be saving up tokens; evicting it would let a stream of
-            // smaller frames starve every larger one.
-            if let Some(d) = q.remove(1).or_else(|| q.pop_front()) {
+        if q.len() >= self.caps.control.max(2) {
+            if let Some(d) = q.remove(1) {
                 outcome = Enqueued::AcceptedDroppedOldest {
                     to: d.to,
                     bytes: d.bytes,
@@ -356,10 +353,10 @@ impl PacedSender {
     /// [`ControlClass::Ack`] head) goes first when it fits the tokens and either
     /// the control credit covers it or every paced queue is empty; if it
     /// qualifies but the tokens are short, nothing else is sent. A control head
-    /// without credit while paced traffic waits is passed over. The paced queues then drain in
-    /// strict priority, stopping at the first frame that does not fit the current
-    /// tokens **without considering lower-priority queues** — head-of-line strict
-    /// priority. A frame costs its byte length in tokens.
+    /// without credit while paced traffic waits is passed over. The paced queues
+    /// then drain in strict priority, stopping at the first frame that does not
+    /// fit the current tokens **without considering lower-priority queues** —
+    /// head-of-line strict priority. A frame costs its byte length in tokens.
     pub fn pump<F: FnMut(Endpoint, Vec<u8>)>(&mut self, now: i64, mut send: F) -> usize {
         self.refill(now);
         let mut sent = 0;
@@ -849,7 +846,6 @@ mod tests {
         );
     }
 
-    /// The LoRa default budget.
     const LORA: AirtimeBudget = AirtimeBudget {
         sustained_bytes_per_sec: 2.5,
         burst_bytes: 500,

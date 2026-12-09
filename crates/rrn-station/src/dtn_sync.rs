@@ -361,12 +361,10 @@ impl<T: FrameTransport> DtnSyncer<T> {
                 .enqueue_control(ControlClass::Transfer, to.clone(), frame)
                 .ok(),
         };
-        self.settle_enqueue(outcome)
+        self.forget_evicted(outcome)
     }
 
-    /// Forgets the frame a full queue evicted to make room; returns whether the
-    /// new frame was queued.
-    fn settle_enqueue(&mut self, outcome: Option<Enqueued>) -> bool {
+    fn forget_evicted(&mut self, outcome: Option<Enqueued>) -> bool {
         match outcome {
             Some(Enqueued::AcceptedDroppedOldest { to, bytes }) => {
                 self.forget_unsent(&to, &bytes, false);
@@ -411,7 +409,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
             .sender
             .enqueue_control(ctrl.class(), to.clone(), ctrl.encode())
             .ok();
-        if self.settle_enqueue(outcome) {
+        if self.forget_evicted(outcome) {
             self.pending_control.insert(key);
         }
     }
@@ -1302,9 +1300,6 @@ mod tests {
         assert_eq!(station.outbound_cached(), 0);
     }
 
-    /// Requests an honest peer's stalled 3-chunk partial earns while `flood`
-    /// runs against the station (given it and `evil`) every second for 2 h, then
-    /// in the 2 h after.
     fn requests_to_an_honest_partial(
         cfg: SyncConfig,
         mut flood: impl FnMut(i64, &mut DtnSyncer<LoopbackTransport>, &LoopbackTransport),
@@ -1336,11 +1331,7 @@ mod tests {
             .swap_remove(0)
     }
 
-    /// When an honest peer holds the station's receipt for its 1 200-byte
-    /// bundle, while `evil` completes one forged one-chunk payload every
-    /// `flood_every` seconds (never for `None`). The peer re-sends hourly until it holds a receipt,
-    /// as the DTN loop's re-scan does, and the station replies to each completion.
-    fn receipt_under_completed_payload_flood(flood_every: Option<i64>) -> Option<i64> {
+    fn receipt_arrival_under_flood(flood_every: Option<i64>) -> Option<i64> {
         let (mut station, net) = lora_station(SyncConfig::default());
         let lora = LoraSection::default();
         let mut honest = DtnSyncer::new(
@@ -1389,12 +1380,12 @@ mod tests {
 
     #[test]
     fn a_completed_payload_flood_does_not_starve_a_reply_receipt() {
-        let quiet = receipt_under_completed_payload_flood(None).expect("unflooded receipt");
+        let quiet = receipt_arrival_under_flood(None).expect("unflooded receipt");
         let lora = LoraSection::default();
         let one_frame_secs =
             (lora.frame_bytes as f64 / lora.budget().sustained_bytes_per_sec).ceil();
         for flood_every in [1, 5] {
-            let flooded = receipt_under_completed_payload_flood(Some(flood_every));
+            let flooded = receipt_arrival_under_flood(Some(flood_every));
             assert!(
                 flooded.is_some_and(|at| at <= quiet + one_frame_secs as i64),
                 "one forged payload every {flood_every}s: receipt at {flooded:?}, unflooded {quiet}s"

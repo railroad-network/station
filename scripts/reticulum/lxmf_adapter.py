@@ -36,22 +36,16 @@ DROPPED_PREFIX = "!dropped:"
 DEST_HASH_BYTES = RNS.Reticulum.TRUNCATED_HASHLENGTH // 8
 
 # A path request for an unknown sender goes out on every rnsd interface, and
-# anyone can pose as an unknown sender, so cap them: one per sender per window,
-# and one budget per minute shared by all senders.
+# anyone can pose as an unknown sender.
 SOURCE_PATH_REQUEST_WINDOW_SECS = 10 * 60
 PATH_REQUESTS_PER_MINUTE = 6
 
 
 class PathRequestLimiter:
-    """Decides whether an unknown sender may trigger a path request now."""
-
     def __init__(self, clock):
         self._clock = clock
         self._lock = threading.Lock()
-        # Only granted senders are recorded, so the global budget bounds this
-        # table at PATH_REQUESTS_PER_MINUTE entries per minute of the window.
-        # Insertion order is grant order, so the oldest entry is first.
-        self._granted_at = {}
+        self._granted_at = collections.OrderedDict()
         self._last_minute = collections.deque()
 
     def allow(self, source_hash):
