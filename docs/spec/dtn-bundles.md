@@ -329,10 +329,13 @@ Three bounds keep a forger from turning these frames into an airtime sink:
   evicts the oldest partial of the endpoint holding the most, counting the new
   one for its sender; a tie between endpoints evicts the oldest partial among
   them. One endpoint may still fill all 32. Reassembly that names no sender
-  keeps the framing defaults (64 partials, 7 days) and stays oldest-first. A
-  sender that uses a new identity for each forged partial still
-  evicts honest partials oldest-first; with LXMF stamps off (ADR-0026 §7) such
-  identities cost nothing.
+  keeps the framing defaults (64 partials, 7 days) and stays oldest-first.
+  Identities cost nothing while LXMF stamps are off (ADR-0026 §7), so a sender
+  with many can still evict honest partials. With a new identity per forged
+  partial every source holds one, and eviction is oldest-first. With
+  single-partial identities in the other slots, an honest sender with two
+  payloads in flight is the busiest source, so its newer payload evicts its own
+  older partial, whatever its age.
 - **Outbound cache caps.** The sender caches at most 256 payloads in total and 16
   per peer. Over a cap it evicts the oldest control-lane entry first, else the
   oldest entry overall; an evicted station-originated push is re-sent from its

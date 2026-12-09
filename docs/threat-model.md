@@ -1685,14 +1685,23 @@ reorder, and duplication.
   source's own partials before any other source's that holds fewer: on the live
   radio path (32 partials), an honest 1200 B
   bundle completes at 374 s, its quiet-link time, under one forged partial every
-  1, 5, 6 or 10 s from one identity. *Residual:* a flood that uses a new identity
-  for each forged partial still evicts honest partials oldest-first, because
-  every source then holds one. In simulation, one such partial every 10 s or
-  faster kept the honest bundle from completing for 12 h; at one every 15 s it
-  completed at 374 s. This is the many-identities residual of the control lane,
-  and LXMF stamps being off is what makes each identity free (see the Reticulum
-  residuals below). No *admitted* state is affected, and a dumb carrier can
-  already drop frames at will.
+  1, 5, 6 or 10 s from one identity. *Residual:* identities are free while LXMF
+  stamps are off, and per-source eviction does not hold against a sender with
+  many. While an honest sender holds one partial, a flood that uses a new
+  identity for each forged partial evicts oldest-first, because every source
+  then holds one: in simulation, one such partial every 10 s or faster kept the
+  honest bundle from completing for 12 h, and at one every 15 s it completed at
+  374 s. When single-partial identities fill the other slots, an honest sender
+  with two payloads in flight is the busiest source, so its newer payload
+  evicts its own older partial, whatever its age. In simulation, 31 identities
+  each parked one forged partial (31 frames per 6 h lifetime) and an honest
+  peer sent a 1200 B bulk bundle and then a 1200 B governance bundle: the
+  governance bundle completed at 605 s, as with oldest-first eviction, and the
+  bulk bundle at 1177 s instead of 985 s. Over 10 to 20 % loss, 6 of 12 seeded
+  runs were slower than oldest-first by 187 to 2478 s, none was faster, and
+  every bundle completed. This is the many-identities residual of the control
+  lane (see the Reticulum residuals below). No *admitted* state is affected,
+  and a dumb carrier can already drop frames at will.
 - *Tampering — the chunk-conflict tripwire.* Two *different* payloads arriving for
   one already-filled `(payload_id, chunk_index)` slot is refused (`ChunkConflict`)
   and the first kept — a carrier cannot overwrite a delivered chunk with different
@@ -4492,8 +4501,10 @@ correctness of identity→destination routing.
   a receipt is re-obtained by re-sending the bundle once the flood ends). Partial
   eviction is per source in the same way: a flood that uses a new identity for
   each forged partial evicts honest partials oldest-first, and one every 10 s or
-  faster kept an honest 1200 B bundle from completing in simulation (see
-  "Carrier framing"). Cache
+  faster kept an honest 1200 B bundle from completing in simulation; and when
+  single-partial identities fill the other slots, an honest sender with two
+  payloads in flight evicts its own older partial, which delayed an honest bulk
+  bundle from 985 s to 1177 s in simulation (see "Carrier framing"). Cache
   eviction ignores priority: when a
   cap is full and no reply is cached, the entry with the oldest activity goes,
   whatever its class, so later bulk pushes can evict an economic push's retransmit
