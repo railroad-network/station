@@ -400,6 +400,127 @@ mod tests {
         assert_child_env_is_scrubbed(&env, "adapter");
     }
 
+    /// Stands in for `RNS` and `LXMF` so the production adapter runs without a
+    /// radio: only `11…11` is a recallable identity, and two inbound messages
+    /// arrive shortly after start, one forged and one validated.
+    const STUB_RETICULUM: &str = r#"
+import runpy, sys, threading, time, types
+
+KNOWN = bytes.fromhex("11" * 16)
+RNS = types.ModuleType("RNS")
+class Reticulum:
+    TRUNCATED_HASHLENGTH = 128
+    def __init__(self, *a, **k): pass
+class Identity:
+    def to_file(self, path): open(path, "wb").close()
+    @staticmethod
+    def from_file(path): return Identity()
+    @staticmethod
+    def recall(h): return Identity() if h == KNOWN else None
+class Transport:
+    @staticmethod
+    def has_path(h): return h == KNOWN
+    @staticmethod
+    def request_path(h): pass
+class Destination:
+    OUT = 1
+    SINGLE = 2
+    def __init__(self, *a): pass
+RNS.Reticulum, RNS.Identity, RNS.Transport, RNS.Destination = Reticulum, Identity, Transport, Destination
+
+LXMF = types.ModuleType("LXMF")
+class LXMessage:
+    SOURCE_UNKNOWN = 0x01
+    SIGNATURE_INVALID = 0x02
+    DIRECT = 0x02
+    def __init__(self, dest, source, content, desired_method=None): self.content = content
+def deliver(cb):
+    time.sleep(0.2)
+    m = types.SimpleNamespace
+    cb(m(source_hash=bytes.fromhex("44" * 16), content=b"forged", signature_validated=False, unverified_reason=LXMessage.SIGNATURE_INVALID))
+    cb(m(source_hash=bytes.fromhex("33" * 16), content=b"validated", signature_validated=True, unverified_reason=None))
+class LXMRouter:
+    def __init__(self, storagepath): pass
+    def register_delivery_identity(self, ident, display_name): return types.SimpleNamespace(hash=bytes(16))
+    def announce(self, h): pass
+    def register_delivery_callback(self, cb): threading.Thread(target=deliver, args=(cb,), daemon=True).start()
+    def handle_outbound(self, lxm): pass
+LXMF.LXMessage, LXMF.LXMRouter = LXMessage, LXMRouter
+sys.modules["RNS"], sys.modules["LXMF"] = RNS, LXMF
+sys.argv[0] = "__ADAPTER__"
+runpy.run_path("__ADAPTER__", run_name="__main__")
+"#;
+
+    fn python3_on_path() -> Option<std::path::PathBuf> {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join("python3"))
+            .find(|p| p.is_file())
+    }
+
+    #[test]
+    fn the_production_adapter_drops_forged_messages_and_never_kills_the_reader() {
+        let Some(python) = python3_on_path() else {
+            eprintln!("skipped: no python3 on PATH to run the production adapter under stubs");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/reticulum/lxmf_adapter.py")
+            .canonicalize()
+            .unwrap();
+        let stub = dir.path().join("stub_reticulum.py");
+        std::fs::write(
+            &stub,
+            STUB_RETICULUM.replace("__ADAPTER__", adapter.to_str().unwrap()),
+        )
+        .unwrap();
+        let max_frame_bytes = 500;
+        let transport = ReticulumTransport::spawn(AdapterConfig {
+            python,
+            script: stub,
+            config_dir: dir.path().to_path_buf(),
+            identity_path: dir.path().join("identity"),
+            max_frame_bytes,
+            sustained_bytes_per_sec: None,
+            env: ChildEnv::inherit(),
+        })
+        .unwrap();
+        let full = |b: u8| vec![b; max_frame_bytes];
+        let padded = format!("{}{}", "ab".repeat(16), " ".repeat(120));
+        for (dest, frame) in [
+            (padded.as_str(), full(1)),
+            (&*"ab".repeat(100), full(2)),
+            ("zz-not-hex", full(3)),
+            (&*"22".repeat(16), full(4)),
+            (&*"11".repeat(16), full(5)),
+        ] {
+            transport.send(&Endpoint::new(dest), frame).unwrap();
+        }
+        let (mut received, mut dropped) = (Vec::new(), Vec::new());
+        let start = std::time::Instant::now();
+        while (received.is_empty() || dropped.len() < 2)
+            && start.elapsed() < std::time::Duration::from_secs(15)
+        {
+            received.extend(transport.poll_recv().unwrap());
+            dropped.extend(transport.poll_dropped().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        transport.shutdown();
+        assert_eq!(
+            received,
+            vec![(Endpoint::new("33".repeat(16)), b"validated".to_vec())],
+            "only the validated message is forwarded"
+        );
+        assert_eq!(
+            dropped,
+            vec![
+                (Endpoint::new("ab".repeat(16)), full(1)),
+                (Endpoint::new("22".repeat(16)), full(4)),
+            ],
+            "notices name the parsed destination, and the reader outlives a padded one"
+        );
+    }
+
     #[test]
     fn codec_rejects_an_oversize_body_before_allocating() {
         // A 1 GiB length prefix must be refused against the cap, not allocated.
