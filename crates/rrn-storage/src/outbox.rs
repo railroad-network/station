@@ -230,8 +230,9 @@ impl<'a> OutboxStore<'a> {
     /// existing chain: a wallet home restored from an older copy holds a chain
     /// that ends below the station's highest-seen position, and its next append
     /// must chain onto what the station has seen, not onto its stale head
-    /// (ADR-0028 §7). Rows below the anchor stay; any still pending resubmit as
-    /// duplicates the station already knows.
+    /// (ADR-0028 §7). Rows below the anchor stay, and any still pending stay
+    /// pending; the station may hold the same entries or different ones at those
+    /// positions.
     ///
     /// Refuses with [`Error::ChainMismatch`] unless a head exists and `position`
     /// is above it.
@@ -1302,13 +1303,11 @@ mod tests {
         let mut store = OutboxStore::new(&db);
         let mut c = Chain::new(0);
 
-        // No chain yet: there is nothing to anchor ahead of.
         let err = store
             .anchor_ahead(&c.author, 3, &c.entry_hash_at(3), 1)
             .unwrap_err();
         assert!(matches!(err, Error::ChainMismatch), "{err:?}");
 
-        // A local chain at positions 0 and 1, the second still pending.
         c.push(&mut store).unwrap();
         c.push(&mut store).unwrap();
         for pos in [0, 1] {
@@ -1321,14 +1320,12 @@ mod tests {
             );
         }
 
-        // The station has seen up to position 4: anchor there.
         let seen = c.entry_hash_at(4);
         store.anchor_ahead(&c.author, 4, &seen, 1).unwrap();
         let head = store.head(&c.author).unwrap().unwrap();
         assert_eq!((head.position, head.entry_hash), (4, seen));
         assert_eq!(head.record_kind, "anchor");
 
-        // Rows below stay, and only the real pending one is pending.
         let positions: Vec<u64> = store
             .all_rows(&c.author)
             .unwrap()
@@ -1344,7 +1341,6 @@ mod tests {
             .collect();
         assert_eq!(pending, vec![0, 1]);
 
-        // The next append chains onto the anchor; a stale-head append is refused.
         c.next_pos = 5;
         c.prev = c.entry_hash_at(1);
         assert!(c.push(&mut store).is_err(), "prev must be the anchor");

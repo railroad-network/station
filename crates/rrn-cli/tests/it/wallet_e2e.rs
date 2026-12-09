@@ -1398,8 +1398,6 @@ async fn wallet_recover_refuses_a_station_dir_even_with_force() {
     h.shutdown().await;
 }
 
-// --- copied, moved and restored homes ---------------------------------------
-
 /// Copies a wallet home's files, not its lock, into a new directory.
 fn copy_home(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
@@ -1440,6 +1438,12 @@ fn phone_export(dir: &Path, key: &Keypair) -> PathBuf {
     let path = dir.join("phone.rrnwallet");
     contents.save_to_file(&path, PASS).unwrap();
     path
+}
+
+/// Puts `export` back as the home's key file, as a home restored before
+/// restores filled in the `role`/`schema` markers holds it.
+fn install_key_file_without_markers(home: &Path, export: &Path) {
+    std::fs::copy(export, home.join("member.rrnwallet")).unwrap();
 }
 
 async fn restore_wallet(h: &Harness, home: &Path, backup: &Path) {
@@ -1494,7 +1498,6 @@ async fn whole_home_restore_is_caught_and_reanchors_without_a_fork() {
     wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
     wjson(&home, &["submit"]).await;
 
-    // Back up the whole home, keep using it, then restore the backup.
     let backup = dir.path().join("backup");
     copy_home(&home, &backup);
     wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
@@ -1510,9 +1513,6 @@ async fn whole_home_restore_is_caught_and_reanchors_without_a_fork() {
     assert_eq!(status["chain_state"], "unknown");
     assert_eq!(status["unknown_reason"], "moved-or-restored");
 
-    // The restored home's transport counter is behind the station's mark, but
-    // the clock floor carries it past, and the sync re-anchors on the station's
-    // head above the restored chain.
     let synced = wjson(&home, &["sync"]).await;
     assert_eq!(synced["chain_state"], "anchored", "{synced}");
     assert_eq!(synced["reanchored"], true);
@@ -1550,7 +1550,6 @@ async fn copied_home_at_a_new_path_is_unknown() {
     let stderr = wfail(&copy, Some(PASS), &["pay", &station, "1.00"]).await;
     assert!(stderr.contains("re-anchor"), "got: {stderr}");
 
-    // The original home is untouched and still signs.
     let status = wjson(&home, &["status"]).await;
     assert_eq!(status["chain_state"], "fresh");
     wjson(&home, &["pay", &station, "1.00"]).await;
@@ -1563,7 +1562,6 @@ async fn stale_transport_nonce_is_reported_not_as_unpaired() {
     let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
     pair_and_confirm(&h, &home, &member).await;
 
-    // A request far in the future leaves a high mark on the station.
     let now_ms = u64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1571,14 +1569,10 @@ async fn stale_transport_nonce_is_reported_not_as_unpaired() {
             .as_millis(),
     )
     .unwrap();
-    set_wallet_meta(
-        &home,
-        "transport_nonce",
-        &(now_ms + 1_000_000_000).to_string(),
-    );
+    let future_station_mark = now_ms + 1_000_000_000;
+    set_wallet_meta(&home, "transport_nonce", &future_station_mark.to_string());
     wjson(&home, &["sync"]).await;
 
-    // A home that lost its counter, with the clock below the mark.
     set_wallet_meta(&home, "transport_nonce", "0");
     let stderr = wfail(&home, Some(PASS), &["sync"]).await;
     assert!(
@@ -1605,8 +1599,7 @@ async fn phone_export_restores_and_starts_a_chain_on_the_writer() {
     let home = dir.path().join("w");
     restore_wallet(&h, &home, &export).await;
 
-    // A home restored before restores filled in the markers still unlocks.
-    std::fs::copy(&export, home.join("member.rrnwallet")).unwrap();
+    install_key_file_without_markers(&home, &export);
     pair_and_confirm(&h, &home, &member).await;
 
     let synced = wjson(&home, &["sync"]).await;
@@ -1627,7 +1620,6 @@ async fn phone_export_restores_and_starts_a_chain_on_the_writer() {
     assert_eq!(status["head_position"], 0);
     assert!(!station_recorded_fork(&h.station_data_dir(), &member));
 
-    // Once the chain is started, the flag has nothing left to apply to.
     let stderr = wfail(&home, Some(PASS), &["sync", "--start-new-chain"]).await;
     assert!(stderr.contains("applies only when"), "got: {stderr}");
     h.shutdown().await;
@@ -1670,7 +1662,6 @@ async fn start_new_chain_is_refused_when_the_writer_has_seen_the_key() {
     let status = wjson(&home, &["status"]).await;
     assert_eq!(status["chain_state"], "unknown");
 
-    // Without the flag the sync anchors on what the writer has seen.
     let synced = wjson(&home, &["sync"]).await;
     assert_eq!(synced["chain_state"], "anchored");
     h.shutdown().await;
@@ -1809,7 +1800,6 @@ async fn recover_keeps_the_old_home_when_the_passphrase_is_refused() {
     );
     assert!(siblings("recovering").is_empty());
 
-    // The recovered home is bound where it now lives: no demotion on open.
     let (ok, stdout, stderr) = run_wallet(&home, Some(PASS), &["status"]);
     assert!(ok && !stderr.contains("copied, moved"), "{stderr}");
     let status: serde_json::Value = serde_json::from_str(&stdout).unwrap();
@@ -1870,7 +1860,6 @@ async fn cert_import_is_history_unknown_and_must_be_ours() {
     )
     .unwrap();
 
-    // Another member's wallet refuses it.
     let (other, _) = init_wallet(dir.path(), "other", &h.station_addr).await;
     let stderr = wfail(
         &other,
@@ -1884,7 +1873,6 @@ async fn cert_import_is_history_unknown_and_must_be_ours() {
         .unwrap()
         .is_empty());
 
-    // Its own member's wallet takes it, with an unknown spend history.
     let imported = wjson(
         &home,
         &["cert", "import", "--in", cert_file.to_str().unwrap()],
@@ -1968,10 +1956,6 @@ async fn recover_refuses_a_locked_home_before_the_ceremony() {
     assert!(home.join("member.rrnwallet").exists());
 }
 
-/// Known gap, pinned so a fix flips it visibly: a restore that overwrites the
-/// existing `wallet.db` in place keeps its inode, so the instance binding still
-/// matches and the stale home is not demoted. The runbook says to restore into
-/// a new directory instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_place_overwrite_restore_is_not_detected_known_gap() {
     let h = Harness::start(false).await;
@@ -1997,7 +1981,6 @@ async fn in_place_overwrite_restore_is_not_detected_known_gap() {
         "an in-place overwrite is not detected today: {status}"
     );
     assert!(!stderr.contains("copied, moved or restored"), "{stderr}");
-    // So the stale home still signs, at a position the station already holds.
     wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
     h.shutdown().await;
 }
@@ -2011,7 +1994,6 @@ async fn home_written_before_the_binding_is_bound_or_demoted() {
         WalletMeta::new(&db).delete("instance_binding").unwrap();
     };
 
-    // Never signed: bound silently, still fresh.
     let (unused, _) = init_wallet(dir.path(), "unused", &station).await;
     forget_binding(&unused);
     let status = wjson(&unused, &["status"]).await;
@@ -2019,7 +2001,6 @@ async fn home_written_before_the_binding_is_bound_or_demoted() {
     assert!(wallet_meta(&unused, "instance_binding").is_some());
     wjson(&unused, &["pay", &station, "1.00"]).await;
 
-    // Already signed: demoted until a sync.
     let (used, _) = init_wallet(dir.path(), "used", &station).await;
     wjson(&used, &["pay", &station, "1.00"]).await;
     forget_binding(&used);
@@ -2052,10 +2033,8 @@ async fn station_ahead_of_an_anchored_home_blocks_then_reanchors_naming_pending_
     wjson(&home, &["sync"]).await;
     wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
     wjson(&home, &["submit"]).await;
-    // Signed here at position 1 and never delivered.
     wjson(&home, &["pay", &h.station_addr, "3.00"]).await;
 
-    // Another device signs and delivers positions 1 and 2.
     let other = second_device(&h, dir.path(), &home, &member).await;
     wjson(&other, &["pay", &h.station_addr, "1.00"]).await;
     wjson(&other, &["pay", &h.station_addr, "1.00"]).await;

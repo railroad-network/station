@@ -23,7 +23,7 @@
 //! # No self-forking
 //!
 //! The outbox is a single hash chain. A restored or recovered wallet, and a
-//! home copied, moved or restored from a backup (caught by the instance
+//! home copied, moved or restored into a new directory (caught by the instance
 //! binding), refuses every signing verb until one `sync` re-anchors it on the
 //! station's highest-*seen* position (ADR-0028 §7); the nonce cursor advances at
 //! signing time and is reset from the station only when nothing is pending.
@@ -125,6 +125,14 @@ impl UnknownReason {
             UnknownReason::Upgraded => "upgraded",
         }
     }
+}
+
+/// Whether this home holds every spend made against a certificate: it
+/// requested it here, or it was imported (spends signed elsewhere, if any).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CertHistory {
+    Known,
+    Unknown,
 }
 
 /// A chain state the wallet may sign from.
@@ -616,7 +624,6 @@ fn cmd_init(fmt: Format, home: &Path, station: &str, restore: Option<&Path>) -> 
             (c, passphrase, None)
         }
         Some(src) => {
-            // A restore opens the backup with its own passphrase.
             let passphrase = read_passphrase(true)?;
             let mut c = WalletContents::load_from_file(src, &passphrase)
                 .map_err(|e| anyhow!("could not open the backup wallet: {e}"))?;
@@ -671,12 +678,7 @@ fn cmd_init(fmt: Format, home: &Path, station: &str, restore: Option<&Path>) -> 
 /// taken as a member wallet at the current schema; a present marker that says
 /// otherwise is refused, as is the pinned station's own key.
 fn adopt_restored_metadata(contents: &mut WalletContents, station: &Address) -> Result<()> {
-    if contents.metadata.get(K_ROLE).is_some_and(|r| r != "member") {
-        bail!("this backup is not a member wallet");
-    }
-    if contents.metadata.get(K_SCHEMA).is_some_and(|v| v != SCHEMA) {
-        bail!("this backup has an unsupported schema version");
-    }
+    check_member_markers(contents)?;
     if &contents.address == station {
         bail!("this is the station's own key, not a member key");
     }
@@ -691,9 +693,22 @@ fn adopt_restored_metadata(contents: &mut WalletContents, station: &Address) -> 
     Ok(())
 }
 
+/// Refuses a wallet file whose sealed markers name another role or schema. A
+/// phone export carries no markers at all, and an absent marker is accepted:
+/// restores fill them in, and homes restored before they did still unlock.
+fn check_member_markers(contents: &WalletContents) -> Result<()> {
+    if contents.metadata.get(K_ROLE).is_some_and(|r| r != "member") {
+        bail!("this wallet file is not a member wallet");
+    }
+    if contents.metadata.get(K_SCHEMA).is_some_and(|v| v != SCHEMA) {
+        bail!("this wallet file has an unsupported schema version");
+    }
+    Ok(())
+}
+
 /// Writes the initial local metadata for a freshly created (or recovered) member
-/// wallet: an unpaired, un-synced chain pinned to `station_addr`, `fresh` or
-/// `unknown` for `unknown`'s reason. Shared by `init` and `recover` so the two
+/// wallet: an unpaired, un-synced chain pinned to `station_addr`, `unknown` with
+/// the given reason, else `fresh`. Shared by `init` and `recover` so the two
 /// cannot drift.
 fn write_initial_meta(
     db: &Database,
@@ -730,7 +745,8 @@ fn write_initial_meta(
 ///
 /// The new home is built whole in a sibling staging directory and synced
 /// before it replaces anything. An existing home is renamed aside, never
-/// deleted, so a refused passphrase or a crash leaves it as it was.
+/// deleted: a refused passphrase leaves it in place, and a failure or crash
+/// during the swap leaves it at its `pre-recover` sibling.
 fn cmd_recover(
     fmt: Format,
     home: &Path,
@@ -789,12 +805,8 @@ fn cmd_recover(
             }
         }
     }
-    // Fail now, not after the holders have answered: the staging path must be
-    // nameable and the home must not be in use. Both are checked again at the
-    // swap.
     let stamp = now();
-    let staging = sibling_path(home, "recovering", stamp)?;
-    refuse_locked_home(home)?;
+    let staging = recover_staging_path(home, stamp)?;
 
     // Run the ceremony: publish the request, show the fingerprint, gather
     // responses from stdin. Nothing is written to disk until the key rebuilds.
@@ -1004,15 +1016,8 @@ impl Wallet {
         let contents = WalletContents::load_from_file(&self.wallet_path(), &passphrase)
             .map_err(|e| anyhow!("could not open the wallet: {e}"))?;
         // After unlock, confirm the sealed metadata agrees this is a member
-        // wallet at the expected schema (ADR-0028 §3.1). A phone export
-        // restored before restores filled the markers in has neither; an
-        // absent marker is accepted, a wrong one never.
-        if contents.metadata.get(K_ROLE).is_some_and(|r| r != "member") {
-            bail!("this wallet file is not a member wallet");
-        }
-        if contents.metadata.get(K_SCHEMA).is_some_and(|v| v != SCHEMA) {
-            bail!("this wallet file has an unsupported schema version");
-        }
+        // wallet at the expected schema (ADR-0028 §3.1).
+        check_member_markers(&contents)?;
         Ok(Keypair::from_secret(contents.secret_key.clone()))
     }
 
@@ -1228,13 +1233,9 @@ impl Wallet {
         // A message that means "do not sign": set when the station's view and the
         // local chain cannot be reconciled without a self-fork (ADR-0028 §7).
         let mut blocked: Option<String> = None;
-        // Set when re-anchoring over records another device may have signed
-        // different entries at: those still pending below it are named.
-        let mut anchored_over: Option<u64> = None;
+        let mut reanchored_over_other_device_at: Option<u64> = None;
 
         match (local_head.as_ref(), seen_position) {
-            // A replica may lag the writer, and an older station does not say
-            // which role answered: only the writer's history ends `unknown`.
             (_, Some(_)) if was_unknown && !from_writer => {
                 blocked = Some(
                     "this answer came from a read replica (or a station too old to say which \
@@ -1257,15 +1258,8 @@ impl Wallet {
             // No local chain and the station has no record of this key.
             (None, None) => {
                 if start_new_chain {
-                    // The writer's empty answer, and the member attests that
-                    // nothing signed elsewhere is still in carriage: position 0
-                    // is theirs.
                     self.mark_signable(Signable::Fresh)?;
                 } else if was_unknown {
-                    // A restored key may have signed before, so a null answer
-                    // alone does not make it fresh: a read replica never sees
-                    // carried bundles, and a phone signs without an outbox. Only
-                    // the member's attestation against the writer starts a chain.
                     blocked = Some(
                         "the writer has no outbox record for this key. If this key has only \
                          signed on a phone (the phone signs online, without an outbox) or never \
@@ -1282,21 +1276,15 @@ impl Wallet {
             (Some(h), Some(pos)) => {
                 if pos > h.position {
                     if was_unknown {
-                        // A restored or copied home whose chain ends below what
-                        // the station has seen: chain onto the station's head.
                         let bytes = seen_hash
                             .ok_or_else(|| anyhow!("station returned a position with no hash"))?;
                         OutboxStore::new(&self.db).anchor_ahead(&author, pos, &bytes, now())?;
                         reanchored = true;
                         if behind_another_device {
-                            anchored_over = Some(pos);
+                            reanchored_over_other_device_at = Some(pos);
                         }
                         self.mark_signable(Signable::Anchored)?;
                     } else {
-                        // An anchored home the station is ahead of: an in-place
-                        // rollback, or another device signing with this key.
-                        // Stop here; the next sync starts `unknown` and
-                        // re-anchors.
                         blocked = Some(format!(
                             "your local outbox ends at position {}, but the station has seen up \
                              to {pos} — this wallet home is behind the station (rolled back, or \
@@ -1308,9 +1296,6 @@ impl Wallet {
                         self.mark_unknown(UnknownReason::BehindStation)?;
                     }
                 } else if pos == h.position && seen_hash != Some(h.entry_hash) {
-                    // The station holds a different entry at our head position:
-                    // another copy of this key signed it. Signing the next record
-                    // would fork, and so would re-anchoring.
                     blocked = Some(format!(
                         "the station holds a different record at position {pos}, the head of \
                          your local outbox — another copy of this key signed it. Signing now \
@@ -1379,6 +1364,14 @@ impl Wallet {
         if !no_receipts {
             applied = self.fetch_and_apply_receipts(&client, &keypair).await?;
         }
+        let still_pending_below_anchor: Vec<OutboxRow> = match reanchored_over_other_device_at {
+            Some(anchor) => OutboxStore::new(&self.db)
+                .pending(&author, None)?
+                .into_iter()
+                .filter(|r| r.position < anchor)
+                .collect(),
+            None => Vec::new(),
+        };
 
         self.set_meta(K_PAIRED, "yes")?;
         self.set_meta(K_LAST_SYNC_AT, &now().to_string())?;
@@ -1415,17 +1408,8 @@ impl Wallet {
         if let Some(msg) = &blocked {
             text.push_str(&format!("\nWARNING: {msg}"));
         }
-        // After receipts: a record the station took is no longer pending.
-        let pending_below_anchor: Vec<OutboxRow> = match anchored_over {
-            Some(anchor) => OutboxStore::new(&self.db)
-                .pending(&author, None)?
-                .into_iter()
-                .filter(|r| r.position < anchor)
-                .collect(),
-            None => Vec::new(),
-        };
-        if !pending_below_anchor.is_empty() {
-            let listed: Vec<String> = pending_below_anchor
+        if !still_pending_below_anchor.is_empty() {
+            let listed: Vec<String> = still_pending_below_anchor
                 .iter()
                 .map(|r| {
                     format!(
@@ -1457,7 +1441,7 @@ impl Wallet {
                 "receipts_applied": applied,
                 "hole": hole.map(|(f, t)| json!({ "from": f, "to": t })),
                 "blocked": blocked,
-                "pending_below_anchor": pending_below_anchor
+                "pending_below_anchor": still_pending_below_anchor
                     .iter()
                     .map(|r| json!({
                         "position": r.position,
@@ -1989,7 +1973,7 @@ impl Wallet {
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("station reply had no certificate"))?;
         let (cert, bytes) = self.verify_cert(cert_hex)?;
-        self.store_cert(&cert, &bytes)?;
+        self.store_cert(&cert, &bytes, CertHistory::Known)?;
         let id = hex(&cert.payload.cert_id.0.to_bytes());
         crate::emit(
             fmt,
@@ -2030,10 +2014,7 @@ impl Wallet {
             cert_hex.ok_or_else(|| anyhow!("no certificate found in {}", input.display()))?;
         let (cert, bytes) = self.verify_cert(&cert_hex)?;
         let id = hex(&cert.payload.cert_id.0.to_bytes());
-        // An imported certificate's spends were signed elsewhere, if at all.
-        // The marker goes first, so no crash leaves the certificate spendable.
-        self.set_meta(&Self::cert_history_state_key(&id), "unknown")?;
-        self.store_cert(&cert, &bytes)?;
+        self.store_cert(&cert, &bytes, CertHistory::Unknown)?;
         crate::emit(fmt, &json!({ "cert_id": id, "history": "unknown" }), || {
             Ok(format!(
                 "imported certificate {id} (spend history unknown: return it, do not spend it)"
@@ -2586,7 +2567,7 @@ impl Wallet {
     }
 
     /// Whether this home cannot know what was spent against the certificate:
-    /// it was imported, or held when the chain was restored, copied or moved.
+    /// it was imported, or held when the chain left `unknown`.
     fn cert_history_unknown(&self, id_hex: &str) -> Result<bool> {
         Ok(self.meta(&Self::cert_history_state_key(id_hex))?.as_deref() == Some("unknown"))
     }
@@ -2616,7 +2597,18 @@ impl Wallet {
         Ok((cert, bytes))
     }
 
-    fn store_cert(&self, cert: &escrow::SignedHeadroomCertificate, bytes: &[u8]) -> Result<()> {
+    /// Stores a verified certificate. An unknown history is marked before the
+    /// certificate is written, so no crash leaves it spendable.
+    fn store_cert(
+        &self,
+        cert: &escrow::SignedHeadroomCertificate,
+        bytes: &[u8],
+        history: CertHistory,
+    ) -> Result<()> {
+        if history == CertHistory::Unknown {
+            let id = hex(&cert.payload.cert_id.0.to_bytes());
+            self.set_meta(&Self::cert_history_state_key(&id), "unknown")?;
+        }
         self.set_meta(&Self::cert_meta_key(&cert.payload.cert_id), &hex(bytes))
     }
 
@@ -2770,8 +2762,9 @@ fn read_new_passphrase() -> Result<Zeroizing<String>> {
 
 /// The instance binding of a wallet home: a hash over the home's canonical
 /// path and the identity (device, inode) of its `wallet.db`. A copy, a move,
-/// or a restore from a backup changes it; a filesystem snapshot reverted in
-/// place keeps the inode, so it does not.
+/// or a restore into a new directory changes it; a restore that overwrites
+/// `wallet.db` in place, or a filesystem snapshot reverted in place, keeps the
+/// inode, so it does not.
 fn instance_binding(home: &Path) -> Result<String> {
     let home = std::fs::canonicalize(home).context("resolve the wallet home")?;
     let path = home.as_os_str().as_encoded_bytes();
@@ -2805,6 +2798,14 @@ fn refuse_locked_home(home: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The staging directory `recover` builds the new home in, checked before the
+/// ceremony so a home in use or a path with no name fails before the holders
+/// answer.
+fn recover_staging_path(home: &Path, stamp: i64) -> Result<PathBuf> {
+    refuse_locked_home(home)?;
+    sibling_path(home, "recovering", stamp)
 }
 
 /// `<path>.<tag>-<stamp>`, beside `path`.

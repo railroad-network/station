@@ -29,15 +29,15 @@
 //!   `"recovered"`, `"moved-or-restored"`, `"stale-transport-nonce"`,
 //!   `"behind-station"` or `"upgraded"`; absent otherwise.
 //! - `instance_binding` — hex hash of the home's canonical path and the
-//!   device and inode of this database file; a copied, moved or restored home
-//!   no longer matches it.
+//!   device and inode of this database file; a copied or moved home, or one
+//!   restored into a new directory, no longer matches it.
 //! - `last_sync_at` — admission/edge-clock reading of the last successful sync.
 //! - `cert:<cert_id_hex>` — a held certificate envelope, hex.
 //! - `cert_history:<cert_id_hex>` — JSON array of proposal-envelope hex spent
 //!   against that certificate.
 //! - `cert_history_state:<cert_id_hex>` — `"unknown"` when that history cannot
-//!   be trusted (the certificate was imported, or held across a restore or
-//!   move); absent otherwise.
+//!   be trusted (the certificate was imported, or held when the chain left
+//!   `"unknown"`); absent otherwise.
 
 use rusqlite::OptionalExtension;
 
