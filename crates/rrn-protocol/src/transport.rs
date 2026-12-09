@@ -104,6 +104,14 @@ pub trait FrameTransport: Send + Sync {
     /// Drains the frames received since the last poll, each paired with the
     /// [`Endpoint`] it came from. Returns an empty vec when nothing has arrived.
     fn poll_recv(&self) -> Result<Vec<(Endpoint, Vec<u8>)>, TransportError>;
+
+    /// Drains the frames the carrier dropped before transmission since the last
+    /// poll, each paired with its intended destination, so the caller can refund
+    /// the airtime it charged for them and retry. A carrier that never drops a
+    /// frame it accepted keeps this default.
+    fn poll_dropped(&self) -> Result<Vec<(Endpoint, Vec<u8>)>, TransportError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Deterministic, seeded mock transports for exercising the framing layer against
