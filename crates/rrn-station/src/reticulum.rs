@@ -102,14 +102,20 @@ pub mod codec {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Inbound {
-    Frame(Endpoint, Vec<u8>),
-    Dropped(Endpoint, Vec<u8>),
+    Frame { source: Endpoint, frame: Vec<u8> },
+    Dropped { dest: Endpoint, frame: Vec<u8> },
 }
 
 fn route_inbound(endpoint: String, frame: Vec<u8>) -> Inbound {
     match endpoint.strip_prefix(codec::DROPPED_PREFIX) {
-        Some(dest) => Inbound::Dropped(Endpoint::new(dest), frame),
-        None => Inbound::Frame(Endpoint::new(endpoint), frame),
+        Some(dest) => Inbound::Dropped {
+            dest: Endpoint::new(dest),
+            frame,
+        },
+        None => Inbound::Frame {
+            source: Endpoint::new(endpoint),
+            frame,
+        },
     }
 }
 
@@ -192,8 +198,8 @@ impl ReticulumTransport {
             // send/poll then surface the failure as a Backend error.
             while let Ok(Some((ep, frame))) = codec::read_message(&mut stdout, max_body) {
                 let (queue, item) = match route_inbound(ep, frame) {
-                    Inbound::Frame(src, frame) => (&inbox_reader, (src, frame)),
-                    Inbound::Dropped(dest, frame) => (&dropped_reader, (dest, frame)),
+                    Inbound::Frame { source, frame } => (&inbox_reader, (source, frame)),
+                    Inbound::Dropped { dest, frame } => (&dropped_reader, (dest, frame)),
                 };
                 queue.lock().expect("adapter inbox mutex").push_back(item);
             }
@@ -347,11 +353,17 @@ mod tests {
     fn bang_endpoints_route_to_drop_notices() {
         assert_eq!(
             route_inbound("!dropped:ab".into(), b"frame".to_vec()),
-            Inbound::Dropped(Endpoint::new("ab"), b"frame".to_vec())
+            Inbound::Dropped {
+                dest: Endpoint::new("ab"),
+                frame: b"frame".to_vec()
+            }
         );
         assert_eq!(
             route_inbound("ab".into(), b"frame".to_vec()),
-            Inbound::Frame(Endpoint::new("ab"), b"frame".to_vec())
+            Inbound::Frame {
+                source: Endpoint::new("ab"),
+                frame: b"frame".to_vec()
+            }
         );
     }
 
