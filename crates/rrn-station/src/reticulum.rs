@@ -401,12 +401,17 @@ mod tests {
     }
 
     /// Stands in for `RNS` and `LXMF` so the production adapter runs without a
-    /// radio: only `11…11` is a recallable identity, and two inbound messages
-    /// arrive shortly after start, one forged and one validated.
+    /// radio: only `11…11` is a recallable identity, and shortly after start a
+    /// burst of forged messages arrives, then one validated message. Each path
+    /// request is logged to `__PATH_LOG__`, and `time.monotonic` is a fake clock
+    /// the burst advances past the adapter's per-sender window.
     const STUB_RETICULUM: &str = r#"
 import runpy, sys, threading, time, types
 
 KNOWN = bytes.fromhex("11" * 16)
+REPEATED = bytes.fromhex("55" * 16)
+clock = [1000.0]
+time.monotonic = lambda: clock[0]
 RNS = types.ModuleType("RNS")
 class Reticulum:
     TRUNCATED_HASHLENGTH = 128
@@ -421,7 +426,8 @@ class Transport:
     @staticmethod
     def has_path(h): return h == KNOWN
     @staticmethod
-    def request_path(h): pass
+    def request_path(h):
+        with open("__PATH_LOG__", "a") as log: log.write(h.hex() + "\n")
 class Destination:
     OUT = 1
     SINGLE = 2
@@ -437,7 +443,12 @@ class LXMessage:
 def deliver(cb):
     time.sleep(0.2)
     m = types.SimpleNamespace
+    unknown = lambda h: m(source_hash=h, content=b"forged", signature_validated=False, unverified_reason=LXMessage.SOURCE_UNKNOWN)
     cb(m(source_hash=bytes.fromhex("44" * 16), content=b"forged", signature_validated=False, unverified_reason=LXMessage.SIGNATURE_INVALID))
+    for _ in range(50): cb(unknown(REPEATED))
+    for i in range(50): cb(unknown(bytes([0x66, i]) + bytes(14)))
+    clock[0] += 601
+    cb(unknown(REPEATED))
     cb(m(source_hash=bytes.fromhex("33" * 16), content=b"validated", signature_validated=True, unverified_reason=None))
 class LXMRouter:
     def __init__(self, storagepath): pass
@@ -469,9 +480,12 @@ runpy.run_path("__ADAPTER__", run_name="__main__")
             .canonicalize()
             .unwrap();
         let stub = dir.path().join("stub_reticulum.py");
+        let path_log = dir.path().join("path_requests.log");
         std::fs::write(
             &stub,
-            STUB_RETICULUM.replace("__ADAPTER__", adapter.to_str().unwrap()),
+            STUB_RETICULUM
+                .replace("__ADAPTER__", adapter.to_str().unwrap())
+                .replace("__PATH_LOG__", path_log.to_str().unwrap()),
         )
         .unwrap();
         let max_frame_bytes = 500;
@@ -518,6 +532,26 @@ runpy.run_path("__ADAPTER__", run_name="__main__")
                 (Endpoint::new("22".repeat(16)), full(4)),
             ],
             "notices name the parsed destination, and the reader outlives a padded one"
+        );
+        // PATH_REQUESTS_PER_MINUTE in lxmf_adapter.py.
+        let per_minute = 6;
+        let requested = std::fs::read_to_string(&path_log).unwrap_or_default();
+        let requests_for =
+            |source: &str| requested.lines().filter(|l| l.starts_with(source)).count();
+        assert_eq!(
+            requests_for(&"44".repeat(16)),
+            0,
+            "a bad signature asks for no path"
+        );
+        assert_eq!(
+            requests_for(&"55".repeat(16)),
+            2,
+            "a repeated sender gets one path request per window, and another once it expires"
+        );
+        assert_eq!(
+            requests_for("66"),
+            per_minute - 1,
+            "distinct senders share one per-minute budget"
         );
     }
 

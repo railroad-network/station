@@ -22,16 +22,53 @@
 #
 # Verified against rns==1.5.2 / lxmf==1.1.1.
 import argparse
+import collections
 import os
 import struct
 import sys
 import threading
+import time
 
 import RNS
 import LXMF
 
 DROPPED_PREFIX = "!dropped:"
 DEST_HASH_BYTES = RNS.Reticulum.TRUNCATED_HASHLENGTH // 8
+
+# A path request for an unknown sender goes out on every rnsd interface, and
+# anyone can pose as an unknown sender, so cap them: one per sender per window,
+# and one budget per minute shared by all senders.
+SOURCE_PATH_REQUEST_WINDOW_SECS = 10 * 60
+PATH_REQUESTS_PER_MINUTE = 6
+
+
+class PathRequestLimiter:
+    """Decides whether an unknown sender may trigger a path request now."""
+
+    def __init__(self, clock):
+        self._clock = clock
+        self._lock = threading.Lock()
+        # Only granted senders are recorded, so the global budget bounds this
+        # table at PATH_REQUESTS_PER_MINUTE entries per minute of the window.
+        # Insertion order is grant order, so the oldest entry is first.
+        self._granted_at = {}
+        self._last_minute = collections.deque()
+
+    def allow(self, source_hash):
+        with self._lock:
+            now = self._clock()
+            while self._granted_at:
+                oldest = next(iter(self._granted_at))
+                if now - self._granted_at[oldest] < SOURCE_PATH_REQUEST_WINDOW_SECS:
+                    break
+                del self._granted_at[oldest]
+            while self._last_minute and now - self._last_minute[0] >= 60:
+                self._last_minute.popleft()
+            if source_hash in self._granted_at or len(self._last_minute) >= PATH_REQUESTS_PER_MINUTE:
+                return False
+            self._granted_at[source_hash] = now
+            self._last_minute.append(now)
+            return True
 
 
 def read_exact(stream, n):
@@ -89,6 +126,7 @@ def main():
 
     out_fd = sys.stdout.fileno()
     out_lock = threading.Lock()
+    path_requests = PathRequestLimiter(time.monotonic)
 
     def report_dropped(dest_hash, frame):
         # Echo the parsed hash, never the raw input: bytes.fromhex skips
@@ -103,7 +141,11 @@ def main():
             sys.stderr.write(
                 "dropping unauthenticated LXMF message from %s (reason %r)\n" % (src, reason)
             )
-            if reason == LXMF.LXMessage.SOURCE_UNKNOWN and message.source_hash:
+            if (
+                reason == LXMF.LXMessage.SOURCE_UNKNOWN
+                and message.source_hash
+                and path_requests.allow(message.source_hash)
+            ):
                 # Learn the sender's identity so its next LXMF message (a later
                 # poke or retransmit) validates; this one stays dropped.
                 RNS.Transport.request_path(message.source_hash)
@@ -120,8 +162,6 @@ def main():
 
     # Periodically re-announce so late peers can find us.
     def announce_loop():
-        import time
-
         while True:
             time.sleep(30)
             try:
