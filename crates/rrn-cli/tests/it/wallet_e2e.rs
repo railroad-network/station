@@ -1957,6 +1957,29 @@ async fn recover_refuses_a_locked_home_before_the_ceremony() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recover_refuses_a_short_environment_passphrase_before_the_ceremony() {
+    let dir = tempfile::tempdir().unwrap();
+    let station = Address::from_public_key(Keypair::generate().public_key()).to_string();
+    let home = dir.path().join("w");
+    let target = Address::from_public_key(Keypair::generate().public_key()).to_string();
+    let home_for = home.clone();
+    let (ok, _stdout, stderr) = tokio::task::spawn_blocking(move || {
+        run_recover(&home_for, "short", &station, &target, false, |_req| {
+            panic!("the ceremony must not start with a passphrase that will be refused")
+        })
+    })
+    .await
+    .unwrap();
+    assert!(!ok);
+    assert!(stderr.contains("at least 8 characters"), "got: {stderr}");
+    assert!(
+        !stderr.contains("rrnrecover-req:"),
+        "no request was published"
+    );
+    assert!(!home.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_place_overwrite_restore_is_not_detected_known_gap() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
@@ -2009,6 +2032,127 @@ async fn home_written_before_the_binding_is_bound_or_demoted() {
     assert_eq!(status["unknown_reason"], "upgraded");
     let stderr = wfail(&used, Some(PASS), &["pay", &station, "1.00"]).await;
     assert!(stderr.contains("re-anchor"), "got: {stderr}");
+}
+
+/// A paired home whose only record, a vote, was exported as a bundle and then
+/// abandoned before the station saw it. Returns the home, the member and the
+/// exported bundle.
+async fn abandoned_only_home(h: &Harness, dir: &Path) -> (PathBuf, String, Vec<u8>) {
+    let (home, member) = init_wallet(dir, "w", &h.station_addr).await;
+    pair_and_confirm(h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["vote", &"ab".repeat(32), "yes"]).await;
+    let out = dir.join("carried");
+    wjson(&home, &["export", "bundle", "--out", out.to_str().unwrap()]).await;
+    let bundle = std::fs::read(out.join("payload.bundle")).unwrap();
+    let shown = wjson(&home, &["show", "--pending"]).await;
+    let vote = shown["rows"][0]["record_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wjson(&home, &["abandon", &vote]).await;
+    (home, member, bundle)
+}
+
+/// The way out for a demoted home with nothing left to deliver and no record
+/// at the writer: plain `sync` names `--start-new-chain`, which continues the
+/// chain above the home's own head.
+async fn start_new_chain_above_abandoned_records(h: &Harness, home: &Path) {
+    let synced = wjson(home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "unknown", "{synced}");
+    assert!(
+        synced["blocked"]
+            .as_str()
+            .is_some_and(|b| b.contains("--start-new-chain")),
+        "{synced}"
+    );
+    let started = wjson(home, &["sync", "--start-new-chain"]).await;
+    assert_eq!(started["chain_state"], "fresh", "{started}");
+    wjson(home, &["pay", &h.station_addr, "1.00"]).await;
+    let submitted = wjson(home, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
+    let status = wjson(home, &["status"]).await;
+    assert_eq!(status["head_position"], 1, "above the abandoned vote");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upgraded_home_with_only_abandoned_records_can_start_a_new_chain() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member, _) = abandoned_only_home(&h, dir.path()).await;
+    {
+        let db = Database::open(&home.join("wallet.db")).unwrap();
+        WalletMeta::new(&db).delete("instance_binding").unwrap();
+    }
+    let status = wjson(&home, &["status"]).await;
+    assert_eq!(status["unknown_reason"], "upgraded");
+
+    start_new_chain_above_abandoned_records(&h, &home).await;
+    assert!(!station_recorded_fork(&h.station_data_dir(), &member));
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_home_with_only_abandoned_records_can_start_a_new_chain() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member, carried) = abandoned_only_home(&h, dir.path()).await;
+    let moved = dir.path().join("moved");
+    std::fs::rename(&home, &moved).unwrap();
+    let status = wjson(&moved, &["status"]).await;
+    assert_eq!(status["unknown_reason"], "moved-or-restored");
+
+    start_new_chain_above_abandoned_records(&h, &moved).await;
+    socket_call(
+        &h.client(),
+        "bundle_submit",
+        serde_json::json!({ "bundle_hex": hex(&carried) }),
+    )
+    .await;
+    assert!(
+        !station_recorded_fork(&h.station_data_dir(), &member),
+        "the abandoned vote arriving late keeps its own position"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_demoted_home_with_pending_records_must_deliver_them_first() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["vote", &"ab".repeat(32), "yes"]).await;
+    let moved = dir.path().join("moved");
+    std::fs::rename(&home, &moved).unwrap();
+
+    let stderr = wfail(&moved, Some(PASS), &["sync"]).await;
+    assert!(
+        stderr.contains("deliver its pending records"),
+        "got: {stderr}"
+    );
+    let stderr = wfail(&moved, Some(PASS), &["sync", "--start-new-chain"]).await;
+    assert!(stderr.contains("applies only when"), "got: {stderr}");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandoned_only_key_restored_into_a_new_home_starts_a_chain() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member, _) = abandoned_only_home(&h, dir.path()).await;
+    let key = dir.path().join("key.rrnwallet");
+    std::fs::copy(home.join("member.rrnwallet"), &key).unwrap();
+    let fresh = dir.path().join("fresh");
+    restore_wallet(&h, &fresh, &key).await;
+    pair_and_confirm(&h, &fresh, &member).await;
+    let started = wjson(&fresh, &["sync", "--start-new-chain"]).await;
+    assert_eq!(started["chain_state"], "fresh", "{started}");
+    wjson(&fresh, &["pay", &h.station_addr, "1.00"]).await;
+    let submitted = wjson(&fresh, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
+    h.shutdown().await;
 }
 
 /// A second device with the same key: restored from `home`'s key file,
