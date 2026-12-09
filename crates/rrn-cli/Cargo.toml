@@ -50,6 +50,9 @@ clap = { version = "4", features = ["derive"] }
 # Hidden passphrase entry for the member wallet (`rrn wallet`, ADR-0028): never
 # echoed, never taken on argv. Already in the workspace via `rrn-station`.
 rpassword = "7"
+# `rrn wallet` wipes the passphrase it read once the wallet file is sealed or
+# opened.
+zeroize = "1"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

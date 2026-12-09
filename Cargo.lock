@@ -1848,6 +1848,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
