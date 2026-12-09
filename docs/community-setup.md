@@ -426,7 +426,13 @@ voucher or exported bundle with `--from <file>` when not.
 That is not a revocation: a copy already carried can still be admitted. When you
 upgrade the station, have laptop members upgrade `rrn wallet` too: a station can
 answer with a refusal reason an older wallet does not know (such as `tx-closed`),
-and an older wallet then rejects the whole receipt until it is upgraded. A member
+and an older wallet then rejects the whole receipt until it is upgraded.
+Upgrade the station before the wallets: a restored or moved wallet re-anchors
+only on an answer that names the writer, which an older station does not give.
+A wallet home that has already signed is treated as restored the first time
+the upgraded `rrn wallet` opens it, so the member reaches the writer once and
+runs `rrn wallet sync` before signing again (a paper-only member included), and
+any certificate it held can then only be returned. A member
 who loses the laptop rebuilds their key from their recovery circle with
 `rrn wallet recover` (§4.3).
 
@@ -435,16 +441,19 @@ home directory** (`~/.railroad/wallet` by default), not just the key file — th
 outbox and its cursors live beside the key, and a backup of the key alone loses
 the chain. Second, **full-disk encryption is their responsibility**: the wallet
 encrypts its key file, but the decrypted key is in memory while a command runs.
-If a member restores a backup — the whole home or just the key file — or copies
-the home to another folder or machine, the wallet notices and will not sign
-until it has reached the station once and run `rrn wallet sync`, which
-re-anchors the chain on what the station has already seen. Certificates do not
-carry over: return them (`rrn wallet cert return`) and request new ones. Two
-things the wallet cannot notice: a filesystem snapshot rolled back in place, and
-records the old copy signed that are still being carried — after a rollback,
-sync before signing, and restore only once everything the old copy signed has
-reached the station. A key that has only ever been used on a phone starts its
-laptop chain with `rrn wallet sync --start-new-chain`.
+**Restore a backup into a new, empty directory**, never by copying its files
+over the existing home. If a member restores a backup that way — the whole home
+or just the key file — or copies the home to another folder or machine, the
+wallet notices and will not sign until it has reached the writer once and run
+`rrn wallet sync`, which re-anchors the chain on what the station has already
+seen. Certificates do not carry over: return them (`rrn wallet cert return`)
+and request new ones. Three things the wallet cannot notice: backup files copied
+over the existing home in place, a filesystem snapshot rolled back in place,
+and records the old copy signed that are still being carried. After either
+in-place restore, run `rrn wallet sync` before signing, and restore only once
+everything the old copy signed has reached the station. A key that has only
+ever been used on a phone starts its laptop chain with
+`rrn wallet sync --start-new-chain`.
 
 **Members who never pair** — someone who only ever transacts on paper, or only
 over radio — still need enrolling before they can go into debt. Do the same

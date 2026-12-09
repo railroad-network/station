@@ -498,9 +498,13 @@ The wallet therefore keeps an **instance binding** in its local metadata: a hash
 of the home's canonical path and the device and inode of its `wallet.db`, written
 by `init`, by `recover` after it moves the new home into place, and by every
 `sync` that ends `fresh` or `anchored`. Every verb checks it on open. A copy, a
-move or a restore makes a new file or a new path, so the binding no longer
-matches and the chain drops to `unknown` until a `sync` re-anchors it. A
-filesystem snapshot reverted in place keeps the inode and is not caught; see (e).
+move, or a restore into a new or emptied directory makes a new file or a new
+path, so the binding no longer matches and the chain drops to `unknown` until a
+`sync` re-anchors it. Two restores keep the old file's inode and are not caught:
+backup files copied over the existing ones in place, and a filesystem snapshot
+reverted in place; see (e). A home written before the binding existed gets one
+silently while it has never signed, and is treated as restored (`upgraded`)
+otherwise.
 
 **(b) Re-anchoring applies over a stale local chain.** When the station's
 highest-seen position is above a restored chain's head, the wallet anchors on the
@@ -509,9 +513,12 @@ old rows) and resumes at that position +1. It does so only when the `sync`
 started `unknown`. A home that was `anchored` and finds the station ahead of it
 (another device signing with the key, or an in-place rollback) stops instead,
 and re-anchors on the next `sync`, once the member has made sure no other
-device is signing. The transport nonce is floored at the clock (ADR-0008,
-Clarification 2026-10-14, Part B), so a restored home's first request is not
-refused. A request refused as a stale nonce also drops the chain to `unknown`.
+device is signing. Records still pending below that anchor may conflict with
+what the other device signed there; the wallet names them. Only the writer's
+answer takes a chain out of `unknown`: a replica may lag the writer. The
+transport nonce is floored at the clock (ADR-0008, Clarification 2026-10-14,
+Part B), so a restored home's first request is not refused. A request refused as
+a stale nonce also drops the chain to `unknown`.
 
 **(c) The writer's empty `outbox_head` is the station's answer for a key with no
 outbox history.** A phone signs online, without an outbox, so a key moved from a
@@ -534,10 +541,11 @@ it. An imported certificate must name this wallet's member.
 
 **(e) What Consequences' "the honest paths … no longer lead straight into an
 equivocation record" covers.** It holds for a restored key file, a restored or
-copied home, a recovered key and a phone-to-laptop move, with two exceptions the
-wallet cannot detect: a filesystem snapshot reverted in place, and records an
-older copy signed that are still being carried. A wrong `--start-new-chain` is a
-self-fork the member attests to.
+copied home, a home restored into a new or emptied directory, a recovered key
+and a phone-to-laptop move, with three exceptions the wallet cannot detect: backup
+files copied over the existing home in place, a filesystem snapshot reverted in
+place, and records an older copy signed that are still being carried. A wrong
+`--start-new-chain` is a self-fork the member attests to.
 
 **(f) The home's location.** The wallet home is `$HOME/.railroad/wallet`,
 overridable with `--home` or `RRN_WALLET_HOME`, not point 3's example
