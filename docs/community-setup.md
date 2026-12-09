@@ -395,11 +395,14 @@ hand-off is the security boundary here, exactly as the code comparison is for a
 phone — so read the station's `rrn1…` address to them, don't email it.
 
 ```sh
-# on the member's laptop (set a passphrase once; it is never taken on the command line):
-export RRN_WALLET_PASSPHRASE='something the member chooses'
+# on the member's laptop. The wallet asks for its passphrase when it needs it
+# (hidden, never in shell history); choose at least 8 characters.
 rrn wallet init  --station rrn1<your-station-address>   # prints their new rrn1… address
 rrn wallet pair  --url 192.168.4.1:7500                 # shows a 10-char code
 ```
+
+A script can read it without echo first — `read -rs RRN_WALLET_PASSPHRASE`
+(bash/zsh), then `export` it — never type it into a command line or a file.
 
 **Confirm the pair as in §2.3:** compare the code the wallet prints with what
 `station pair-mobile` lists, then
@@ -423,7 +426,18 @@ voucher or exported bundle with `--from <file>` when not.
 That is not a revocation: a copy already carried can still be admitted. When you
 upgrade the station, have laptop members upgrade `rrn wallet` too: a station can
 answer with a refusal reason an older wallet does not know (such as `tx-closed`),
-and an older wallet then rejects the whole receipt until it is upgraded. A member
+and an older wallet then rejects the whole receipt until it is upgraded.
+Upgrade the station before the wallets: a restored or moved wallet re-anchors
+only on an answer that names the writer, which an older station does not give.
+A wallet home that has already signed is treated as restored the first time
+the upgraded `rrn wallet` opens it, so the member reaches the writer once and
+runs `rrn wallet sync` before signing again (a paper-only member included), and
+any certificate it held can then only be returned. If that `sync` says the
+writer has no record of the key and the home has nothing left to deliver
+(every record it signed was abandoned before it arrived), and nothing signed
+with the key elsewhere is still being carried, the member runs
+`rrn wallet sync --start-new-chain`, which continues the chain above the
+positions the home already used. A member
 who loses the laptop rebuilds their key from their recovery circle with
 `rrn wallet recover` (§4.3).
 
@@ -432,9 +446,31 @@ home directory** (`~/.railroad/wallet` by default), not just the key file — th
 outbox and its cursors live beside the key, and a backup of the key alone loses
 the chain. Second, **full-disk encryption is their responsibility**: the wallet
 encrypts its key file, but the decrypted key is in memory while a command runs.
-If a member restores from a backup, they must reach the station's LAN once and
-run `rrn wallet sync` before they can sign again (this re-anchors their chain so
-it cannot fork).
+**After any restore, sync before signing.** Whenever a member restores a
+backup, however they restore it, they reach the writer and run
+`rrn wallet sync` before they sign anything, and run it again if the wallet
+asks. This works on every filesystem: if the station has seen newer records
+from this key than the restored chain holds, the wallet finds itself behind the
+station, stops, and re-anchors on the station's head at the next `sync`, so a
+restore can take two. Signing before that sync can fork the chain, which the
+station records as equivocation. Restore only once everything the old copy
+signed has reached the station: records it signed that are still being carried
+on paper, radio or SMS are invisible to the station and to the wallet.
+
+The wallet also tries to notice a restore by itself. A home copied or moved to
+another folder or machine is caught, and so is a restore whose `wallet.db`
+gets a new inode: the wallet refuses to sign until that `sync`. A restore at
+the same path can go unnoticed: backup files copied over the existing home, a
+filesystem snapshot rolled back in place, and, on a filesystem that reuses
+freed inode numbers, even a restore into a home that was deleted and
+re-created. This was reproduced on FAT (a USB stick, for example). ext4 was not
+measured, so assume a Linux home on ext4 reuses inode numbers too. Restoring
+into a new, empty directory makes detection more likely but does not replace
+the sync. Certificates do not carry over a restore: the backup's record of
+what was spent against them may be out of date, so return them
+(`rrn wallet cert return`) and request new ones. The wallet enforces this after
+a restore it notices. A key that has only ever been used on a phone starts its
+laptop chain with `rrn wallet sync --start-new-chain`.
 
 **Members who never pair** — someone who only ever transacts on paper, or only
 over radio — still need enrolling before they can go into debt. Do the same

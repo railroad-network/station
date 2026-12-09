@@ -1451,10 +1451,13 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
   (`CertBackedSpendLimit`), reserving one slot for the refused overspend — so every
   overspend stays provable in ≤ `MAX_EVIDENCE_ITEMS` items (both tested). These are
   admission-rule refinements under ADR-0021.
-- *Known limitation:* the ballot and re-seat kinds are not yet routed over DTN
-  (`UnroutableKind`) or exposed on the mobile channel; in Phase 2 the station
-  resolves cases on its timer and the operator wallet is the juror that can act.
-  Wider juror participation (mobile/DTN casting) is follow-up work.
+- *Known limitation:* nothing ships that casts or carries an equivocation ballot
+  or re-seat. DTN refuses both kinds (`UnroutableKind`), and no station RPC, `rrn`
+  command or mobile-channel method builds one. The station's resolution timer
+  still runs, but with no ballot it can only lapse a case. A lapse leaves the
+  penalty and the issuance gate standing, and nothing can re-seat the case. Until
+  those surfaces ship, no equivocation case can be confirmed or overturned. Juror
+  participation (operator, mobile and DTN casting) is follow-up work.
 - *Known limitation:* the per-`(member, certificate)` / per-`(member, fork
   position)` dedup is first-wins, so after a case is **overturned** a *later*
   genuine overspend on the same certificate is refused by the engine (no ledger
@@ -1781,20 +1784,98 @@ cursors); the wallet's trust anchor (the pinned station address).
   operator, in person) — a member who pins the wrong address trusts the wrong
   station, exactly as the pairing code depends on an in-person comparison.
 - *Tampering / self-fork.* The outbox is a single hash chain over `OutboxStore`,
-  which enforces dense positions and prev-hash linkage. A restored wallet
-  (`init --restore`) is marked `unknown` and refuses every signing verb until one
+  which enforces dense positions and prev-hash linkage. A restored wallet (`init
+  --restore`) is marked `unknown` and refuses every signing verb until one
   `sync` re-anchors it on the station's **highest-seen** position, so it cannot
-  resume into a gap-ahead position the station already saw a different entry at and
-  self-equivocate (ADR-0028 §7; tests `restore_reanchors_and_never_forks`,
+  resume into a gap-ahead position the station already saw a different entry at
+  and self-equivocate (ADR-0028 §7; tests `restore_reanchors_and_never_forks`,
   `restore_into_gap_still_admits_and_warns`). There is no manual position/hash
-  override. *Residual:* deleting or rolling back `wallet.db` and re-signing is a
-  self-fork the device cannot prevent — the station detects and records it as
-  equivocation evidence (ADR-0021 §5), and the member is accountable for their own
-  key, as on a phone.
+  override. A home that was copied or moved, or restored so that its `wallet.db`
+  gets a new inode, is caught at open by its **instance binding** (a hash of the
+  home's canonical path and the device and inode of its `wallet.db`, written by
+  `init`, `recover` and every sync that ends signable): it drops to `unknown`
+  (`moved-or-restored`) until a sync re-anchors it. When the station has seen
+  positions above the restored chain, that sync anchors on the station's head
+  (`OutboxStore::anchor_ahead`) only if it started `unknown`, and only on the
+  writer's answer (a replica may lag); an anchored home the station is ahead of
+  stops (`behind-station`) and re-anchors on the next sync, naming any records
+  still pending below the new anchor. Running `sync` before signing after any
+  restore therefore prevents the fork whenever the station has seen anything
+  newer than the restored chain, detected or not (tests:
+  `station_ahead_of_an_anchored_home_blocks_then_reanchors_naming_pending_records`,
+  `a_different_record_at_the_head_position_blocks_signing`). A refused transport
+  nonce also demotes the chain (`stale-transport-nonce`) instead of reading as
+  "not paired". A key the writer has no outbox record for (a phone-only key)
+  starts its chain at position 0 only through `sync --start-new-chain`, honoured
+  only on an `unknown` chain with nothing pending against an
+  `outbox_head` that names the writer; an older station that does not say which
+  role answered counts as a replica. A local chain whose every record was
+  abandoned before delivery qualifies and continues above its own head, so a
+  late-delivered abandoned record keeps its position (tests:
+  `a_moved_home_with_only_abandoned_records_can_start_a_new_chain`,
+  `an_upgraded_home_with_only_abandoned_records_can_start_a_new_chain`,
+  `whole_home_restore_is_caught_and_reanchors_without_a_fork`,
+  `copied_home_at_a_new_path_is_unknown`,
+  `stale_transport_nonce_is_reported_not_as_unpaired`,
+  `phone_export_restores_and_starts_a_chain_on_the_writer`,
+  `start_new_chain_is_refused_on_a_replica`). Certificates held across a restore
+  or move, and imported ones, are marked history-unknown and cannot be spent
+  against, only returned (test: `certificates_do_not_survive_a_restore`).
+  *Residual:* restores at the same path that keep the binding — backup files
+  copied over the existing home in place, a filesystem snapshot reverted in
+  place, and, on a filesystem that reuses freed inode numbers, a restore into a
+  deleted and re-created home (pinned by
+  `in_place_overwrite_restore_is_not_detected_known_gap`). Inode reuse was
+  reproduced on FAT; ext4 was not measured, so assume it reuses inode numbers
+  too. The runbook's mitigation is a `sync` against the writer before signing
+  after any restore, which stops a home the station is ahead of; a certificate
+  such a home holds keeps its stale spend history unless that sync re-anchors,
+  so the runbook says to return certificates after any restore. Records an
+  older copy signed that are still in carriage stay invisible to both. Signing
+  from an undetected restore before that sync, or a wrong `--start-new-chain`,
+  is a self-fork the member attests to; the station detects and records it as
+  equivocation evidence (ADR-0021 §5), and the member is accountable for their
+  own key, as on a phone.
+  Until the equivocation ballot and re-seat surfaces ship, a fork recorded
+  against an honest member cannot be overturned.
+  *Residual:* after a `behind-station` re-anchor, a pending record below the
+  anchor can still conflict with the other device's entry there. The wallet
+  names it and the member can abandon it, but a pending proposal cannot be
+  abandoned, so `submit` and `export` carry it until its receipt arrives. The
+  wallet names such records only when the re-anchor follows its own
+  `behind-station` stop: a home demoted `upgraded`, `moved-or-restored` or
+  `stale-transport-nonce` while another device signs with the key re-anchors in
+  one sync without naming them, and moving a home after a `behind-station` stop
+  replaces that reason. The member is not warned there, and a conflicting
+  pending record forks on delivery, as it did before the binding existed.
+  *Residual:* restoring only the key file of a home whose records were abandoned
+  forgets their positions, so `--start-new-chain` restarts at 0 and an abandoned
+  record a courier still delivers forks (pinned by
+  `restoring_only_the_key_restarts_at_zero_and_forks_with_a_late_abandoned_record`);
+  the member's attestation that nothing is in carriage covers it, and the
+  whole-home backup avoids it. *Residual (upgrade):* a home written before the
+  binding existed is bound silently while it has never signed (so a backup of
+  such a home restored in place is not caught either), and demoted `upgraded`
+  otherwise: that overwrites a `restored` reason, makes every held certificate
+  return-only after the next sync, and leaves a paper-only member unable to sign
+  until they reach the writer once. A restored wallet re-anchors only against a
+  writer new enough to name its role in `outbox_head`.
+- *Spoofing — a forged stale-nonce refusal.* The `401` body that reports a stale
+  nonce travels outside the sealed reply, so an on-path party can forge it. The
+  wallet then drops the chain to `unknown`, and the next sync makes every held
+  certificate return-only. This fails safe (nothing is signed or lost), and the
+  demotion is what a genuine stale nonce needs. *Residual:* a network attacker
+  can force a member to re-sync and re-request certificates.
 - *Information disclosure.* The passphrase is read from `RRN_WALLET_PASSPHRASE`
   or a hidden `rpassword` prompt, never taken on argv (so it is not in `ps` or
-  shell history) and never logged. The secret is zeroized on drop
-  (`WalletContents`). *Residual:* no `mlock` — the decrypted key can reach swap or
+  shell history) and never logged; the CLI holds it in a zeroizing buffer. A new
+  wallet file needs a passphrase of at least 8 characters (test:
+  `short_passphrase_is_refused_at_init`), and the operator runbook no longer
+  exports it on a command line. `recover` builds the new home beside the old one
+  and renames the old one aside, so a refused passphrase or a crash never
+  destroys a key (test:
+  `recover_keeps_the_old_home_when_the_passphrase_is_refused`). The secret is
+  zeroized on drop (`WalletContents`). *Residual:* no `mlock` — the decrypted key can reach swap or
   a core dump; full-disk encryption is the member's responsibility, as stated in
   the operator runbook. QR sheets and DTN bundles carry the same
   community-public metadata a bundle does (§Information-disclosure).
@@ -1819,6 +1900,9 @@ cursors); the wallet's trust anchor (the pinned station address).
   door), and one read, `outbox_head` (a read, served on a replica). Neither is a
   new record kind or fixture; the write is refused with `READ_REPLICA` on a
   replica (test: `replica_serves_outbox_head_but_refuses_cert_request`).
+  `outbox_head` carries the additive `station_role` (`writer` | `replica`), so a
+  replica's empty answer is never taken for the writer's (test:
+  `outbox_head_reports_station_role`).
 - *Denial of service — a refusal that never resolves.* A non-proposal record
   refused with a transient slug stays pending and is re-carried on every submit
   (ADR-0020 Clarification, receipt idempotency; test:
@@ -4928,8 +5012,8 @@ entry citing its ADR or the section that owns it.
   remain.** After an `Overturn`, a later genuine overspend on the same
   certificate is refused but records no fresh proof or penalty (first-wins
   dedup); compensating the stranded receiver is a governance question
-  (ADR-0021). Juror ballots and re-seats are not DTN-routable and have no mobile
-  surface, so in Phase 2 the operator wallet is the only juror that can act.
+  (ADR-0021). Nothing ships that casts a juror ballot or re-seat, so every case
+  lapses with its penalty standing and none can be confirmed or overturned.
 - **Debt is bounded, not managed.** The debt floor (ADR-0018) caps how far a
   member can sign themselves into debt, counts contract charges, and holds
   each charge to it (ADR-0018 Clarification (2026-10-12) point 2), but the

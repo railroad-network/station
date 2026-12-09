@@ -483,3 +483,83 @@ keeps a restored wallet from resuming into a gap-ahead entry and self-equivocati
 *tell the member* when a hole sits below the head — admission continues over a
 gap, contiguity does not — rather than resuming silently. It is the same
 already-derived state, an additive field the decision does not forbid.
+
+## Clarification (2026-12-08) — restored homes, the writer's empty answer, and certificates
+
+Recorded when the October 2026 internal audit's restore findings were fixed
+(RRN-A-028, RRN-A-044). This implements point 7; it changes no rule, and the
+Status stays Accepted.
+
+**(a) A copied, moved or restored home is a restored wallet.** Point 7 applies
+to "any wallet whose chain head is unknown to it", and the runbook tells members
+to back up the whole home. A whole-home backup restored after further use holds a
+chain head that *looks* current but is older than what the key has signed since.
+The wallet therefore keeps an **instance binding** in its local metadata: a hash
+of the home's canonical path and the device and inode of its `wallet.db`, written
+by `init`, by `recover` after it moves the new home into place, and by every
+`sync` that ends `fresh` or `anchored`. Every verb checks it on open. A copy or
+a move changes the path, and a restore that gives `wallet.db` a new inode
+changes the inode; either way the binding no longer matches and the chain drops
+to `unknown` until a `sync` re-anchors it. A restore at the same path can keep
+the binding and is then not caught: backup files copied over the existing ones
+in place, a filesystem snapshot reverted in place, and, on a filesystem that
+reuses freed inode numbers, a restore into a home that was deleted and
+re-created. That reuse was reproduced on FAT; ext4 was not measured, so assume
+it reuses inode numbers too. The safeguard that does not depend on detection
+is a `sync` before signing after any restore; see (e). A home written before
+the binding existed gets one silently while it has never signed, and is treated
+as restored (`upgraded`) otherwise.
+
+**(b) Re-anchoring applies over a stale local chain.** When the station's
+highest-seen position is above a restored chain's head, the wallet anchors on the
+station's head (the same synthetic anchor point 7 describes, written above the
+old rows) and resumes at that position +1. It does so only when the `sync`
+started `unknown`. A home that was `anchored` and finds the station ahead of it
+(another device signing with the key, or an in-place rollback) stops instead,
+and re-anchors on the next `sync`, once the member has made sure no other
+device is signing. Records still pending below that anchor may conflict with
+what the other device signed there. The wallet names them when the re-anchor
+follows its own `behind-station` stop. A home demoted for another reason
+(`upgraded`, `moved-or-restored` or `stale-transport-nonce`, including a home
+moved after a `behind-station` stop, which replaces that reason) re-anchors in
+one `sync` without naming them. Only the writer's answer takes a chain out of
+`unknown`: a replica may lag the writer. The
+transport nonce is floored at the clock (ADR-0008, Clarification 2026-10-14,
+Part B), so a restored home's first request is not refused. A request refused as
+a stale nonce also drops the chain to `unknown`.
+
+**(c) The writer's empty `outbox_head` is the station's answer for a key with no
+outbox history.** A phone signs online, without an outbox, so a key moved from a
+phone to a laptop under point 2's sequential migration has no outbox record at
+all. Point 7's "a genuinely first-time identity legitimately starts at position
+0" then cannot be told apart from a replica that never saw a carried bundle. The
+member therefore starts at position 0 by explicit attestation (`rrn wallet sync
+--start-new-chain`), which the wallet honours only for an `unknown` chain with
+nothing pending, and only when the empty answer came from the writer. A local
+chain whose every record was abandoned before the station saw it qualifies too:
+the wallet appends above its own head, so it never re-signs a position it used,
+and an abandoned record that a courier still delivers keeps its own position
+instead of forking. `outbox_head` gains the additive field `station_role`
+(`"writer"` | `"replica"`) for that check. An answer without the field, from
+an older station, counts as a replica's. No mobile client reads `outbox_head`.
+
+**(d) Certificates do not survive a restore or a move.** A certificate's spend
+history lives only in the home that spent against it, and spends an older copy
+signed offline are invisible to the station too. A certificate held when a
+`sync` takes the chain out of `unknown`, and any certificate imported from a
+file, is marked history-unknown: the wallet will return it but not spend against
+it. An imported certificate must name this wallet's member.
+
+**(e) What Consequences' "the honest paths … no longer lead straight into an
+equivocation record" covers.** It holds for a restored key file, a copied or
+moved home, a restore the binding catches, a recovered key and a
+phone-to-laptop move. A restore the binding misses (see (a)) is covered when the
+member runs `sync` against the writer before signing: if the station has seen
+anything newer than the restored chain, the wallet stops as behind the station
+and re-anchors on the next `sync`. Records an older copy signed that are still
+being carried are invisible to the station and the wallet, and remain an
+exception. A wrong `--start-new-chain` is a self-fork the member attests to.
+
+**(f) The home's location.** The wallet home is `$HOME/.railroad/wallet`,
+overridable with `--home` or `RRN_WALLET_HOME`, not point 3's example
+`~/.local/share/rrn/wallet`.

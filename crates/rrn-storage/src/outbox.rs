@@ -223,6 +223,41 @@ impl<'a> OutboxStore<'a> {
         if self.head(author)?.is_some() {
             return Err(Error::ChainMismatch);
         }
+        self.insert_anchor(author, position, entry_hash, now)
+    }
+
+    /// Writes the same synthetic anchor as [`anchor`](Self::anchor), but above an
+    /// existing chain: a wallet home restored from an older copy holds a chain
+    /// that ends below the station's highest-seen position, and its next append
+    /// must chain onto what the station has seen, not onto its stale head
+    /// (ADR-0028 §7). Rows below the anchor stay, and any still pending stay
+    /// pending; the station may hold the same entries or different ones at those
+    /// positions.
+    ///
+    /// Refuses with [`Error::ChainMismatch`] unless a head exists and `position`
+    /// is above it.
+    pub fn anchor_ahead(
+        &mut self,
+        author: &[u8; 32],
+        position: u64,
+        entry_hash: &[u8; 32],
+        now: i64,
+    ) -> Result<()> {
+        match self.head(author)? {
+            Some(head) if position > head.position => {
+                self.insert_anchor(author, position, entry_hash, now)
+            }
+            _ => Err(Error::ChainMismatch),
+        }
+    }
+
+    fn insert_anchor(
+        &mut self,
+        author: &[u8; 32],
+        position: u64,
+        entry_hash: &[u8; 32],
+        now: i64,
+    ) -> Result<()> {
         self.db.conn().execute(
             "INSERT INTO outbox_entries \
              (author, position, entry_hash, prev_hash, record_hash, record_kind, \
@@ -1260,6 +1295,57 @@ mod tests {
             .anchor(&c.author, 5, &c.entry_hash_at(5), 1)
             .unwrap_err();
         assert!(matches!(err, Error::ChainMismatch), "{err:?}");
+    }
+
+    #[test]
+    fn anchor_ahead_requires_a_higher_position_and_chains() {
+        let db = fresh_db();
+        let mut store = OutboxStore::new(&db);
+        let mut c = Chain::new(0);
+
+        let err = store
+            .anchor_ahead(&c.author, 3, &c.entry_hash_at(3), 1)
+            .unwrap_err();
+        assert!(matches!(err, Error::ChainMismatch), "{err:?}");
+
+        c.push(&mut store).unwrap();
+        c.push(&mut store).unwrap();
+        for pos in [0, 1] {
+            let err = store
+                .anchor_ahead(&c.author, pos, &c.entry_hash_at(pos), 1)
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::ChainMismatch),
+                "position {pos}: {err:?}"
+            );
+        }
+
+        let seen = c.entry_hash_at(4);
+        store.anchor_ahead(&c.author, 4, &seen, 1).unwrap();
+        let head = store.head(&c.author).unwrap().unwrap();
+        assert_eq!((head.position, head.entry_hash), (4, seen));
+        assert_eq!(head.record_kind, "anchor");
+
+        let positions: Vec<u64> = store
+            .all_rows(&c.author)
+            .unwrap()
+            .iter()
+            .map(|r| r.position)
+            .collect();
+        assert_eq!(positions, vec![0, 1, 4]);
+        let pending: Vec<u64> = store
+            .pending(&c.author, None)
+            .unwrap()
+            .iter()
+            .map(|r| r.position)
+            .collect();
+        assert_eq!(pending, vec![0, 1]);
+
+        c.next_pos = 5;
+        c.prev = c.entry_hash_at(1);
+        assert!(c.push(&mut store).is_err(), "prev must be the anchor");
+        c.push_at(&mut store, 5, seen).unwrap();
+        assert_eq!(store.head(&c.author).unwrap().unwrap().position, 5);
     }
 
     #[test]
