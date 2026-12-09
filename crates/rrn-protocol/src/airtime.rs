@@ -22,10 +22,23 @@
 //! [`Priority::Economic`] frame that does not. That is head-of-line by design: it
 //! guarantees economic traffic is never starved by bulk (the reverse — bulk
 //! starved under sustained economic load — is accepted, see the threat model).
+//!
+//! Beside the three classes sits a **control lane** for regenerable link
+//! chatter (retransmit requests, acks, receipts sent in reply to an inbound
+//! bundle). It draws on the same token bucket, so the duty-cycle ceiling is
+//! unchanged, but while any paced class is waiting it may only spend a separate
+//! credit that refills at [`CONTROL_SHARE_PERCENT`] of the sustained rate. A peer
+//! that can make the station emit control frames therefore cannot take more than
+//! that share of the airtime from paced traffic; when the paced queues are idle
+//! the control lane borrows the rest freely.
 
 use std::collections::VecDeque;
 
 use crate::transport::Endpoint;
+
+/// The share of the sustained rate the control lane may spend while paced
+/// traffic is waiting (see the module docs).
+pub const CONTROL_SHARE_PERCENT: u32 = 20;
 
 /// The three traffic classes, drained in strict priority order (`Economic`
 /// first). The discriminants are the queue order and are load-bearing.
@@ -106,8 +119,7 @@ impl AirtimeBudget {
 }
 
 /// Per-queue depth caps (in whole frames). Defaults are generous for the economic
-/// and governance classes and tighter for bulk, since bulk is the class that
-/// yields.
+/// and governance classes and tighter for bulk and control, since those yield.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueCaps {
     /// Max queued [`Priority::Economic`] frames before [`enqueue`](PacedSender::enqueue)
@@ -118,6 +130,10 @@ pub struct QueueCaps {
     /// Max queued [`Priority::Bulk`] frames before the **oldest** is dropped to
     /// make room.
     pub bulk: usize,
+    /// Max queued control-lane frames before the **oldest** is dropped to make
+    /// room. Every control frame is regenerable: requests recur, acks are re-sent
+    /// on a duplicate chunk, reply receipts are cached.
+    pub control: usize,
 }
 
 impl Default for QueueCaps {
@@ -126,6 +142,7 @@ impl Default for QueueCaps {
             economic: 1024,
             governance: 1024,
             bulk: 256,
+            control: 64,
         }
     }
 }
@@ -153,12 +170,26 @@ pub struct Backpressure {
     pub depth: usize,
 }
 
-/// The outcome of a successful [`enqueue`](PacedSender::enqueue).
+/// [`enqueue_control`](PacedSender::enqueue_control) refused a frame larger than
+/// the budget's `burst_bytes`: the bucket can never hold enough tokens to send it,
+/// so retrying will not help.
+#[derive(thiserror::Error, Debug, PartialEq, Eq)]
+#[error("control frame of {len} bytes exceeds the {burst_bytes}-byte burst; it can never be sent")]
+pub struct FrameTooLarge {
+    /// The refused frame's length.
+    pub len: usize,
+    /// The budget's burst ceiling.
+    pub burst_bytes: u32,
+}
+
+/// The outcome of a successful [`enqueue`](PacedSender::enqueue) or
+/// [`enqueue_control`](PacedSender::enqueue_control).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Enqueued {
     /// The frame was queued and nothing was dropped.
     Accepted,
-    /// The frame was queued after dropping the oldest bulk frame to make room —
+    /// The frame was queued after dropping the oldest frame of its bulk or
+    /// control queue to make room —
     /// its destination and bytes, so a caller tracking in-flight frames can forget
     /// the one that was evicted (else it leaks a phantom "still queued" entry).
     AcceptedDroppedOldest {
@@ -187,10 +218,13 @@ pub struct PacedSender {
     caps: QueueCaps,
     /// Available tokens, in bytes. A frame of N bytes costs N tokens.
     tokens: f64,
+    /// What the control lane may spend while paced traffic waits, in bytes.
+    credit: f64,
     /// The `now` of the last refill.
     last_refill: i64,
     /// One FIFO per class, indexed by `Priority as usize`.
     queues: [VecDeque<Frame>; 3],
+    control: VecDeque<Frame>,
     /// Count of bulk frames dropped to make room, for observability.
     dropped_bulk: u64,
 }
@@ -207,10 +241,12 @@ impl PacedSender {
     pub fn with_caps(budget: AirtimeBudget, caps: QueueCaps, now: i64) -> Self {
         PacedSender {
             tokens: budget.burst_bytes as f64,
+            credit: budget.burst_bytes as f64,
             budget,
             caps,
             last_refill: now,
             queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            control: VecDeque::new(),
             dropped_bulk: 0,
         }
     }
@@ -263,17 +299,64 @@ impl PacedSender {
         Ok(outcome)
     }
 
+    /// Queues `bytes` for `to` on the control lane. Overflow drops the oldest
+    /// control frame and reports it as [`Enqueued::AcceptedDroppedOldest`]; the
+    /// only refusal is a frame larger than `burst_bytes`, as in
+    /// [`enqueue`](Self::enqueue).
+    pub fn enqueue_control(
+        &mut self,
+        to: Endpoint,
+        bytes: Vec<u8>,
+    ) -> Result<Enqueued, FrameTooLarge> {
+        if bytes.len() as u64 > self.budget.burst_bytes as u64 {
+            return Err(FrameTooLarge {
+                len: bytes.len(),
+                burst_bytes: self.budget.burst_bytes,
+            });
+        }
+        let mut outcome = Enqueued::Accepted;
+        if self.control.len() >= self.caps.control {
+            if let Some(d) = self.control.pop_front() {
+                outcome = Enqueued::AcceptedDroppedOldest {
+                    to: d.to,
+                    bytes: d.bytes,
+                };
+            }
+        }
+        self.control.push_back(Frame { to, bytes });
+        Ok(outcome)
+    }
+
     /// Refills the bucket to `now` and drains as many queued frames as the tokens
-    /// allow, in strict priority order, handing each to `send`. Returns the number
-    /// of frames sent.
+    /// allow, handing each to `send`. Returns the number of frames sent.
     ///
-    /// Stops at the first frame that does not fit the current tokens **without
-    /// considering lower-priority queues** — head-of-line strict priority. A frame
-    /// costs its byte length in tokens.
+    /// The control head goes first when it fits the tokens and either the control
+    /// credit covers it or every paced queue is empty; if it qualifies but the
+    /// tokens are short, nothing else is sent. A control head without credit
+    /// while paced traffic waits is passed over. The paced queues then drain in
+    /// strict priority, stopping at the first frame that does not fit the current
+    /// tokens **without considering lower-priority queues** — head-of-line strict
+    /// priority. A frame costs its byte length in tokens.
     pub fn pump<F: FnMut(Endpoint, Vec<u8>)>(&mut self, now: i64, mut send: F) -> usize {
         self.refill(now);
         let mut sent = 0;
         loop {
+            if let Some(len) = self.control.front().map(|f| f.bytes.len() as f64) {
+                let paced_idle = self.queues.iter().all(VecDeque::is_empty);
+                if self.credit >= len || paced_idle {
+                    if len > self.tokens {
+                        break;
+                    }
+                    self.tokens -= len;
+                    // Borrowing capacity the paced queues left idle costs no credit
+                    // beyond what is there.
+                    self.credit -= len.min(self.credit);
+                    let frame = self.control.pop_front().expect("front present");
+                    send(frame.to, frame.bytes);
+                    sent += 1;
+                    continue;
+                }
+            }
             // The highest-priority non-empty queue.
             let next = Priority::ORDER
                 .into_iter()
@@ -296,18 +379,38 @@ impl PacedSender {
         sent
     }
 
-    /// Tops the bucket up by the time elapsed since the last refill, capped at
-    /// `burst_bytes`. Time going backwards (a clock adjustment) adds nothing.
+    /// Tops the bucket and the control credit up by the time elapsed since the
+    /// last refill, each capped at `burst_bytes`. Time going backwards (a clock
+    /// adjustment) adds nothing.
     fn refill(&mut self, now: i64) {
         let dt = now.saturating_sub(self.last_refill).max(0) as f64;
         self.last_refill = now;
-        let refilled = self.tokens + dt * self.budget.sustained_bytes_per_sec;
-        self.tokens = refilled.min(self.budget.burst_bytes as f64);
+        let burst = self.budget.burst_bytes as f64;
+        let rate = self.budget.sustained_bytes_per_sec;
+        self.tokens = (self.tokens + dt * rate).min(burst);
+        let control_rate = rate * CONTROL_SHARE_PERCENT as f64 / 100.0;
+        self.credit = (self.credit + dt * control_rate).min(burst);
     }
 
-    /// Total queued frames across all classes.
+    /// Gives back the airtime charged for a `len`-byte frame the carrier dropped
+    /// before transmitting it: the tokens, and the control credit too when the
+    /// frame rode the control lane. Each stays capped at `burst_bytes`.
+    pub fn refund(&mut self, len: usize, control: bool) {
+        let burst = self.budget.burst_bytes as f64;
+        self.tokens = (self.tokens + len as f64).min(burst);
+        if control {
+            self.credit = (self.credit + len as f64).min(burst);
+        }
+    }
+
+    /// Total queued frames across all classes and the control lane.
     pub fn queued(&self) -> usize {
-        self.queues.iter().map(|q| q.len()).sum()
+        self.queues.iter().map(|q| q.len()).sum::<usize>() + self.control.len()
+    }
+
+    /// Queued control-lane frames.
+    pub fn queued_control(&self) -> usize {
+        self.control.len()
     }
 
     /// Queued frames in one class.
@@ -505,6 +608,7 @@ mod tests {
             economic: 2,
             governance: 2,
             bulk: 2,
+            ..QueueCaps::default()
         };
         let mut s = PacedSender::with_caps(budget, caps, 0);
         // Bulk: third enqueue drops the oldest and reports it.
@@ -545,5 +649,141 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.priority, Priority::Economic);
         assert_eq!(s.queued(), 0);
+    }
+
+    #[test]
+    fn control_lane_is_bounded_to_its_share_under_contention() {
+        let budget = AirtimeBudget {
+            sustained_bytes_per_sec: 10.0,
+            burst_bytes: 100,
+        };
+        let mut s = PacedSender::new(budget, 0);
+        let secs = 10_000;
+        let (mut control, mut paced) = (0usize, 0usize);
+        for now in 1..=secs {
+            while s.queued_control() < 4 {
+                s.enqueue_control(ep("p"), vec![b'C'; 10]).unwrap();
+            }
+            while s.queued_in(Priority::Economic) < 4 {
+                s.enqueue(Priority::Economic, ep("p"), vec![b'E'; 10])
+                    .unwrap();
+            }
+            s.pump(now, |_, b| match b[0] {
+                b'C' => control += b.len(),
+                _ => paced += b.len(),
+            });
+        }
+        let total = (control + paced) as f64;
+        let burst = budget.burst_bytes as f64;
+        let share = CONTROL_SHARE_PERCENT as f64 / 100.0;
+        assert!(
+            control as f64 <= share * total + burst,
+            "control sent {control} of {total} bytes under contention"
+        );
+        assert!(
+            control as f64 >= share * budget.sustained_bytes_per_sec * secs as f64 - burst,
+            "control still gets its share: {control} bytes"
+        );
+        assert!(
+            total <= budget.sustained_bytes_per_sec * secs as f64 + burst,
+            "one bucket bounds both lanes: {total} bytes"
+        );
+    }
+
+    #[test]
+    fn control_lane_borrows_when_paced_queues_are_idle() {
+        let budget = AirtimeBudget {
+            sustained_bytes_per_sec: 10.0,
+            burst_bytes: 100,
+        };
+        let mut s = PacedSender::new(budget, 0);
+        for _ in 0..50 {
+            s.enqueue_control(ep("p"), vec![b'C'; 10]).unwrap();
+        }
+        let mut sent = 0usize;
+        for now in 1..=30 {
+            s.pump(now, |_, b| sent += b.len());
+        }
+        // The full rate, far past the 20 % share: the burst, then 10 B/s.
+        assert_eq!(sent, 100 + 29 * 10);
+
+        // Borrowing banked no credit, so a paced frame arriving now goes ahead of
+        // the still-queued control frames.
+        s.enqueue(Priority::Economic, ep("p"), vec![b'E'; 10])
+            .unwrap();
+        let mut order = Vec::new();
+        s.pump(31, |_, b| order.push(b[0]));
+        assert_eq!(order, vec![b'E']);
+    }
+
+    #[test]
+    fn refund_restores_tokens_capped_at_burst() {
+        let budget = AirtimeBudget {
+            sustained_bytes_per_sec: 0.0,
+            burst_bytes: 100,
+        };
+        let mut s = PacedSender::new(budget, 0);
+        s.enqueue(Priority::Economic, ep("p"), vec![0u8; 60])
+            .unwrap();
+        assert_eq!(s.pump(0, |_, _| {}), 1);
+        s.enqueue(Priority::Economic, ep("p"), vec![0u8; 100])
+            .unwrap();
+        assert_eq!(s.pump(0, |_, _| {}), 0, "40 tokens left, 100 needed");
+        s.refund(60, false);
+        assert_eq!(s.pump(0, |_, _| {}), 1, "the refund paid for it");
+
+        // An oversized refund tops the bucket up to the burst and no further.
+        s.refund(1_000, false);
+        s.enqueue(Priority::Economic, ep("p"), vec![0u8; 100])
+            .unwrap();
+        s.enqueue(Priority::Economic, ep("p"), vec![0u8; 100])
+            .unwrap();
+        assert_eq!(s.pump(0, |_, _| {}), 1);
+        s.refund(100, false);
+        assert_eq!(s.pump(0, |_, _| {}), 1);
+
+        // A control refund restores the credit too: the refunded control head
+        // goes ahead of waiting paced traffic again.
+        s.enqueue_control(ep("p"), vec![b'C'; 100]).unwrap();
+        s.refund(100, false);
+        assert_eq!(s.pump(0, |_, _| {}), 1, "paced idle: control borrows");
+        s.refund(100, true);
+        s.enqueue(Priority::Economic, ep("p"), vec![b'E'; 10])
+            .unwrap();
+        s.enqueue_control(ep("p"), vec![b'C'; 90]).unwrap();
+        let mut order = Vec::new();
+        s.pump(0, |_, b| order.push(b[0]));
+        assert_eq!(order, vec![b'C', b'E']);
+    }
+
+    #[test]
+    fn control_overflow_drops_oldest_and_oversize_is_refused() {
+        let budget = AirtimeBudget {
+            sustained_bytes_per_sec: 0.0,
+            burst_bytes: 100,
+        };
+        let caps = QueueCaps {
+            control: 2,
+            ..QueueCaps::default()
+        };
+        let mut s = PacedSender::with_caps(budget, caps, 0);
+        s.enqueue_control(ep("p"), vec![1]).unwrap();
+        s.enqueue_control(ep("p"), vec![2]).unwrap();
+        assert_eq!(
+            s.enqueue_control(ep("p"), vec![3]).unwrap(),
+            Enqueued::AcceptedDroppedOldest {
+                to: ep("p"),
+                bytes: vec![1]
+            }
+        );
+        assert_eq!(s.queued_control(), 2);
+        assert_eq!(s.queued(), 2);
+        assert_eq!(
+            s.enqueue_control(ep("p"), vec![0u8; 101]).unwrap_err(),
+            FrameTooLarge {
+                len: 101,
+                burst_bytes: 100
+            }
+        );
     }
 }
