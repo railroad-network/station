@@ -381,9 +381,12 @@ impl PacedSender {
         self.last_refill = now;
         let burst = self.budget.burst_bytes as f64;
         let rate = self.budget.sustained_bytes_per_sec;
+        let before = self.tokens;
         self.tokens = (self.tokens + dt * rate).min(burst);
-        let control_rate = rate * CONTROL_SHARE_PERCENT as f64 / 100.0;
-        self.credit = (self.credit + dt * control_rate).min(burst);
+        // Refill lost to the burst cap earns no credit; otherwise sparse pumps
+        // or a high rate bank credit the paced lanes never got to spend.
+        let added = self.tokens - before;
+        self.credit = (self.credit + added * CONTROL_SHARE_PERCENT as f64 / 100.0).min(burst);
     }
 
     /// Gives back the airtime charged for a `len`-byte frame the carrier dropped
@@ -682,6 +685,39 @@ mod tests {
             total <= budget.sustained_bytes_per_sec * secs as f64 + burst,
             "one bucket bounds both lanes: {total} bytes"
         );
+    }
+
+    #[test]
+    fn control_share_holds_with_sparse_pumps_and_a_full_bucket() {
+        for (rate, pump_every) in [(2.5, 300), (600.0, 1), (100_000.0, 1)] {
+            let budget = AirtimeBudget {
+                sustained_bytes_per_sec: rate,
+                burst_bytes: 500,
+            };
+            let mut s = PacedSender::new(budget, 0);
+            let (mut control, mut paced) = (0usize, 0usize);
+            let mut now = 0;
+            while now < 100_000 {
+                now += pump_every;
+                while s.queued_control() < 32 {
+                    s.enqueue_control(ep("p"), vec![b'C'; 100]).unwrap();
+                }
+                while s.queued_in(Priority::Governance) < 16 {
+                    s.enqueue(Priority::Governance, ep("p"), vec![b'G'; 100])
+                        .unwrap();
+                }
+                s.pump(now, |_, b| match b[0] {
+                    b'C' => control += b.len(),
+                    _ => paced += b.len(),
+                });
+            }
+            let total = (control + paced) as f64;
+            let share = CONTROL_SHARE_PERCENT as f64 / 100.0;
+            assert!(
+                control as f64 <= share * total + budget.burst_bytes as f64,
+                "at {rate} B/s pumped every {pump_every}s control sent {control} of {total} bytes"
+            );
+        }
     }
 
     #[test]
