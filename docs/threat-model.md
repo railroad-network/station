@@ -1451,10 +1451,13 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
   (`CertBackedSpendLimit`), reserving one slot for the refused overspend — so every
   overspend stays provable in ≤ `MAX_EVIDENCE_ITEMS` items (both tested). These are
   admission-rule refinements under ADR-0021.
-- *Known limitation:* the ballot and re-seat kinds are not yet routed over DTN
-  (`UnroutableKind`) or exposed on the mobile channel; in Phase 2 the station
-  resolves cases on its timer and the operator wallet is the juror that can act.
-  Wider juror participation (mobile/DTN casting) is follow-up work.
+- *Known limitation:* nothing ships that casts or carries an equivocation ballot
+  or re-seat. DTN refuses both kinds (`UnroutableKind`), and no station RPC, `rrn`
+  command or mobile-channel method builds one. The station's resolution timer
+  still runs, but with no ballot it can only lapse a case. A lapse leaves the
+  penalty and the issuance gate standing, and nothing can re-seat the case. Until
+  those surfaces ship, no equivocation case can be confirmed or overturned. Juror
+  participation (operator, mobile and DTN casting) is follow-up work.
 - *Known limitation:* the per-`(member, certificate)` / per-`(member, fork
   position)` dedup is first-wins, so after a case is **overturned** a *later*
   genuine overspend on the same certificate is refused by the engine (no ledger
@@ -5009,8 +5012,8 @@ entry citing its ADR or the section that owns it.
   remain.** After an `Overturn`, a later genuine overspend on the same
   certificate is refused but records no fresh proof or penalty (first-wins
   dedup); compensating the stranded receiver is a governance question
-  (ADR-0021). Juror ballots and re-seats are not DTN-routable and have no mobile
-  surface, so in Phase 2 the operator wallet is the only juror that can act.
+  (ADR-0021). Nothing ships that casts a juror ballot or re-seat, so every case
+  lapses with its penalty standing and none can be confirmed or overturned.
 - **Debt is bounded, not managed.** The debt floor (ADR-0018) caps how far a
   member can sign themselves into debt, counts contract charges, and holds
   each charge to it (ADR-0018 Clarification (2026-10-12) point 2), but the
