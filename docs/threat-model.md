@@ -4261,10 +4261,16 @@ now runs a second, unaudited runtime and process.
   who owns `rnsd` can read/write whatever that user can (the wallet file is
   passphrase-encrypted at rest, but local metadata is not). `rnsd`, its version
   probe and the LXMF adapter are spawned with a cleared environment plus a fixed
-  allowlist (`PATH`, `HOME`, `USER`, `LOGNAME`, locale, `TZ`, `TMPDIR`), so the
-  wallet passphrase in `RRN_PASSPHRASE` never reaches them. The operator mitigation
-  is to run the sidecar under a separate, least-privileged service account; a
-  station that enables the carrier on shared hardware should.
+  allowlist (`PATH`, `HOME`, `USER`, `LOGNAME`, locale, `TZ`, `TMPDIR`), so they
+  no longer inherit the wallet passphrase in `RRN_PASSPHRASE`. That does not keep
+  the passphrase from a compromised child: it runs as the station's user and can
+  read the station's own environment (`ps -E -ww -p <station pid>` shows
+  `RRN_PASSPHRASE` on macOS; `/proc/<station pid>/environ` should do the same on
+  Linux, not tested). This residual is open. `RRN_PASSPHRASE_FILE` keeps the
+  passphrase out of the environment, but a same-user child can read that file
+  too; only a sidecar under another user closes it. The operator mitigation is to
+  run the sidecar under a separate, least-privileged service account; a station
+  that enables the carrier on shared hardware should.
 
 #### Denial of service — supervisor and announce budget
 
@@ -4442,7 +4448,10 @@ correctness of identity→destination routing.
 - *Mitigation — forged partials and receipts cannot pin the airtime:* reply
   receipts and `RRNC` control frames share a **control lane** beside the three
   paced queues. While paced traffic waits, the lane may take at most 20 % of the
-  airtime (`CONTROL_SHARE_PERCENT`); it borrows idle capacity freely. A stalled
+  airtime (`CONTROL_SHARE_PERCENT`); it borrows idle capacity freely. Within the
+  lane, acks go only when no request or reply receipt waits, and a full queue
+  never evicts the frame at its head, so a flood of small payloads that each earn
+  an ack cannot keep a larger receipt from leaving. A stalled
   partial is re-requested with exponential backoff (at most every 30 minutes) and
   at most eight times; live radio partials expire after 6 h (at most 32 tracked).
   The outbound retransmit cache is capped (256 payloads in total, 16 per peer),
@@ -4453,13 +4462,22 @@ correctness of identity→destination routing.
 - *Residual:* LXMF stamps are off (`enforce_stamps=False`; ADR-0026 §7 is open),
   so an identified sender still pays nothing per message. `RNS.Transport.request_path`
   traffic, which the adapter sends for a message from an unrecalled identity, is
-  outside the budget. An honest payload whose partial hit the request cap resumes
+  outside the budget. The adapter bounds it at one request per unknown sender per
+  10 minutes and six a minute across all senders, so forged messages cannot set
+  its rate; they can spend the shared six, so an honest new sender may wait some
+  minutes for its path. An honest payload whose partial hit the request cap resumes
   only on its sender's next full re-send. A frame to a malformed destination (a
   binding's destination is not yet format-checked) is dropped by the adapter
-  without a notice, so its airtime is not refunded. The control queue (64 frames)
-  is shared by all peers, so a peer that completes many payloads can crowd out
-  another peer's requests; an evicted request is re-sent later and does not count
-  toward the eight.
+  without a notice, so its airtime is not refunded. Requests and reply receipts
+  share one 64-frame queue across all peers: a peer that sends many well-formed
+  bundles (from many identities, to get past the 16-reply per-peer cap) earns
+  receipts that compete with an honest peer's. An evicted request is re-sent later
+  and does not count toward the eight. Cache eviction ignores priority: when a
+  cap is full and no reply is cached, the entry with the oldest activity goes,
+  whatever its class, so later bulk pushes can evict an economic push's retransmit
+  cache. The push is re-sent from the durable push table on the next hourly
+  re-scan, so it is delayed, not lost; in one simulated run over a 30 %-loss link
+  it completed at 4187 s instead of 753 s (1 of 5 seeds).
 
 #### Residual — starvation and metadata
 

@@ -356,10 +356,14 @@ control head goes first when the bucket holds enough tokens and either the credi
 covers it or the three paced queues are empty; while paced traffic waits and the
 credit is short, the paced queues drain in strict priority as before. So control
 traffic takes at most 20 % of the airtime (plus one burst) under contention and
-borrows idle capacity freely. The lane holds 64 frames and drops its oldest on
-overflow; every control frame is regenerable. A receipt is re-obtainable by
-re-presenting the bundle (ADR-0020 §3, `known`), so a delayed one costs latency,
-never money. Station-originated pushes keep their record-class priority.
+borrows idle capacity freely. The lane holds two queues of up to 64 frames
+each: `RequestMissing` frames and reply-receipt chunks first, then `Ack` frames.
+An ack goes only when no request or receipt chunk waits, because one ack is owed
+for every payload any peer completes, so a peer that sends many small payloads
+sets their rate. A full queue drops its oldest frame behind the head, never the
+head, which may be waiting for tokens; every control frame is regenerable. A
+receipt is re-obtainable by re-presenting the bundle (ADR-0020 §3, `known`), so a
+delayed one costs latency, never money. Station-originated pushes keep their record-class priority.
 
 When the carrier drops a frame before transmission (the LXMF adapter cannot
 recall the destination identity), it reports the frame back and the station
