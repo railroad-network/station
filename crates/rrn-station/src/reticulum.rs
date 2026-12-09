@@ -25,6 +25,8 @@ use std::sync::{Arc, Mutex};
 
 use rrn_protocol::transport::{Endpoint, FrameTransport, TransportError, TransportProfile};
 
+use crate::sidecar::child_env;
+
 /// The shared inbound queue a background reader thread fills and `poll_recv` drains.
 type Inbox = Arc<Mutex<VecDeque<(Endpoint, Vec<u8>)>>>;
 
@@ -128,6 +130,8 @@ impl ReticulumTransport {
     /// Spawns the adapter and starts draining its output.
     pub fn spawn(cfg: AdapterConfig) -> std::io::Result<Self> {
         let mut child = Command::new(&cfg.python)
+            .env_clear()
+            .envs(child_env(std::env::vars_os()))
             .arg(&cfg.script)
             .arg("--config")
             .arg(&cfg.config_dir)
@@ -263,7 +267,7 @@ impl FrameTransport for ReticulumTransport {
 
 #[cfg(test)]
 mod tests {
-    use super::codec;
+    use super::*;
 
     const MAX: usize = 4096;
 
@@ -305,6 +309,42 @@ mod tests {
         buf.extend_from_slice(&[0, 1, 2]);
         let mut cursor = std::io::Cursor::new(buf);
         assert!(codec::read_message(&mut cursor, MAX).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adapter_child_does_not_inherit_the_wallet_passphrase() {
+        use std::os::unix::fs::PermissionsExt;
+        // nextest runs each test in its own process, so this never leaks into another test.
+        std::env::set_var("RRN_PASSPHRASE", "sentinel-adapter");
+        let dir = tempfile::tempdir().unwrap();
+        // `$1` is the script, `$2` `--config`, `$3` the config dir. The env file is
+        // renamed into place so the poll below never reads a half-written file.
+        let python = dir.path().join("python");
+        std::fs::write(
+            &python,
+            "#!/bin/sh\nenv > \"$3/env.tmp\" && mv \"$3/env.tmp\" \"$3/env.txt\"\nexec cat > /dev/null\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let transport = ReticulumTransport::spawn(AdapterConfig {
+            python,
+            script: dir.path().join("lxmf_adapter.py"),
+            config_dir: dir.path().to_path_buf(),
+            identity_path: dir.path().join("identity"),
+            max_frame_bytes: 500,
+            sustained_bytes_per_sec: None,
+        })
+        .unwrap();
+        let env_file = dir.path().join("env.txt");
+        let start = std::time::Instant::now();
+        while !env_file.exists() && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        transport.shutdown();
+        let env = std::fs::read_to_string(&env_file).expect("fake adapter wrote its env");
+        assert!(env.contains("PATH="), "{env}");
+        assert!(!env.contains("sentinel"), "{env}");
     }
 
     #[test]

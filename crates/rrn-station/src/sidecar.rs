@@ -36,6 +36,7 @@
 //! `FrameTransport` impl over the sidecar and announce-budget tuning come with the
 //! Reticulum transport; the RNode/LoRa interface template comes later.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -327,11 +328,31 @@ pub async fn supervise(
     tracing::info!("Reticulum sidecar supervisor stopped");
 }
 
+/// The only environment variables `rnsd`, its version probe and the LXMF adapter
+/// inherit. Those children run third-party code that parses radio input, so
+/// nothing else of the station's environment, `RRN_PASSPHRASE` above all, may
+/// reach them.
+pub(crate) const CHILD_ENV_ALLOWLIST: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
+];
+
+/// Keeps only the [`CHILD_ENV_ALLOWLIST`] variables of `source`.
+pub(crate) fn child_env(
+    source: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    source
+        .into_iter()
+        .filter(|(name, _)| CHILD_ENV_ALLOWLIST.iter().any(|a| name.as_os_str() == *a))
+        .collect()
+}
+
 /// Spawns `rnsd --config <dir>` with piped stdout/stderr, killed if the handle
 /// drops.
 fn spawn_rnsd(cfg: &SidecarConfig) -> std::io::Result<Child> {
     let mut cmd = Command::new(&cfg.rnsd_path);
-    cmd.arg("--config")
+    cmd.env_clear()
+        .envs(child_env(std::env::vars_os()))
+        .arg("--config")
         .arg(&cfg.config_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -405,6 +426,8 @@ async fn check_version(rnsd_path: &Path) -> std::io::Result<String> {
     // `kill_on_drop` so that if the caller's timeout fires (or shutdown cancels
     // this future), the probe child is reaped rather than leaked.
     let out = Command::new(rnsd_path)
+        .env_clear()
+        .envs(child_env(std::env::vars_os()))
         .arg("--version")
         .kill_on_drop(true)
         .output()
@@ -993,6 +1016,59 @@ mod tests {
             .await
             .expect("supervisor returned despite the hung version probe")
             .unwrap();
+    }
+
+    #[test]
+    fn child_env_keeps_only_the_allowlist() {
+        let source = [
+            ("PATH", "/usr/bin:/bin"),
+            ("RRN_PASSPHRASE", "hunter2"),
+            ("RRN_WALLET_PASSPHRASE", "hunter3"),
+            ("PYTHONPATH", "/tmp/evil"),
+        ]
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        assert_eq!(
+            child_env(source),
+            vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rnsd_child_does_not_inherit_the_wallet_passphrase() {
+        // nextest runs each test in its own process, so this never leaks into another test.
+        std::env::set_var("RRN_PASSPHRASE", "sentinel-rnsd");
+        let dir = tempfile::tempdir().unwrap();
+        // The version probe records its environment beside the script and the
+        // daemon in its config dir (`$2`), renamed into place so the poll below
+        // never reads a half-written file.
+        let rnsd = write_script(
+            dir.path(),
+            "rnsd",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then env > \"$(dirname \"$0\")/probe-env.txt\"; \
+             echo \"rnsd 1.5.2\"; exit 0; fi\n\
+             env > \"$2/env.tmp\" && mv \"$2/env.tmp\" \"$2/env.txt\"\n\
+             while true; do sleep 0.05; done\n",
+        );
+        let cfgdir = dir.path().join("reticulum");
+        let state = state_for();
+        let (handle, tx) = run_supervisor(test_cfg(rnsd, cfgdir.clone()), state.clone());
+        let env_file = cfgdir.join("env.txt");
+        let start = Instant::now();
+        while !env_file.exists() && start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("supervisor stopped")
+            .unwrap();
+        for file in [env_file, dir.path().join("probe-env.txt")] {
+            let env = std::fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("{} not written: {e}", file.display()));
+            assert!(env.contains("PATH="), "{}: {env}", file.display());
+            assert!(!env.contains("sentinel"), "{}: {env}", file.display());
+        }
     }
 
     #[test]
