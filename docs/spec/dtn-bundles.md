@@ -319,7 +319,10 @@ Three bounds keep a forger from turning these frames into an airtime sink:
   request that brought no new chunk, up to 30 minutes
   (`MAX_REQUEST_BACKOFF_SECS`). After eight requests with no progress
   (`MAX_REQUESTS_PER_PAYLOAD`) it stops asking but keeps tracking the partial, so
-  a duplicate chunk cannot re-arm it; a new chunk resets the count.
+  a duplicate chunk cannot re-arm it; a new chunk resets the count. A request
+  that never went on air does not count: one the control queue dropped is always
+  given back, one the carrier reported dropped at most eight times between
+  progress.
 - **Live-partial lifetime.** A radio receiver keeps at most 32 partials
   (`LIVE_MAX_INFLIGHT`) for at most 6 h (`LIVE_PARTIAL_TTL_SECS`). Courier and
   paper reassembly keep the framing defaults (64 partials, 7 days).
