@@ -1374,7 +1374,7 @@ mod tests {
                 let reply = if c.bytes == bundle {
                     receipt.clone()
                 } else {
-                    vec![0x99; 200]
+                    [c.bytes.as_slice(), &[0x99; 136]].concat()
                 };
                 station.send_reply(&c.source, PayloadKind::Receipt, &reply, now);
             }
