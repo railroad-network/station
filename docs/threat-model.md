@@ -1787,14 +1787,43 @@ cursors); the wallet's trust anchor (the pinned station address).
   resume into a gap-ahead position the station already saw a different entry at and
   self-equivocate (ADR-0028 §7; tests `restore_reanchors_and_never_forks`,
   `restore_into_gap_still_admits_and_warns`). There is no manual position/hash
-  override. *Residual:* deleting or rolling back `wallet.db` and re-signing is a
-  self-fork the device cannot prevent — the station detects and records it as
-  equivocation evidence (ADR-0021 §5), and the member is accountable for their own
-  key, as on a phone.
+  override. A home that was copied, moved, or restored whole from a backup is
+  caught at open by its **instance binding** (a hash of the home's canonical path
+  and the device and inode of its `wallet.db`, written by `init`, `recover` and
+  every sync that ends signable): it drops to `unknown` (`moved-or-restored`)
+  until a sync re-anchors it. When the station has seen positions above the
+  restored chain, that sync anchors on the station's head
+  (`OutboxStore::anchor_ahead`) only if it started `unknown`; an anchored home the
+  station is ahead of stops (`behind-station`) and re-anchors on the next sync.
+  A refused transport nonce also demotes the chain (`stale-transport-nonce`)
+  instead of reading as "not paired". A key the writer has no outbox record for
+  (a phone-only key) starts its chain at position 0 only through `sync
+  --start-new-chain`, honoured only on an `unknown`, empty chain against an
+  `outbox_head` that names the writer; an older station that does not say which
+  role answered counts as a replica (tests:
+  `whole_home_restore_is_caught_and_reanchors_without_a_fork`,
+  `copied_home_at_a_new_path_is_unknown`,
+  `stale_transport_nonce_is_reported_not_as_unpaired`,
+  `phone_export_restores_and_starts_a_chain_on_the_writer`,
+  `start_new_chain_is_refused_on_a_replica`). Certificates held across a restore
+  or move, and imported ones, are marked history-unknown and cannot be spent
+  against, only returned (test: `certificates_do_not_survive_a_restore`).
+  *Residual:* two cases the wallet cannot see — a filesystem snapshot reverted in
+  place (it keeps the inode), and records an older copy signed that are still in
+  carriage. Re-signing in either case, or a wrong `--start-new-chain`, is a
+  self-fork the member attests to; the station detects and records it as
+  equivocation evidence (ADR-0021 §5), and the member is accountable for their
+  own key, as on a phone.
 - *Information disclosure.* The passphrase is read from `RRN_WALLET_PASSPHRASE`
   or a hidden `rpassword` prompt, never taken on argv (so it is not in `ps` or
-  shell history) and never logged. The secret is zeroized on drop
-  (`WalletContents`). *Residual:* no `mlock` — the decrypted key can reach swap or
+  shell history) and never logged; the CLI holds it in a zeroizing buffer. A new
+  wallet file needs a passphrase of at least 8 characters (test:
+  `short_passphrase_is_refused_at_init`), and the operator runbook no longer
+  exports it on a command line. `recover` builds the new home beside the old one
+  and renames the old one aside, so a refused passphrase or a crash never
+  destroys a key (test:
+  `recover_keeps_the_old_home_when_the_passphrase_is_refused`). The secret is
+  zeroized on drop (`WalletContents`). *Residual:* no `mlock` — the decrypted key can reach swap or
   a core dump; full-disk encryption is the member's responsibility, as stated in
   the operator runbook. QR sheets and DTN bundles carry the same
   community-public metadata a bundle does (§Information-disclosure).
@@ -1819,6 +1848,9 @@ cursors); the wallet's trust anchor (the pinned station address).
   door), and one read, `outbox_head` (a read, served on a replica). Neither is a
   new record kind or fixture; the write is refused with `READ_REPLICA` on a
   replica (test: `replica_serves_outbox_head_but_refuses_cert_request`).
+  `outbox_head` carries the additive `station_role` (`writer` | `replica`), so a
+  replica's empty answer is never taken for the writer's (test:
+  `outbox_head_reports_station_role`).
 - *Denial of service — a refusal that never resolves.* A non-proposal record
   refused with a transient slug stays pending and is re-carried on every submit
   (ADR-0020 Clarification, receipt idempotency; test:

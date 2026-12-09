@@ -395,11 +395,14 @@ hand-off is the security boundary here, exactly as the code comparison is for a
 phone — so read the station's `rrn1…` address to them, don't email it.
 
 ```sh
-# on the member's laptop (set a passphrase once; it is never taken on the command line):
-export RRN_WALLET_PASSPHRASE='something the member chooses'
+# on the member's laptop. The wallet asks for its passphrase when it needs it
+# (hidden, never in shell history); choose at least 8 characters.
 rrn wallet init  --station rrn1<your-station-address>   # prints their new rrn1… address
 rrn wallet pair  --url 192.168.4.1:7500                 # shows a 10-char code
 ```
+
+A script can read it without echo first — `read -rs RRN_WALLET_PASSPHRASE`
+(bash/zsh), then `export` it — never type it into a command line or a file.
 
 **Confirm the pair as in §2.3:** compare the code the wallet prints with what
 `station pair-mobile` lists, then
@@ -432,9 +435,16 @@ home directory** (`~/.railroad/wallet` by default), not just the key file — th
 outbox and its cursors live beside the key, and a backup of the key alone loses
 the chain. Second, **full-disk encryption is their responsibility**: the wallet
 encrypts its key file, but the decrypted key is in memory while a command runs.
-If a member restores from a backup, they must reach the station's LAN once and
-run `rrn wallet sync` before they can sign again (this re-anchors their chain so
-it cannot fork).
+If a member restores a backup — the whole home or just the key file — or copies
+the home to another folder or machine, the wallet notices and will not sign
+until it has reached the station once and run `rrn wallet sync`, which
+re-anchors the chain on what the station has already seen. Certificates do not
+carry over: return them (`rrn wallet cert return`) and request new ones. Two
+things the wallet cannot notice: a filesystem snapshot rolled back in place, and
+records the old copy signed that are still being carried — after a rollback,
+sync before signing, and restore only once everything the old copy signed has
+reached the station. A key that has only ever been used on a phone starts its
+laptop chain with `rrn wallet sync --start-new-chain`.
 
 **Members who never pair** — someone who only ever transacts on paper, or only
 over radio — still need enrolling before they can go into debt. Do the same
