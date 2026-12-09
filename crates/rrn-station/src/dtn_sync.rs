@@ -274,6 +274,7 @@ struct InboundState {
     source: Endpoint,
     last_request_at: i64,
     requests_since_progress: u32,
+    carrier_drops_given_back: u32,
     missing_at_last_request: usize,
 }
 
@@ -284,7 +285,22 @@ impl InboundState {
     fn reset_on_progress(&mut self, missing_now: usize) {
         if missing_now < self.missing_at_last_request {
             self.requests_since_progress = 0;
+            self.carrier_drops_given_back = 0;
         }
+    }
+
+    /// Returns a request that never went on air to the count. A request the
+    /// carrier dropped is returned at most [`MAX_REQUESTS_PER_PAYLOAD`] times
+    /// between progress: each drop also costs the adapter a path request outside
+    /// the airtime budget, so it must not let the partial ask until it expires.
+    fn give_back_request(&mut self, carrier_dropped: bool) {
+        if carrier_dropped {
+            if self.carrier_drops_given_back >= MAX_REQUESTS_PER_PAYLOAD {
+                return;
+            }
+            self.carrier_drops_given_back += 1;
+        }
+        self.requests_since_progress = self.requests_since_progress.saturating_sub(1);
     }
 }
 
@@ -335,7 +351,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
         };
         match outcome {
             Some(Enqueued::AcceptedDroppedOldest { to, bytes }) => {
-                self.forget_unsent(&to, &bytes);
+                self.forget_unsent(&to, &bytes, false);
                 true
             }
             Some(Enqueued::Accepted) => true,
@@ -354,7 +370,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
     /// A frame left the pacer without going on air (the control queue dropped
     /// it, or the adapter reported it dropped). A request that never went out
     /// gives back its count, so it does not spend the payload's cap.
-    fn forget_unsent(&mut self, to: &Endpoint, frame: &[u8]) {
+    fn forget_unsent(&mut self, to: &Endpoint, frame: &[u8], carrier_dropped: bool) {
         self.forget_in_flight(to, frame);
         if let Some(ControlFrame::RequestMissing { payload_id, .. }) = ControlFrame::decode(frame) {
             if let Some(state) = self
@@ -362,7 +378,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
                 .get_mut(&payload_id)
                 .filter(|state| &state.source == to)
             {
-                state.requests_since_progress = state.requests_since_progress.saturating_sub(1);
+                state.give_back_request(carrier_dropped);
             }
         }
     }
@@ -522,7 +538,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
                         .is_some_and(|c| c.lane == Lane::Control)
                 });
             self.sender.refund(frame.len(), control);
-            self.forget_unsent(&to, &frame);
+            self.forget_unsent(&to, &frame, true);
         }
 
         // 2. Drain arrivals and dispatch.
@@ -559,6 +575,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
                                         source: from.clone(),
                                         last_request_at: i64::MIN,
                                         requests_since_progress: 0,
+                                        carrier_drops_given_back: 0,
                                         missing_at_last_request: usize::MAX,
                                     });
                                 }
@@ -1377,6 +1394,7 @@ mod tests {
     struct DropsGhost {
         inner: LoopbackTransport,
         dropped: Mutex<Vec<(Endpoint, Vec<u8>)>>,
+        requests_dropped: Mutex<usize>,
     }
 
     impl FrameTransport for DropsGhost {
@@ -1385,6 +1403,9 @@ mod tests {
         }
         fn send(&self, to: &Endpoint, frame: Vec<u8>) -> Result<(), TransportError> {
             if to.0 == "ghost" {
+                if let Some(ControlFrame::RequestMissing { .. }) = ControlFrame::decode(&frame) {
+                    *self.requests_dropped.lock().unwrap() += 1;
+                }
                 self.dropped.lock().unwrap().push((to.clone(), frame));
                 return Ok(());
             }
@@ -1406,6 +1427,7 @@ mod tests {
             let transport = DropsGhost {
                 inner: net.endpoint("station"),
                 dropped: Mutex::new(Vec::new()),
+                requests_dropped: Mutex::new(0),
             };
             let mut station = DtnSyncer::new(transport, lora.budget(), SyncConfig::default(), 0);
             let ghost = Endpoint::new("ghost");
@@ -1441,6 +1463,32 @@ mod tests {
         assert!(
             after_drops <= unhindered,
             "dropped ghost frames delayed the peer from {unhindered}s to {after_drops}s"
+        );
+    }
+
+    #[test]
+    fn requests_the_carrier_keeps_dropping_stop_at_the_give_back_cap() {
+        let lora = LoraSection::default();
+        let net = LoopbackNet::new(lora.frame_bytes);
+        let transport = DropsGhost {
+            inner: net.endpoint("station"),
+            dropped: Mutex::new(Vec::new()),
+            requests_dropped: Mutex::new(0),
+        };
+        let mut station = DtnSyncer::new(transport, lora.budget(), SyncConfig::default(), 0);
+        let ghost = net.endpoint("ghost");
+        ghost
+            .send(&Endpoint::new("station"), chunks_of_20kb(9)[0].clone())
+            .unwrap();
+        for now in 1..=LIVE_PARTIAL_TTL_SECS {
+            station.tick(now).unwrap();
+        }
+        let requests = *station.transport().requests_dropped.lock().unwrap();
+        let cap = 2 * MAX_REQUESTS_PER_PAYLOAD as usize;
+        assert!(
+            requests > MAX_REQUESTS_PER_PAYLOAD as usize && requests <= cap,
+            "{requests} requests went to a source whose every request was dropped (expected {}..={cap})",
+            MAX_REQUESTS_PER_PAYLOAD + 1
         );
     }
 }
