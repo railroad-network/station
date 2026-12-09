@@ -4452,9 +4452,12 @@ correctness of identity→destination routing.
   receipts and `RRNC` control frames share a **control lane** beside the three
   paced queues. While paced traffic waits, the lane may take at most 20 % of the
   airtime (`CONTROL_SHARE_PERCENT`); it borrows idle capacity freely. Within the
-  lane, acks go only when no request or reply receipt waits, and a full queue
-  never evicts the frame at its head, so a flood of small payloads that each earn
-  an ack cannot keep a larger receipt from leaving. A stalled
+  lane, each destination has its own queue and the destinations take turns, acks
+  alternate with requests and receipts, and a full queue never evicts the frame at
+  its head, so one peer that makes the station send many control frames cannot
+  starve another peer's receipt or ack. A receipt lost to an outage is
+  re-obtained: once the reply's 1 h lifetime ends, a re-sent bundle is rebuilt
+  and answered again. A stalled
   partial is re-requested with exponential backoff (at most every 30 minutes) and
   at most eight times; live radio partials expire after 6 h (at most 32 tracked).
   The outbound retransmit cache is capped (256 payloads in total, 16 per peer),
@@ -4467,15 +4470,16 @@ correctness of identity→destination routing.
   traffic, which the adapter sends for a message from an unrecalled identity, is
   outside the budget. The adapter bounds it at one request per unknown sender per
   10 minutes and six a minute across all senders, so forged messages cannot set
-  its rate; they can spend the shared six, so an honest new sender may wait some
-  minutes for its path. An honest payload whose partial hit the request cap resumes
+  its rate; they can spend the shared six, so an honest new sender may wait
+  minutes for its path, or hours under a heavy flood (a median of about 1.5 h at
+  ten forged senders a second, in simulation). An honest payload whose partial hit the request cap resumes
   only on its sender's next full re-send. A frame to a malformed destination (a
   binding's destination is not yet format-checked) is dropped by the adapter
-  without a notice, so its airtime is not refunded. Requests and reply receipts
-  share one 64-frame queue across all peers: a peer that sends many well-formed
-  bundles (from many identities, to get past the 16-reply per-peer cap) earns
-  receipts that compete with an honest peer's. An evicted request is re-sent later
-  and does not count toward the eight. Cache eviction ignores priority: when a
+  without a notice, so its airtime is not refunded. Control-lane fairness is per
+  destination, so a sender with many identities gets one turn per identity; when
+  such a flood fills a queue, the newest frames are dropped, which can include an
+  honest peer's (a request is re-sent later and does not count toward the eight;
+  a receipt is re-obtained by re-sending the bundle). Cache eviction ignores priority: when a
   cap is full and no reply is cached, the entry with the oldest activity goes,
   whatever its class, so later bulk pushes can evict an economic push's retransmit
   cache. The push is re-sent from the durable push table on the next hourly
