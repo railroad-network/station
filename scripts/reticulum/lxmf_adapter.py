@@ -8,7 +8,7 @@
 #   - reads OUTBOUND messages on stdin  (station → adapter): {dest_hex, frame}
 #     and sends each as an LXMF message carrying `frame` as opaque bytes;
 #   - writes INBOUND messages on stdout (adapter → station): {source_hex, frame}
-#     for each LXMF message delivered to us;
+#     for each LXMF message delivered to us whose signature LXMF validated;
 #   - writes a DROP NOTICE on stdout: {"!dropped:" + dest_hex, frame} for each
 #     outbound frame dropped before LXMF took it, so the station refunds its
 #     airtime.
@@ -94,12 +94,23 @@ def main():
             write_message(out_fd, DROPPED_PREFIX + dest_hex, frame)
 
     def on_delivery(message):
+        src = message.source_hash.hex() if message.source_hash else ""
+        # The source endpoint is what the station correlates receipts and control
+        # frames by, so it must be one LXMF authenticated.
+        if message.signature_validated is not True:
+            reason = message.unverified_reason
+            sys.stderr.write(
+                "dropping unauthenticated LXMF message from %s (reason %r)\n" % (src, reason)
+            )
+            if reason == LXMF.LXMessage.SOURCE_UNKNOWN and message.source_hash:
+                # Learn the sender's identity so its next retry validates.
+                RNS.Transport.request_path(message.source_hash)
+            return
         # Cap inbound frame size defensively — a peer must not be able to push an
         # oversize LXMF resource that the station would then buffer.
         if message.content is not None and len(message.content) > args.max_frame:
             sys.stderr.write("dropping oversize inbound frame (%d bytes)\n" % len(message.content))
             return
-        src = message.source_hash.hex() if message.source_hash else ""
         with out_lock:
             write_message(out_fd, src, message.content)
 
