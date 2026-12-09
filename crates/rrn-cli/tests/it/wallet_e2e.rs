@@ -2127,15 +2127,18 @@ async fn a_demoted_home_with_pending_records_must_deliver_them_first() {
         "got: {stderr}"
     );
     let stderr = wfail(&moved, Some(PASS), &["sync", "--start-new-chain"]).await;
-    assert!(stderr.contains("applies only when"), "got: {stderr}");
+    assert!(
+        stderr.contains("still has records to deliver"),
+        "got: {stderr}"
+    );
     h.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn abandoned_only_key_restored_into_a_new_home_starts_a_chain() {
+async fn restoring_only_the_key_restarts_at_zero_and_forks_with_a_late_abandoned_record() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
-    let (home, member, _) = abandoned_only_home(&h, dir.path()).await;
+    let (home, member, carried) = abandoned_only_home(&h, dir.path()).await;
     let key = dir.path().join("key.rrnwallet");
     std::fs::copy(home.join("member.rrnwallet"), &key).unwrap();
     let fresh = dir.path().join("fresh");
@@ -2146,6 +2149,16 @@ async fn abandoned_only_key_restored_into_a_new_home_starts_a_chain() {
     wjson(&fresh, &["pay", &h.station_addr, "1.00"]).await;
     let submitted = wjson(&fresh, &["submit"]).await;
     assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
+    socket_call(
+        &h.client(),
+        "bundle_submit",
+        serde_json::json!({ "bundle_hex": hex(&carried) }),
+    )
+    .await;
+    assert!(
+        station_recorded_fork(&h.station_data_dir(), &member),
+        "the key alone forgets the abandoned position 0, so a late delivery forks"
+    );
     h.shutdown().await;
 }
 

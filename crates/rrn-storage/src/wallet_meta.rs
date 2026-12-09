@@ -29,8 +29,9 @@
 //!   `"recovered"`, `"moved-or-restored"`, `"stale-transport-nonce"`,
 //!   `"behind-station"` or `"upgraded"`; absent otherwise.
 //! - `instance_binding` — hex hash of the home's canonical path and the
-//!   device and inode of this database file; a copied or moved home, or one
-//!   restored into a new directory, no longer matches it.
+//!   device and inode of this database file; a copied or moved home, or a
+//!   restore that gives this file a new inode, no longer matches it, and a
+//!   restore at the same path can keep it.
 //! - `last_sync_at` — admission/edge-clock reading of the last successful sync.
 //! - `cert:<cert_id_hex>` — a held certificate envelope, hex.
 //! - `cert_history:<cert_id_hex>` — JSON array of proposal-envelope hex spent

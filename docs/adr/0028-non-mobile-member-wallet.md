@@ -519,10 +519,10 @@ and re-anchors on the next `sync`, once the member has made sure no other
 device is signing. Records still pending below that anchor may conflict with
 what the other device signed there. The wallet names them when the re-anchor
 follows its own `behind-station` stop. A home demoted for another reason
-(`upgraded` or `moved-or-restored`, including a home moved after a
-`behind-station` stop, which replaces that reason) re-anchors in one `sync`
-without naming them. Only the writer's
-answer takes a chain out of `unknown`: a replica may lag the writer. The
+(`upgraded`, `moved-or-restored` or `stale-transport-nonce`, including a home
+moved after a `behind-station` stop, which replaces that reason) re-anchors in
+one `sync` without naming them. Only the writer's answer takes a chain out of
+`unknown`: a replica may lag the writer. The
 transport nonce is floored at the clock (ADR-0008, Clarification 2026-10-14,
 Part B), so a restored home's first request is not refused. A request refused as
 a stale nonce also drops the chain to `unknown`.
@@ -532,15 +532,16 @@ outbox history.** A phone signs online, without an outbox, so a key moved from a
 phone to a laptop under point 2's sequential migration has no outbox record at
 all. Point 7's "a genuinely first-time identity legitimately starts at position
 0" then cannot be told apart from a replica that never saw a carried bundle. The
-member therefore starts at position 0 by explicit attestation
-(`rrn wallet sync --start-new-chain`), which the wallet honours only for an
-`unknown` chain with nothing left to deliver, and only when the empty answer
-came from the writer. A local chain whose every record was abandoned or refused
-before the station saw it qualifies too: the wallet appends above its own head,
-so it never re-signs a position it used, and an abandoned record that a courier
-still delivers keeps its own position instead of forking. `outbox_head` gains the additive field `station_role` (`"writer"` |
-`"replica"`) for that check. An answer without the field, from an older station,
-counts as a replica's. No mobile client reads `outbox_head`.
+member therefore starts at position 0 by explicit attestation (`rrn wallet sync
+--start-new-chain`), which the wallet honours only for an `unknown` chain with
+nothing left to deliver, and only when the empty answer came from the writer. A
+local chain whose every record was abandoned or refused before the station saw
+it qualifies too: the wallet appends above its own head, so it never re-signs a
+position it used, and an abandoned record that a courier still delivers keeps
+its own position instead of forking. `outbox_head` gains the additive field
+`station_role` (`"writer"` | `"replica"`) for that check. An answer without the
+field, from an older station, counts as a replica's. No mobile client reads
+`outbox_head`.
 
 **(d) Certificates do not survive a restore or a move.** A certificate's spend
 history lives only in the home that spent against it, and spends an older copy

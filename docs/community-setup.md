@@ -434,7 +434,8 @@ the upgraded `rrn wallet` opens it, so the member reaches the writer once and
 runs `rrn wallet sync` before signing again (a paper-only member included), and
 any certificate it held can then only be returned. If that `sync` says the
 writer has no record of the key and the home has nothing left to deliver
-(every record it signed was abandoned before it arrived), the member runs
+(every record it signed was abandoned before it arrived), and nothing signed
+with the key elsewhere is still being carried, the member runs
 `rrn wallet sync --start-new-chain`, which continues the chain above the
 positions the home already used. A member
 who loses the laptop rebuilds their key from their recovery circle with
@@ -466,8 +467,8 @@ that was deleted and re-created. Restoring into a new, empty directory makes
 detection more likely but does not replace the sync. Certificates do not carry
 over a restore: the backup's record of what was spent against them may be out
 of date, so return them (`rrn wallet cert return`) and request new ones. The
-wallet enforces this after a restore it notices. A key that has only ever been used on a phone starts its laptop chain
-with `rrn wallet sync --start-new-chain`.
+wallet enforces this after a restore it notices. A key that has only ever been
+used on a phone starts its laptop chain with `rrn wallet sync --start-new-chain`.
 
 **Members who never pair** — someone who only ever transacts on paper, or only
 over radio — still need enrolling before they can go into debt. Do the same

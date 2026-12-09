@@ -1228,6 +1228,13 @@ impl Wallet {
         let nothing_to_deliver = OutboxStore::new(&self.db)
             .pending(&author, Some(1))?
             .is_empty();
+        if start_new_chain && was_unknown && !nothing_to_deliver {
+            bail!(
+                "this wallet home still has records to deliver; deliver them (`rrn wallet \
+                 submit` to the writer, or export and carry them) or abandon the ones that can \
+                 never arrive, then sync again; nothing changed"
+            );
+        }
         if start_new_chain
             && !(was_unknown && nothing_to_deliver && seen_position.is_none() && from_writer)
         {
@@ -1331,10 +1338,11 @@ impl Wallet {
                 blocked = Some(
                     "the writer has no outbox record for this key, and this wallet home has \
                      nothing left to deliver (every record it signed was abandoned or refused). \
-                     If nothing signed with this key elsewhere is still being carried to the \
-                     station on paper, radio or SMS, run `rrn wallet sync --start-new-chain`; \
-                     the chain continues above this home's last position. On a read replica, \
-                     reach the writer instead."
+                     If nothing signed with this key, on another device or by this home after \
+                     its backup was taken, is still being carried to the station on paper, \
+                     radio or SMS, run `rrn wallet sync --start-new-chain`; the chain continues \
+                     above this home's last position. On a read replica, reach the writer \
+                     instead."
                         .into(),
                 );
             }

@@ -1781,18 +1781,18 @@ cursors); the wallet's trust anchor (the pinned station address).
   operator, in person) — a member who pins the wrong address trusts the wrong
   station, exactly as the pairing code depends on an in-person comparison.
 - *Tampering / self-fork.* The outbox is a single hash chain over `OutboxStore`,
-  which enforces dense positions and prev-hash linkage. A restored wallet
-  (`init --restore`) is marked `unknown` and refuses every signing verb until one
+  which enforces dense positions and prev-hash linkage. A restored wallet (`init
+  --restore`) is marked `unknown` and refuses every signing verb until one
   `sync` re-anchors it on the station's **highest-seen** position, so it cannot
-  resume into a gap-ahead position the station already saw a different entry at and
-  self-equivocate (ADR-0028 §7; tests `restore_reanchors_and_never_forks`,
+  resume into a gap-ahead position the station already saw a different entry at
+  and self-equivocate (ADR-0028 §7; tests `restore_reanchors_and_never_forks`,
   `restore_into_gap_still_admits_and_warns`). There is no manual position/hash
   override. A home that was copied or moved, or restored so that its `wallet.db`
   gets a new inode, is caught at open by its **instance binding** (a hash of the
   home's canonical path and the device and inode of its `wallet.db`, written by
   `init`, `recover` and every sync that ends signable): it drops to `unknown`
-  (`moved-or-restored`) until a sync re-anchors it. When the station has seen positions above the
-  restored chain, that sync anchors on the station's head
+  (`moved-or-restored`) until a sync re-anchors it. When the station has seen
+  positions above the restored chain, that sync anchors on the station's head
   (`OutboxStore::anchor_ahead`) only if it started `unknown`, and only on the
   writer's answer (a replica may lag); an anchored home the station is ahead of
   stops (`behind-station`) and re-anchors on the next sync, naming any records
@@ -1800,15 +1800,15 @@ cursors); the wallet's trust anchor (the pinned station address).
   restore therefore prevents the fork whenever the station has seen anything
   newer than the restored chain, detected or not (tests:
   `station_ahead_of_an_anchored_home_blocks_then_reanchors_naming_pending_records`,
-  `a_different_record_at_the_head_position_blocks_signing`).
-  A refused transport nonce also demotes the chain (`stale-transport-nonce`)
-  instead of reading as "not paired". A key the writer has no outbox record for
-  (a phone-only key) starts its chain at position 0 only through `sync
-  --start-new-chain`, honoured only on an `unknown` chain with nothing left to
-  deliver against an `outbox_head` that names the writer; an older station that
-  does not say which role answered counts as a replica. A local chain whose every
-  record was abandoned before delivery qualifies and continues above its own
-  head, so a late-delivered abandoned record keeps its position (tests:
+  `a_different_record_at_the_head_position_blocks_signing`). A refused transport
+  nonce also demotes the chain (`stale-transport-nonce`) instead of reading as
+  "not paired". A key the writer has no outbox record for (a phone-only key)
+  starts its chain at position 0 only through `sync --start-new-chain`, honoured
+  only on an `unknown` chain with nothing left to deliver against an
+  `outbox_head` that names the writer; an older station that does not say which
+  role answered counts as a replica. A local chain whose every record was
+  abandoned before delivery qualifies and continues above its own head, so a
+  late-delivered abandoned record keeps its position (tests:
   `a_moved_home_with_only_abandoned_records_can_start_a_new_chain`,
   `an_upgraded_home_with_only_abandoned_records_can_start_a_new_chain`,
   `whole_home_restore_is_caught_and_reanchors_without_a_fork`,
@@ -1826,27 +1826,33 @@ cursors); the wallet's trust anchor (the pinned station address).
   mitigation is a `sync` against the writer before signing after any restore,
   which stops a home the station is ahead of; a certificate such a home holds
   keeps its stale spend history unless that sync re-anchors, so the runbook says
-  to return certificates after any restore. Records an older copy signed that are
-  still in carriage stay invisible to both. Signing from an undetected restore
-  before that sync, or a wrong `--start-new-chain`, is a self-fork the member
-  attests to; the station detects and records it as
-  equivocation evidence (ADR-0021 §5), and the member is accountable for their
-  own key, as on a phone. *Residual:* after a `behind-station` re-anchor, a
-  pending record below the anchor can still conflict with the other device's
-  entry there. The wallet names it and the member can abandon it, but a pending
-  proposal cannot be abandoned, so `submit` and `export` carry it until its
-  receipt arrives. The wallet names such records only when the re-anchor follows
-  its own `behind-station` stop: a home demoted `upgraded` or
-  `moved-or-restored` while another device signs with the key re-anchors in one
-  sync without naming them, and moving a home after a `behind-station` stop
+  to return certificates after any restore. Records an older copy signed that
+  are still in carriage stay invisible to both. Signing from an undetected
+  restore before that sync, or a wrong `--start-new-chain`, is a self-fork the
+  member attests to; the station detects and records it as equivocation evidence
+  (ADR-0021 §5), and the member is accountable for their own key, as on a phone.
+  *Residual:* after a `behind-station` re-anchor, a pending record below the
+  anchor can still conflict with the other device's entry there. The wallet
+  names it and the member can abandon it, but a pending proposal cannot be
+  abandoned, so `submit` and `export` carry it until its receipt arrives. The
+  wallet names such records only when the re-anchor follows its own
+  `behind-station` stop: a home demoted `upgraded`, `moved-or-restored` or
+  `stale-transport-nonce` while another device signs with the key re-anchors in
+  one sync without naming them, and moving a home after a `behind-station` stop
   replaces that reason. The member is not warned there, and a conflicting
-  pending record forks on delivery, as it did before the binding existed. *Residual (upgrade):* a home written before the binding
-  existed is bound silently while it has never signed (so a backup of such a home
-  restored in place is not caught either), and demoted `upgraded` otherwise: that
-  overwrites a `restored` reason, makes every held certificate return-only after
-  the next sync, and leaves a paper-only member unable to sign until they reach
-  the writer once. A restored wallet re-anchors only against a writer new enough
-  to name its role in `outbox_head`.
+  pending record forks on delivery, as it did before the binding existed.
+  *Residual:* restoring only the key file of a home whose records were abandoned
+  forgets their positions, so `--start-new-chain` restarts at 0 and an abandoned
+  record a courier still delivers forks (pinned by
+  `restoring_only_the_key_restarts_at_zero_and_forks_with_a_late_abandoned_record`);
+  the member's attestation that nothing is in carriage covers it, and the
+  whole-home backup avoids it. *Residual (upgrade):* a home written before the
+  binding existed is bound silently while it has never signed (so a backup of
+  such a home restored in place is not caught either), and demoted `upgraded`
+  otherwise: that overwrites a `restored` reason, makes every held certificate
+  return-only after the next sync, and leaves a paper-only member unable to sign
+  until they reach the writer once. A restored wallet re-anchors only against a
+  writer new enough to name its role in `outbox_head`.
 - *Spoofing — a forged stale-nonce refusal.* The `401` body that reports a stale
   nonce travels outside the sealed reply, so an on-path party can forge it. The
   wallet then drops the chain to `unknown`, and the next sync makes every held
