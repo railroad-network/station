@@ -391,8 +391,11 @@ mod tests {
         }
         transport.shutdown();
         let env = std::fs::read_to_string(&env_file).expect("fake adapter wrote its env");
-        assert!(env.contains("PATH="), "{env}");
-        assert!(!env.contains("sentinel"), "{env}");
+        assert!(env.contains("PATH="), "PATH missing from the adapter env");
+        assert!(
+            !env.contains("sentinel"),
+            "adapter inherited the passphrase"
+        );
     }
 
     #[test]

@@ -1066,8 +1066,12 @@ mod tests {
         for file in [env_file, dir.path().join("probe-env.txt")] {
             let env = std::fs::read_to_string(&file)
                 .unwrap_or_else(|e| panic!("{} not written: {e}", file.display()));
-            assert!(env.contains("PATH="), "{}: {env}", file.display());
-            assert!(!env.contains("sentinel"), "{}: {env}", file.display());
+            assert!(env.contains("PATH="), "{}: PATH missing", file.display());
+            assert!(
+                !env.contains("sentinel"),
+                "{}: passphrase inherited",
+                file.display()
+            );
         }
     }
 
