@@ -1804,7 +1804,7 @@ cursors); the wallet's trust anchor (the pinned station address).
   nonce also demotes the chain (`stale-transport-nonce`) instead of reading as
   "not paired". A key the writer has no outbox record for (a phone-only key)
   starts its chain at position 0 only through `sync --start-new-chain`, honoured
-  only on an `unknown` chain with nothing left to deliver against an
+  only on an `unknown` chain with nothing pending against an
   `outbox_head` that names the writer; an older station that does not say which
   role answered counts as a replica. A local chain whose every record was
   abandoned before delivery qualifies and continues above its own head, so a
@@ -1820,17 +1820,21 @@ cursors); the wallet's trust anchor (the pinned station address).
   against, only returned (test: `certificates_do_not_survive_a_restore`).
   *Residual:* restores at the same path that keep the binding — backup files
   copied over the existing home in place, a filesystem snapshot reverted in
-  place, and, on a filesystem that reuses freed inode numbers (FAT, reproduced),
-  a restore into a deleted and re-created home (pinned by
-  `in_place_overwrite_restore_is_not_detected_known_gap`). The runbook's
-  mitigation is a `sync` against the writer before signing after any restore,
-  which stops a home the station is ahead of; a certificate such a home holds
-  keeps its stale spend history unless that sync re-anchors, so the runbook says
-  to return certificates after any restore. Records an older copy signed that
-  are still in carriage stay invisible to both. Signing from an undetected
-  restore before that sync, or a wrong `--start-new-chain`, is a self-fork the
-  member attests to; the station detects and records it as equivocation evidence
-  (ADR-0021 §5), and the member is accountable for their own key, as on a phone.
+  place, and, on a filesystem that reuses freed inode numbers, a restore into a
+  deleted and re-created home (pinned by
+  `in_place_overwrite_restore_is_not_detected_known_gap`). Inode reuse was
+  reproduced on FAT; ext4 was not measured, so assume it reuses inode numbers
+  too. The runbook's mitigation is a `sync` against the writer before signing
+  after any restore, which stops a home the station is ahead of; a certificate
+  such a home holds keeps its stale spend history unless that sync re-anchors,
+  so the runbook says to return certificates after any restore. Records an
+  older copy signed that are still in carriage stay invisible to both. Signing
+  from an undetected restore before that sync, or a wrong `--start-new-chain`,
+  is a self-fork the member attests to; the station detects and records it as
+  equivocation evidence (ADR-0021 §5), and the member is accountable for their
+  own key, as on a phone.
+  Until the equivocation ballot and re-seat surfaces ship, a fork recorded
+  against an honest member cannot be overturned.
   *Residual:* after a `behind-station` re-anchor, a pending record below the
   anchor can still conflict with the other device's entry there. The wallet
   names it and the member can abandon it, but a pending proposal cannot be

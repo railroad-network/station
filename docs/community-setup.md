@@ -462,13 +462,15 @@ another folder or machine is caught, and so is a restore whose `wallet.db`
 gets a new inode: the wallet refuses to sign until that `sync`. A restore at
 the same path can go unnoticed: backup files copied over the existing home, a
 filesystem snapshot rolled back in place, and, on a filesystem that reuses
-freed inode numbers (such as FAT on a USB stick), even a restore into a home
-that was deleted and re-created. Restoring into a new, empty directory makes
-detection more likely but does not replace the sync. Certificates do not carry
-over a restore: the backup's record of what was spent against them may be out
-of date, so return them (`rrn wallet cert return`) and request new ones. The
-wallet enforces this after a restore it notices. A key that has only ever been
-used on a phone starts its laptop chain with `rrn wallet sync --start-new-chain`.
+freed inode numbers, even a restore into a home that was deleted and
+re-created. This was reproduced on FAT (a USB stick, for example). ext4 was not
+measured, so assume a Linux home on ext4 reuses inode numbers too. Restoring
+into a new, empty directory makes detection more likely but does not replace
+the sync. Certificates do not carry over a restore: the backup's record of
+what was spent against them may be out of date, so return them
+(`rrn wallet cert return`) and request new ones. The wallet enforces this after
+a restore it notices. A key that has only ever been used on a phone starts its
+laptop chain with `rrn wallet sync --start-new-chain`.
 
 **Members who never pair** — someone who only ever transacts on paper, or only
 over radio — still need enrolling before they can go into debt. Do the same

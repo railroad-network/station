@@ -503,11 +503,12 @@ changes the inode; either way the binding no longer matches and the chain drops
 to `unknown` until a `sync` re-anchors it. A restore at the same path can keep
 the binding and is then not caught: backup files copied over the existing ones
 in place, a filesystem snapshot reverted in place, and, on a filesystem that
-reuses freed inode numbers (FAT does), a restore into a home that was deleted
-and re-created. The safeguard that does not depend on detection is a `sync`
-before signing after any restore; see (e). A home written before the binding
-existed gets one silently while it has never signed, and is treated as restored
-(`upgraded`) otherwise.
+reuses freed inode numbers, a restore into a home that was deleted and
+re-created. That reuse was reproduced on FAT; ext4 was not measured, so assume
+it reuses inode numbers too. The safeguard that does not depend on detection
+is a `sync` before signing after any restore; see (e). A home written before
+the binding existed gets one silently while it has never signed, and is treated
+as restored (`upgraded`) otherwise.
 
 **(b) Re-anchoring applies over a stale local chain.** When the station's
 highest-seen position is above a restored chain's head, the wallet anchors on the
@@ -534,14 +535,13 @@ all. Point 7's "a genuinely first-time identity legitimately starts at position
 0" then cannot be told apart from a replica that never saw a carried bundle. The
 member therefore starts at position 0 by explicit attestation (`rrn wallet sync
 --start-new-chain`), which the wallet honours only for an `unknown` chain with
-nothing left to deliver, and only when the empty answer came from the writer. A
-local chain whose every record was abandoned or refused before the station saw
-it qualifies too: the wallet appends above its own head, so it never re-signs a
-position it used, and an abandoned record that a courier still delivers keeps
-its own position instead of forking. `outbox_head` gains the additive field
-`station_role` (`"writer"` | `"replica"`) for that check. An answer without the
-field, from an older station, counts as a replica's. No mobile client reads
-`outbox_head`.
+nothing pending, and only when the empty answer came from the writer. A local
+chain whose every record was abandoned before the station saw it qualifies too:
+the wallet appends above its own head, so it never re-signs a position it used,
+and an abandoned record that a courier still delivers keeps its own position
+instead of forking. `outbox_head` gains the additive field `station_role`
+(`"writer"` | `"replica"`) for that check. An answer without the field, from
+an older station, counts as a replica's. No mobile client reads `outbox_head`.
 
 **(d) Certificates do not survive a restore or a move.** A certificate's spend
 history lives only in the home that spent against it, and spends an older copy
