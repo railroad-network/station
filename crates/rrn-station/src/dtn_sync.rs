@@ -572,7 +572,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
                 continue;
             }
             // Otherwise a data chunk: feed the reassembler.
-            match self.reassembler.accept(&frame, now) {
+            match self.reassembler.accept_from(from.0.as_bytes(), &frame, now) {
                 Ok(Some(tagged)) => {
                     if let Some(done) = self.finish_inbound(&from, &frame, tagged) {
                         completed.push(done);
