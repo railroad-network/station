@@ -1391,6 +1391,56 @@ mod tests {
         (acked, got)
     }
 
+    fn honest_bundle_completion_under_forged_partials(period: Option<i64>) -> Option<i64> {
+        let (mut station, net) = lora_station(SyncConfig::default());
+        let mut honest = DtnSyncer::new(
+            net.endpoint("honest"),
+            LoraSection::default().budget(),
+            SyncConfig::default(),
+            0,
+        );
+        let evil = net.endpoint("evil");
+        let to_station = Endpoint::new("station");
+        let bundle = vec![0x42; 1_200];
+        assert!(honest.send(
+            &to_station,
+            PayloadKind::Bundle,
+            &bundle,
+            Priority::Governance,
+            0
+        ));
+        for now in 1..=3_600 {
+            if period.is_some_and(|p| now % p == 0) {
+                let three_chunks = now.to_be_bytes().repeat(150);
+                let forged = framing::chunk(&three_chunks, LoraSection::default().frame_bytes)
+                    .unwrap()
+                    .swap_remove(0);
+                evil.send(&to_station, forged).unwrap();
+            }
+            let _ = evil.poll_recv();
+            if station.tick(now).unwrap().iter().any(|c| c.bytes == bundle) {
+                return Some(now);
+            }
+            honest.tick(now).unwrap();
+        }
+        None
+    }
+
+    #[test]
+    fn one_source_forging_partials_does_not_evict_another_sources_partial() {
+        let quiet = honest_bundle_completion_under_forged_partials(None).expect("quiet link");
+        for period in [1, 5, 6, 10] {
+            let at = honest_bundle_completion_under_forged_partials(Some(period));
+            let at = at.unwrap_or_else(|| {
+                panic!("one forged partial every {period} s kept the bundle from completing")
+            });
+            assert!(
+                at <= quiet + 120,
+                "one forged partial every {period} s delayed the bundle from {quiet} s to {at} s"
+            );
+        }
+    }
+
     fn one_chunk_bundle(n: i64) -> Vec<u8> {
         let mut tagged = vec![PayloadKind::Bundle.tag()];
         tagged.extend_from_slice(&n.to_be_bytes().repeat(8));
