@@ -335,7 +335,9 @@ Three bounds keep a forger from turning these frames into an airtime sink:
   partial every source holds one, and eviction is oldest-first. With
   single-partial identities in the other slots, an honest sender with two
   payloads in flight is the busiest source, so its newer payload evicts its own
-  older partial, whatever its age.
+  older partial, whatever its age. In simulation this delayed an honest 1200 B
+  bulk bundle from 985 s to 1177 s, and to 1369 s at worst (threat model,
+  "Carrier framing").
 - **Outbound cache caps.** The sender caches at most 256 payloads in total and 16
   per peer. Over a cap it evicts the oldest control-lane entry first, else the
   oldest entry overall; an evicted station-originated push is re-sent from its
@@ -372,11 +374,12 @@ in the other, and they take turns, one frame each. Within a class each
 destination has its own queue and the destinations are served in turn, so a
 peer that makes the station send many control frames delays another peer by one
 frame per turn. A full class drops the oldest frame of the destination with the
-most queued, never the frame at the head, which may be waiting for tokens; every
+most queued, never the frame at the head, which may be waiting for tokens; on a
+tie, the destination served last loses. Every
 control frame is regenerable. A receipt is re-obtainable by re-presenting the
-bundle (ADR-0020 §3, `known`): the live carrier forgets a completed payload when
-its reply's 1 h lifetime ends, so a re-sent bundle is rebuilt and answered
-again. A delayed receipt costs latency, never money. Station-originated pushes keep their record-class priority.
+bundle (ADR-0020 §3): the live carrier forgets a completed payload when its
+reply's 1 h lifetime ends, so a re-sent bundle is rebuilt and the station
+re-issues its stored receipt, with the original `received_at`. A delayed receipt costs latency, never money. Station-originated pushes keep their record-class priority.
 
 When the carrier drops a frame before transmission (the LXMF adapter cannot
 recall the destination identity), it reports the frame back and the station

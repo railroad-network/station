@@ -1680,10 +1680,13 @@ reorder, and duplication.
   oldest-first. `ttl_secs` (default 7 days,
   courier-generous, measured from first sight) prunes stale partials; `MAX_CHUNKS`
   (4096) caps split count; and a bounded `recent_completed` LRU (1024) makes a
-  late duplicate of a delivered payload a no-op. Per-frame work is O(chunk) — a
-  CRC and a slot write. A flood of forged ids from one source evicts that
-  source's own partials before any other source's that holds fewer: on the live
-  radio path (32 partials), an honest 1200 B
+  late duplicate of a delivered payload a no-op under the default config. The
+  live radio path forgets a completed payload after 1 h (`completed_ttl_secs`),
+  so a duplicate after that is rebuilt and delivered again; ingest is
+  idempotent, and this is how a lost receipt is re-obtained. Per-frame work is
+  O(chunk) — a CRC and a slot write. A flood of forged ids from one source
+  evicts that source's own partials before any other source's that holds
+  fewer: on the live radio path (32 partials), an honest 1200 B
   bundle completes at 374 s, its quiet-link time, under one forged partial every
   1, 5, 6 or 10 s from one identity. *Residual:* identities are free while LXMF
   stamps are off, and per-source eviction does not hold against a sender with
@@ -1697,7 +1700,10 @@ reorder, and duplication.
   each parked one forged partial (31 frames per 6 h lifetime) and an honest
   peer sent a 1200 B bulk bundle and then a 1200 B governance bundle: the
   governance bundle completed at 605 s, as with oldest-first eviction, and the
-  bulk bundle at 1177 s instead of 985 s. Over 10 to 20 % loss, 6 of 12 seeded
+  bulk bundle at 1177 s instead of 985 s. Sixteen identities that each parked
+  two forged partials gave the same 1177 s. The worst measured was 1369 s, when
+  31 single-partial identities, or 16 identities with two partials each, parked
+  after the honest bulk bundle started. Over 10 to 20 % loss, 6 of 12 seeded
   runs were slower than oldest-first by 187 to 2478 s, none was faster, and
   every bundle completed. This is the many-identities residual of the control
   lane (see the Reticulum residuals below). No *admitted* state is affected,
@@ -4490,21 +4496,57 @@ correctness of identity→destination routing.
   traffic, which the adapter sends for a message from an unrecalled identity, is
   outside the budget. The adapter bounds it at one request per unknown sender per
   10 minutes and six a minute across all senders, so forged messages cannot set
-  its rate; they can spend the shared six, so an honest new sender may wait
-  minutes for its path, or hours under a heavy flood. An honest payload whose
+  its rate, but they can spend the shared six. In a simulation of the adapter,
+  forged unknown-source messages at that global rate (0.1 a second), each from
+  a new source, kept an honest new sender's path request from being sent for
+  24 h, across 53 attempts. A sender that announces, as this adapter does every
+  30 s, should let the station learn its path from the announce without the
+  request (inferred, not measured). A follow-up tracks this. An honest payload whose
   partial hit the request cap resumes only on its sender's next full re-send. A frame to a malformed destination (a
   binding's destination is not yet format-checked) is dropped by the adapter
   without a notice, so its airtime is not refunded. Control-lane fairness is per
-  destination, so a sender with many identities gets one turn per identity; when
-  such a flood fills a queue, the newest frames are dropped, which can include an
-  honest peer's (a request is re-sent later and does not count toward the eight;
-  a receipt is re-obtained by re-sending the bundle once the flood ends). Partial
+  destination, so a sender with many identities gets one turn per identity. When
+  such a flood fills a class, the destination with the most queued frames loses
+  its oldest frame (never the frame next in line to send), and on a tie the
+  destination served last loses. So under a flood of single-frame identities,
+  an honest peer with two or more queued frames loses first. A lost request is
+  re-sent later and does not count toward the eight; a lost receipt is
+  re-obtained by re-sending the bundle once the flood ends. For receipts this is
+  a regression from the earlier pacer (1ae010c): of the 12 cases measured, the
+  honest receipt came later in 8, sooner in 2, and never in either version in
+  the other 2. In simulation, an honest peer sent a 1200 B bundle, re-sent it
+  hourly, and waited for a receipt of the size shown, while a flood sent a
+  one-chunk bundle that earns a reply every N seconds, each from a new identity.
+  Each cell is the second the honest receipt arrived within a 12 h horizon:
+
+  | Receipt | N | Before (1ae010c) | With the control lane |
+  |---|---|---|---|
+  | 200 B | 1 s | never | 7758 |
+  | 200 B | 5 s | 9732 | 1585 |
+  | 200 B | 30 s | 1965 | 14671 |
+  | 200 B | 60 s | 1129 | 1661 |
+  | 700 B | 1 s | never | never |
+  | 700 B | 5 s | 9962 | never |
+  | 700 B | 30 s | 2195 | never |
+  | 700 B | 60 s | 1359 | 13404 |
+  | 1300 B | 1 s | never | never |
+  | 1300 B | 5 s | 10263 | never |
+  | 1300 B | 30 s | 2496 | never |
+  | 1300 B | 60 s | 1660 | never |
+
+  The station side was a `DtnSyncer` with scripted replies, not the station
+  binary. Before the control lane, the same flood's replies rode economic
+  priority ahead of governance pushes, which is RRN-A-036 itself; the lane caps
+  them at 20 % of airtime. Three replacement eviction rules that ignore
+  identity were prototyped, and none restored the earlier receipt times, so a
+  follow-up tracks an identity-aware design. Partial
   eviction is per source in the same way: a flood that uses a new identity for
   each forged partial evicts honest partials oldest-first, and one every 10 s or
   faster kept an honest 1200 B bundle from completing in simulation; and when
   single-partial identities fill the other slots, an honest sender with two
   payloads in flight evicts its own older partial, which delayed an honest bulk
-  bundle from 985 s to 1177 s in simulation (see "Carrier framing"). Cache
+  bundle from 985 s to 1177 s, and to 1369 s at worst, in simulation (see
+  "Carrier framing"). Cache
   eviction ignores priority: when a
   cap is full and no reply is cached, the entry with the oldest activity goes,
   whatever its class, so later bulk pushes can evict an economic push's retransmit
