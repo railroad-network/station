@@ -1674,7 +1674,8 @@ async fn a_moved_home_with_pending_records_is_told_to_reach_the_writer_on_a_repl
     std::fs::rename(&home, &moved).unwrap();
 
     assert_replica_says_reach_the_writer(&moved).await;
-    wfail(&moved, Some(PASS), &["pay", &h.station_addr, "1"]).await;
+    let stderr = wfail(&moved, Some(PASS), &["pay", &h.station_addr, "1"]).await;
+    assert!(stderr.contains("re-anchor"), "got: {stderr}");
     h.shutdown().await;
 }
 
