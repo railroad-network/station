@@ -562,7 +562,6 @@ impl<T: FrameTransport> DtnSyncer<T> {
             }
         }
 
-        self.reassembler.prune(now);
         self.request_missing(now);
 
         // 4. Poke, sender side: re-send the first chunk of any un-acked payload
@@ -673,6 +672,8 @@ impl<T: FrameTransport> DtnSyncer<T> {
     }
 
     fn request_missing(&mut self, now: i64) {
+        // Prune first, so an expired partial is untracked below, never requested.
+        self.reassembler.prune(now);
         let cap = self.max_missing_per_request().max(1);
         let interval = self.config.resend_interval_secs;
         // Collect the requests first (immutable borrow of the reassembler), then
