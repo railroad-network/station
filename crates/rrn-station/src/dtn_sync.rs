@@ -1334,7 +1334,13 @@ mod tests {
             .swap_remove(0)
     }
 
-    fn receipt_arrival_under_flood(flood_every: Option<i64>) -> Option<i64> {
+    /// When an honest peer's 1 200-byte bundle is acked and when it holds the
+    /// station's receipt, while `evil` sends the station `flood(now)` each second.
+    /// The peer re-sends hourly, as the DTN loop's re-scan does, and the station
+    /// replies to every completed bundle.
+    fn honest_ack_and_receipt_under(
+        flood: impl Fn(i64) -> Option<Vec<u8>>,
+    ) -> (Option<i64>, Option<i64>) {
         let (mut station, net) = lora_station(SyncConfig::default());
         let lora = LoraSection::default();
         let mut honest = DtnSyncer::new(
@@ -1354,13 +1360,13 @@ mod tests {
             Priority::Governance,
             0
         ));
-        for now in 1..=3 * 3_600 {
-            if flood_every.is_some_and(|every| now % every == 0) {
-                evil.send(&to_station, one_chunk_payload(1_000_000 + now))
-                    .unwrap();
+        let (mut acked, mut got) = (None, None);
+        for now in 1..=12 * 3_600 {
+            if let Some(frame) = flood(now) {
+                evil.send(&to_station, frame).unwrap();
             }
             let _ = evil.poll_recv();
-            if now % 3_600 == 0 {
+            if got.is_none() && now % 3_600 == 0 {
                 honest.send(
                     &to_station,
                     PayloadKind::Bundle,
@@ -1370,15 +1376,34 @@ mod tests {
                 );
             }
             for c in station.tick(now).unwrap() {
-                if c.source == Endpoint::new("honest") && c.bytes == bundle {
-                    station.send_reply(&c.source, PayloadKind::Receipt, &receipt, now);
-                }
+                let reply = if c.bytes == bundle {
+                    receipt.clone()
+                } else {
+                    vec![0x99; 200]
+                };
+                station.send_reply(&c.source, PayloadKind::Receipt, &reply, now);
             }
             if honest.tick(now).unwrap().iter().any(|c| c.bytes == receipt) {
-                return Some(now);
+                got.get_or_insert(now);
+            }
+            if honest.outbound_cached() == 0 {
+                acked.get_or_insert(now);
+            }
+            if got.is_some() && acked.is_some() {
+                break;
             }
         }
-        None
+        (acked, got)
+    }
+
+    /// One frame carrying a whole bundle-tagged payload, which the station
+    /// completes and replies to.
+    fn one_chunk_bundle(n: i64) -> Vec<u8> {
+        let mut tagged = vec![PayloadKind::Bundle.tag()];
+        tagged.extend_from_slice(&n.to_be_bytes().repeat(8));
+        framing::chunk(&tagged, LoraSection::default().frame_bytes)
+            .unwrap()
+            .swap_remove(0)
     }
 
     /// The station's transmissions are lost from just before it completes an
@@ -1464,15 +1489,38 @@ mod tests {
 
     #[test]
     fn a_completed_payload_flood_does_not_starve_a_reply_receipt() {
-        let quiet = receipt_arrival_under_flood(None).expect("unflooded receipt");
+        let (_, quiet) = honest_ack_and_receipt_under(|_| None);
+        let quiet = quiet.expect("unflooded receipt");
         let lora = LoraSection::default();
         let one_frame_secs =
             (lora.frame_bytes as f64 / lora.budget().sustained_bytes_per_sec).ceil();
         for flood_every in [1, 5] {
-            let flooded = receipt_arrival_under_flood(Some(flood_every));
+            let (_, flooded) = honest_ack_and_receipt_under(|now| {
+                (now % flood_every == 0).then(|| one_chunk_payload(1_000_000 + now))
+            });
             assert!(
                 flooded.is_some_and(|at| at <= quiet + one_frame_secs as i64),
                 "one forged payload every {flood_every}s: receipt at {flooded:?}, unflooded {quiet}s"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reply_earning_flood_from_one_peer_does_not_starve_an_honest_peer() {
+        let (quiet_ack, quiet) = honest_ack_and_receipt_under(|_| None);
+        let (quiet_ack, quiet) = (quiet_ack.unwrap(), quiet.unwrap());
+        let lora = LoraSection::default();
+        let one_frame_secs =
+            (lora.frame_bytes as f64 / lora.budget().sustained_bytes_per_sec).ceil() as i64;
+        for flood_every in [1, 5] {
+            let (acked, got) = honest_ack_and_receipt_under(|now| {
+                (now % flood_every == 0).then(|| one_chunk_bundle(now))
+            });
+            assert!(
+                acked.is_some_and(|at| at <= quiet_ack + one_frame_secs)
+                    && got.is_some_and(|at| at <= quiet + 2 * one_frame_secs),
+                "one reply-earning bundle every {flood_every}s: ack at {acked:?} \
+                 (unflooded {quiet_ack}s), receipt at {got:?} (unflooded {quiet}s)"
             );
         }
     }
@@ -1514,7 +1562,8 @@ mod tests {
         };
         let (_, after) = requests_to_an_honest_partial(cfg, |now, station, _| {
             let reply = now.to_be_bytes().repeat(250);
-            station.send_reply(&Endpoint::new("evil"), PayloadKind::Receipt, &reply, now);
+            let sybil = Endpoint::new(format!("evil{now}"));
+            station.send_reply(&sybil, PayloadKind::Receipt, &reply, now);
         });
         assert!(
             after > 0,
