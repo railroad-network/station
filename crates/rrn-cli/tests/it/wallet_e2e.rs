@@ -304,7 +304,8 @@ async fn restore_against_station_with_no_record_stays_unknown() {
     assert!(
         synced["blocked"]
             .as_str()
-            .is_some_and(|b| b.contains("--start-new-chain") && b.contains("read replica")),
+            .is_some_and(|b| b.contains("the writer has no outbox record")
+                && b.contains("--start-new-chain")),
         "sync surfaces why it is blocked and how to start a chain: {synced}"
     );
 
@@ -1635,6 +1636,7 @@ async fn start_new_chain_is_refused_on_a_replica() {
     restore_wallet(&h, &home, &phone_export(dir.path(), &key)).await;
     pair_and_confirm(&h, &home, &member).await;
 
+    assert_replica_says_reach_the_writer(&home).await;
     let stderr = wfail(&home, Some(PASS), &["sync", "--start-new-chain"]).await;
     assert!(
         stderr.contains("applies only when the writer has no outbox record"),
@@ -1644,6 +1646,32 @@ async fn start_new_chain_is_refused_on_a_replica() {
     assert_eq!(status["chain_state"], "unknown");
     assert_eq!(status["unknown_reason"], "restored");
     h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_home_with_only_abandoned_records_is_told_to_reach_the_writer_on_a_replica() {
+    let h = Harness::start(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, _, _) = abandoned_only_home(&h, dir.path()).await;
+    let moved = dir.path().join("moved");
+    std::fs::rename(&home, &moved).unwrap();
+
+    assert_replica_says_reach_the_writer(&moved).await;
+    let status = wjson(&moved, &["status"]).await;
+    assert_eq!(status["chain_state"], "unknown");
+    h.shutdown().await;
+}
+
+async fn assert_replica_says_reach_the_writer(home: &Path) {
+    let synced = wjson(home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "unknown", "{synced}");
+    let blocked = synced["blocked"].as_str().unwrap_or_default();
+    assert!(
+        blocked.contains("read replica")
+            && blocked.contains("reach the writer")
+            && !blocked.contains("--start-new-chain"),
+        "{synced}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

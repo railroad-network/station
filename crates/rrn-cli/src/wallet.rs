@@ -1250,11 +1250,11 @@ impl Wallet {
         let mut reanchored_over_other_device_at: Option<u64> = None;
 
         match (local_head.as_ref(), seen_position) {
-            (_, Some(_)) if was_unknown && !from_writer => {
+            _ if was_unknown && !from_writer => {
                 blocked = Some(
                     "this answer came from a read replica (or a station too old to say which \
                      role it has), which may not have seen your latest records; reach the \
-                     writer once to re-anchor before signing."
+                     writer and run `rrn wallet sync` again before signing."
                         .into(),
                 );
             }
@@ -1278,8 +1278,7 @@ impl Wallet {
                         "the writer has no outbox record for this key. If this key has only \
                          signed on a phone (the phone signs online, without an outbox) or never \
                          signed, and nothing you signed elsewhere is still being carried to the \
-                         station on paper, radio or SMS, run `rrn wallet sync --start-new-chain`. \
-                         On a read replica, reach the writer instead."
+                         station on paper, radio or SMS, run `rrn wallet sync --start-new-chain`."
                             .into(),
                     );
                 }
@@ -1337,12 +1336,11 @@ impl Wallet {
             (Some(_), None) => {
                 blocked = Some(
                     "the writer has no outbox record for this key, and this wallet home has \
-                     nothing left to deliver (every record it signed was abandoned or refused). \
+                     nothing left to deliver (every record it signed was abandoned). \
                      If nothing signed with this key, on another device or by this home after \
                      its backup was taken, is still being carried to the station on paper, \
                      radio or SMS, run `rrn wallet sync --start-new-chain`; the chain continues \
-                     above this home's last position. On a read replica, reach the writer \
-                     instead."
+                     above this home's last position."
                         .into(),
                 );
             }
@@ -1422,9 +1420,9 @@ impl Wallet {
         if let Some((from, to)) = hole {
             text.push_str(&format!(
                 "\nWARNING: the station is missing part of your outbox chain below the head at \
-                 position {to} (positions {from}..{to} are not all present — an in-flight record \
-                 this device cannot reproduce); your chain will never be contiguous again — do \
-                 not attempt to fill it. New records still admit."
+                 position {to} (positions {from}..{to} are not all present — each missing one is a \
+                 record still being carried to the station, or one that was abandoned); do not \
+                 attempt to fill the gap. New records still admit."
             ));
         }
         if let Some(msg) = &blocked {
