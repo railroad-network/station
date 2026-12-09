@@ -2200,6 +2200,8 @@ async fn station_ahead_of_an_anchored_home_blocks_then_reanchors_naming_pending_
             .is_some_and(|b| b.contains("again to re-anchor onto the station's head")),
         "{synced}"
     );
+    let stderr = wfail(&home, Some(PASS), &["sync", "--start-new-chain"]).await;
+    assert!(stderr.contains("applies only when"), "got: {stderr}");
 
     let synced = wjson(&home, &["sync"]).await;
     assert_eq!(synced["chain_state"], "anchored", "{synced}");
