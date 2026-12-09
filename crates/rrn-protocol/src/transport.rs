@@ -318,6 +318,10 @@ pub mod mock {
             self.inner.send(to, frame)
         }
 
+        fn poll_dropped(&self) -> Result<Vec<(Endpoint, Vec<u8>)>, TransportError> {
+            self.inner.poll_dropped()
+        }
+
         fn poll_recv(&self) -> Result<Vec<(Endpoint, Vec<u8>)>, TransportError> {
             let incoming = self.inner.poll_recv()?;
             let mut rng = self.rng.lock().expect("fault rng poisoned");
