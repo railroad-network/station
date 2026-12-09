@@ -4812,7 +4812,9 @@ impl Core {
     /// self-fork). `contiguous_position` is additively the highest *contiguous*
     /// position, so the wallet can tell the member when a hole sits below the head
     /// (ADR-0028 §7); it is `null` when the chain has never reached position 0
-    /// contiguously. A read: served on a replica.
+    /// contiguously. A read: served on a replica, so `station_role` says which
+    /// answered — only the writer's empty answer means the key has no outbox
+    /// history (a replica never sees carried bundles).
     fn channel_outbox_head(
         &mut self,
         envelope: &RequestEnvelope,
@@ -4829,6 +4831,7 @@ impl Core {
             "position": highest.map(|h| h.position),
             "entry_hash": highest.map(|h| hex(&h.entry_hash)),
             "contiguous_position": contiguous.map(|h| h.position),
+            "station_role": self.role.as_str(),
         }))
     }
 
@@ -9759,6 +9762,22 @@ mod tests {
         assert_eq!(
             head["entry_hash"].as_str().unwrap(),
             hex(&e3.payload.entry_hash().to_bytes())
+        );
+    }
+
+    #[test]
+    fn outbox_head_reports_station_role() {
+        let member = Keypair::generate();
+        let env = envelope(&member, "outbox_head", serde_json::json!({}));
+        let mut writer = test_core();
+        assert_eq!(
+            writer.route_channel_method(&env).unwrap()["station_role"],
+            "writer"
+        );
+        let mut replica = test_core().with_role(crate::config::StationRole::Replica);
+        assert_eq!(
+            replica.route_channel_method(&env).unwrap()["station_role"],
+            "replica"
         );
     }
 
