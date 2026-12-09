@@ -27,7 +27,7 @@ use rrn_protocol::transport::{Endpoint, FrameTransport, TransportError, Transpor
 
 use crate::sidecar::child_env;
 
-/// The shared inbound queue a background reader thread fills and `poll_recv` drains.
+/// A shared queue a background reader thread fills and a poll drains.
 type Inbox = Arc<Mutex<VecDeque<(Endpoint, Vec<u8>)>>>;
 
 /// The length-prefixed binary framing the station and the Python adapter speak
@@ -35,7 +35,17 @@ type Inbox = Arc<Mutex<VecDeque<(Endpoint, Vec<u8>)>>>;
 /// body: a `u16` endpoint-string length, the endpoint (UTF-8 Reticulum
 /// destination hex), then the raw carrier frame. Deliberately tiny and explicit
 /// so the two languages cannot disagree about it.
+///
+/// One adapter → station message is a **drop notice** rather than a delivery:
+/// when the adapter drops an outbound frame before handing it to LXMF (a bad
+/// destination, or an identity it cannot recall), it writes the frame back
+/// verbatim under the endpoint [`DROPPED_PREFIX`](codec::DROPPED_PREFIX) +
+/// destination, so the station can refund the airtime it charged for it. A
+/// real source is lowercase hex and never starts with `!`.
 pub mod codec {
+    /// The endpoint prefix of an adapter drop notice.
+    pub const DROPPED_PREFIX: &str = "!dropped:";
+
     /// Encodes one `(endpoint, frame)` message. Same shape both directions
     /// (outbound `endpoint` = destination, inbound `endpoint` = source).
     pub fn encode(endpoint: &str, frame: &[u8]) -> Vec<u8> {
@@ -91,6 +101,22 @@ pub mod codec {
     }
 }
 
+/// What one adapter → station message carries.
+#[derive(Debug, PartialEq, Eq)]
+enum Inbound {
+    /// A frame delivered from this source.
+    Frame(Endpoint, Vec<u8>),
+    /// A frame to this destination the adapter dropped before transmission.
+    Dropped(Endpoint, Vec<u8>),
+}
+
+fn route_inbound(endpoint: String, frame: Vec<u8>) -> Inbound {
+    match endpoint.strip_prefix(codec::DROPPED_PREFIX) {
+        Some(dest) => Inbound::Dropped(Endpoint::new(dest), frame),
+        None => Inbound::Frame(Endpoint::new(endpoint), frame),
+    }
+}
+
 /// How to launch the Reticulum LXMF adapter co-process.
 #[derive(Clone, Debug)]
 pub struct AdapterConfig {
@@ -122,6 +148,7 @@ pub struct ReticulumTransport {
     /// adapter's input so it can exit gracefully before the kill fallback).
     stdin: Mutex<Option<ChildStdin>>,
     inbox: Inbox,
+    dropped: Inbox,
     profile: TransportProfile,
     reader: Option<std::thread::JoinHandle<()>>,
 }
@@ -147,6 +174,7 @@ impl ReticulumTransport {
         let stdin = child.stdin.take().expect("adapter stdin piped");
         let mut stdout = child.stdout.take().expect("adapter stdout piped");
         let inbox: Inbox = Arc::new(Mutex::new(VecDeque::new()));
+        let dropped: Inbox = Arc::new(Mutex::new(VecDeque::new()));
         // Capture the adapter's stderr into tracing so its diagnostics are visible.
         if let Some(err) = child.stderr.take() {
             std::thread::spawn(move || {
@@ -161,15 +189,17 @@ impl ReticulumTransport {
         // plus a small endpoint/prefix allowance so a runaway adapter cannot make
         // us allocate unboundedly.
         let inbox_reader = inbox.clone();
+        let dropped_reader = dropped.clone();
         let max_body = cfg.max_frame_bytes.saturating_add(2 + 128);
         let reader = std::thread::spawn(move || {
             // Ends on clean EOF or a read error: the adapter is gone, and
             // send/poll then surface the failure as a Backend error.
             while let Ok(Some((ep, frame))) = codec::read_message(&mut stdout, max_body) {
-                inbox_reader
-                    .lock()
-                    .expect("adapter inbox mutex")
-                    .push_back((Endpoint::new(ep), frame));
+                let (queue, item) = match route_inbound(ep, frame) {
+                    Inbound::Frame(src, frame) => (&inbox_reader, (src, frame)),
+                    Inbound::Dropped(dest, frame) => (&dropped_reader, (dest, frame)),
+                };
+                queue.lock().expect("adapter inbox mutex").push_back(item);
             }
         });
 
@@ -177,6 +207,7 @@ impl ReticulumTransport {
             child: Mutex::new(child),
             stdin: Mutex::new(Some(stdin)),
             inbox,
+            dropped,
             profile: TransportProfile {
                 max_frame_bytes: cfg.max_frame_bytes,
                 sustained_bytes_per_sec: cfg.sustained_bytes_per_sec,
@@ -263,6 +294,11 @@ impl FrameTransport for ReticulumTransport {
         let mut inbox = self.inbox.lock().expect("adapter inbox mutex");
         Ok(inbox.drain(..).collect())
     }
+
+    fn poll_dropped(&self) -> Result<Vec<(Endpoint, Vec<u8>)>, TransportError> {
+        let mut dropped = self.dropped.lock().expect("adapter drop-notice mutex");
+        Ok(dropped.drain(..).collect())
+    }
 }
 
 #[cfg(test)]
@@ -309,6 +345,18 @@ mod tests {
         buf.extend_from_slice(&[0, 1, 2]);
         let mut cursor = std::io::Cursor::new(buf);
         assert!(codec::read_message(&mut cursor, MAX).is_err());
+    }
+
+    #[test]
+    fn bang_endpoints_route_to_drop_notices() {
+        assert_eq!(
+            route_inbound("!dropped:ab".into(), b"frame".to_vec()),
+            Inbound::Dropped(Endpoint::new("ab"), b"frame".to_vec())
+        );
+        assert_eq!(
+            route_inbound("ab".into(), b"frame".to_vec()),
+            Inbound::Frame(Endpoint::new("ab"), b"frame".to_vec())
+        );
     }
 
     #[cfg(unix)]

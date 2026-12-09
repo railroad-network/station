@@ -8,7 +8,10 @@
 #   - reads OUTBOUND messages on stdin  (station → adapter): {dest_hex, frame}
 #     and sends each as an LXMF message carrying `frame` as opaque bytes;
 #   - writes INBOUND messages on stdout (adapter → station): {source_hex, frame}
-#     for each LXMF message delivered to us.
+#     for each LXMF message delivered to us;
+#   - writes a DROP NOTICE on stdout: {"!dropped:" + dest_hex, frame} for each
+#     outbound frame dropped before LXMF took it, so the station refunds its
+#     airtime.
 #
 # Wire framing (both directions), matching rrn_station::reticulum::codec:
 #   u32 body_len (BE) · u16 endpoint_len (BE) · endpoint (utf-8 hex) · frame bytes
@@ -26,6 +29,8 @@ import threading
 
 import RNS
 import LXMF
+
+DROPPED_PREFIX = "!dropped:"
 
 
 def read_exact(stream, n):
@@ -84,6 +89,10 @@ def main():
     out_fd = sys.stdout.fileno()
     out_lock = threading.Lock()
 
+    def report_dropped(dest_hex, frame):
+        with out_lock:
+            write_message(out_fd, DROPPED_PREFIX + dest_hex, frame)
+
     def on_delivery(message):
         # Cap inbound frame size defensively — a peer must not be able to push an
         # oversize LXMF resource that the station would then buffer.
@@ -120,6 +129,7 @@ def main():
             dest_hash = bytes.fromhex(dest_hex)
         except ValueError:
             sys.stderr.write("bad destination hex: %r\n" % dest_hex)
+            report_dropped(dest_hex, frame)
             continue
         if not RNS.Transport.has_path(dest_hash):
             RNS.Transport.request_path(dest_hash)
@@ -128,6 +138,7 @@ def main():
         recipient = RNS.Identity.recall(dest_hash)
         if recipient is None:
             sys.stderr.write("no path yet to %s; frame dropped, will be resent\n" % dest_hex)
+            report_dropped(dest_hex, frame)
             continue
         dest = RNS.Destination(
             recipient, RNS.Destination.OUT, RNS.Destination.SINGLE, "lxmf", "delivery"
