@@ -88,6 +88,12 @@ pub enum ChannelClientError {
     /// freshly paired wallet this means the operator has not confirmed the pair.
     #[error("the station has not confirmed this device is paired")]
     NotPaired,
+    /// The station refused the request's transport nonce as stale or replayed
+    /// (HTTP 401 with the replay body): it has already seen a higher nonce from
+    /// this key than the one sent — a copy of the device state older than the
+    /// latest, or a clock behind.
+    #[error("the station has already seen a newer transport nonce from this key")]
+    StaleNonce,
     /// A non-success HTTP status other than 401.
     #[error("station returned HTTP {status}: {message}")]
     Http {
@@ -268,7 +274,8 @@ impl ChannelClient {
     ///
     /// Returns the method's result as a `serde_json::Value`, or a typed error: a
     /// [`ChannelClientError::Method`] when the station reached the method and it
-    /// declined, [`ChannelClientError::NotPaired`] on a 401, and the transport /
+    /// declined, [`ChannelClientError::StaleNonce`] on a 401 refusing the nonce,
+    /// [`ChannelClientError::NotPaired`] on any other 401, and the transport /
     /// crypto variants otherwise. The caller is responsible for persisting the
     /// transport nonce *before* calling (ADR-0028 §3.1), so a strictly increasing
     /// nonce is used even across a crash.
@@ -288,6 +295,13 @@ impl ChannelClient {
             .await?;
         match status {
             200 => {}
+            401 if body
+                == crate::rpc_envelope::ChannelError::Replay
+                    .as_str()
+                    .as_bytes() =>
+            {
+                return Err(ChannelClientError::StaleNonce)
+            }
             401 => return Err(ChannelClientError::NotPaired),
             other => {
                 return Err(ChannelClientError::Http {
