@@ -2034,9 +2034,6 @@ async fn home_written_before_the_binding_is_bound_or_demoted() {
     assert!(stderr.contains("re-anchor"), "got: {stderr}");
 }
 
-/// A paired home whose only record, a vote, was exported as a bundle and then
-/// abandoned before the station saw it. Returns the home, the member and the
-/// exported bundle.
 async fn abandoned_only_home(h: &Harness, dir: &Path) -> (PathBuf, String, Vec<u8>) {
     let (home, member) = init_wallet(dir, "w", &h.station_addr).await;
     pair_and_confirm(h, &home, &member).await;
@@ -2054,9 +2051,6 @@ async fn abandoned_only_home(h: &Harness, dir: &Path) -> (PathBuf, String, Vec<u
     (home, member, bundle)
 }
 
-/// The way out for a demoted home with nothing left to deliver and no record
-/// at the writer: plain `sync` names `--start-new-chain`, which continues the
-/// chain above the home's own head.
 async fn start_new_chain_above_abandoned_records(h: &Harness, home: &Path) {
     let synced = wjson(home, &["sync"]).await;
     assert_eq!(synced["chain_state"], "unknown", "{synced}");

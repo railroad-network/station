@@ -139,8 +139,6 @@ enum CertHistory {
 /// A chain state the wallet may sign from.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Signable {
-    /// The station has no outbox record for this key: the chain is this
-    /// wallet's to write, from position 0 or above its own head.
     Fresh,
     /// Chained onto what the station has seen.
     Anchored,
@@ -810,10 +808,8 @@ fn cmd_recover(
     }
     let stamp = now();
     let staging = recover_staging_path(home, stamp)?;
-    // A passphrase from the environment is known now; refuse a short one before
-    // the holders spend time answering.
-    if std::env::var_os("RRN_WALLET_PASSPHRASE").is_some() {
-        read_new_passphrase()?;
+    if let Ok(p) = std::env::var("RRN_WALLET_PASSPHRASE") {
+        check_new_passphrase(&Zeroizing::new(p))?;
     }
 
     // Run the ceremony: publish the request, show the fingerprint, gather
@@ -1323,31 +1319,24 @@ impl Wallet {
                     self.mark_signable(Signable::Anchored)?;
                 }
             }
-            // A local chain the station has not seen at all. Appends always
-            // go above the local head, so starting a chain here never re-signs
-            // a position this home used.
+            // A local chain the station has not seen at all.
+            (Some(_), None) if !was_unknown => {}
+            (Some(_), None) if start_new_chain => self.mark_signable(Signable::Fresh)?,
+            (Some(_), None) if !nothing_to_deliver => bail!(
+                "this wallet home has an outbox chain the station has no record of; deliver its \
+                 pending records first (`rrn wallet submit` to the writer, or export and carry \
+                 them), then sync again"
+            ),
             (Some(_), None) => {
-                if start_new_chain {
-                    self.mark_signable(Signable::Fresh)?;
-                } else if was_unknown && !nothing_to_deliver {
-                    bail!(
-                        "this wallet home has an outbox chain the station has no record of; \
-                         deliver its pending records first (`rrn wallet submit` to the writer, \
-                         or export and carry them), then sync again"
-                    );
-                } else if was_unknown {
-                    blocked = Some(
-                        "the writer has no outbox record for this key, and this wallet home has \
-                         nothing left to deliver (every record it signed was abandoned or \
-                         refused). If nothing signed with this key elsewhere is still being \
-                         carried to the station on paper, radio or SMS, run `rrn wallet sync \
-                         --start-new-chain`; the chain continues above this home's last \
-                         position. On a read replica, reach the writer instead."
-                            .into(),
-                    );
-                }
-                // A home that never left `fresh` or `anchored` keeps its state:
-                // its records are its own, still waiting for delivery.
+                blocked = Some(
+                    "the writer has no outbox record for this key, and this wallet home has \
+                     nothing left to deliver (every record it signed was abandoned or refused). \
+                     If nothing signed with this key elsewhere is still being carried to the \
+                     station on paper, radio or SMS, run `rrn wallet sync --start-new-chain`; \
+                     the chain continues above this home's last position. On a read replica, \
+                     reach the writer instead."
+                        .into(),
+                );
             }
         }
 
@@ -2779,18 +2768,21 @@ fn read_passphrase(confirm: bool) -> Result<Zeroizing<String>> {
 /// than [`MIN_NEW_PASSPHRASE_CHARS`] or made only of whitespace.
 fn read_new_passphrase() -> Result<Zeroizing<String>> {
     let p = read_passphrase(true)?;
-    if p.trim().is_empty() || p.chars().count() < MIN_NEW_PASSPHRASE_CHARS {
-        bail!("choose a passphrase of at least {MIN_NEW_PASSPHRASE_CHARS} characters");
-    }
+    check_new_passphrase(&p)?;
     Ok(p)
 }
 
+fn check_new_passphrase(p: &str) -> Result<()> {
+    if p.trim().is_empty() || p.chars().count() < MIN_NEW_PASSPHRASE_CHARS {
+        bail!("choose a passphrase of at least {MIN_NEW_PASSPHRASE_CHARS} characters");
+    }
+    Ok(())
+}
+
 /// The instance binding of a wallet home: a hash over the home's canonical
-/// path and the identity (device, inode) of its `wallet.db`. A copy or a move
-/// changes the path; a restore changes it only if `wallet.db` gets a new
-/// inode. An in-place overwrite or snapshot revert keeps the inode, and a
-/// filesystem that reuses freed inode numbers can hand a re-created home the
-/// old one.
+/// path and the identity (device, inode) of its `wallet.db`. An in-place
+/// overwrite or snapshot revert keeps the inode, and a filesystem that reuses
+/// freed inode numbers can hand a re-created home the old one.
 fn instance_binding(home: &Path) -> Result<String> {
     let home = std::fs::canonicalize(home).context("resolve the wallet home")?;
     let path = home.as_os_str().as_encoded_bytes();
