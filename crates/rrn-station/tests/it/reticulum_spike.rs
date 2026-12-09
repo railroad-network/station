@@ -353,6 +353,9 @@ fn adapter_script() -> PathBuf {
 
 /// Writes a station `config.toml` that supervises `rnsd` against a **pre-written**
 /// Reticulum config dir and runs the DTN transport over the production adapter.
+/// The airtime budget is a wire-speed one: at the LoRa default (2.5 B/s) the
+/// bundle alone takes about four minutes to pace out, so the test would measure
+/// the pacer instead of the Reticulum round trip.
 fn write_station_config(data_dir: &Path, reticulum_dir: &Path) {
     let text = format!(
         "[network]\nlisten = \"127.0.0.1:0\"\n\n\
@@ -366,6 +369,8 @@ fn write_station_config(data_dir: &Path, reticulum_dir: &Path) {
          adapter_script = \"{adapter}\"\n\
          adapter_python = \"{python}\"\n\
          frame_bytes = 400\n\
+         raw_bytes_per_sec = 4000.0\n\
+         duty_cycle_percent = 100.0\n\
          push_rescan_secs = 15\n",
         rnsd = rnsd_bin(),
         cfg = reticulum_dir.display(),
@@ -404,25 +409,25 @@ async fn originate_receipt_round_trip_over_two_real_rnsd() {
     let ret_b = data_b.join("reticulum");
 
     // A serves a TCP link; B dials it. Distinct shared-instance ports (two nodes,
-    // one host).
+    // one host), and distinct from the other spike test's, which runs alongside.
     let link_port = free_port();
     write_spike_config(
         &ret_a,
-        "a",
+        "rt-a",
         &format!(
             "  [[Spike TCP Server]]\n    type = TCPServerInterface\n    \
              interface_enabled = True\n    listen_ip = 127.0.0.1\n    listen_port = {link_port}",
         ),
-        37428,
+        37432,
     );
     write_spike_config(
         &ret_b,
-        "b",
+        "rt-b",
         &format!(
             "  [[Spike TCP Client]]\n    type = TCPClientInterface\n    \
              interface_enabled = True\n    target_host = 127.0.0.1\n    target_port = {link_port}",
         ),
-        37430,
+        37434,
     );
 
     // Compute B's adapter destination offline against the identity file B's adapter
