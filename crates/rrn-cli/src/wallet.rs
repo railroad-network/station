@@ -1228,7 +1228,7 @@ impl Wallet {
         let nothing_to_deliver = OutboxStore::new(&self.db)
             .pending(&author, Some(1))?
             .is_empty();
-        if start_new_chain && was_unknown && !nothing_to_deliver {
+        if start_new_chain && was_unknown && seen_position.is_none() && !nothing_to_deliver {
             bail!(
                 "this wallet home still has records to deliver; deliver them (`rrn wallet \
                  submit` to the writer, or export and carry them) or abandon the ones that can \
