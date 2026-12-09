@@ -189,9 +189,9 @@ pub enum Enqueued {
     /// The frame was queued and nothing was dropped.
     Accepted,
     /// The frame was queued after dropping the oldest frame of its bulk or
-    /// control queue to make room —
-    /// its destination and bytes, so a caller tracking in-flight frames can forget
-    /// the one that was evicted (else it leaks a phantom "still queued" entry).
+    /// control queue to make room — its destination and bytes, so a caller
+    /// tracking in-flight frames can forget the one that was evicted (else it
+    /// leaks a phantom "still queued" entry).
     AcceptedDroppedOldest {
         /// The evicted frame's destination.
         to: Endpoint,
