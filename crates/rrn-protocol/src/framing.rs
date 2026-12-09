@@ -321,6 +321,11 @@ pub struct ReassemblerConfig {
     /// attacker cannot keep a partial alive indefinitely by dribbling chunks.
     /// Defaults to 7 days — a courier may take a long time to carry every chunk.
     pub ttl_secs: i64,
+    /// How long a completed payload's id is remembered, so a duplicate chunk is
+    /// ignored rather than rebuilt. `None` keeps the last 1024 completed ids with
+    /// no time limit. After the limit a re-sent payload is rebuilt and delivered
+    /// again, which is how a sender re-obtains a reply that was lost.
+    pub completed_ttl_secs: Option<i64>,
 }
 
 impl Default for ReassemblerConfig {
@@ -329,6 +334,7 @@ impl Default for ReassemblerConfig {
             max_payload_bytes: crate::bundle::MAX_BUNDLE_BYTES,
             max_inflight_payloads: 64,
             ttl_secs: 7 * 24 * 60 * 60,
+            completed_ttl_secs: None,
         }
     }
 }
@@ -398,6 +404,8 @@ impl Reassembler {
             return Err(FramingError::ChunkCrc);
         }
         // A late duplicate of a payload already delivered: ignore, do not rebuild.
+        self.recent_completed
+            .forget_older_than(self.config.completed_ttl_secs, now);
         if self.recent_completed.contains(&header.payload_id) {
             return Ok(None);
         }
@@ -508,7 +516,7 @@ impl Reassembler {
             return Err(FramingError::PayloadHashMismatch);
         }
         self.partials.remove(&header.payload_id);
-        self.recent_completed.insert(header.payload_id);
+        self.recent_completed.insert(header.payload_id, now);
         Ok(Some(assembled))
     }
 
@@ -568,7 +576,7 @@ impl Reassembler {
 /// evicted first once full — a fixed-memory guard against late-duplicate rebuilds.
 struct RecentCompleted {
     cap: usize,
-    order: std::collections::VecDeque<[u8; 32]>,
+    order: std::collections::VecDeque<([u8; 32], i64)>,
     set: std::collections::HashSet<[u8; 32]>,
 }
 
@@ -585,14 +593,25 @@ impl RecentCompleted {
         self.set.contains(id)
     }
 
-    fn insert(&mut self, id: [u8; 32]) {
+    fn insert(&mut self, id: [u8; 32], now: i64) {
         if self.set.insert(id) {
-            self.order.push_back(id);
+            self.order.push_back((id, now));
             if self.order.len() > self.cap {
-                if let Some(evicted) = self.order.pop_front() {
+                if let Some((evicted, _)) = self.order.pop_front() {
                     self.set.remove(&evicted);
                 }
             }
+        }
+    }
+
+    fn forget_older_than(&mut self, ttl_secs: Option<i64>, now: i64) {
+        let Some(ttl_secs) = ttl_secs else { return };
+        while let Some(&(id, at)) = self.order.front() {
+            if now.saturating_sub(at) <= ttl_secs {
+                break;
+            }
+            self.order.pop_front();
+            self.set.remove(&id);
         }
     }
 }
@@ -758,6 +777,29 @@ mod tests {
         r.accept(&frames[0], 0).unwrap();
         assert_eq!(r.accept(&frames[2], 0).unwrap(), Some(payload));
         assert_eq!(r.missing(&id), None);
+    }
+
+    #[test]
+    fn a_payload_re_sent_after_the_completed_ttl_is_delivered_again() {
+        let payload: Vec<u8> = (0..12).collect();
+        let frames = chunk(&payload, HEADER_LEN + 4).unwrap();
+        let cfg = ReassemblerConfig {
+            completed_ttl_secs: Some(100),
+            ..ReassemblerConfig::default()
+        };
+        let mut r = Reassembler::new(cfg);
+        let deliver = |r: &mut Reassembler, now| {
+            frames
+                .iter()
+                .filter_map(|f| r.accept(f, now).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(deliver(&mut r, 1_000), vec![payload.clone()]);
+        assert!(
+            deliver(&mut r, 1_100).is_empty(),
+            "a duplicate within the TTL"
+        );
+        assert_eq!(deliver(&mut r, 1_101), vec![payload]);
     }
 
     #[test]

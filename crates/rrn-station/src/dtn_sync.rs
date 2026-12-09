@@ -210,7 +210,9 @@ pub const MAX_OUTBOUND_CACHED: usize = 256;
 /// The most outbound payloads cached for retransmit to one peer.
 pub const MAX_OUTBOUND_PER_PEER: usize = 16;
 /// How long a reply sent with [`DtnSyncer::send_reply`] stays cached after the
-/// peer was last heard from about it.
+/// peer was last heard from about it. The live carrier also forgets a completed
+/// payload after this long, so a peer that re-sends it gets it delivered again
+/// and receives a fresh reply.
 pub const REPLY_CACHE_TTL_SECS: i64 = 3_600;
 /// The most times a cached reply's first chunk is re-sent unprompted.
 pub const MAX_REPLY_POKES: u32 = 8;
@@ -250,6 +252,7 @@ impl Default for SyncConfig {
             reassembler: ReassemblerConfig {
                 ttl_secs: LIVE_PARTIAL_TTL_SECS,
                 max_inflight_payloads: LIVE_MAX_INFLIGHT,
+                completed_ttl_secs: Some(REPLY_CACHE_TTL_SECS),
                 ..ReassemblerConfig::default()
             },
             queue_caps: QueueCaps::default(),
@@ -1376,6 +1379,87 @@ mod tests {
             }
         }
         None
+    }
+
+    /// The station's transmissions are lost from just before it completes an
+    /// honest peer's bundle until `outage_ends`. The peer re-sends hourly until
+    /// it holds a receipt, and the station replies to every completion. Returns
+    /// when the receipt arrives.
+    fn receipt_after_station_outage(outage_ends: i64) -> Option<i64> {
+        struct Gate {
+            inner: LoopbackTransport,
+            down: std::sync::atomic::AtomicBool,
+        }
+        impl FrameTransport for Gate {
+            fn profile(&self) -> TransportProfile {
+                self.inner.profile()
+            }
+            fn send(&self, to: &Endpoint, frame: Vec<u8>) -> Result<(), TransportError> {
+                if self.down.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(());
+                }
+                self.inner.send(to, frame)
+            }
+            fn poll_recv(&self) -> Result<Vec<(Endpoint, Vec<u8>)>, TransportError> {
+                self.inner.poll_recv()
+            }
+        }
+        let lora = LoraSection::default();
+        let net = LoopbackNet::new(lora.frame_bytes);
+        let gate = Gate {
+            inner: net.endpoint("station"),
+            down: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut station = DtnSyncer::new(gate, lora.budget(), SyncConfig::default(), 0);
+        let mut honest = DtnSyncer::new(
+            net.endpoint("honest"),
+            lora.budget(),
+            SyncConfig::default(),
+            0,
+        );
+        let to_station = Endpoint::new("station");
+        let bundle = vec![0x42; 1_200];
+        let receipt = vec![0x52; 200];
+        assert!(honest.send(
+            &to_station,
+            PayloadKind::Bundle,
+            &bundle,
+            Priority::Governance,
+            0
+        ));
+        for now in 1..=24 * 3_600 {
+            station.transport().down.store(
+                (370..outage_ends).contains(&now),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            if now % 3_600 == 0 {
+                honest.send(
+                    &to_station,
+                    PayloadKind::Bundle,
+                    &bundle,
+                    Priority::Governance,
+                    now,
+                );
+            }
+            for c in station.tick(now).unwrap() {
+                station.send_reply(&c.source, PayloadKind::Receipt, &receipt, now);
+            }
+            if honest.tick(now).unwrap().iter().any(|c| c.bytes == receipt) {
+                return Some(now);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_receipt_lost_to_an_outage_is_re_obtained_by_re_sending() {
+        for outage_ends in [3_670, 7_570, 6 * 3_600] {
+            let got = receipt_after_station_outage(outage_ends);
+            assert!(
+                got.is_some_and(|at| at <= outage_ends + REPLY_CACHE_TTL_SECS + 600),
+                "outage until {outage_ends}s: receipt at {got:?}"
+            );
+        }
     }
 
     #[test]
