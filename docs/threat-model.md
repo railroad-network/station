@@ -1680,10 +1680,13 @@ reorder, and duplication.
   late duplicate of a delivered payload a no-op. Per-frame work is O(chunk) — a
   CRC and a slot write. *Residual:* insert-time eviction is oldest-first, so a
   carrier that floods 64 cheap forged ids (32 on the live radio path) can evict
-  honest in-flight partials
-  (which are then the oldest); this is inherent to a dumb carrier that can already
-  drop frames at will — the retransmit driver simply re-requests, and no
-  *admitted* state is affected.
+  honest in-flight partials (which are then the oldest); this is inherent to a
+  dumb carrier that can already drop frames at will, and no *admitted* state is
+  affected. Under a sustained flood the retransmit driver cannot rescue the
+  evicted partial: on the live radio path, one forged partial every 6 to 10 s
+  from one identity kept an honest 1200 B bundle from completing for 12 h in
+  simulation (it completed at 513 s with a 64-partial cap; the base, with 64,
+  completed it at 1194 s at one every 10 s and never at one every 5 s).
 - *Tampering — the chunk-conflict tripwire.* Two *different* payloads arriving for
   one already-filled `(payload_id, chunk_index)` slot is refused (`ChunkConflict`)
   and the first kept — a carrier cannot overwrite a delivered chunk with different
@@ -4471,15 +4474,15 @@ correctness of identity→destination routing.
   outside the budget. The adapter bounds it at one request per unknown sender per
   10 minutes and six a minute across all senders, so forged messages cannot set
   its rate; they can spend the shared six, so an honest new sender may wait
-  minutes for its path, or hours under a heavy flood (a median of about 1.5 h at
-  ten forged senders a second, in simulation). An honest payload whose partial hit the request cap resumes
-  only on its sender's next full re-send. A frame to a malformed destination (a
+  minutes for its path, or hours under a heavy flood. An honest payload whose
+  partial hit the request cap resumes only on its sender's next full re-send. A frame to a malformed destination (a
   binding's destination is not yet format-checked) is dropped by the adapter
   without a notice, so its airtime is not refunded. Control-lane fairness is per
   destination, so a sender with many identities gets one turn per identity; when
   such a flood fills a queue, the newest frames are dropped, which can include an
   honest peer's (a request is re-sent later and does not count toward the eight;
-  a receipt is re-obtained by re-sending the bundle). Cache eviction ignores priority: when a
+  a receipt is re-obtained by re-sending the bundle once the flood ends). Cache
+  eviction ignores priority: when a
   cap is full and no reply is cached, the entry with the oldest activity goes,
   whatever its class, so later bulk pushes can evict an economic push's retransmit
   cache. The push is re-sent from the durable push table on the next hourly
@@ -5178,7 +5181,8 @@ above; this is the index. Anticipated mitigations from the design overview
 - **Courier suppression / forgery** → per-device outbox chains (gaps are
   visible), station-signed delivery receipts, idempotent ingest (ADR-0020).
 - **Carrier compromise (sidecar, SMS, radio, paper)** → dumb-carrier posture
-  (ADR-0013): no key, no plaintext of consequence, no authority; bounded
+  (ADR-0013): no key (for the sidecar, only when it runs as another OS user),
+  no plaintext of consequence, no authority; bounded
   reassembly; the airtime budget sends money first; a lost carrier is a
   connectivity event.
 - **Governance capture in a crisis** → ADR-0023/0027: supermajority
