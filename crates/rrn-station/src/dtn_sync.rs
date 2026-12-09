@@ -32,7 +32,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rrn_protocol::airtime::{AirtimeBudget, Enqueued, PacedSender, Priority, QueueCaps};
+use rrn_protocol::airtime::{
+    AirtimeBudget, ControlClass, Enqueued, PacedSender, Priority, QueueCaps,
+};
 use rrn_protocol::framing::{self, Reassembler, ReassemblerConfig};
 use rrn_protocol::transport::{Endpoint, FrameTransport, TransportError};
 
@@ -100,6 +102,13 @@ enum ControlKey {
 }
 
 impl ControlFrame {
+    fn class(&self) -> ControlClass {
+        match self {
+            ControlFrame::RequestMissing { .. } => ControlClass::Transfer,
+            ControlFrame::Ack { .. } => ControlClass::Ack,
+        }
+    }
+
     fn key(&self) -> ControlKey {
         match self {
             ControlFrame::RequestMissing { payload_id, .. } => {
@@ -347,8 +356,17 @@ impl<T: FrameTransport> DtnSyncer<T> {
     fn enqueue_frame(&mut self, lane: Lane, to: &Endpoint, frame: Vec<u8>) -> bool {
         let outcome = match lane {
             Lane::Paced(priority) => self.sender.enqueue(priority, to.clone(), frame).ok(),
-            Lane::Control => self.sender.enqueue_control(to.clone(), frame).ok(),
+            Lane::Control => self
+                .sender
+                .enqueue_control(ControlClass::Transfer, to.clone(), frame)
+                .ok(),
         };
+        self.settle_enqueue(outcome)
+    }
+
+    /// Forgets the frame a full queue evicted to make room; returns whether the
+    /// new frame was queued.
+    fn settle_enqueue(&mut self, outcome: Option<Enqueued>) -> bool {
         match outcome {
             Some(Enqueued::AcceptedDroppedOldest { to, bytes }) => {
                 self.forget_unsent(&to, &bytes, false);
@@ -386,9 +404,14 @@ impl<T: FrameTransport> DtnSyncer<T> {
     /// Queues `ctrl` for `to` unless the same request or ack is already queued.
     fn enqueue_control_frame(&mut self, to: &Endpoint, ctrl: ControlFrame) {
         let key = (to.clone(), ctrl.key());
-        if !self.pending_control.contains(&key)
-            && self.enqueue_frame(Lane::Control, to, ctrl.encode())
-        {
+        if self.pending_control.contains(&key) {
+            return;
+        }
+        let outcome = self
+            .sender
+            .enqueue_control(ctrl.class(), to.clone(), ctrl.encode())
+            .ok();
+        if self.settle_enqueue(outcome) {
             self.pending_control.insert(key);
         }
     }
@@ -1280,9 +1303,13 @@ mod tests {
     }
 
     /// Requests an honest peer's stalled 3-chunk partial earns while `flood`
-    /// feeds the station one frame per second for 2 h, then in the 2 h after.
-    fn requests_to_an_honest_partial(flood: impl Fn(i64) -> Option<Vec<u8>>) -> (usize, usize) {
-        let (mut station, net) = lora_station(SyncConfig::default());
+    /// runs against the station (given it and `evil`) every second for 2 h, then
+    /// in the 2 h after.
+    fn requests_to_an_honest_partial(
+        cfg: SyncConfig,
+        mut flood: impl FnMut(i64, &mut DtnSyncer<LoopbackTransport>, &LoopbackTransport),
+    ) -> (usize, usize) {
+        let (mut station, net) = lora_station(cfg);
         let evil = net.endpoint("evil");
         let honest = net.endpoint("honest");
         let to_station = Endpoint::new("station");
@@ -1291,9 +1318,7 @@ mod tests {
         honest.send(&to_station, chunks[0].clone()).unwrap();
         let mut during = 0;
         for now in 1..=7_200 {
-            if let Some(frame) = flood(now) {
-                evil.send(&to_station, frame).unwrap();
-            }
+            flood(now, &mut station, &evil);
             station.tick(now).unwrap();
             during += requests_received(&honest);
         }
@@ -1311,10 +1336,79 @@ mod tests {
             .swap_remove(0)
     }
 
+    /// When an honest peer holds the station's receipt for its 1 200-byte
+    /// bundle, while `evil` completes one forged one-chunk payload every
+    /// `flood_every` seconds. The peer re-sends hourly until it holds a receipt,
+    /// as the DTN loop's re-scan does, and the station replies to each completion.
+    fn receipt_under_completed_payload_flood(flood_every: i64) -> Option<i64> {
+        let (mut station, net) = lora_station(SyncConfig::default());
+        let lora = LoraSection::default();
+        let mut honest = DtnSyncer::new(
+            net.endpoint("honest"),
+            lora.budget(),
+            SyncConfig::default(),
+            0,
+        );
+        let evil = net.endpoint("evil");
+        let to_station = Endpoint::new("station");
+        let bundle = vec![0x42; 1_200];
+        let receipt = vec![0x52; 200];
+        assert!(honest.send(
+            &to_station,
+            PayloadKind::Bundle,
+            &bundle,
+            Priority::Governance,
+            0
+        ));
+        for now in 1..=3 * 3_600 {
+            if now % flood_every == 0 {
+                evil.send(&to_station, one_chunk_payload(1_000_000 + now))
+                    .unwrap();
+            }
+            let _ = evil.poll_recv();
+            if now % 3_600 == 0 {
+                honest.send(
+                    &to_station,
+                    PayloadKind::Bundle,
+                    &bundle,
+                    Priority::Governance,
+                    now,
+                );
+            }
+            for c in station.tick(now).unwrap() {
+                if c.source == Endpoint::new("honest") && c.bytes == bundle {
+                    station.send_reply(&c.source, PayloadKind::Receipt, &receipt, now);
+                }
+            }
+            if honest.tick(now).unwrap().iter().any(|c| c.bytes == receipt) {
+                return Some(now);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_completed_payload_flood_does_not_starve_a_reply_receipt() {
+        let quiet = receipt_under_completed_payload_flood(i64::MAX).expect("unflooded receipt");
+        let lora = LoraSection::default();
+        let one_frame_secs =
+            (lora.frame_bytes as f64 / lora.budget().sustained_bytes_per_sec).ceil();
+        for flood_every in [1, 5] {
+            let flooded = receipt_under_completed_payload_flood(flood_every);
+            assert!(
+                flooded.is_some_and(|at| at <= quiet + one_frame_secs as i64),
+                "one forged payload every {flood_every}s: receipt at {flooded:?}, unflooded {quiet}s"
+            );
+        }
+    }
+
     #[test]
     fn a_duplicate_chunk_flood_does_not_crowd_out_requests() {
-        let (quiet, _) = requests_to_an_honest_partial(|_| None);
-        let (flooded, _) = requests_to_an_honest_partial(|_| Some(one_chunk_payload(0)));
+        let (quiet, _) = requests_to_an_honest_partial(SyncConfig::default(), |_, _, _| {});
+        let (flooded, _) = requests_to_an_honest_partial(SyncConfig::default(), |_, _, evil| {
+            evil.send(&Endpoint::new("station"), one_chunk_payload(0))
+                .unwrap();
+        });
         assert_eq!(
             flooded, quiet,
             "re-acks of one completed payload queue once, not once per duplicate"
@@ -1322,8 +1416,31 @@ mod tests {
     }
 
     #[test]
+    fn a_completed_payload_flood_does_not_cost_a_partial_its_requests() {
+        let (quiet, _) = requests_to_an_honest_partial(SyncConfig::default(), |_, _, _| {});
+        let (flooded, _) = requests_to_an_honest_partial(SyncConfig::default(), |now, _, evil| {
+            evil.send(&Endpoint::new("station"), one_chunk_payload(now))
+                .unwrap();
+        });
+        assert_eq!(
+            flooded, quiet,
+            "acks queue behind requests, never in place of them"
+        );
+    }
+
+    #[test]
     fn requests_dropped_unsent_do_not_count_toward_the_cap() {
-        let (_, after) = requests_to_an_honest_partial(|now| Some(one_chunk_payload(now)));
+        let cfg = SyncConfig {
+            queue_caps: QueueCaps {
+                control: 4,
+                ..QueueCaps::default()
+            },
+            ..SyncConfig::default()
+        };
+        let (_, after) = requests_to_an_honest_partial(cfg, |now, station, _| {
+            let reply = now.to_be_bytes().repeat(250);
+            station.send_reply(&Endpoint::new("evil"), PayloadKind::Receipt, &reply, now);
+        });
         assert!(
             after > 0,
             "requests the control queue dropped unsent still spent the payload's cap"
