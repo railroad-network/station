@@ -595,10 +595,11 @@ impl Reassembler {
         if let Some(victim) = self
             .partials
             .iter()
-            .min_by_key(|(_, p)| {
+            .min_by_key(|&(id, p)| {
                 (
                     std::cmp::Reverse(held[p.source.as_slice()]),
                     p.first_seen_at,
+                    *id,
                 )
             })
             .map(|(id, _)| *id)
@@ -931,15 +932,17 @@ mod tests {
     fn a_tie_between_sources_evicts_the_oldest_among_them() {
         let arrivals = [
             (Some("z"), 0),
-            (Some("x"), 1),
-            (Some("x"), 2),
-            (Some("y"), 3),
-            (Some("y"), 4),
-            (Some("w"), 5),
+            (Some("b"), 1),
+            (Some("a"), 2),
+            (Some("c"), 3),
+            (Some("a"), 4),
+            (Some("b"), 5),
+            (Some("c"), 6),
+            (Some("w"), 7),
         ];
         assert_eq!(
-            held_after(5, &arrivals),
-            [true, false, true, true, true, true]
+            held_after(7, &arrivals),
+            [true, false, true, true, true, true, true, true]
         );
     }
 
