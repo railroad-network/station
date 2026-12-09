@@ -324,7 +324,7 @@ pub struct ReassemblerConfig {
     /// How long a completed payload's id is remembered, so a duplicate chunk is
     /// ignored rather than rebuilt. `None` keeps the last 1024 completed ids with
     /// no time limit. After the limit a re-sent payload is rebuilt and delivered
-    /// again, which is how a sender re-obtains a reply that was lost.
+    /// again.
     pub completed_ttl_secs: Option<i64>,
 }
 
@@ -403,9 +403,9 @@ impl Reassembler {
         if frame_crc(&frame[OFF_MAGIC..OFF_CRC], body) != header.frame_crc32 {
             return Err(FramingError::ChunkCrc);
         }
-        // A late duplicate of a payload already delivered: ignore, do not rebuild.
         self.recent_completed
             .forget_older_than(self.config.completed_ttl_secs, now);
+        // A late duplicate of a payload already delivered: ignore, do not rebuild.
         if self.recent_completed.contains(&header.payload_id) {
             return Ok(None);
         }

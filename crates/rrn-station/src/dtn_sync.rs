@@ -211,8 +211,7 @@ pub const MAX_OUTBOUND_CACHED: usize = 256;
 pub const MAX_OUTBOUND_PER_PEER: usize = 16;
 /// How long a reply sent with [`DtnSyncer::send_reply`] stays cached after the
 /// peer was last heard from about it. The live carrier also forgets a completed
-/// payload after this long, so a peer that re-sends it gets it delivered again
-/// and receives a fresh reply.
+/// payload after this long.
 pub const REPLY_CACHE_TTL_SECS: i64 = 3_600;
 /// The most times a cached reply's first chunk is re-sent unprompted.
 pub const MAX_REPLY_POKES: u32 = 8;
@@ -1334,10 +1333,6 @@ mod tests {
             .swap_remove(0)
     }
 
-    /// When an honest peer's 1 200-byte bundle is acked and when it holds the
-    /// station's receipt, while `evil` sends the station `flood(now)` each second.
-    /// The peer re-sends hourly, as the DTN loop's re-scan does, and the station
-    /// replies to every completed bundle.
     fn honest_ack_and_receipt_under(
         flood: impl Fn(i64) -> Option<Vec<u8>>,
     ) -> (Option<i64>, Option<i64>) {
@@ -1396,8 +1391,6 @@ mod tests {
         (acked, got)
     }
 
-    /// One frame carrying a whole bundle-tagged payload, which the station
-    /// completes and replies to.
     fn one_chunk_bundle(n: i64) -> Vec<u8> {
         let mut tagged = vec![PayloadKind::Bundle.tag()];
         tagged.extend_from_slice(&n.to_be_bytes().repeat(8));
@@ -1406,11 +1399,8 @@ mod tests {
             .swap_remove(0)
     }
 
-    /// The station's transmissions are lost from just before it completes an
-    /// honest peer's bundle until `outage_ends`. The peer re-sends hourly until
-    /// it holds a receipt, and the station replies to every completion. Returns
-    /// when the receipt arrives.
     fn receipt_after_station_outage(outage_ends: i64) -> Option<i64> {
+        let just_before_the_station_completes_the_bundle = 370;
         struct Gate {
             inner: LoopbackTransport,
             down: std::sync::atomic::AtomicBool,
@@ -1454,7 +1444,7 @@ mod tests {
         ));
         for now in 1..=24 * 3_600 {
             station.transport().down.store(
-                (370..outage_ends).contains(&now),
+                (just_before_the_station_completes_the_bundle..outage_ends).contains(&now),
                 std::sync::atomic::Ordering::Relaxed,
             );
             if now % 3_600 == 0 {

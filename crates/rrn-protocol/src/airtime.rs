@@ -228,7 +228,6 @@ struct Frame {
     bytes: Vec<u8>,
 }
 
-/// One control class: a FIFO per destination, served round-robin.
 #[derive(Default)]
 struct PeerRoundRobin {
     peers: VecDeque<(Endpoint, VecDeque<Vec<u8>>)>,
@@ -267,17 +266,16 @@ impl PeerRoundRobin {
         evicted
     }
 
-    /// Drops the oldest frame of the destination with the most queued, preferring
-    /// the one served last on a tie; at the front destination that is the frame
-    /// behind the head.
     fn evict(&mut self) -> Option<Frame> {
+        // `max_by_key` returns the last of equal maxima: the destination served last.
         let (i, _) = self
             .peers
             .iter()
             .enumerate()
             .max_by_key(|(_, (_, q))| q.len())?;
+        let oldest_not_at_head = if i == 0 { 1 } else { 0 };
         let (to, q) = &mut self.peers[i];
-        let bytes = q.remove(usize::from(i == 0))?;
+        let bytes = q.remove(oldest_not_at_head)?;
         let to = to.clone();
         if q.is_empty() {
             self.peers.remove(i);
@@ -982,9 +980,6 @@ mod tests {
         }
     }
 
-    /// Runs `flood` against a pacer on the LoRa budget for 12 h while `honest`
-    /// queues a frame of `class` every 600 s; returns how many of the honest
-    /// frames left and how many were evicted.
     fn honest_frames_under(
         flood: impl Fn(i64) -> Option<(ControlClass, Vec<u8>)>,
         class: ControlClass,
