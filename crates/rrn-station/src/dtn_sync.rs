@@ -1338,9 +1338,9 @@ mod tests {
 
     /// When an honest peer holds the station's receipt for its 1 200-byte
     /// bundle, while `evil` completes one forged one-chunk payload every
-    /// `flood_every` seconds. The peer re-sends hourly until it holds a receipt,
+    /// `flood_every` seconds (never for `None`). The peer re-sends hourly until it holds a receipt,
     /// as the DTN loop's re-scan does, and the station replies to each completion.
-    fn receipt_under_completed_payload_flood(flood_every: i64) -> Option<i64> {
+    fn receipt_under_completed_payload_flood(flood_every: Option<i64>) -> Option<i64> {
         let (mut station, net) = lora_station(SyncConfig::default());
         let lora = LoraSection::default();
         let mut honest = DtnSyncer::new(
@@ -1361,7 +1361,7 @@ mod tests {
             0
         ));
         for now in 1..=3 * 3_600 {
-            if now % flood_every == 0 {
+            if flood_every.is_some_and(|every| now % every == 0) {
                 evil.send(&to_station, one_chunk_payload(1_000_000 + now))
                     .unwrap();
             }
@@ -1389,12 +1389,12 @@ mod tests {
 
     #[test]
     fn a_completed_payload_flood_does_not_starve_a_reply_receipt() {
-        let quiet = receipt_under_completed_payload_flood(i64::MAX).expect("unflooded receipt");
+        let quiet = receipt_under_completed_payload_flood(None).expect("unflooded receipt");
         let lora = LoraSection::default();
         let one_frame_secs =
             (lora.frame_bytes as f64 / lora.budget().sustained_bytes_per_sec).ceil();
         for flood_every in [1, 5] {
-            let flooded = receipt_under_completed_payload_flood(flood_every);
+            let flooded = receipt_under_completed_payload_flood(Some(flood_every));
             assert!(
                 flooded.is_some_and(|at| at <= quiet + one_frame_secs as i64),
                 "one forged payload every {flood_every}s: receipt at {flooded:?}, unflooded {quiet}s"
