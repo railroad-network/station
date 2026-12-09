@@ -96,8 +96,6 @@ def main():
 
     def on_delivery(message):
         src = message.source_hash.hex() if message.source_hash else ""
-        # The source endpoint is what the station correlates receipts and control
-        # frames by, so it must be one LXMF authenticated.
         if message.signature_validated is not True:
             reason = message.unverified_reason
             sys.stderr.write(
@@ -142,9 +140,6 @@ def main():
         except ValueError:
             dest_hash = None
         if dest_hash is None or len(dest_hash) != DEST_HASH_BYTES:
-            # No drop notice: it echoes the destination, and the station's reader
-            # stops on an over-long message. A member's self-signed binding chooses
-            # this string, so only a well-formed destination is echoed back.
             sys.stderr.write("bad destination: %r; frame dropped\n" % dest_hex[:80])
             continue
         if not RNS.Transport.has_path(dest_hash):

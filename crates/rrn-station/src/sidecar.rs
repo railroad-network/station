@@ -328,15 +328,10 @@ pub async fn supervise(
     tracing::info!("Reticulum sidecar supervisor stopped");
 }
 
-/// The only environment variables `rnsd`, its version probe and the LXMF adapter
-/// inherit. Those children run third-party code that parses radio input, so
-/// nothing else of the station's environment, `RRN_PASSPHRASE` above all, may
-/// reach them.
 pub(crate) const CHILD_ENV_ALLOWLIST: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
 ];
 
-/// Keeps only the [`CHILD_ENV_ALLOWLIST`] variables of `source`.
 pub(crate) fn child_env(
     source: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
@@ -1036,12 +1031,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rnsd_child_does_not_inherit_the_wallet_passphrase() {
-        // nextest runs each test in its own process, so this never leaks into another test.
         std::env::set_var("RRN_PASSPHRASE", "sentinel-rnsd");
         let dir = tempfile::tempdir().unwrap();
-        // The version probe records its environment beside the script and the
-        // daemon in its config dir (`$2`), renamed into place so the poll below
-        // never reads a half-written file.
         let rnsd = write_script(
             dir.path(),
             "rnsd",

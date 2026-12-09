@@ -27,7 +27,6 @@ use rrn_protocol::transport::{Endpoint, FrameTransport, TransportError, Transpor
 
 use crate::sidecar::child_env;
 
-/// A shared queue a background reader thread fills and a poll drains.
 type Inbox = Arc<Mutex<VecDeque<(Endpoint, Vec<u8>)>>>;
 
 /// The length-prefixed binary framing the station and the Python adapter speak
@@ -101,12 +100,9 @@ pub mod codec {
     }
 }
 
-/// What one adapter → station message carries.
 #[derive(Debug, PartialEq, Eq)]
 enum Inbound {
-    /// A frame delivered from this source.
     Frame(Endpoint, Vec<u8>),
-    /// A frame to this destination the adapter dropped before transmission.
     Dropped(Endpoint, Vec<u8>),
 }
 
@@ -363,11 +359,8 @@ mod tests {
     #[test]
     fn adapter_child_does_not_inherit_the_wallet_passphrase() {
         use std::os::unix::fs::PermissionsExt;
-        // nextest runs each test in its own process, so this never leaks into another test.
         std::env::set_var("RRN_PASSPHRASE", "sentinel-adapter");
         let dir = tempfile::tempdir().unwrap();
-        // `$1` is the script, `$2` `--config`, `$3` the config dir. The env file is
-        // renamed into place so the poll below never reads a half-written file.
         let python = dir.path().join("python");
         std::fs::write(
             &python,

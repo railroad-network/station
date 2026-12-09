@@ -218,7 +218,6 @@ pub struct PacedSender {
     caps: QueueCaps,
     /// Available tokens, in bytes. A frame of N bytes costs N tokens.
     tokens: f64,
-    /// What the control lane may spend while paced traffic waits, in bytes.
     credit: f64,
     /// The `now` of the last refill.
     last_refill: i64,
@@ -348,8 +347,6 @@ impl PacedSender {
                         break;
                     }
                     self.tokens -= len;
-                    // Borrowing capacity the paced queues left idle costs no credit
-                    // beyond what is there.
                     self.credit -= len.min(self.credit);
                     let frame = self.control.pop_front().expect("front present");
                     send(frame.to, frame.bytes);
@@ -379,9 +376,6 @@ impl PacedSender {
         sent
     }
 
-    /// Tops the bucket and the control credit up by the time elapsed since the
-    /// last refill, each capped at `burst_bytes`. Time going backwards (a clock
-    /// adjustment) adds nothing.
     fn refill(&mut self, now: i64) {
         let dt = now.saturating_sub(self.last_refill).max(0) as f64;
         self.last_refill = now;
@@ -704,11 +698,8 @@ mod tests {
         for now in 1..=30 {
             s.pump(now, |_, b| sent += b.len());
         }
-        // The full rate, far past the 20 % share: the burst, then 10 B/s.
         assert_eq!(sent, 100 + 29 * 10);
 
-        // Borrowing banked no credit, so a paced frame arriving now goes ahead of
-        // the still-queued control frames.
         s.enqueue(Priority::Economic, ep("p"), vec![b'E'; 10])
             .unwrap();
         let mut order = Vec::new();
@@ -732,7 +723,6 @@ mod tests {
         s.refund(60, false);
         assert_eq!(s.pump(0, |_, _| {}), 1, "the refund paid for it");
 
-        // An oversized refund tops the bucket up to the burst and no further.
         s.refund(1_000, false);
         s.enqueue(Priority::Economic, ep("p"), vec![0u8; 100])
             .unwrap();
@@ -742,8 +732,6 @@ mod tests {
         s.refund(100, false);
         assert_eq!(s.pump(0, |_, _| {}), 1);
 
-        // A control refund restores the credit too: the refunded control head
-        // goes ahead of waiting paced traffic again.
         s.enqueue_control(ep("p"), vec![b'C'; 100]).unwrap();
         s.refund(100, false);
         assert_eq!(s.pump(0, |_, _| {}), 1, "paced idle: control borrows");

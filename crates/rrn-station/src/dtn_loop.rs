@@ -153,9 +153,6 @@ impl<T: FrameTransport> DtnLoop<T> {
                 for c in completed {
                     match c.kind {
                         PayloadKind::Bundle => {
-                            // Ingest on the single-writer core and reply with the
-                            // signed receipt on the control lane: a lost receipt is
-                            // re-obtained by re-presenting the bundle (ADR-0020 §3).
                             if let Some(receipt) = core.ingest_bundle_bytes(c.bytes).await {
                                 self.syncer.send_reply(
                                     &c.source,
