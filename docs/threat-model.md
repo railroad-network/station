@@ -4258,7 +4258,10 @@ now runs a second, unaudited runtime and process.
   into the station": the two processes are a crash/memory-containment boundary, not
   a privilege one — run as the same OS user they share a filesystem, so an attacker
   who owns `rnsd` can read/write whatever that user can (the wallet file is
-  passphrase-encrypted at rest, but local metadata is not). The operator mitigation
+  passphrase-encrypted at rest, but local metadata is not). `rnsd`, its version
+  probe and the LXMF adapter are spawned with a cleared environment plus a fixed
+  allowlist (`PATH`, `HOME`, `USER`, `LOGNAME`, locale, `TZ`, `TMPDIR`), so the
+  wallet passphrase in `RRN_PASSPHRASE` never reaches them. The operator mitigation
   is to run the sidecar under a separate, least-privileged service account; a
   station that enables the carrier on shared hardware should.
 
@@ -4309,8 +4312,10 @@ now runs a second, unaudited runtime and process.
   up (the generated Reticulum config carries only a *commented* example plus a
   pointer to the bring-up runbook and its regional compliance table). App-layer
   integrity and confidentiality are unchanged by the carrier being a radio: bundles
-  are signed per-entry and sealed at the app layer (ADR-0002/0008/0020), so RF
-  interception yields only ciphertext + metadata, exactly the sidecar residual above.
+  are signed per-entry at the app layer (ADR-0002/0020), so RF interception yields
+  metadata and the carried records, which are signed but not encrypted at the
+  application layer (bundles and receipts are cleartext); the outer Reticulum link
+  encryption is a bonus layer only.
 - *Residual risk:* **spectrum compliance is the operator's responsibility per
   geography** and cannot be enforced in code — the runbook carries the regional
   table and citations, and ADR-0017 flagged this as the long pole. RF metadata
@@ -4353,8 +4358,9 @@ correctness of identity→destination routing.
   forges a `rrn.net.binding` to redirect a victim's traffic to a destination it
   controls.
 - *Mitigation:* control frames move only *unsigned carriage metadata* — a forged
-  request-missing at worst causes a redundant resend (deduped, and paced as
-  economic overhead). A forged `ack` makes the sender drop its retransmit cache;
+  request-missing at worst causes a redundant resend (deduped, and paced on a
+  control lane capped at 20 % of airtime while other traffic waits, backed off and
+  capped at eight requests per stalled payload). A forged `ack` makes the sender drop its retransmit cache;
   the residual is that a carrier-level forger can **deny delivery** of that one
   payload (a subsequent request goes unanswered) until app-level tracking
   re-bundles it — a connectivity event, not a forgery. Neither control frame can
@@ -4373,6 +4379,10 @@ correctness of identity→destination routing.
   handles — never a window, deadline, or eligibility input — so it stays inside
   ADR-0022's trust model while still surviving a stale binding arriving late by
   courier after a fresh one.)
+- *Mitigation:* the LXMF adapter forwards only messages whose LXMF signature
+  validated, and drops the rest with a line on stderr. So the carrier
+  authenticates the source endpoint that receipts and control frames are
+  correlated by. It is still never an integrity boundary for records.
 
 #### Outbound origination and receipt correlation
 
@@ -4428,6 +4438,21 @@ correctness of identity→destination routing.
   estimate). Radio jamming is an availability residual with no transport-layer
   fix: the mitigation is the lower rung of the degradation ladder — **paper
   fallback** (paper), which no jammer reaches.
+- *Mitigation — forged partials and receipts cannot pin the airtime:* reply
+  receipts and `RRNC` control frames share a **control lane** beside the three
+  paced queues. While paced traffic waits, the lane may take at most 20 % of the
+  airtime (`CONTROL_SHARE_PERCENT`); it borrows idle capacity freely. A stalled
+  partial is re-requested with exponential backoff (at most every 30 minutes) and
+  at most eight times; live radio partials expire after 6 h (at most 32 tracked).
+  The outbound retransmit cache is capped (256 payloads in total, 16 per peer),
+  and a reply receipt is cached for 1 h with at most eight pokes. A frame the
+  adapter drops before transmission (an unknown destination identity) is reported
+  back and refunds its airtime.
+- *Residual:* LXMF stamps are off (`enforce_stamps=False`; ADR-0026 §7 is open),
+  so an identified sender still pays nothing per message. `RNS.Transport.request_path`
+  traffic, which the adapter sends for a message from an unrecalled identity, is
+  outside the budget. An honest payload whose partial hit the request cap resumes
+  only on its sender's next full re-send.
 
 #### Residual — starvation and metadata
 

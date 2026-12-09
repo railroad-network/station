@@ -311,6 +311,27 @@ carrier can drain cannot pile duplicate frames into the pacer; (b) the sender
 payload whose only/first chunk was lost — the receiver never saw it, so it cannot
 request it. `Ack` lets the sender free its retransmit cache promptly.
 
+Three bounds keep a forger from turning these frames into an airtime sink:
+
+- **Request backoff and cap.** The receiver re-asks for a partial's missing
+  chunks after `resend_interval_secs` (30 s), doubling the wait after each
+  request that brought no new chunk, up to 30 minutes
+  (`MAX_REQUEST_BACKOFF_SECS`). After eight requests with no progress
+  (`MAX_REQUESTS_PER_PAYLOAD`) it stops asking but keeps tracking the partial, so
+  a duplicate chunk cannot re-arm it; a new chunk resets the count.
+- **Live-partial lifetime.** A radio receiver keeps at most 32 partials
+  (`LIVE_MAX_INFLIGHT`) for at most 6 h (`LIVE_PARTIAL_TTL_SECS`). Courier and
+  paper reassembly keep the framing defaults (64 partials, 7 days).
+- **Outbound cache caps.** The sender caches at most 256 payloads in total and 16
+  per peer. Over a cap it evicts the oldest control-lane entry first, else the
+  oldest entry overall; an evicted station-originated push is re-sent from its
+  durable row on the next re-scan. Pokes back off like requests. A reply receipt
+  is cached for at most 1 h (`REPLY_CACHE_TTL_SECS`) and poked at most eight times
+  (`MAX_REPLY_POKES`).
+
+Receipts sent in reply to a bundle ride the control lane (§7.3); the `RRNC` byte
+format is unchanged.
+
 ### 7.3 Airtime pacing
 
 Outbound frames pass through a token-bucket **`PacedSender`** at the carrier's
@@ -320,6 +341,23 @@ sustained rate (`[lora] raw_bytes_per_sec × duty_cycle_percent`), drained in
 priority among its records, so a station assembles single-class bundles for a
 constrained carrier. Economic traffic is never dropped (backpressure is surfaced)
 and never starved; bulk yields (oldest-dropped, starvable) by design.
+
+A fourth queue, the **control lane**, carries `RequestMissing` and `Ack` frames and
+every receipt sent in reply to an inbound bundle. All four share the one token
+bucket, so the duty-cycle ceiling is unchanged. A control credit meter refills at
+`CONTROL_SHARE_PERCENT` (20 %) of the sustained rate, capped at the burst. The
+control head goes first when the bucket holds enough tokens and either the credit
+covers it or the three paced queues are empty; while paced traffic waits and the
+credit is short, the paced queues drain in strict priority as before. So control
+traffic takes at most 20 % of the airtime (plus one burst) under contention and
+borrows idle capacity freely. The lane holds 64 frames and drops its oldest on
+overflow; every control frame is regenerable. A receipt is re-obtainable by
+re-presenting the bundle (ADR-0020 §3, `known`), so a delayed one costs latency,
+never money. Station-originated pushes keep their record-class priority.
+
+When the carrier drops a frame before transmission (the LXMF adapter cannot
+recall the destination identity), it reports the frame back and the station
+refunds its airtime and clears its in-flight key, so the retry is not suppressed.
 
 ### 7.4 Transport binding — `rrn.net.binding`
 
