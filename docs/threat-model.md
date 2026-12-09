@@ -1679,7 +1679,8 @@ reorder, and duplication.
   (4096) caps split count; and a bounded `recent_completed` LRU (1024) makes a
   late duplicate of a delivered payload a no-op. Per-frame work is O(chunk) — a
   CRC and a slot write. *Residual:* insert-time eviction is oldest-first, so a
-  carrier that floods 64 cheap forged ids can evict honest in-flight partials
+  carrier that floods 64 cheap forged ids (32 on the live radio path) can evict
+  honest in-flight partials
   (which are then the oldest); this is inherent to a dumb carrier that can already
   drop frames at will — the retransmit driver simply re-requests, and no
   *admitted* state is affected.
@@ -4445,7 +4446,8 @@ correctness of identity→destination routing.
   partial is re-requested with exponential backoff (at most every 30 minutes) and
   at most eight times; live radio partials expire after 6 h (at most 32 tracked).
   The outbound retransmit cache is capped (256 payloads in total, 16 per peer),
-  and a reply receipt is cached for 1 h with at most eight pokes. A frame the
+  and a reply receipt is dropped 1 h after the peer last asked for it, or after
+  eight unanswered pokes. A frame the
   adapter drops before transmission (an unknown destination identity) is reported
   back and refunds its airtime.
 - *Residual:* LXMF stamps are off (`enforce_stamps=False`; ADR-0026 §7 is open),
@@ -4454,8 +4456,10 @@ correctness of identity→destination routing.
   outside the budget. An honest payload whose partial hit the request cap resumes
   only on its sender's next full re-send. A frame to a malformed destination (a
   binding's destination is not yet format-checked) is dropped by the adapter
-  without a notice, so its airtime is not refunded; the notice would echo a
-  member-chosen string of any length back over the pipe.
+  without a notice, so its airtime is not refunded. The control queue (64 frames)
+  is shared by all peers, so a peer that completes many payloads can crowd out
+  another peer's requests; an evicted request is re-sent later and does not count
+  toward the eight.
 
 #### Residual — starvation and metadata
 

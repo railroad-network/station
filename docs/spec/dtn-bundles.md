@@ -306,7 +306,8 @@ RRNC control frame (versioned):
 Two flooding guards make this safe on a slow link (both were load-bearing bugs
 the round-trip test surfaced): (a) the sender **dedups** in-flight data chunks and
 outstanding `RequestMissing` frames, so a receiver re-requesting faster than the
-carrier can drain cannot pile duplicate frames into the pacer; (b) the sender
+carrier can drain cannot pile duplicate frames into the pacer (queued acks are
+deduped the same way); (b) the sender
 **pokes** the first chunk of any un-acked payload on a timer, which rescues a
 payload whose only/first chunk was lost — the receiver never saw it, so it cannot
 request it. `Ack` lets the sender free its retransmit cache promptly.
@@ -326,8 +327,9 @@ Three bounds keep a forger from turning these frames into an airtime sink:
   per peer. Over a cap it evicts the oldest control-lane entry first, else the
   oldest entry overall; an evicted station-originated push is re-sent from its
   durable row on the next re-scan. Pokes back off like requests. A reply receipt
-  is cached for at most 1 h (`REPLY_CACHE_TTL_SECS`) and poked at most eight times
-  (`MAX_REPLY_POKES`).
+  is dropped 1 h after the peer last asked for it (`REPLY_CACHE_TTL_SECS`), or
+  once its eighth unprompted poke (`MAX_REPLY_POKES`) goes unanswered; each
+  request from the peer restarts both counts.
 
 Receipts sent in reply to a bundle ride the control lane (§7.3); the `RRNC` byte
 format is unchanged.
@@ -344,8 +346,9 @@ and never starved; bulk yields (oldest-dropped, starvable) by design.
 
 A fourth queue, the **control lane**, carries `RequestMissing` and `Ack` frames and
 every receipt sent in reply to an inbound bundle. All four share the one token
-bucket, so the duty-cycle ceiling is unchanged. A control credit meter refills at
-`CONTROL_SHARE_PERCENT` (20 %) of the sustained rate, capped at the burst. The
+bucket, so the duty-cycle ceiling is unchanged. A control credit meter gains
+`CONTROL_SHARE_PERCENT` (20 %) of the tokens each refill adds to the bucket,
+capped at the burst. The
 control head goes first when the bucket holds enough tokens and either the credit
 covers it or the three paced queues are empty; while paced traffic waits and the
 credit is short, the paced queues drain in strict priority as before. So control
