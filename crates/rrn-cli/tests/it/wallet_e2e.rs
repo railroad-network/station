@@ -1662,6 +1662,22 @@ async fn a_moved_home_with_only_abandoned_records_is_told_to_reach_the_writer_on
     h.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_home_with_pending_records_is_told_to_reach_the_writer_on_a_replica() {
+    let h = Harness::start(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["vote", &"ab".repeat(32), "yes"]).await;
+    let moved = dir.path().join("moved");
+    std::fs::rename(&home, &moved).unwrap();
+
+    assert_replica_says_reach_the_writer(&moved).await;
+    wfail(&moved, Some(PASS), &["pay", &h.station_addr, "1"]).await;
+    h.shutdown().await;
+}
+
 async fn assert_replica_says_reach_the_writer(home: &Path) {
     let synced = wjson(home, &["sync"]).await;
     assert_eq!(synced["chain_state"], "unknown", "{synced}");

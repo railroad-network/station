@@ -1421,8 +1421,8 @@ impl Wallet {
             text.push_str(&format!(
                 "\nWARNING: the station is missing part of your outbox chain below the head at \
                  position {to} (positions {from}..{to} are not all present — each missing one is a \
-                 record still being carried to the station, or one that was abandoned); do not \
-                 attempt to fill the gap. New records still admit."
+                 record still being carried to the station, one lost on the way, or one that was \
+                 abandoned); do not attempt to fill the gap. New records still admit."
             ));
         }
         if let Some(msg) = &blocked {
