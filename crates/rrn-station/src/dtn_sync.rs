@@ -438,15 +438,12 @@ impl<T: FrameTransport> DtnSyncer<T> {
             .filter(|((ep, _), _)| peer.is_none_or(|p| p == ep))
             .min_by_key(|(_, c)| (c.lane != Lane::Control, c.last_activity_at))
             .map(|(k, _)| k.clone());
+        // The victim's `pending` keys stay: its chunks are still in the pacer,
+        // and the pump or the pacer's own drop-oldest clears each one. Clearing
+        // them here would let the next re-send queue the same chunks again.
         if let Some(key) = victim {
-            self.drop_cached(&key);
+            self.outbound.remove(&key);
         }
-    }
-
-    fn drop_cached(&mut self, key: &(Endpoint, [u8; 32])) {
-        self.outbound.remove(key);
-        self.pending
-            .retain(|(ep, pid, _)| !(ep == &key.0 && *pid == key.1));
     }
 
     /// Advances the engine at `now`: pumps paced frames onto the wire, drains and
@@ -742,7 +739,9 @@ impl<T: FrameTransport> DtnSyncer<T> {
             .map(|(k, _)| k.clone())
             .collect();
         for key in stale {
-            self.drop_cached(&key);
+            self.outbound.remove(&key);
+            self.pending
+                .retain(|(ep, pid, _)| !(ep == &key.0 && *pid == key.1));
         }
     }
 }
@@ -1214,6 +1213,30 @@ mod tests {
         assert_eq!(station.outbound_cached(), 1);
         station.tick(REPLY_CACHE_TTL_SECS + 1).unwrap();
         assert_eq!(station.outbound_cached(), 0);
+    }
+
+    #[test]
+    fn re_sending_more_pushes_than_the_peer_cap_does_not_grow_the_queue() {
+        let (mut station, _net) = lora_station(SyncConfig::default());
+        let silent = Endpoint::new("silent");
+        let pushes: Vec<Vec<u8>> = (0..MAX_OUTBOUND_PER_PEER as u8 + 4)
+            .map(|n| vec![n; 1_200])
+            .collect();
+        let mut queued_after_rescan = Vec::new();
+        for now in 0..=4 * 3_600 {
+            if now % 3_600 == 0 {
+                for p in &pushes {
+                    assert!(station.send(&silent, PayloadKind::Bundle, p, Priority::Economic, now));
+                }
+                queued_after_rescan.push(station.queued());
+            }
+            station.tick(now).unwrap();
+        }
+        let first = queued_after_rescan[0];
+        assert!(
+            queued_after_rescan.iter().all(|&q| q <= first),
+            "frames queued after each hourly re-send: {queued_after_rescan:?}"
+        );
     }
 
     #[test]
