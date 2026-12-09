@@ -151,9 +151,9 @@ pub struct QueueCaps {
     pub bulk: usize,
     /// Max queued frames in each [`ControlClass`] queue (at least 2) before the
     /// oldest frame of the destination with the most queued is dropped to make
-    /// room (never the frame at the head). Every control frame is
-    /// regenerable: requests recur, acks are re-sent on a duplicate chunk, reply
-    /// receipts are cached.
+    /// room (never the frame at the head). Every control frame is regenerable:
+    /// requests recur, acks are re-sent on a duplicate chunk, reply receipts are
+    /// cached.
     pub control: usize,
 }
 
