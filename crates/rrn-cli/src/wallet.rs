@@ -870,7 +870,6 @@ fn cmd_recover(
     let passphrase = read_new_passphrase()?;
     let address = contents.address.to_string();
 
-    // Build the whole home beside the target and make it durable first.
     let parent = parent_dir(home);
     std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     std::fs::create_dir(&staging)
@@ -886,7 +885,6 @@ fn cmd_recover(
     }
     sync_dir_and_files(&staging)?;
 
-    // Swap it in: the existing home, if any, is renamed aside and kept.
     let kept = if home.exists() {
         if let Err(e) = refuse_locked_home(home) {
             std::fs::remove_dir_all(&staging).ok();
@@ -1208,7 +1206,6 @@ impl Wallet {
         let seen_position = head.get("position").and_then(|v| v.as_u64());
         let contiguous = head.get("contiguous_position").and_then(|v| v.as_u64());
         let entry_hash_hex = head.get("entry_hash").and_then(|v| v.as_str());
-        // A station too old to say which role answered counts as a replica.
         let from_writer = head.get("station_role").and_then(|v| v.as_str()) == Some("writer");
 
         let local_head = OutboxStore::new(&self.db).head(&author)?;
