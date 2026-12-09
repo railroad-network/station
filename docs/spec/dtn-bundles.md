@@ -324,8 +324,15 @@ Three bounds keep a forger from turning these frames into an airtime sink:
   given back, one the carrier reported dropped at most eight times between
   progress.
 - **Live-partial lifetime.** A radio receiver keeps at most 32 partials
-  (`LIVE_MAX_INFLIGHT`) for at most 6 h (`LIVE_PARTIAL_TTL_SECS`). Courier and
-  paper reassembly keep the framing defaults (64 partials, 7 days).
+  (`LIVE_MAX_INFLIGHT`) for at most 6 h (`LIVE_PARTIAL_TTL_SECS`). Each partial
+  records the endpoint that sent its first chunk. A new payload at the cap
+  evicts the oldest partial of the endpoint holding the most, counting the new
+  one for its sender; a tie between endpoints evicts the oldest partial among
+  them. One endpoint may still fill all 32. Reassembly that names no sender
+  keeps the framing defaults (64 partials, 7 days) and stays oldest-first. A
+  sender that uses a new identity for each forged partial still
+  evicts honest partials oldest-first; with LXMF stamps off (ADR-0026 §7) such
+  identities cost nothing.
 - **Outbound cache caps.** The sender caches at most 256 payloads in total and 16
   per peer. Over a cap it evicts the oldest control-lane entry first, else the
   oldest entry overall; an evicted station-originated push is re-sent from its
