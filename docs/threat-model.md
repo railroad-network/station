@@ -4452,7 +4452,10 @@ correctness of identity→destination routing.
   so an identified sender still pays nothing per message. `RNS.Transport.request_path`
   traffic, which the adapter sends for a message from an unrecalled identity, is
   outside the budget. An honest payload whose partial hit the request cap resumes
-  only on its sender's next full re-send.
+  only on its sender's next full re-send. A frame to a malformed destination (a
+  binding's destination is not yet format-checked) is dropped by the adapter
+  without a notice, so its airtime is not refunded; the notice would echo a
+  member-chosen string of any length back over the pipe.
 
 #### Residual — starvation and metadata
 

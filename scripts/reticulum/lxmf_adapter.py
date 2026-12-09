@@ -31,6 +31,7 @@ import RNS
 import LXMF
 
 DROPPED_PREFIX = "!dropped:"
+DEST_HASH_BYTES = RNS.Reticulum.TRUNCATED_HASHLENGTH // 8
 
 
 def read_exact(stream, n):
@@ -139,8 +140,12 @@ def main():
         try:
             dest_hash = bytes.fromhex(dest_hex)
         except ValueError:
-            sys.stderr.write("bad destination hex: %r\n" % dest_hex)
-            report_dropped(dest_hex, frame)
+            dest_hash = None
+        if dest_hash is None or len(dest_hash) != DEST_HASH_BYTES:
+            # No drop notice: it echoes the destination, and the station's reader
+            # stops on an over-long message. A member's self-signed binding chooses
+            # this string, so only a well-formed destination is echoed back.
+            sys.stderr.write("bad destination: %r; frame dropped\n" % dest_hex[:80])
             continue
         if not RNS.Transport.has_path(dest_hash):
             RNS.Transport.request_path(dest_hash)
