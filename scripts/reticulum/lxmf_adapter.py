@@ -20,7 +20,8 @@
 # handle (ADR-0013 "bind, do not collapse"); integrity of anything carried rides
 # on the app-layer sealed/signed envelope, never on LXMF.
 #
-# Verified against rns==1.5.2 / lxmf==1.1.1.
+# Verified against rns==1.5.2 / lxmf==1.1.1 by the reticulum-spike CI lane
+# (2026-12-09).
 import argparse
 import collections
 import os
