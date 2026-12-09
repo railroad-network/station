@@ -4248,11 +4248,13 @@ now runs a second, unaudited runtime and process.
   the station drives `rnsd`, never the reverse, and `rnsd` has no RPC into the
   station.
 - *Residual (what they can do):* a carrier compromise is a **carrier** compromise
-  — drop, delay, reorder, duplicate, or *observe the metadata of* traffic (who is
-  talking to whom, when, and how much), and consume host resources. This is the
-  same residual as a hostile LAN or a malicious courier, and the same mitigation
-  bounds it: availability degrades to a connectivity event, never a correctness
-  one. Owning `rnsd` also means owning its Reticulum identity/destinations, but
+  only when the sidecar runs as a different OS user; as the same user it can reach
+  the station passphrase and the wallet file (see the caveat below). As a
+  different user it can drop, delay, reorder, duplicate, or *observe the metadata
+  of* traffic (who is talking to whom, when, and how much), and consume host
+  resources. This is the same residual as a hostile LAN or a malicious courier,
+  and the same mitigation bounds it: availability degrades to a connectivity
+  event, never a correctness one. Owning `rnsd` also means owning its Reticulum identity/destinations, but
   those are disposable reachability handles bound under — never collapsed into —
   the RRN identity (ADR-0013 "bind, do not collapse"), so re-binding after a
   compromise costs a signed statement, not recovery. A caveat on "cannot pivot
@@ -4268,7 +4270,8 @@ now runs a second, unaudited runtime and process.
   `RRN_PASSPHRASE` on macOS; `/proc/<station pid>/environ` should do the same on
   Linux, not tested). This residual is open. `RRN_PASSPHRASE_FILE` keeps the
   passphrase out of the environment, but a same-user child can read that file
-  too; only a sidecar under another user closes it. The operator mitigation is to
+  too; only a sidecar under another user closes it, and a follow-up runs the
+  sidecar as a separate OS user. The operator mitigation is to
   run the sidecar under a separate, least-privileged service account; a station
   that enables the carrier on shared hardware should.
 
