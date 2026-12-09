@@ -90,9 +90,11 @@ def main():
     out_fd = sys.stdout.fileno()
     out_lock = threading.Lock()
 
-    def report_dropped(dest_hex, frame):
+    def report_dropped(dest_hash, frame):
+        # Echo the parsed hash, never the raw input: bytes.fromhex skips
+        # whitespace, and a padded endpoint would overrun the station's cap.
         with out_lock:
-            write_message(out_fd, DROPPED_PREFIX + dest_hex, frame)
+            write_message(out_fd, DROPPED_PREFIX + dest_hash.hex(), frame)
 
     def on_delivery(message):
         src = message.source_hash.hex() if message.source_hash else ""
@@ -102,7 +104,8 @@ def main():
                 "dropping unauthenticated LXMF message from %s (reason %r)\n" % (src, reason)
             )
             if reason == LXMF.LXMessage.SOURCE_UNKNOWN and message.source_hash:
-                # Learn the sender's identity so its next retry validates.
+                # Learn the sender's identity so its next LXMF message (a later
+                # poke or retransmit) validates; this one stays dropped.
                 RNS.Transport.request_path(message.source_hash)
             return
         # Cap inbound frame size defensively — a peer must not be able to push an
@@ -148,8 +151,10 @@ def main():
             # yet known, and the station's DtnSyncer resends on its own timer.
         recipient = RNS.Identity.recall(dest_hash)
         if recipient is None:
-            sys.stderr.write("no path yet to %s; frame dropped, will be resent\n" % dest_hex)
-            report_dropped(dest_hex, frame)
+            sys.stderr.write(
+                "no path yet to %s; frame dropped, will be resent\n" % dest_hash.hex()
+            )
+            report_dropped(dest_hash, frame)
             continue
         dest = RNS.Destination(
             recipient, RNS.Destination.OUT, RNS.Destination.SINGLE, "lxmf", "delivery"
