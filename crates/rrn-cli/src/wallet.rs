@@ -1793,8 +1793,10 @@ impl Wallet {
                 CertState::Unknown => bail!(
                     "certificate {id}'s spend history is not known to this wallet (imported, \
                      restored or moved); spending against it could over-spend and be recorded \
-                     as equivocation. Return it with `rrn wallet cert return {id}` and request a \
-                     new one."
+                     as equivocation. Returning it (`rrn wallet cert return {id}`) declares the \
+                     whole cap, so it frees no headroom: it stays reserved, and counts toward \
+                     your certificate limit, until its expiry plus the delivery grace. A new \
+                     certificate needs free headroom and a free certificate slot."
                 ),
                 CertState::Returned => bail!(
                     "certificate {id} was returned; a spend past what the return declared is \

@@ -1904,6 +1904,10 @@ async fn certificates_do_not_survive_a_restore() {
         stderr.contains("spend history is not known"),
         "got: {stderr}"
     );
+    assert!(
+        stderr.contains("declares the whole cap, so it frees no headroom"),
+        "returning it frees nothing until the boundary (ADR-0040 §2): {stderr}"
+    );
     let returned = wjson(&home, &["cert", "return", &cert_id]).await;
     assert_eq!(returned["state"], "pending");
     h.shutdown().await;
