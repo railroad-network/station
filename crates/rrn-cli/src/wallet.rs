@@ -1858,10 +1858,10 @@ impl Wallet {
     }
 
     /// Confirms a proposal only after checking it: the bytes hash to the id,
-    /// are a proposal signed by its sender, name this wallet as receiver, and
-    /// are unexpired — and, for a payment request (a negative amount, which
-    /// debits the confirmer, ADR-0018), only with `accept_debit`. Nothing is
-    /// signed before every check passes.
+    /// are a proposal signed by its sender, name this wallet as receiver, and,
+    /// unless they name a certificate, are unexpired — and, for a payment
+    /// request (a negative amount, which debits the confirmer, ADR-0018), only
+    /// with `accept_debit`. Nothing is signed before every check passes.
     async fn cmd_confirm(
         &self,
         fmt: Format,
@@ -1910,7 +1910,12 @@ impl Wallet {
         if p.receiver != own {
             bail!("this proposal is not addressed to you");
         }
-        if now > p.expires_at {
+        // A cert-backed spend stays confirmable until its certificate's
+        // admissibility boundary (ADR-0040 §6). That needs the station's delivery
+        // grace, which no wallet holds, so the station judges it: a late
+        // confirmation is refused at no cost, a wrongly refused one costs the
+        // receiver the payment.
+        if p.cert_id.is_none() && now > p.expires_at {
             bail!("this proposal has expired");
         }
         let summary = confirm_summary(p);

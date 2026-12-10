@@ -826,8 +826,7 @@ async fn a_confirmation_whose_payment_never_arrives_can_be_abandoned() {
 /// over the sealed channel — as a hostile or buggy client could — and returns
 /// its transaction id.
 async fn submit_hand_signed(h: &Harness, home: &Path, receiver: &str, amount_centi: i64) -> String {
-    let contents = WalletContents::load_from_file(&home.join("member.rrnwallet"), PASS).unwrap();
-    let kp = Keypair::from_secret(contents.secret_key.clone());
+    let kp = member_key(home);
     let now = now_secs();
     let p = TransactionProposal::new(
         Address::from_public_key(kp.public_key()),
@@ -838,8 +837,20 @@ async fn submit_hand_signed(h: &Harness, home: &Path, receiver: &str, amount_cen
         now,
         now + 86_400,
     );
+    submit_signed_as(h, &kp, p).await
+}
+
+fn member_key(home: &Path) -> Keypair {
+    let contents = WalletContents::load_from_file(&home.join("member.rrnwallet"), PASS).unwrap();
+    Keypair::from_secret(contents.secret_key.clone())
+}
+
+/// Signs `p` with `kp` and submits it over the sealed channel; returns its
+/// transaction id.
+async fn submit_signed_as(h: &Harness, kp: &Keypair, p: TransactionProposal) -> String {
+    let now = now_secs();
     let tx_id = hex(&p.id.to_bytes());
-    let signed = SignedProposal::sign(p, &kp);
+    let signed = SignedProposal::sign(p, kp);
     let frame = rrn_station::rpc_envelope::frame_signed_record(
         &rrn_crypto::serialize::to_canonical_bytes(signed.payload.clone()),
         &signed.signer,
@@ -856,7 +867,7 @@ async fn submit_hand_signed(h: &Harness, home: &Path, receiver: &str, amount_cen
         + 1_000;
     client
         .call(
-            &kp,
+            kp,
             "submit_proposal",
             &serde_json::json!({ "signed_proposal": hex(&frame) }),
             nonce,
@@ -891,6 +902,50 @@ async fn confirm_shows_payment_request_and_requires_accept_debit() {
     assert_eq!(confirmed["proposal_amount_centi"], -500);
     assert_eq!(confirmed["counterparty"], b.as_str());
     assert_eq!(pending_rows(&home_a, &a), 1);
+    h.shutdown().await;
+}
+
+/// The station admits a confirmation of a cert-backed spend until the
+/// certificate's admissibility boundary, not the proposal's own expiry
+/// (ADR-0040 §6), so the receiver's wallet signs one past that expiry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirm_signs_a_cert_backed_spend_past_its_own_expiry() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home_b, b) = init_wallet(dir.path(), "b", &h.station_addr).await;
+    let (home_c, c) = init_wallet(dir.path(), "c", &h.station_addr).await;
+    pair_and_confirm(&h, &home_b, &b).await;
+    pair_and_confirm(&h, &home_c, &c).await;
+    wjson(&home_b, &["sync"]).await;
+    wjson(&home_c, &["sync"]).await;
+    let issued = wjson(&home_b, &["cert", "request", "5"]).await;
+    let cert = rrn_ledger::escrow::CertId(Hash::from_bytes(
+        rrn_station::core::unhex(issued["cert_id"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    ));
+    let now = now_secs();
+    let spend = TransactionProposal::new(
+        b.parse().unwrap(),
+        c.parse().unwrap(),
+        200,
+        None,
+        1,
+        now - 1_000,
+        now - 900,
+    )
+    .with_certificate(cert);
+    let tx_id = submit_signed_as(&h, &member_key(&home_b), spend).await;
+
+    let confirmed = wjson(&home_c, &["confirm", &tx_id]).await;
+    assert_eq!(confirmed["direction"], "you-receive", "{confirmed}");
+    let submitted = wjson(&home_c, &["submit"]).await;
+    assert_eq!(
+        submitted["applied"].as_u64().unwrap(),
+        1,
+        "admitted past expires_at plus skew: {submitted}"
+    );
     h.shutdown().await;
 }
 
