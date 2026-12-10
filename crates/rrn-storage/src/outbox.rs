@@ -1347,25 +1347,35 @@ mod tests {
 
     #[test]
     fn append_with_runs_the_hook_before_commit() {
-        let db = fresh_db();
+        let dir = std::env::temp_dir().join(format!("rrn-outbox-hook-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("outbox.db");
+        let db = Database::open(&path).unwrap();
+        crate::migrations::run(&db).unwrap();
+        let reader = Database::open(&path).unwrap();
         let mut store = OutboxStore::new(&db);
         let c = Chain::new(4);
-        let mut ran = false;
-        let mut refused = false;
+        let mut seen_by_reader = None;
         store
             .append_with(entry_at(&c, 0, [0u8; 32]), || {
-                ran = true;
-                let mut other = OutboxStore::new(&db);
-                refused = other.append(entry_at(&c, 0, [0u8; 32])).is_err();
+                seen_by_reader = Some(OutboxStore::new(&reader).head(&c.author).unwrap());
                 Ok(())
             })
             .unwrap();
-        assert!(ran, "the hook ran");
-        assert!(
-            refused,
-            "the row was visible inside the transaction when the hook ran"
+        assert_eq!(
+            seen_by_reader,
+            Some(None),
+            "the hook ran while the row was not yet committed"
         );
-        assert_eq!(store.head(&c.author).unwrap().unwrap().position, 0);
+        assert_eq!(
+            OutboxStore::new(&reader)
+                .head(&c.author)
+                .unwrap()
+                .unwrap()
+                .position,
+            0,
+            "the row is committed once append_with returns"
+        );
 
         let err = store
             .append_with(entry_at(&c, 5, [0u8; 32]), || {
@@ -1373,6 +1383,8 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(err, Error::PositionGap { .. }), "{err:?}");
+        drop((db, reader));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
