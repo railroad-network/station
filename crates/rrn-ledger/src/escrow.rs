@@ -817,7 +817,7 @@ impl EquivocationRecord {
         if self.evidence.len() < 2 {
             return false;
         }
-        self.sum_cert_spends(cert_id, &self.evidence)
+        self.validated_cert_spend_total(cert_id, &self.evidence)
             .is_some_and(|sum| sum > cap)
     }
 
@@ -849,11 +849,11 @@ impl EquivocationRecord {
         };
         !spends.is_empty()
             && self
-                .sum_cert_spends(cert_id, spends)
+                .validated_cert_spend_total(cert_id, spends)
                 .is_some_and(|sum| sum > declared)
     }
 
-    fn sum_cert_spends<'a>(
+    fn validated_cert_spend_total<'a>(
         &self,
         cert_id: CertId,
         items: impl IntoIterator<Item = &'a EvidenceItem>,
