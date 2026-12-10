@@ -8,6 +8,7 @@
 //! with it. A lost guard costs one `sync`; a guard restored together with the
 //! home (a whole-machine snapshot rollback) is not caught.
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write};
@@ -310,6 +311,40 @@ impl Guard {
         let _ = dir;
         Ok(())
     }
+
+    /// Runs `append`, handing it a hook that records `next` as the head before
+    /// the append commits. If `append` fails after the hook wrote, the guard
+    /// goes back to `before`, so a rolled-back append leaves no guarded
+    /// position the home never signed.
+    pub(crate) fn advance_during<E>(
+        &self,
+        before: Option<ChainHead>,
+        next: ChainHead,
+        append: impl FnOnce(&dyn Fn() -> io::Result<()>) -> std::result::Result<(), E>,
+    ) -> Result<()>
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        let wrote = Cell::new(false);
+        let hook = || {
+            self.write(Some(next))?;
+            wrote.set(true);
+            Ok(())
+        };
+        let Err(e) = append(&hook) else {
+            return Ok(());
+        };
+        let e = anyhow::Error::new(e);
+        if wrote.get() {
+            if let Err(restore) = self.write(before) {
+                return Err(e.context(format!(
+                    "restoring the wallet guard also failed ({restore}), so run `rrn wallet \
+                     sync` once before signing"
+                )));
+            }
+        }
+        Err(e)
+    }
 }
 
 #[cfg(test)]
@@ -479,6 +514,62 @@ mod tests {
             std::fs::write(&guard.path, bad.as_bytes()).unwrap();
             assert_eq!(guard.read().unwrap(), Recorded::Unreadable, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_failed_append_puts_the_guard_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let dir = GuardDir::open(tmp.path().join("guard"), &home, TargetOs::Other).unwrap();
+        let guard = Guard::new(&dir, member());
+        let before = Some(ChainHead {
+            position: 2,
+            entry_hash: [2u8; 32],
+        });
+        let next = ChainHead {
+            position: 3,
+            entry_hash: [3u8; 32],
+        };
+        guard.write(before).unwrap();
+
+        let err = guard
+            .advance_during(before, next, |hook| {
+                hook()?;
+                assert_eq!(guard.read()?, Recorded::Head(Some(next)), "the hook wrote");
+                Err(io::Error::other("commit failed"))
+            })
+            .unwrap_err();
+        assert_eq!(format!("{err:#}"), "commit failed");
+        assert_eq!(guard.read().unwrap(), Recorded::Head(before));
+
+        std::fs::remove_file(&guard.path).unwrap();
+        std::fs::create_dir(&guard.path).unwrap();
+        let err = guard
+            .advance_during(before, next, |hook| hook())
+            .unwrap_err();
+        assert!(
+            !format!("{err:#}").contains("restoring"),
+            "the hook never wrote, so nothing was restored: {err:#}"
+        );
+        std::fs::remove_dir(&guard.path).unwrap();
+
+        let err = guard
+            .advance_during(before, next, |hook| {
+                hook()?;
+                std::fs::remove_file(&guard.path)?;
+                std::fs::create_dir(&guard.path)?;
+                Err(io::Error::other("commit failed"))
+            })
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("restoring the wallet guard also failed"),
+            "{err:#}"
+        );
+        std::fs::remove_dir(&guard.path).unwrap();
+
+        guard.advance_during(before, next, |hook| hook()).unwrap();
+        assert_eq!(guard.read().unwrap(), Recorded::Head(Some(next)));
     }
 
     #[test]

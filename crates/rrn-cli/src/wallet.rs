@@ -1241,38 +1241,27 @@ impl Wallet {
             .ok_or_else(|| anyhow!("signed record has no kind discriminator"))?;
         let envelope = to_canonical_bytes(EntryEnvelope::from_signed(&signed_entry));
         let entry_hash = signed_entry.payload.entry_hash().to_bytes();
-        let guard_touched = std::cell::Cell::new(false);
-        let appended = store.append_with(
-            NewOutboxEntry {
-                author,
-                position,
-                entry_hash,
-                prev_hash: prev_hash.to_bytes(),
-                record_hash: signed_entry.payload.record_hash().to_bytes(),
-                record_kind: &kind,
-                envelope: &envelope,
-                authored_at: now,
-            },
-            || {
-                guard_touched.set(true);
-                self.guard.write(Some(ChainHead {
-                    position,
-                    entry_hash,
-                }))
-            },
-        );
-        if let Err(e) = appended {
-            if guard_touched.get() {
-                if let Err(restore) = self.guard.write(before) {
-                    return Err(anyhow!(e)).context(format!(
-                        "append to outbox; restoring the wallet guard also failed ({restore}), \
-                         so run `rrn wallet sync` once before signing"
-                    ));
-                }
-            }
-            return Err(e).context("append to outbox");
-        }
-        Ok(())
+        let next = ChainHead {
+            position,
+            entry_hash,
+        };
+        self.guard
+            .advance_during(before, next, |hook| {
+                store.append_with(
+                    NewOutboxEntry {
+                        author,
+                        position,
+                        entry_hash,
+                        prev_hash: prev_hash.to_bytes(),
+                        record_hash: signed_entry.payload.record_hash().to_bytes(),
+                        record_kind: &kind,
+                        envelope: &envelope,
+                        authored_at: now,
+                    },
+                    hook,
+                )
+            })
+            .context("append to outbox")
     }
 
     // --- commands ---------------------------------------------------------
