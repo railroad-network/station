@@ -1311,7 +1311,7 @@ mod tests {
         assert!(matches!(err, Error::ChainMismatch), "{err:?}");
     }
 
-    fn entry_at<'a>(c: &Chain, pos: u64, prev: [u8; 32], envelope: &'a [u8]) -> NewOutboxEntry<'a> {
+    fn entry_at(c: &Chain, pos: u64, prev: [u8; 32]) -> NewOutboxEntry<'static> {
         NewOutboxEntry {
             author: c.author,
             position: pos,
@@ -1319,7 +1319,7 @@ mod tests {
             prev_hash: prev,
             record_hash: c.record_hash_at(pos),
             record_kind: "rrn.test.record",
-            envelope,
+            envelope: b"env",
             authored_at: 1_700_000_000,
         }
     }
@@ -1332,7 +1332,7 @@ mod tests {
         c.push(&mut store).unwrap();
 
         let err = store
-            .append_with(entry_at(&c, 1, c.prev, b"env"), || {
+            .append_with(entry_at(&c, 1, c.prev), || {
                 Err(std::io::Error::other("disk full"))
             })
             .unwrap_err();
@@ -1353,10 +1353,10 @@ mod tests {
         let mut ran = false;
         let mut refused = false;
         store
-            .append_with(entry_at(&c, 0, [0u8; 32], b"env"), || {
+            .append_with(entry_at(&c, 0, [0u8; 32]), || {
                 ran = true;
                 let mut other = OutboxStore::new(&db);
-                refused = other.append(entry_at(&c, 0, [0u8; 32], b"env")).is_err();
+                refused = other.append(entry_at(&c, 0, [0u8; 32])).is_err();
                 Ok(())
             })
             .unwrap();
@@ -1368,7 +1368,7 @@ mod tests {
         assert_eq!(store.head(&c.author).unwrap().unwrap().position, 0);
 
         let err = store
-            .append_with(entry_at(&c, 5, [0u8; 32], b"env"), || {
+            .append_with(entry_at(&c, 5, [0u8; 32]), || {
                 panic!("the hook must not run for a refused entry")
             })
             .unwrap_err();

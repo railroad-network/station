@@ -989,12 +989,7 @@ impl Wallet {
     fn open(home: PathBuf, guard_dir: &GuardDir) -> Result<Self> {
         let db = Database::open(&home.join("wallet.db")).context("open wallet.db")?;
         migrations::run(&db).context("apply wallet migrations")?;
-        let address = WalletMeta::new(&db)
-            .get(K_ADDRESS)?
-            .ok_or_else(|| anyhow!("wallet metadata missing its address"))?
-            .parse()
-            .map_err(|_| anyhow!("stored wallet address is not a valid rrn1… address"))?;
-        let guard = Guard::new(guard_dir, address);
+        let guard = Guard::new(guard_dir, stored_address(&db)?);
         Ok(Self { home, db, guard })
     }
 
@@ -1020,11 +1015,7 @@ impl Wallet {
 
     /// The wallet's own address (plaintext meta — no unlock).
     fn address(&self) -> Result<Address> {
-        let s = self
-            .meta(K_ADDRESS)?
-            .ok_or_else(|| anyhow!("wallet metadata missing its address"))?;
-        s.parse()
-            .map_err(|_| anyhow!("stored wallet address is not a valid rrn1… address"))
+        stored_address(&self.db)
     }
 
     /// The wallet's own author key bytes (the outbox chain owner).
@@ -2982,6 +2973,14 @@ fn check_new_passphrase(p: &str) -> Result<()> {
     Ok(())
 }
 
+fn stored_address(db: &Database) -> Result<Address> {
+    WalletMeta::new(db)
+        .get(K_ADDRESS)?
+        .ok_or_else(|| anyhow!("wallet metadata missing its address"))?
+        .parse()
+        .map_err(|_| anyhow!("stored wallet address is not a valid rrn1… address"))
+}
+
 /// The head a `sync` reconciles the local chain against.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Witness {
@@ -3261,7 +3260,7 @@ fn short_hex(bytes: &[u8]) -> String {
     full.chars().take(12).collect()
 }
 
-/// Sets `0o700` on the wallet home (best effort; unsupported off-unix).
+/// Sets `0o600` on a file the wallet writes (best effort; unsupported off-unix).
 fn set_file_private(file: &Path) {
     #[cfg(unix)]
     {
@@ -3272,6 +3271,7 @@ fn set_file_private(file: &Path) {
     let _ = file;
 }
 
+/// Sets `0o700` on the wallet home (best effort; unsupported off-unix).
 fn set_dir_private(dir: &Path) {
     #[cfg(unix)]
     {
