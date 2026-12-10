@@ -506,6 +506,7 @@ interface OfflineSpendVerdict {
     MalformedHistory();
     ProposalFutureDated();
     ProposalExpiresBeforeCertificate();
+    SpendLimitReached();
 };
 
 // ---------------------------------------------------------------------------

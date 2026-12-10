@@ -16,7 +16,9 @@ use rrn_ledger::credit::{committed_debits_centi, CreditConfig};
 use rrn_ledger::engine::Engine;
 use rrn_ledger::escrow::{
     spend_admissible_until, CertId, CertificateRequest, CertificateReturn, SignedCertificateReturn,
+    MAX_CERT_BACKED_SPENDS,
 };
+use rrn_ledger::offline_spend::{verify_offline_spend, OfflineSpendVerdict};
 use rrn_ledger::settlement::{BalanceView, SettlementConfig, Settler};
 use rrn_ledger::state::{CancelReason, LedgerSnapshot};
 use rrn_ledger::transaction::{
@@ -801,6 +803,39 @@ fn a_cert_backed_spend_unconfirmed_until_the_boundary_stops_counting() {
     assert!(matches!(
         engine.submit_confirmation(confirm(&s.bob, spend_id, boundary + 1), boundary + 1),
         Err(Error::Expired)
+    ));
+}
+
+/// The spend-count limit refuses a within-cap spend with no record, so a
+/// receiver holding the full history refuses it too.
+#[test]
+fn a_receiver_with_the_full_history_refuses_a_spend_past_the_count_limit() {
+    let s = scene();
+    let mut engine = s.engine();
+    let far = s.now + 1_000_000;
+    let mut history = Vec::new();
+    for n in 0..MAX_CERT_BACKED_SPENDS as u64 {
+        let spend = s.spend(1, 1 + n, s.now, far);
+        history.push(Some(spend.clone()));
+        engine.submit_proposal(spend, s.now).unwrap();
+    }
+    let next = s.spend(100, 1 + MAX_CERT_BACKED_SPENDS as u64, s.now, far);
+    let snap = snapshot(&s.db, &s.station);
+    let cert = &snap.certificate(&s.cert).unwrap().certificate;
+    assert_eq!(
+        verify_offline_spend(
+            cert,
+            &next,
+            &history,
+            &addr(&s.bob),
+            &s.station.public_key(),
+            s.now
+        ),
+        OfflineSpendVerdict::SpendLimitReached
+    );
+    assert!(matches!(
+        engine.submit_proposal(next, s.now),
+        Err(Error::CertBackedSpendLimit { .. })
     ));
 }
 

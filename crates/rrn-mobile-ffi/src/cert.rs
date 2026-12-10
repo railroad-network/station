@@ -234,6 +234,10 @@ pub enum OfflineSpendVerdict {
     /// A presented-history entry was malformed, unsigned by the member, did not
     /// reference this certificate, or was not a positive debit.
     MalformedHistory,
+    /// The presented history already holds as many spends as the station admits
+    /// against one certificate, so it would refuse this one, with no
+    /// equivocation record.
+    SpendLimitReached,
 }
 
 /// Verifies a counterparty's certificate and a cert-backed spend against it,
@@ -254,7 +258,9 @@ pub enum OfflineSpendVerdict {
 /// tolerance; that the proposal does not expire before the certificate; that the
 /// proposal and the certificate are both unexpired at `now`; that
 /// every history entry verifies, is the member's, and references this
-/// certificate; and that the amount fits the allowance left (`cap − Σ history`).
+/// certificate; that the amount fits the allowance left (`cap − Σ history`); and
+/// that the history leaves room for one more spend under the station's
+/// per-certificate limit.
 /// On success it returns the spend amount and the allowance remaining after it.
 ///
 /// The checks are `rrn_ledger::offline_spend::verify_offline_spend` — the one
@@ -370,6 +376,7 @@ pub fn offline_spend_verify(
             attempted_centi,
         },
         V::MalformedHistory => OfflineSpendVerdict::MalformedHistory,
+        V::SpendLimitReached => OfflineSpendVerdict::SpendLimitReached,
     }
 }
 

@@ -32,7 +32,7 @@ use std::collections::BTreeSet;
 use rrn_crypto::keypair::PublicKey;
 use rrn_identity::address::Address;
 
-use crate::escrow::SignedHeadroomCertificate;
+use crate::escrow::{SignedHeadroomCertificate, MAX_CERT_BACKED_SPENDS};
 use crate::transaction::{SignedProposal, TransactionId};
 
 /// The receiver's verdict on an offline certificate-backed spend.
@@ -90,6 +90,10 @@ pub enum OfflineSpendVerdict {
     /// A presented-history entry was undecodable, not signed by the member, did
     /// not reference this certificate, or was not a positive debit.
     MalformedHistory,
+    /// The presented history already holds as many spends as the station admits
+    /// against one certificate ([`MAX_CERT_BACKED_SPENDS`]), so it would refuse
+    /// this one, with no equivocation record.
+    SpendLimitReached,
 }
 
 impl OfflineSpendVerdict {
@@ -111,6 +115,7 @@ impl OfflineSpendVerdict {
             Self::ProposalInadmissible => "proposal-inadmissible",
             Self::Overspent { .. } => "overspent",
             Self::MalformedHistory => "malformed-history",
+            Self::SpendLimitReached => "spend-limit-reached",
         }
     }
 }
@@ -134,9 +139,10 @@ pub fn certificate_signed_by(cert: &SignedHeadroomCertificate, station: &PublicK
 /// proposal does not expire before the certificate; the proposal and then the
 /// certificate are unexpired at `now`; every history entry
 /// decoded (`Some`), is signed by the member, references this certificate and is
-/// a positive debit; and the amount fits the allowance left (`cap − Σ` distinct
-/// history). A copy of the current proposal in the history is not counted
-/// against itself.
+/// a positive debit; the amount fits the allowance left (`cap − Σ` distinct
+/// history); and the distinct history holds fewer than
+/// [`MAX_CERT_BACKED_SPENDS`] spends. A copy of the current proposal in the
+/// history is not counted against itself.
 pub fn verify_offline_spend(
     cert: &SignedHeadroomCertificate,
     proposal: &SignedProposal,
@@ -221,6 +227,10 @@ pub fn verify_offline_spend(
             available_centi: available,
             attempted_centi: p.amount_centi,
         };
+    }
+    // `seen` holds this spend too.
+    if seen.len() > MAX_CERT_BACKED_SPENDS {
+        return SpendLimitReached;
     }
     Ok {
         amount_centi: p.amount_centi,
@@ -379,6 +389,27 @@ mod tests {
     }
 
     #[test]
+    fn a_history_at_the_spend_limit_leaves_no_room_for_another() {
+        let s = scene();
+        let history: Vec<_> = (0..MAX_CERT_BACKED_SPENDS as u64)
+            .map(|n| Some(s.spend(1, n)))
+            .collect();
+        let next = s.spend(1, MAX_CERT_BACKED_SPENDS as u64);
+        let v = s.verify(&next, &history, 1_000);
+        assert_eq!(v, OfflineSpendVerdict::SpendLimitReached);
+        assert_eq!(v.slug(), "spend-limit-reached");
+        // A repeat of a presented spend is not a new one, and neither is the
+        // spend itself.
+        let mut repeated = history[1..].to_vec();
+        repeated.push(history[1].clone());
+        repeated.push(Some(next.clone()));
+        assert!(matches!(
+            s.verify(&next, &repeated, 1_000),
+            OfflineSpendVerdict::Ok { .. }
+        ));
+    }
+
+    #[test]
     fn slugs_are_distinct() {
         let all = [
             OfflineSpendVerdict::Ok {
@@ -401,6 +432,7 @@ mod tests {
                 attempted_centi: 0,
             },
             OfflineSpendVerdict::MalformedHistory,
+            OfflineSpendVerdict::SpendLimitReached,
         ];
         let slugs: BTreeSet<&str> = all.iter().map(|v| v.slug()).collect();
         assert_eq!(slugs.len(), all.len());

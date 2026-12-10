@@ -610,6 +610,7 @@ fn describe(v: &OfflineSpendVerdict) -> VerdictVector {
         }
         OfflineSpendVerdict::ProposalInadmissible => out.kind = "proposal_inadmissible".to_string(),
         OfflineSpendVerdict::MalformedHistory => out.kind = "malformed_history".to_string(),
+        OfflineSpendVerdict::SpendLimitReached => out.kind = "spend_limit_reached".to_string(),
     }
     out
 }
