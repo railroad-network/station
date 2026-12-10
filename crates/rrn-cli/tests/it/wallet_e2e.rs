@@ -2313,6 +2313,39 @@ async fn start_new_chain_is_refused_while_the_guard_is_ahead_of_the_home() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_new_chain_is_refused_while_the_guard_is_unreadable() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member, _) = abandoned_only_home(&h, dir.path()).await;
+    let key = dir.path().join("key.rrnwallet");
+    std::fs::copy(home.join("member.rrnwallet"), &key).unwrap();
+    let fresh = dir.path().join("fresh");
+    restore_wallet(&h, &fresh, &key).await;
+    pair_and_confirm(&h, &fresh, &member).await;
+    let guard = guard_file(&fresh, &member);
+    std::fs::write(&guard, "garbage").unwrap();
+    let shown = std::fs::canonicalize(&guard).unwrap();
+
+    let stderr = wfail(&fresh, Some(PASS), &["sync", "--start-new-chain"]).await;
+    assert!(
+        stderr.contains("cannot be read")
+            && stderr.contains(&format!("Remove {}", shown.display())),
+        "got: {stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&guard).unwrap(), "garbage");
+    assert_eq!(
+        wjson(&fresh, &["status"]).await["unknown_reason"],
+        "restored",
+        "nothing changed"
+    );
+
+    std::fs::remove_file(&guard).unwrap();
+    let started = wjson(&fresh, &["sync", "--start-new-chain"]).await;
+    assert_eq!(started["chain_state"], "fresh", "{started}");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_homes_of_one_key_on_one_machine_never_fork() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();

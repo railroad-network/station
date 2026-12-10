@@ -256,6 +256,10 @@ impl Guard {
         &self.member
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn read(&self) -> io::Result<Recorded> {
         let bytes = match std::fs::read(&self.path) {
             Ok(b) => b,

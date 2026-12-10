@@ -1314,6 +1314,14 @@ impl Wallet {
             .and_then(|b| <[u8; 32]>::try_from(b).ok());
         let guard_head = match self.guard.read().context("read the wallet guard")? {
             Recorded::Head(head) => head,
+            Recorded::Unreadable if start_new_chain => bail!(
+                "this machine's wallet guard {path} cannot be read, so the wallet cannot tell \
+                 whether another copy of this key on this machine signed above this wallet \
+                 home's chain; --start-new-chain could sign below it. Remove {path} only if you \
+                 are sure no copy of this key on this machine signed, then run it again; nothing \
+                 changed",
+                path = self.guard.path().display()
+            ),
             Recorded::Missing | Recorded::Unreadable => None,
         };
         let local = self.local_head()?;
