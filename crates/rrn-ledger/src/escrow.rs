@@ -26,8 +26,8 @@
 //!   certificate". Content-addressed by [`RequestId`].
 //! - [`HeadroomCertificate`] — station-signed grant, naming the request it
 //!   honors. Content-addressed by [`CertId`].
-//! - [`CertificateReturn`] — member-signed early return, releasing the reserved
-//!   remainder before expiry.
+//! - [`CertificateReturn`] — member-signed early return, declaring what was
+//!   spent and releasing the rest of the cap before expiry (ADR-0040).
 //!
 //! The request and the certificate are **both** appended to the log, request
 //! first, so replay can prove member consent and the station's grant

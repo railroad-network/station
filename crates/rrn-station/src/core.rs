@@ -1567,9 +1567,10 @@ impl Core {
     /// member's *own* headroom).
     ///
     /// Only a **live** certificate exports — one still `Outstanding` and within its
-    /// offline-spend admission window (matching `cert_list`). A returned or expired
-    /// certificate reserves nothing and a spend against it is refused, so printing
-    /// a valid-looking card from one would mislead; the request is refused instead.
+    /// offline-spend admission window (matching `cert_list`). An expired
+    /// certificate admits no spend, and a returned one admits only what its return
+    /// declared, so printing a valid-looking card from either would mislead; the
+    /// request is refused instead.
     fn m_cert_export(&self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
         let params: rpc::CertExportParams = parse_params(req)?;
         let id = rrn_ledger::escrow::CertId(Hash::from_bytes(parse_record_hash(&params.cert_id)?));
@@ -5262,9 +5263,9 @@ impl Core {
                 ),
                 Err(_) => return Ok(refused_disposition(RefusalReason::Rejected)),
             },
-            // A certificate return releases escrow the station granted; late
-            // admission is safe (ADR-0021 §2), so it rides DTN like any member
-            // record.
+            // A certificate return releases escrow the station granted, down to
+            // what it declares spent; late admission is safe (ADR-0021 §2,
+            // ADR-0040 §1), so it rides DTN like any member record.
             Some(KIND_CERT_RETURN) => match from_canonical_bytes::<CertificateReturn>(bytes) {
                 Ok(payload) => engine.submit_certificate_return(
                     SignedPayload {
@@ -10728,7 +10729,7 @@ mod tests {
         assert_eq!(consumed_of(&core, &cert), 300);
     }
 
-    /// A member-signed certificate return rides DTN and releases the escrow;
+    /// A member-signed certificate return rides DTN and retires the certificate;
     /// an overspend is refused `cert-overspent`; and a certificate *request*,
     /// which needs the station's live signed reply, is refused `unroutable-kind`.
     #[test]
