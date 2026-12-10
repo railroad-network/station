@@ -406,7 +406,12 @@ impl TryFrom<CBOR> for CertificateReturn {
             member: map.extract::<&str, Address>("member")?,
             cert_id: map.extract::<&str, CertId>("cert_id")?,
             returned_at: map.extract::<&str, i64>("returned_at")?,
-            spent_centi: map.get::<&str, i64>("spent_centi"),
+            // Present but not an integer is malformed, not absent: read as
+            // absent it would declare the whole cap.
+            spent_centi: map
+                .get::<&str, CBOR>("spent_centi")
+                .map(i64::try_from)
+                .transpose()?,
         })
     }
 }
@@ -1135,6 +1140,18 @@ mod tests {
             from_canonical_bytes::<CertificateReturn>(&bytes).unwrap(),
             declared
         );
+    }
+
+    #[test]
+    fn a_return_with_a_non_integer_spent_is_refused_at_decode() {
+        let mut map = Map::new();
+        map.insert("kind", CERT_RETURN_KIND);
+        map.insert("member", addr());
+        map.insert("cert_id", CertId(Hash::of(b"cert")));
+        map.insert("returned_at", 42);
+        map.insert("spent_centi", "300");
+        let bytes = CBOR::from(map).to_cbor_data();
+        assert!(from_canonical_bytes::<CertificateReturn>(&bytes).is_err());
     }
 
     #[test]

@@ -1461,6 +1461,7 @@ impl Core {
             &log,
             &station_pk,
             &self.settlement,
+            &self.credit,
         );
         ok(&rpc::TransactionsResult { transactions })
     }
@@ -10877,7 +10878,7 @@ mod tests {
         );
 
         // The stranded receiver can see the proof behind their refused spend.
-        assert!(snap.equivocation_for_cert(&cert).is_some());
+        assert_eq!(snap.equivocations_for_cert(&cert).count(), 1);
 
         // Re-present the refused spend as a fresh outbox entry (a new
         // presentation, so not idempotent-served): it is refused again, and no
@@ -11388,6 +11389,45 @@ mod tests {
         let recs = equivocations(&core);
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].payload.basis, EquivocationBasis::CertReturn);
+    }
+
+    /// One certificate can carry a record on each basis, and a receiver asking
+    /// for its proof sees both.
+    #[test]
+    fn a_certificate_breached_on_both_bases_shows_both_records() {
+        let mut core = test_core();
+        let alice = Keypair::generate();
+        let bob = Keypair::generate();
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let cert = issue_cert_for(&core, &alice, 500, 1000); // alice nonce 0
+        let spend0 = cert_backed_proposal(&alice, &bob, 100, cert, 1, 900, 901_000);
+        let e0 = outbox_entry(&alice, 0, zero(), &spend0, 1000);
+        let ret = cert_return(&alice, cert, Some(100), 1000);
+        let e1 = outbox_entry(&alice, 1, e0.payload.entry_hash(), &ret, 1000);
+        let past_declaration = cert_backed_proposal(&alice, &bob, 50, cert, 2, 900, 901_000);
+        let e2 = outbox_entry(&alice, 2, e1.payload.entry_hash(), &past_declaration, 1000);
+        let past_cap = cert_backed_proposal(&alice, &bob, 450, cert, 3, 900, 901_000);
+        let e3 = outbox_entry(&alice, 3, e2.payload.entry_hash(), &past_cap, 1000);
+        submit_bundle(&mut core, &[e0, e1, e2, e3], 1000);
+
+        let snap = rrn_ledger::state::LedgerSnapshot::derive(
+            &AppendLog::new(&core.db),
+            &core.station_pubkey(),
+        )
+        .unwrap();
+        let mut bases: Vec<_> = snap
+            .equivocations_for_cert(&cert)
+            .map(|r| r.payload.basis)
+            .collect();
+        bases.sort_by_key(|b| b.as_str());
+        assert_eq!(
+            bases,
+            [
+                EquivocationBasis::CertOverspend,
+                EquivocationBasis::CertReturn
+            ]
+        );
     }
 
     /// After a return without a declaration, a spend within the cap admits

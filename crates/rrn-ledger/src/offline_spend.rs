@@ -74,7 +74,9 @@ pub enum OfflineSpendVerdict {
     /// signs (ADR-0021 §4).
     ProposalExpiresBeforeCertificate,
     /// The proposal itself had expired by the receiver's clock. The station
-    /// judges proposal expiry before the certificate carve-out.
+    /// judges a cert-backed spend by its certificate's window (ADR-0040 §6),
+    /// but a proposal that expires no earlier than its certificate (checked
+    /// above) is past the certificate's expiry too.
     ProposalExpired,
     /// The station would refuse the proposal for a payload reason independent of
     /// the certificate: an inverted window, an over-long memo, or an oracle tier

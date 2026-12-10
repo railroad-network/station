@@ -415,7 +415,8 @@ pub enum WalletCertCmd {
     List,
     /// Return an outstanding certificate early (chained record). The return
     /// declares what this wallet spent against it, or the whole cap when the
-    /// spend history is unknown; later spends past the declaration are refused.
+    /// spend history is unknown. A later spend past the declaration is recorded
+    /// as equivocation, so this wallet refuses to spend against it again.
     Return {
         /// The certificate id, hex or prefix.
         id: String,

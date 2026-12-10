@@ -1407,15 +1407,18 @@ impl LedgerSnapshot {
             .contains_key(&(member.public_key().to_bytes(), position))
     }
 
-    /// The equivocation recorded against `cert_id`, if any — the accessor a
-    /// stranded receiver uses to see the proof behind their refused cert-backed
-    /// spend (the compensation question itself is out of scope; ADR-0021
-    /// residual).
-    pub fn equivocation_for_cert(&self, cert_id: &CertId) -> Option<&SignedEquivocationRecord> {
+    /// Every equivocation recorded against `cert_id`, one per basis — the
+    /// accessor a stranded receiver uses to see the proof behind their refused
+    /// cert-backed spend (the compensation question itself is out of scope;
+    /// ADR-0021 residual).
+    pub fn equivocations_for_cert<'a>(
+        &'a self,
+        cert_id: &'a CertId,
+    ) -> impl Iterator<Item = &'a SignedEquivocationRecord> + 'a {
         self.equivocation_by_cert
             .iter()
-            .find(|((cert, _), _)| cert == cert_id)
-            .and_then(|(_, id)| self.equivocations.get(id))
+            .filter(move |((cert, _), _)| cert == cert_id)
+            .filter_map(|(_, id)| self.equivocations.get(id))
     }
 
     /// Every equivocation record on the log, in content-id order.
@@ -2124,7 +2127,7 @@ mod tests {
             !snap.has_cert_equivocation(&cert_id, EquivocationBasis::CertOverspend),
             "bogus record must not reserve the slot"
         );
-        assert!(snap.equivocation_for_cert(&cert_id).is_none());
+        assert!(snap.equivocations_for_cert(&cert_id).next().is_none());
         assert_eq!(snap.equivocations().count(), 0);
 
         // A genuine record for the same certificate is then indexed normally.

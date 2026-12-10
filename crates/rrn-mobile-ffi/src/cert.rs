@@ -216,8 +216,9 @@ pub enum OfflineSpendVerdict {
     /// (ADR-0021 §4).
     ProposalExpiresBeforeCertificate,
     /// The proposal itself has expired by the receiver's clock (`now >
-    /// proposal.expires_at`): the station judges proposal expiry before the
-    /// certificate carve-out, so it would refuse this spend regardless of the cap.
+    /// proposal.expires_at`). The station judges a cert-backed spend by its
+    /// certificate's window (ADR-0040 §6), but a proposal that expires no
+    /// earlier than its certificate is past the certificate's expiry too.
     ProposalExpired,
     /// The proposal would be refused at the station for a payload reason
     /// independent of the certificate: an inverted window

@@ -510,6 +510,8 @@ pub struct TransactionRow {
     /// Unix seconds the proposal was made (the row's sort key).
     pub timestamp: i64,
     /// Unix seconds an unconfirmed proposal auto-cancels; present while pending.
+    /// For a cert-backed spend it is the certificate's admissibility boundary
+    /// (ADR-0040 §6), and a push event omits it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
     /// Unix seconds the receiver *claims* they confirmed — plausibility-bounded

@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::PublicKey;
 use rrn_identity::address::Address;
+use rrn_ledger::credit::CreditConfig;
 use rrn_ledger::settlement::SettlementConfig;
 use rrn_ledger::state::{LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::{ListingRef, TransactionId};
@@ -37,6 +38,7 @@ pub fn member_transactions(
     log: &AppendLog,
     station: &PublicKey,
     settlement: &SettlementConfig,
+    credit: &CreditConfig,
 ) -> Vec<TransactionRow> {
     let mut rows: Vec<(TransactionId, TransactionRow)> = snapshot
         .iter()
@@ -70,6 +72,13 @@ pub fn member_transactions(
             .and_then(|a| a.confirmation_admitted_at)
         {
             row.settle_by = Some(admitted_at + settlement.window_for(row.oracle_tier) as i64);
+        }
+        // A pending cert-backed spend stays confirmable until its certificate's
+        // admissibility boundary, not its own `expires_at` (ADR-0040 §6).
+        if let Some(TransactionState::Proposed { proposal }) = snapshot.get(id) {
+            if proposal.payload.cert_id.is_some() {
+                row.expires_at = Some(snapshot.confirmable_until(&proposal.payload, credit));
+            }
         }
     }
     rows.into_iter().map(|(_, row)| row).collect()
@@ -152,9 +161,13 @@ pub(crate) fn row_for(state: &TransactionState, member: &Address) -> Option<Tran
         state: state_str.to_string(),
         oracle_tier: proposal.effective_tier(),
         timestamp: proposal.proposed_at,
-        // Only a still-open proposal has a meaningful expiry.
-        expires_at: matches!(state, TransactionState::Proposed { .. })
-            .then_some(proposal.expires_at),
+        // Only a still-open proposal has a meaningful expiry. A cert-backed
+        // spend's is its certificate's window, which `member_transactions`
+        // fills in; a push event leaves it `None` and the phone's refetch
+        // supplies it.
+        expires_at: (matches!(state, TransactionState::Proposed { .. })
+            && proposal.cert_id.is_none())
+        .then_some(proposal.expires_at),
         confirmed_at,
         // Filled by `member_transactions`, which has the settlement config; a push
         // event (events.rs) leaves it `None` and the phone's refetch supplies it.
@@ -168,6 +181,7 @@ pub(crate) fn row_for(state: &TransactionState, member: &Address) -> Option<Tran
 mod tests {
     use super::*;
     use rrn_crypto::keypair::Keypair;
+    use rrn_crypto::signed::SignedPayload;
     use rrn_ledger::transaction::{SignedProposal, TransactionProposal};
 
     /// A `Proposed` state for a proposal from `sender` to `receiver`.
@@ -311,7 +325,15 @@ mod tests {
 
         let log = AppendLog::new(&db);
         let snapshot = LedgerSnapshot::derive(&log, &station_pk).unwrap();
-        let rows = member_transactions(&snapshot, &receiver_addr, None, &log, &station_pk, &config);
+        let rows = member_transactions(
+            &snapshot,
+            &receiver_addr,
+            None,
+            &log,
+            &station_pk,
+            &config,
+            &CreditConfig::default(),
+        );
 
         let tier1 = rows
             .iter()
@@ -329,5 +351,44 @@ mod tests {
             tier2.settle_by,
             Some(admitted_at + DEFAULT_TIER2_WINDOW_SECONDS as i64)
         );
+    }
+
+    #[test]
+    fn a_pending_cert_backed_spend_shows_its_certificates_window() {
+        use rrn_ledger::escrow::{spend_admissible_until, CertificateRequest, HeadroomCertificate};
+        use rrn_ledger::settlement::SettlementConfig;
+
+        let db = rrn_storage::db::Database::open_in_memory().unwrap();
+        rrn_storage::migrations::run(&db).unwrap();
+        let station = Keypair::generate();
+        let sender = Keypair::generate();
+        let sender_addr = Address::from_public_key(sender.public_key());
+        let receiver_addr = Address::from_public_key(Keypair::generate().public_key());
+        let credit = CreditConfig::default();
+        let request = CertificateRequest::new(sender_addr, 500, 0, 1_000);
+        let cert = HeadroomCertificate::new(sender_addr, 500, request.request_id, 1_000, 50_000);
+        let boundary = spend_admissible_until(&cert, &credit);
+        let mut log = AppendLog::new(&db);
+        log.append(SignedPayload::sign(request, &sender), 1_000)
+            .unwrap();
+        log.append(SignedPayload::sign(cert.clone(), &station), 1_000)
+            .unwrap();
+        let spend =
+            TransactionProposal::new(sender_addr, receiver_addr, 100, None, 1, 1_000, 1_010)
+                .with_certificate(cert.cert_id);
+        log.append(SignedProposal::sign(spend, &sender), 1_000)
+            .unwrap();
+
+        let snapshot = LedgerSnapshot::derive(&log, &station.public_key()).unwrap();
+        let rows = member_transactions(
+            &snapshot,
+            &receiver_addr,
+            None,
+            &log,
+            &station.public_key(),
+            &SettlementConfig::default(),
+            &credit,
+        );
+        assert_eq!(rows[0].expires_at, Some(boundary));
     }
 }
