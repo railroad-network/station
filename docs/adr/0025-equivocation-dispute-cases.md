@@ -239,3 +239,14 @@ any ratified direction.
 - ADR-0022 / PR #19 — admission-time anchoring, reused for the sortition seed.
 - The equivocation-record work — records, verification, detection, and reputation
   input; the jury path — the path this ADR governs.
+
+## Amended by ADR-0040 (Accepted, 2026-12-08)
+
+[ADR-0040](0040-certificate-backed-spends-cannot-be-voided-by-their-signer.md)
+adds a third equivocation basis, `cert-return`: a spend that passes the amount a
+member declared when returning a certificate. Its evidence is the member-signed
+return, the admitted spends and the refused spend, and it verifies from those
+records alone. Its case identity is `(member, cert-return, cert_id)` under §1,
+and it feeds the reputation input and the issuance gate (§7) like the other two
+bases. Mechanics 6's evidence bound rises from 16 to 17 items so the return fits
+beside the 15 admitted spends a certificate allows. That limit is unchanged.
