@@ -1319,9 +1319,9 @@ impl LedgerSnapshot {
     }
 
     /// Every certificate held by `member` whose status is `Outstanding`
-    /// (unreturned), in content-id order, **regardless of expiry**. This is the
-    /// structural set; callers that care about time reach for
-    /// [`live_certs_of`](Self::live_certs_of) instead.
+    /// (unreturned), in content-id order, **regardless of expiry**. Callers that
+    /// care what still reserves headroom filter [`certs_of`](Self::certs_of) by
+    /// [`reserved_centi`](CertificateState::reserved_centi) instead.
     pub fn outstanding_certs_of(&self, member: &Address) -> Vec<&CertificateState> {
         self.certs_of(member)
             .filter(|c| matches!(c.status, CertificateStatus::Outstanding))
@@ -1351,27 +1351,6 @@ impl LedgerSnapshot {
         self.certificates
             .values()
             .filter(move |c| c.certificate.payload.member == member)
-    }
-
-    /// Every *live* certificate held by `member` as of `now`: outstanding
-    /// (unreturned) **and** still within the window in which a spend against it
-    /// could be admitted ([`spend_admissible_until`](crate::escrow::spend_admissible_until)).
-    ///
-    /// A certificate past its admissibility boundary reserves nothing, so it
-    /// must not appear as usable, exactly as an expired proposal stops counting
-    /// (ADR-0018 point 2). A returned certificate is not listed, though it may
-    /// still reserve the residual of its declaration ([`certs_of`](Self::certs_of)),
-    /// and counts toward the issuance limit while it does.
-    pub fn live_certs_of(
-        &self,
-        member: &Address,
-        now: i64,
-        config: &CreditConfig,
-    ) -> Vec<&CertificateState> {
-        self.outstanding_certs_of(member)
-            .into_iter()
-            .filter(|c| now <= spend_admissible_until(&c.certificate.payload, config))
-            .collect()
     }
 
     /// Every admitted cert-backed spend against `cert_id`, in transaction-id

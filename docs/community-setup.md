@@ -1175,7 +1175,7 @@ rules apply to the steward):
 
 ```sh
 rrn cert request 10          # reserve a 10-Common certificate (Commons, not centicommons)
-rrn cert list                # what is outstanding, with caps and expiries
+rrn cert list                # what still reserves headroom (returned too), with caps and expiries
 rrn paper cert --cert-id <hex> --out cards/   # print it as a wallet card (Part 5)
 ```
 

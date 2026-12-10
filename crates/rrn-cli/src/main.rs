@@ -471,7 +471,8 @@ enum CertCmd {
         /// Cap to reserve, in Commons, e.g. `10` or `2.50`.
         cap: String,
     },
-    /// List outstanding certificates (defaults to your own).
+    /// List certificates still reserving headroom, returned or not (defaults
+    /// to your own).
     List {
         /// The `rrn1…` address to query; omitted means your own.
         address: Option<String>,
@@ -1324,13 +1325,14 @@ async fn cmd_cert(client: &UnixClient, fmt: Format, cmd: CertCmd) -> Result<()> 
             emit(fmt, &v, || {
                 let r: CertListResult = parse(&v)?;
                 if r.certificates.is_empty() {
-                    return Ok("(no outstanding certificates)".to_string());
+                    return Ok("(no certificates reserving headroom)".to_string());
                 }
                 let mut out = String::new();
                 for c in &r.certificates {
                     out.push_str(&format!(
-                        "{}  remaining {} of {}  expires {}\n",
+                        "{}  {}  remaining {} of {}  expires {}\n",
                         c.cert_id,
+                        c.state,
                         fmt_commons(c.remaining_centi),
                         fmt_commons(c.cap_centi),
                         c.expires_at

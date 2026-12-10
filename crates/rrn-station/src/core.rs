@@ -1524,9 +1524,9 @@ impl Core {
         })
     }
 
-    /// `cert_list` — a member's outstanding headroom certificates. A
-    /// derived read: outstanding certs with caps, expiries, and remaining
-    /// allowance, in content-id order.
+    /// `cert_list` — a member's certificates still reserving headroom, returned
+    /// or not: the set the issuance limit counts (ADR-0040 §1). A derived read,
+    /// in content-id order.
     fn m_cert_list(&self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
         let params: rpc::CertListParams = parse_params(req)?;
         let who = match params.address {
@@ -1540,18 +1540,23 @@ impl Core {
         )
         .map_err(internal)?;
         let certificates = snapshot
-            .live_certs_of(&who, now, &self.credit)
-            .into_iter()
-            .map(|state| {
+            .certs_of(&who)
+            .filter_map(|state| {
+                let reserved_centi = state.reserved_centi(now, &self.credit);
                 let c = &state.certificate.payload;
-                rpc::CertRow {
+                (reserved_centi > 0).then(|| rpc::CertRow {
                     cert_id: hex(&c.cert_id.to_bytes()),
                     cap_centi: c.cap_centi,
                     consumed_centi: state.consumed_centi,
-                    remaining_centi: c.cap_centi.saturating_sub(state.consumed_centi),
+                    remaining_centi: reserved_centi,
                     issued_at: c.issued_at,
                     expires_at: c.expires_at,
-                }
+                    state: match state.status {
+                        rrn_ledger::escrow::CertificateStatus::Outstanding => "outstanding",
+                        rrn_ledger::escrow::CertificateStatus::Returned { .. } => "returned",
+                    }
+                    .to_string(),
+                })
             })
             .collect();
         ok(&rpc::CertListResult { certificates })
@@ -11473,6 +11478,78 @@ mod tests {
         }
         assert_eq!(consumed_of(&core, &cert), 500);
         assert!(equivocations(&core).is_empty());
+    }
+
+    /// `cert_list` lists exactly what the issuance limit counts (ADR-0040 §1):
+    /// a returned certificate whose declaration still reserves headroom, but
+    /// not one spent to its cap. The returned one stays unexportable.
+    #[test]
+    fn cert_list_shows_every_certificate_that_still_reserves_headroom() {
+        let mut core = test_core();
+        let alice = Keypair::generate();
+        let bob = Keypair::generate();
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let held = issue_cert_for(&core, &alice, 300, 1000);
+        let returned = issue_cert_for(&core, &alice, 500, 1000);
+        let spent = issue_cert_for(&core, &alice, 100, 1000);
+        let e0 = outbox_entry(
+            &alice,
+            0,
+            zero(),
+            &cert_backed_proposal(&alice, &bob, 100, returned, 3, 900, 901_000),
+            1000,
+        );
+        let e1 = outbox_entry(
+            &alice,
+            1,
+            e0.payload.entry_hash(),
+            &cert_return(&alice, returned, Some(300), 1000),
+            1000,
+        );
+        let e2 = outbox_entry(
+            &alice,
+            2,
+            e1.payload.entry_hash(),
+            &cert_backed_proposal(&alice, &bob, 100, spent, 4, 900, 901_000),
+            1000,
+        );
+        let receipt = submit_bundle(&mut core, &[e0, e1, e2], 1000);
+        for outcome in &receipt.payload.outcomes {
+            assert!(matches!(outcome.disposition, Disposition::Admitted { .. }));
+        }
+
+        let list = call(
+            &mut core,
+            "cert_list",
+            serde_json::json!({ "address": Address::from_public_key(alice.public_key()).to_string() }),
+        );
+        let mut rows: Vec<(String, String, i64)> = list["certificates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["cert_id"].as_str().unwrap().to_string(),
+                    r["state"].as_str().unwrap().to_string(),
+                    r["remaining_centi"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        rows.sort();
+        let mut want = vec![
+            (hex(&held.to_bytes()), "outstanding".to_string(), 300),
+            (hex(&returned.to_bytes()), "returned".to_string(), 200),
+        ];
+        want.sort();
+        assert_eq!(rows, want, "{list}");
+
+        let err = call_err(
+            &mut core,
+            "cert_export",
+            serde_json::json!({ "cert_id": hex(&returned.to_bytes()) }),
+        );
+        assert!(err.message.contains("not live"), "got: {}", err.message);
     }
 
     /// A bundle mixing a good record, a bad signature, an already-admitted
