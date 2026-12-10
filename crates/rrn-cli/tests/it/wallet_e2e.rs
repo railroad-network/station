@@ -2433,13 +2433,12 @@ async fn a_guard_one_ahead_after_a_crash_reanchors_and_warns() {
     wjson(&home, &["sync"]).await;
     wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
     wjson(&home, &["submit"]).await;
-    let lost_entry = hex(&Hash::of(&now_secs().to_le_bytes()).to_bytes());
-    std::fs::write(
-        guard_file(&home, &member),
-        serde_json::json!({ "v": 1, "member": member, "position": 1, "entry_hash": lost_entry })
-            .to_string(),
-    )
-    .unwrap();
+    write_guard(
+        &home,
+        &member,
+        1,
+        &Hash::of(&now_secs().to_le_bytes()).to_bytes(),
+    );
 
     let status = wjson(&home, &["status"]).await;
     assert_eq!(status["unknown_reason"], "guard-mismatch", "{status}");
@@ -2456,6 +2455,84 @@ async fn a_guard_one_ahead_after_a_crash_reanchors_and_warns() {
     assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
     assert_eq!(wjson(&home, &["status"]).await["head_position"], 2);
     assert!(!station_recorded_fork(&h.station_data_dir(), &member));
+    h.shutdown().await;
+}
+
+/// Overwrites `member`'s guard on the machine `home` is on, as another copy of
+/// the home on this machine would have left it.
+fn write_guard(home: &Path, member: &str, position: u64, entry_hash: &[u8; 32]) {
+    std::fs::write(
+        guard_file(home, member),
+        serde_json::json!({
+            "v": 1,
+            "member": member,
+            "position": position,
+            "entry_hash": hex(entry_hash),
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guard_with_another_record_at_the_head_blocks_signing() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    write_guard(&home, &member, 0, &[7u8; 32]);
+    let other_copy = std::fs::read(guard_file(&home, &member)).unwrap();
+
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "unknown", "{synced}");
+    assert_eq!(synced["unknown_reason"], "guard-mismatch", "{synced}");
+    assert!(
+        synced["blocked"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("signed a different record at position 0"),
+        "{synced}"
+    );
+    let stderr = wfail(&home, Some(PASS), &["pay", &h.station_addr, "1.00"]).await;
+    assert!(stderr.contains("rrn wallet sync"), "got: {stderr}");
+    assert_eq!(
+        std::fs::read(guard_file(&home, &member)).unwrap(),
+        other_copy,
+        "the other copy's guard is kept"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guard_ahead_answered_by_a_replica_stays_unknown() {
+    let h = Harness::start(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["vote", &"ab".repeat(32), "yes"]).await;
+    write_guard(&home, &member, 3, &[9u8; 32]);
+    let other_copy = std::fs::read(guard_file(&home, &member)).unwrap();
+
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "unknown", "{synced}");
+    assert_eq!(synced["reanchored"], false, "{synced}");
+    assert!(
+        synced["blocked"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("read replica"),
+        "{synced}"
+    );
+    assert_eq!(
+        std::fs::read(guard_file(&home, &member)).unwrap(),
+        other_copy,
+        "the other copy's guard is kept"
+    );
+    assert_eq!(wjson(&home, &["status"]).await["head_position"], 0);
     h.shutdown().await;
 }
 
