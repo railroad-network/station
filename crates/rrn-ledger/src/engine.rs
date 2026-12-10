@@ -397,13 +397,13 @@ impl<'db> Engine<'db> {
             return Err(Error::EquivocationBlocked);
         }
 
-        let outstanding = snapshot
+        let reserving = snapshot
             .certs_of(&r.member)
             .filter(|c| c.reserved_centi(now, &self.credit) > 0)
             .count() as u32;
-        if outstanding >= self.credit.cert_max_outstanding {
+        if reserving >= self.credit.cert_max_outstanding {
             return Err(Error::TooManyCertificates {
-                outstanding,
+                reserving,
                 max: self.credit.cert_max_outstanding,
             });
         }
@@ -2002,7 +2002,7 @@ mod tests {
         assert!(matches!(
             engine.submit_certificate_request(signed_cert_request(&alice, 100, 4, 100), 100),
             Err(Error::TooManyCertificates {
-                outstanding: 4,
+                reserving: 4,
                 max: 4
             })
         ));

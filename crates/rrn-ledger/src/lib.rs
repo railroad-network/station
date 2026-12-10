@@ -234,10 +234,10 @@ pub enum Error {
     /// returned or not; one must be spent out, returned with a declaration that
     /// releases it, or reach its admissibility boundary before another is issued
     /// (ADR-0021 §1).
-    #[error("too many outstanding certificates: {outstanding} held, max {max}")]
+    #[error("too many outstanding certificates: {reserving} held, max {max}")]
     TooManyCertificates {
         /// How many of the member's certificates still reserve headroom.
-        outstanding: u32,
+        reserving: u32,
         /// The configured ceiling.
         max: u32,
     },
