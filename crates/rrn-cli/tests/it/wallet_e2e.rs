@@ -2560,19 +2560,22 @@ async fn a_recreated_home_that_reuses_the_inode_is_caught() {
     wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
     wjson(&home, &["submit"]).await;
 
-    let mut attempts = 0;
-    let mut inode_reused = false;
+    let restore_files = || {
+        for name in ["wallet.db", "member.rrnwallet"] {
+            let _ = std::fs::remove_file(home.join(name));
+            std::fs::copy(backup.join(name), home.join(name)).unwrap();
+        }
+        std::fs::metadata(home.join("wallet.db")).unwrap().ino() == inode
+    };
+    let mut via = "files deleted and copied back";
+    let mut attempts = 1;
+    let mut inode_reused = restore_files();
     while attempts < 32 && !inode_reused {
+        via = "home deleted and re-created";
         attempts += 1;
         std::fs::remove_dir_all(&home).unwrap();
         std::fs::create_dir(&home).unwrap();
-        std::fs::copy(backup.join("wallet.db"), home.join("wallet.db")).unwrap();
-        std::fs::copy(
-            backup.join("member.rrnwallet"),
-            home.join("member.rrnwallet"),
-        )
-        .unwrap();
-        inode_reused = std::fs::metadata(home.join("wallet.db")).unwrap().ino() == inode;
+        inode_reused = restore_files();
     }
     let fs = Command::new("stat")
         .args(["-f", "-c", "%T"])
@@ -2580,7 +2583,7 @@ async fn a_recreated_home_that_reuses_the_inode_is_caught() {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
-    println!("fs={fs} inode_reused={inode_reused} attempts={attempts}");
+    println!("fs={fs} inode_reused={inode_reused} attempts={attempts} via={via}");
 
     let (ok, stdout, stderr) = run_wallet(&home, Some(PASS), &["status"]);
     assert!(ok, "{stderr}");
