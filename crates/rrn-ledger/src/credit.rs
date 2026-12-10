@@ -92,8 +92,8 @@ pub const DEFAULT_CERT_MAX_CAP_CENTI: i64 = 1_000;
 /// `[credit] cert_delivery_grace_seconds`.
 pub const DEFAULT_CERT_DELIVERY_GRACE_SECS: i64 = 14 * 24 * 60 * 60;
 
-/// The default cap on the number of simultaneously outstanding certificates one
-/// member may hold: 4 (ADR-0021 §1).
+/// The default cap on the number of certificates still reserving headroom that
+/// one member may hold: 4 (ADR-0021 §1).
 ///
 /// Bounds per-member idle-escrow sprawl and the receipt-verification effort an
 /// offline receiver faces when checking a spender's presented history.
@@ -117,8 +117,8 @@ pub struct CreditConfig {
     /// is still held. See [`DEFAULT_CERT_DELIVERY_GRACE_SECS`] and
     /// [`crate::escrow::spend_admissible_until`].
     pub cert_delivery_grace_seconds: i64,
-    /// The maximum number of simultaneously outstanding certificates one member
-    /// may hold. See [`DEFAULT_CERT_MAX_OUTSTANDING`].
+    /// The maximum number of certificates still reserving headroom one member
+    /// may hold, returned or not. See [`DEFAULT_CERT_MAX_OUTSTANDING`].
     pub cert_max_outstanding: u32,
 }
 

@@ -1357,12 +1357,11 @@ impl LedgerSnapshot {
     /// (unreturned) **and** still within the window in which a spend against it
     /// could be admitted ([`spend_admissible_until`](crate::escrow::spend_admissible_until)).
     ///
-    /// This is the set that counts toward the issuance limit
-    /// (`cert_max_outstanding`): a certificate past its admissibility boundary
-    /// reserves nothing, so it must not block new issuance or appear as usable —
-    /// exactly as an expired proposal stops counting (ADR-0018 point 2). A
-    /// returned certificate does not count, though it may still reserve the
-    /// residual of its declaration ([`certs_of`](Self::certs_of)).
+    /// A certificate past its admissibility boundary reserves nothing, so it
+    /// must not appear as usable, exactly as an expired proposal stops counting
+    /// (ADR-0018 point 2). A returned certificate is not listed, though it may
+    /// still reserve the residual of its declaration ([`certs_of`](Self::certs_of)),
+    /// and counts toward the issuance limit while it does.
     pub fn live_certs_of(
         &self,
         member: &Address,

@@ -839,6 +839,48 @@ fn a_receiver_with_the_full_history_refuses_a_spend_past_the_count_limit() {
     ));
 }
 
+/// A returned certificate that still reserves headroom can still be spent
+/// against, so it counts toward the issuance limit (ADR-0021 §1) until its
+/// reservation releases.
+#[test]
+fn a_returned_certificate_still_reserving_headroom_counts_toward_the_issuance_limit() {
+    let db = fresh_db();
+    let (alice, bob, station) = (
+        Keypair::generate(),
+        Keypair::generate(),
+        Keypair::generate(),
+    );
+    let cfg = CreditConfig::default();
+    enroll(&db, &station, &alice);
+    enroll(&db, &station, &bob);
+    let now = 1_000;
+    let mut engine = Engine::new(&db, station.clone()).with_credit_config(cfg);
+    let certs: Vec<CertId> = (0..cfg.cert_max_outstanding)
+        .map(|_| {
+            let cert = issue(&mut engine, &db, &station, &alice, 10, now);
+            engine
+                .submit_certificate_return(signed_return(&alice, cert, None, now), now)
+                .unwrap();
+            cert
+        })
+        .collect();
+    let request = |nonce| {
+        SignedPayload::sign(
+            CertificateRequest::new(addr(&alice), 10, nonce, now),
+            &alice,
+        )
+    };
+    assert!(matches!(
+        engine.submit_certificate_request(request(next_nonce(&db, &station, &alice)), now),
+        Err(Error::TooManyCertificates { .. })
+    ));
+    let spend = cert_proposal(&db, &station, &alice, &bob, 10, certs[0], now);
+    engine.submit_proposal(spend, now).unwrap();
+    engine
+        .submit_certificate_request(request(next_nonce(&db, &station, &alice)), now)
+        .unwrap();
+}
+
 // --- The ADR-0021 §6 floor invariant proptest --------------------------------
 
 /// One generated operation against the ledger. The generator proposes each; the

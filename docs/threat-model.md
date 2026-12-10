@@ -1204,7 +1204,8 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   remaining cap for its member exactly as a pending signed debit, so a request
   whose cap would take the projected position below the floor is refused — stacked
   requests can no more breach the floor than stacked proposals can. The
-  per-member outstanding cap (`cert_max_outstanding`, default 4) and the
+  per-member cap on certificates that still reserve headroom, returned or not
+  (`cert_max_outstanding`, default 4), and the
   per-certificate cap (`cert_max_cap_centi`, default 10 Commons) bound both idle
   escrow and the honest-receiver worst-case incident exposure.
 - *Threat: reserved headroom that never releases (a self-inflicted denial of

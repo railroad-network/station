@@ -229,12 +229,14 @@ pub enum Error {
         /// The configured maximum ([`credit::CreditConfig::cert_max_cap_centi`]).
         max: i64,
     },
-    /// The member already holds the maximum number of outstanding certificates
-    /// ([`credit::CreditConfig::cert_max_outstanding`]); they must return or let
-    /// one expire before requesting another (ADR-0021 §1).
+    /// The member already holds the maximum number of certificates that still
+    /// reserve headroom ([`credit::CreditConfig::cert_max_outstanding`]),
+    /// returned or not; one must be spent out, returned with a declaration that
+    /// releases it, or reach its admissibility boundary before another is issued
+    /// (ADR-0021 §1).
     #[error("too many outstanding certificates: {outstanding} held, max {max}")]
     TooManyCertificates {
-        /// How many the member currently holds outstanding.
+        /// How many of the member's certificates still reserve headroom.
         outstanding: u32,
         /// The configured ceiling.
         max: u32,

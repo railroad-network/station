@@ -1539,8 +1539,8 @@ impl Core {
         )
         .map_err(internal)?;
         // Only *live* certificates — an expired one reserves nothing, so listing
-        // it with a full remaining allowance would mislead (matches the reservation
-        // and the issuance count).
+        // it with a full remaining allowance would mislead (matches the
+        // reservation).
         let certificates = snapshot
             .live_certs_of(&who, now, &self.credit)
             .into_iter()

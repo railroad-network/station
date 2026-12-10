@@ -1152,7 +1152,7 @@ defaults shown):
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `cert_max_cap_centi` | 1000 (10 Commons) | The most one certificate can reserve. |
-| `cert_max_outstanding` | 4 | How many live certificates one member may hold. |
+| `cert_max_outstanding` | 4 | How many certificates still reserving headroom one member may hold, returned or not. |
 | `cert_validity_seconds` | 7 days | How long a certificate can be spent against. |
 | `cert_delivery_grace_seconds` | 14 days | How late a spend against it may *arrive* and still be admitted. |
 

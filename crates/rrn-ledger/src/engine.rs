@@ -403,10 +403,13 @@ impl<'db> Engine<'db> {
             return Err(Error::EquivocationBlocked);
         }
 
-        // Bound per-member idle-escrow sprawl. Only *live* certificates count —
-        // one past its admissibility boundary reserves nothing, so it must not
-        // block new issuance (mirrors how an expired proposal stops counting).
-        let outstanding = snapshot.live_certs_of(&r.member, now, &self.credit).len() as u32;
+        // Bound per-member idle-escrow sprawl. A certificate counts while it
+        // reserves headroom, returned or not, since a spend against it can still
+        // be admitted.
+        let outstanding = snapshot
+            .certs_of(&r.member)
+            .filter(|c| c.reserved_centi(now, &self.credit) > 0)
+            .count() as u32;
         if outstanding >= self.credit.cert_max_outstanding {
             return Err(Error::TooManyCertificates {
                 outstanding,
