@@ -70,7 +70,7 @@ use rrn_storage::outbox::{AckOutcome, NewOutboxEntry, OutboxRow, OutboxStore};
 use rrn_storage::wallet_meta::WalletMeta;
 use zeroize::Zeroizing;
 
-use crate::wallet_guard::{ChainHead, Guard, GuardDir, KeyLock, Recorded};
+use crate::wallet_guard::{planned_canonical, ChainHead, Guard, GuardDir, KeyLock, Recorded};
 use crate::{ColorMode, Format};
 
 /// The wallet's on-disk metadata schema version.
@@ -377,6 +377,16 @@ pub enum WalletCmd {
     },
     /// Your transactions, read live from the station over the channel.
     Transactions,
+    /// Back up this wallet home into a new, empty folder.
+    ///
+    /// The copy is marked restored: a wallet restored from it signs nothing
+    /// until `rrn wallet sync` reaches the writer. To restore, copy the folder
+    /// to the wallet home's path, or pass it with `--home`. No passphrase.
+    Backup {
+        /// The folder to write; it must be empty or not exist yet, and lie
+        /// outside the wallet home.
+        out: PathBuf,
+    },
 }
 
 /// `rrn wallet cert …`.
@@ -511,6 +521,7 @@ pub async fn cmd_wallet(
         WalletCmd::Abandon { record_hash } => wallet.cmd_abandon(fmt, &record_hash),
         WalletCmd::Show { pending, all } => wallet.cmd_show(fmt, color, pending, all),
         WalletCmd::Transactions => wallet.cmd_transactions(fmt, color).await,
+        WalletCmd::Backup { out } => wallet.cmd_backup(fmt, &out),
     }
 }
 
@@ -1601,6 +1612,62 @@ impl Wallet {
                     .collect::<Vec<_>>(),
             }),
             || Ok(text),
+        )
+    }
+
+    /// Writes a copy of this home that is already a restored wallet (ADR-0028
+    /// §7): the key file, and a consistent snapshot of `wallet.db` marked
+    /// `unknown` (`restored`) with no instance binding. The lock is never
+    /// copied, and the guard stays where it is.
+    fn cmd_backup(&self, fmt: Format, out: &Path) -> Result<()> {
+        let home = std::fs::canonicalize(&self.home).context("resolve the wallet home")?;
+        if planned_canonical(out)?.starts_with(&home) {
+            bail!("the backup folder must be outside the wallet home");
+        }
+        let occupied = match std::fs::read_dir(out) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e).with_context(|| format!("read {}", out.display())),
+        };
+        if occupied {
+            bail!(
+                "{} is not empty; choose a new or empty folder",
+                out.display()
+            );
+        }
+        std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
+        set_dir_private(out);
+
+        let key_file = out.join(MEMBER_WALLET_FILE);
+        std::fs::copy(self.wallet_path(), &key_file).context("copy member.rrnwallet")?;
+        set_file_private(&key_file);
+        let db_path = out.join("wallet.db");
+        rrn_storage::db::snapshot_to(&self.home.join("wallet.db"), &db_path)
+            .context("snapshot wallet.db")?;
+        {
+            let db = Database::open(&db_path).context("open the backup's wallet.db")?;
+            let mut meta = WalletMeta::new(&db);
+            meta.set(K_CHAIN_STATE, "unknown")?;
+            meta.set(K_UNKNOWN_REASON, UnknownReason::Restored.as_str())?;
+            meta.delete(K_INSTANCE_BINDING)?;
+        }
+        set_file_private(&db_path);
+        sync_dir_and_files(out)?;
+
+        crate::emit(
+            fmt,
+            &json!({
+                "backup": out.display().to_string(),
+                "chain_state": "unknown",
+                "unknown_reason": UnknownReason::Restored.as_str(),
+            }),
+            || {
+                Ok(format!(
+                    "wallet backed up to {}; a wallet restored from it signs nothing until `rrn \
+                     wallet sync` reaches the writer",
+                    out.display()
+                ))
+            },
         )
     }
 
@@ -3195,6 +3262,16 @@ fn short_hex(bytes: &[u8]) -> String {
 }
 
 /// Sets `0o700` on the wallet home (best effort; unsupported off-unix).
+fn set_file_private(file: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+}
+
 fn set_dir_private(dir: &Path) {
     #[cfg(unix)]
     {

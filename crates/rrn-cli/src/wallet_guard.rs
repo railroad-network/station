@@ -117,8 +117,8 @@ impl GuardDir {
 }
 
 /// `path` made absolute with every existing ancestor's symlinks resolved, so a
-/// directory not created yet still compares against the canonical home.
-fn planned_canonical(path: &Path) -> Result<PathBuf> {
+/// directory not created yet still compares against a canonical home.
+pub(crate) fn planned_canonical(path: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(path).context("resolve the wallet guard dir")?;
     let mut existing = absolute.as_path();
     let mut rest = Vec::new();

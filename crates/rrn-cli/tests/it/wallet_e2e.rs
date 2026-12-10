@@ -2454,6 +2454,95 @@ async fn a_guard_one_ahead_after_a_crash_reanchors_and_warns() {
     h.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wallet_backup_restores_as_unknown_restored() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    wjson(&home, &["cert", "request", "5"]).await;
+
+    let backup = dir.path().join("backup");
+    let (ok, stdout, stderr) = run_wallet(&home, None, &["backup", backup.to_str().unwrap()]);
+    assert!(ok, "backup needs no passphrase: {stderr}");
+    let written: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(written["chain_state"], "unknown", "{written}");
+    assert_eq!(written["unknown_reason"], "restored", "{written}");
+    let mut names: Vec<String> = std::fs::read_dir(&backup)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["member.rrnwallet", "wallet.db"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&backup), 0o700);
+        assert_eq!(mode(&backup.join("member.rrnwallet")), 0o600);
+        assert_eq!(mode(&backup.join("wallet.db")), 0o600);
+    }
+    assert!(wallet_meta(&backup, "instance_binding").is_none());
+
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    restore_home(&backup, &home);
+
+    let (ok, stdout, stderr) = run_wallet(&home, Some(PASS), &["status"]);
+    assert!(ok, "{stderr}");
+    assert!(
+        stderr.is_empty(),
+        "a restored backup is not demoted again: {stderr}"
+    );
+    let status: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(status["chain_state"], "unknown", "{status}");
+    assert_eq!(status["unknown_reason"], "restored", "{status}");
+    let stderr = wfail(&home, Some(PASS), &["pay", &h.station_addr, "1.00"]).await;
+    assert!(stderr.contains("rrn wallet sync"), "got: {stderr}");
+
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "anchored", "{synced}");
+    assert_eq!(synced["reanchored"], true, "{synced}");
+    let list = wjson(&home, &["cert", "list"]).await;
+    assert_eq!(list["certificates"][0]["history"], "unknown", "{list}");
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    let submitted = wjson(&home, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
+    assert!(!station_recorded_fork(&h.station_data_dir(), &member));
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_refuses_a_non_empty_target_or_one_inside_the_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let station = Address::from_public_key(Keypair::generate().public_key()).to_string();
+    let (home, _) = init_wallet(dir.path(), "w", &station).await;
+
+    let full = dir.path().join("full");
+    std::fs::create_dir(&full).unwrap();
+    std::fs::write(full.join("keep.txt"), "mine").unwrap();
+    let stderr = wfail(&home, None, &["backup", full.to_str().unwrap()]).await;
+    assert!(stderr.contains("is not empty"), "got: {stderr}");
+    assert_eq!(std::fs::read_dir(&full).unwrap().count(), 1);
+
+    for inside in [home.clone(), home.join("backup")] {
+        let stderr = wfail(&home, None, &["backup", inside.to_str().unwrap()]).await;
+        assert!(
+            stderr.contains("the backup folder must be outside the wallet home"),
+            "got: {stderr}"
+        );
+    }
+    assert!(!home.join("backup").exists());
+
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let (ok, _, stderr) = run_wallet(&home, None, &["backup", empty.to_str().unwrap()]);
+    assert!(ok, "an existing empty folder is accepted: {stderr}");
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recreated_home_that_reuses_the_inode_is_caught() {
