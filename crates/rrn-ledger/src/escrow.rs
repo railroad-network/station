@@ -758,6 +758,21 @@ impl EquivocationRecord {
         record
     }
 
+    /// Builds a record only when its evidence proves the equivocation
+    /// ([`verify_evidence`](Self::verify_evidence) against `cap_centi`), so a
+    /// station never signs a record a replica cannot verify.
+    pub fn proven(
+        member: Address,
+        basis: EquivocationBasis,
+        cert_id: Option<CertId>,
+        evidence: Vec<EvidenceItem>,
+        recorded_at: i64,
+        cap_centi: Option<i64>,
+    ) -> Option<Self> {
+        let record = Self::new(member, basis, cert_id, evidence, recorded_at);
+        record.verify_evidence(cap_centi).then_some(record)
+    }
+
     fn compute_id(&self) -> EquivocationId {
         use rrn_crypto::serialize::to_canonical_bytes;
         EquivocationId(Hash::of(&to_canonical_bytes(self.clone())))
@@ -1445,6 +1460,30 @@ mod tests {
     fn verify_evidence_accepts_a_genuine_overspend() {
         let (record, cap) = cert_overspend_record(&Keypair::generate());
         assert!(record.verify_evidence(Some(cap)));
+    }
+
+    #[test]
+    fn a_proven_record_is_built_only_from_evidence_that_verifies() {
+        let kp = Keypair::generate();
+        let (genuine, cap) = cert_overspend_record(&kp);
+        let proven = |evidence: Vec<EvidenceItem>| {
+            EquivocationRecord::proven(
+                genuine.member,
+                genuine.basis,
+                genuine.cert_id,
+                evidence,
+                genuine.recorded_at,
+                Some(cap),
+            )
+        };
+        assert_eq!(proven(genuine.evidence.clone()), Some(genuine.clone()));
+        let lone_over_cap = vec![EvidenceItem::from_signed(&cert_spend(
+            &kp,
+            genuine.cert_id.unwrap(),
+            cap + 1,
+            2,
+        ))];
+        assert_eq!(proven(lone_over_cap), None);
     }
 
     #[test]

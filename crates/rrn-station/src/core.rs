@@ -5896,22 +5896,15 @@ impl Core {
         if snapshot.has_cert_equivocation(&cert_id, basis) {
             return Ok(());
         }
-        let mut admitted = snapshot.cert_backed_spends(&cert_id);
-        admitted.sort_by_key(|p| std::cmp::Reverse(p.payload.amount_centi));
-        let mut acc: i64 = 0;
-        for sp in admitted {
-            if evidence.len() + 1 >= rrn_ledger::escrow::MAX_EVIDENCE_ITEMS {
-                break; // reserve the final slot for the refused spend
-            }
-            acc = acc.saturating_add(sp.payload.amount_centi);
+        let room = rrn_ledger::escrow::MAX_EVIDENCE_ITEMS - 1 - evidence.len();
+        let admitted = snapshot.cert_backed_spends(&cert_id);
+        for sp in minimal_breach_proof(admitted, attempted, bound, room) {
             evidence.push(EvidenceItem::from_signed(&sp));
-            if acc.saturating_add(attempted) > bound {
-                break;
-            }
         }
         evidence.push(EvidenceItem::from_signed(refused));
-        let record = EquivocationRecord::new(member, basis, Some(cert_id), evidence, now);
-        if !record.verify_evidence(Some(cap)) {
+        let Some(record) =
+            EquivocationRecord::proven(member, basis, Some(cert_id), evidence, now, Some(cap))
+        else {
             tracing::debug!(
                 member = %member,
                 cert = ?cert_id,
@@ -5919,7 +5912,7 @@ impl Core {
                 "cert breach refused but no self-contained proof assembled; no record"
             );
             return Ok(());
-        }
+        };
         let signed = SignedPayload::sign(record, &self.station_keypair());
         AppendLog::new(&self.db)
             .append(signed, now)
@@ -5956,17 +5949,22 @@ impl Core {
             EvidenceItem::from_signed(stored),
             EvidenceItem::from_signed(incoming),
         ];
-        let record =
-            EquivocationRecord::new(member, EquivocationBasis::OutboxFork, None, evidence, now);
         // Append only a self-verifying proof: `verify_evidence` re-checks
         // `is_fork` and both authors, and rejects an entry too large to embed
         // (`MAX_EVIDENCE_ITEM_BYTES`) — so a fork whose entry carries an oversized
         // record produces no unverifiable station-signed record. The fork is
         // refused either way.
-        if !record.verify_evidence(None) {
+        let Some(record) = EquivocationRecord::proven(
+            member,
+            EquivocationBasis::OutboxFork,
+            None,
+            evidence,
+            now,
+            None,
+        ) else {
             tracing::debug!(author = %member, position, "outbox fork not self-verifying; no record");
             return Ok(());
-        }
+        };
         let signed = SignedPayload::sign(record, &self.station_keypair());
         AppendLog::new(&self.db)
             .append(signed, now)
@@ -7849,6 +7847,32 @@ fn is_cert_breach(e: &rrn_ledger::Error) -> bool {
             | rrn_ledger::Error::CertificateReturnExceeded { .. }
             | rrn_ledger::Error::CertificateExpired
     )
+}
+
+/// The admitted spends, largest first and at most `room` of them, that a
+/// cert-breach proof carries: each is taken before the running sum is tested
+/// against `bound`, so even a refused spend of `attempted` that passes the bound
+/// alone is proven against at least one admitted spend.
+fn minimal_breach_proof(
+    mut admitted: Vec<SignedProposal>,
+    attempted: i64,
+    bound: i64,
+    room: usize,
+) -> Vec<SignedProposal> {
+    admitted.sort_by_key(|p| std::cmp::Reverse(p.payload.amount_centi));
+    let mut proof = Vec::new();
+    let mut sum: i64 = 0;
+    for spend in admitted {
+        if proof.len() >= room {
+            break;
+        }
+        sum = sum.saturating_add(spend.payload.amount_centi);
+        proof.push(spend);
+        if sum.saturating_add(attempted) > bound {
+            break;
+        }
+    }
+    proof
 }
 
 /// Maps a ledger admission error to the machine-stable refusal slug carried back
@@ -10698,6 +10722,41 @@ mod tests {
             Disposition::Admitted { .. }
         ));
         assert_eq!(consumed_of(&core, &cert), 300);
+    }
+
+    #[test]
+    fn a_breach_proof_keeps_the_largest_admitted_spends_until_the_sum_passes_the_bound() {
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        let cert = rrn_ledger::escrow::CertId(Hash::of(b"cert"));
+        let admitted: Vec<_> = [50, 200, 100, 30]
+            .into_iter()
+            .enumerate()
+            .map(|(n, amount)| cert_backed_proposal(&alice, &bob, amount, cert, n as u64, 0, 1))
+            .collect();
+        let amounts = |proof: Vec<SignedProposal>| -> Vec<i64> {
+            proof.iter().map(|p| p.payload.amount_centi).collect()
+        };
+        assert_eq!(
+            amounts(minimal_breach_proof(admitted.clone(), 100, 300, 16)),
+            vec![200, 100]
+        );
+        assert_eq!(
+            amounts(minimal_breach_proof(admitted, 100, 300, 1)),
+            vec![200]
+        );
+    }
+
+    #[test]
+    fn a_refused_spend_past_the_bound_alone_still_carries_an_admitted_spend() {
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        let cert = rrn_ledger::escrow::CertId(Hash::of(b"cert"));
+        let admitted = vec![
+            cert_backed_proposal(&alice, &bob, 50, cert, 0, 0, 1),
+            cert_backed_proposal(&alice, &bob, 100, cert, 1, 0, 1),
+        ];
+        let proof = minimal_breach_proof(admitted, 600, 500, 16);
+        assert_eq!(proof.len(), 1);
+        assert_eq!(proof[0].payload.amount_centi, 100);
     }
 
     #[test]
