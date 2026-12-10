@@ -30,6 +30,12 @@ slow-timeout = { period = "30s" }
 status-level = "pass"
 final-status-level = "slow"
 
+# The wallet's ext4 inode-reuse test prints the filesystem and whether the
+# inode was reused; the CI log keeps that line even when the test passes.
+[[profile.ci.overrides]]
+filter = 'test(a_recreated_home_that_reuses_the_inode_is_caught)'
+success-output = "immediate"
+
 [profile.ci.junit]
 # Written under target/nextest/ci/junit.xml.
 path = "junit.xml"
