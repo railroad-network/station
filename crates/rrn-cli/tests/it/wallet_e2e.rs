@@ -2671,6 +2671,36 @@ async fn backup_refuses_a_non_empty_target_or_one_inside_the_home() {
     assert!(ok, "an existing empty folder is accepted: {stderr}");
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_refuses_a_firmlink_spelling_of_the_home_or_the_guard_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let station = Address::from_public_key(Keypair::generate().public_key()).to_string();
+    let (home, _) = init_wallet(dir.path(), "w", &station).await;
+    wjson(&home, &["status"]).await;
+    let firmlink = |p: &Path| {
+        let p = std::fs::canonicalize(p).unwrap();
+        Path::new("/System/Volumes/Data").join(p.strip_prefix("/").unwrap())
+    };
+    if !firmlink(&home).is_dir() {
+        return;
+    }
+
+    for (target, refusal) in [
+        (firmlink(&home), "outside the wallet home"),
+        (firmlink(&home).join("backup"), "outside the wallet home"),
+        (
+            firmlink(&guard_dir(&home)).join("backup"),
+            "outside the wallet guard dir",
+        ),
+    ] {
+        let stderr = wfail(&home, None, &["backup", target.to_str().unwrap()]).await;
+        assert!(stderr.contains(refusal), "{}: {stderr}", target.display());
+    }
+    assert!(!home.join("backup").exists());
+    assert!(!guard_dir(&home).join("backup").exists());
+}
+
 /// Time Machine reports every temp dir excluded by path, so this one lives
 /// under `$HOME`, where only the guard's own attribute can exclude it.
 #[cfg(target_os = "macos")]

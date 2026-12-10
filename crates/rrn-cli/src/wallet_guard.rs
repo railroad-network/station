@@ -104,11 +104,7 @@ impl GuardDir {
 
     fn open(dir: PathBuf, home: &Path, os: TargetOs) -> Result<Self> {
         let home = std::fs::canonicalize(home).context("resolve the wallet home")?;
-        let planned = planned_canonical(&dir)?;
-        if planned.starts_with(&home)
-            || home.starts_with(&planned)
-            || overlaps_by_identity(&planned, &home)?
-        {
+        if overlaps(&planned_canonical(&dir)?, &home)? {
             bail!("the wallet guard must live outside the wallet home, and must not contain it");
         }
         match std::fs::metadata(&dir) {
@@ -159,24 +155,29 @@ pub(crate) fn planned_canonical(path: &Path) -> Result<PathBuf> {
     }
 }
 
-/// Whether the guard dir at `planned` would equal, contain or sit inside the
-/// canonical `home`, comparing `(dev, ino)` up both ancestor chains. Two
-/// spellings of one directory that `realpath` leaves apart, such as a macOS
+/// Whether the directory at `planned` (from [`planned_canonical`]) would
+/// equal, contain or sit inside the canonical, existing `dir`.
+pub(crate) fn overlaps(planned: &Path, dir: &Path) -> Result<bool> {
+    Ok(planned.starts_with(dir) || dir.starts_with(planned) || overlaps_by_identity(planned, dir)?)
+}
+
+/// [`overlaps`] by `(dev, ino)` up both ancestor chains. Two spellings of one
+/// directory that `realpath` leaves apart, such as a macOS
 /// `/System/Volumes/Data` firmlink or a Linux bind mount, differ as paths.
 #[cfg(unix)]
-fn overlaps_by_identity(planned: &Path, home: &Path) -> Result<bool> {
+fn overlaps_by_identity(planned: &Path, dir: &Path) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-    let home_id = id(home).context("resolve the wallet home")?;
+    let dir_id = id(dir).with_context(|| format!("read {}", dir.display()))?;
     let Some((existing, existing_id)) = planned.ancestors().find_map(|a| Some((a, id(a)?))) else {
         return Ok(false);
     };
-    let contains_home = existing == planned && home.ancestors().any(|a| id(a) == Some(existing_id));
-    Ok(contains_home || existing.ancestors().any(|a| id(a) == Some(home_id)))
+    let contains_dir = existing == planned && dir.ancestors().any(|a| id(a) == Some(existing_id));
+    Ok(contains_dir || existing.ancestors().any(|a| id(a) == Some(dir_id)))
 }
 
 #[cfg(not(unix))]
-fn overlaps_by_identity(_planned: &Path, _home: &Path) -> Result<bool> {
+fn overlaps_by_identity(_planned: &Path, _dir: &Path) -> Result<bool> {
     Ok(false)
 }
 

@@ -70,7 +70,9 @@ use rrn_storage::outbox::{AckOutcome, NewOutboxEntry, OutboxRow, OutboxStore};
 use rrn_storage::wallet_meta::WalletMeta;
 use zeroize::Zeroizing;
 
-use crate::wallet_guard::{planned_canonical, ChainHead, Guard, GuardDir, KeyLock, Recorded};
+use crate::wallet_guard::{
+    overlaps, planned_canonical, ChainHead, Guard, GuardDir, KeyLock, Recorded,
+};
 use crate::{ColorMode, Format};
 
 /// The wallet's on-disk metadata schema version.
@@ -1612,16 +1614,17 @@ impl Wallet {
     fn cmd_backup(&self, fmt: Format, out: &Path) -> Result<()> {
         let home = std::fs::canonicalize(&self.home).context("resolve the wallet home")?;
         let planned = planned_canonical(out)?;
-        if planned.starts_with(&home) {
+        if overlaps(&planned, &home)? {
             bail!("the backup folder must be outside the wallet home");
         }
-        let guard_dir = self.guard.path().parent();
-        if let Some(guard_dir) = guard_dir.filter(|d| planned.starts_with(d)) {
-            bail!(
-                "the backup folder must be outside the wallet guard dir {}, which backup tools \
-                 are told to skip",
-                guard_dir.display()
-            );
+        if let Some(guard_dir) = self.guard.path().parent() {
+            if overlaps(&planned, guard_dir)? {
+                bail!(
+                    "the backup folder must be outside the wallet guard dir {}, which backup \
+                     tools are told to skip",
+                    guard_dir.display()
+                );
+            }
         }
         let occupied = match std::fs::read_dir(out) {
             Ok(mut entries) => entries.next().is_some(),
