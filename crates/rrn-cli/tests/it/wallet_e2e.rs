@@ -2657,6 +2657,14 @@ async fn backup_refuses_a_non_empty_target_or_one_inside_the_home() {
     }
     assert!(!home.join("backup").exists());
 
+    let in_guard = guard_dir(&home).join("backup");
+    let stderr = wfail(&home, None, &["backup", in_guard.to_str().unwrap()]).await;
+    assert!(
+        stderr.contains("the backup folder must be outside the wallet guard dir"),
+        "got: {stderr}"
+    );
+    assert!(!in_guard.exists());
+
     let empty = dir.path().join("empty");
     std::fs::create_dir(&empty).unwrap();
     let (ok, _, stderr) = run_wallet(&home, None, &["backup", empty.to_str().unwrap()]);

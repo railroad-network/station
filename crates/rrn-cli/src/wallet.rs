@@ -1611,8 +1611,17 @@ impl Wallet {
     /// copied, and the guard stays where it is.
     fn cmd_backup(&self, fmt: Format, out: &Path) -> Result<()> {
         let home = std::fs::canonicalize(&self.home).context("resolve the wallet home")?;
-        if planned_canonical(out)?.starts_with(&home) {
+        let planned = planned_canonical(out)?;
+        if planned.starts_with(&home) {
             bail!("the backup folder must be outside the wallet home");
+        }
+        let guard_dir = self.guard.path().parent();
+        if let Some(guard_dir) = guard_dir.filter(|d| planned.starts_with(d)) {
+            bail!(
+                "the backup folder must be outside the wallet guard dir {}, which backup tools \
+                 are told to skip",
+                guard_dir.display()
+            );
         }
         let occupied = match std::fs::read_dir(out) {
             Ok(mut entries) => entries.next().is_some(),
