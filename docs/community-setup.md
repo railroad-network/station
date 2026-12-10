@@ -434,6 +434,10 @@ expiry; the upgraded station holds both again, which can leave that member past
 the debt floor (ADR-0040). When you upgrade the station, have laptop members upgrade `rrn wallet` too: a station can
 answer with a refusal reason an older wallet does not know (such as `tx-closed`),
 and an older wallet then rejects the whole receipt until it is upgraded.
+Do not downgrade `rrn wallet` once a member has returned a certificate with
+this version: an older wallet does not know the returned mark, lets the member
+spend against the certificate, and a spend past what the return declared is
+recorded as equivocation against them.
 Upgrade the station before the wallets: a restored or moved wallet re-anchors
 only on an answer that names the writer, which an older station does not give.
 A wallet home that has already signed is treated as restored the first time

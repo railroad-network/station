@@ -1317,7 +1317,12 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   certificate declaring its own spends, the other then spends against it. One
   wallet never does this, since it refuses to spend against a certificate it
   returned and records each spend and the return in the transaction that
-  appends them to the outbox (ADR-0040 §7).
+  appends them to the outbox (ADR-0040 §7). In the other order, the other
+  copy's admitted spends pass the declaration and the station keeps refusing
+  the return (`rejected`). The wallet marks the certificate returned when it
+  appends the return, not when it is admitted, so that home can then neither
+  spend against the certificate nor return it again; the remaining cap
+  releases at `spend_admissible_until`.
 - *Residual:* the payer can withhold the spend. `rrn wallet confirm --from`
   appends only the receiver's confirmation; the payer's signed proposal reaches
   the station only through the payer's own outbox, so a payer who never

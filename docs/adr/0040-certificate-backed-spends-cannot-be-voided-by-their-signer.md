@@ -133,7 +133,13 @@ and the proposal's own expiry no longer apply to such a spend.**
   still convict their member. One copy returns the certificate, declaring only
   its own spends, and the other copy then spends against it. Both records are
   genuinely signed by the member. The remedy is a jury `Overturn` (ADR-0025
-  §5), which needs equivocation ballots that no surface carries yet.
+  §5), which needs equivocation ballots that no surface carries yet. In the
+  other order, the other copy's admitted spends pass the returning copy's
+  declaration, and the station keeps refusing that return (`rejected`). The
+  wallet marks the certificate returned when it appends the return, not when
+  the station admits it, so that home can then neither spend against the
+  certificate nor return it again. The certificate stays outstanding and its
+  remaining cap releases at `spend_admissible_until`.
 - **The floor holds for a log written under this rule.** Release plus residual
   equals the old reservation, and a spend admitted against a returned
   certificate draws on the residual. The ADR-0021 §6 invariant is unchanged.
