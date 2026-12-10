@@ -4,9 +4,9 @@
 //! Everything a restore can roll back lives in the restored files, so a home
 //! cannot tell on its own that it is older than the copy that signed last. The
 //! guard is state that advances with the chain but is never inside a home and
-//! is kept out of backups, so a home restored or copied over itself disagrees
-//! with it. A lost guard costs one `sync`; a guard restored together with the
-//! home (a whole-machine snapshot rollback) is not caught.
+//! is marked to stay out of backups, so a home restored or copied over itself
+//! disagrees with it. A lost guard costs one `sync`; a guard restored together
+//! with the home (a whole-machine snapshot rollback) is not caught.
 
 use std::cell::Cell;
 use std::ffi::OsString;

@@ -576,33 +576,39 @@ cannot tell by itself that it is older than the copy that signed last. The
 wallet therefore keeps a **guard** per member key, outside every wallet home:
 the position and entry hash of the key's outbox head on this machine. It
 advances the guard inside the outbox append's transaction, before the append
-commits, and at the end of every `sync` that ends `fresh` or `anchored`;
-nothing else writes it. Every verb compares the home's head with the guard at
-open. A home whose head disagrees, or a signed home with no guard, is a
-restored wallet under point 7: it drops to `unknown` (`guard-mismatch`) and
-signs nothing until a `sync`. This replaces the "not caught" sentence of
-Clarification 2026-12-08 (a) for backup files copied over a home, inode reuse,
-and copies of a home on one machine. The guard lives in the per-user state
-directory (`$XDG_STATE_HOME`, `~/Library/Application Support` on macOS,
-`%LOCALAPPDATA%` elsewhere), never in the keychain, and is kept out of backups
-on purpose: a guard restored with its home is as blind as no guard. Losing it
-costs one `sync`. One `rrn wallet` command runs per member key per machine,
-under a lock the operating system releases when the process exits, so two homes
-of one key cannot race the guard. The instance binding stays: it still catches
-a whole-home copy that carried the guard to new inodes.
+commits, and at the end of every `sync` that ends `fresh` or `anchored`. The
+only other write is an empty guard for a home that has never signed and has none
+yet, made when the home is opened. Every verb that opens an existing home
+compares the home's head with the guard at open; `init` and `recover` create a
+home and take no guard check. A home whose head disagrees, or a signed home with
+no guard, is a restored wallet under point 7: it drops to `unknown`
+(`guard-mismatch`) and signs nothing until a `sync`. This replaces the "not
+caught" sentence of Clarification 2026-12-08 (a) for backup files copied over a
+home, inode reuse, and copies of a home on one machine. The guard lives in the
+per-user state directory (`$XDG_STATE_HOME`, `~/Library/Application Support` on
+macOS, `%LOCALAPPDATA%` elsewhere), never in the keychain, and must stay out of
+backups: a guard restored with its home is as blind as no guard. The wallet
+marks it at every open with a `CACHEDIR.TAG`, which borg and restic honour only
+with `--exclude-caches`, and on macOS with a Time Machine exclusion; any other
+backup tool must be told to skip it. Losing it costs one `sync`. One
+`rrn wallet` command runs per member key per machine, under a lock the operating
+system releases when the process exits, so two homes of one key cannot race the
+guard. The instance binding stays: it still catches a whole-home copy that
+carried the guard to new inodes.
 
 **(b) A re-anchor or a new chain never goes below a guarded position.** A copy
 that signed past the station's head and has not delivered is invisible to the
-station. When the guard is ahead of the home's head and the station has not
-seen that far, the `sync` anchors on the guard's position instead, and
-`--start-new-chain` is refused. A guard at the home's own head does not refuse
-it, so a local chain whose every record was abandoned still qualifies under
-Clarification 2026-12-08 (c). A guard at the home's head position with a
-different hash means another copy on this machine signed there, and the wallet
-stops as it does for the station's different record. A crash between the
-guard's write and the append's commit leaves the guard one position ahead; the
-`sync` then anchors on an entry nobody holds, and that position stays empty
-(the gap below, with its warning).
+station. When the guard is ahead of the home's head and the station has not seen
+that far, the `sync` anchors on the guard's position instead, and
+`--start-new-chain` is refused. It is refused as well while the guard cannot be
+read, since an unreadable guard may hide such a position. A guard at the home's
+own head does not refuse it, so a local chain whose every record was abandoned
+still qualifies under Clarification 2026-12-08 (c). A guard at the home's head
+position with a different hash means another copy on this machine signed there,
+and the wallet stops as it does for the station's different record. A crash
+between the guard's write and the append's commit leaves the guard one position
+ahead; the `sync` then anchors on an entry nobody holds, and that position stays
+empty (the gap below, with its warning).
 
 **(c) `rrn wallet backup` writes a copy that is already restored.** The copy is
 the key file and a consistent snapshot of `wallet.db`, marked `unknown`

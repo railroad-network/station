@@ -1825,18 +1825,21 @@ cursors); the wallet's trust anchor (the pinned station address).
   ([`wallet_guard`](../crates/rrn-cli/src/wallet_guard.rs)): the outbox head
   position and entry hash, advanced inside the outbox append's transaction
   before it commits (a failed commit puts the old value back) and at the end of
-  every sync that ends signable. Every verb compares the home's head with it at
-  open; a missing, unreadable or different guard drops a signable chain to
-  `unknown` (`guard-mismatch`), and a chain already `unknown` keeps its reason.
+  every sync that ends signable. Every verb that opens an existing home (all but
+  `init` and `recover`) compares the home's head with it; a missing, unreadable
+  or different guard drops a signable chain to `unknown` (`guard-mismatch`), and
+  a chain already `unknown` keeps its reason.
   The guard dir is `0700`, its files `0600`, written by temp file, fsync,
-  rename and dir fsync, and kept out of backups on purpose (`CACHEDIR.TAG`, and
-  `tmutil addexclusion` on macOS), because a guard restored with its home
-  cannot catch that restore. `sync` treats the guard as a second witness: when
-  it is ahead of the local head and the station has not seen that far, the
-  sync anchors on the guard, so a re-anchor or a new chain never goes below a
-  position some copy on this machine signed, and `--start-new-chain` is refused
-  while the guard is ahead of the home. A guard at the local head with a
-  different hash blocks signing. One `rrn wallet` command runs per member key
+  rename and dir fsync, and marked for exclusion from backups at every open,
+  because a guard restored with its home cannot catch that restore: a
+  `CACHEDIR.TAG` (honoured by borg and restic only with `--exclude-caches`, and
+  by GNU `tar --exclude-caches`), and `tmutil addexclusion` on macOS. Any other
+  backup tool must be told to skip the guard dir. `sync` treats the guard as a
+  second witness: when it is ahead of the local head and the station has not
+  seen that far, the sync anchors on the guard, so a re-anchor or a new chain
+  never goes below a position some copy on this machine signed, and
+  `--start-new-chain` is refused while the guard is ahead of the home or cannot
+  be read. A guard at the local head with a different hash blocks signing. One `rrn wallet` command runs per member key
   per machine, under an OS file lock the OS releases on exit, so two homes of
   one key cannot race the guard. `rrn wallet backup` writes a copy already
   marked `unknown` (`restored`), from a consistent `wallet.db` snapshot with no
@@ -1847,6 +1850,9 @@ cursors); the wallet's trust anchor (the pinned station address).
   `a_second_command_on_one_key_waits_for_the_first`,
   `a_signed_home_without_a_guard_is_unknown_until_sync`,
   `start_new_chain_is_refused_while_the_guard_is_ahead_of_the_home`,
+  `start_new_chain_is_refused_while_the_guard_is_unreadable`,
+  `a_guard_with_another_record_at_the_head_blocks_signing`,
+  `a_guard_ahead_answered_by_a_replica_stays_unknown`,
   `wallet_backup_restores_as_unknown_restored`). When the station has seen
   positions above the restored chain, that sync anchors on the station's head
   (`OutboxStore::anchor_ahead`) only if it started `unknown`, and only on the
