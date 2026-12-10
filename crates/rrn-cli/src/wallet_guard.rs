@@ -19,7 +19,9 @@ use rrn_identity::address::Address;
 use rrn_station::core::{hex, unhex};
 use serde::{Deserialize, Serialize};
 
-/// Overrides the guard directory (tests, the demo, unusual layouts).
+/// Overrides the guard directory (tests, the demo, unusual layouts). It names
+/// a dedicated directory: the wallet restricts it to its owner and marks it to
+/// stay out of backups.
 pub(crate) const GUARD_DIR_ENV: &str = "RRN_WALLET_GUARD_DIR";
 
 /// The line a cache-directory tag must start with.
@@ -82,7 +84,7 @@ fn guard_dir_path(env: impl Fn(&str) -> Option<OsString>, os: TargetOs) -> Resul
         .ok_or_else(|| {
             anyhow!(
                 "cannot place the wallet guard: no home directory is set; set {GUARD_DIR_ENV} \
-                 to a directory outside every wallet home"
+                 to a dedicated directory outside every wallet home"
             )
         })
 }
@@ -92,9 +94,9 @@ pub(crate) struct GuardDir(PathBuf);
 
 impl GuardDir {
     /// Resolves the guard directory for this platform and creates it if
-    /// needed. Refuses one equal to, inside or above the canonical `home`:
-    /// marking the guard dir for exclusion from backups would drop a home
-    /// inside it from backups too.
+    /// needed. Refuses one equal to, inside or above `home`, by path or by
+    /// file identity: marking the guard dir for exclusion from backups would
+    /// drop a home inside it from backups too.
     pub(crate) fn resolve(home: &Path) -> Result<Self> {
         let os = TargetOs::current();
         Self::open(guard_dir_path(|k| std::env::var_os(k), os)?, home, os)
@@ -103,7 +105,10 @@ impl GuardDir {
     fn open(dir: PathBuf, home: &Path, os: TargetOs) -> Result<Self> {
         let home = std::fs::canonicalize(home).context("resolve the wallet home")?;
         let planned = planned_canonical(&dir)?;
-        if planned.starts_with(&home) || home.starts_with(&planned) {
+        if planned.starts_with(&home)
+            || home.starts_with(&planned)
+            || overlaps_by_identity(&planned, &home)?
+        {
             bail!("the wallet guard must live outside the wallet home, and must not contain it");
         }
         match std::fs::metadata(&dir) {
@@ -152,6 +157,27 @@ pub(crate) fn planned_canonical(path: &Path) -> Result<PathBuf> {
             }
         }
     }
+}
+
+/// Whether the guard dir at `planned` would equal, contain or sit inside the
+/// canonical `home`, comparing `(dev, ino)` up both ancestor chains. Two
+/// spellings of one directory that `realpath` leaves apart, such as a macOS
+/// `/System/Volumes/Data` firmlink or a Linux bind mount, differ as paths.
+#[cfg(unix)]
+fn overlaps_by_identity(planned: &Path, home: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let home_id = id(home).context("resolve the wallet home")?;
+    let Some((existing, existing_id)) = planned.ancestors().find_map(|a| Some((a, id(a)?))) else {
+        return Ok(false);
+    };
+    let contains_home = existing == planned && home.ancestors().any(|a| id(a) == Some(existing_id));
+    Ok(contains_home || existing.ancestors().any(|a| id(a) == Some(home_id)))
+}
+
+#[cfg(not(unix))]
+fn overlaps_by_identity(_planned: &Path, _home: &Path) -> Result<bool> {
+    Ok(false)
 }
 
 fn create_private_dir_all(dir: &Path) -> io::Result<()> {
@@ -555,6 +581,45 @@ mod tests {
         );
 
         GuardDir::open(tmp.path().join("guard"), &home, TargetOs::Unix).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn refuses_a_guard_dir_that_reaches_the_home_through_a_firmlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_path = std::fs::canonicalize(tmp.path()).unwrap();
+        let rail = tmp_path.join("rail");
+        let home = rail.join("wallet");
+        std::fs::create_dir_all(&home).unwrap();
+        let firmlink =
+            |p: &Path| Path::new("/System/Volumes/Data").join(p.strip_prefix("/").unwrap());
+        if !firmlink(&home).is_dir() {
+            return;
+        }
+
+        for guard in [firmlink(&rail), firmlink(&home), firmlink(&home.join("g"))] {
+            let err = GuardDir::open(guard.clone(), &home, TargetOs::current())
+                .err()
+                .unwrap_or_else(|| panic!("{} was accepted", guard.display()));
+            assert!(
+                err.to_string()
+                    .contains("the wallet guard must live outside the wallet home"),
+                "{}: {err}",
+                guard.display()
+            );
+        }
+        assert!(!home.join("g").exists(), "a refused dir is not created");
+        assert!(
+            !rail.join("CACHEDIR.TAG").exists(),
+            "a refused dir is not marked"
+        );
+
+        GuardDir::open(
+            firmlink(&tmp_path.join("rail-guard")),
+            &home,
+            TargetOs::Unix,
+        )
+        .unwrap();
     }
 
     #[test]
