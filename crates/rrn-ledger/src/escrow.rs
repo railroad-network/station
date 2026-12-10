@@ -459,6 +459,17 @@ pub enum CertBreach {
     Declaration,
 }
 
+/// Why the engine refuses a further cert-backed spend. A breach outranks the
+/// spend-count limit: the refused spend is half of its own equivocation proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertSpendRefusal {
+    /// The spend would cross a bound ([`CertificateState::breach_by`]).
+    Breach(CertBreach),
+    /// The spend is within every bound, but the certificate already has
+    /// [`MAX_CERT_BACKED_SPENDS`] admitted spends.
+    SpendLimit,
+}
+
 impl CertificateState {
     /// The most cumulative spend the certificate admits: its cap while
     /// outstanding, the declared amount once returned.
@@ -507,6 +518,20 @@ impl CertificateState {
         } else {
             None
         }
+    }
+
+    /// Why a further spend of `attempted_centi` is refused, given the
+    /// `admitted_spends` already against the certificate, if it is.
+    pub fn spend_refusal(
+        &self,
+        attempted_centi: i64,
+        admitted_spends: usize,
+    ) -> Option<CertSpendRefusal> {
+        self.breach_by(attempted_centi)
+            .map(CertSpendRefusal::Breach)
+            .or_else(|| {
+                (admitted_spends >= MAX_CERT_BACKED_SPENDS).then_some(CertSpendRefusal::SpendLimit)
+            })
     }
 }
 
@@ -1194,6 +1219,63 @@ mod tests {
             spend_admissible_until(&cert, &cfg),
             5_000 + cfg.cert_delivery_grace_seconds + crate::engine::CLOCK_SKEW_TOLERANCE_SECS
         );
+    }
+
+    fn cert_state(cap: i64, consumed: i64, declared: Option<i64>) -> CertificateState {
+        let station = Keypair::generate();
+        let member = Keypair::generate();
+        let cert = HeadroomCertificate::new(
+            Address::from_public_key(member.public_key()),
+            cap,
+            RequestId(Hash::of(b"r")),
+            1_000,
+            5_000,
+        );
+        let status = match declared {
+            None => CertificateStatus::Outstanding,
+            Some(declared) => CertificateStatus::Returned {
+                at_seq: 1,
+                record: SignedPayload::sign(
+                    CertificateReturn {
+                        member: cert.member,
+                        cert_id: cert.cert_id,
+                        returned_at: 2_000,
+                        spent_centi: Some(declared),
+                    },
+                    &member,
+                ),
+            },
+        };
+        CertificateState {
+            certificate: SignedPayload::sign(cert, &station),
+            status,
+            consumed_centi: consumed,
+        }
+    }
+
+    #[test]
+    fn a_breach_past_the_spend_count_is_refused_as_the_breach() {
+        let at_limit = MAX_CERT_BACKED_SPENDS;
+        let outstanding = cert_state(500, 450, None);
+        assert_eq!(
+            outstanding.spend_refusal(51, at_limit),
+            Some(CertSpendRefusal::Breach(CertBreach::Cap))
+        );
+        let returned = cert_state(500, 200, Some(200));
+        assert_eq!(
+            returned.spend_refusal(1, at_limit),
+            Some(CertSpendRefusal::Breach(CertBreach::Declaration))
+        );
+    }
+
+    #[test]
+    fn a_spend_within_every_bound_is_refused_only_at_the_spend_count() {
+        let state = cert_state(500, 450, None);
+        assert_eq!(
+            state.spend_refusal(50, MAX_CERT_BACKED_SPENDS),
+            Some(CertSpendRefusal::SpendLimit)
+        );
+        assert_eq!(state.spend_refusal(50, MAX_CERT_BACKED_SPENDS - 1), None);
     }
 
     // --- equivocation records -----------------------------------------------

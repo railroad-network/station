@@ -29,9 +29,9 @@ use rrn_identity::address::Address;
 use crate::credit::{check_floor, CreditConfig};
 use crate::dispute::{dispute_responses, SignedDispute, SignedDisputeResponse};
 use crate::escrow::{
-    spend_admissible_until, CertBreach, CertId, CertificateStatus, HeadroomCertificate,
-    SignedCertificateRequest, SignedCertificateReturn, SignedHeadroomCertificate,
-    MAX_CERT_BACKED_SPENDS,
+    spend_admissible_until, CertBreach, CertId, CertSpendRefusal, CertificateStatus,
+    HeadroomCertificate, SignedCertificateRequest, SignedCertificateReturn,
+    SignedHeadroomCertificate, MAX_CERT_BACKED_SPENDS,
 };
 use crate::settlement::SettlementConfig;
 use crate::state::{CancelReason, CancellationRecord, LedgerSnapshot, TransactionState};
@@ -129,29 +129,25 @@ impl<'db> Engine<'db> {
         }
         // Consumption is monotone (a cancellation never replenishes — ADR-0021
         // §5), so the cap and a return's declaration bound cert-backed exposure.
-        match state.breach_by(p.amount_centi) {
-            Some(CertBreach::Cap) => {
-                return Err(Error::CertificateOverspent {
-                    cap_centi: cert.cap_centi,
-                    consumed_centi: state.consumed_centi,
-                    attempted_centi: p.amount_centi,
-                })
-            }
-            Some(CertBreach::Declaration) => {
-                return Err(Error::CertificateReturnExceeded {
+        let admitted_spends = snapshot.cert_backed_spends(cert_id).len();
+        match state.spend_refusal(p.amount_centi, admitted_spends) {
+            Some(CertSpendRefusal::Breach(CertBreach::Cap)) => Err(Error::CertificateOverspent {
+                cap_centi: cert.cap_centi,
+                consumed_centi: state.consumed_centi,
+                attempted_centi: p.amount_centi,
+            }),
+            Some(CertSpendRefusal::Breach(CertBreach::Declaration)) => {
+                Err(Error::CertificateReturnExceeded {
                     declared_centi: state.spend_limit_centi(),
                     consumed_centi: state.consumed_centi,
                     attempted_centi: p.amount_centi,
                 })
             }
-            None => {}
-        }
-        if snapshot.cert_backed_spends(cert_id).len() >= MAX_CERT_BACKED_SPENDS {
-            return Err(Error::CertBackedSpendLimit {
+            Some(CertSpendRefusal::SpendLimit) => Err(Error::CertBackedSpendLimit {
                 max: MAX_CERT_BACKED_SPENDS,
-            });
+            }),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Submits a sender-signed proposal, enforcing replay protection.
