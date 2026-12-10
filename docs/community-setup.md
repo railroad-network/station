@@ -441,10 +441,13 @@ positions the home already used. A member
 who loses the laptop rebuilds their key from their recovery circle with
 `rrn wallet recover` (§4.3).
 
-**Two things the member must understand.** First, **back up the whole wallet
-home directory** (`~/.railroad/wallet` by default), not just the key file — the
-outbox and its cursors live beside the key, and a backup of the key alone loses
-the chain. Second, **full-disk encryption is their responsibility**: the wallet
+**Two things the member must understand.** First, **back up with
+`rrn wallet backup <folder>`**, into a new or empty folder, not just the key
+file — the outbox and its cursors live beside the key, and a backup of the key
+alone loses the chain. The backup is already marked restored: a wallet restored
+from it signs nothing until `rrn wallet sync` reaches the writer. To restore,
+copy that folder to the wallet home's path (`~/.railroad/wallet` by default), or
+point `--home` at it. Second, **full-disk encryption is their responsibility**: the wallet
 encrypts its key file, but the decrypted key is in memory while a command runs.
 **After any restore, sync before signing.** Whenever a member restores a
 backup, however they restore it, they reach the writer and run
@@ -457,16 +460,21 @@ station records as equivocation. Restore only once everything the old copy
 signed has reached the station: records it signed that are still being carried
 on paper, radio or SMS are invisible to the station and to the wallet.
 
-The wallet also tries to notice a restore by itself. A home copied or moved to
-another folder or machine is caught, and so is a restore whose `wallet.db`
-gets a new inode: the wallet refuses to sign until that `sync`. A restore at
-the same path can go unnoticed: backup files copied over the existing home, a
-filesystem snapshot rolled back in place, and, on a filesystem that reuses
-freed inode numbers, even a restore into a home that was deleted and
-re-created. This was reproduced on FAT (a USB stick, for example). ext4 was not
-measured, so assume a Linux home on ext4 reuses inode numbers too. Restoring
-into a new, empty directory makes detection more likely but does not replace
-the sync. Certificates do not carry over a restore: the backup's record of
+The wallet also notices a restore by itself. For each key, it records the
+latest outbox position on this machine outside every wallet home, in a small
+*guard* folder (`~/.local/state/rrn/wallet-guard` on Linux,
+`~/Library/Application Support/rrn/wallet-guard` on macOS). A home restored,
+copied or rolled back no longer matches that record, a home copied or moved to
+another folder or machine is caught as well, and the wallet refuses to sign
+until that `sync`. The guard folder is kept out of backups on purpose (it holds
+a `CACHEDIR.TAG` that borg, restic and `tar --exclude-caches` skip, and macOS
+excludes it from Time Machine): a guard restored together with the home could
+not catch that restore. Do not back it up. Losing it costs one `sync`. Only one
+`rrn wallet` command runs at a time for each key on a machine. Two gaps remain,
+and the sync before signing is what covers them. A whole-machine snapshot rolled
+back with the guard in it goes unnoticed. Records an older copy signed that are
+still being carried on paper, radio or SMS are invisible to the station and the
+wallet, which is why you restore only once everything has arrived. Certificates do not carry over a restore: the backup's record of
 what was spent against them may be out of date, so return them
 (`rrn wallet cert return`) and request new ones. The wallet enforces this after
 a restore it notices. A key that has only ever been used on a phone starts its
