@@ -1528,8 +1528,13 @@ impl Wallet {
             self.write_guard()?;
         }
 
-        // Hole-below-head warning (ADR-0028 §7).
-        let hole = match (seen_position, contiguous) {
+        // Hole-below-head warning (ADR-0028 §7), measured from the guard only
+        // when the sync anchored on it.
+        let hole_head = match witness {
+            Witness::Guard(_) if !reanchored => station_position,
+            _ => seen_position,
+        };
+        let hole = match (hole_head, contiguous) {
             (Some(seen), Some(cont)) if cont < seen => Some((cont + 1, seen)),
             (Some(seen), None) => Some((0, seen)),
             _ => None,

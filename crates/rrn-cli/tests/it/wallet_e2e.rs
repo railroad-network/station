@@ -2553,6 +2553,11 @@ async fn a_guard_ahead_answered_by_a_replica_stays_unknown() {
     let synced = wjson(&home, &["sync"]).await;
     assert_eq!(synced["chain_state"], "unknown", "{synced}");
     assert_eq!(synced["reanchored"], false, "{synced}");
+    assert_eq!(
+        synced["hole"],
+        serde_json::Value::Null,
+        "nothing was anchored on the guard: {synced}"
+    );
     assert!(
         synced["blocked"]
             .as_str()
