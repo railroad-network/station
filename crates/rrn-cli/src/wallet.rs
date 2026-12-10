@@ -1374,9 +1374,6 @@ impl Wallet {
                      position {pos}. Signing now would fork; do not sign. Keep the home that \
                      signed last."
                 ));
-                if !was_unknown {
-                    self.mark_unknown(UnknownReason::GuardMismatch)?;
-                }
             }
             _ if was_unknown && !from_writer => {
                 blocked = Some(
