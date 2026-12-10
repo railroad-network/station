@@ -89,7 +89,9 @@ pub(crate) struct GuardDir(PathBuf);
 
 impl GuardDir {
     /// Resolves the guard directory for this platform and creates it if
-    /// needed. Refuses one equal to or inside the canonical `home`.
+    /// needed. Refuses one equal to, inside or above the canonical `home`:
+    /// marking the guard dir for exclusion from backups would drop a home
+    /// inside it from backups too.
     pub(crate) fn resolve(home: &Path) -> Result<Self> {
         let os = TargetOs::current();
         Self::open(guard_dir_path(|k| std::env::var_os(k), os)?, home, os)
@@ -97,8 +99,9 @@ impl GuardDir {
 
     fn open(dir: PathBuf, home: &Path, os: TargetOs) -> Result<Self> {
         let home = std::fs::canonicalize(home).context("resolve the wallet home")?;
-        if planned_canonical(&dir)?.starts_with(&home) {
-            bail!("the wallet guard must live outside the wallet home");
+        let planned = planned_canonical(&dir)?;
+        if planned.starts_with(&home) || home.starts_with(&planned) {
+            bail!("the wallet guard must live outside the wallet home, and must not contain it");
         }
         match std::fs::metadata(&dir) {
             Ok(m) if m.is_dir() => {}
@@ -520,6 +523,38 @@ mod tests {
             let mode = std::fs::metadata(&outside).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
+    }
+
+    #[test]
+    fn refuses_a_guard_dir_that_contains_the_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rail = tmp.path().join("rail");
+        let home = rail.join("wallet");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut above_home = vec![rail.clone(), tmp.path().to_path_buf()];
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&rail, &link).unwrap();
+            above_home.push(link);
+        }
+
+        for above in above_home {
+            let err = GuardDir::open(above.clone(), &home, TargetOs::current())
+                .err()
+                .unwrap_or_else(|| panic!("{} was accepted", above.display()));
+            assert!(
+                err.to_string().contains("must not contain it"),
+                "{}: {err}",
+                above.display()
+            );
+        }
+        assert!(
+            !rail.join("CACHEDIR.TAG").exists(),
+            "a refused dir is not marked"
+        );
+
+        GuardDir::open(tmp.path().join("guard"), &home, TargetOs::Unix).unwrap();
     }
 
     #[test]
