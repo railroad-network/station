@@ -150,6 +150,34 @@ impl<'db> Engine<'db> {
         }
     }
 
+    /// The ledger snapshot to admit `p` against, once `p` is in a serviceable
+    /// tier and not already on the log.
+    fn snapshot_for_new_proposal(
+        &self,
+        p: &crate::transaction::TransactionProposal,
+    ) -> Result<LedgerSnapshot> {
+        // Oracle tier: Phase 1 services Tiers 1 and 2 only. A transaction whose
+        // amount (or opt-up) reaches Tier 3+ is refused here, at the front door,
+        // so it never reaches the log — value sets the floor and is never lowered
+        // to fit what the phase can do (Overview §4.3).
+        let tier = p.effective_tier();
+        if !crate::tier::is_phase1_serviceable(tier) {
+            return Err(Error::TierNotSupported {
+                tier,
+                max: crate::tier::MAX_PHASE1_TIER,
+            });
+        }
+
+        let snapshot =
+            LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
+
+        // Uniqueness: never process the same proposal twice.
+        if snapshot.get(&p.id).is_some() {
+            return Err(Error::DuplicateProposal);
+        }
+        Ok(snapshot)
+    }
+
     /// Submits a sender-signed proposal, enforcing replay protection.
     ///
     /// Errors (without writing) on a bad signature, a sender/signer mismatch, a
@@ -178,35 +206,12 @@ impl<'db> Engine<'db> {
             });
         }
 
-        // Time window, with clock-skew tolerance on both ends.
+        // Time window, with clock-skew tolerance.
         if p.proposed_at > p.expires_at {
             return Err(Error::InvalidWindow);
         }
         if p.proposed_at > now.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
             return Err(Error::FutureDated);
-        }
-        if p.cert_id.is_none() && now > p.expires_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
-            return Err(Error::Expired);
-        }
-
-        // Oracle tier: Phase 1 services Tiers 1 and 2 only. A transaction whose
-        // amount (or opt-up) reaches Tier 3+ is refused here, at the front door,
-        // so it never reaches the log — value sets the floor and is never lowered
-        // to fit what the phase can do (Overview §4.3).
-        let tier = p.effective_tier();
-        if !crate::tier::is_phase1_serviceable(tier) {
-            return Err(Error::TierNotSupported {
-                tier,
-                max: crate::tier::MAX_PHASE1_TIER,
-            });
-        }
-
-        let snapshot =
-            LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
-
-        // Uniqueness: never process the same proposal twice.
-        if snapshot.get(&p.id).is_some() {
-            return Err(Error::DuplicateProposal);
         }
 
         // A cert-backed spend rides the escrow reserved at issuance, so it is
@@ -217,8 +222,13 @@ impl<'db> Engine<'db> {
         // void it, and uniqueness, the cap and the spend-count limit still bound
         // replay. Its nonce still folds into the sender's highest seen at replay.
         if let Some(cert_id) = p.cert_id {
+            let snapshot = self.snapshot_for_new_proposal(p)?;
             self.check_cert_backed(&snapshot, p, &cert_id, now)?;
         } else {
+            if now > p.expires_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
+                return Err(Error::Expired);
+            }
+            let snapshot = self.snapshot_for_new_proposal(p)?;
             let expected = snapshot.next_nonce(&p.sender.public_key().to_bytes());
             if p.nonce != expected {
                 return Err(Error::BadNonce {
