@@ -1,0 +1,501 @@
+//! The chain-head guard: this machine's record of each member key's outbox
+//! head, kept outside every wallet home (ADR-0028 §7).
+//!
+//! Everything a restore can roll back lives in the restored files, so a home
+//! cannot tell on its own that it is older than the copy that signed last. The
+//! guard is state that advances with the chain but is never inside a home and
+//! is kept out of backups, so a home restored or copied over itself disagrees
+//! with it. A lost guard costs one `sync`; a guard restored together with the
+//! home (a whole-machine snapshot rollback) is not caught.
+
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, bail, Context, Result};
+use rrn_identity::address::Address;
+use rrn_station::core::{hex, unhex};
+use serde::{Deserialize, Serialize};
+
+/// Overrides the guard directory (tests, the demo, unusual layouts).
+pub(crate) const GUARD_DIR_ENV: &str = "RRN_WALLET_GUARD_DIR";
+
+/// The standard cache-directory tag (<https://bford.info/cachedir/>): borg,
+/// restic and `tar --exclude-caches` skip a directory holding it.
+const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by rrn wallet.\n\
+# It keeps the wallet guard out of backups on purpose: a guard restored\n\
+# together with a wallet home cannot catch that restore.\n";
+
+/// The platform conventions the guard directory follows.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TargetOs {
+    MacOs,
+    /// Linux and every other unix: the XDG state directory.
+    Unix,
+    /// Everything else: the local (never roaming) application-data directory.
+    Other,
+}
+
+impl TargetOs {
+    fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            TargetOs::MacOs
+        } else if cfg!(unix) {
+            TargetOs::Unix
+        } else {
+            TargetOs::Other
+        }
+    }
+}
+
+/// Where the guard directory is for `os`, from the environment alone.
+///
+/// macOS uses `Application Support`, not `Caches`, which the system purges
+/// under disk pressure: a purge before a market day would block offline
+/// signing until a `sync`.
+fn guard_dir_path(env: impl Fn(&str) -> Option<OsString>, os: TargetOs) -> Result<PathBuf> {
+    let var = |key: &str| env(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(dir) = var(GUARD_DIR_ENV) {
+        return Ok(dir);
+    }
+    let base = match os {
+        TargetOs::MacOs => var("HOME").map(|h| h.join("Library").join("Application Support")),
+        TargetOs::Unix => var("XDG_STATE_HOME")
+            .filter(|p| p.is_absolute())
+            .or_else(|| var("HOME").map(|h| h.join(".local").join("state"))),
+        TargetOs::Other => var("LOCALAPPDATA"),
+    };
+    base.map(|b| b.join("rrn").join("wallet-guard"))
+        .ok_or_else(|| {
+            anyhow!(
+                "cannot place the wallet guard: no home directory is set; set {GUARD_DIR_ENV} \
+                 to a directory outside every wallet home"
+            )
+        })
+}
+
+/// The directory holding every member key's guard and lock on this machine.
+pub(crate) struct GuardDir(PathBuf);
+
+impl GuardDir {
+    /// Resolves the guard directory for this platform and creates it if
+    /// needed. Refuses one equal to or inside the canonical `home`.
+    pub(crate) fn resolve(home: &Path) -> Result<Self> {
+        let os = TargetOs::current();
+        Self::open(guard_dir_path(|k| std::env::var_os(k), os)?, home, os)
+    }
+
+    fn open(dir: PathBuf, home: &Path, os: TargetOs) -> Result<Self> {
+        let home = std::fs::canonicalize(home).context("resolve the wallet home")?;
+        if planned_canonical(&dir)?.starts_with(&home) {
+            bail!("the wallet guard must live outside the wallet home");
+        }
+        match std::fs::metadata(&dir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => bail!("the wallet guard path {} is not a directory", dir.display()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                create_private_dir_all(&dir)
+                    .with_context(|| format!("create the wallet guard dir {}", dir.display()))?;
+                exclude_from_backups(&dir, os)?;
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("read the wallet guard dir {}", dir.display()))
+            }
+        }
+        Ok(Self(
+            std::fs::canonicalize(&dir).context("resolve the wallet guard dir")?,
+        ))
+    }
+
+    fn file(&self, member: &Address, ext: &str) -> PathBuf {
+        self.0
+            .join(format!("{}.{ext}", hex(&member.public_key().to_bytes())))
+    }
+}
+
+/// `path` made absolute with every existing ancestor's symlinks resolved, so a
+/// directory not created yet still compares against the canonical home.
+fn planned_canonical(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path).context("resolve the wallet guard dir")?;
+    let mut existing = absolute.as_path();
+    let mut rest = Vec::new();
+    loop {
+        match std::fs::canonicalize(existing) {
+            Ok(resolved) => return Ok(rest.iter().rev().fold(resolved, |p, c| p.join(c))),
+            Err(_) => {
+                rest.push(
+                    existing
+                        .file_name()
+                        .ok_or_else(|| anyhow!("cannot resolve {}", path.display()))?,
+                );
+                existing = existing
+                    .parent()
+                    .ok_or_else(|| anyhow!("cannot resolve {}", path.display()))?;
+            }
+        }
+    }
+}
+
+fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+fn exclude_from_backups(dir: &Path, os: TargetOs) -> Result<()> {
+    match os {
+        TargetOs::Unix => std::fs::write(dir.join("CACHEDIR.TAG"), CACHEDIR_TAG)
+            .context("write CACHEDIR.TAG in the wallet guard dir"),
+        TargetOs::MacOs => {
+            let outcome = std::process::Command::new("/usr/bin/tmutil")
+                .arg("addexclusion")
+                .arg(dir)
+                .output();
+            let failure = match outcome {
+                Ok(out) if out.status.success() => None,
+                Ok(out) => Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+                Err(e) => Some(e.to_string()),
+            };
+            if let Some(why) = failure {
+                eprintln!(
+                    "could not exclude the wallet guard {} from Time Machine ({why}); exclude it \
+                     by hand so a restored backup cannot carry it",
+                    dir.display()
+                );
+            }
+            Ok(())
+        }
+        TargetOs::Other => Ok(()),
+    }
+}
+
+fn private_file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
+/// One `rrn wallet` command per member key per machine, whatever home it
+/// opens. The OS releases the lock when the process exits, however it exits.
+pub(crate) struct KeyLock {
+    _file: File,
+}
+
+impl KeyLock {
+    pub(crate) fn acquire(dir: &GuardDir, member: &Address) -> Result<Self> {
+        let path = dir.file(member, "lock");
+        let file = private_file_options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(TryLockError::WouldBlock) => bail!(
+                "another `rrn wallet` command is using this member key (possibly from another \
+                 wallet home); wait for it to finish"
+            ),
+            Err(TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("lock {}", path.display()))
+            }
+        }
+    }
+}
+
+/// An outbox chain head: the highest position and its entry hash.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChainHead {
+    pub(crate) position: u64,
+    pub(crate) entry_hash: [u8; 32],
+}
+
+/// What the guard says about a member key's chain.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Recorded {
+    /// No guard file.
+    Missing,
+    /// A guard file that does not parse, or names another member.
+    Unreadable,
+    /// The head this machine last recorded; `None` is an empty chain.
+    Head(Option<ChainHead>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuardRecord {
+    v: u32,
+    member: String,
+    position: Option<u64>,
+    entry_hash: Option<String>,
+}
+
+/// The guard of one member key.
+pub(crate) struct Guard {
+    path: PathBuf,
+    member: Address,
+}
+
+impl Guard {
+    pub(crate) fn new(dir: &GuardDir, member: Address) -> Self {
+        Self {
+            path: dir.file(&member, "guard"),
+            member,
+        }
+    }
+
+    pub(crate) fn member(&self) -> &Address {
+        &self.member
+    }
+
+    pub(crate) fn read(&self) -> io::Result<Recorded> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Recorded::Missing),
+            Err(e) => return Err(e),
+        };
+        Ok(self
+            .parse(&bytes)
+            .map_or(Recorded::Unreadable, Recorded::Head))
+    }
+
+    fn parse(&self, bytes: &[u8]) -> Option<Option<ChainHead>> {
+        let record: GuardRecord = serde_json::from_slice(bytes).ok()?;
+        if record.v != 1 || record.member != self.member.to_string() {
+            return None;
+        }
+        match (record.position, record.entry_hash) {
+            (None, None) => Some(None),
+            (Some(position), Some(h)) => {
+                let entry_hash = <[u8; 32]>::try_from(unhex(&h)?).ok()?;
+                Some(Some(ChainHead {
+                    position,
+                    entry_hash,
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    /// Replaces the guard atomically: a temp file in the guard dir, flushed,
+    /// renamed over the guard, then the dir flushed.
+    pub(crate) fn write(&self, head: Option<ChainHead>) -> io::Result<()> {
+        let record = GuardRecord {
+            v: 1,
+            member: self.member.to_string(),
+            position: head.map(|h| h.position),
+            entry_hash: head.map(|h| hex(&h.entry_hash)),
+        };
+        let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+        let tmp = self.path.with_extension("guard.tmp");
+        let mut file = private_file_options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &self.path)?;
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        #[cfg(unix)]
+        File::open(dir)?.sync_all()?;
+        #[cfg(not(unix))]
+        let _ = dir;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rrn_crypto::keypair::Keypair;
+    use std::collections::HashMap;
+
+    fn resolve(vars: &[(&str, &str)], os: TargetOs) -> Result<PathBuf> {
+        let env: HashMap<String, OsString> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), OsString::from(v)))
+            .collect();
+        guard_dir_path(|k| env.get(k).cloned(), os)
+    }
+
+    fn member() -> Address {
+        Address::from_public_key(Keypair::generate().public_key())
+    }
+
+    #[test]
+    fn resolves_per_os_from_env() {
+        let all = [TargetOs::MacOs, TargetOs::Unix, TargetOs::Other];
+        for os in all {
+            assert_eq!(
+                resolve(&[(GUARD_DIR_ENV, "/x/guard"), ("HOME", "/h")], os).unwrap(),
+                PathBuf::from("/x/guard"),
+                "{os:?}: the override wins"
+            );
+            let err = resolve(&[], os).unwrap_err();
+            assert!(err.to_string().contains(GUARD_DIR_ENV), "{os:?}: {err}");
+        }
+        let tail = |p: &str| PathBuf::from(p).join("rrn").join("wallet-guard");
+
+        assert_eq!(
+            resolve(&[("HOME", "/h"), ("XDG_STATE_HOME", "/s")], TargetOs::Unix).unwrap(),
+            tail("/s")
+        );
+        assert_eq!(
+            resolve(&[("HOME", "/h"), ("XDG_STATE_HOME", "rel")], TargetOs::Unix).unwrap(),
+            tail("/h/.local/state"),
+            "a relative XDG_STATE_HOME is ignored"
+        );
+        assert_eq!(
+            resolve(&[("HOME", "/h"), ("XDG_STATE_HOME", "")], TargetOs::Unix).unwrap(),
+            tail("/h/.local/state")
+        );
+        let err = resolve(&[("XDG_STATE_HOME", "rel")], TargetOs::Unix).unwrap_err();
+        assert!(err.to_string().contains(GUARD_DIR_ENV), "{err}");
+
+        assert_eq!(
+            resolve(&[("HOME", "/h"), ("XDG_STATE_HOME", "/s")], TargetOs::MacOs).unwrap(),
+            tail("/h/Library/Application Support")
+        );
+        assert_eq!(
+            resolve(&[("HOME", "/h"), ("LOCALAPPDATA", "/l")], TargetOs::Other).unwrap(),
+            tail("/l")
+        );
+        assert!(resolve(&[("HOME", "/h")], TargetOs::Other).is_err());
+    }
+
+    #[test]
+    fn refuses_a_guard_dir_inside_the_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+
+        for inside in [home.clone(), home.join("guard"), home.join("a").join("b")] {
+            let err = GuardDir::open(inside.clone(), &home, TargetOs::Unix)
+                .err()
+                .unwrap_or_else(|| panic!("{} was accepted", inside.display()));
+            assert!(
+                err.to_string()
+                    .contains("the wallet guard must live outside the wallet home"),
+                "{err}"
+            );
+        }
+        assert!(!home.join("guard").exists(), "a refused dir is not created");
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&home, &link).unwrap();
+            assert!(GuardDir::open(link.join("guard"), &home, TargetOs::Unix).is_err());
+        }
+
+        let outside = tmp.path().join("state").join("guard");
+        GuardDir::open(outside.clone(), &home, TargetOs::Unix).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&outside).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn cachedir_tag_is_written_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let dir = tmp.path().join("guard");
+        let tag = dir.join("CACHEDIR.TAG");
+
+        GuardDir::open(dir.clone(), &home, TargetOs::Unix).unwrap();
+        let written = std::fs::read_to_string(&tag).unwrap();
+        assert!(written.starts_with("Signature: 8a477f597d28d172789f06886806bc55"));
+
+        std::fs::write(&tag, "edited").unwrap();
+        GuardDir::open(dir.clone(), &home, TargetOs::Unix).unwrap();
+        assert_eq!(std::fs::read_to_string(&tag).unwrap(), "edited");
+
+        let other = tmp.path().join("other-guard");
+        GuardDir::open(other.clone(), &home, TargetOs::Other).unwrap();
+        assert!(!other.join("CACHEDIR.TAG").exists());
+    }
+
+    #[test]
+    fn guard_round_trips_and_refuses_a_foreign_or_malformed_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let dir = GuardDir::open(tmp.path().join("guard"), &home, TargetOs::Other).unwrap();
+        let guard = Guard::new(&dir, member());
+
+        assert_eq!(guard.read().unwrap(), Recorded::Missing);
+        guard.write(None).unwrap();
+        assert_eq!(guard.read().unwrap(), Recorded::Head(None));
+        let head = ChainHead {
+            position: 7,
+            entry_hash: [9u8; 32],
+        };
+        guard.write(Some(head)).unwrap();
+        assert_eq!(guard.read().unwrap(), Recorded::Head(Some(head)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&guard.path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let foreign = Guard {
+            path: guard.path.clone(),
+            member: member(),
+        };
+        assert_eq!(
+            foreign.read().unwrap(),
+            Recorded::Unreadable,
+            "another member's record"
+        );
+
+        for bad in [
+            "not json".to_string(),
+            format!(
+                r#"{{"v":2,"member":"{}","position":null,"entry_hash":null}}"#,
+                guard.member
+            ),
+            format!(
+                r#"{{"v":1,"member":"{}","position":3,"entry_hash":null}}"#,
+                guard.member
+            ),
+            format!(
+                r#"{{"v":1,"member":"{}","position":3,"entry_hash":"abcd"}}"#,
+                guard.member
+            ),
+        ] {
+            std::fs::write(&guard.path, bad.as_bytes()).unwrap();
+            assert_eq!(guard.read().unwrap(), Recorded::Unreadable, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_second_lock_on_one_key_is_refused_until_the_first_is_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let dir = GuardDir::open(tmp.path().join("guard"), &home, TargetOs::Other).unwrap();
+        let key = member();
+        let first = KeyLock::acquire(&dir, &key).unwrap();
+        let err = KeyLock::acquire(&dir, &key).err().unwrap();
+        assert!(
+            err.to_string().contains("another `rrn wallet` command"),
+            "{err}"
+        );
+        KeyLock::acquire(&dir, &member()).unwrap();
+        drop(first);
+        KeyLock::acquire(&dir, &key).unwrap();
+    }
+}
