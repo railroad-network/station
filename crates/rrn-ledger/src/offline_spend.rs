@@ -66,6 +66,13 @@ pub enum OfflineSpendVerdict {
     NotADebit,
     /// The certificate had expired by the receiver's clock.
     CertExpired,
+    /// The proposal is dated past the receiver's clock plus the engine's skew
+    /// tolerance. The station's clock at admission can only be later than the
+    /// receiver's, so it would refuse the spend as future-dated.
+    ProposalFutureDated,
+    /// The proposal expires before its certificate does, which no honest wallet
+    /// signs (ADR-0021 §4).
+    ProposalExpiresBeforeCertificate,
     /// The proposal itself had expired by the receiver's clock. The station
     /// judges proposal expiry before the certificate carve-out.
     ProposalExpired,
@@ -98,6 +105,8 @@ impl OfflineSpendVerdict {
             Self::WrongReceiver => "wrong-receiver",
             Self::NotADebit => "not-a-debit",
             Self::CertExpired => "cert-expired",
+            Self::ProposalFutureDated => "proposal-future-dated",
+            Self::ProposalExpiresBeforeCertificate => "proposal-expires-before-certificate",
             Self::ProposalExpired => "proposal-expired",
             Self::ProposalInadmissible => "proposal-inadmissible",
             Self::Overspent { .. } => "overspent",
@@ -121,7 +130,9 @@ pub fn certificate_signed_by(cert: &SignedHeadroomCertificate, station: &PublicK
 /// references this certificate; the spend is addressed to `receiver`; the amount
 /// is a positive debit; the proposal would not be refused for a payload reason
 /// the station judges before the certificate carve-out (window, memo, tier); the
-/// proposal and then the certificate are unexpired at `now`; every history entry
+/// proposal is not dated past `now` plus the engine's skew tolerance; the
+/// proposal does not expire before the certificate; the proposal and then the
+/// certificate are unexpired at `now`; every history entry
 /// decoded (`Some`), is signed by the member, references this certificate and is
 /// a positive debit; and the amount fits the allowance left (`cap − Σ` distinct
 /// history). A copy of the current proposal in the history is not counted
@@ -170,6 +181,12 @@ pub fn verify_offline_spend(
         || !crate::tier::is_phase1_serviceable(p.effective_tier())
     {
         return ProposalInadmissible;
+    }
+    if p.proposed_at > now.saturating_add(crate::engine::CLOCK_SKEW_TOLERANCE_SECS) {
+        return ProposalFutureDated;
+    }
+    if p.expires_at < c.expires_at {
+        return ProposalExpiresBeforeCertificate;
     }
     if now > p.expires_at {
         return ProposalExpired;
@@ -375,6 +392,8 @@ mod tests {
             OfflineSpendVerdict::WrongReceiver,
             OfflineSpendVerdict::NotADebit,
             OfflineSpendVerdict::CertExpired,
+            OfflineSpendVerdict::ProposalFutureDated,
+            OfflineSpendVerdict::ProposalExpiresBeforeCertificate,
             OfflineSpendVerdict::ProposalExpired,
             OfflineSpendVerdict::ProposalInadmissible,
             OfflineSpendVerdict::Overspent {

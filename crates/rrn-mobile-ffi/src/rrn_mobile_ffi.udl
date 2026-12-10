@@ -504,6 +504,8 @@ interface OfflineSpendVerdict {
     ProposalInadmissible();
     Overspent(i64 available_centi, i64 attempted_centi);
     MalformedHistory();
+    ProposalFutureDated();
+    ProposalExpiresBeforeCertificate();
 };
 
 // ---------------------------------------------------------------------------

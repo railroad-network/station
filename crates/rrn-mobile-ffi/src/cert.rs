@@ -206,6 +206,15 @@ pub enum OfflineSpendVerdict {
     NotADebit,
     /// The certificate had expired by the receiver's clock (`now`).
     CertExpired,
+    /// The proposal's `proposed_at` is past the receiver's clock plus the
+    /// station's clock-skew tolerance. The station admits it later, by a clock
+    /// that can only be further ahead, so it would refuse the spend as
+    /// future-dated.
+    ProposalFutureDated,
+    /// The proposal's `expires_at` is before the certificate's. An honest wallet
+    /// signs a cert-backed spend to expire no earlier than its certificate
+    /// (ADR-0021 §4).
+    ProposalExpiresBeforeCertificate,
     /// The proposal itself has expired by the receiver's clock (`now >
     /// proposal.expires_at`): the station judges proposal expiry before the
     /// certificate carve-out, so it would refuse this spend regardless of the cap.
@@ -241,7 +250,9 @@ pub enum OfflineSpendVerdict {
 /// certificate; that the spend is addressed to *this* receiver; that the amount
 /// is a positive debit; that the proposal would not be refused for a payload
 /// reason the station judges before the certificate carve-out (window, memo,
-/// tier); that the proposal and the certificate are both unexpired at `now`; that
+/// tier); that the proposal is not dated past `now` plus the station's skew
+/// tolerance; that the proposal does not expire before the certificate; that the
+/// proposal and the certificate are both unexpired at `now`; that
 /// every history entry verifies, is the member's, and references this
 /// certificate; and that the amount fits the allowance left (`cap − Σ history`).
 /// On success it returns the spend amount and the allowance remaining after it.
@@ -345,6 +356,10 @@ pub fn offline_spend_verify(
         V::WrongReceiver => OfflineSpendVerdict::WrongReceiver,
         V::NotADebit => OfflineSpendVerdict::NotADebit,
         V::CertExpired => OfflineSpendVerdict::CertExpired,
+        V::ProposalFutureDated => OfflineSpendVerdict::ProposalFutureDated,
+        V::ProposalExpiresBeforeCertificate => {
+            OfflineSpendVerdict::ProposalExpiresBeforeCertificate
+        }
         V::ProposalExpired => OfflineSpendVerdict::ProposalExpired,
         V::ProposalInadmissible => OfflineSpendVerdict::ProposalInadmissible,
         V::Overspent {
@@ -721,6 +736,64 @@ mod tests {
             9_001,
         );
         assert!(matches!(verdict, OfflineSpendVerdict::ProposalExpired));
+    }
+
+    impl Scene {
+        /// A 200 spend against the scene certificate with the given window,
+        /// verified at `now` with no history.
+        fn verify_window(
+            &self,
+            proposed_at: i64,
+            expires_at: i64,
+            now: i64,
+        ) -> OfflineSpendVerdict {
+            let proposal = proposal_sign_with_certificate(
+                self.member.clone(),
+                self.receiver.to_string(),
+                200,
+                None,
+                self.cert.cert_id.to_bytes().to_vec(),
+                0,
+                proposed_at,
+                expires_at,
+            )
+            .unwrap();
+            offline_spend_verify(
+                self.cert_bytes.clone(),
+                proposal,
+                vec![],
+                self.receiver.to_string(),
+                self.station_pk(),
+                now,
+            )
+        }
+    }
+
+    #[test]
+    fn offline_spend_verify_refuses_a_future_dated_spend() {
+        let s = scene();
+        let now = 1_000;
+        assert!(matches!(
+            s.verify_window(now + 3_600, 9_000, now),
+            OfflineSpendVerdict::ProposalFutureDated
+        ));
+        assert!(matches!(
+            s.verify_window(now + 300, 9_000, now),
+            OfflineSpendVerdict::Ok { .. }
+        ));
+    }
+
+    #[test]
+    fn offline_spend_verify_refuses_expiry_before_the_certificate() {
+        let s = scene();
+        assert!(matches!(
+            s.verify_window(1_000, s.cert.expires_at - 1, 1_000),
+            OfflineSpendVerdict::ProposalExpiresBeforeCertificate
+        ));
+        assert!(matches!(
+            s.verify_window(1_000, s.cert.expires_at, 1_000),
+            OfflineSpendVerdict::Ok { .. }
+        ));
     }
 
     #[test]
