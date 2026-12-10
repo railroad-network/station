@@ -1220,7 +1220,7 @@ impl Wallet {
         keypair: &Keypair,
         signed_record: &SignedPayload<T>,
         now: i64,
-        meta: &[(String, String)],
+        meta_committed_with_entry: &[(String, String)],
     ) -> Result<()> {
         // Both the chain owner and the entry's author come from the unlocked
         // keypair, never the plaintext meta `address` — a tampered meta row must
@@ -1263,7 +1263,7 @@ impl Wallet {
                         authored_at: now,
                     },
                     || {
-                        for (key, value) in meta {
+                        for (key, value) in meta_committed_with_entry {
                             WalletMeta::new(&self.db)
                                 .set(key, value)
                                 .map_err(std::io::Error::other)?;
@@ -1825,14 +1825,14 @@ impl Wallet {
 
         let signed = SignedProposal::sign(proposal.clone(), &keypair);
         let prop_env = signed_record_envelope(&signed);
-        let meta = match &cert_state {
+        let history_committed_with_spend = match &cert_state {
             Some(c) => vec![(
                 Self::cert_history_key(&c.payload.cert_id),
                 self.cert_history_with(&c.payload.cert_id, &prop_env)?,
             )],
             None => Vec::new(),
         };
-        self.append_record(&keypair, &signed, now, &meta)?;
+        self.append_record(&keypair, &signed, now, &history_committed_with_spend)?;
         // Only after a successful append does the cursor advance (ADR-0028 §3.4).
         self.set_meta(K_NONCE_CURSOR, &nonce.saturating_add(1).to_string())?;
 
