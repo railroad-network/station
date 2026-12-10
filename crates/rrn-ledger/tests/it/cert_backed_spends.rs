@@ -128,7 +128,6 @@ fn plain_proposal(
     SignedProposal::sign(p, sender)
 }
 
-/// `member`'s return of `cert`, declaring `spent_centi` (none: the whole cap).
 fn signed_return(
     member: &Keypair,
     cert: CertId,
@@ -374,8 +373,6 @@ fn wrong_member_returned_negative_and_unknown_are_each_refused() {
         ));
     }
 
-    // Returned certificate declaring nothing spent: any spend passes the
-    // declaration (ADR-0040 §3).
     engine
         .submit_certificate_return(signed_return(&alice, cert, Some(0), now), now)
         .unwrap();
@@ -491,10 +488,6 @@ fn nonces_interleave_across_request_cert_backed_and_plain() {
     assert_eq!(next_nonce(&db, &station, &alice), 3);
 }
 
-// --- A spend cannot be voided by its signer (ADR-0040) ----------------------
-
-/// An enrolled alice and bob, an engine at the default credit config, and a
-/// 500 certificate issued to alice at `now` (her nonce 0).
 struct Scene {
     db: Database,
     station: Keypair,
@@ -536,7 +529,6 @@ impl Scene {
         Engine::new(&self.db, self.station.clone()).with_credit_config(self.cfg)
     }
 
-    /// Alice's cert-backed spend to bob at `nonce`, valid `[proposed_at, expires_at]`.
     fn spend(&self, amount: i64, nonce: u64, proposed_at: i64, expires_at: i64) -> SignedProposal {
         let p = TransactionProposal::new(
             addr(&self.alice),
@@ -575,8 +567,6 @@ fn return_declares_spent_and_a_late_spend_within_it_is_admitted() {
     let mut engine = s.engine();
     let far = s.now + 1_000_000;
 
-    // Alice spends 100 online and hands bob a 200 spend he has not yet
-    // delivered. Her return declares both: 300.
     engine
         .submit_proposal(s.spend(100, 1, s.now, far), s.now)
         .unwrap();
@@ -592,8 +582,6 @@ fn return_declares_spent_and_a_late_spend_within_it_is_admitted() {
         "cap − declared (200) releases; declared − consumed (200) stays reserved"
     );
 
-    // The carried spend lands after the return and is admitted: it is within
-    // the declaration, and the residual reservation pays for it.
     engine.submit_proposal(carried, s.now + 10).unwrap();
     let snap = snapshot(&s.db, &s.station);
     assert_eq!(snap.certificate(&s.cert).unwrap().consumed_centi, 300);
@@ -603,7 +591,6 @@ fn return_declares_spent_and_a_late_spend_within_it_is_admitted() {
         "both spends pending, nothing reserved"
     );
 
-    // The residual releases at the certificate's admissibility boundary.
     let boundary = s.boundary();
     assert_eq!(
         committed_debits_centi(&snap, &addr(&s.alice), boundary + 1, &s.cfg),
@@ -631,7 +618,6 @@ fn a_spend_beyond_the_declared_return_is_refused_as_returned() {
             attempted_centi: 50,
         })
     ));
-    // Past the cap is still the overspend case.
     assert!(matches!(
         engine.submit_proposal(s.spend(401, 3, s.now, far), s.now),
         Err(Error::CertificateOverspent {
@@ -686,7 +672,6 @@ fn a_return_without_spent_holds_the_whole_cap() {
         "held to the admissibility boundary"
     );
 
-    // A later spend within the cap still admits, up to the cap.
     engine
         .submit_proposal(s.spend(400, 2, s.now, far), s.now + 10)
         .unwrap();
@@ -699,7 +684,6 @@ fn a_return_without_spent_holds_the_whole_cap() {
     );
     assert!(snapshot(&s.db, &s.station).equivocations().next().is_none());
 
-    // Past the boundary the remaining reservation releases.
     let snap = snapshot(&s.db, &s.station);
     assert_eq!(
         committed_debits_centi(&snap, &addr(&s.alice), boundary + 1, &s.cfg),
@@ -713,12 +697,8 @@ fn a_burned_nonce_does_not_void_a_cert_backed_spend() {
     let s = scene();
     let mut engine = s.engine();
     let far = s.now + 1_000_000;
-    // Alice signs a cert-backed spend at nonce 1 and hands it to bob.
     let carried = s.spend(300, 1, s.now, far);
 
-    // She burns nonce 1 with a payment request (no floor check), then takes
-    // her position to the floor with a plain 1500 spend at nonce 2: cap 500
-    // reserved + 1500 = 2000.
     let request = TransactionProposal::new(addr(&s.alice), addr(&s.bob), -50, None, 1, s.now, far);
     engine
         .submit_proposal(SignedProposal::sign(request, &s.alice), s.now)
@@ -728,7 +708,6 @@ fn a_burned_nonce_does_not_void_a_cert_backed_spend() {
         .submit_proposal(SignedProposal::sign(plain, &s.alice), s.now)
         .unwrap();
 
-    // The carried spend at the burned nonce is admitted, with no floor check.
     engine.submit_proposal(carried, s.now + 10).unwrap();
     assert_eq!(
         snapshot(&s.db, &s.station)
@@ -737,7 +716,6 @@ fn a_burned_nonce_does_not_void_a_cert_backed_spend() {
             .consumed_centi,
         300
     );
-    // Ordinary proposals keep the ordering rule.
     assert_eq!(next_nonce(&s.db, &s.station, &s.alice), 3);
     let stale = TransactionProposal::new(addr(&s.alice), addr(&s.bob), -10, None, 1, s.now, far);
     assert!(matches!(
@@ -759,8 +737,6 @@ fn a_short_expires_at_does_not_void_a_cert_backed_spend() {
     let boundary = s.boundary();
     assert!(late < boundary);
 
-    // Admitted past its own `expires_at` (plus skew), inside the certificate's
-    // window.
     let spend = s.spend(200, 1, s.now, short);
     let spend_id = spend.payload.id;
     engine.submit_proposal(spend, late).unwrap();
@@ -770,19 +746,15 @@ fn a_short_expires_at_does_not_void_a_cert_backed_spend() {
         "the unconfirmed spend still counts against the floor"
     );
 
-    // Its confirmation is admitted later still.
     engine
         .submit_confirmation(confirm(&s.bob, spend_id, late + 100), late + 100)
         .unwrap();
 
-    // Past the boundary a spend is refused as an expired certificate, the
-    // overspend-recording path.
     assert!(matches!(
         engine.submit_proposal(s.spend(100, 2, s.now, short), boundary + 1),
         Err(Error::CertificateExpired)
     ));
 
-    // An ordinary proposal keeps its own expiry.
     let plain = TransactionProposal::new(addr(&s.alice), addr(&s.bob), 10, None, 2, s.now, short);
     assert!(matches!(
         engine.submit_proposal(SignedProposal::sign(plain, &s.alice), late),
@@ -806,8 +778,6 @@ fn a_cert_backed_spend_unconfirmed_until_the_boundary_stops_counting() {
     ));
 }
 
-/// The spend-count limit refuses a within-cap spend with no record, so a
-/// receiver holding the full history refuses it too.
 #[test]
 fn a_receiver_with_the_full_history_refuses_a_spend_past_the_count_limit() {
     let s = scene();
@@ -900,22 +870,16 @@ enum Op {
     Confirm(usize),
     /// the `idx`-th still-open alice→bob proposal is cancelled.
     Cancel(usize),
-    /// alice returns her `idx`-th issued certificate with the declaration.
     ReturnCert(usize, Declare),
     /// time advances by `secs` and the settler sweeps eligible transactions.
     Sweep(i64),
 }
 
-/// What a generated return declares spent.
 #[derive(Clone, Copy, Debug)]
 enum Declare {
-    /// No declaration: the whole cap.
     Absent,
-    /// Exactly what was consumed.
     Consumed,
-    /// What was consumed plus `extra`.
     Above(i64),
-    /// An arbitrary amount, often invalid.
     Arbitrary(i64),
 }
 
@@ -1107,8 +1071,6 @@ proptest! {
                             .submit_certificate_return(signed_return(&alice, cert, spent_centi, now), now)
                             .is_ok();
                         if admitted && held_before > 0 {
-                            // The return splits the old reservation exactly: the
-                            // release now plus the residual held to the boundary.
                             let after = snapshot(&db, &station);
                             let state = after.certificate(&cert).unwrap();
                             let declared = spent_centi.unwrap_or(cap);
@@ -1133,7 +1095,6 @@ proptest! {
             // pre-op view the next iteration reads for nonces / open proposals.
             snap = snapshot(&db, &station);
             assert_floor(&snap, &db, now)?;
-            // No certificate ever admits past its cap or a return's declaration.
             for cert in &certs {
                 let state = snap.certificate(cert).unwrap();
                 prop_assert!(state.consumed_centi <= state.spend_limit_centi());

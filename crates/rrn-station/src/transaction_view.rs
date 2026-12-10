@@ -73,8 +73,6 @@ pub fn member_transactions(
         {
             row.settle_by = Some(admitted_at + settlement.window_for(row.oracle_tier) as i64);
         }
-        // A pending cert-backed spend stays confirmable until its certificate's
-        // admissibility boundary, not its own `expires_at` (ADR-0040 §6).
         if let Some(TransactionState::Proposed { proposal }) = snapshot.get(id) {
             if proposal.payload.cert_id.is_some() {
                 row.expires_at = Some(snapshot.confirmable_until(&proposal.payload, credit));
@@ -161,10 +159,6 @@ pub(crate) fn row_for(state: &TransactionState, member: &Address) -> Option<Tran
         state: state_str.to_string(),
         oracle_tier: proposal.effective_tier(),
         timestamp: proposal.proposed_at,
-        // Only a still-open proposal has a meaningful expiry. A cert-backed
-        // spend's is its certificate's window, which `member_transactions`
-        // fills in; a push event leaves it `None` and the phone's refetch
-        // supplies it.
         expires_at: (matches!(state, TransactionState::Proposed { .. })
             && proposal.cert_id.is_none())
         .then_some(proposal.expires_at),

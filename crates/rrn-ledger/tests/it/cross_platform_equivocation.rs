@@ -165,7 +165,6 @@ fn build_fixture() -> Fixture {
     let signed_fork = SignedPayload::sign(fork.clone(), &station);
     assert!(signed_fork.verify().is_ok());
 
-    // Cert-return: declared 200, then 150 + 100 = 250 > 200 (within the cap).
     let declared_return = SignedPayload::sign(
         CertificateReturn {
             member: member_addr,
@@ -330,7 +329,6 @@ fn committed_bytes_match_the_typed_encoders() {
     assert_eq!(rec.basis, EquivocationBasis::OutboxFork);
     assert!(rec.verify_evidence(None));
 
-    // Cert-return record decodes and verifies from its evidence alone.
     let bytes = hex::decode(&fx.cert_return.canonical_hex).unwrap();
     let rec: EquivocationRecord = from_canonical_bytes(&bytes).unwrap();
     assert_eq!(

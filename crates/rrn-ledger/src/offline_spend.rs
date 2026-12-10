@@ -230,7 +230,6 @@ pub fn verify_offline_spend(
             attempted_centi: p.amount_centi,
         };
     }
-    // `seen` holds this spend too.
     if seen.len() > MAX_CERT_BACKED_SPENDS {
         return SpendLimitReached;
     }
@@ -400,8 +399,6 @@ mod tests {
         let v = s.verify(&next, &history, 1_000);
         assert_eq!(v, OfflineSpendVerdict::SpendLimitReached);
         assert_eq!(v.slug(), "spend-limit-reached");
-        // A repeat of a presented spend is not a new one, and neither is the
-        // spend itself.
         let mut repeated = history[1..].to_vec();
         repeated.push(history[1].clone());
         repeated.push(Some(next.clone()));

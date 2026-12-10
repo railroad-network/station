@@ -747,8 +747,6 @@ mod tests {
     }
 
     impl Scene {
-        /// A 200 spend against the scene certificate with the given window,
-        /// verified at `now` with no history.
         fn verify_window(
             &self,
             proposed_at: i64,

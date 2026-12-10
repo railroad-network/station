@@ -238,8 +238,6 @@ fn a_cert_return_breach_is_its_own_case() {
     let cert = equivocation_cases(&fx.db, &fx.station.public_key()).unwrap()[0]
         .cert_id
         .unwrap();
-    // The subject declared 100 spent on returning the certificate, then signed
-    // 150 of spends to the payee (ADR-0040 §3).
     let ret = rrn_ledger::escrow::CertificateReturn {
         member: addr(&fx.subject),
         cert_id: cert,
@@ -262,8 +260,6 @@ fn a_cert_return_breach_is_its_own_case() {
         .append(SignedPayload::sign(record, &fx.station), T)
         .unwrap();
 
-    // Case identity is `(subject, basis, cert)`: the overspend and the return
-    // breach on one certificate are two cases.
     let cases = equivocation_cases(&fx.db, &fx.station.public_key()).unwrap();
     assert_eq!(cases.len(), 2);
     let breach = cases

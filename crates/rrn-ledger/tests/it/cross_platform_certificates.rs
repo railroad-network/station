@@ -104,7 +104,6 @@ struct Fixture {
     certificate: CertificateVector,
     certificate_return: ReturnVector,
     cert_backed_proposal: CertBackedProposalVector,
-    /// A return declaring what was spent: the additive `spent_centi` key.
     certificate_return_declared: ReturnVector,
 }
 
@@ -122,7 +121,6 @@ const SPEND_CENTI: i64 = 300;
 const SPEND_NONCE: u64 = 4;
 const SPEND_PROPOSED_AT: i64 = 1_700_000_200;
 const SPEND_EXPIRES_AT: i64 = 1_700_700_000;
-// A return declaring the fixture spend.
 const DECLARED_CENTI: i64 = SPEND_CENTI;
 
 fn build_fixture() -> Fixture {

@@ -135,14 +135,9 @@ impl UnknownReason {
     }
 }
 
-/// What this home may do with a held certificate, kept in
-/// `cert_history_state:<id>`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum CertState {
-    /// Requested here, so every spend against it was signed here.
     Known,
-    /// Imported, or held when the chain left `unknown`: another copy may have
-    /// spent against it, so it can only be returned.
     Unknown,
     /// Its return is signed. A further spend could pass the declaration and
     /// be recorded as equivocation (ADR-0040 §3).
@@ -1220,10 +1215,6 @@ impl Wallet {
 
     // --- chained signing --------------------------------------------------
 
-    /// Wraps a freshly-signed record into the next outbox entry and appends it,
-    /// writing each `(key, value)` of `meta` in the same transaction. Signing
-    /// the record and appending the entry are one unit: on append failure
-    /// nothing is kept and the caller does not advance the cursor.
     fn append_record<T: Clone + Into<CBOR>>(
         &self,
         keypair: &Keypair,
@@ -1834,9 +1825,6 @@ impl Wallet {
 
         let signed = SignedProposal::sign(proposal.clone(), &keypair);
         let prop_env = signed_record_envelope(&signed);
-        // The spend joins the certificate's history in the transaction that
-        // appends it, so a crash cannot leave a signed spend out of what a
-        // later return declares.
         let meta = match &cert_state {
             Some(c) => vec![(
                 Self::cert_history_key(&c.payload.cert_id),
@@ -2857,8 +2845,6 @@ impl Wallet {
         )
     }
 
-    /// Marks the certificate's spend history unknown. A returned certificate
-    /// stays returned.
     fn mark_cert_history_unknown(&self, id_hex: &str) -> Result<()> {
         if self.cert_state(id_hex)? == CertState::Returned {
             return Ok(());
@@ -2955,8 +2941,6 @@ impl Wallet {
         }
     }
 
-    /// The certificate's history with `proposal_envelope` appended, encoded
-    /// for its meta row.
     fn cert_history_with(&self, id: &CertId, proposal_envelope: &[u8]) -> Result<String> {
         let mut history = self.cert_history(id)?;
         history.push(hex(proposal_envelope));

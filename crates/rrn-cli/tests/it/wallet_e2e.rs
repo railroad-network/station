@@ -2007,8 +2007,6 @@ async fn paying_against_a_returned_certificate_is_refused() {
     h.shutdown().await;
 }
 
-/// A spend joins the certificate's history in the transaction that appends
-/// it: when the append rolls back, the history does too.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_spend_that_fails_to_append_leaves_the_certificate_history_unchanged() {

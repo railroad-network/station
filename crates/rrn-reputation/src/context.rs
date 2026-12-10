@@ -369,10 +369,6 @@ impl ScoringContext {
                 let Ok(record) = EquivocationRecord::try_from(cbor) else {
                     continue;
                 };
-                // A certificate basis reads its cap from the prefix's certificate;
-                // `verify_evidence` does not depend on the scoring instant, so the
-                // verdict of "does the evidence re-derive the conflict" is settled
-                // once here.
                 let cap = record
                     .cert_id
                     .and_then(|c| ledger.certificate(&c))

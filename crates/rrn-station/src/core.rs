@@ -1539,9 +1539,6 @@ impl Core {
             &self.station_pubkey(),
         )
         .map_err(internal)?;
-        // Only *live* certificates — an expired one reserves nothing, so listing
-        // it with a full remaining allowance would mislead (matches the
-        // reservation).
         let certificates = snapshot
             .live_certs_of(&who, now, &self.credit)
             .into_iter()
@@ -1566,12 +1563,6 @@ impl Core {
     /// certificate reserved online can back an offline spend. The envelope carries
     /// the station signature, and the bytes are public (a certificate reserves the
     /// member's *own* headroom).
-    ///
-    /// Only a **live** certificate exports — one still `Outstanding` and within its
-    /// offline-spend admission window (matching `cert_list`). An expired
-    /// certificate admits no spend, and a returned one admits only what its return
-    /// declared, so printing a valid-looking card from either would mislead; the
-    /// request is refused instead.
     fn m_cert_export(&self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
         let params: rpc::CertExportParams = parse_params(req)?;
         let id = rrn_ledger::escrow::CertId(Hash::from_bytes(parse_record_hash(&params.cert_id)?));
@@ -5342,12 +5333,6 @@ impl Core {
             _ => return Ok(refused_disposition(RefusalReason::UnroutableKind)),
         };
 
-        // A refused cert-backed spend that breaches its certificate is provable
-        // equivocation (ADR-0021 §5, ADR-0040 §3): the admitted spends (and a
-        // return's declaration) plus this refused one are a self-contained proof
-        // of deliberate double-commitment. Record it before the refusal is mapped
-        // — the spend is refused either way, whether carried by DTN here or
-        // submitted over live RPC.
         if result.as_ref().is_err_and(is_cert_breach) {
             if let Ok(refused) = from_canonical_bytes::<TransactionProposal>(bytes) {
                 self.record_cert_equivocation(
@@ -5908,14 +5893,9 @@ impl Core {
             ),
             _ => return Ok(()),
         };
-        // One record per certificate and basis: a repeated breach is refused
-        // without appending a second record.
         if snapshot.has_cert_equivocation(&cert_id, basis) {
             return Ok(());
         }
-        // Each admitted spend is pushed *before* the "proven" test, so a genuine
-        // double-commitment whose refused half alone breaches the bound still
-        // carries a prior admitted spend.
         let mut admitted = snapshot.cert_backed_spends(&cert_id);
         admitted.sort_by_key(|p| std::cmp::Reverse(p.payload.amount_centi));
         let mut acc: i64 = 0;
@@ -5926,19 +5906,11 @@ impl Core {
             acc = acc.saturating_add(sp.payload.amount_centi);
             evidence.push(EvidenceItem::from_signed(&sp));
             if acc.saturating_add(attempted) > bound {
-                break; // the spends gathered already prove the breach
+                break;
             }
         }
         evidence.push(EvidenceItem::from_signed(refused));
         let record = EquivocationRecord::new(member, basis, Some(cert_id), evidence, now);
-        // Append only a record that actually proves the breach. `verify_evidence`
-        // is the single authoritative gate: it rejects a lone over-cap spend (fewer
-        // than two commitments), a breach too fragmented to prove within the
-        // evidence-count cap, and — critically — evidence too large to embed (an
-        // admitted spend whose memo pushed it past `MAX_EVIDENCE_ITEM_BYTES`). Not
-        // appending such a record avoids a station-signed record no replica can
-        // verify, and keeps the one-record dedup slot open. The refused spend is
-        // refused either way.
         if !record.verify_evidence(Some(cap)) {
             tracing::debug!(
                 member = %member,
@@ -7914,8 +7886,6 @@ fn map_refusal(e: &rrn_ledger::Error) -> RefusalReason {
         // assembly) can branch on the exact cause. `UnknownCertificate` and
         // `CertificateNotOutstanding` are shared with the return path; in the
         // cert context they read as "no such certificate" and "already returned".
-        // A spend past a returned certificate's declaration reads as returned
-        // too (ADR-0040 §3).
         LE::CertificateMisuse => RefusalReason::CertMisuse,
         LE::UnknownCertificate => RefusalReason::CertUnknown,
         LE::CertificateNotOutstanding | LE::CertificateReturnExceeded { .. } => {
@@ -10730,9 +10700,6 @@ mod tests {
         assert_eq!(consumed_of(&core, &cert), 300);
     }
 
-    /// A member-signed certificate return rides DTN and retires the certificate;
-    /// an overspend is refused `cert-overspent`; and a certificate *request*,
-    /// which needs the station's live signed reply, is refused `unroutable-kind`.
     #[test]
     fn dtn_routes_cert_return_and_refuses_overspend_and_request() {
         let mut core = test_core();
@@ -11028,13 +10995,6 @@ mod tests {
         );
     }
 
-    /// A later step closes the "too fragmented to prove" residual: a
-    /// certificate admits at most `MAX_CERT_BACKED_SPENDS` cert-backed spends, so
-    /// an overspend can never be split across more admitted spends than one
-    /// evidence bundle can carry. The engine refuses the next within-cap
-    /// cert-backed spend with `CertBackedSpendLimit` (a plain refusal — not itself
-    /// an equivocation, since no cap was breached), which the DTN path reports with
-    /// the generic `rejected` slug.
     #[test]
     fn dtn_cert_backed_spends_are_capped_to_keep_overspends_provable() {
         let mut core = test_core();
@@ -11044,7 +11004,6 @@ mod tests {
         enroll(&core, &bob);
         let cert = issue_cert_for(&core, &alice, 500, 1000); // alice nonce 0
 
-        // MAX_CERT_BACKED_SPENDS = 15 admitted 30-spends (450 ≤ cap 500).
         let mut entries = Vec::new();
         let mut prev = zero();
         for i in 0..15u64 {
@@ -11182,7 +11141,6 @@ mod tests {
         assert!(recs[0].payload.verify_evidence(Some(500)));
     }
 
-    /// `member`'s return of `cert`, declaring `spent_centi`.
     fn cert_return(
         member: &Keypair,
         cert: rrn_ledger::escrow::CertId,
@@ -11217,8 +11175,6 @@ mod tests {
         enroll(&core, &bob);
         let alice_addr = Address::from_public_key(alice.public_key());
 
-        // An attestation baseline the penalty can visibly erode: alice vouches
-        // for three enrolled members a week apart.
         for w in 0..3 {
             let subject = Keypair::generate();
             enroll(&core, &subject);
@@ -11240,10 +11196,8 @@ mod tests {
         };
         assert!(score(&core).attestation_accuracy > 0.0);
 
-        let cert = issue_cert_for(&core, &alice, 500, now); // alice nonce 0
+        let cert = issue_cert_for(&core, &alice, 500, now);
 
-        // A 200 spend admits; the return declares 200; a 100 spend signed
-        // later passes the declaration (300 > 200) though not the cap.
         let spend0 = cert_backed_proposal(&alice, &bob, 200, cert, 1, now, now + 900_000);
         let e0 = outbox_entry(&alice, 0, zero(), &spend0, now);
         let ret = cert_return(&alice, cert, Some(200), now);
@@ -11282,7 +11236,6 @@ mod tests {
             "verifies with no cap from the log"
         );
 
-        // Reputation zeroed and the next certificate refused.
         let after = score(&core);
         assert_eq!(after.attestation_accuracy, 0.0);
         assert_eq!(after.trade_reliability, 0.0);
@@ -11300,7 +11253,6 @@ mod tests {
             Err(rrn_ledger::Error::EquivocationBlocked)
         ));
 
-        // A further breach appends no second record.
         let spend2 = cert_backed_proposal(&alice, &bob, 50, cert, 4, now, now + 900_000);
         submit_bundle(
             &mut core,
@@ -11310,7 +11262,6 @@ mod tests {
         assert_eq!(equivocations(&core).len(), 1);
     }
 
-    /// The channel door records the same `cert-return` proof as bundle ingest.
     #[test]
     fn live_rpc_spend_beyond_the_declared_return_records_equivocation() {
         let mut core = test_core();
@@ -11318,7 +11269,7 @@ mod tests {
         let bob = Keypair::generate();
         enroll(&core, &alice);
         enroll(&core, &bob);
-        let cert = issue_cert_for(&core, &alice, 500, NOW); // alice nonce 0
+        let cert = issue_cert_for(&core, &alice, 500, NOW);
         let alice_addr = Address::from_public_key(alice.public_key());
         let bob_addr = Address::from_public_key(bob.public_key());
 
@@ -11343,8 +11294,6 @@ mod tests {
         assert!(recs[0].payload.verify_evidence(None));
     }
 
-    /// A spend past the declaration that arrives after the admissibility
-    /// boundary is refused `cert-expired` and still recorded, as an overspend is.
     #[test]
     fn dtn_late_spend_beyond_the_declared_return_still_records() {
         let mut core = test_core();
@@ -11352,7 +11301,7 @@ mod tests {
         let bob = Keypair::generate();
         enroll(&core, &alice);
         enroll(&core, &bob);
-        let cert = issue_cert_for(&core, &alice, 500, 1000); // alice nonce 0
+        let cert = issue_cert_for(&core, &alice, 500, 1000);
         submit_bundle(
             &mut core,
             &[outbox_entry(
@@ -11391,8 +11340,6 @@ mod tests {
         assert_eq!(recs[0].payload.basis, EquivocationBasis::CertReturn);
     }
 
-    /// One certificate can carry a record on each basis, and a receiver asking
-    /// for its proof sees both.
     #[test]
     fn a_certificate_breached_on_both_bases_shows_both_records() {
         let mut core = test_core();
@@ -11400,7 +11347,7 @@ mod tests {
         let bob = Keypair::generate();
         enroll(&core, &alice);
         enroll(&core, &bob);
-        let cert = issue_cert_for(&core, &alice, 500, 1000); // alice nonce 0
+        let cert = issue_cert_for(&core, &alice, 500, 1000);
         let spend0 = cert_backed_proposal(&alice, &bob, 100, cert, 1, 900, 901_000);
         let e0 = outbox_entry(&alice, 0, zero(), &spend0, 1000);
         let ret = cert_return(&alice, cert, Some(100), 1000);
@@ -11439,7 +11386,7 @@ mod tests {
         let bob = Keypair::generate();
         enroll(&core, &alice);
         enroll(&core, &bob);
-        let cert = issue_cert_for(&core, &alice, 500, 1000); // alice nonce 0
+        let cert = issue_cert_for(&core, &alice, 500, 1000);
         let ret = outbox_entry(
             &alice,
             0,

@@ -146,14 +146,6 @@ impl<'db> Engine<'db> {
             }
             None => {}
         }
-        // Bound the number of admitted cert-backed spends per certificate so a
-        // breach always stays provable within `MAX_EVIDENCE_ITEMS` evidence items
-        // (ADR-0021 §5, ADR-0040 §4). Without this a member could fragment a cap
-        // into hundreds of tiny spends, so that proving a later breach would need
-        // more admitted spends than one evidence bundle can carry. This runs
-        // *after* the breach check, so a genuine breach is still reported as such
-        // (the refused half of its own proof); only a further *within-limit*
-        // spend beyond the count is refused here.
         if snapshot.cert_backed_spends(cert_id).len() >= MAX_CERT_BACKED_SPENDS {
             return Err(Error::CertBackedSpendLimit {
                 max: MAX_CERT_BACKED_SPENDS,
@@ -197,8 +189,6 @@ impl<'db> Engine<'db> {
         if p.proposed_at > now.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
             return Err(Error::FutureDated);
         }
-        // A cert-backed spend's window is its certificate's, judged in
-        // `check_cert_backed` (ADR-0040 §6).
         if p.cert_id.is_none() && now > p.expires_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
             return Err(Error::Expired);
         }
@@ -233,7 +223,6 @@ impl<'db> Engine<'db> {
         if let Some(cert_id) = p.cert_id {
             self.check_cert_backed(&snapshot, p, &cert_id, now)?;
         } else {
-            // Nonce ordering: exactly the next expected value for this sender.
             let expected = snapshot.next_nonce(&p.sender.public_key().to_bytes());
             if p.nonce != expected {
                 return Err(Error::BadNonce {
@@ -296,8 +285,7 @@ impl<'db> Engine<'db> {
         // claimed `confirmed_at` is dropped — it was testimony comparison, now
         // meaningless. This boundary is also what lets the debt floor release the
         // headroom of an expired unconfirmed proposal: past it the debit can
-        // never land (see [`crate::credit`]). A cert-backed spend's window is its
-        // certificate's (ADR-0040 §6).
+        // never land (see [`crate::credit`]).
         if now > snapshot.confirmable_until(p, &self.credit) {
             return Err(Error::Expired);
         }
@@ -403,9 +391,6 @@ impl<'db> Engine<'db> {
             return Err(Error::EquivocationBlocked);
         }
 
-        // Bound per-member idle-escrow sprawl. A certificate counts while it
-        // reserves headroom, returned or not, since a spend against it can still
-        // be admitted.
         let outstanding = snapshot
             .certs_of(&r.member)
             .filter(|c| c.reserved_centi(now, &self.credit) > 0)
@@ -2069,8 +2054,6 @@ mod tests {
             Err(Error::DebtFloorExceeded { .. })
         ));
 
-        // Returning the certificate declaring nothing spent releases its cap
-        // (ADR-0040 §1); the same proposal now fits.
         engine
             .submit_certificate_return(signed_cert_return(&alice, cert_id, 200, Some(0)), 200)
             .unwrap();
@@ -2358,9 +2341,6 @@ mod tests {
             .unwrap();
         let cert_id = cert.payload.cert_id;
 
-        // MAX_CERT_BACKED_SPENDS within-cap spends are admitted; the next is
-        // refused with the distinct limit error (not an overspend — it is within
-        // the cap).
         for i in 0..MAX_CERT_BACKED_SPENDS {
             let p = TransactionProposal::new(
                 addr(&alice),

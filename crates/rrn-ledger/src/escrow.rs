@@ -406,8 +406,6 @@ impl TryFrom<CBOR> for CertificateReturn {
             member: map.extract::<&str, Address>("member")?,
             cert_id: map.extract::<&str, CertId>("cert_id")?,
             returned_at: map.extract::<&str, i64>("returned_at")?,
-            // Present but not an integer is malformed, not absent: read as
-            // absent it would declare the whole cap.
             spent_centi: map
                 .get::<&str, CBOR>("spent_centi")
                 .map(i64::try_from)
@@ -830,8 +828,6 @@ impl EquivocationRecord {
                 .is_some_and(|sum| sum > declared)
     }
 
-    /// The total of `items` when every one is a distinct, positive spend
-    /// against `cert_id` signed by the record's member; `None` otherwise.
     fn sum_cert_spends<'a>(
         &self,
         cert_id: CertId,
@@ -1269,7 +1265,6 @@ mod tests {
         (record, cap)
     }
 
-    /// `member`'s return of `cert` declaring `spent`, as an evidence item.
     fn cert_return_item(member_kp: &Keypair, cert: CertId, spent: Option<i64>) -> EvidenceItem {
         let r = CertificateReturn {
             member: Address::from_public_key(member_kp.public_key()),
@@ -1280,8 +1275,6 @@ mod tests {
         EvidenceItem::from_signed(&SignedPayload::sign(r, member_kp))
     }
 
-    /// A cert-return record over `cert`: `member`'s return declaring `spent`,
-    /// then spends of `amounts`.
     fn cert_return_record(
         member_kp: &Keypair,
         cert: CertId,
@@ -1307,12 +1300,9 @@ mod tests {
     fn verify_evidence_accepts_spends_past_a_declared_return() {
         let kp = Keypair::generate();
         let cert = CertId(Hash::of(b"cert"));
-        // Declared 200; spends of 150 + 100 = 250 > 200. The cap is not read.
         let record = cert_return_record(&kp, cert, Some(200), &[150, 100]);
         assert!(record.verify_evidence(None));
-        // A lone spend past the declaration conflicts with the return itself.
         assert!(cert_return_record(&kp, cert, Some(0), &[1]).verify_evidence(None));
-        // The record round-trips with its new basis slug.
         let decoded: EquivocationRecord =
             from_canonical_bytes(&to_canonical_bytes(record.clone())).unwrap();
         assert_eq!(decoded, record);
@@ -1323,25 +1313,18 @@ mod tests {
     fn verify_evidence_rejects_a_cert_return_that_does_not_prove_the_breach() {
         let kp = Keypair::generate();
         let cert = CertId(Hash::of(b"cert"));
-        // Within the declaration.
         assert!(!cert_return_record(&kp, cert, Some(250), &[150, 100]).verify_evidence(None));
-        // No declaration: the cap is the bound, which is the overspend basis.
         assert!(!cert_return_record(&kp, cert, None, &[150, 100]).verify_evidence(Some(200)));
-        // No spend at all.
         assert!(!cert_return_record(&kp, cert, Some(0), &[]).verify_evidence(None));
-        // A return of another certificate.
         let mut other = cert_return_record(&kp, cert, Some(0), &[100]);
         other.evidence[0] = cert_return_item(&kp, CertId(Hash::of(b"other")), Some(0));
         assert!(!other.verify_evidence(None));
-        // A return signed by someone else.
         let mut foreign = cert_return_record(&kp, cert, Some(0), &[100]);
         foreign.evidence[0] = cert_return_item(&Keypair::generate(), cert, Some(0));
         assert!(!foreign.verify_evidence(None));
-        // Two returns.
         let mut twice = cert_return_record(&kp, cert, Some(0), &[100]);
         twice.evidence.push(cert_return_item(&kp, cert, Some(50)));
         assert!(!twice.verify_evidence(None));
-        // A cert-return record cannot pass as an overspend.
         let mut relabelled = cert_return_record(&kp, cert, Some(0), &[600]);
         relabelled.basis = EquivocationBasis::CertOverspend;
         assert!(!relabelled.verify_evidence(Some(500)));
@@ -1513,8 +1496,6 @@ mod tests {
         let member_kp = Keypair::generate();
         let cert = CertId(Hash::of(b"cert"));
         let member = Address::from_public_key(member_kp.public_key());
-        // One item past MAX_EVIDENCE_ITEMS — rejected before any semantic check,
-        // so an over-cap record cannot be forced through.
         let evidence: Vec<EvidenceItem> = (0..(MAX_EVIDENCE_ITEMS as u64 + 1))
             .map(|n| EvidenceItem::from_signed(&cert_spend(&member_kp, cert, 300, n)))
             .collect();
