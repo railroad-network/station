@@ -35,10 +35,12 @@
 //! - `last_sync_at` — admission/edge-clock reading of the last successful sync.
 //! - `cert:<cert_id_hex>` — a held certificate envelope, hex.
 //! - `cert_history:<cert_id_hex>` — JSON array of proposal-envelope hex spent
-//!   against that certificate.
+//!   against that certificate, written in the transaction that appends each
+//!   spend.
 //! - `cert_history_state:<cert_id_hex>` — `"unknown"` when that history cannot
 //!   be trusted (the certificate was imported, or held when the chain left
-//!   `"unknown"`); absent otherwise.
+//!   `"unknown"`); `"returned"` once its return is signed, written in the
+//!   transaction that appends the return; absent otherwise.
 
 use rusqlite::OptionalExtension;
 

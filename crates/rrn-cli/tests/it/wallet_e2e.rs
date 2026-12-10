@@ -1965,6 +1965,82 @@ async fn returning_a_history_unknown_certificate_declares_the_cap() {
     h.shutdown().await;
 }
 
+/// Once a return is signed, the wallet refuses to spend against the
+/// certificate: a spend past the declaration would convict the member
+/// (ADR-0040 §3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paying_against_a_returned_certificate_is_refused() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    let issued = wjson(&home, &["cert", "request", "5"]).await;
+    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
+    wjson(&home, &["pay", &h.station_addr, "1.00", "--cert", &cert_id]).await;
+    let returned = wjson(&home, &["cert", "return", &cert_id]).await;
+    assert_eq!(returned["spent_centi"], 100, "{returned}");
+
+    let list = wjson(&home, &["cert", "list"]).await;
+    let row = &list["certificates"][0];
+    assert_eq!(row["state"], "returned", "{list}");
+    assert_eq!(row["remaining_centi"], 0, "{list}");
+    let stderr = wfail(
+        &home,
+        Some(PASS),
+        &["pay", &h.station_addr, "1.00", "--cert", &cert_id],
+    )
+    .await;
+    assert!(stderr.contains("was returned"), "got: {stderr}");
+    let stderr = wfail(&home, Some(PASS), &["cert", "return", &cert_id]).await;
+    assert!(stderr.contains("already returned"), "got: {stderr}");
+    assert_eq!(pending_rows(&home, &member), 2, "spend and return only");
+
+    let submitted = wjson(&home, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), 2, "{submitted}");
+    let db = Database::open(&h.station_data_dir().join("station.db")).unwrap();
+    let station = *h.station_addr.parse::<Address>().unwrap().public_key();
+    let snap =
+        rrn_ledger::state::LedgerSnapshot::derive(&rrn_storage::log::AppendLog::new(&db), &station)
+            .unwrap();
+    assert!(snap.equivocations().next().is_none());
+    h.shutdown().await;
+}
+
+/// A spend joins the certificate's history in the transaction that appends
+/// it: when the append rolls back, the history does too.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spend_that_fails_to_append_leaves_the_certificate_history_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    let issued = wjson(&home, &["cert", "request", "5"]).await;
+    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
+
+    let guard = guard_dir(&home);
+    std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let stderr = wfail(
+        &home,
+        Some(PASS),
+        &["pay", &h.station_addr, "1.00", "--cert", &cert_id],
+    )
+    .await;
+    std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(stderr.contains("append to outbox"), "got: {stderr}");
+    assert_eq!(pending_rows(&home, &member), 0);
+    let list = wjson(&home, &["cert", "list"]).await;
+    assert_eq!(list["certificates"][0]["remaining_centi"], 500, "{list}");
+
+    wjson(&home, &["pay", &h.station_addr, "1.00", "--cert", &cert_id]).await;
+    let list = wjson(&home, &["cert", "list"]).await;
+    assert_eq!(list["certificates"][0]["remaining_centi"], 400, "{list}");
+    h.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cert_import_is_history_unknown_and_must_be_ours() {
     let h = Harness::start(false).await;
