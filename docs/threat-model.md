@@ -1833,8 +1833,9 @@ cursors); the wallet's trust anchor (the pinned station address).
   rename and dir fsync, and marked for exclusion from backups at every open,
   because a guard restored with its home cannot catch that restore: a
   `CACHEDIR.TAG` (honoured by borg and restic only with `--exclude-caches`, and
-  by GNU `tar --exclude-caches`), and `tmutil addexclusion` on macOS. Any other
-  backup tool must be told to skip the guard dir. `sync` treats the guard as a
+  by GNU `tar --exclude-caches`), and on macOS Time Machine's sticky exclusion
+  attribute (the one `tmutil addexclusion` sets). Any other backup tool must be
+  told to skip the guard dir. `sync` treats the guard as a
   second witness: when it is ahead of the local head and the station has not
   seen that far, the sync anchors on the guard, so a re-anchor or a new chain
   never goes below a position some copy on this machine signed, and

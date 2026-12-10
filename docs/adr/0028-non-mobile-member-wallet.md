@@ -589,8 +589,9 @@ per-user state directory (`$XDG_STATE_HOME`, `~/Library/Application Support` on
 macOS, `%LOCALAPPDATA%` elsewhere), never in the keychain, and must stay out of
 backups: a guard restored with its home is as blind as no guard. The wallet
 marks it at every open with a `CACHEDIR.TAG`, which borg and restic honour only
-with `--exclude-caches`, and on macOS with a Time Machine exclusion; any other
-backup tool must be told to skip it. Losing it costs one `sync`. One
+with `--exclude-caches`, and on macOS with Time Machine's sticky exclusion
+attribute (the one `tmutil addexclusion` sets); any other backup tool must be
+told to skip it. Losing it costs one `sync`. One
 `rrn wallet` command runs per member key per machine, under a lock the operating
 system releases when the process exits, so two homes of one key cannot race the
 guard. The instance binding stays: it still catches a whole-home copy that

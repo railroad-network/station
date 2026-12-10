@@ -467,8 +467,9 @@ latest outbox position on this machine outside every wallet home, in a small
 copied or rolled back no longer matches that record, a home copied or moved to
 another folder or machine is caught as well, and the wallet refuses to sign
 until that `sync`. Keep the guard folder out of backups: a guard restored
-together with the home could not catch that restore. The wallet excludes it
-from Time Machine on macOS and puts a `CACHEDIR.TAG` file in it. borg and
+together with the home could not catch that restore. On macOS the wallet sets
+Time Machine's sticky exclusion attribute on it (the one `tmutil addexclusion`
+sets). The wallet also puts a `CACHEDIR.TAG` file in it. borg and
 restic skip a folder holding that file only when run with `--exclude-caches`,
 and GNU `tar` likewise. Turn that option on, or exclude the guard folder by
 name in any other backup tool (`$XDG_STATE_HOME/rrn/wallet-guard` when

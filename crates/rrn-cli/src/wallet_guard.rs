@@ -197,16 +197,7 @@ fn exclude_from_backups(dir: &Path, os: TargetOs) -> Result<()> {
         Err(e) => return Err(e).context("write CACHEDIR.TAG in the wallet guard dir"),
     }
     if os == TargetOs::MacOs && !excluded_from_time_machine(dir) {
-        let outcome = std::process::Command::new("/usr/bin/tmutil")
-            .arg("addexclusion")
-            .arg(dir)
-            .output();
-        let failure = match outcome {
-            Ok(out) if out.status.success() => None,
-            Ok(out) => Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-            Err(e) => Some(e.to_string()),
-        };
-        if let Some(why) = failure {
+        if let Err(why) = exclude_from_time_machine(dir) {
             eprintln!(
                 "could not exclude the wallet guard {} from Time Machine ({why}); exclude it by \
                  hand so a restored backup cannot carry it",
@@ -217,11 +208,38 @@ fn exclude_from_backups(dir: &Path, os: TargetOs) -> Result<()> {
     Ok(())
 }
 
-/// Whether `dir` carries the attribute `tmutil addexclusion` sets.
+/// Time Machine's sticky exclusion attribute, the one `tmutil addexclusion`
+/// sets.
+#[cfg(target_os = "macos")]
+const TIME_MACHINE_EXCLUSION: &str = "com.apple.metadata:com_apple_backup_excludeItem";
+
+/// The value `tmutil addexclusion` writes: a binary plist of the string
+/// `com.apple.backupd`. Writing it directly takes milliseconds, where the
+/// command took about 11 seconds per dir.
+#[cfg(target_os = "macos")]
+const TIME_MACHINE_EXCLUSION_VALUE: &[u8] =
+    b"bplist00_\x10\x11com.apple.backupd\x08\0\0\0\0\0\0\x01\x01\0\0\0\0\0\0\0\x01\
+      \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x1c";
+
+fn exclude_from_time_machine(dir: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    return rustix::fs::setxattr(
+        dir,
+        TIME_MACHINE_EXCLUSION,
+        TIME_MACHINE_EXCLUSION_VALUE,
+        rustix::fs::XattrFlags::empty(),
+    )
+    .map_err(io::Error::from);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
 fn excluded_from_time_machine(dir: &Path) -> bool {
     #[cfg(target_os = "macos")]
-    return rustix::fs::getxattr_query(dir, "com.apple.metadata:com_apple_backup_excludeItem")
-        .is_ok();
+    return rustix::fs::getxattr_query(dir, TIME_MACHINE_EXCLUSION).is_ok();
     #[cfg(not(target_os = "macos"))]
     {
         let _ = dir;
@@ -549,10 +567,22 @@ mod tests {
             assert!(tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"));
         }
         #[cfg(target_os = "macos")]
-        assert!(
-            excluded_from_time_machine(&dir),
-            "tmutil addexclusion ran on the existing dir"
-        );
+        {
+            assert!(
+                excluded_from_time_machine(&dir),
+                "the existing dir carries the exclusion attribute"
+            );
+            let tmutil = Path::new("/usr/bin/tmutil");
+            if tmutil.exists() {
+                let out = std::process::Command::new(tmutil)
+                    .arg("isexcluded")
+                    .arg(&dir)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(stdout.contains("[Excluded]"), "tmutil isexcluded: {stdout}");
+            }
+        }
     }
 
     #[test]
