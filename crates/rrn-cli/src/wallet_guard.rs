@@ -59,6 +59,12 @@ impl TargetOs {
 fn guard_dir_path(env: impl Fn(&str) -> Option<OsString>, os: TargetOs) -> Result<PathBuf> {
     let var = |key: &str| env(key).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(dir) = var(GUARD_DIR_ENV) {
+        if !dir.is_absolute() {
+            bail!(
+                "{GUARD_DIR_ENV} must be an absolute path, not {}",
+                dir.display()
+            );
+        }
         return Ok(dir);
     }
     let base = match os {
@@ -380,6 +386,11 @@ mod tests {
             );
             let err = resolve(&[], os).unwrap_err();
             assert!(err.to_string().contains(GUARD_DIR_ENV), "{os:?}: {err}");
+            let err = resolve(&[(GUARD_DIR_ENV, "rel/guard"), ("HOME", "/h")], os).unwrap_err();
+            assert!(
+                err.to_string().contains(GUARD_DIR_ENV),
+                "{os:?}: a relative override is refused: {err}"
+            );
         }
         let tail = |p: &str| PathBuf::from(p).join("rrn").join("wallet-guard");
 
