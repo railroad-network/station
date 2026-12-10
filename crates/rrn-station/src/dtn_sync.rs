@@ -9,7 +9,11 @@
 //!
 //! What it composes:
 //! - **[`airtime::PacedSender`]** — outbound frames leave inside the LoRa airtime
-//!   budget, in strict priority (money first).
+//!   budget, in strict priority (money first). Link chatter — retransmit
+//!   requests, acks, and receipts sent in reply to an inbound bundle — rides the
+//!   pacer's control lane, so a peer that makes us talk cannot take more than
+//!   [`CONTROL_SHARE_PERCENT`](rrn_protocol::airtime::CONTROL_SHARE_PERCENT)
+//!   of the airtime from paced sends.
 //! - **[`framing`]** — a payload too big for one frame is chunked; the receiver
 //!   reassembles order-independently.
 //! - **a tiny reliability layer** — because a chunked payload over a lossy carrier
@@ -28,7 +32,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rrn_protocol::airtime::{AirtimeBudget, Enqueued, PacedSender, Priority, QueueCaps};
+use rrn_protocol::airtime::{
+    AirtimeBudget, ControlClass, Enqueued, PacedSender, Priority, QueueCaps,
+};
 use rrn_protocol::framing::{self, Reassembler, ReassemblerConfig};
 use rrn_protocol::transport::{Endpoint, FrameTransport, TransportError};
 
@@ -88,7 +94,30 @@ pub enum ControlFrame {
     },
 }
 
+/// Which control frame is queued for a payload: at most one of each per peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ControlKey {
+    RequestMissing([u8; 32]),
+    Ack([u8; 32]),
+}
+
 impl ControlFrame {
+    fn class(&self) -> ControlClass {
+        match self {
+            ControlFrame::RequestMissing { .. } => ControlClass::Transfer,
+            ControlFrame::Ack { .. } => ControlClass::Ack,
+        }
+    }
+
+    fn key(&self) -> ControlKey {
+        match self {
+            ControlFrame::RequestMissing { payload_id, .. } => {
+                ControlKey::RequestMissing(*payload_id)
+            }
+            ControlFrame::Ack { payload_id } => ControlKey::Ack(*payload_id),
+        }
+    }
+
     /// Encodes the control frame to wire bytes.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(48);
@@ -165,14 +194,44 @@ pub struct Completed {
     pub bytes: Vec<u8>,
 }
 
+/// The most `RequestMissing` frames sent for one inbound payload without progress
+/// (a newly arrived chunk resets the count).
+pub const MAX_REQUESTS_PER_PAYLOAD: u32 = 8;
+/// The ceiling on the doubling retry interval for requests and pokes.
+pub const MAX_REQUEST_BACKOFF_SECS: i64 = 1_800;
+/// How long a partial received over the live carrier is kept: 6 h is about
+/// 54 KB at the 2.5 B/s LoRa default, more than any radio-sized bundle.
+/// Courier and paper reassembly keep [`ReassemblerConfig::default`]'s 7 days.
+pub const LIVE_PARTIAL_TTL_SECS: i64 = 21_600;
+/// The most partials tracked at once over the live carrier.
+pub const LIVE_MAX_INFLIGHT: usize = 32;
+/// The most outbound payloads cached for retransmit across all peers.
+pub const MAX_OUTBOUND_CACHED: usize = 256;
+/// The most outbound payloads cached for retransmit to one peer.
+pub const MAX_OUTBOUND_PER_PEER: usize = 16;
+/// How long a reply sent with [`DtnSyncer::send_reply`] stays cached after the
+/// peer was last heard from about it. The live carrier also forgets a completed
+/// payload after this long.
+pub const REPLY_CACHE_TTL_SECS: i64 = 3_600;
+/// The most times a cached reply's first chunk is re-sent unprompted.
+pub const MAX_REPLY_POKES: u32 = 8;
+
+fn backoff_secs(base: i64, doublings: u32) -> i64 {
+    2i64.checked_pow(doublings)
+        .map_or(i64::MAX, |m| base.saturating_mul(m))
+        .min(MAX_REQUEST_BACKOFF_SECS)
+}
+
 /// Tuning for a [`DtnSyncer`].
 #[derive(Clone, Copy, Debug)]
 pub struct SyncConfig {
-    /// How often (seconds) the receiver re-asks for a payload's still-missing
-    /// chunks.
+    /// The base interval (seconds) at which the receiver re-asks for a payload's
+    /// still-missing chunks and the sender pokes an un-acked payload; each
+    /// unanswered retry doubles it, up to [`MAX_REQUEST_BACKOFF_SECS`].
     pub resend_interval_secs: i64,
-    /// How long (seconds) the sender keeps a payload's chunks for retransmit
-    /// before giving up, if never acked.
+    /// How long (seconds) the sender keeps a paced payload's chunks for
+    /// retransmit before giving up, if never acked. Replies use
+    /// [`REPLY_CACHE_TTL_SECS`].
     pub cache_ttl_secs: i64,
     /// Reassembler bounds (memory caps, per-payload TTL).
     pub reassembler: ReassemblerConfig,
@@ -189,17 +248,28 @@ impl Default for SyncConfig {
         Self {
             resend_interval_secs: 30,
             cache_ttl_secs: 24 * 60 * 60,
-            reassembler: ReassemblerConfig::default(),
+            reassembler: ReassemblerConfig {
+                ttl_secs: LIVE_PARTIAL_TTL_SECS,
+                max_inflight_payloads: LIVE_MAX_INFLIGHT,
+                completed_ttl_secs: Some(REPLY_CACHE_TTL_SECS),
+                ..ReassemblerConfig::default()
+            },
             queue_caps: QueueCaps::default(),
-            max_inbound_tracked: 256,
+            max_inbound_tracked: LIVE_MAX_INFLIGHT,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    Paced(Priority),
+    Control,
 }
 
 /// A cached outbound payload's chunks, kept for retransmit until acked or TTL.
 struct CachedSend {
     chunks: Vec<Vec<u8>>,
-    priority: Priority,
+    lane: Lane,
     /// When the peer was last heard from about this payload (its first send, or a
     /// request-missing) — the anchor for the retransmit TTL, so a payload to a peer
     /// that has gone silent is *eventually* abandoned. Our own pokes do **not**
@@ -208,13 +278,41 @@ struct CachedSend {
     /// When we last poked (re-sent the first chunk of) this payload — the poke
     /// cadence anchor, distinct from the TTL anchor above.
     last_poke_at: i64,
+    pokes: u32,
 }
 
-/// Receiver-side state for one inbound in-flight payload: who it came from and
-/// when we last asked for its missing chunks.
 struct InboundState {
     source: Endpoint,
     last_request_at: i64,
+    requests_since_progress: u32,
+    carrier_drops_given_back: u32,
+    missing_at_last_request: usize,
+}
+
+impl InboundState {
+    /// Restarts the request count when chunks arrived since the last request.
+    /// Only a shrinking `missing` counts: a duplicate chunk does not re-arm a
+    /// payload that has spent its cap.
+    fn reset_on_progress(&mut self, missing_now: usize) {
+        if missing_now < self.missing_at_last_request {
+            self.requests_since_progress = 0;
+            self.carrier_drops_given_back = 0;
+        }
+    }
+
+    /// Returns a request that never went on air to the count. A request the
+    /// carrier dropped is returned at most [`MAX_REQUESTS_PER_PAYLOAD`] times
+    /// between progress: each drop also costs the adapter a path request outside
+    /// the airtime budget, so it must not let the partial ask until it expires.
+    fn give_back_request(&mut self, carrier_dropped: bool) {
+        if carrier_dropped {
+            if self.carrier_drops_given_back >= MAX_REQUESTS_PER_PAYLOAD {
+                return;
+            }
+            self.carrier_drops_given_back += 1;
+        }
+        self.requests_since_progress = self.requests_since_progress.saturating_sub(1);
+    }
 }
 
 /// The delay-tolerant sync engine over one carrier (module docs).
@@ -231,11 +329,10 @@ pub struct DtnSyncer<T: FrameTransport> {
     /// set, so a receiver re-requesting faster than a slow carrier can drain
     /// cannot pile duplicate resends into the pacer (an unbounded-queue bug).
     pending: HashSet<(Endpoint, [u8; 32], u16)>,
-    /// Request-missing control frames currently queued-not-sent, keyed by
-    /// `(peer, payload_id)` — so at most one outstanding request per payload sits
-    /// in the pacer at a time (control frames, like data chunks, must not pile up
-    /// on a slow carrier).
-    pending_requests: HashSet<(Endpoint, [u8; 32])>,
+    /// Control frames currently queued-not-sent — so at most one request and
+    /// one ack per peer and payload sits in the pacer at a time, and a flood of
+    /// duplicate chunks cannot fill the control queue with re-acks.
+    pending_control: HashSet<(Endpoint, ControlKey)>,
     /// Receiver-side tracking, keyed by `payload_id`.
     inbound: HashMap<[u8; 32], InboundState>,
 }
@@ -253,44 +350,90 @@ impl<T: FrameTransport> DtnSyncer<T> {
             max_frame_bytes,
             outbound: HashMap::new(),
             pending: HashSet::new(),
-            pending_requests: HashSet::new(),
+            pending_control: HashSet::new(),
             inbound: HashMap::new(),
         }
     }
 
-    /// Enqueues one data chunk for `to`, skipping it if an identical chunk is
-    /// already queued-not-sent (dedup — see [`pending`](Self::pending)). Returns
-    /// whether it was newly enqueued.
+    fn enqueue_frame(&mut self, lane: Lane, to: &Endpoint, frame: Vec<u8>) -> bool {
+        let outcome = match lane {
+            Lane::Paced(priority) => self.sender.enqueue(priority, to.clone(), frame).ok(),
+            Lane::Control => self
+                .sender
+                .enqueue_control(ControlClass::Transfer, to.clone(), frame)
+                .ok(),
+        };
+        self.forget_evicted(outcome)
+    }
+
+    fn forget_evicted(&mut self, outcome: Option<Enqueued>) -> bool {
+        match outcome {
+            Some(Enqueued::AcceptedDroppedOldest { to, bytes }) => {
+                self.forget_unsent(&to, &bytes, false);
+                true
+            }
+            Some(Enqueued::Accepted) => true,
+            None => false,
+        }
+    }
+
+    fn forget_in_flight(&mut self, to: &Endpoint, frame: &[u8]) {
+        if let Some((pid, idx)) = framing::frame_ids(frame) {
+            self.pending.remove(&(to.clone(), pid, idx));
+        } else if let Some(ctrl) = ControlFrame::decode(frame) {
+            self.pending_control.remove(&(to.clone(), ctrl.key()));
+        }
+    }
+
+    /// A frame left the pacer without going on air (the control queue dropped
+    /// it, or the adapter reported it dropped). A request that never went out
+    /// gives back its count, so it does not spend the payload's cap.
+    fn forget_unsent(&mut self, to: &Endpoint, frame: &[u8], carrier_dropped: bool) {
+        self.forget_in_flight(to, frame);
+        if let Some(ControlFrame::RequestMissing { payload_id, .. }) = ControlFrame::decode(frame) {
+            if let Some(state) = self
+                .inbound
+                .get_mut(&payload_id)
+                .filter(|state| &state.source == to)
+            {
+                state.give_back_request(carrier_dropped);
+            }
+        }
+    }
+
+    /// Queues `ctrl` for `to` unless the same request or ack is already queued.
+    fn enqueue_control_frame(&mut self, to: &Endpoint, ctrl: ControlFrame) {
+        let key = (to.clone(), ctrl.key());
+        if self.pending_control.contains(&key) {
+            return;
+        }
+        let outcome = self
+            .sender
+            .enqueue_control(ctrl.class(), to.clone(), ctrl.encode())
+            .ok();
+        if self.forget_evicted(outcome) {
+            self.pending_control.insert(key);
+        }
+    }
+
     /// Best-effort enqueue of one data chunk, deduped against the in-flight set.
     /// Returns whether it was newly queued (`false` if already in flight or the
     /// pacer refused it under backpressure — either way the caller's cache + poke
     /// will retry it, so backpressure is not an error here).
-    fn enqueue_chunk(&mut self, priority: Priority, to: &Endpoint, chunk: Vec<u8>) -> bool {
+    fn enqueue_chunk(&mut self, lane: Lane, to: &Endpoint, chunk: Vec<u8>) -> bool {
         let key = framing::frame_ids(&chunk).map(|(pid, idx)| (to.clone(), pid, idx));
         if let Some(ref k) = key {
             if self.pending.contains(k) {
                 return false; // already in flight; don't double-queue
             }
         }
-        match self.sender.enqueue(priority, to.clone(), chunk) {
-            Ok(outcome) => {
-                // If a bulk enqueue evicted an older frame, forget that frame's
-                // in-flight key — else it leaks a phantom "still queued" entry that
-                // suppresses its later retransmit forever.
-                if let Enqueued::AcceptedDroppedOldest { to: dto, bytes } = outcome {
-                    if let Some((pid, idx)) = framing::frame_ids(&bytes) {
-                        self.pending.remove(&(dto, pid, idx));
-                    }
-                }
-                if let Some(k) = key {
-                    self.pending.insert(k);
-                }
-                true
-            }
-            // Backpressured (economic/governance queue full): the cache + poke
-            // retry it later. Not queued now.
-            Err(_) => false,
+        if !self.enqueue_frame(lane, to, chunk) {
+            return false;
         }
+        if let Some(k) = key {
+            self.pending.insert(k);
+        }
+        true
     }
 
     /// Queues a payload for `to`, chunked and paced at `priority`, and **caches it
@@ -310,6 +453,32 @@ impl<T: FrameTransport> DtnSyncer<T> {
         priority: Priority,
         now: i64,
     ) -> bool {
+        self.send_on(Lane::Paced(priority), to, kind, payload, now)
+    }
+
+    /// [`send`](Self::send) for a payload sent in reply to one the peer
+    /// delivered: it rides the control lane and is cached for at most
+    /// [`REPLY_CACHE_TTL_SECS`] and [`MAX_REPLY_POKES`] pokes. A lost reply costs
+    /// the peer latency, never correctness — it re-obtains it by re-presenting
+    /// what it sent.
+    pub fn send_reply(
+        &mut self,
+        to: &Endpoint,
+        kind: PayloadKind,
+        payload: &[u8],
+        now: i64,
+    ) -> bool {
+        self.send_on(Lane::Control, to, kind, payload, now)
+    }
+
+    fn send_on(
+        &mut self,
+        lane: Lane,
+        to: &Endpoint,
+        kind: PayloadKind,
+        payload: &[u8],
+        now: i64,
+    ) -> bool {
         // Tag the payload so the receiver can route it, then chunk.
         let mut tagged = Vec::with_capacity(payload.len() + 1);
         tagged.push(kind.tag());
@@ -322,19 +491,48 @@ impl<T: FrameTransport> DtnSyncer<T> {
 
         // Cache first, so a chunk the pacer refuses right now is still tracked and
         // retransmitted (never orphaned). Then best-effort enqueue every chunk.
+        let key = (to.clone(), payload_id);
+        if !self.outbound.contains_key(&key) {
+            self.make_room_for(to);
+        }
         self.outbound.insert(
-            (to.clone(), payload_id),
+            key,
             CachedSend {
                 chunks: chunks.clone(),
-                priority,
+                lane,
                 last_activity_at: now,
                 last_poke_at: now,
+                pokes: 0,
             },
         );
         for chunk in chunks {
-            let _ = self.enqueue_chunk(priority, to, chunk);
+            let _ = self.enqueue_chunk(lane, to, chunk);
         }
         true
+    }
+
+    fn make_room_for(&mut self, to: &Endpoint) {
+        while self.outbound.keys().filter(|(peer, _)| peer == to).count() >= MAX_OUTBOUND_PER_PEER {
+            self.evict_one(Some(to));
+        }
+        while self.outbound.len() >= MAX_OUTBOUND_CACHED {
+            self.evict_one(None);
+        }
+    }
+
+    fn evict_one(&mut self, peer: Option<&Endpoint>) {
+        let victim = self
+            .outbound
+            .iter()
+            .filter(|((ep, _), _)| peer.is_none_or(|p| p == ep))
+            .min_by_key(|(_, c)| (c.lane != Lane::Control, c.last_activity_at))
+            .map(|(k, _)| k.clone());
+        // The victim's `pending` keys stay: its chunks are still in the pacer,
+        // and the pump or the pacer's own drop-oldest clears each one. Clearing
+        // them here would let the next re-send queue the same chunks again.
+        if let Some(key) = victim {
+            self.outbound.remove(&key);
+        }
     }
 
     /// Advances the engine at `now`: pumps paced frames onto the wire, drains and
@@ -342,7 +540,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
     /// payloads that completed this tick for the caller to ingest/record.
     ///
     /// The caller replies to a [`PayloadKind::Bundle`] by ingesting it and calling
-    /// [`send`](Self::send) with the resulting receipt.
+    /// [`send_reply`](Self::send_reply) with the resulting receipt.
     pub fn tick(&mut self, now: i64) -> Result<Vec<Completed>, TransportError> {
         // 1. Drain the pacer, then push each cleared frame onto the carrier and
         // clear it from the in-flight set (collect first so `self` is not borrowed
@@ -352,14 +550,18 @@ impl<T: FrameTransport> DtnSyncer<T> {
         self.sender
             .pump(now, |to, frame| outgoing.push((to, frame)));
         for (to, frame) in outgoing {
-            if let Some((pid, idx)) = framing::frame_ids(&frame) {
-                self.pending.remove(&(to.clone(), pid, idx));
-            } else if let Some(ControlFrame::RequestMissing { payload_id, .. }) =
-                ControlFrame::decode(&frame)
-            {
-                self.pending_requests.remove(&(to.clone(), payload_id));
-            }
+            self.forget_in_flight(&to, &frame);
             let _ = self.transport.send(&to, frame);
+        }
+        for (to, frame) in self.transport.poll_dropped()? {
+            let control = ControlFrame::decode(&frame).is_some()
+                || framing::frame_payload_id(&frame).is_some_and(|pid| {
+                    self.outbound
+                        .get(&(to.clone(), pid))
+                        .is_some_and(|c| c.lane == Lane::Control)
+                });
+            self.sender.refund(frame.len(), control);
+            self.forget_unsent(&to, &frame, true);
         }
 
         // 2. Drain arrivals and dispatch.
@@ -370,7 +572,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
                 continue;
             }
             // Otherwise a data chunk: feed the reassembler.
-            match self.reassembler.accept(&frame, now) {
+            match self.reassembler.accept_from(from.0.as_bytes(), &frame, now) {
                 Ok(Some(tagged)) => {
                     if let Some(done) = self.finish_inbound(&from, &frame, tagged) {
                         completed.push(done);
@@ -395,6 +597,9 @@ impl<T: FrameTransport> DtnSyncer<T> {
                                     self.inbound.entry(pid).or_insert(InboundState {
                                         source: from.clone(),
                                         last_request_at: i64::MIN,
+                                        requests_since_progress: 0,
+                                        carrier_drops_given_back: 0,
+                                        missing_at_last_request: usize::MAX,
                                     });
                                 }
                             }
@@ -408,8 +613,6 @@ impl<T: FrameTransport> DtnSyncer<T> {
             }
         }
 
-        // 3. Nudge, receiver side: for each inbound in-flight payload past the
-        // resend interval, ask its source for the still-missing chunks.
         self.request_missing(now);
 
         // 4. Poke, sender side: re-send the first chunk of any un-acked payload
@@ -418,8 +621,6 @@ impl<T: FrameTransport> DtnSyncer<T> {
         // it; the poke makes the receiver aware, after which it drives the rest.
         self.poke_unacked(now);
 
-        // 5. Housekeeping: prune the reassembler and expire stale send caches.
-        self.reassembler.prune(now);
         self.prune_outbound(now);
 
         Ok(completed)
@@ -465,35 +666,31 @@ impl<T: FrameTransport> DtnSyncer<T> {
                 // Clone the requested chunks out first (immutable borrow), then
                 // enqueue them deduped (mutable borrow). A request is proof the
                 // peer is alive, so it refreshes the TTL anchor.
-                let resend: Option<(Priority, Vec<Vec<u8>>)> =
+                let resend: Option<(Lane, Vec<Vec<u8>>)> =
                     self.outbound.get_mut(&(from.clone(), payload_id)).map(|c| {
                         c.last_activity_at = now;
+                        c.pokes = 0;
                         (
-                            c.priority,
+                            c.lane,
                             missing
                                 .iter()
                                 .filter_map(|&i| c.chunks.get(i as usize).cloned())
                                 .collect(),
                         )
                     });
-                if let Some((priority, chunks)) = resend {
+                if let Some((lane, chunks)) = resend {
                     for chunk in chunks {
                         // Deduped: a chunk still queued from a prior request is not
                         // re-added, so a fast re-requester cannot flood the pacer.
-                        let _ = self.enqueue_chunk(priority, from, chunk);
+                        let _ = self.enqueue_chunk(lane, from, chunk);
                     }
                 }
             }
         }
     }
 
-    /// Enqueues an `Ack` for `payload_id` to `to` (economic-priority; tiny).
     fn enqueue_ack(&mut self, to: &Endpoint, payload_id: [u8; 32]) {
-        let _ = self.sender.enqueue(
-            Priority::Economic,
-            to.clone(),
-            ControlFrame::Ack { payload_id }.encode(),
-        );
+        self.enqueue_control_frame(to, ControlFrame::Ack { payload_id });
     }
 
     /// A payload finished reassembling: strip its kind tag, ack the sender, and
@@ -526,61 +723,65 @@ impl<T: FrameTransport> DtnSyncer<T> {
     }
 
     fn request_missing(&mut self, now: i64) {
+        // Prune first, so an expired partial is untracked below, never requested.
+        self.reassembler.prune(now);
         let cap = self.max_missing_per_request().max(1);
+        let interval = self.config.resend_interval_secs;
         // Collect the requests first (immutable borrow of the reassembler), then
         // enqueue (mutable borrow of the sender). Also drop inbound entries whose
         // payload the reassembler no longer tracks (completed or evicted).
         let mut requests: Vec<(Endpoint, [u8; 32], Vec<u16>)> = Vec::new();
         let mut done: Vec<[u8; 32]> = Vec::new();
         for (pid, state) in self.inbound.iter_mut() {
-            match self.reassembler.missing(pid) {
-                None => done.push(*pid), // completed or evicted: stop tracking
-                Some(missing) if missing.is_empty() => done.push(*pid),
-                Some(_)
-                    if now.saturating_sub(state.last_request_at)
-                        < self.config.resend_interval_secs => {}
-                Some(_)
-                    if self
-                        .pending_requests
-                        .contains(&(state.source.clone(), *pid)) => {}
-                Some(mut missing) => {
-                    missing.truncate(cap);
-                    state.last_request_at = now;
-                    requests.push((state.source.clone(), *pid, missing));
+            let mut missing = match self.reassembler.missing(pid) {
+                Some(missing) if !missing.is_empty() => missing,
+                _ => {
+                    done.push(*pid);
+                    continue;
                 }
+            };
+            state.reset_on_progress(missing.len());
+            let due = now.saturating_sub(state.last_request_at)
+                >= backoff_secs(interval, state.requests_since_progress);
+            if state.requests_since_progress >= MAX_REQUESTS_PER_PAYLOAD
+                || !due
+                || self
+                    .pending_control
+                    .contains(&(state.source.clone(), ControlKey::RequestMissing(*pid)))
+            {
+                continue;
             }
+            state.last_request_at = now;
+            state.requests_since_progress += 1;
+            state.missing_at_last_request = missing.len();
+            missing.truncate(cap);
+            requests.push((state.source.clone(), *pid, missing));
         }
         for pid in done {
             self.inbound.remove(&pid);
         }
         for (to, payload_id, missing) in requests {
-            let frame = ControlFrame::RequestMissing {
-                payload_id,
-                missing,
-            }
-            .encode();
-            if self
-                .sender
-                .enqueue(Priority::Economic, to.clone(), frame)
-                .is_ok()
-            {
-                self.pending_requests.insert((to, payload_id));
-            }
+            self.enqueue_control_frame(
+                &to,
+                ControlFrame::RequestMissing {
+                    payload_id,
+                    missing,
+                },
+            );
         }
     }
 
-    /// Re-sends the first chunk of every un-acked cached payload that has gone
-    /// quiet (poke cadence `resend_interval_secs`), *unless* a chunk of that
-    /// payload is already queued — this rescues a payload whose only/first chunk
-    /// was lost (the receiver never saw it, so cannot request it) without
-    /// gratuitously re-sending chunk 0 while the initial transmission is still
-    /// draining. The peer's [`ControlFrame::Ack`] drops the cache once it lands.
+    fn poke_due(&self, c: &CachedSend, now: i64) -> bool {
+        now.saturating_sub(c.last_poke_at)
+            >= backoff_secs(self.config.resend_interval_secs, c.pokes)
+    }
+
     fn poke_unacked(&mut self, now: i64) {
-        let interval = self.config.resend_interval_secs;
         let due: Vec<(Endpoint, [u8; 32])> = self
             .outbound
             .iter()
-            .filter(|(_, c)| now.saturating_sub(c.last_poke_at) >= interval)
+            .filter(|(_, c)| !(c.lane == Lane::Control && c.pokes >= MAX_REPLY_POKES))
+            .filter(|(_, c)| self.poke_due(c, now))
             .map(|(k, _)| k.clone())
             .collect();
         for (to, pid) in due {
@@ -589,14 +790,18 @@ impl<T: FrameTransport> DtnSyncer<T> {
             let poke = self
                 .outbound
                 .get(&(to.clone(), pid))
-                .and_then(|c| c.chunks.first().cloned().map(|ch| (c.priority, ch)));
+                .and_then(|c| c.chunks.first().cloned().map(|ch| (c.lane, ch)));
+            let mut poked = false;
             if !queued {
-                if let Some((priority, chunk)) = poke {
-                    let _ = self.enqueue_chunk(priority, &to, chunk);
+                if let Some((lane, chunk)) = poke {
+                    poked = self.enqueue_chunk(lane, &to, chunk);
                 }
             }
             if let Some(c) = self.outbound.get_mut(&(to, pid)) {
                 c.last_poke_at = now;
+                if poked {
+                    c.pokes = c.pokes.saturating_add(1);
+                }
             }
         }
     }
@@ -605,11 +810,19 @@ impl<T: FrameTransport> DtnSyncer<T> {
     /// the last peer activity, never from our own pokes) — so a payload to a peer
     /// that will never ack is eventually abandoned, and the cache stays bounded.
     fn prune_outbound(&mut self, now: i64) {
-        let ttl = self.config.cache_ttl_secs;
         let stale: Vec<(Endpoint, [u8; 32])> = self
             .outbound
             .iter()
-            .filter(|(_, c)| now.saturating_sub(c.last_activity_at) > ttl)
+            .filter(|(_, c)| {
+                let quiet = now.saturating_sub(c.last_activity_at);
+                match c.lane {
+                    Lane::Paced(_) => quiet > self.config.cache_ttl_secs,
+                    Lane::Control => {
+                        quiet > REPLY_CACHE_TTL_SECS
+                            || (c.pokes >= MAX_REPLY_POKES && self.poke_due(c, now))
+                    }
+                }
+            })
             .map(|(k, _)| k.clone())
             .collect();
         for key in stale {
@@ -629,7 +842,13 @@ mod tests {
     use rrn_identity::address::Address;
     use rrn_protocol::bundle::{Bundle, EntryEnvelope};
     use rrn_protocol::outbox::OutboxEntry;
-    use rrn_protocol::transport::mock::{FaultConfig, FaultTransport, LoopbackNet};
+    use rrn_protocol::transport::mock::{
+        FaultConfig, FaultTransport, LoopbackNet, LoopbackTransport,
+    };
+    use rrn_protocol::transport::TransportProfile;
+    use std::sync::Mutex;
+
+    use crate::config::LoraSection;
 
     #[derive(Clone)]
     struct Rec {
@@ -892,5 +1111,665 @@ mod tests {
             assert_eq!(PayloadKind::from_tag(k.tag()), Some(k));
         }
         assert_eq!(PayloadKind::from_tag(0xFF), None);
+    }
+
+    fn lora_station(cfg: SyncConfig) -> (DtnSyncer<LoopbackTransport>, LoopbackNet) {
+        let lora = LoraSection::default();
+        let net = LoopbackNet::new(lora.frame_bytes);
+        let station = DtnSyncer::new(net.endpoint("station"), lora.budget(), cfg, 0);
+        (station, net)
+    }
+
+    fn chunks_of_20kb(n: u8) -> Vec<Vec<u8>> {
+        framing::chunk(&[n; 20_000], LoraSection::default().frame_bytes).unwrap()
+    }
+
+    fn requests_received(at: &LoopbackTransport) -> usize {
+        at.poll_recv()
+            .unwrap()
+            .into_iter()
+            .filter(|(_, f)| {
+                matches!(
+                    ControlFrame::decode(f),
+                    Some(ControlFrame::RequestMissing { .. })
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn forged_partials_do_not_starve_a_governance_send() {
+        let (mut station, net) = lora_station(SyncConfig::default());
+        let mut peer = DtnSyncer::new(
+            net.endpoint("peer"),
+            LoraSection::default().budget(),
+            SyncConfig::default(),
+            0,
+        );
+        let evil = net.endpoint("evil");
+        for n in 0..32 {
+            evil.send(&Endpoint::new("station"), chunks_of_20kb(n).swap_remove(0))
+                .unwrap();
+        }
+        let ballot = vec![0x6b; 1_000];
+        assert!(station.send(
+            &Endpoint::new("peer"),
+            PayloadKind::Bundle,
+            &ballot,
+            Priority::Governance,
+            0
+        ));
+
+        let mut completed_at = None;
+        for now in 1..=3_600 {
+            station.tick(now).unwrap();
+            for c in peer.tick(now).unwrap() {
+                if c.bytes == ballot {
+                    completed_at.get_or_insert(now);
+                }
+            }
+        }
+        let at = completed_at.expect("the governance bundle never reached the peer");
+        assert!(at <= 1_200, "the governance bundle completed only at {at}s");
+    }
+
+    #[test]
+    fn a_stalled_partial_is_requested_at_most_the_cap() {
+        let (mut station, net) = lora_station(SyncConfig {
+            reassembler: ReassemblerConfig::default(),
+            ..SyncConfig::default()
+        });
+        let evil = net.endpoint("evil");
+        let to_station = Endpoint::new("station");
+        let chunks = chunks_of_20kb(7);
+        evil.send(&to_station, chunks[0].clone()).unwrap();
+
+        let day = 24 * 60 * 60;
+        let mut requests = 0;
+        let mut last_request_at = 0;
+        for now in 1..=day {
+            if now == day / 2 {
+                evil.send(&to_station, chunks[0].clone()).unwrap();
+            }
+            station.tick(now).unwrap();
+            let arrived = requests_received(&evil);
+            if arrived > 0 {
+                requests += arrived;
+                last_request_at = now;
+            }
+        }
+        assert_eq!(
+            requests, MAX_REQUESTS_PER_PAYLOAD as usize,
+            "a day without progress, a duplicate chunk included, earns only the cap"
+        );
+        assert!(
+            last_request_at > 3_600,
+            "the requests back off; the last went out at {last_request_at}s"
+        );
+
+        evil.send(&to_station, chunks[1].clone()).unwrap();
+        let mut after_progress = 0;
+        for now in day + 1..=day + 120 {
+            station.tick(now).unwrap();
+            after_progress += requests_received(&evil);
+        }
+        assert!(after_progress > 0, "a new chunk re-arms the requests");
+    }
+
+    #[test]
+    fn live_partials_expire_after_the_live_ttl() {
+        let (mut station, net) = lora_station(SyncConfig::default());
+        let evil = net.endpoint("evil");
+        evil.send(&Endpoint::new("station"), chunks_of_20kb(3).swap_remove(0))
+            .unwrap();
+        station.tick(0).unwrap();
+        station.tick(LIVE_PARTIAL_TTL_SECS - 1).unwrap();
+        assert_eq!(station.inbound_inflight(), 1);
+
+        station.tick(LIVE_PARTIAL_TTL_SECS + 1).unwrap();
+        assert_eq!(station.inbound_inflight(), 0);
+        let _ = evil.poll_recv().unwrap();
+        for now in LIVE_PARTIAL_TTL_SECS + 2..=LIVE_PARTIAL_TTL_SECS + 3_600 {
+            station.tick(now).unwrap();
+        }
+        assert_eq!(
+            requests_received(&evil),
+            0,
+            "an expired partial is never asked for"
+        );
+    }
+
+    #[test]
+    fn reply_cache_is_capped_per_peer_and_short_lived() {
+        let net = LoopbackNet::new(480);
+        let budget = AirtimeBudget {
+            sustained_bytes_per_sec: 100_000.0,
+            burst_bytes: 500,
+        };
+        let cfg = SyncConfig {
+            resend_interval_secs: 5,
+            ..SyncConfig::default()
+        };
+        let mut station = DtnSyncer::new(net.endpoint("station"), budget, cfg, 0);
+        let push = Endpoint::new("pushee");
+        assert!(station.send(&push, PayloadKind::Bundle, b"push", Priority::Economic, 0));
+
+        let lonely = Endpoint::new("lonely");
+        for n in 0..40u32 {
+            assert!(station.send_reply(&lonely, PayloadKind::Receipt, &n.to_be_bytes(), 0));
+        }
+        assert_eq!(station.outbound_cached(), 1 + MAX_OUTBOUND_PER_PEER);
+
+        let peers: Vec<Endpoint> = (0..300).map(|n| Endpoint::new(format!("p{n}"))).collect();
+        for (n, to) in peers.iter().enumerate() {
+            assert!(station.send_reply(to, PayloadKind::Receipt, &(n as u32).to_be_bytes(), 0));
+        }
+        assert_eq!(station.outbound_cached(), MAX_OUTBOUND_CACHED);
+
+        let inboxes: Vec<(Endpoint, LoopbackTransport)> = peers
+            .iter()
+            .chain([&lonely])
+            .map(|ep| (ep.clone(), net.endpoint(ep.0.clone())))
+            .collect();
+        let mut sends: HashMap<(Endpoint, [u8; 32]), usize> = HashMap::new();
+        for now in 1..=REPLY_CACHE_TTL_SECS + 1 {
+            station.tick(now).unwrap();
+            for (ep, inbox) in &inboxes {
+                for (_, frame) in inbox.poll_recv().unwrap() {
+                    let pid = framing::frame_payload_id(&frame).unwrap();
+                    *sends.entry((ep.clone(), pid)).or_default() += 1;
+                }
+            }
+        }
+        let most = sends.values().copied().max().unwrap();
+        assert!(
+            most <= 1 + MAX_REPLY_POKES as usize,
+            "a reply was sent {most} times"
+        );
+        assert!(most >= MAX_REPLY_POKES as usize, "replies are poked");
+        assert_eq!(
+            station.outbound_cached(),
+            1,
+            "every reply is gone; the paced push keeps its 24 h cache"
+        );
+
+        let mut station =
+            DtnSyncer::new(net.endpoint("station2"), budget, SyncConfig::default(), 0);
+        assert!(station.send_reply(&lonely, PayloadKind::Receipt, b"late", 0));
+        station.tick(REPLY_CACHE_TTL_SECS).unwrap();
+        assert_eq!(station.outbound_cached(), 1);
+        station.tick(REPLY_CACHE_TTL_SECS + 1).unwrap();
+        assert_eq!(station.outbound_cached(), 0);
+    }
+
+    fn requests_to_an_honest_partial(
+        cfg: SyncConfig,
+        mut flood: impl FnMut(i64, &mut DtnSyncer<LoopbackTransport>, &LoopbackTransport),
+    ) -> (usize, usize) {
+        let (mut station, net) = lora_station(cfg);
+        let evil = net.endpoint("evil");
+        let honest = net.endpoint("honest");
+        let to_station = Endpoint::new("station");
+        let chunks = framing::chunk(&[5; 1_200], LoraSection::default().frame_bytes).unwrap();
+        assert!(chunks.len() >= 3);
+        honest.send(&to_station, chunks[0].clone()).unwrap();
+        let mut during = 0;
+        for now in 1..=7_200 {
+            flood(now, &mut station, &evil);
+            station.tick(now).unwrap();
+            during += requests_received(&honest);
+        }
+        let mut after = 0;
+        for now in 7_201..=14_400 {
+            station.tick(now).unwrap();
+            after += requests_received(&honest);
+        }
+        (during, after)
+    }
+
+    fn one_chunk_payload(n: i64) -> Vec<u8> {
+        framing::chunk(&n.to_be_bytes(), LoraSection::default().frame_bytes)
+            .unwrap()
+            .swap_remove(0)
+    }
+
+    fn honest_ack_and_receipt_under(
+        flood: impl Fn(i64) -> Option<Vec<u8>>,
+    ) -> (Option<i64>, Option<i64>) {
+        let (mut station, net) = lora_station(SyncConfig::default());
+        let lora = LoraSection::default();
+        let mut honest = DtnSyncer::new(
+            net.endpoint("honest"),
+            lora.budget(),
+            SyncConfig::default(),
+            0,
+        );
+        let evil = net.endpoint("evil");
+        let to_station = Endpoint::new("station");
+        let bundle = vec![0x42; 1_200];
+        let receipt = vec![0x52; 200];
+        assert!(honest.send(
+            &to_station,
+            PayloadKind::Bundle,
+            &bundle,
+            Priority::Governance,
+            0
+        ));
+        let (mut acked, mut got) = (None, None);
+        for now in 1..=12 * 3_600 {
+            if let Some(frame) = flood(now) {
+                evil.send(&to_station, frame).unwrap();
+            }
+            let _ = evil.poll_recv();
+            if got.is_none() && now % 3_600 == 0 {
+                honest.send(
+                    &to_station,
+                    PayloadKind::Bundle,
+                    &bundle,
+                    Priority::Governance,
+                    now,
+                );
+            }
+            for c in station.tick(now).unwrap() {
+                let reply = if c.bytes == bundle {
+                    receipt.clone()
+                } else {
+                    [c.bytes.as_slice(), &[0x99; 136]].concat()
+                };
+                station.send_reply(&c.source, PayloadKind::Receipt, &reply, now);
+            }
+            if honest.tick(now).unwrap().iter().any(|c| c.bytes == receipt) {
+                got.get_or_insert(now);
+            }
+            if honest.outbound_cached() == 0 {
+                acked.get_or_insert(now);
+            }
+            if got.is_some() && acked.is_some() {
+                break;
+            }
+        }
+        (acked, got)
+    }
+
+    fn honest_bundle_completion_under_forged_partials(period: Option<i64>) -> Option<i64> {
+        let (mut station, net) = lora_station(SyncConfig::default());
+        let mut honest = DtnSyncer::new(
+            net.endpoint("honest"),
+            LoraSection::default().budget(),
+            SyncConfig::default(),
+            0,
+        );
+        let evil = net.endpoint("evil");
+        let to_station = Endpoint::new("station");
+        let bundle = vec![0x42; 1_200];
+        assert!(honest.send(
+            &to_station,
+            PayloadKind::Bundle,
+            &bundle,
+            Priority::Governance,
+            0
+        ));
+        for now in 1..=3_600 {
+            if period.is_some_and(|p| now % p == 0) {
+                let three_chunks = now.to_be_bytes().repeat(150);
+                let forged = framing::chunk(&three_chunks, LoraSection::default().frame_bytes)
+                    .unwrap()
+                    .swap_remove(0);
+                evil.send(&to_station, forged).unwrap();
+            }
+            let _ = evil.poll_recv();
+            if station.tick(now).unwrap().iter().any(|c| c.bytes == bundle) {
+                return Some(now);
+            }
+            honest.tick(now).unwrap();
+        }
+        None
+    }
+
+    #[test]
+    fn one_source_forging_partials_does_not_evict_another_sources_partial() {
+        let quiet = honest_bundle_completion_under_forged_partials(None).expect("quiet link");
+        for period in [1, 5, 6, 10] {
+            let at = honest_bundle_completion_under_forged_partials(Some(period));
+            let at = at.unwrap_or_else(|| {
+                panic!("one forged partial every {period} s kept the bundle from completing")
+            });
+            assert!(
+                at <= quiet + 120,
+                "one forged partial every {period} s delayed the bundle from {quiet} s to {at} s"
+            );
+        }
+    }
+
+    fn one_chunk_bundle(n: i64) -> Vec<u8> {
+        let mut tagged = vec![PayloadKind::Bundle.tag()];
+        tagged.extend_from_slice(&n.to_be_bytes().repeat(8));
+        framing::chunk(&tagged, LoraSection::default().frame_bytes)
+            .unwrap()
+            .swap_remove(0)
+    }
+
+    fn receipt_after_station_outage(outage_ends: i64) -> Option<i64> {
+        let just_before_the_station_completes_the_bundle = 370;
+        struct Gate {
+            inner: LoopbackTransport,
+            down: std::sync::atomic::AtomicBool,
+        }
+        impl FrameTransport for Gate {
+            fn profile(&self) -> TransportProfile {
+                self.inner.profile()
+            }
+            fn send(&self, to: &Endpoint, frame: Vec<u8>) -> Result<(), TransportError> {
+                if self.down.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(());
+                }
+                self.inner.send(to, frame)
+            }
+            fn poll_recv(&self) -> Result<Vec<(Endpoint, Vec<u8>)>, TransportError> {
+                self.inner.poll_recv()
+            }
+        }
+        let lora = LoraSection::default();
+        let net = LoopbackNet::new(lora.frame_bytes);
+        let gate = Gate {
+            inner: net.endpoint("station"),
+            down: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut station = DtnSyncer::new(gate, lora.budget(), SyncConfig::default(), 0);
+        let mut honest = DtnSyncer::new(
+            net.endpoint("honest"),
+            lora.budget(),
+            SyncConfig::default(),
+            0,
+        );
+        let to_station = Endpoint::new("station");
+        let bundle = vec![0x42; 1_200];
+        let receipt = vec![0x52; 200];
+        assert!(honest.send(
+            &to_station,
+            PayloadKind::Bundle,
+            &bundle,
+            Priority::Governance,
+            0
+        ));
+        for now in 1..=24 * 3_600 {
+            station.transport().down.store(
+                (just_before_the_station_completes_the_bundle..outage_ends).contains(&now),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            if now % 3_600 == 0 {
+                honest.send(
+                    &to_station,
+                    PayloadKind::Bundle,
+                    &bundle,
+                    Priority::Governance,
+                    now,
+                );
+            }
+            for c in station.tick(now).unwrap() {
+                station.send_reply(&c.source, PayloadKind::Receipt, &receipt, now);
+            }
+            if honest.tick(now).unwrap().iter().any(|c| c.bytes == receipt) {
+                return Some(now);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_receipt_lost_to_an_outage_is_re_obtained_by_re_sending() {
+        for outage_ends in [3_670, 7_570, 6 * 3_600] {
+            let got = receipt_after_station_outage(outage_ends);
+            assert!(
+                got.is_some_and(|at| at <= outage_ends + REPLY_CACHE_TTL_SECS + 600),
+                "outage until {outage_ends}s: receipt at {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_completed_payload_flood_does_not_starve_a_reply_receipt() {
+        let (_, quiet) = honest_ack_and_receipt_under(|_| None);
+        let quiet = quiet.expect("unflooded receipt");
+        let lora = LoraSection::default();
+        let one_frame_secs =
+            (lora.frame_bytes as f64 / lora.budget().sustained_bytes_per_sec).ceil();
+        for flood_every in [1, 5] {
+            let (_, flooded) = honest_ack_and_receipt_under(|now| {
+                (now % flood_every == 0).then(|| one_chunk_payload(1_000_000 + now))
+            });
+            assert!(
+                flooded.is_some_and(|at| at <= quiet + one_frame_secs as i64),
+                "one forged payload every {flood_every}s: receipt at {flooded:?}, unflooded {quiet}s"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reply_earning_flood_from_one_peer_does_not_starve_an_honest_peer() {
+        let (quiet_ack, quiet) = honest_ack_and_receipt_under(|_| None);
+        let (quiet_ack, quiet) = (quiet_ack.unwrap(), quiet.unwrap());
+        let lora = LoraSection::default();
+        let one_frame_secs =
+            (lora.frame_bytes as f64 / lora.budget().sustained_bytes_per_sec).ceil() as i64;
+        for flood_every in [1, 5] {
+            let (acked, got) = honest_ack_and_receipt_under(|now| {
+                (now % flood_every == 0).then(|| one_chunk_bundle(now))
+            });
+            assert!(
+                acked.is_some_and(|at| at <= quiet_ack + one_frame_secs)
+                    && got.is_some_and(|at| at <= quiet + 2 * one_frame_secs),
+                "one reply-earning bundle every {flood_every}s: ack at {acked:?} \
+                 (unflooded {quiet_ack}s), receipt at {got:?} (unflooded {quiet}s)"
+            );
+        }
+    }
+
+    #[test]
+    fn a_duplicate_chunk_flood_does_not_crowd_out_requests() {
+        let (quiet, _) = requests_to_an_honest_partial(SyncConfig::default(), |_, _, _| {});
+        let (flooded, _) = requests_to_an_honest_partial(SyncConfig::default(), |_, _, evil| {
+            evil.send(&Endpoint::new("station"), one_chunk_payload(0))
+                .unwrap();
+        });
+        assert_eq!(
+            flooded, quiet,
+            "re-acks of one completed payload queue once, not once per duplicate"
+        );
+    }
+
+    #[test]
+    fn a_completed_payload_flood_does_not_cost_a_partial_its_requests() {
+        let (quiet, _) = requests_to_an_honest_partial(SyncConfig::default(), |_, _, _| {});
+        let (flooded, _) = requests_to_an_honest_partial(SyncConfig::default(), |now, _, evil| {
+            evil.send(&Endpoint::new("station"), one_chunk_payload(now))
+                .unwrap();
+        });
+        assert_eq!(
+            flooded, quiet,
+            "acks queue behind requests, never in place of them"
+        );
+    }
+
+    #[test]
+    fn requests_dropped_unsent_do_not_count_toward_the_cap() {
+        let cfg = SyncConfig {
+            queue_caps: QueueCaps {
+                control: 4,
+                ..QueueCaps::default()
+            },
+            ..SyncConfig::default()
+        };
+        let (_, after) = requests_to_an_honest_partial(cfg, |now, station, _| {
+            let reply = now.to_be_bytes().repeat(250);
+            let sybil = Endpoint::new(format!("evil{now}"));
+            station.send_reply(&sybil, PayloadKind::Receipt, &reply, now);
+        });
+        assert!(
+            after > 0,
+            "requests the control queue dropped unsent still spent the payload's cap"
+        );
+    }
+
+    #[test]
+    fn re_sending_more_pushes_than_the_peer_cap_does_not_grow_the_queue() {
+        let (mut station, _net) = lora_station(SyncConfig::default());
+        let silent = Endpoint::new("silent");
+        let pushes: Vec<Vec<u8>> = (0..MAX_OUTBOUND_PER_PEER as u8 + 4)
+            .map(|n| vec![n; 1_200])
+            .collect();
+        let mut queued_after_rescan = Vec::new();
+        for now in 0..=4 * 3_600 {
+            if now % 3_600 == 0 {
+                for p in &pushes {
+                    assert!(station.send(&silent, PayloadKind::Bundle, p, Priority::Economic, now));
+                }
+                queued_after_rescan.push(station.queued());
+            }
+            station.tick(now).unwrap();
+        }
+        let first = queued_after_rescan[0];
+        assert!(
+            queued_after_rescan.iter().all(|&q| q <= first),
+            "frames queued after each hourly re-send: {queued_after_rescan:?}"
+        );
+    }
+
+    #[test]
+    fn re_ack_floods_do_not_starve_a_governance_send() {
+        let (mut station, net) = lora_station(SyncConfig::default());
+        let mut peer = DtnSyncer::new(
+            net.endpoint("peer"),
+            LoraSection::default().budget(),
+            SyncConfig::default(),
+            0,
+        );
+        let evil = net.endpoint("evil");
+        let done = framing::chunk(&[9; 10], LoraSection::default().frame_bytes)
+            .unwrap()
+            .swap_remove(0);
+        let ballot = vec![0x6b; 1_000];
+        assert!(station.send(
+            &Endpoint::new("peer"),
+            PayloadKind::Bundle,
+            &ballot,
+            Priority::Governance,
+            0
+        ));
+        let mut completed_at = None;
+        for now in 1..=3_600 {
+            for _ in 0..4 {
+                evil.send(&Endpoint::new("station"), done.clone()).unwrap();
+            }
+            station.tick(now).unwrap();
+            for c in peer.tick(now).unwrap() {
+                if c.bytes == ballot {
+                    completed_at.get_or_insert(now);
+                }
+            }
+        }
+        let at = completed_at.expect("the governance bundle never reached the peer");
+        assert!(at <= 1_200, "the governance bundle completed only at {at}s");
+    }
+
+    struct DropsGhost {
+        inner: LoopbackTransport,
+        dropped: Mutex<Vec<(Endpoint, Vec<u8>)>>,
+        requests_dropped: Mutex<usize>,
+    }
+
+    impl FrameTransport for DropsGhost {
+        fn profile(&self) -> TransportProfile {
+            self.inner.profile()
+        }
+        fn send(&self, to: &Endpoint, frame: Vec<u8>) -> Result<(), TransportError> {
+            if to.0 == "ghost" {
+                if let Some(ControlFrame::RequestMissing { .. }) = ControlFrame::decode(&frame) {
+                    *self.requests_dropped.lock().unwrap() += 1;
+                }
+                self.dropped.lock().unwrap().push((to.clone(), frame));
+                return Ok(());
+            }
+            self.inner.send(to, frame)
+        }
+        fn poll_recv(&self) -> Result<Vec<(Endpoint, Vec<u8>)>, TransportError> {
+            self.inner.poll_recv()
+        }
+        fn poll_dropped(&self) -> Result<Vec<(Endpoint, Vec<u8>)>, TransportError> {
+            Ok(std::mem::take(&mut *self.dropped.lock().unwrap()))
+        }
+    }
+
+    #[test]
+    fn an_adapter_drop_notice_refunds_the_budget() {
+        fn first_arrival_at_peer(ghost_traffic: bool) -> i64 {
+            let lora = LoraSection::default();
+            let net = LoopbackNet::new(lora.frame_bytes);
+            let transport = DropsGhost {
+                inner: net.endpoint("station"),
+                dropped: Mutex::new(Vec::new()),
+                requests_dropped: Mutex::new(0),
+            };
+            let mut station = DtnSyncer::new(transport, lora.budget(), SyncConfig::default(), 0);
+            let ghost = Endpoint::new("ghost");
+            if ghost_traffic {
+                assert!(station.send(
+                    &ghost,
+                    PayloadKind::Bundle,
+                    &[1; 200],
+                    Priority::Economic,
+                    0
+                ));
+                assert!(station.send_reply(&ghost, PayloadKind::Receipt, &[2; 100], 0));
+            }
+            station.tick(1).unwrap();
+            assert!(station.send(
+                &Endpoint::new("peer"),
+                PayloadKind::Bundle,
+                &[3; 400],
+                Priority::Economic,
+                1
+            ));
+            let peer = net.endpoint("peer");
+            for now in 2..=3_600 {
+                station.tick(now).unwrap();
+                if !peer.poll_recv().unwrap().is_empty() {
+                    return now;
+                }
+            }
+            panic!("nothing reached the peer");
+        }
+        let unhindered = first_arrival_at_peer(false);
+        let after_drops = first_arrival_at_peer(true);
+        assert!(
+            after_drops <= unhindered,
+            "dropped ghost frames delayed the peer from {unhindered}s to {after_drops}s"
+        );
+    }
+
+    #[test]
+    fn requests_the_carrier_keeps_dropping_stop_at_the_give_back_cap() {
+        let lora = LoraSection::default();
+        let net = LoopbackNet::new(lora.frame_bytes);
+        let transport = DropsGhost {
+            inner: net.endpoint("station"),
+            dropped: Mutex::new(Vec::new()),
+            requests_dropped: Mutex::new(0),
+        };
+        let mut station = DtnSyncer::new(transport, lora.budget(), SyncConfig::default(), 0);
+        let ghost = net.endpoint("ghost");
+        ghost
+            .send(&Endpoint::new("station"), chunks_of_20kb(9)[0].clone())
+            .unwrap();
+        for now in 1..=LIVE_PARTIAL_TTL_SECS {
+            station.tick(now).unwrap();
+        }
+        let requests = *station.transport().requests_dropped.lock().unwrap();
+        let cap = 2 * MAX_REQUESTS_PER_PAYLOAD as usize;
+        assert!(
+            requests > MAX_REQUESTS_PER_PAYLOAD as usize && requests <= cap,
+            "{requests} requests went to a source whose every request was dropped (expected {}..={cap})",
+            MAX_REQUESTS_PER_PAYLOAD + 1
+        );
     }
 }

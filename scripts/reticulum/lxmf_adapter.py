@@ -8,7 +8,10 @@
 #   - reads OUTBOUND messages on stdin  (station → adapter): {dest_hex, frame}
 #     and sends each as an LXMF message carrying `frame` as opaque bytes;
 #   - writes INBOUND messages on stdout (adapter → station): {source_hex, frame}
-#     for each LXMF message delivered to us.
+#     for each LXMF message delivered to us whose signature LXMF validated;
+#   - writes a DROP NOTICE on stdout: {"!dropped:" + dest_hex, frame} for each
+#     outbound frame dropped before LXMF took it, so the station refunds its
+#     airtime.
 #
 # Wire framing (both directions), matching rrn_station::reticulum::codec:
 #   u32 body_len (BE) · u16 endpoint_len (BE) · endpoint (utf-8 hex) · frame bytes
@@ -17,15 +20,50 @@
 # handle (ADR-0013 "bind, do not collapse"); integrity of anything carried rides
 # on the app-layer sealed/signed envelope, never on LXMF.
 #
-# Verified against rns==1.5.2 / lxmf==1.1.1.
+# Verified against rns==1.5.2 / lxmf==1.1.1 by the reticulum-spike CI lane
+# (2026-12-09).
 import argparse
+import collections
 import os
 import struct
 import sys
 import threading
+import time
 
 import RNS
 import LXMF
+
+DROPPED_PREFIX = "!dropped:"
+DEST_HASH_BYTES = RNS.Reticulum.TRUNCATED_HASHLENGTH // 8
+
+# A path request for an unknown sender goes out on every rnsd interface, and
+# anyone can pose as an unknown sender.
+SOURCE_PATH_REQUEST_WINDOW_SECS = 10 * 60
+PATH_REQUESTS_PER_MINUTE = 6
+
+
+class PathRequestLimiter:
+    def __init__(self, clock):
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._granted_at = collections.OrderedDict()
+        self._last_minute = collections.deque()
+
+    def allow(self, source_hash):
+        with self._lock:
+            now = self._clock()
+            while self._granted_at:
+                oldest = next(iter(self._granted_at))
+                if now - self._granted_at[oldest] < SOURCE_PATH_REQUEST_WINDOW_SECS:
+                    break
+                del self._granted_at[oldest]
+            while self._last_minute and now - self._last_minute[0] >= 60:
+                self._last_minute.popleft()
+            if source_hash in self._granted_at or len(self._last_minute) >= PATH_REQUESTS_PER_MINUTE:
+                return False
+            self._granted_at[source_hash] = now
+            self._last_minute.append(now)
+            return True
 
 
 def read_exact(stream, n):
@@ -83,14 +121,35 @@ def main():
 
     out_fd = sys.stdout.fileno()
     out_lock = threading.Lock()
+    path_requests = PathRequestLimiter(time.monotonic)
+
+    def report_dropped(dest_hash, frame):
+        # Echo the parsed hash, never the raw input: bytes.fromhex skips
+        # whitespace, and a padded endpoint would overrun the station's cap.
+        with out_lock:
+            write_message(out_fd, DROPPED_PREFIX + dest_hash.hex(), frame)
 
     def on_delivery(message):
+        src = message.source_hash.hex() if message.source_hash else ""
+        if message.signature_validated is not True:
+            reason = message.unverified_reason
+            sys.stderr.write(
+                "dropping unauthenticated LXMF message from %s (reason %r)\n" % (src, reason)
+            )
+            if (
+                reason == LXMF.LXMessage.SOURCE_UNKNOWN
+                and message.source_hash
+                and path_requests.allow(message.source_hash)
+            ):
+                # Learn the sender's identity so its next LXMF message (a later
+                # poke or retransmit) validates; this one stays dropped.
+                RNS.Transport.request_path(message.source_hash)
+            return
         # Cap inbound frame size defensively — a peer must not be able to push an
         # oversize LXMF resource that the station would then buffer.
         if message.content is not None and len(message.content) > args.max_frame:
             sys.stderr.write("dropping oversize inbound frame (%d bytes)\n" % len(message.content))
             return
-        src = message.source_hash.hex() if message.source_hash else ""
         with out_lock:
             write_message(out_fd, src, message.content)
 
@@ -98,8 +157,6 @@ def main():
 
     # Periodically re-announce so late peers can find us.
     def announce_loop():
-        import time
-
         while True:
             time.sleep(30)
             try:
@@ -119,7 +176,9 @@ def main():
         try:
             dest_hash = bytes.fromhex(dest_hex)
         except ValueError:
-            sys.stderr.write("bad destination hex: %r\n" % dest_hex)
+            dest_hash = None
+        if dest_hash is None or len(dest_hash) != DEST_HASH_BYTES:
+            sys.stderr.write("bad destination: %r; frame dropped\n" % dest_hex[:80])
             continue
         if not RNS.Transport.has_path(dest_hash):
             RNS.Transport.request_path(dest_hash)
@@ -127,7 +186,10 @@ def main():
             # yet known, and the station's DtnSyncer resends on its own timer.
         recipient = RNS.Identity.recall(dest_hash)
         if recipient is None:
-            sys.stderr.write("no path yet to %s; frame dropped, will be resent\n" % dest_hex)
+            sys.stderr.write(
+                "no path yet to %s; frame dropped, will be resent\n" % dest_hash.hex()
+            )
+            report_dropped(dest_hash, frame)
             continue
         dest = RNS.Destination(
             recipient, RNS.Destination.OUT, RNS.Destination.SINGLE, "lxmf", "delivery"

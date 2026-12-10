@@ -313,14 +313,21 @@ pub struct ReassemblerConfig {
     /// refused. Defaults to [`crate::bundle::MAX_BUNDLE_BYTES`] (4 MiB).
     pub max_payload_bytes: usize,
     /// Most payloads reassembled concurrently. Adding one beyond this evicts the
-    /// oldest in-flight payload (bounding memory under a flood of new ids). A value
-    /// of 0 is treated as 1 (one payload is always assemblable).
+    /// oldest in-flight payload of the source holding the most, counting the new
+    /// one (bounding memory under a flood of new ids). Frames fed through
+    /// [`Reassembler::accept`] name no source, so for them this is the oldest
+    /// overall. A value of 0 is treated as 1 (one payload is always assemblable).
     pub max_inflight_payloads: usize,
     /// A partial payload whose *first* chunk arrived more than this many seconds
     /// ago is pruned — the clock runs from first sight, not last activity, so an
     /// attacker cannot keep a partial alive indefinitely by dribbling chunks.
     /// Defaults to 7 days — a courier may take a long time to carry every chunk.
     pub ttl_secs: i64,
+    /// How long a completed payload's id is remembered, so a duplicate chunk is
+    /// ignored rather than rebuilt. `None` keeps the last 1024 completed ids with
+    /// no time limit. After the limit a re-sent payload is rebuilt and delivered
+    /// again.
+    pub completed_ttl_secs: Option<i64>,
 }
 
 impl Default for ReassemblerConfig {
@@ -329,6 +336,7 @@ impl Default for ReassemblerConfig {
             max_payload_bytes: crate::bundle::MAX_BUNDLE_BYTES,
             max_inflight_payloads: 64,
             ttl_secs: 7 * 24 * 60 * 60,
+            completed_ttl_secs: None,
         }
     }
 }
@@ -351,6 +359,7 @@ struct Partial {
     stored_bytes: usize,
     /// Admission-clock reading when the first chunk arrived (for TTL/LRU).
     first_seen_at: i64,
+    source: Vec<u8>,
 }
 
 /// Reassembles chunked payloads (see the module docs). Order-independent,
@@ -381,6 +390,19 @@ impl Reassembler {
     /// a [`FramingError::PayloadHashMismatch`] discards that payload's partial so a
     /// clean carriage can rebuild it.
     pub fn accept(&mut self, frame: &[u8], now: i64) -> Result<Option<Vec<u8>>, FramingError> {
+        self.accept_from(&[], frame, now)
+    }
+
+    /// [`accept`](Self::accept) for a carrier that names the sender. At the
+    /// in-flight cap, the source holding the most partials, counting the arriving
+    /// payload for `source`, loses its oldest, so a flood from one source evicts
+    /// its own partials first.
+    pub fn accept_from(
+        &mut self,
+        source: &[u8],
+        frame: &[u8],
+        now: i64,
+    ) -> Result<Option<Vec<u8>>, FramingError> {
         let header = ChunkHeader::decode(frame)?;
         let body_end = HEADER_LEN + header.chunk_len as usize;
         if frame.len() < body_end {
@@ -397,6 +419,8 @@ impl Reassembler {
         if frame_crc(&frame[OFF_MAGIC..OFF_CRC], body) != header.frame_crc32 {
             return Err(FramingError::ChunkCrc);
         }
+        self.recent_completed
+            .forget_older_than(self.config.completed_ttl_secs, now);
         // A late duplicate of a payload already delivered: ignore, do not rebuild.
         if self.recent_completed.contains(&header.payload_id) {
             return Ok(None);
@@ -443,9 +467,8 @@ impl Reassembler {
                 ));
             }
         } else {
-            // Bound memory: evict the oldest in-flight payload if at capacity.
             if self.partials.len() >= self.config.max_inflight_payloads {
-                self.evict_oldest();
+                self.evict_from_busiest_source(source);
             }
             self.partials.insert(
                 header.payload_id,
@@ -456,6 +479,7 @@ impl Reassembler {
                     seen_count: 0,
                     stored_bytes: 0,
                     first_seen_at: now,
+                    source: source.to_vec(),
                 },
             );
         }
@@ -508,7 +532,7 @@ impl Reassembler {
             return Err(FramingError::PayloadHashMismatch);
         }
         self.partials.remove(&header.payload_id);
-        self.recent_completed.insert(header.payload_id);
+        self.recent_completed.insert(header.payload_id, now);
         Ok(Some(assembled))
     }
 
@@ -562,13 +586,34 @@ impl Reassembler {
             self.partials.remove(&oldest);
         }
     }
+
+    fn evict_from_busiest_source(&mut self, arriving: &[u8]) {
+        let mut held = std::collections::HashMap::from([(arriving, 1usize)]);
+        for p in self.partials.values() {
+            *held.entry(p.source.as_slice()).or_default() += 1;
+        }
+        if let Some(victim) = self
+            .partials
+            .iter()
+            .min_by_key(|&(id, p)| {
+                (
+                    std::cmp::Reverse(held[p.source.as_slice()]),
+                    p.first_seen_at,
+                    *id,
+                )
+            })
+            .map(|(id, _)| *id)
+        {
+            self.partials.remove(&victim);
+        }
+    }
 }
 
 /// A bounded, insertion-ordered set of recently-completed payload ids. Oldest is
 /// evicted first once full — a fixed-memory guard against late-duplicate rebuilds.
 struct RecentCompleted {
     cap: usize,
-    order: std::collections::VecDeque<[u8; 32]>,
+    order: std::collections::VecDeque<([u8; 32], i64)>,
     set: std::collections::HashSet<[u8; 32]>,
 }
 
@@ -585,14 +630,25 @@ impl RecentCompleted {
         self.set.contains(id)
     }
 
-    fn insert(&mut self, id: [u8; 32]) {
+    fn insert(&mut self, id: [u8; 32], now: i64) {
         if self.set.insert(id) {
-            self.order.push_back(id);
+            self.order.push_back((id, now));
             if self.order.len() > self.cap {
-                if let Some(evicted) = self.order.pop_front() {
+                if let Some((evicted, _)) = self.order.pop_front() {
                     self.set.remove(&evicted);
                 }
             }
+        }
+    }
+
+    fn forget_older_than(&mut self, ttl_secs: Option<i64>, now: i64) {
+        let Some(ttl_secs) = ttl_secs else { return };
+        while let Some(&(id, at)) = self.order.front() {
+            if now.saturating_sub(at) <= ttl_secs {
+                break;
+            }
+            self.order.pop_front();
+            self.set.remove(&id);
         }
     }
 }
@@ -761,6 +817,29 @@ mod tests {
     }
 
     #[test]
+    fn a_payload_re_sent_after_the_completed_ttl_is_delivered_again() {
+        let payload: Vec<u8> = (0..12).collect();
+        let frames = chunk(&payload, HEADER_LEN + 4).unwrap();
+        let cfg = ReassemblerConfig {
+            completed_ttl_secs: Some(100),
+            ..ReassemblerConfig::default()
+        };
+        let mut r = Reassembler::new(cfg);
+        let deliver = |r: &mut Reassembler, now| {
+            frames
+                .iter()
+                .filter_map(|f| r.accept(f, now).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(deliver(&mut r, 1_000), vec![payload.clone()]);
+        assert!(
+            deliver(&mut r, 1_100).is_empty(),
+            "a duplicate within the TTL"
+        );
+        assert_eq!(deliver(&mut r, 1_101), vec![payload]);
+    }
+
+    #[test]
     fn ttl_prune_evicts_stale_partials() {
         let payload: Vec<u8> = (0..8).collect();
         let frames = chunk(&payload, HEADER_LEN + 4).unwrap();
@@ -797,6 +876,80 @@ mod tests {
         assert_eq!(r.inflight(), 2);
         // The oldest (ts=10) is the one gone; a prune is a no-op now.
         assert_eq!(r.prune(31), 0);
+    }
+
+    /// Starts one two-chunk payload per arrival at a reassembler capped at `cap`
+    /// and reports which are still held.
+    fn held_after(cap: usize, arrivals: &[(Option<&str>, i64)]) -> Vec<bool> {
+        let mut r = Reassembler::new(ReassemblerConfig {
+            max_inflight_payloads: cap,
+            ..ReassemblerConfig::default()
+        });
+        let ids: Vec<_> = arrivals
+            .iter()
+            .map(|&(source, ts)| {
+                let frames = chunk(&ts.to_be_bytes(), HEADER_LEN + 4).unwrap();
+                match source {
+                    Some(s) => r.accept_from(s.as_bytes(), &frames[0], ts),
+                    None => r.accept(&frames[0], ts),
+                }
+                .unwrap();
+                frame_payload_id(&frames[0]).unwrap()
+            })
+            .collect();
+        ids.iter().map(|id| r.missing(id).is_some()).collect()
+    }
+
+    #[test]
+    fn inflight_cap_evicts_the_oldest_of_the_source_holding_the_most() {
+        let arrivals = [
+            (Some("a"), 10),
+            (Some("b"), 20),
+            (Some("b"), 30),
+            (Some("c"), 40),
+        ];
+        assert_eq!(held_after(3, &arrivals), [true, false, true, true]);
+    }
+
+    #[test]
+    fn the_arriving_payload_counts_for_its_sender() {
+        let arrivals = [
+            (Some("b"), 10),
+            (Some("a"), 20),
+            (Some("c"), 30),
+            (Some("a"), 40),
+        ];
+        assert_eq!(held_after(3, &arrivals), [true, false, true, true]);
+    }
+
+    #[test]
+    fn a_lone_source_may_fill_every_slot() {
+        let arrivals = [1, 2, 3, 4].map(|ts| (Some("a"), ts));
+        assert_eq!(held_after(3, &arrivals), [false, true, true, true]);
+    }
+
+    #[test]
+    fn a_tie_between_sources_evicts_the_oldest_among_them() {
+        let arrivals = [
+            (Some("z"), 0),
+            (Some("b"), 1),
+            (Some("a"), 2),
+            (Some("c"), 3),
+            (Some("a"), 4),
+            (Some("b"), 5),
+            (Some("c"), 6),
+            (Some("w"), 7),
+        ];
+        assert_eq!(
+            held_after(7, &arrivals),
+            [true, false, true, true, true, true, true, true]
+        );
+    }
+
+    #[test]
+    fn frames_with_no_source_evict_oldest_first() {
+        let arrivals = [30, 10, 20, 40].map(|ts| (None, ts));
+        assert_eq!(held_after(2, &arrivals), [true, false, false, true]);
     }
 
     #[test]

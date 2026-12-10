@@ -153,14 +153,11 @@ impl<T: FrameTransport> DtnLoop<T> {
                 for c in completed {
                     match c.kind {
                         PayloadKind::Bundle => {
-                            // Ingest on the single-writer core and reply with the
-                            // signed receipt (the inbound half, unchanged).
                             if let Some(receipt) = core.ingest_bundle_bytes(c.bytes).await {
-                                self.syncer.send(
+                                self.syncer.send_reply(
                                     &c.source,
                                     PayloadKind::Receipt,
                                     &receipt,
-                                    Priority::Economic,
                                     now,
                                 );
                             }

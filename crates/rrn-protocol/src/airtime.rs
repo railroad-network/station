@@ -22,10 +22,42 @@
 //! [`Priority::Economic`] frame that does not. That is head-of-line by design: it
 //! guarantees economic traffic is never starved by bulk (the reverse — bulk
 //! starved under sustained economic load — is accepted, see the threat model).
+//!
+//! Beside the three classes sits a **control lane** for regenerable link
+//! chatter (retransmit requests, acks, receipts sent in reply to an inbound
+//! bundle). It draws on the same token bucket, so the duty-cycle ceiling is
+//! unchanged, but while any paced class is waiting it may only spend a separate
+//! credit that refills at [`CONTROL_SHARE_PERCENT`] of the sustained rate. A peer
+//! that can make the station emit control frames therefore cannot take more than
+//! that share of the airtime from paced traffic; when the paced queues are idle
+//! the control lane borrows the rest freely.
+//!
+//! The control lane holds two classes ([`ControlClass`]) that take turns, so
+//! a flood of one cannot stop the other. Within a class each destination has its
+//! own FIFO and the destinations are served round-robin, so a peer that makes the
+//! station emit many control frames delays another peer by at most one frame per
+//! turn. A full class drops the oldest frame of the destination with the most
+//! queued, and never the frame at the head, which may be waiting for tokens.
 
 use std::collections::VecDeque;
 
 use crate::transport::Endpoint;
+
+/// The share of the sustained rate the control lane may spend while paced
+/// traffic is waiting (see the module docs).
+pub const CONTROL_SHARE_PERCENT: u32 = 20;
+
+/// Which control-lane queue a frame joins. When both hold frames they take
+/// turns, one frame each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ControlClass {
+    /// Frames that move a payload along: retransmit requests, and the chunks of
+    /// a payload sent in reply to a peer.
+    Transfer = 0,
+    /// Acknowledgements of completed payloads. One is owed for every payload any
+    /// peer completes, so their rate is set by the peers, not by the station.
+    Ack = 1,
+}
 
 /// The three traffic classes, drained in strict priority order (`Economic`
 /// first). The discriminants are the queue order and are load-bearing.
@@ -106,8 +138,7 @@ impl AirtimeBudget {
 }
 
 /// Per-queue depth caps (in whole frames). Defaults are generous for the economic
-/// and governance classes and tighter for bulk, since bulk is the class that
-/// yields.
+/// and governance classes and tighter for bulk and control, since those yield.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueCaps {
     /// Max queued [`Priority::Economic`] frames before [`enqueue`](PacedSender::enqueue)
@@ -118,6 +149,12 @@ pub struct QueueCaps {
     /// Max queued [`Priority::Bulk`] frames before the **oldest** is dropped to
     /// make room.
     pub bulk: usize,
+    /// Max queued frames in each [`ControlClass`] queue (at least 2) before the
+    /// oldest frame of the destination with the most queued is dropped to make
+    /// room (never the frame at the head). Every control frame is regenerable:
+    /// requests recur, acks are re-sent on a duplicate chunk, reply receipts are
+    /// cached.
+    pub control: usize,
 }
 
 impl Default for QueueCaps {
@@ -126,6 +163,7 @@ impl Default for QueueCaps {
             economic: 1024,
             governance: 1024,
             bulk: 256,
+            control: 64,
         }
     }
 }
@@ -153,13 +191,27 @@ pub struct Backpressure {
     pub depth: usize,
 }
 
-/// The outcome of a successful [`enqueue`](PacedSender::enqueue).
+/// [`enqueue_control`](PacedSender::enqueue_control) refused a frame larger than
+/// the budget's `burst_bytes`: the bucket can never hold enough tokens to send it,
+/// so retrying will not help.
+#[derive(thiserror::Error, Debug, PartialEq, Eq)]
+#[error("control frame of {len} bytes exceeds the {burst_bytes}-byte burst; it can never be sent")]
+pub struct FrameTooLarge {
+    /// The refused frame's length.
+    pub len: usize,
+    /// The budget's burst ceiling.
+    pub burst_bytes: u32,
+}
+
+/// The outcome of a successful [`enqueue`](PacedSender::enqueue) or
+/// [`enqueue_control`](PacedSender::enqueue_control).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Enqueued {
     /// The frame was queued and nothing was dropped.
     Accepted,
-    /// The frame was queued after dropping the oldest bulk frame to make room —
-    /// its destination and bytes, so a caller tracking in-flight frames can forget
+    /// The frame was queued after dropping a frame to make room (the oldest of
+    /// its bulk queue, or for the control lane see [`QueueCaps::control`]) — its
+    /// destination and bytes, so a caller tracking in-flight frames can forget
     /// the one that was evicted (else it leaks a phantom "still queued" entry).
     AcceptedDroppedOldest {
         /// The evicted frame's destination.
@@ -176,6 +228,63 @@ struct Frame {
     bytes: Vec<u8>,
 }
 
+#[derive(Default)]
+struct PeerRoundRobin {
+    peers: VecDeque<(Endpoint, VecDeque<Vec<u8>>)>,
+    len: usize,
+}
+
+impl PeerRoundRobin {
+    fn front(&self) -> Option<&[u8]> {
+        self.peers
+            .front()
+            .and_then(|(_, q)| q.front())
+            .map(Vec::as_slice)
+    }
+
+    fn pop_front(&mut self) -> Option<Frame> {
+        let (to, mut q) = self.peers.pop_front()?;
+        let bytes = q.pop_front()?;
+        self.len -= 1;
+        if !q.is_empty() {
+            self.peers.push_back((to.clone(), q));
+        }
+        Some(Frame { to, bytes })
+    }
+
+    fn push(&mut self, to: Endpoint, bytes: Vec<u8>, cap: usize) -> Option<Frame> {
+        let evicted = if self.len >= cap.max(2) {
+            self.evict()
+        } else {
+            None
+        };
+        match self.peers.iter_mut().find(|(ep, _)| *ep == to) {
+            Some((_, q)) => q.push_back(bytes),
+            None => self.peers.push_back((to, VecDeque::from([bytes]))),
+        }
+        self.len += 1;
+        evicted
+    }
+
+    fn evict(&mut self) -> Option<Frame> {
+        // `max_by_key` returns the last of equal maxima: the destination served last.
+        let (i, _) = self
+            .peers
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, (_, q))| q.len())?;
+        let oldest_not_at_head = if i == 0 { 1 } else { 0 };
+        let (to, q) = &mut self.peers[i];
+        let bytes = q.remove(oldest_not_at_head)?;
+        let to = to.clone();
+        if q.is_empty() {
+            self.peers.remove(i);
+        }
+        self.len -= 1;
+        Some(Frame { to, bytes })
+    }
+}
+
 /// A token-bucket, strict-priority pacer over a constrained carrier (module docs).
 ///
 /// Clock-injected: [`enqueue`](Self::enqueue) records nothing about time;
@@ -187,10 +296,13 @@ pub struct PacedSender {
     caps: QueueCaps,
     /// Available tokens, in bytes. A frame of N bytes costs N tokens.
     tokens: f64,
+    credit: f64,
     /// The `now` of the last refill.
     last_refill: i64,
     /// One FIFO per class, indexed by `Priority as usize`.
     queues: [VecDeque<Frame>; 3],
+    control: [PeerRoundRobin; 2],
+    next_control: ControlClass,
     /// Count of bulk frames dropped to make room, for observability.
     dropped_bulk: u64,
 }
@@ -207,10 +319,13 @@ impl PacedSender {
     pub fn with_caps(budget: AirtimeBudget, caps: QueueCaps, now: i64) -> Self {
         PacedSender {
             tokens: budget.burst_bytes as f64,
+            credit: budget.burst_bytes as f64,
             budget,
             caps,
             last_refill: now,
             queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            control: Default::default(),
+            next_control: ControlClass::Transfer,
             dropped_bulk: 0,
         }
     }
@@ -263,17 +378,73 @@ impl PacedSender {
         Ok(outcome)
     }
 
+    /// Queues `bytes` for `to` on the control lane's `class` queue. Overflow
+    /// drops a frame as [`QueueCaps::control`] describes and reports it as
+    /// [`Enqueued::AcceptedDroppedOldest`]; the only refusal is a frame larger
+    /// than `burst_bytes`, as in [`enqueue`](Self::enqueue).
+    pub fn enqueue_control(
+        &mut self,
+        class: ControlClass,
+        to: Endpoint,
+        bytes: Vec<u8>,
+    ) -> Result<Enqueued, FrameTooLarge> {
+        if bytes.len() as u64 > self.budget.burst_bytes as u64 {
+            return Err(FrameTooLarge {
+                len: bytes.len(),
+                burst_bytes: self.budget.burst_bytes,
+            });
+        }
+        let evicted = self.control[class as usize].push(to, bytes, self.caps.control);
+        Ok(match evicted {
+            Some(d) => Enqueued::AcceptedDroppedOldest {
+                to: d.to,
+                bytes: d.bytes,
+            },
+            None => Enqueued::Accepted,
+        })
+    }
+
     /// Refills the bucket to `now` and drains as many queued frames as the tokens
-    /// allow, in strict priority order, handing each to `send`. Returns the number
-    /// of frames sent.
+    /// allow, handing each to `send`. Returns the number of frames sent.
     ///
-    /// Stops at the first frame that does not fit the current tokens **without
-    /// considering lower-priority queues** — head-of-line strict priority. A frame
-    /// costs its byte length in tokens.
+    /// The control head (the head of the class whose turn it is, or of the only
+    /// class with frames) goes first when it fits the tokens and either
+    /// the control credit covers it or every paced queue is empty; if it
+    /// qualifies but the tokens are short, nothing else is sent. A control head
+    /// without credit while paced traffic waits is passed over. The paced queues
+    /// then drain in strict priority, stopping at the first frame that does not
+    /// fit the current tokens **without considering lower-priority queues** —
+    /// head-of-line strict priority. A frame costs its byte length in tokens.
     pub fn pump<F: FnMut(Endpoint, Vec<u8>)>(&mut self, now: i64, mut send: F) -> usize {
         self.refill(now);
         let mut sent = 0;
         loop {
+            let class = match self.control.each_ref().map(|q| q.front().is_some()) {
+                [true, true] => Some(self.next_control),
+                [true, false] => Some(ControlClass::Transfer),
+                [false, true] => Some(ControlClass::Ack),
+                [false, false] => None,
+            };
+            if let Some(class) = class {
+                let q = &mut self.control[class as usize];
+                let len = q.front().map_or(0, <[u8]>::len) as f64;
+                let paced_idle = self.queues.iter().all(VecDeque::is_empty);
+                if self.credit >= len || paced_idle {
+                    if len > self.tokens {
+                        break;
+                    }
+                    self.tokens -= len;
+                    self.credit -= len.min(self.credit);
+                    let frame = q.pop_front().expect("front present");
+                    self.next_control = match class {
+                        ControlClass::Transfer => ControlClass::Ack,
+                        ControlClass::Ack => ControlClass::Transfer,
+                    };
+                    send(frame.to, frame.bytes);
+                    sent += 1;
+                    continue;
+                }
+            }
             // The highest-priority non-empty queue.
             let next = Priority::ORDER
                 .into_iter()
@@ -296,18 +467,38 @@ impl PacedSender {
         sent
     }
 
-    /// Tops the bucket up by the time elapsed since the last refill, capped at
-    /// `burst_bytes`. Time going backwards (a clock adjustment) adds nothing.
     fn refill(&mut self, now: i64) {
         let dt = now.saturating_sub(self.last_refill).max(0) as f64;
         self.last_refill = now;
-        let refilled = self.tokens + dt * self.budget.sustained_bytes_per_sec;
-        self.tokens = refilled.min(self.budget.burst_bytes as f64);
+        let burst = self.budget.burst_bytes as f64;
+        let rate = self.budget.sustained_bytes_per_sec;
+        let before = self.tokens;
+        self.tokens = (self.tokens + dt * rate).min(burst);
+        // Refill lost to the burst cap earns no credit; otherwise sparse pumps
+        // or a high rate bank credit the paced lanes never got to spend.
+        let added = self.tokens - before;
+        self.credit = (self.credit + added * CONTROL_SHARE_PERCENT as f64 / 100.0).min(burst);
     }
 
-    /// Total queued frames across all classes.
+    /// Gives back the airtime charged for a `len`-byte frame the carrier dropped
+    /// before transmitting it: the tokens, and the control credit too when the
+    /// frame rode the control lane. Each stays capped at `burst_bytes`.
+    pub fn refund(&mut self, len: usize, control: bool) {
+        let burst = self.budget.burst_bytes as f64;
+        self.tokens = (self.tokens + len as f64).min(burst);
+        if control {
+            self.credit = (self.credit + len as f64).min(burst);
+        }
+    }
+
+    /// Total queued frames across all classes and the control lane.
     pub fn queued(&self) -> usize {
-        self.queues.iter().map(|q| q.len()).sum()
+        self.queues.iter().map(|q| q.len()).sum::<usize>() + self.queued_control()
+    }
+
+    /// Queued control-lane frames, both classes.
+    pub fn queued_control(&self) -> usize {
+        self.control.iter().map(|q| q.len).sum()
     }
 
     /// Queued frames in one class.
@@ -505,6 +696,7 @@ mod tests {
             economic: 2,
             governance: 2,
             bulk: 2,
+            ..QueueCaps::default()
         };
         let mut s = PacedSender::with_caps(budget, caps, 0);
         // Bulk: third enqueue drops the oldest and reports it.
@@ -545,5 +737,303 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.priority, Priority::Economic);
         assert_eq!(s.queued(), 0);
+    }
+
+    #[test]
+    fn control_lane_is_bounded_to_its_share_under_contention() {
+        let budget = AirtimeBudget {
+            sustained_bytes_per_sec: 10.0,
+            burst_bytes: 100,
+        };
+        let mut s = PacedSender::new(budget, 0);
+        let secs = 10_000;
+        let (mut control, mut paced) = (0usize, 0usize);
+        for now in 1..=secs {
+            while s.queued_control() < 8 {
+                s.enqueue_control(ControlClass::Transfer, ep("p"), vec![b'C'; 10])
+                    .unwrap();
+                s.enqueue_control(ControlClass::Ack, ep("p"), vec![b'A'; 10])
+                    .unwrap();
+            }
+            while s.queued_in(Priority::Economic) < 4 {
+                s.enqueue(Priority::Economic, ep("p"), vec![b'E'; 10])
+                    .unwrap();
+            }
+            s.pump(now, |_, b| match b[0] {
+                b'C' | b'A' => control += b.len(),
+                _ => paced += b.len(),
+            });
+        }
+        let total = (control + paced) as f64;
+        let burst = budget.burst_bytes as f64;
+        let share = CONTROL_SHARE_PERCENT as f64 / 100.0;
+        assert!(
+            control as f64 <= share * total + burst,
+            "control sent {control} of {total} bytes under contention"
+        );
+        assert!(
+            control as f64 >= share * budget.sustained_bytes_per_sec * secs as f64 - burst,
+            "control still gets its share: {control} bytes"
+        );
+        assert!(
+            total <= budget.sustained_bytes_per_sec * secs as f64 + burst,
+            "one bucket bounds both lanes: {total} bytes"
+        );
+    }
+
+    #[test]
+    fn control_share_holds_with_sparse_pumps_and_a_full_bucket() {
+        for (rate, pump_every) in [(2.5, 300), (600.0, 1), (100_000.0, 1)] {
+            let budget = AirtimeBudget {
+                sustained_bytes_per_sec: rate,
+                burst_bytes: 500,
+            };
+            let mut s = PacedSender::new(budget, 0);
+            let (mut control, mut paced) = (0usize, 0usize);
+            let mut now = 0;
+            while now < 100_000 {
+                now += pump_every;
+                while s.queued_control() < 32 {
+                    s.enqueue_control(ControlClass::Transfer, ep("p"), vec![b'C'; 100])
+                        .unwrap();
+                }
+                while s.queued_in(Priority::Governance) < 16 {
+                    s.enqueue(Priority::Governance, ep("p"), vec![b'G'; 100])
+                        .unwrap();
+                }
+                s.pump(now, |_, b| match b[0] {
+                    b'C' => control += b.len(),
+                    _ => paced += b.len(),
+                });
+            }
+            let total = (control + paced) as f64;
+            let share = CONTROL_SHARE_PERCENT as f64 / 100.0;
+            assert!(
+                control as f64 <= share * total + budget.burst_bytes as f64,
+                "at {rate} B/s pumped every {pump_every}s control sent {control} of {total} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn control_lane_borrows_when_paced_queues_are_idle() {
+        let budget = AirtimeBudget {
+            sustained_bytes_per_sec: 10.0,
+            burst_bytes: 100,
+        };
+        let mut s = PacedSender::new(budget, 0);
+        for _ in 0..50 {
+            s.enqueue_control(ControlClass::Transfer, ep("p"), vec![b'C'; 10])
+                .unwrap();
+        }
+        let mut sent = 0usize;
+        for now in 1..=30 {
+            s.pump(now, |_, b| sent += b.len());
+        }
+        assert_eq!(sent, 100 + 29 * 10);
+
+        s.enqueue(Priority::Economic, ep("p"), vec![b'E'; 10])
+            .unwrap();
+        let mut order = Vec::new();
+        s.pump(31, |_, b| order.push(b[0]));
+        assert_eq!(order, vec![b'E']);
+    }
+
+    #[test]
+    fn refund_restores_tokens_capped_at_burst() {
+        let budget = AirtimeBudget {
+            sustained_bytes_per_sec: 0.0,
+            burst_bytes: 100,
+        };
+        let mut s = PacedSender::new(budget, 0);
+        s.enqueue(Priority::Economic, ep("p"), vec![0u8; 60])
+            .unwrap();
+        assert_eq!(s.pump(0, |_, _| {}), 1);
+        s.enqueue(Priority::Economic, ep("p"), vec![0u8; 100])
+            .unwrap();
+        assert_eq!(s.pump(0, |_, _| {}), 0, "40 tokens left, 100 needed");
+        s.refund(60, false);
+        assert_eq!(s.pump(0, |_, _| {}), 1, "the refund paid for it");
+
+        s.refund(1_000, false);
+        s.enqueue(Priority::Economic, ep("p"), vec![0u8; 100])
+            .unwrap();
+        s.enqueue(Priority::Economic, ep("p"), vec![0u8; 100])
+            .unwrap();
+        assert_eq!(s.pump(0, |_, _| {}), 1);
+        s.refund(100, false);
+        assert_eq!(s.pump(0, |_, _| {}), 1);
+
+        s.enqueue_control(ControlClass::Transfer, ep("p"), vec![b'C'; 100])
+            .unwrap();
+        s.refund(100, false);
+        assert_eq!(s.pump(0, |_, _| {}), 1, "paced idle: control borrows");
+        s.refund(100, true);
+        s.enqueue(Priority::Economic, ep("p"), vec![b'E'; 10])
+            .unwrap();
+        s.enqueue_control(ControlClass::Transfer, ep("p"), vec![b'C'; 90])
+            .unwrap();
+        let mut order = Vec::new();
+        s.pump(0, |_, b| order.push(b[0]));
+        assert_eq!(order, vec![b'C', b'E']);
+    }
+
+    #[test]
+    fn control_overflow_drops_the_oldest_behind_the_head_and_oversize_is_refused() {
+        let budget = AirtimeBudget {
+            sustained_bytes_per_sec: 0.0,
+            burst_bytes: 100,
+        };
+        let caps = QueueCaps {
+            control: 2,
+            ..QueueCaps::default()
+        };
+        let mut s = PacedSender::with_caps(budget, caps, 0);
+        for b in [1, 2] {
+            s.enqueue_control(ControlClass::Transfer, ep("p"), vec![b])
+                .unwrap();
+        }
+        assert_eq!(
+            s.enqueue_control(ControlClass::Transfer, ep("p"), vec![3])
+                .unwrap(),
+            Enqueued::AcceptedDroppedOldest {
+                to: ep("p"),
+                bytes: vec![2]
+            }
+        );
+        s.enqueue_control(ControlClass::Ack, ep("p"), vec![4])
+            .unwrap();
+        assert_eq!(s.queued_control(), 3);
+        assert_eq!(s.queued(), 3);
+        assert_eq!(
+            s.enqueue_control(ControlClass::Transfer, ep("p"), vec![0u8; 101])
+                .unwrap_err(),
+            FrameTooLarge {
+                len: 101,
+                burst_bytes: 100
+            }
+        );
+    }
+
+    const LORA: AirtimeBudget = AirtimeBudget {
+        sustained_bytes_per_sec: 2.5,
+        burst_bytes: 500,
+    };
+
+    #[test]
+    fn a_large_control_frame_waiting_for_tokens_is_never_evicted() {
+        let caps = QueueCaps {
+            control: 4,
+            ..QueueCaps::default()
+        };
+        let mut s = PacedSender::with_caps(LORA, caps, 0);
+        s.enqueue_control(ControlClass::Transfer, ep("p"), vec![b'x'; 400])
+            .unwrap();
+        assert_eq!(s.pump(0, |_, _| {}), 1, "spend most of the bucket");
+        s.enqueue_control(ControlClass::Transfer, ep("honest"), vec![b'R'; 277])
+            .unwrap();
+        let mut sent_at = None;
+        for now in 1..=600 {
+            if let Ok(Enqueued::AcceptedDroppedOldest { bytes, .. }) =
+                s.enqueue_control(ControlClass::Transfer, ep("evil"), vec![b'a'; 38])
+            {
+                assert_ne!(bytes[0], b'R', "the waiting head was evicted at {now}s");
+            }
+            s.pump(now, |_, b| {
+                if b[0] == b'R' {
+                    sent_at.get_or_insert(now);
+                }
+            });
+        }
+        assert_eq!(sent_at, Some(71), "sent once 177 more tokens accrued");
+    }
+
+    #[test]
+    fn an_ack_flood_does_not_starve_a_larger_transfer_frame() {
+        for ack_every in [1, 5] {
+            let mut s = PacedSender::new(LORA, 0);
+            let (mut queued, mut sent, mut evicted, mut acks) = (0, 0, 0, 0);
+            for now in 1..=12 * 3_600 + 600 {
+                if now % ack_every == 0 {
+                    s.enqueue_control(ControlClass::Ack, ep("evil"), vec![b'a'; 38])
+                        .unwrap();
+                }
+                if now % 600 == 0 && now <= 12 * 3_600 {
+                    queued += 1;
+                    if let Ok(Enqueued::AcceptedDroppedOldest { .. }) =
+                        s.enqueue_control(ControlClass::Transfer, ep("honest"), vec![b'R'; 277])
+                    {
+                        evicted += 1;
+                    }
+                }
+                s.pump(now, |_, b| match b[0] {
+                    b'R' => sent += 1,
+                    _ => acks += 1,
+                });
+            }
+            assert_eq!(
+                (sent, evicted),
+                (queued, 0),
+                "one 38 B ack every {ack_every}s: {sent} of {queued} 277 B frames left"
+            );
+            assert!(acks > 0, "acks still drain between transfer frames");
+        }
+    }
+
+    fn honest_frames_under(
+        flood: impl Fn(i64) -> Option<(ControlClass, Vec<u8>)>,
+        class: ControlClass,
+        honest_len: usize,
+    ) -> (usize, usize, usize) {
+        let mut s = PacedSender::new(LORA, 0);
+        let (mut queued, mut sent, mut evicted) = (0, 0, 0);
+        for now in 1..=12 * 3_600 + 600 {
+            if let Some((c, bytes)) = flood(now) {
+                if let Ok(Enqueued::AcceptedDroppedOldest { to, .. }) =
+                    s.enqueue_control(c, ep("evil"), bytes)
+                {
+                    evicted += usize::from(to == ep("honest"));
+                }
+            }
+            if now % 600 == 0 && now <= 12 * 3_600 {
+                queued += 1;
+                if let Ok(Enqueued::AcceptedDroppedOldest { to, .. }) =
+                    s.enqueue_control(class, ep("honest"), vec![b'R'; honest_len])
+                {
+                    evicted += usize::from(to == ep("honest"));
+                }
+            }
+            s.pump(now, |to, _| sent += usize::from(to == ep("honest")));
+        }
+        (queued, sent, evicted)
+    }
+
+    #[test]
+    fn one_peers_transfer_flood_does_not_starve_another_peers_frames() {
+        for every in [1, 5] {
+            let flood =
+                |now: i64| (now % every == 0).then(|| (ControlClass::Transfer, vec![b'f'; 150]));
+            let (queued, sent, evicted) = honest_frames_under(flood, ControlClass::Transfer, 277);
+            assert_eq!(
+                (sent, evicted),
+                (queued, 0),
+                "a 150 B transfer frame every {every}s from one peer"
+            );
+        }
+    }
+
+    #[test]
+    fn acks_still_leave_under_a_transfer_flood() {
+        for (every, len) in [(1, 150), (10, 42)] {
+            let flood = move |now: i64| {
+                (now % every == 0).then(|| (ControlClass::Transfer, vec![b'f'; len]))
+            };
+            let (queued, sent, evicted) = honest_frames_under(flood, ControlClass::Ack, 38);
+            assert_eq!(
+                (sent, evicted),
+                (queued, 0),
+                "a {len} B transfer frame every {every}s"
+            );
+        }
     }
 }

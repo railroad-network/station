@@ -1673,16 +1673,41 @@ reorder, and duplication.
   could store `chunk_count × chunk_len ≫ payload_len`), and `chunk_count` is
   additionally capped at `payload_len + 1`, bounding the slot vector. So one
   partial holds ≤ `payload_len` ≤ `max_payload_bytes` (default 4 MiB) bytes.
-  `max_inflight_payloads` (default 64) caps concurrent partials — evicting the
-  oldest both at insert time and on `prune`; `ttl_secs` (default 7 days,
+  `max_inflight_payloads` (default 64) caps concurrent partials. At the cap, a
+  new payload evicts the oldest partial of the source holding the most partials,
+  counting the new one for its sender; a tie between sources evicts the oldest
+  partial among them. Where no source is named, and on `prune`, eviction is
+  oldest-first. `ttl_secs` (default 7 days,
   courier-generous, measured from first sight) prunes stale partials; `MAX_CHUNKS`
   (4096) caps split count; and a bounded `recent_completed` LRU (1024) makes a
-  late duplicate of a delivered payload a no-op. Per-frame work is O(chunk) — a
-  CRC and a slot write. *Residual:* insert-time eviction is oldest-first, so a
-  carrier that floods 64 cheap forged ids can evict honest in-flight partials
-  (which are then the oldest); this is inherent to a dumb carrier that can already
-  drop frames at will — the retransmit driver simply re-requests, and no
-  *admitted* state is affected.
+  late duplicate of a delivered payload a no-op under the default config. The
+  live radio path forgets a completed payload after 1 h (`completed_ttl_secs`),
+  so a duplicate after that is rebuilt and delivered again; ingest is
+  idempotent, and this is how a lost receipt is re-obtained. Per-frame work is
+  O(chunk) — a CRC and a slot write. A flood of forged ids from one source
+  evicts that source's own partials before any other source's that holds
+  fewer: on the live radio path (32 partials), an honest 1200 B
+  bundle completes at 374 s, its quiet-link time, under one forged partial every
+  1, 5, 6 or 10 s from one identity. *Residual:* identities are free while LXMF
+  stamps are off, and per-source eviction does not hold against a sender with
+  many. While an honest sender holds one partial, a flood that uses a new
+  identity for each forged partial evicts oldest-first, because every source
+  then holds one: in simulation, one such partial every 10 s or faster kept the
+  honest bundle from completing for 12 h, and at one every 15 s it completed at
+  374 s. When single-partial identities fill the other slots, an honest sender
+  with two payloads in flight is the busiest source, so its newer payload
+  evicts its own older partial, whatever its age. In simulation, 31 identities
+  each parked one forged partial (31 frames per 6 h lifetime) and an honest
+  peer sent a 1200 B bulk bundle and then a 1200 B governance bundle: the
+  governance bundle completed at 605 s, as with oldest-first eviction, and the
+  bulk bundle at 1177 s instead of 985 s. Sixteen identities that each parked
+  two forged partials gave the same 1177 s. The worst measured was 1369 s, when
+  31 single-partial identities, or 16 identities with two partials each, parked
+  after the honest bulk bundle started. Over 10 to 20 % loss, 6 of 12 seeded
+  runs were slower than oldest-first by 187 to 2478 s, none was faster, and
+  every bundle completed. This is the many-identities residual of the control
+  lane (see the Reticulum residuals below). No *admitted* state is affected,
+  and a dumb carrier can already drop frames at will.
 - *Tampering — the chunk-conflict tripwire.* Two *different* payloads arriving for
   one already-filled `(payload_id, chunk_index)` slot is refused (`ChunkConflict`)
   and the first kept — a carrier cannot overwrite a delivered chunk with different
@@ -4247,20 +4272,32 @@ now runs a second, unaudited runtime and process.
   the station drives `rnsd`, never the reverse, and `rnsd` has no RPC into the
   station.
 - *Residual (what they can do):* a carrier compromise is a **carrier** compromise
-  — drop, delay, reorder, duplicate, or *observe the metadata of* traffic (who is
-  talking to whom, when, and how much), and consume host resources. This is the
-  same residual as a hostile LAN or a malicious courier, and the same mitigation
-  bounds it: availability degrades to a connectivity event, never a correctness
-  one. Owning `rnsd` also means owning its Reticulum identity/destinations, but
+  only when the sidecar runs as a different OS user; as the same user it can reach
+  the station passphrase and the wallet file (see the caveat below). As a
+  different user it can drop, delay, reorder, duplicate, or *observe the metadata
+  of* traffic (who is talking to whom, when, and how much), and consume host
+  resources. This is the same residual as a hostile LAN or a malicious courier,
+  and the same mitigation bounds it: availability degrades to a connectivity
+  event, never a correctness one. Owning `rnsd` also means owning its Reticulum identity/destinations, but
   those are disposable reachability handles bound under — never collapsed into —
   the RRN identity (ADR-0013 "bind, do not collapse"), so re-binding after a
   compromise costs a signed statement, not recovery. A caveat on "cannot pivot
   into the station": the two processes are a crash/memory-containment boundary, not
   a privilege one — run as the same OS user they share a filesystem, so an attacker
   who owns `rnsd` can read/write whatever that user can (the wallet file is
-  passphrase-encrypted at rest, but local metadata is not). The operator mitigation
-  is to run the sidecar under a separate, least-privileged service account; a
-  station that enables the carrier on shared hardware should.
+  passphrase-encrypted at rest, but local metadata is not). `rnsd`, its version
+  probe and the LXMF adapter are spawned with a cleared environment plus a fixed
+  allowlist (`PATH`, `HOME`, `USER`, `LOGNAME`, locale, `TZ`, `TMPDIR`), so they
+  no longer inherit the wallet passphrase in `RRN_PASSPHRASE`. That does not keep
+  the passphrase from a compromised child: it runs as the station's user and can
+  read the station's own environment (`ps -E -ww -p <station pid>` shows
+  `RRN_PASSPHRASE` on macOS; `/proc/<station pid>/environ` should do the same on
+  Linux, not tested). This residual is open. `RRN_PASSPHRASE_FILE` keeps the
+  passphrase out of the environment, but a same-user child can read that file
+  too; only a sidecar under another user closes it, and a follow-up runs the
+  sidecar as a separate OS user. The operator mitigation is to
+  run the sidecar under a separate, least-privileged service account; a station
+  that enables the carrier on shared hardware should.
 
 #### Denial of service — supervisor and announce budget
 
@@ -4309,8 +4346,10 @@ now runs a second, unaudited runtime and process.
   up (the generated Reticulum config carries only a *commented* example plus a
   pointer to the bring-up runbook and its regional compliance table). App-layer
   integrity and confidentiality are unchanged by the carrier being a radio: bundles
-  are signed per-entry and sealed at the app layer (ADR-0002/0008/0020), so RF
-  interception yields only ciphertext + metadata, exactly the sidecar residual above.
+  are signed per-entry at the app layer (ADR-0002/0020), so RF interception yields
+  metadata and the carried records, which are signed but not encrypted at the
+  application layer (bundles and receipts are cleartext); the outer Reticulum link
+  encryption is a bonus layer only.
 - *Residual risk:* **spectrum compliance is the operator's responsibility per
   geography** and cannot be enforced in code — the runbook carries the regional
   table and citations, and ADR-0017 flagged this as the long pole. RF metadata
@@ -4353,8 +4392,9 @@ correctness of identity→destination routing.
   forges a `rrn.net.binding` to redirect a victim's traffic to a destination it
   controls.
 - *Mitigation:* control frames move only *unsigned carriage metadata* — a forged
-  request-missing at worst causes a redundant resend (deduped, and paced as
-  economic overhead). A forged `ack` makes the sender drop its retransmit cache;
+  request-missing at worst causes a redundant resend (deduped, and paced on a
+  control lane capped at 20 % of airtime while other traffic waits, backed off and
+  capped at eight requests per stalled payload). A forged `ack` makes the sender drop its retransmit cache;
   the residual is that a carrier-level forger can **deny delivery** of that one
   payload (a subsequent request goes unanswered) until app-level tracking
   re-bundles it — a connectivity event, not a forgery. Neither control frame can
@@ -4373,6 +4413,10 @@ correctness of identity→destination routing.
   handles — never a window, deadline, or eligibility input — so it stays inside
   ADR-0022's trust model while still surviving a stale binding arriving late by
   courier after a fresh one.)
+- *Mitigation:* the LXMF adapter forwards only messages whose LXMF signature
+  validated, and drops the rest with a line on stderr. So the carrier
+  authenticates the source endpoint that receipts and control frames are
+  correlated by. It is still never an integrity boundary for records.
 
 #### Outbound origination and receipt correlation
 
@@ -4428,6 +4472,87 @@ correctness of identity→destination routing.
   estimate). Radio jamming is an availability residual with no transport-layer
   fix: the mitigation is the lower rung of the degradation ladder — **paper
   fallback** (paper), which no jammer reaches.
+- *Mitigation — forged partials and receipts cannot pin the airtime:* reply
+  receipts and `RRNC` control frames share a **control lane** beside the three
+  paced queues. While paced traffic waits, the lane may take at most 20 % of the
+  airtime (`CONTROL_SHARE_PERCENT`); it borrows idle capacity freely. Within the
+  lane, each destination has its own queue and the destinations take turns, acks
+  alternate with requests and receipts, and a full queue never evicts the frame at
+  its head, so one peer that makes the station send many control frames cannot
+  starve another peer's receipt or ack. A receipt lost to an outage is
+  re-obtained: once the reply's 1 h lifetime ends, a re-sent bundle is rebuilt
+  and answered again. A stalled
+  partial is re-requested with exponential backoff (at most every 30 minutes) and
+  at most eight times; live radio partials expire after 6 h (at most 32 tracked),
+  and at the cap the source holding the most partials loses its oldest, so one
+  identity's forged partials cannot evict a sender that holds fewer.
+  The outbound retransmit cache is capped (256 payloads in total, 16 per peer),
+  and a reply receipt is dropped 1 h after the peer last asked for it, or after
+  eight unanswered pokes. A frame the
+  adapter drops before transmission (an unknown destination identity) is reported
+  back and refunds its airtime.
+- *Residual:* LXMF stamps are off (`enforce_stamps=False`; ADR-0026 §7 is open),
+  so an identified sender still pays nothing per message. `RNS.Transport.request_path`
+  traffic, which the adapter sends for a message from an unrecalled identity, is
+  outside the budget. The adapter bounds it at one request per unknown sender per
+  10 minutes and six a minute across all senders, so forged messages cannot set
+  its rate, but they can spend the shared six. In a simulation of the adapter,
+  forged unknown-source messages at that global rate (0.1 a second), each from
+  a new source, kept an honest new sender's path request from being sent for
+  24 h, across 53 attempts. A sender that announces, as this adapter does every
+  30 s, should let the station learn its path from the announce without the
+  request (inferred, not measured). A follow-up tracks this. An honest payload whose
+  partial hit the request cap resumes only on its sender's next full re-send. A frame to a malformed destination (a
+  binding's destination is not yet format-checked) is dropped by the adapter
+  without a notice, so its airtime is not refunded. Control-lane fairness is per
+  destination, so a sender with many identities gets one turn per identity. When
+  such a flood fills a class, the destination with the most queued frames loses
+  its oldest frame (never the frame next in line to send), and on a tie the
+  destination served last loses. So under a flood of single-frame identities,
+  an honest peer with two or more queued frames loses first. A lost request is
+  re-sent later and does not count toward the eight; a lost receipt is
+  re-obtained by re-sending the bundle once the flood ends. For receipts this is
+  a regression from the earlier pacer (1ae010c): of the 12 cases measured, the
+  honest receipt came later in 8, sooner in 2, and never in either version in
+  the other 2. In simulation, an honest peer sent a 1200 B bundle, re-sent it
+  hourly, and waited for a receipt of the size shown, while a flood sent a
+  one-chunk bundle that earns a reply every N seconds, each from a new identity.
+  Each cell is the second the honest receipt arrived within a 12 h horizon:
+
+  | Receipt | N | Before (1ae010c) | With the control lane |
+  |---|---|---|---|
+  | 200 B | 1 s | never | 7758 |
+  | 200 B | 5 s | 9732 | 1585 |
+  | 200 B | 30 s | 1965 | 14671 |
+  | 200 B | 60 s | 1129 | 1661 |
+  | 700 B | 1 s | never | never |
+  | 700 B | 5 s | 9962 | never |
+  | 700 B | 30 s | 2195 | never |
+  | 700 B | 60 s | 1359 | 13404 |
+  | 1300 B | 1 s | never | never |
+  | 1300 B | 5 s | 10263 | never |
+  | 1300 B | 30 s | 2496 | never |
+  | 1300 B | 60 s | 1660 | never |
+
+  The station side was a `DtnSyncer` with scripted replies, not the station
+  binary. Before the control lane, the same flood's replies rode economic
+  priority ahead of governance pushes, which is RRN-A-036 itself; the lane caps
+  them at 20 % of airtime. Three replacement eviction rules that ignore
+  identity were prototyped, and none restored the earlier receipt times, so a
+  follow-up tracks an identity-aware design. Partial
+  eviction is per source in the same way: a flood that uses a new identity for
+  each forged partial evicts honest partials oldest-first, and one every 10 s or
+  faster kept an honest 1200 B bundle from completing in simulation; and when
+  single-partial identities fill the other slots, an honest sender with two
+  payloads in flight evicts its own older partial, which delayed an honest bulk
+  bundle from 985 s to 1177 s, and to 1369 s at worst, in simulation (see
+  "Carrier framing"). Cache
+  eviction ignores priority: when a
+  cap is full and no reply is cached, the entry with the oldest activity goes,
+  whatever its class, so later bulk pushes can evict an economic push's retransmit
+  cache. The push is re-sent from the durable push table on the next hourly
+  re-scan, so it is delayed, not lost; in one simulated run over a 30 %-loss link
+  it completed at 4187 s instead of 753 s (1 of 5 seeds).
 
 #### Residual — starvation and metadata
 
@@ -5121,7 +5246,8 @@ above; this is the index. Anticipated mitigations from the design overview
 - **Courier suppression / forgery** → per-device outbox chains (gaps are
   visible), station-signed delivery receipts, idempotent ingest (ADR-0020).
 - **Carrier compromise (sidecar, SMS, radio, paper)** → dumb-carrier posture
-  (ADR-0013): no key, no plaintext of consequence, no authority; bounded
+  (ADR-0013): no key (for the sidecar, only when it runs as another OS user),
+  no plaintext of consequence, no authority; bounded
   reassembly; the airtime budget sends money first; a lost carrier is a
   connectivity event.
 - **Governance capture in a crisis** → ADR-0023/0027: supermajority

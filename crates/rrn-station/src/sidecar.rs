@@ -36,6 +36,7 @@
 //! `FrameTransport` impl over the sidecar and announce-budget tuning come with the
 //! Reticulum transport; the RNode/LoRa interface template comes later.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -153,6 +154,8 @@ pub struct SidecarConfig {
     /// Grace between SIGTERM and SIGKILL when stopping the child on shutdown
     /// (default [`SHUTDOWN_GRACE_SECS`]; small in tests).
     pub shutdown_grace: Duration,
+    /// The environment `rnsd` and its version probe start with.
+    pub env: ChildEnv,
 }
 
 impl SidecarConfig {
@@ -184,7 +187,7 @@ pub async fn supervise(
     let checked = tokio::select! {
         r = tokio::time::timeout(
             Duration::from_secs(VERSION_CHECK_TIMEOUT_SECS),
-            check_version(&cfg.rnsd_path),
+            check_version(&cfg),
         ) => r,
         _ = shutdown.changed() => return, // shutdown during startup: nothing to clean up
     };
@@ -327,10 +330,45 @@ pub async fn supervise(
     tracing::info!("Reticulum sidecar supervisor stopped");
 }
 
+const CHILD_ENV_ALLOWLIST: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
+];
+
+/// The environment a sidecar child (`rnsd`, its version probe, the LXMF
+/// adapter) starts with. It is built only through the allowlist filter, so it
+/// can never hold an `RRN_*` variable such as the wallet passphrase.
+#[derive(Clone, Debug)]
+pub struct ChildEnv(Vec<(OsString, OsString)>);
+
+impl ChildEnv {
+    /// The station's own environment, filtered to the allowlist.
+    pub fn inherit() -> Self {
+        Self::from_source(std::env::vars_os())
+    }
+
+    pub(crate) fn from_source(source: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        Self(
+            source
+                .into_iter()
+                .filter(|(name, _)| CHILD_ENV_ALLOWLIST.iter().any(|a| name.as_os_str() == *a))
+                .collect(),
+        )
+    }
+}
+
+/// The only way to start a sidecar child: a command that runs `program` with
+/// `env` and nothing else from the station's environment.
+pub(crate) fn child_command(program: impl AsRef<OsStr>, env: &ChildEnv) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.env_clear()
+        .envs(env.0.iter().map(|(name, value)| (name, value)));
+    cmd
+}
+
 /// Spawns `rnsd --config <dir>` with piped stdout/stderr, killed if the handle
 /// drops.
 fn spawn_rnsd(cfg: &SidecarConfig) -> std::io::Result<Child> {
-    let mut cmd = Command::new(&cfg.rnsd_path);
+    let mut cmd = Command::from(child_command(&cfg.rnsd_path, &cfg.env));
     cmd.arg("--config")
         .arg(&cfg.config_dir)
         .stdin(Stdio::null())
@@ -401,10 +439,10 @@ async fn stop_child(child: &mut Child, grace: Duration) {
 
 /// Runs `rnsd --version` and extracts a dotted version. `rnsd` prints to stdout;
 /// stderr is a fallback for builds that log it there.
-async fn check_version(rnsd_path: &Path) -> std::io::Result<String> {
+async fn check_version(cfg: &SidecarConfig) -> std::io::Result<String> {
     // `kill_on_drop` so that if the caller's timeout fires (or shutdown cancels
     // this future), the probe child is reaped rather than leaked.
-    let out = Command::new(rnsd_path)
+    let out = Command::from(child_command(&cfg.rnsd_path, &cfg.env))
         .arg("--version")
         .kill_on_drop(true)
         .output()
@@ -616,7 +654,7 @@ fn split_host_port(s: &str) -> Option<(&str, &str)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
@@ -788,6 +826,7 @@ mod tests {
             rnode: None,
             // Short grace so the SIGKILL-fallback path is fast to exercise.
             shutdown_grace: Duration::from_millis(500),
+            env: ChildEnv::inherit(),
         }
     }
 
@@ -993,6 +1032,84 @@ mod tests {
             .await
             .expect("supervisor returned despite the hung version probe")
             .unwrap();
+    }
+
+    #[test]
+    fn child_env_keeps_only_the_allowlist() {
+        let source = [
+            ("PATH", "/usr/bin:/bin"),
+            ("RRN_PASSPHRASE", "hunter2"),
+            ("RRN_WALLET_PASSPHRASE", "hunter3"),
+            ("PYTHONPATH", "/tmp/evil"),
+        ]
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let cmd = child_command("rnsd", &ChildEnv::from_source(source));
+        assert_eq!(
+            cmd.get_envs().collect::<Vec<_>>(),
+            vec![(OsStr::new("PATH"), Some(OsStr::new("/usr/bin:/bin")))]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rnsd_child_does_not_inherit_the_wallet_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let rnsd = write_script(
+            dir.path(),
+            "rnsd",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then env > \"$(dirname \"$0\")/probe-env.txt\"; \
+             echo \"rnsd 1.5.2\"; exit 0; fi\n\
+             env > \"$2/env.tmp\" && mv \"$2/env.tmp\" \"$2/env.txt\"\n\
+             while true; do sleep 0.05; done\n",
+        );
+        let cfgdir = dir.path().join("reticulum");
+        let state = state_for();
+        let cfg = SidecarConfig {
+            env: ChildEnv::from_source(test_env_with_passphrase()),
+            ..test_cfg(rnsd, cfgdir.clone())
+        };
+        let (handle, tx) = run_supervisor(cfg, state.clone());
+        let env_file = cfgdir.join("env.txt");
+        let start = Instant::now();
+        while !env_file.exists() && start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("supervisor stopped")
+            .unwrap();
+        for file in [env_file, dir.path().join("probe-env.txt")] {
+            let env = std::fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("{} not written: {e}", file.display()));
+            assert_child_env_is_scrubbed(&env, &file.display().to_string());
+        }
+    }
+
+    /// A source environment holding `PATH` and the wallet passphrase.
+    #[cfg(unix)]
+    pub(crate) fn test_env_with_passphrase() -> Vec<(OsString, OsString)> {
+        vec![
+            ("PATH".into(), std::env::var_os("PATH").expect("PATH set")),
+            ("RRN_PASSPHRASE".into(), "sentinel-passphrase".into()),
+            ("RRN_WALLET_PASSPHRASE".into(), "sentinel-wallet".into()),
+        ]
+    }
+
+    /// Asserts a child's `env` dump came from the injected allowlist alone.
+    /// Cargo sets `CARGO_*` in every test process, so one of those in the dump
+    /// means a spawn did not start from a cleared environment.
+    #[cfg(unix)]
+    pub(crate) fn assert_child_env_is_scrubbed(env: &str, child: &str) {
+        assert!(
+            env.lines().any(|l| l.starts_with("PATH=")),
+            "{child}: PATH missing"
+        );
+        assert!(!env.contains("sentinel"), "{child}: passphrase inherited");
+        assert!(
+            !env.lines().any(|l| l.starts_with("CARGO_")),
+            "{child}: inherited the parent environment"
+        );
     }
 
     #[test]

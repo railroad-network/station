@@ -306,10 +306,48 @@ RRNC control frame (versioned):
 Two flooding guards make this safe on a slow link (both were load-bearing bugs
 the round-trip test surfaced): (a) the sender **dedups** in-flight data chunks and
 outstanding `RequestMissing` frames, so a receiver re-requesting faster than the
-carrier can drain cannot pile duplicate frames into the pacer; (b) the sender
+carrier can drain cannot pile duplicate frames into the pacer (queued acks are
+deduped the same way); (b) the sender
 **pokes** the first chunk of any un-acked payload on a timer, which rescues a
 payload whose only/first chunk was lost — the receiver never saw it, so it cannot
 request it. `Ack` lets the sender free its retransmit cache promptly.
+
+Three bounds keep a forger from turning these frames into an airtime sink:
+
+- **Request backoff and cap.** The receiver re-asks for a partial's missing
+  chunks after `resend_interval_secs` (30 s), doubling the wait after each
+  request that brought no new chunk, up to 30 minutes
+  (`MAX_REQUEST_BACKOFF_SECS`). After eight requests with no progress
+  (`MAX_REQUESTS_PER_PAYLOAD`) it stops asking but keeps tracking the partial, so
+  a duplicate chunk cannot re-arm it; a new chunk resets the count. A request
+  that never went on air does not count: one the control queue dropped is always
+  given back, one the carrier reported dropped at most eight times between
+  progress.
+- **Live-partial lifetime.** A radio receiver keeps at most 32 partials
+  (`LIVE_MAX_INFLIGHT`) for at most 6 h (`LIVE_PARTIAL_TTL_SECS`). Each partial
+  records the endpoint that sent its first chunk. A new payload at the cap
+  evicts the oldest partial of the endpoint holding the most, counting the new
+  one for its sender; a tie between endpoints evicts the oldest partial among
+  them. One endpoint may still fill all 32. Reassembly that names no sender
+  keeps the framing defaults (64 partials, 7 days) and stays oldest-first.
+  Identities cost nothing while LXMF stamps are off (ADR-0026 §7), so a sender
+  with many can still evict honest partials. With a new identity per forged
+  partial every source holds one, and eviction is oldest-first. With
+  single-partial identities in the other slots, an honest sender with two
+  payloads in flight is the busiest source, so its newer payload evicts its own
+  older partial, whatever its age. In simulation this delayed an honest 1200 B
+  bulk bundle from 985 s to 1177 s, and to 1369 s at worst (threat model,
+  "Carrier framing").
+- **Outbound cache caps.** The sender caches at most 256 payloads in total and 16
+  per peer. Over a cap it evicts the oldest control-lane entry first, else the
+  oldest entry overall; an evicted station-originated push is re-sent from its
+  durable row on the next re-scan. Pokes back off like requests. A reply receipt
+  is dropped 1 h after the peer last asked for it (`REPLY_CACHE_TTL_SECS`), or
+  once its eighth unprompted poke (`MAX_REPLY_POKES`) goes unanswered; each
+  request from the peer restarts both counts.
+
+Receipts sent in reply to a bundle ride the control lane (§7.3); the `RRNC` byte
+format is unchanged.
 
 ### 7.3 Airtime pacing
 
@@ -320,6 +358,32 @@ sustained rate (`[lora] raw_bytes_per_sec × duty_cycle_percent`), drained in
 priority among its records, so a station assembles single-class bundles for a
 constrained carrier. Economic traffic is never dropped (backpressure is surfaced)
 and never starved; bulk yields (oldest-dropped, starvable) by design.
+
+A fourth queue, the **control lane**, carries `RequestMissing` and `Ack` frames and
+every receipt sent in reply to an inbound bundle. All four share the one token
+bucket, so the duty-cycle ceiling is unchanged. A control credit meter gains
+`CONTROL_SHARE_PERCENT` (20 %) of the tokens each refill adds to the bucket,
+capped at the burst. The
+control head goes first when the bucket holds enough tokens and either the credit
+covers it or the three paced queues are empty; while paced traffic waits and the
+credit is short, the paced queues drain in strict priority as before. So control
+traffic takes at most 20 % of the airtime (plus one burst) under contention and
+borrows idle capacity freely. The lane holds two classes of up to 64 frames
+each, `RequestMissing` frames and reply-receipt chunks in one and `Ack` frames
+in the other, and they take turns, one frame each. Within a class each
+destination has its own queue and the destinations are served in turn, so a
+peer that makes the station send many control frames delays another peer by one
+frame per turn. A full class drops the oldest frame of the destination with the
+most queued, never the frame at the head, which may be waiting for tokens; on a
+tie, the destination served last loses. Every
+control frame is regenerable. A receipt is re-obtainable by re-presenting the
+bundle (ADR-0020 §3): the live carrier forgets a completed payload when its
+reply's 1 h lifetime ends, so a re-sent bundle is rebuilt and the station
+re-issues its stored receipt, with the original `received_at`. A delayed receipt costs latency, never money. Station-originated pushes keep their record-class priority.
+
+When the carrier drops a frame before transmission (the LXMF adapter cannot
+recall the destination identity), it reports the frame back and the station
+refunds its airtime and clears its in-flight key, so the retry is not suppressed.
 
 ### 7.4 Transport binding — `rrn.net.binding`
 
