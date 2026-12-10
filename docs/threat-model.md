@@ -1299,9 +1299,26 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   `wallet_e2e::returning_a_history_unknown_certificate_declares_the_cap`).
 - *Residual risk:* a return without a declaration on an existing log now holds
   the remaining cap until the boundary on replay, so a member who returned one
-  before ADR-0040 has less headroom for up to the validity plus grace. A
-  cert-backed proposal signed to expire after `spend_admissible_until` can no
-  longer be confirmed after that boundary; no wallet signs one.
+  before ADR-0040 has less headroom for up to the validity plus grace. If that
+  member spent the headroom the legacy return freed, the replayed position sits
+  past the floor and further spends against the certificate still admit up to
+  its cap: the floor invariant does not hold for such a log. ADR-0040 makes it
+  an upgrade precondition that no pre-upgrade return is still inside its
+  certificate's `spend_admissible_until`, or that the community starts on a
+  fresh log. A cert-backed proposal signed to expire after
+  `spend_admissible_until` can no longer be confirmed after that boundary; no
+  wallet signs one.
+- *Residual:* two copies of one wallet home that the wallet has not detected as
+  copies can convict their member under `cert-return`: one returns the
+  certificate declaring its own spends, the other then spends against it. One
+  wallet never does this, since it refuses to spend against a certificate it
+  returned and records each spend and the return in the transaction that
+  appends them to the outbox (ADR-0040 §7).
+- *Residual:* the payer can withhold the spend. `rrn wallet confirm --from`
+  appends only the receiver's confirmation; the payer's signed proposal reaches
+  the station only through the payer's own outbox, so a payer who never
+  delivers it leaves the confirmation pending, with no transaction and no
+  equivocation record. This is outside the three levers ADR-0040 closes.
 - *Threat: replenishment understating exposure.* If a cancelled cert-backed spend
   gave its allowance back, a spender could show an offline receiver a spend history
   that understates how much of the cap is truly committed elsewhere.
@@ -1414,7 +1431,7 @@ The record kinds are `rrn.credit.equivocation` and
   that *produces* an `EquivocationVerdictRecord` is the next
   subsection. **Compensating the stranded receiver** of a refused cert-backed
   spend remains out of scope (a governance question; ADR-0021 residual) — the
-  receiver can *see* the proof (`equivocation_for_cert`), but making them whole is
+  receiver can *see* the proof (`equivocations_for_cert`), but making them whole is
   future work.
 
 #### Equivocation jury (ADR-0025)
@@ -3705,8 +3722,11 @@ carried through the DTN/cert signers.
   than the certificate's** (`ProposalExpiresBeforeCertificate`, the ADR-0021 §4
   wallet rule), proposal and certificate validity at `now`, and —
   over the presented history — the cap, mirroring the station's `submit_proposal` /
-  `check_cert_backed` receiver-facing rules. A receiver's `Ok` therefore excludes
-  every station refusal the receiver could compute offline except hidden history
+  `check_cert_backed` receiver-facing rules, including the per-certificate spend
+  count (`SpendLimitReached` once the presented history holds
+  `MAX_CERT_BACKED_SPENDS` spends). A receiver's `Ok` therefore excludes every
+  station refusal computable from the history the receiver holds; hidden
+  history, including spends hidden to fill the count, stays the residual
   (below); since ADR-0040 the spender's own levers (a return, a burned nonce, a
   short expiry) no longer void a spend the receiver accepted. The verdict is a typed enum,
   not a bool, so a UI states *why*. Locked by `cross_platform_dtn_certs.json`,
@@ -3714,7 +3734,7 @@ carried through the DTN/cert signers.
   risk:* the fixtures cover the enumerated scenarios, not the whole input space;
   the in-crate matrix tests (good / at-cap boundary / duplicated-history dedup /
   overspend / hidden-history / cert-expired / proposal-expired / future-dated /
-  expires-before-certificate / non-debit /
+  expires-before-certificate / spend-limit / non-debit /
   wrong-receiver / bad-proposal-signature / forged station sig / member-mismatch /
   malformed cert or proposal / tampered-history / not-referenced) widen it.
 - **The clock is testimony, and the receiver's is the best available (ADR-0022).**

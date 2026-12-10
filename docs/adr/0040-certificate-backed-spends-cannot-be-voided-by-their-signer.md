@@ -62,6 +62,10 @@ and the proposal's own expiry no longer apply to such a spend.**
    - Spends against a returned certificate are admitted without a floor check
      while cumulative consumption stays at or below `d`, under every other
      ADR-0021 §4 check.
+   - A certificate counts toward the issuance limit (`cert_max_outstanding`,
+     ADR-0021 §1) while it reserves headroom, returned or not, because a spend
+     against it can still be admitted. A certificate spent to its limit, or
+     released by its declaration, stops counting.
 2. **A return without `spent_centi` holds the whole cap.** It declares `d = cap`.
    Nothing releases early: the remaining cap stays reserved until
    `spend_admissible_until`, and later spends still admit up to the cap. A
@@ -106,7 +110,11 @@ and the proposal's own expiry no longer apply to such a spend.**
 7. **The wallet declares honestly.** `rrn wallet cert return` fills
    `spent_centi` from the spends it signed against the certificate. When the
    wallet does not know that history (the certificate was imported, or held
-   across a restore or a move), it declares the cap, never a stale total.
+   across a restore or a move), it declares the cap, never a stale total. Each
+   spend joins the history in the transaction that appends it to the outbox,
+   and the return marks the certificate returned in the transaction that
+   appends the return. The wallet then refuses to sign another spend against
+   it.
 
 ## Consequences
 
@@ -114,18 +122,41 @@ and the proposal's own expiry no longer apply to such a spend.**
   member signed: the spend is admitted if it fits the declaration and convicts
   the member if it does not. A burned nonce does not affect a cert-backed spend.
   A short `expires_at` does not shorten the certificate's window.
-- **No false positive.** A spend the member signed before the return is inside
-  any honest declaration. An honest wallet that cannot know its history declares
-  the cap, which cannot produce a `cert-return` record. A member convicted on
-  this basis signed a declaration that their own signed spends contradict.
-- **The floor holds.** Release plus residual equals the old reservation, and a
-  spend admitted against a returned certificate draws on the residual. The
-  ADR-0021 §6 invariant is unchanged.
+- **No false positive from one honest wallet.** A spend the member signed
+  before the return is inside any honest declaration, and the wallet refuses
+  to spend against a certificate it returned. An honest wallet that cannot know
+  its history declares the cap, which cannot produce a `cert-return` record. A
+  member convicted on this basis signed a declaration that their own signed
+  spends contradict.
+- *Residual:* two copies of one wallet home that the wallet has not detected
+  as copies (ADR-0028 §7 and its 2026-12-08 and 2026-12-09 Clarifications) can
+  still convict their member. One copy returns the certificate, declaring only
+  its own spends, and the other copy then spends against it. Both records are
+  genuinely signed by the member. The remedy is a jury `Overturn` (ADR-0025
+  §5), which needs equivocation ballots that no surface carries yet.
+- **The floor holds for a log written under this rule.** Release plus residual
+  equals the old reservation, and a spend admitted against a returned
+  certificate draws on the residual. The ADR-0021 §6 invariant is unchanged.
 - **A return without `spent_centi` no longer frees headroom early.** This
   applies to existing logs on replay: a member who returned a certificate
   before this rule sees its remaining cap held until the admissibility
-  boundary. A writer and a replica on different sides of the change disagree
-  about that member's committed position until both are upgraded.
+  boundary.
+- **Upgrade precondition: no legacy return still inside its window.** On a log
+  written before this rule, a return without `spent_centi` released the cap at
+  once, and the member may have spent the freed headroom. Replayed under this
+  rule, that return holds the whole cap again, so the member's committed
+  position can sit past the floor, and the upgraded engine still admits further
+  spends against that certificate up to its cap. Before upgrading, wait until
+  every certificate with a pre-upgrade return has passed
+  `spend_admissible_until` (its validity plus the delivery grace and skew), or
+  start the community on a fresh log. No community runs with real value before
+  the pilot, which starts on this version.
+- **Version skew.** A writer and a replica on different sides of the change
+  disagree until both are upgraded. An older reader treats every return as
+  releasing the remainder at once, declared or not, so it disagrees about that
+  member's committed position. It cannot decode the `cert-return` basis slug
+  and drops the record, so its reputation and issuance-gate views omit the
+  conviction.
 - **`CertificateNotOutstanding` refuses only a second return.** A spend against
   a returned certificate is judged by the declaration. The `cert-returned`
   refusal slug keeps its name and now means a spend past the declared amount.
@@ -133,9 +164,25 @@ and the proposal's own expiry no longer apply to such a spend.**
   the equivocation record, the reputation input, the jury case identity and
   seed, and the issuance gate (ADR-0025 §7). It needs a cross-platform vector.
   No device signs or verifies equivocation records today.
-- **The receiver's `Ok` excludes every station refusal it can compute offline,
-  except hidden history.** Hidden history beyond the cap remains the ADR-0021
-  residual.
+- **The receiver's `Ok` excludes every station refusal computable from the
+  history the receiver holds.** That includes the per-certificate spend limit:
+  a presented history already holding `MAX_CERT_BACKED_SPENDS` spends gets the
+  verdict `SpendLimitReached`. Hidden history stays the ADR-0021 residual,
+  including spends hidden to fill the count, which the station refuses
+  `CertBackedSpendLimit` with no record.
+- **The nonce exemption has two self-inflicted consequences.** A cert-backed
+  spend at a higher nonce that lands first raises the member's next nonce, so
+  their queued ordinary records at lower nonces are refused `BadNonce` and must
+  be re-signed. A cert-backed spend at `u64::MAX` pins the next nonce there,
+  which ends ordering for that member's ordinary records; content-id
+  uniqueness still stops replay. Only the member's own records are affected.
+  The nonce is not bounded, because a bound the receiver cannot check would
+  reopen a lever to void the spend.
+- *Residual:* the payer can withhold the spend itself. `rrn wallet confirm
+  --from` appends only the receiver's confirmation; the payer's signed proposal
+  reaches the station only through the payer's own outbox. If the payer never
+  delivers it, the confirmation stays pending, no transaction is recorded and
+  nothing is equivocation. This lever is outside the three closed here.
 - **A cert-backed proposal whose `expires_at` lies past the certificate's
   admissibility boundary can no longer be confirmed after that boundary.** No
   wallet signs one: `rrn wallet pay` sets `expires_at` to the certificate's

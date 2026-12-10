@@ -194,5 +194,7 @@ it is refused and recorded as equivocation under a new `cert-return` basis
 (§5). A certificate-backed spend that passes the certificate checks is exempt
 from the per-sender nonce ordering, and its proposal and confirmation are judged
 by `spend_admissible_until` instead of the proposal's own `expires_at` (§4).
+A certificate counts toward the §1 issuance limit while it reserves headroom,
+returned or not.
 The receiver's offline check also refuses a spend dated past its clock plus
 skew and one that expires before its certificate (§3).
