@@ -11063,31 +11063,38 @@ mod tests {
         enroll(&core, &bob);
         let cert = issue_cert_for(&core, &alice, 500, 1000); // alice nonce 0
 
+        let max = rrn_ledger::escrow::MAX_CERT_BACKED_SPENDS;
         let mut entries = Vec::new();
         let mut prev = zero();
-        for i in 0..15u64 {
+        for i in 0..max as u64 {
             let sp = cert_backed_proposal(&alice, &bob, 30, cert, i + 1, 900, 901_000);
             let e = outbox_entry(&alice, i, prev, &sp, 900 + i as i64);
             prev = e.payload.entry_hash();
             entries.push(e);
         }
-        // The 16th cert-backed spend is within the remaining cap, but the count cap
+        // The next cert-backed spend is within the remaining cap, but the count cap
         // refuses it so a later overspend can never outrun the evidence bundle.
-        let capped = cert_backed_proposal(&alice, &bob, 30, cert, 16, 900, 901_000);
-        entries.push(outbox_entry(&alice, 15, prev, &capped, 916));
+        let capped = cert_backed_proposal(&alice, &bob, 30, cert, max as u64 + 1, 900, 901_000);
+        entries.push(outbox_entry(
+            &alice,
+            max as u64,
+            prev,
+            &capped,
+            901 + max as i64,
+        ));
 
         let receipt = submit_bundle(&mut core, &entries, 1000);
-        for outcome in &receipt.payload.outcomes[..15] {
+        for outcome in &receipt.payload.outcomes[..max] {
             assert!(matches!(outcome.disposition, Disposition::Admitted { .. }));
         }
         assert!(
             matches!(
-                receipt.payload.outcomes[15].disposition,
+                receipt.payload.outcomes[max].disposition,
                 Disposition::Refused {
                     reason: RefusalReason::Rejected
                 }
             ),
-            "the 16th cert-backed spend is refused by the count cap"
+            "the spend past the count cap is refused"
         );
         assert_eq!(
             equivocations(&core).len(),
@@ -11200,6 +11207,24 @@ mod tests {
         assert!(recs[0].payload.verify_evidence(Some(500)));
     }
 
+    fn seed_attestation_baseline(core: &Core, voucher: &Keypair, now: i64) {
+        let week = 7 * 86_400;
+        for w in 0..3 {
+            let subject = Keypair::generate();
+            enroll(core, &subject);
+            let at = now - (2 - w) * week;
+            let vouch = rrn_identity::vouch::create_vouch_at(
+                voucher,
+                &Address::from_public_key(subject.public_key()),
+                "c",
+                "known in person",
+                0,
+                at,
+            );
+            AppendLog::new(&core.db).append(vouch, at).unwrap();
+        }
+    }
+
     fn cert_return(
         member: &Keypair,
         cert: rrn_ledger::escrow::CertId,
@@ -11234,20 +11259,7 @@ mod tests {
         enroll(&core, &bob);
         let alice_addr = Address::from_public_key(alice.public_key());
 
-        for w in 0..3 {
-            let subject = Keypair::generate();
-            enroll(&core, &subject);
-            let at = now - (2 - w) * week;
-            let vouch = rrn_identity::vouch::create_vouch_at(
-                &alice,
-                &Address::from_public_key(subject.public_key()),
-                "c",
-                "known in person",
-                0,
-                at,
-            );
-            AppendLog::new(&core.db).append(vouch, at).unwrap();
-        }
+        seed_attestation_baseline(&core, &alice, now);
         let score = |core: &Core| {
             rrn_reputation::context::ScoringContext::unbounded(&core.db, &core.station_pubkey())
                 .unwrap()

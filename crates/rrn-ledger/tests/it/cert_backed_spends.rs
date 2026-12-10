@@ -703,7 +703,22 @@ fn a_burned_nonce_does_not_void_a_cert_backed_spend() {
     engine
         .submit_proposal(SignedProposal::sign(request, &s.alice), s.now)
         .unwrap();
-    let plain = TransactionProposal::new(addr(&s.alice), addr(&s.bob), 1_500, None, 2, s.now, far);
+    let cap = snapshot(&s.db, &s.station)
+        .certificate(&s.cert)
+        .unwrap()
+        .certificate
+        .payload
+        .cap_centi;
+    let to_the_floor = -s.cfg.debt_floor_centi - cap;
+    let plain = TransactionProposal::new(
+        addr(&s.alice),
+        addr(&s.bob),
+        to_the_floor,
+        None,
+        2,
+        s.now,
+        far,
+    );
     engine
         .submit_proposal(SignedProposal::sign(plain, &s.alice), s.now)
         .unwrap();
