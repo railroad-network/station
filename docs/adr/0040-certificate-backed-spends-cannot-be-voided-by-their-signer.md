@@ -141,15 +141,22 @@ and the proposal's own expiry no longer apply to such a spend.**
   applies to existing logs on replay: a member who returned a certificate
   before this rule sees its remaining cap held until the admissibility
   boundary.
-- **Upgrade precondition: no legacy return still inside its window.** On a log
-  written before this rule, a return without `spent_centi` released the cap at
-  once, and the member may have spent the freed headroom. Replayed under this
-  rule, that return holds the whole cap again, so the member's committed
+- **Upgrade precondition: no pre-upgrade return or unconfirmed cert-backed
+  spend still inside its certificate's window.** On a log written before this
+  rule, the older engine freed headroom in two ways this rule takes back. A
+  return without `spent_centi` released the cap at once. A cert-backed spend
+  still `Proposed` past its own `expires_at` plus skew stopped counting and could
+  never be confirmed; `rrn wallet pay` signs `expires_at` at the certificate's
+  expiry, so an honest unconfirmed spend reaches this state inside the delivery
+  grace. Either way the member may have spent the freed headroom. Replayed under
+  this rule, the return holds the whole cap again and the spend counts again
+  and becomes confirmable until the boundary, so the member's committed
   position can sit past the floor, and the upgraded engine still admits further
   spends against that certificate up to its cap. Before upgrading, wait until
-  every certificate with a pre-upgrade return has passed
-  `spend_admissible_until` (its validity plus the delivery grace and skew), or
-  start the community on a fresh log. No community runs with real value before
+  every certificate with a pre-upgrade return or a still-unconfirmed
+  pre-upgrade cert-backed spend has passed `spend_admissible_until` (its
+  validity plus the delivery grace and skew), or start the community on a
+  fresh log. No community runs with real value before
   the pilot, which starts on this version.
 - **Version skew.** A writer and a replica on different sides of the change
   disagree until both are upgraded. An older reader treats every return as
@@ -184,9 +191,11 @@ and the proposal's own expiry no longer apply to such a spend.**
   delivers it, the confirmation stays pending, no transaction is recorded and
   nothing is equivocation. This lever is outside the three closed here.
 - **A cert-backed proposal whose `expires_at` lies past the certificate's
-  admissibility boundary can no longer be confirmed after that boundary.** No
-  wallet signs one: `rrn wallet pay` sets `expires_at` to the certificate's
-  expiry or the requested time-to-live, and the boundary adds a 14-day grace.
+  admissibility boundary can no longer be confirmed after that boundary.**
+  `rrn wallet pay` does not sign one by default: it sets `expires_at` to the
+  certificate's expiry or the requested time-to-live, and the boundary adds the
+  delivery grace. A `--expires-in` longer than the certificate's validity plus
+  that grace does sign one.
 
 ## Alternatives Considered
 

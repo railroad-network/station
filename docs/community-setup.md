@@ -424,12 +424,14 @@ you pay — needs `--accept-debit`. It signs only a proposal it has checked: by 
 against the station's copy when online, or straight from the payer's carried
 voucher or exported bundle with `--from <file>` when not.
 That is not a revocation: a copy already carried can still be admitted.
-Before upgrading a station whose log already holds a certificate return, check
-that every returned certificate has passed its expiry plus the 14-day delivery
-grace (`[credit] cert_delivery_grace_seconds`), or start on a fresh log. A
-return made by an older version released the certificate at once, and the
-upgraded station holds it again, which can leave that member past the debt
-floor (ADR-0040). When you upgrade the station, have laptop members upgrade `rrn wallet` too: a station can
+Before upgrading a station whose log already holds a certificate return or an
+unconfirmed certificate-backed payment, check that each such certificate has
+passed its expiry plus the delivery grace (`[credit]
+cert_delivery_grace_seconds`, 14 days by default) and the clock-skew
+tolerance, or start on a fresh log. An older version released a returned
+certificate at once and stopped counting an unconfirmed payment past its own
+expiry; the upgraded station holds both again, which can leave that member past
+the debt floor (ADR-0040). When you upgrade the station, have laptop members upgrade `rrn wallet` too: a station can
 answer with a refusal reason an older wallet does not know (such as `tx-closed`),
 and an older wallet then rejects the whole receipt until it is upgraded.
 Upgrade the station before the wallets: a restored or moved wallet re-anchors

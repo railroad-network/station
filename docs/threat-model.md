@@ -1302,12 +1302,16 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   before ADR-0040 has less headroom for up to the validity plus grace. If that
   member spent the headroom the legacy return freed, the replayed position sits
   past the floor and further spends against the certificate still admit up to
-  its cap: the floor invariant does not hold for such a log. ADR-0040 makes it
-  an upgrade precondition that no pre-upgrade return is still inside its
-  certificate's `spend_admissible_until`, or that the community starts on a
-  fresh log. A cert-backed proposal signed to expire after
-  `spend_admissible_until` can no longer be confirmed after that boundary; no
-  wallet signs one.
+  its cap: the floor invariant does not hold for such a log. The same holds for
+  a cert-backed spend still unconfirmed past its own `expires_at` on a
+  pre-ADR-0040 log: the older engine stopped counting it, and on replay it counts
+  again and is confirmable until the boundary. ADR-0040 makes it an upgrade
+  precondition that no certificate with a pre-upgrade return or a
+  still-unconfirmed pre-upgrade cert-backed spend is inside its
+  `spend_admissible_until`, or that the community starts on a fresh log. A
+  cert-backed proposal signed to expire after `spend_admissible_until` can no
+  longer be confirmed after that boundary; `rrn wallet pay` signs one only when
+  `--expires-in` exceeds the certificate's validity plus the delivery grace.
 - *Residual:* two copies of one wallet home that the wallet has not detected as
   copies can convict their member under `cert-return`: one returns the
   certificate declaring its own spends, the other then spends against it. One
