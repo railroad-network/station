@@ -2671,6 +2671,39 @@ async fn backup_refuses_a_non_empty_target_or_one_inside_the_home() {
     assert!(ok, "an existing empty folder is accepted: {stderr}");
 }
 
+/// Time Machine reports every temp dir excluded by path, so this one lives
+/// under `$HOME`, where only the guard's own attribute can exclude it.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn time_machine_reports_an_existing_guard_dir_excluded_after_a_command() {
+    let tmutil = Path::new("/usr/bin/tmutil");
+    if !tmutil.exists() {
+        return;
+    }
+    let isexcluded = |dir: &Path| {
+        let out = Command::new(tmutil)
+            .arg("isexcluded")
+            .arg(dir)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let dir = tempfile::Builder::new()
+        .prefix(".rrn-wallet-e2e")
+        .tempdir_in(std::env::home_dir().unwrap())
+        .unwrap();
+    let station = Address::from_public_key(Keypair::generate().public_key()).to_string();
+    let (home, _) = init_wallet(dir.path(), "w", &station).await;
+    let guard = guard_dir(&home);
+    std::fs::create_dir(&guard).unwrap();
+    let stdout = isexcluded(&guard);
+    assert!(stdout.contains("[Included]"), "tmutil isexcluded: {stdout}");
+
+    wjson(&home, &["status"]).await;
+    let stdout = isexcluded(&guard);
+    assert!(stdout.contains("[Excluded]"), "tmutil isexcluded: {stdout}");
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recreated_home_that_reuses_the_inode_is_caught() {

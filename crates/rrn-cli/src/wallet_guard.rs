@@ -679,20 +679,9 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         {
-            assert!(
-                excluded_from_time_machine(&dir),
-                "the existing dir carries the exclusion attribute"
-            );
-            let tmutil = Path::new("/usr/bin/tmutil");
-            if tmutil.exists() {
-                let out = std::process::Command::new(tmutil)
-                    .arg("isexcluded")
-                    .arg(&dir)
-                    .output()
-                    .unwrap();
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                assert!(stdout.contains("[Excluded]"), "tmutil isexcluded: {stdout}");
-            }
+            let mut value = [0u8; 64];
+            let len = rustix::fs::getxattr(&dir, TIME_MACHINE_EXCLUSION, &mut value).unwrap();
+            assert_eq!(&value[..len], TIME_MACHINE_EXCLUSION_VALUE);
         }
     }
 
