@@ -392,9 +392,10 @@ impl Guard {
     }
 
     /// Runs `append`, handing it a hook that records `next` as the head before
-    /// the append commits. If `append` fails after the hook wrote, the guard
+    /// the append commits. If `append` fails after the hook ran, the guard
     /// goes back to `before`, so a rolled-back append leaves no guarded
-    /// position the home never signed.
+    /// position the home never signed. The guard is read rather than trusting
+    /// the hook's result: a write can fail after its rename has landed.
     pub(crate) fn advance_during<E>(
         &self,
         before: Option<ChainHead>,
@@ -404,17 +405,16 @@ impl Guard {
     where
         E: std::error::Error + Send + Sync + 'static,
     {
-        let wrote = Cell::new(false);
+        let started = Cell::new(false);
         let hook = || {
-            self.write(Some(next))?;
-            wrote.set(true);
-            Ok(())
+            started.set(true);
+            self.write(Some(next))
         };
         let Err(e) = append(&hook) else {
             return Ok(());
         };
         let e = anyhow::Error::new(e);
-        if wrote.get() {
+        if started.get() && !matches!(self.read(), Ok(Recorded::Head(h)) if h == before) {
             if let Err(restore) = self.write(before) {
                 return Err(e.context(format!(
                     "restoring the wallet guard also failed ({restore}), so run `rrn wallet \
@@ -701,16 +701,40 @@ mod tests {
         assert_eq!(format!("{err:#}"), "commit failed");
         assert_eq!(guard.read().unwrap(), Recorded::Head(before));
 
-        std::fs::remove_file(&guard.path).unwrap();
-        std::fs::create_dir(&guard.path).unwrap();
+        let tmp_path = guard.path.with_extension("guard.tmp");
+        std::fs::create_dir(&tmp_path).unwrap();
         let err = guard
             .advance_during(before, next, |hook| hook())
             .unwrap_err();
         assert!(
             !format!("{err:#}").contains("restoring"),
-            "the hook never wrote, so nothing was restored: {err:#}"
+            "the hook failed before touching the guard, so nothing was restored: {err:#}"
         );
-        std::fs::remove_dir(&guard.path).unwrap();
+        assert_eq!(guard.read().unwrap(), Recorded::Head(before));
+        std::fs::remove_dir(&tmp_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set_mode = |mode| {
+                std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            // Writable and searchable but not readable: the rename lands and
+            // the dir flush after it fails.
+            set_mode(0o300);
+            let result = guard.advance_during(before, next, |hook| {
+                hook()?;
+                Err(io::Error::other("commit failed"))
+            });
+            let after = guard.read();
+            set_mode(0o700);
+            result.unwrap_err();
+            assert_eq!(
+                after.unwrap(),
+                Recorded::Head(before),
+                "a guard write that failed after its rename is put back"
+            );
+        }
 
         let err = guard
             .advance_during(before, next, |hook| {
