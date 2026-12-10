@@ -17,7 +17,7 @@ use rrn_identity::address::Address;
 use rrn_ledger::credit::CreditConfig;
 use rrn_ledger::settlement::SettlementConfig;
 use rrn_ledger::state::{LedgerSnapshot, TransactionState};
-use rrn_ledger::transaction::{ListingRef, TransactionId};
+use rrn_ledger::transaction::{ListingRef, TransactionId, TransactionProposal};
 use rrn_marketplace::lifecycle::listing_records;
 use rrn_marketplace::listing::ListingId;
 use rrn_storage::log::AppendLog;
@@ -42,7 +42,12 @@ pub fn member_transactions(
 ) -> Vec<TransactionRow> {
     let mut rows: Vec<(TransactionId, TransactionRow)> = snapshot
         .iter()
-        .filter_map(|(id, state)| row_for(state, member).map(|row| (*id, row)))
+        .filter_map(|(id, state)| {
+            row_for(state, member, |p| {
+                Some(snapshot.confirmable_until(p, credit))
+            })
+            .map(|row| (*id, row))
+        })
         .collect();
     // Newest first; ties broken by id so the order is stable (the mobile groups
     // History by day and relies on a deterministic order).
@@ -73,11 +78,6 @@ pub fn member_transactions(
         {
             row.settle_by = Some(admitted_at + settlement.window_for(row.oracle_tier) as i64);
         }
-        if let Some(TransactionState::Proposed { proposal }) = snapshot.get(id) {
-            if proposal.payload.cert_id.is_some() {
-                row.expires_at = Some(snapshot.confirmable_until(&proposal.payload, credit));
-            }
-        }
     }
     rows.into_iter().map(|(_, row)| row).collect()
 }
@@ -102,7 +102,11 @@ pub(crate) fn listing_title(
 /// Maps one correlated state to a row for `member`, or `None` if the member is
 /// not a party to it. Shared with [`crate::events`], which builds the same
 /// member-relative row for a push event.
-pub(crate) fn row_for(state: &TransactionState, member: &Address) -> Option<TransactionRow> {
+pub(crate) fn row_for(
+    state: &TransactionState,
+    member: &Address,
+    cert_spend_confirmable_until: impl FnOnce(&TransactionProposal) -> Option<i64>,
+) -> Option<TransactionRow> {
     let proposal = match state {
         TransactionState::Proposed { proposal }
         | TransactionState::Confirmed { proposal, .. }
@@ -159,9 +163,13 @@ pub(crate) fn row_for(state: &TransactionState, member: &Address) -> Option<Tran
         state: state_str.to_string(),
         oracle_tier: proposal.effective_tier(),
         timestamp: proposal.proposed_at,
-        expires_at: (matches!(state, TransactionState::Proposed { .. })
-            && proposal.cert_id.is_none())
-        .then_some(proposal.expires_at),
+        expires_at: match state {
+            TransactionState::Proposed { .. } if proposal.cert_id.is_some() => {
+                cert_spend_confirmable_until(proposal)
+            }
+            TransactionState::Proposed { .. } => Some(proposal.expires_at),
+            _ => None,
+        },
         confirmed_at,
         // Filled by `member_transactions`, which has the settlement config; a push
         // event (events.rs) leaves it `None` and the phone's refetch supplies it.
@@ -202,7 +210,7 @@ mod tests {
         let sender_addr = Address::from_public_key(sender.public_key());
 
         let state = proposed(&sender, &receiver_addr, 300);
-        let row = row_for(&state, &sender_addr).expect("sender is a party");
+        let row = row_for(&state, &sender_addr, |_| None).expect("sender is a party");
         assert_eq!(row.direction, "out");
         assert_eq!(row.amount_centi, -300);
         assert_eq!(row.counterparty_address, receiver_addr.to_string());
@@ -217,7 +225,7 @@ mod tests {
         let receiver_addr = Address::from_public_key(receiver.public_key());
 
         let state = proposed(&sender, &receiver_addr, 300);
-        let row = row_for(&state, &receiver_addr).expect("receiver is a party");
+        let row = row_for(&state, &receiver_addr, |_| None).expect("receiver is a party");
         assert_eq!(row.direction, "in");
         assert_eq!(row.amount_centi, 300);
         assert_eq!(
@@ -236,7 +244,7 @@ mod tests {
             &Address::from_public_key(receiver.public_key()),
             300,
         );
-        assert!(row_for(&state, &stranger).is_none());
+        assert!(row_for(&state, &stranger, |_| None).is_none());
     }
 
     #[test]
@@ -250,7 +258,7 @@ mod tests {
         let state = TransactionState::Proposed {
             proposal: SignedProposal::sign(proposal, &sender),
         };
-        let row = row_for(&state, &sender_addr).unwrap();
+        let row = row_for(&state, &sender_addr, |_| None).unwrap();
         assert_eq!(row.listing_id, Some("09".repeat(32)));
         // The title is resolved by `member_transactions`, which has the log — not
         // by `row_for`, which does not.
