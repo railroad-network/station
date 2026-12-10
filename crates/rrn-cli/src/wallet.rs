@@ -1820,6 +1820,13 @@ impl Wallet {
                     fmt_commons(c.payload.cap_centi.saturating_sub(spent))
                 );
             }
+            if self.cert_history(&c.payload.cert_id)?.len() >= escrow::MAX_CERT_BACKED_SPENDS {
+                bail!(
+                    "certificate {id} has no spends left: the station admits at most {} \
+                     spends against one certificate. Return it with `rrn wallet cert return {id}`.",
+                    escrow::MAX_CERT_BACKED_SPENDS
+                );
+            }
             proposal = proposal.with_certificate(c.payload.cert_id);
         }
 

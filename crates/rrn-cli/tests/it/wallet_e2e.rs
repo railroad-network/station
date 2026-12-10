@@ -2007,6 +2007,40 @@ async fn paying_against_a_returned_certificate_is_refused() {
     h.shutdown().await;
 }
 
+/// The station admits at most `MAX_CERT_BACKED_SPENDS` spends against one
+/// certificate and refuses the next with no record, so the wallet refuses to
+/// sign it: a receiver handed it would be voided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paying_past_the_certificate_spend_limit_is_refused() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    let issued = wjson(&home, &["cert", "request", "5"]).await;
+    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
+    let max = rrn_ledger::escrow::MAX_CERT_BACKED_SPENDS;
+    for _ in 0..max {
+        wjson(&home, &["pay", &h.station_addr, "0.01", "--cert", &cert_id]).await;
+    }
+
+    let stderr = wfail(
+        &home,
+        Some(PASS),
+        &["pay", &h.station_addr, "0.01", "--cert", &cert_id],
+    )
+    .await;
+    assert!(stderr.contains("has no spends left"), "got: {stderr}");
+    assert!(
+        stderr.contains(&format!("rrn wallet cert return {cert_id}")),
+        "got: {stderr}"
+    );
+    assert_eq!(pending_rows(&home, &member), max);
+    let submitted = wjson(&home, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), max as u64);
+    h.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_spend_that_fails_to_append_leaves_the_certificate_history_unchanged() {
