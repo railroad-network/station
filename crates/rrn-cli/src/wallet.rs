@@ -70,6 +70,9 @@ use rrn_storage::outbox::{AckOutcome, NewOutboxEntry, OutboxRow, OutboxStore};
 use rrn_storage::wallet_meta::WalletMeta;
 use zeroize::Zeroizing;
 
+use crate::wallet_guard::{
+    overlaps, planned_canonical, ChainHead, Guard, GuardDir, KeyLock, Recorded,
+};
 use crate::{ColorMode, Format};
 
 /// The wallet's on-disk metadata schema version.
@@ -113,6 +116,9 @@ enum UnknownReason {
     BehindStation,
     /// A home written before the instance binding existed, already in use.
     Upgraded,
+    /// The home's outbox head is not the one this machine's guard recorded
+    /// for the key.
+    GuardMismatch,
 }
 
 impl UnknownReason {
@@ -124,6 +130,7 @@ impl UnknownReason {
             UnknownReason::StaleTransportNonce => "stale-transport-nonce",
             UnknownReason::BehindStation => "behind-station",
             UnknownReason::Upgraded => "upgraded",
+            UnknownReason::GuardMismatch => "guard-mismatch",
         }
     }
 }
@@ -372,6 +379,16 @@ pub enum WalletCmd {
     },
     /// Your transactions, read live from the station over the channel.
     Transactions,
+    /// Back up this wallet home into a new, empty folder.
+    ///
+    /// The copy is marked restored: a wallet restored from it signs nothing
+    /// until `rrn wallet sync` reaches the writer. To restore, copy the folder
+    /// to the wallet home's path, or pass it with `--home`. No passphrase.
+    Backup {
+        /// The folder to write; it must be empty or not exist yet, and lie
+        /// outside the wallet home.
+        out: PathBuf,
+    },
 }
 
 /// `rrn wallet cert …`.
@@ -437,8 +454,11 @@ pub async fn cmd_wallet(
     // before any passphrase is read (ADR-0028 §3.1).
     guard_home(&home)?;
     let _lock = HomeLock::acquire(&home)?;
-    let wallet = Wallet::open(home)?;
+    let guard_dir = GuardDir::resolve(&home)?;
+    let wallet = Wallet::open(home, &guard_dir)?;
+    let _key_lock = KeyLock::acquire(&guard_dir, wallet.guard.member())?;
     wallet.check_instance()?;
+    wallet.check_guard()?;
 
     match cmd {
         WalletCmd::Init { .. } => unreachable!("handled above"),
@@ -503,6 +523,7 @@ pub async fn cmd_wallet(
         WalletCmd::Abandon { record_hash } => wallet.cmd_abandon(fmt, &record_hash),
         WalletCmd::Show { pending, all } => wallet.cmd_show(fmt, color, pending, all),
         WalletCmd::Transactions => wallet.cmd_transactions(fmt, color).await,
+        WalletCmd::Backup { out } => wallet.cmd_backup(fmt, &out),
     }
 }
 
@@ -962,13 +983,16 @@ fn cmd_recover(
 struct Wallet {
     home: PathBuf,
     db: Database,
+    /// The guard of the member key this home's metadata names.
+    guard: Guard,
 }
 
 impl Wallet {
-    fn open(home: PathBuf) -> Result<Self> {
+    fn open(home: PathBuf, guard_dir: &GuardDir) -> Result<Self> {
         let db = Database::open(&home.join("wallet.db")).context("open wallet.db")?;
         migrations::run(&db).context("apply wallet migrations")?;
-        Ok(Self { home, db })
+        let guard = Guard::new(guard_dir, stored_address(&db)?);
+        Ok(Self { home, db, guard })
     }
 
     fn wallet_path(&self) -> PathBuf {
@@ -993,11 +1017,7 @@ impl Wallet {
 
     /// The wallet's own address (plaintext meta — no unlock).
     fn address(&self) -> Result<Address> {
-        let s = self
-            .meta(K_ADDRESS)?
-            .ok_or_else(|| anyhow!("wallet metadata missing its address"))?;
-        s.parse()
-            .map_err(|_| anyhow!("stored wallet address is not a valid rrn1… address"))
+        stored_address(&self.db)
     }
 
     /// The wallet's own author key bytes (the outbox chain owner).
@@ -1084,6 +1104,37 @@ impl Wallet {
         self.set_meta(K_INSTANCE_BINDING, &instance_binding(&self.home)?)
     }
 
+    /// Drops a signable chain to `unknown` and marks every held certificate's
+    /// history unknown. An `unknown` chain keeps the reason it already has, so
+    /// the first reason found is the one the member sees. Returns whether it
+    /// demoted.
+    fn demote(&self, reason: UnknownReason) -> Result<bool> {
+        if !matches!(self.chain_state()?.as_str(), "fresh" | "anchored") {
+            return Ok(false);
+        }
+        for id in self.held_cert_ids()? {
+            self.set_meta(&Self::cert_history_state_key(&id), "unknown")?;
+        }
+        self.mark_unknown(reason)?;
+        Ok(true)
+    }
+
+    fn never_signed(&self) -> Result<bool> {
+        Ok(self.chain_state()? == Signable::Fresh.as_str()
+            && OutboxStore::new(&self.db)
+                .all_rows(&self.author()?)?
+                .is_empty())
+    }
+
+    fn local_head(&self) -> Result<Option<ChainHead>> {
+        Ok(OutboxStore::new(&self.db)
+            .head(&self.author()?)?
+            .map(|h| ChainHead {
+                position: h.position,
+                entry_hash: h.entry_hash,
+            }))
+    }
+
     /// Demotes a home that was copied, moved or restored from a backup: its
     /// `wallet.db` is no longer the file its instance binding names, so its
     /// chain head may be older than what this key has signed elsewhere. A home
@@ -1092,27 +1143,57 @@ impl Wallet {
     fn check_instance(&self) -> Result<()> {
         let current = instance_binding(&self.home)?;
         match self.meta(K_INSTANCE_BINDING)? {
-            Some(bound) if bound == current => Ok(()),
+            Some(bound) if bound == current => {}
             Some(_) => {
-                self.mark_unknown(UnknownReason::MovedOrRestored)?;
-                eprintln!(
-                    "this wallet home was copied, moved or restored from a backup; run \
-                     `rrn wallet sync` once before signing"
-                );
-                Ok(())
-            }
-            None => {
-                let never_signed = self.chain_state()? == Signable::Fresh.as_str()
-                    && OutboxStore::new(&self.db)
-                        .all_rows(&self.author()?)?
-                        .is_empty();
-                if never_signed {
-                    self.set_meta(K_INSTANCE_BINDING, &current)
-                } else {
-                    self.mark_unknown(UnknownReason::Upgraded)
+                if self.demote(UnknownReason::MovedOrRestored)? {
+                    eprintln!(
+                        "this wallet home was copied, moved or restored from a backup; run \
+                         `rrn wallet sync` once before signing"
+                    );
                 }
             }
+            None if self.never_signed()? => self.set_meta(K_INSTANCE_BINDING, &current)?,
+            None => {
+                self.demote(UnknownReason::Upgraded)?;
+            }
         }
+        Ok(())
+    }
+
+    /// Demotes a home whose outbox head is not the head this machine's guard
+    /// last recorded for the key: it was restored or copied over, or another
+    /// copy of the home has signed since. A never-signed home with no guard
+    /// gets one silently.
+    fn check_guard(&self) -> Result<()> {
+        let local = self.local_head()?;
+        let recorded = self.guard.read().context("read the wallet guard")?;
+        let message = match recorded {
+            Recorded::Head(head) if head == local => return Ok(()),
+            Recorded::Missing if self.never_signed()? => {
+                return self.guard.write(None).context("write the wallet guard");
+            }
+            Recorded::Missing => {
+                "this machine has no record of this wallet's chain (restored, copied from \
+                 another machine, or the guard was cleared); run `rrn wallet sync` once before \
+                 signing"
+            }
+            Recorded::Unreadable | Recorded::Head(_) => {
+                "this wallet home's chain head is not the one this machine last recorded for \
+                 this key (restored over, rolled back, or another copy signed since); run `rrn \
+                 wallet sync` once before signing"
+            }
+        };
+        if self.demote(UnknownReason::GuardMismatch)? {
+            eprintln!("{message}");
+        }
+        Ok(())
+    }
+
+    /// Records the local chain head as this machine's latest for the key.
+    fn write_guard(&self) -> Result<()> {
+        self.guard
+            .write(self.local_head()?)
+            .context("write the wallet guard")
     }
 
     /// Requires a signable chain (fresh or anchored); an `unknown` chain must
@@ -1144,9 +1225,13 @@ impl Wallet {
         // not be able to store rows under one key while they are signed by
         // another (finding: store/entry author must agree).
         let address = Address::from_public_key(keypair.public_key());
+        if &address != self.guard.member() {
+            bail!("the unlocked key is not the member key this wallet home names; nothing signed");
+        }
         let author = address.public_key().to_bytes();
         let mut store = OutboxStore::new(&self.db);
-        let (position, prev_hash) = match store.head(&author)? {
+        let before = self.local_head()?;
+        let (position, prev_hash) = match before {
             Some(h) => (h.position + 1, Hash::from_bytes(h.entry_hash)),
             None => (0, Hash::from_bytes([0u8; 32])),
         };
@@ -1157,19 +1242,28 @@ impl Wallet {
             .record_kind()
             .ok_or_else(|| anyhow!("signed record has no kind discriminator"))?;
         let envelope = to_canonical_bytes(EntryEnvelope::from_signed(&signed_entry));
-        store
-            .append(NewOutboxEntry {
-                author,
-                position,
-                entry_hash: signed_entry.payload.entry_hash().to_bytes(),
-                prev_hash: prev_hash.to_bytes(),
-                record_hash: signed_entry.payload.record_hash().to_bytes(),
-                record_kind: &kind,
-                envelope: &envelope,
-                authored_at: now,
+        let entry_hash = signed_entry.payload.entry_hash().to_bytes();
+        let next = ChainHead {
+            position,
+            entry_hash,
+        };
+        self.guard
+            .advance_during(before, next, |hook| {
+                store.append_with(
+                    NewOutboxEntry {
+                        author,
+                        position,
+                        entry_hash,
+                        prev_hash: prev_hash.to_bytes(),
+                        record_hash: signed_entry.payload.record_hash().to_bytes(),
+                        record_kind: &kind,
+                        envelope: &envelope,
+                        authored_at: now,
+                    },
+                    hook,
+                )
             })
-            .context("append to outbox")?;
-        Ok(())
+            .context("append to outbox")
     }
 
     // --- commands ---------------------------------------------------------
@@ -1212,15 +1306,41 @@ impl Wallet {
         let head = self
             .call(&client, &keypair, "outbox_head", &json!({}))
             .await?;
-        let seen_position = head.get("position").and_then(|v| v.as_u64());
+        let station_position = head.get("position").and_then(|v| v.as_u64());
         let contiguous = head.get("contiguous_position").and_then(|v| v.as_u64());
         let entry_hash_hex = head.get("entry_hash").and_then(|v| v.as_str());
         let from_writer = head.get("station_role").and_then(|v| v.as_str()) == Some("writer");
 
-        let local_head = OutboxStore::new(&self.db).head(&author)?;
-        let seen_hash: Option<[u8; 32]> = entry_hash_hex
+        let station_hash: Option<[u8; 32]> = entry_hash_hex
             .and_then(rrn_station::core::unhex)
             .and_then(|b| <[u8; 32]>::try_from(b).ok());
+        let guard_head = match self.guard.read().context("read the wallet guard")? {
+            Recorded::Head(head) => head,
+            Recorded::Unreadable if start_new_chain => bail!(
+                "this machine's wallet guard {path} cannot be read, so the wallet cannot tell \
+                 whether another copy of this key on this machine signed above this wallet \
+                 home's chain; --start-new-chain could sign below it. Remove {path} only if you \
+                 are sure no copy of this key on this machine signed, then run it again; nothing \
+                 changed",
+                path = self.guard.path().display()
+            ),
+            Recorded::Missing | Recorded::Unreadable => None,
+        };
+        let local = self.local_head()?;
+        let guard_ahead = guard_head.filter(|g| local.is_none_or(|l| g.position > l.position));
+        let witness = witness(local, station_position, guard_head);
+        let (seen_position, seen_hash) = match witness {
+            Witness::Guard(g) => (Some(g.position), Some(g.entry_hash)),
+            Witness::Station | Witness::GuardConflict(_) => (station_position, station_hash),
+        };
+        if let (true, Some(g)) = (start_new_chain, guard_ahead) {
+            bail!(
+                "another copy of this key on this machine signed up to position {}, above this \
+                 wallet home's chain; --start-new-chain would sign below it. Run `rrn wallet \
+                 sync` without it to continue above that position; nothing changed",
+                g.position
+            );
+        }
         let was_unknown = self.chain_state()? == "unknown";
         let behind_another_device = was_unknown
             && self.meta(K_UNKNOWN_REASON)?.as_deref()
@@ -1249,7 +1369,14 @@ impl Wallet {
         let mut blocked: Option<String> = None;
         let mut reanchored_over_other_device_at: Option<u64> = None;
 
-        match (local_head.as_ref(), seen_position) {
+        match (local, seen_position) {
+            _ if let Witness::GuardConflict(pos) = witness => {
+                blocked = Some(format!(
+                    "another copy of this key on this machine signed a different record at \
+                     position {pos}. Signing now would fork; do not sign. Keep the home that \
+                     signed last."
+                ));
+            }
             _ if was_unknown && !from_writer => {
                 blocked = Some(
                     "this answer came from a read replica (or a station too old to say which \
@@ -1397,10 +1524,16 @@ impl Wallet {
         self.set_meta(K_LAST_SYNC_AT, &now().to_string())?;
         if self.chain_state()? != "unknown" {
             self.write_instance_binding()?;
+            self.write_guard()?;
         }
 
-        // Hole-below-head warning (ADR-0028 §7).
-        let hole = match (seen_position, contiguous) {
+        // Hole-below-head warning (ADR-0028 §7), measured from the guard only
+        // when the sync anchored on it.
+        let hole_head = match witness {
+            Witness::Guard(_) if !reanchored => station_position,
+            _ => seen_position,
+        };
+        let hole = match (hole_head, contiguous) {
             (Some(seen), Some(cont)) if cont < seen => Some((cont + 1, seen)),
             (Some(seen), None) => Some((0, seen)),
             _ => None,
@@ -1471,6 +1604,72 @@ impl Wallet {
                     .collect::<Vec<_>>(),
             }),
             || Ok(text),
+        )
+    }
+
+    /// Writes a copy of this home that is already a restored wallet (ADR-0028
+    /// §7): the key file, and a consistent snapshot of `wallet.db` marked
+    /// `unknown` (`restored`) with no instance binding. The lock is never
+    /// copied, and the guard stays where it is.
+    fn cmd_backup(&self, fmt: Format, out: &Path) -> Result<()> {
+        let home = std::fs::canonicalize(&self.home).context("resolve the wallet home")?;
+        let planned = planned_canonical(out)?;
+        if overlaps(&planned, &home)? {
+            bail!("the backup folder must be outside the wallet home");
+        }
+        if let Some(guard_dir) = self.guard.path().parent() {
+            if overlaps(&planned, guard_dir)? {
+                bail!(
+                    "the backup folder must be outside the wallet guard dir {}, which backup \
+                     tools are told to skip",
+                    guard_dir.display()
+                );
+            }
+        }
+        let occupied = match std::fs::read_dir(out) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e).with_context(|| format!("read {}", out.display())),
+        };
+        if occupied {
+            bail!(
+                "{} is not empty; choose a new or empty folder",
+                out.display()
+            );
+        }
+        std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
+        set_dir_private(out);
+
+        let key_file = out.join(MEMBER_WALLET_FILE);
+        std::fs::copy(self.wallet_path(), &key_file).context("copy member.rrnwallet")?;
+        set_file_private(&key_file);
+        let db_path = out.join("wallet.db");
+        rrn_storage::db::snapshot_to(&self.home.join("wallet.db"), &db_path)
+            .context("snapshot wallet.db")?;
+        {
+            let db = Database::open(&db_path).context("open the backup's wallet.db")?;
+            let mut meta = WalletMeta::new(&db);
+            meta.set(K_CHAIN_STATE, "unknown")?;
+            meta.set(K_UNKNOWN_REASON, UnknownReason::Restored.as_str())?;
+            meta.delete(K_INSTANCE_BINDING)?;
+        }
+        set_file_private(&db_path);
+        sync_dir_and_files(out)?;
+
+        crate::emit(
+            fmt,
+            &json!({
+                "backup": out.display().to_string(),
+                "chain_state": "unknown",
+                "unknown_reason": UnknownReason::Restored.as_str(),
+            }),
+            || {
+                Ok(format!(
+                    "wallet backed up to {}; a wallet restored from it signs nothing until `rrn \
+                     wallet sync` reaches the writer",
+                    out.display()
+                ))
+            },
         )
     }
 
@@ -2785,6 +2984,51 @@ fn check_new_passphrase(p: &str) -> Result<()> {
     Ok(())
 }
 
+fn stored_address(db: &Database) -> Result<Address> {
+    WalletMeta::new(db)
+        .get(K_ADDRESS)?
+        .ok_or_else(|| anyhow!("wallet metadata missing its address"))?
+        .parse()
+        .map_err(|_| anyhow!("stored wallet address is not a valid rrn1… address"))
+}
+
+/// The head a `sync` reconciles the local chain against.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Witness {
+    /// The station's answer.
+    Station,
+    /// A copy of the home on this machine signed past both the local head and
+    /// the station's head: a re-anchor must not go below it.
+    Guard(ChainHead),
+    /// A copy on this machine signed a different entry at the local head's
+    /// position.
+    GuardConflict(u64),
+}
+
+/// Chooses the seen head from the local head, the station's highest-seen
+/// position and the guard. The station governs whenever it has seen at least
+/// as far as the guard; a guard below the local head is ignored.
+fn witness(local: Option<ChainHead>, station: Option<u64>, guard: Option<ChainHead>) -> Witness {
+    let station_reaches = |position: u64| station.is_some_and(|s| s >= position);
+    match (local, guard) {
+        (_, None) => Witness::Station,
+        (None, Some(g)) if station_reaches(g.position) => Witness::Station,
+        (None, Some(g)) => Witness::Guard(g),
+        (Some(l), Some(g)) if g.position > l.position && station_reaches(g.position) => {
+            Witness::Station
+        }
+        (Some(l), Some(g)) if g.position > l.position => Witness::Guard(g),
+        (Some(l), Some(g))
+            if g.position == l.position
+                && g.entry_hash != l.entry_hash
+                && !station_reaches(l.position + 1) =>
+        {
+            Witness::GuardConflict(l.position)
+        }
+        (Some(_), Some(_)) => Witness::Station,
+    }
+}
+
 /// The instance binding of a wallet home: a hash over the home's canonical
 /// path and the identity (device, inode) of its `wallet.db`. An in-place
 /// overwrite or snapshot revert keeps the inode, and a filesystem that reuses
@@ -3027,6 +3271,17 @@ fn short_hex(bytes: &[u8]) -> String {
     full.chars().take(12).collect()
 }
 
+/// Sets `0o600` on a file the wallet writes (best effort; unsupported off-unix).
+fn set_file_private(file: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+}
+
 /// Sets `0o700` on the wallet home (best effort; unsupported off-unix).
 fn set_dir_private(dir: &Path) {
     #[cfg(unix)]
@@ -3065,6 +3320,76 @@ fn resolve_expiry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_never_anchors_below_a_guard_ahead_of_the_home() {
+        let head = |position, tag| ChainHead {
+            position,
+            entry_hash: [tag; 32],
+        };
+        let rows = [
+            (None, None, None, Witness::Station),
+            (Some(head(3, 1)), Some(5), None, Witness::Station),
+            (None, None, Some(head(2, 9)), Witness::Guard(head(2, 9))),
+            (None, Some(1), Some(head(2, 9)), Witness::Guard(head(2, 9))),
+            (None, Some(2), Some(head(2, 9)), Witness::Station),
+            (
+                Some(head(1, 1)),
+                None,
+                Some(head(2, 9)),
+                Witness::Guard(head(2, 9)),
+            ),
+            (
+                Some(head(1, 1)),
+                Some(1),
+                Some(head(2, 9)),
+                Witness::Guard(head(2, 9)),
+            ),
+            (
+                Some(head(1, 1)),
+                Some(3),
+                Some(head(2, 9)),
+                Witness::Station,
+            ),
+            (
+                Some(head(2, 1)),
+                Some(2),
+                Some(head(2, 1)),
+                Witness::Station,
+            ),
+            (
+                Some(head(2, 1)),
+                Some(2),
+                Some(head(2, 9)),
+                Witness::GuardConflict(2),
+            ),
+            (
+                Some(head(2, 1)),
+                None,
+                Some(head(2, 9)),
+                Witness::GuardConflict(2),
+            ),
+            (
+                Some(head(2, 1)),
+                Some(3),
+                Some(head(2, 9)),
+                Witness::Station,
+            ),
+            (
+                Some(head(4, 1)),
+                Some(4),
+                Some(head(2, 9)),
+                Witness::Station,
+            ),
+        ];
+        for (local, station, guard, expected) in rows {
+            assert_eq!(
+                witness(local, station, guard),
+                expected,
+                "local {local:?}, station {station:?}, guard {guard:?}"
+            );
+        }
+    }
 
     #[test]
     fn transport_nonce_is_floored_at_the_clock() {

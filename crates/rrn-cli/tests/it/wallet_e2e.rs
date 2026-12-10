@@ -33,6 +33,7 @@ use rrn_storage::outbox::OutboxStore;
 use rrn_storage::wallet_meta::WalletMeta;
 
 const RRN: &str = env!("CARGO_BIN_EXE_rrn");
+const GUARD_DIR_ENV: &str = "RRN_WALLET_GUARD_DIR";
 const PASS: &str = "wallet-e2e-pass";
 const STATION_PASS: &str = "station-e2e-pass";
 
@@ -110,11 +111,24 @@ impl Harness {
     }
 }
 
+/// The machine-wide guard dir a home uses: homes under one parent share a
+/// machine, and a home under another parent is on another machine.
+fn guard_dir(home: &Path) -> PathBuf {
+    home.parent().unwrap().join("guard")
+}
+
+/// The guard file of `member` for the machine `home` is on.
+fn guard_file(home: &Path, member: &str) -> PathBuf {
+    let key = member.parse::<Address>().unwrap().public_key().to_bytes();
+    guard_dir(home).join(format!("{}.guard", hex(&key)))
+}
+
 /// Runs `rrn --format json wallet --home H <args>` with the wallet passphrase in
 /// the environment, off the reactor. Returns `(success, stdout, stderr)`.
 fn run_wallet(home: &Path, pass: Option<&str>, args: &[&str]) -> (bool, String, String) {
     let mut cmd = Command::new(RRN);
-    cmd.arg("--format")
+    cmd.env(GUARD_DIR_ENV, guard_dir(home))
+        .arg("--format")
         .arg("json")
         .arg("wallet")
         .arg("--home")
@@ -1139,6 +1153,7 @@ fn run_recover(
     let mut child = Command::new(RRN)
         .args(&args)
         .env("RRN_WALLET_PASSPHRASE", pass)
+        .env(GUARD_DIR_ENV, guard_dir(home))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1412,10 +1427,15 @@ fn copy_home(from: &Path, to: &Path) {
 }
 
 /// Replaces `home` with the files of `backup`, as restoring a whole-home
-/// backup does.
+/// backup does. The copy is made beside the home before the home is removed,
+/// so its `wallet.db` never takes the old one's inode: a filesystem that
+/// reuses inode numbers (ext4 does) would otherwise make the binding match
+/// by chance. Same-inode restores have their own tests.
 fn restore_home(backup: &Path, home: &Path) {
+    let staged = home.with_extension("restoring");
+    copy_home(backup, &staged);
     std::fs::remove_dir_all(home).unwrap();
-    copy_home(backup, home);
+    std::fs::rename(&staged, home).unwrap();
 }
 
 fn set_wallet_meta(home: &Path, key: &str, value: &str) {
@@ -2025,7 +2045,7 @@ async fn recover_refuses_a_short_environment_passphrase_before_the_ceremony() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn in_place_overwrite_restore_is_not_detected_known_gap() {
+async fn in_place_overwrite_restore_is_caught_by_the_guard() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
     let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
@@ -2041,16 +2061,35 @@ async fn in_place_overwrite_restore_is_not_detected_known_gap() {
     for name in ["member.rrnwallet", "wallet.db"] {
         std::fs::write(home.join(name), std::fs::read(backup.join(name)).unwrap()).unwrap();
     }
-    let (ok, stdout, stderr) = run_wallet(&home, Some(PASS), &["status"]);
+    assert_restored_home_is_caught_by_the_guard(&h, &home, &member).await;
+    h.shutdown().await;
+}
+
+/// A home restored over itself after further use: the guard, not the
+/// binding, demotes it, and one sync re-anchors it with no fork.
+async fn assert_restored_home_is_caught_by_the_guard(h: &Harness, home: &Path, member: &str) {
+    let (ok, stdout, stderr) = run_wallet(home, Some(PASS), &["status"]);
     assert!(ok, "{stderr}");
     let status: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert_ne!(
-        status["chain_state"], "unknown",
-        "an in-place overwrite is not detected today: {status}"
+    assert_eq!(status["chain_state"], "unknown", "{status}");
+    assert_eq!(status["unknown_reason"], "guard-mismatch", "{status}");
+    assert!(
+        stderr.contains("not the one this machine last recorded"),
+        "{stderr}"
     );
-    assert!(!stderr.contains("copied, moved or restored"), "{stderr}");
-    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
-    h.shutdown().await;
+    let stderr = wfail(home, Some(PASS), &["pay", &h.station_addr, "1.00"]).await;
+    assert!(stderr.contains("rrn wallet sync"), "got: {stderr}");
+
+    let synced = wjson(home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "anchored", "{synced}");
+    assert_eq!(synced["reanchored"], true, "{synced}");
+    wjson(home, &["pay", &h.station_addr, "1.00"]).await;
+    let submitted = wjson(home, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
+    assert!(
+        !station_recorded_fork(&h.station_data_dir(), member),
+        "no outbox fork must be recorded"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2180,13 +2219,45 @@ async fn a_demoted_home_with_pending_records_must_deliver_them_first() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restoring_only_the_key_restarts_at_zero_and_forks_with_a_late_abandoned_record() {
+async fn restoring_only_the_key_on_this_machine_anchors_on_the_guard_and_never_forks() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
     let (home, member, carried) = abandoned_only_home(&h, dir.path()).await;
     let key = dir.path().join("key.rrnwallet");
     std::fs::copy(home.join("member.rrnwallet"), &key).unwrap();
     let fresh = dir.path().join("fresh");
+    restore_wallet(&h, &fresh, &key).await;
+    pair_and_confirm(&h, &fresh, &member).await;
+    let synced = wjson(&fresh, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "anchored", "{synced}");
+    assert_eq!(synced["reanchored"], true, "{synced}");
+    wjson(&fresh, &["pay", &h.station_addr, "1.00"]).await;
+    let submitted = wjson(&fresh, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
+    let status = wjson(&fresh, &["status"]).await;
+    assert_eq!(status["head_position"], 1, "above the guarded vote");
+    socket_call(
+        &h.client(),
+        "bundle_submit",
+        serde_json::json!({ "bundle_hex": hex(&carried) }),
+    )
+    .await;
+    assert!(
+        !station_recorded_fork(&h.station_data_dir(), &member),
+        "the guard keeps the abandoned position 0, so a late delivery does not fork"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_only_the_key_on_another_machine_restarts_at_zero_and_forks_with_a_late_abandoned_record(
+) {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member, carried) = abandoned_only_home(&h, dir.path()).await;
+    let key = dir.path().join("key.rrnwallet");
+    std::fs::copy(home.join("member.rrnwallet"), &key).unwrap();
+    let fresh = dir.path().join("other-machine").join("fresh");
     restore_wallet(&h, &fresh, &key).await;
     pair_and_confirm(&h, &fresh, &member).await;
     let started = wjson(&fresh, &["sync", "--start-new-chain"]).await;
@@ -2207,12 +2278,535 @@ async fn restoring_only_the_key_restarts_at_zero_and_forks_with_a_late_abandoned
     h.shutdown().await;
 }
 
-/// A second device with the same key: restored from `home`'s key file,
-/// re-anchored, and synced. Returns its home.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_new_chain_is_refused_while_the_guard_is_ahead_of_the_home() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member, _) = abandoned_only_home(&h, dir.path()).await;
+    let key = dir.path().join("key.rrnwallet");
+    std::fs::copy(home.join("member.rrnwallet"), &key).unwrap();
+
+    let moved = dir.path().join("moved");
+    std::fs::rename(&home, &moved).unwrap();
+    let started = wjson(&moved, &["sync", "--start-new-chain"]).await;
+    assert_eq!(
+        started["chain_state"], "fresh",
+        "a guard at the home's own head does not refuse: {started}"
+    );
+
+    let fresh = dir.path().join("fresh");
+    restore_wallet(&h, &fresh, &key).await;
+    pair_and_confirm(&h, &fresh, &member).await;
+    let stderr = wfail(&fresh, Some(PASS), &["sync", "--start-new-chain"]).await;
+    assert!(
+        stderr.contains("signed up to position 0, above this wallet home's chain"),
+        "got: {stderr}"
+    );
+    let status = wjson(&fresh, &["status"]).await;
+    assert_eq!(
+        status["unknown_reason"], "restored",
+        "nothing changed: {status}"
+    );
+    let synced = wjson(&fresh, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "anchored", "{synced}");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn start_new_chain_is_refused_while_the_guard_is_unreadable() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member, _) = abandoned_only_home(&h, dir.path()).await;
+    let key = dir.path().join("key.rrnwallet");
+    std::fs::copy(home.join("member.rrnwallet"), &key).unwrap();
+    let fresh = dir.path().join("fresh");
+    restore_wallet(&h, &fresh, &key).await;
+    pair_and_confirm(&h, &fresh, &member).await;
+    let guard = guard_file(&fresh, &member);
+    std::fs::write(&guard, "garbage").unwrap();
+    let shown = std::fs::canonicalize(&guard).unwrap();
+
+    let stderr = wfail(&fresh, Some(PASS), &["sync", "--start-new-chain"]).await;
+    assert!(
+        stderr.contains("cannot be read")
+            && stderr.contains(&format!("Remove {}", shown.display())),
+        "got: {stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&guard).unwrap(), "garbage");
+    assert_eq!(
+        wjson(&fresh, &["status"]).await["unknown_reason"],
+        "restored",
+        "nothing changed"
+    );
+
+    std::fs::remove_file(&guard).unwrap();
+    let started = wjson(&fresh, &["sync", "--start-new-chain"]).await;
+    assert_eq!(started["chain_state"], "fresh", "{started}");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_homes_of_one_key_on_one_machine_never_fork() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (a, member) = init_wallet(dir.path(), "a", &h.station_addr).await;
+    pair_and_confirm(&h, &a, &member).await;
+    wjson(&a, &["sync"]).await;
+    wjson(&a, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&a, &["submit"]).await;
+    let b = dir.path().join("b");
+    copy_home(&a, &b);
+    let synced = wjson(&b, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "anchored", "{synced}");
+
+    wjson(&a, &["pay", &h.station_addr, "1.00"]).await;
+    let status = wjson(&b, &["status"]).await;
+    assert_eq!(status["unknown_reason"], "guard-mismatch", "{status}");
+    let synced = wjson(&b, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "anchored", "{synced}");
+    assert_eq!(
+        synced["reanchored"], true,
+        "anchored on the guard: {synced}"
+    );
+    wjson(&b, &["pay", &h.station_addr, "1.00"]).await;
+    assert_eq!(wjson(&b, &["status"]).await["head_position"], 2);
+
+    let status = wjson(&a, &["status"]).await;
+    assert_eq!(status["unknown_reason"], "guard-mismatch", "{status}");
+    let synced = wjson(&a, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "anchored", "{synced}");
+    assert_eq!(wjson(&a, &["status"]).await["head_position"], 2);
+
+    wjson(&a, &["submit"]).await;
+    wjson(&b, &["submit"]).await;
+    assert!(
+        !station_recorded_fork(&h.station_data_dir(), &member),
+        "no outbox fork must be recorded"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_command_on_one_key_waits_for_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let station = Address::from_public_key(Keypair::generate().public_key()).to_string();
+    let (home, member) = init_wallet(dir.path(), "w", &station).await;
+    let copy = dir.path().join("w-copy");
+    copy_home(&home, &copy);
+    wjson(&home, &["status"]).await;
+
+    let lock = guard_file(&home, &member).with_extension("lock");
+    let held = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock)
+        .unwrap();
+    held.lock().unwrap();
+    for h in [&home, &copy] {
+        let stderr = wfail(h, Some(PASS), &["status"]).await;
+        assert!(
+            stderr.contains("another `rrn wallet` command is using this member key"),
+            "got: {stderr}"
+        );
+    }
+    drop(held);
+    wjson(&home, &["status"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_home_without_a_guard_is_unknown_until_sync() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    std::fs::remove_file(guard_file(&home, &member)).unwrap();
+
+    let (ok, stdout, stderr) = run_wallet(&home, Some(PASS), &["status"]);
+    assert!(ok, "{stderr}");
+    assert!(
+        stderr.contains("this machine has no record of this wallet's chain"),
+        "{stderr}"
+    );
+    let status: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(status["unknown_reason"], "guard-mismatch", "{status}");
+    let stderr = wfail(&home, Some(PASS), &["pay", &h.station_addr, "1.00"]).await;
+    assert!(stderr.contains("rrn wallet sync"), "got: {stderr}");
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "anchored", "{synced}");
+    assert!(guard_file(&home, &member).exists());
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    let submitted = wjson(&home, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
+
+    let (unused, unused_member) = init_wallet(dir.path(), "unused", &h.station_addr).await;
+    let (ok, stdout, stderr) = run_wallet(&unused, Some(PASS), &["status"]);
+    assert!(
+        ok && stderr.is_empty(),
+        "a never-signed home is silent: {stderr}"
+    );
+    let status: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(status["chain_state"], "fresh");
+    let guard: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(guard_file(&unused, &unused_member)).unwrap())
+            .unwrap();
+    assert_eq!(guard["position"], serde_json::Value::Null, "{guard}");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guard_one_ahead_after_a_crash_reanchors_and_warns() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    write_guard(
+        &home,
+        &member,
+        1,
+        &Hash::of(&now_secs().to_le_bytes()).to_bytes(),
+    );
+
+    let status = wjson(&home, &["status"]).await;
+    assert_eq!(status["unknown_reason"], "guard-mismatch", "{status}");
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "anchored", "{synced}");
+    assert_eq!(synced["reanchored"], true, "{synced}");
+    assert_eq!(
+        synced["hole"],
+        serde_json::json!({ "from": 1, "to": 1 }),
+        "{synced}"
+    );
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    let submitted = wjson(&home, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
+    assert_eq!(wjson(&home, &["status"]).await["head_position"], 2);
+    assert!(!station_recorded_fork(&h.station_data_dir(), &member));
+    h.shutdown().await;
+}
+
+/// Overwrites `member`'s guard on the machine `home` is on, as another copy of
+/// the home on this machine would have left it.
+fn write_guard(home: &Path, member: &str, position: u64, entry_hash: &[u8; 32]) {
+    std::fs::write(
+        guard_file(home, member),
+        serde_json::json!({
+            "v": 1,
+            "member": member,
+            "position": position,
+            "entry_hash": hex(entry_hash),
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guard_with_another_record_at_the_head_blocks_signing() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    write_guard(&home, &member, 0, &[7u8; 32]);
+    let other_copy = std::fs::read(guard_file(&home, &member)).unwrap();
+
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "unknown", "{synced}");
+    assert_eq!(synced["unknown_reason"], "guard-mismatch", "{synced}");
+    assert!(
+        synced["blocked"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("signed a different record at position 0"),
+        "{synced}"
+    );
+    let stderr = wfail(&home, Some(PASS), &["pay", &h.station_addr, "1.00"]).await;
+    assert!(stderr.contains("rrn wallet sync"), "got: {stderr}");
+    assert_eq!(
+        std::fs::read(guard_file(&home, &member)).unwrap(),
+        other_copy,
+        "the other copy's guard is kept"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guard_ahead_answered_by_a_replica_stays_unknown() {
+    let h = Harness::start(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["vote", &"ab".repeat(32), "yes"]).await;
+    write_guard(&home, &member, 3, &[9u8; 32]);
+    let other_copy = std::fs::read(guard_file(&home, &member)).unwrap();
+
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "unknown", "{synced}");
+    assert_eq!(synced["reanchored"], false, "{synced}");
+    assert_eq!(
+        synced["hole"],
+        serde_json::Value::Null,
+        "nothing was anchored on the guard: {synced}"
+    );
+    assert!(
+        synced["blocked"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("read replica"),
+        "{synced}"
+    );
+    assert_eq!(
+        std::fs::read(guard_file(&home, &member)).unwrap(),
+        other_copy,
+        "the other copy's guard is kept"
+    );
+    assert_eq!(wjson(&home, &["status"]).await["head_position"], 0);
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wallet_backup_restores_as_unknown_restored() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    wjson(&home, &["cert", "request", "5"]).await;
+
+    let backup = dir.path().join("backup");
+    let (ok, stdout, stderr) = run_wallet(&home, None, &["backup", backup.to_str().unwrap()]);
+    assert!(ok, "backup needs no passphrase: {stderr}");
+    let written: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(written["chain_state"], "unknown", "{written}");
+    assert_eq!(written["unknown_reason"], "restored", "{written}");
+    let mut names: Vec<String> = std::fs::read_dir(&backup)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["member.rrnwallet", "wallet.db"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&backup), 0o700);
+        assert_eq!(mode(&backup.join("member.rrnwallet")), 0o600);
+        assert_eq!(mode(&backup.join("wallet.db")), 0o600);
+    }
+    assert!(wallet_meta(&backup, "instance_binding").is_none());
+
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    restore_home(&backup, &home);
+
+    let (ok, stdout, stderr) = run_wallet(&home, Some(PASS), &["status"]);
+    assert!(ok, "{stderr}");
+    assert!(
+        stderr.is_empty(),
+        "a restored backup is not demoted again: {stderr}"
+    );
+    let status: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(status["chain_state"], "unknown", "{status}");
+    assert_eq!(status["unknown_reason"], "restored", "{status}");
+    let stderr = wfail(&home, Some(PASS), &["pay", &h.station_addr, "1.00"]).await;
+    assert!(stderr.contains("rrn wallet sync"), "got: {stderr}");
+
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "anchored", "{synced}");
+    assert_eq!(synced["reanchored"], true, "{synced}");
+    let list = wjson(&home, &["cert", "list"]).await;
+    assert_eq!(list["certificates"][0]["history"], "unknown", "{list}");
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    let submitted = wjson(&home, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
+    assert!(!station_recorded_fork(&h.station_data_dir(), &member));
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_refuses_a_non_empty_target_or_one_inside_the_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let station = Address::from_public_key(Keypair::generate().public_key()).to_string();
+    let (home, _) = init_wallet(dir.path(), "w", &station).await;
+
+    let full = dir.path().join("full");
+    std::fs::create_dir(&full).unwrap();
+    std::fs::write(full.join("keep.txt"), "mine").unwrap();
+    let stderr = wfail(&home, None, &["backup", full.to_str().unwrap()]).await;
+    assert!(stderr.contains("is not empty"), "got: {stderr}");
+    assert_eq!(std::fs::read_dir(&full).unwrap().count(), 1);
+
+    for inside in [home.clone(), home.join("backup")] {
+        let stderr = wfail(&home, None, &["backup", inside.to_str().unwrap()]).await;
+        assert!(
+            stderr.contains("the backup folder must be outside the wallet home"),
+            "got: {stderr}"
+        );
+    }
+    assert!(!home.join("backup").exists());
+
+    let in_guard = guard_dir(&home).join("backup");
+    let stderr = wfail(&home, None, &["backup", in_guard.to_str().unwrap()]).await;
+    assert!(
+        stderr.contains("the backup folder must be outside the wallet guard dir"),
+        "got: {stderr}"
+    );
+    assert!(!in_guard.exists());
+
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let (ok, _, stderr) = run_wallet(&home, None, &["backup", empty.to_str().unwrap()]);
+    assert!(ok, "an existing empty folder is accepted: {stderr}");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_refuses_a_firmlink_spelling_of_the_home_or_the_guard_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let station = Address::from_public_key(Keypair::generate().public_key()).to_string();
+    let (home, _) = init_wallet(dir.path(), "w", &station).await;
+    wjson(&home, &["status"]).await;
+    let firmlink = |p: &Path| {
+        let p = std::fs::canonicalize(p).unwrap();
+        Path::new("/System/Volumes/Data").join(p.strip_prefix("/").unwrap())
+    };
+    if !firmlink(&home).is_dir() {
+        return;
+    }
+
+    for (target, refusal) in [
+        (firmlink(&home), "outside the wallet home"),
+        (firmlink(&home).join("backup"), "outside the wallet home"),
+        (
+            firmlink(&guard_dir(&home)).join("backup"),
+            "outside the wallet guard dir",
+        ),
+    ] {
+        let stderr = wfail(&home, None, &["backup", target.to_str().unwrap()]).await;
+        assert!(stderr.contains(refusal), "{}: {stderr}", target.display());
+    }
+    assert!(!home.join("backup").exists());
+    assert!(!guard_dir(&home).join("backup").exists());
+}
+
+/// Time Machine reports every temp dir excluded by path, so this one lives
+/// under `$HOME`, where only the guard's own attribute can exclude it.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn time_machine_reports_an_existing_guard_dir_excluded_after_a_command() {
+    let tmutil = Path::new("/usr/bin/tmutil");
+    if !tmutil.exists() {
+        return;
+    }
+    let isexcluded = |dir: &Path| {
+        let out = Command::new(tmutil)
+            .arg("isexcluded")
+            .arg(dir)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let dir = tempfile::Builder::new()
+        .prefix(".rrn-wallet-e2e")
+        .tempdir_in(std::env::home_dir().unwrap())
+        .unwrap();
+    let station = Address::from_public_key(Keypair::generate().public_key()).to_string();
+    let (home, _) = init_wallet(dir.path(), "w", &station).await;
+    let guard = guard_dir(&home);
+    std::fs::create_dir(&guard).unwrap();
+    let stdout = isexcluded(&guard);
+    assert!(stdout.contains("[Included]"), "tmutil isexcluded: {stdout}");
+
+    wjson(&home, &["status"]).await;
+    let stdout = isexcluded(&guard);
+    assert!(stdout.contains("[Excluded]"), "tmutil isexcluded: {stdout}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recreated_home_that_reuses_the_inode_is_caught() {
+    use std::os::unix::fs::MetadataExt;
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    let inode = std::fs::metadata(home.join("wallet.db")).unwrap().ino();
+    let backup = dir.path().join("backup");
+    copy_home(&home, &backup);
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+
+    let restore_files = || {
+        for name in ["wallet.db", "member.rrnwallet"] {
+            let _ = std::fs::remove_file(home.join(name));
+            std::fs::copy(backup.join(name), home.join(name)).unwrap();
+        }
+        std::fs::metadata(home.join("wallet.db")).unwrap().ino() == inode
+    };
+    let mut via = "files deleted and copied back";
+    let mut attempts = 1;
+    let mut inode_reused = restore_files();
+    while attempts < 32 && !inode_reused {
+        via = "home deleted and re-created";
+        attempts += 1;
+        std::fs::remove_dir_all(&home).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        inode_reused = restore_files();
+    }
+    let fs = Command::new("stat")
+        .args(["-f", "-c", "%T"])
+        .arg(&home)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    println!("fs={fs} inode_reused={inode_reused} attempts={attempts} via={via}");
+
+    let (ok, stdout, stderr) = run_wallet(&home, Some(PASS), &["status"]);
+    assert!(ok, "{stderr}");
+    let status: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(status["chain_state"], "unknown", "{status}");
+    if inode_reused {
+        assert_eq!(status["unknown_reason"], "guard-mismatch", "{status}");
+        assert!(
+            !stderr.contains("copied, moved or restored"),
+            "the binding missed the reused inode and the guard caught it: {stderr}"
+        );
+    } else {
+        assert_eq!(status["unknown_reason"], "moved-or-restored", "{status}");
+    }
+    let stderr = wfail(&home, Some(PASS), &["pay", &h.station_addr, "1.00"]).await;
+    assert!(stderr.contains("rrn wallet sync"), "got: {stderr}");
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "anchored", "{synced}");
+    assert_eq!(synced["reanchored"], true, "{synced}");
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    let submitted = wjson(&home, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
+    assert!(!station_recorded_fork(&h.station_data_dir(), &member));
+    h.shutdown().await;
+}
+
+/// A second device with the same key, on another machine: restored from
+/// `home`'s key file, re-anchored, and synced. Returns its home.
 async fn second_device(h: &Harness, dir: &Path, home: &Path, member: &str) -> PathBuf {
     let key_file = dir.join("key-backup.rrnwallet");
     std::fs::copy(home.join("member.rrnwallet"), &key_file).unwrap();
-    let other = dir.join("other-device");
+    let other = dir.join("other-machine").join("other-device");
     restore_wallet(h, &other, &key_file).await;
     pair_and_confirm(h, &other, member).await;
     let synced = wjson(&other, &["sync"]).await;

@@ -1819,7 +1819,42 @@ cursors); the wallet's trust anchor (the pinned station address).
   gets a new inode, is caught at open by its **instance binding** (a hash of the
   home's canonical path and the device and inode of its `wallet.db`, written by
   `init`, `recover` and every sync that ends signable): it drops to `unknown`
-  (`moved-or-restored`) until a sync re-anchors it. When the station has seen
+  (`moved-or-restored`) until a sync re-anchors it. A home restored or copied
+  over itself keeps its binding, so the wallet also keeps a **chain-head guard**
+  for each member key outside every wallet home
+  ([`wallet_guard`](../crates/rrn-cli/src/wallet_guard.rs)): the outbox head
+  position and entry hash, advanced inside the outbox append's transaction
+  before it commits (a failed commit puts the old value back) and at the end of
+  every sync that ends signable. Every verb that opens an existing home (all but
+  `init` and `recover`) compares the home's head with it; a missing, unreadable
+  or different guard drops a signable chain to `unknown` (`guard-mismatch`), and
+  a chain already `unknown` keeps its reason.
+  The guard dir is `0700`, its files `0600`, written by temp file, fsync,
+  rename and dir fsync, and marked for exclusion from backups at every open,
+  because a guard restored with its home cannot catch that restore: a
+  `CACHEDIR.TAG` (honoured by borg and restic only with `--exclude-caches`, and
+  by GNU `tar --exclude-caches`), and on macOS Time Machine's sticky exclusion
+  attribute (the one `tmutil addexclusion` sets). Any other backup tool must be
+  told to skip the guard dir. `sync` treats the guard as a
+  second witness: when it is ahead of the local head and the station has not
+  seen that far, the sync anchors on the guard, so a re-anchor or a new chain
+  never goes below a position some copy on this machine signed, and
+  `--start-new-chain` is refused while the guard is ahead of the home or cannot
+  be read. A guard at the local head with a different hash blocks signing. One `rrn wallet` command runs per member key
+  per machine, under an OS file lock the OS releases on exit, so two homes of
+  one key cannot race the guard. `rrn wallet backup` writes a copy already
+  marked `unknown` (`restored`), from a consistent `wallet.db` snapshot with no
+  binding and no lock file (tests:
+  `in_place_overwrite_restore_is_caught_by_the_guard`,
+  `a_recreated_home_that_reuses_the_inode_is_caught`,
+  `two_homes_of_one_key_on_one_machine_never_fork`,
+  `a_second_command_on_one_key_waits_for_the_first`,
+  `a_signed_home_without_a_guard_is_unknown_until_sync`,
+  `start_new_chain_is_refused_while_the_guard_is_ahead_of_the_home`,
+  `start_new_chain_is_refused_while_the_guard_is_unreadable`,
+  `a_guard_with_another_record_at_the_head_blocks_signing`,
+  `a_guard_ahead_answered_by_a_replica_stays_unknown`,
+  `wallet_backup_restores_as_unknown_restored`). When the station has seen
   positions above the restored chain, that sync anchors on the station's head
   (`OutboxStore::anchor_ahead`) only if it started `unknown`, and only on the
   writer's answer (a replica may lag); an anchored home the station is ahead of
@@ -1846,18 +1881,24 @@ cursors); the wallet's trust anchor (the pinned station address).
   `start_new_chain_is_refused_on_a_replica`). Certificates held across a restore
   or move, and imported ones, are marked history-unknown and cannot be spent
   against, only returned (test: `certificates_do_not_survive_a_restore`).
-  *Residual:* restores at the same path that keep the binding — backup files
-  copied over the existing home in place, a filesystem snapshot reverted in
-  place, and, on a filesystem that reuses freed inode numbers, a restore into a
-  deleted and re-created home (pinned by
-  `in_place_overwrite_restore_is_not_detected_known_gap`). Inode reuse was
-  reproduced on FAT; ext4 was not measured, so assume it reuses inode numbers
-  too. The runbook's mitigation is a `sync` against the writer before signing
-  after any restore, which stops a home the station is ahead of; a certificate
-  such a home holds keeps its stale spend history unless that sync re-anchors,
-  so the runbook says to return certificates after any restore. Records an
-  older copy signed that are still in carriage stay invisible to both. Signing
-  from an undetected restore before that sync, or a wrong `--start-new-chain`,
+  *Residual:* a whole-machine snapshot rollback restores the guard with the
+  home, so neither notices. A home restored from a whole-user-home copy that
+  carried the guard dir (an rsync of `$HOME`, or a backup tool that ignores the
+  exclusions) is caught only by the binding, which misses it when the restore
+  lands at the same path on the same inode. A crash between the guard's rename
+  and the outbox commit leaves the guard one position ahead; the next sync
+  anchors on an entry nobody holds and that position stays empty (the §7 gap
+  below, with the hole warning; test:
+  `a_guard_one_ahead_after_a_crash_reanchors_and_warns`). Copies of the key on
+  another machine have their own guard: concurrent use across machines stays
+  the ADR-0028 §2 policy residual. The runbook's mitigation for all of these is
+  a `sync` against the writer before signing after any restore, which stops a
+  home the station is ahead of; a certificate such a home holds keeps its stale
+  spend history unless that sync re-anchors, so the runbook says to return
+  certificates after any restore. Records an older copy signed that are still
+  in carriage stay invisible to the station, and to the guard when that copy
+  was on another machine. Signing from an undetected restore before that sync,
+  or a wrong `--start-new-chain`,
   is a self-fork the member attests to; the station detects and records it as
   equivocation evidence (ADR-0021 §5), and the member is accountable for their
   own key, as on a phone.
@@ -1870,19 +1911,25 @@ cursors); the wallet's trust anchor (the pinned station address).
   wallet names such records only when the re-anchor follows its own
   `behind-station` stop: a home demoted `upgraded`, `moved-or-restored` or
   `stale-transport-nonce` while another device signs with the key re-anchors in
-  one sync without naming them, and moving a home after a `behind-station` stop
-  replaces that reason. The member is not warned there, and a conflicting
+  one sync without naming them. A home moved after a `behind-station` stop
+  keeps that reason, since a demotion now applies only to a signable chain. The
+  member is not warned there, and a conflicting
   pending record forks on delivery, as it did before the binding existed.
   *Residual:* restoring only the key file of a home whose records were abandoned
-  forgets their positions, so `--start-new-chain` restarts at 0 and an abandoned
-  record a courier still delivers forks (pinned by
-  `restoring_only_the_key_restarts_at_zero_and_forks_with_a_late_abandoned_record`);
-  the member's attestation that nothing is in carriage covers it, and the
-  whole-home backup avoids it. *Residual (upgrade):* a home written before the
+  forgets their positions. On the machine that signed them the guard keeps the
+  head, so the sync anchors there and a late delivery does not fork (test:
+  `restoring_only_the_key_on_this_machine_anchors_on_the_guard_and_never_forks`).
+  On another machine `--start-new-chain` restarts at 0 and an abandoned record a
+  courier still delivers forks (pinned by
+  `restoring_only_the_key_on_another_machine_restarts_at_zero_and_forks_with_a_late_abandoned_record`);
+  the member's attestation that nothing is in carriage covers it, and
+  `rrn wallet backup` avoids it. *Residual (upgrade):* a home written before the
   binding existed is bound silently while it has never signed (so a backup of
-  such a home restored in place is not caught either), and demoted `upgraded`
-  otherwise: that overwrites a `restored` reason, makes every held certificate
-  return-only after the next sync, and leaves a paper-only member unable to sign
+  such a home restored in place is caught only by the guard), and demoted
+  `upgraded` otherwise; a chain already `unknown` keeps its reason. A signed
+  home with no guard (every home on the first run after this upgrade) drops to
+  `guard-mismatch` the same way. Either demotion makes every held certificate
+  return-only, and leaves a paper-only member unable to sign
   until they reach the writer once. A restored wallet re-anchors only against a
   writer new enough to name its role in `outbox_head`.
 - *Spoofing — a forged stale-nonce refusal.* The `401` body that reports a stale

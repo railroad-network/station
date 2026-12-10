@@ -16,6 +16,7 @@
 
 mod paper;
 mod wallet;
+mod wallet_guard;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

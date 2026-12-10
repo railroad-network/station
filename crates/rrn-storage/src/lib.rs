@@ -69,6 +69,10 @@ pub enum Error {
     /// answer for the same `record_hash`.
     #[error("outbox conflicting ack for record")]
     ConflictingAck,
+    /// The caller's hook for an outbox append failed; the append was rolled
+    /// back.
+    #[error("outbox append aborted before commit: {0}")]
+    BeforeCommit(std::io::Error),
 }
 
 /// Convenience alias for storage results.

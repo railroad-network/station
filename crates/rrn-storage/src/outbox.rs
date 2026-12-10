@@ -155,6 +155,19 @@ impl<'a> OutboxStore<'a> {
     /// - [`Error::DuplicateRecord`] — `e.record_hash` is already stored for this
     ///   author.
     pub fn append(&mut self, e: NewOutboxEntry<'_>) -> Result<()> {
+        self.append_with(e, || Ok(()))
+    }
+
+    /// [`append`](Self::append), running `before_commit` after the row is
+    /// inserted and before the transaction commits. A hook error rolls the
+    /// insert back and returns [`Error::BeforeCommit`]: a caller that must
+    /// record the new head somewhere else first gets that write in before the
+    /// row becomes durable.
+    pub fn append_with(
+        &mut self,
+        e: NewOutboxEntry<'_>,
+        before_commit: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<()> {
         let head = self.head(&e.author)?;
 
         let (expected_position, expected_prev) = match &head {
@@ -192,6 +205,7 @@ impl<'a> OutboxStore<'a> {
                 e.authored_at,
             ],
         )?;
+        before_commit().map_err(Error::BeforeCommit)?;
         tx.commit()?;
         tracing::trace!(position = e.position, "appended outbox entry");
         Ok(())
@@ -1295,6 +1309,82 @@ mod tests {
             .anchor(&c.author, 5, &c.entry_hash_at(5), 1)
             .unwrap_err();
         assert!(matches!(err, Error::ChainMismatch), "{err:?}");
+    }
+
+    fn entry_at(c: &Chain, pos: u64, prev: [u8; 32]) -> NewOutboxEntry<'static> {
+        NewOutboxEntry {
+            author: c.author,
+            position: pos,
+            entry_hash: c.entry_hash_at(pos),
+            prev_hash: prev,
+            record_hash: c.record_hash_at(pos),
+            record_kind: "rrn.test.record",
+            envelope: b"env",
+            authored_at: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn append_with_rolls_back_when_the_hook_fails() {
+        let db = fresh_db();
+        let mut store = OutboxStore::new(&db);
+        let mut c = Chain::new(3);
+        c.push(&mut store).unwrap();
+
+        let err = store
+            .append_with(entry_at(&c, 1, c.prev), || {
+                Err(std::io::Error::other("disk full"))
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::BeforeCommit(_)), "{err:?}");
+        assert!(err.to_string().contains("disk full"), "{err}");
+        assert_eq!(store.head(&c.author).unwrap().unwrap().position, 0);
+        assert_eq!(store.all_rows(&c.author).unwrap().len(), 1);
+
+        c.push(&mut store).unwrap();
+        assert_eq!(store.head(&c.author).unwrap().unwrap().position, 1);
+    }
+
+    #[test]
+    fn append_with_runs_the_hook_before_commit() {
+        let dir = std::env::temp_dir().join(format!("rrn-outbox-hook-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("outbox.db");
+        let db = Database::open(&path).unwrap();
+        crate::migrations::run(&db).unwrap();
+        let reader = Database::open(&path).unwrap();
+        let mut store = OutboxStore::new(&db);
+        let c = Chain::new(4);
+        let mut seen_by_reader = None;
+        store
+            .append_with(entry_at(&c, 0, [0u8; 32]), || {
+                seen_by_reader = Some(OutboxStore::new(&reader).head(&c.author).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            seen_by_reader,
+            Some(None),
+            "the hook ran while the row was not yet committed"
+        );
+        assert_eq!(
+            OutboxStore::new(&reader)
+                .head(&c.author)
+                .unwrap()
+                .unwrap()
+                .position,
+            0,
+            "the row is committed once append_with returns"
+        );
+
+        let err = store
+            .append_with(entry_at(&c, 5, [0u8; 32]), || {
+                panic!("the hook must not run for a refused entry")
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::PositionGap { .. }), "{err:?}");
+        drop((db, reader));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

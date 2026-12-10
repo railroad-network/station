@@ -43,6 +43,8 @@ MEMBER="$WORKDIR/member"          # the laptop member's wallet home
 PRINTED="$WORKDIR/printed"        # QR sheets the member prints
 CARRIED="$WORKDIR/carried"        # what the courier physically moves
 BACK="$WORKDIR/carryback"         # receipts headed back to the member
+# The wallet's chain-head guard, kept out of the real per-user state dir.
+export RRN_WALLET_GUARD_DIR="$WORKDIR/guard"
 
 cleanup() {
   set +e
