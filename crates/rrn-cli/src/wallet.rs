@@ -1910,12 +1910,13 @@ impl Wallet {
         if p.receiver != own {
             bail!("this proposal is not addressed to you");
         }
-        // A cert-backed spend stays confirmable until its certificate's
-        // admissibility boundary (ADR-0040 §6). That needs the station's delivery
-        // grace, which no wallet holds, so the station judges it: a late
-        // confirmation is refused at no cost, a wrongly refused one costs the
-        // receiver the payment.
-        if p.cert_id.is_none() && now > p.expires_at {
+        // A cert-backed spend (a positive amount naming a certificate) stays
+        // confirmable until its certificate's admissibility boundary (ADR-0040
+        // §6). That needs the station's delivery grace, which no wallet holds, so
+        // the station judges it: a late confirmation is refused at no cost, a
+        // wrongly refused one costs the receiver the payment.
+        let cert_backed_spend = p.cert_id.is_some() && p.amount_centi > 0;
+        if !cert_backed_spend && now > p.expires_at {
             bail!("this proposal has expired");
         }
         let summary = confirm_summary(p);

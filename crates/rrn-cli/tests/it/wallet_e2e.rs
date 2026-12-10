@@ -949,6 +949,87 @@ async fn confirm_signs_a_cert_backed_spend_past_its_own_expiry() {
     h.shutdown().await;
 }
 
+/// An ordinary proposal past its own expiry is refused before the receiver
+/// signs: the station would refuse the confirmation anyway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirm_refuses_an_ordinary_proposal_past_its_expiry() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home_a, a) = init_wallet(dir.path(), "a", &h.station_addr).await;
+    let (home_b, _b) = init_wallet(dir.path(), "b", &h.station_addr).await;
+    let paid = wjson(&home_b, &["pay", &a, "1.00", "--expires-in=-5"]).await;
+    let tx_id = paid["tx_id"].as_str().unwrap().to_string();
+    let out = dir.path().join("sheet");
+    wjson(&home_b, &["export", "qr", "--out", out.to_str().unwrap()]).await;
+    let sheet = out.join("bundle.txt");
+
+    let stderr = wfail(
+        &home_a,
+        Some(PASS),
+        &["confirm", &tx_id, "--from", sheet.to_str().unwrap()],
+    )
+    .await;
+    assert!(
+        stderr.contains("this proposal has expired"),
+        "got: {stderr}"
+    );
+    assert_eq!(pending_rows(&home_a, &a), 0, "nothing was signed");
+    h.shutdown().await;
+}
+
+/// Only a positive amount naming a certificate is judged by the certificate's
+/// window (`LedgerSnapshot::confirmable_until`); an expired payment request
+/// naming one is refused locally like any other proposal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirm_refuses_an_expired_payment_request_naming_a_certificate() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home_a, a) = init_wallet(dir.path(), "a", &h.station_addr).await;
+    let (home_b, b) = init_wallet(dir.path(), "b", &h.station_addr).await;
+    let kp = member_key(&home_b);
+    let b_addr: Address = b.parse().unwrap();
+    let now = now_secs();
+    let request = TransactionProposal::new(
+        b_addr,
+        a.parse().unwrap(),
+        -200,
+        None,
+        0,
+        now - 1_000,
+        now - 900,
+    )
+    .with_certificate(rrn_ledger::escrow::CertId(Hash::of(b"cert")));
+    let tx_id = hex(&request.id.to_bytes());
+    let signed = SignedProposal::sign(request, &kp);
+    let entry = OutboxEntry::wrapping(b_addr, 0, Hash::from_bytes([0u8; 32]), &signed, now);
+    let bundle = Bundle::new(
+        vec![EntryEnvelope::from_signed(&SignedPayload::sign(entry, &kp))],
+        now,
+    )
+    .encode();
+    let carried = dir.path().join("payload.bundle");
+    std::fs::write(&carried, bundle).unwrap();
+
+    let stderr = wfail(
+        &home_a,
+        Some(PASS),
+        &[
+            "confirm",
+            &tx_id,
+            "--from",
+            carried.to_str().unwrap(),
+            "--accept-debit",
+        ],
+    )
+    .await;
+    assert!(
+        stderr.contains("this proposal has expired"),
+        "got: {stderr}"
+    );
+    assert_eq!(pending_rows(&home_a, &a), 0, "nothing was signed");
+    h.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confirm_refuses_a_proposal_not_addressed_to_you() {
     let h = Harness::start(false).await;
