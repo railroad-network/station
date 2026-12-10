@@ -493,7 +493,8 @@ wallet, which is why you restore only once everything has arrived. Certificates 
 what was spent against them may be out of date, so return them
 (`rrn wallet cert return`) and request new ones. Such a return declares the
 whole cap spent, so its headroom stays reserved until the certificate's
-admissibility boundary (its expiry plus the delivery grace) rather than coming
+admissibility boundary (its expiry plus the delivery grace and the clock-skew
+tolerance) rather than coming
 back at once. The wallet enforces this after a restore it notices. A key that has only ever been used on a phone starts its
 laptop chain with `rrn wallet sync --start-new-chain`.
 
