@@ -1427,10 +1427,15 @@ fn copy_home(from: &Path, to: &Path) {
 }
 
 /// Replaces `home` with the files of `backup`, as restoring a whole-home
-/// backup does.
+/// backup does. The copy is made beside the home before the home is removed,
+/// so its `wallet.db` never takes the old one's inode: a filesystem that
+/// reuses inode numbers (ext4 does) would otherwise make the binding match
+/// by chance. Same-inode restores have their own tests.
 fn restore_home(backup: &Path, home: &Path) {
+    let staged = home.with_extension("restoring");
+    copy_home(backup, &staged);
     std::fs::remove_dir_all(home).unwrap();
-    copy_home(backup, home);
+    std::fs::rename(&staged, home).unwrap();
 }
 
 fn set_wallet_meta(home: &Path, key: &str, value: &str) {
