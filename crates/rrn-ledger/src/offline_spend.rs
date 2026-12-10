@@ -203,8 +203,7 @@ pub fn verify_offline_spend(
         return CertExpired;
     }
 
-    let mut seen: BTreeSet<TransactionId> = BTreeSet::new();
-    seen.insert(p.id);
+    let mut prior_spends: BTreeSet<TransactionId> = BTreeSet::new();
     let mut spent: i64 = 0;
     for item in history {
         let Some(h) = item else {
@@ -218,7 +217,7 @@ pub fn verify_offline_spend(
             return MalformedHistory;
         }
         // A repeated presentation of the same spend is not new consumption.
-        if seen.insert(hp.id) {
+        if hp.id != p.id && prior_spends.insert(hp.id) {
             spent = spent.saturating_add(hp.amount_centi);
         }
     }
@@ -230,7 +229,7 @@ pub fn verify_offline_spend(
             attempted_centi: p.amount_centi,
         };
     }
-    if seen.len() > MAX_CERT_BACKED_SPENDS {
+    if prior_spends.len() >= MAX_CERT_BACKED_SPENDS {
         return SpendLimitReached;
     }
     Ok {
