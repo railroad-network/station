@@ -2044,6 +2044,10 @@ async fn certificates_do_not_survive_a_restore() {
         stderr.contains("declares the whole cap, so it frees no headroom"),
         "returning it frees nothing until the boundary (ADR-0040 §2): {stderr}"
     );
+    assert!(
+        stderr.contains("until its expiry plus the delivery grace and the clock-skew tolerance"),
+        "the boundary is spend_admissible_until: {stderr}"
+    );
     let returned = wjson(&home, &["cert", "return", &cert_id]).await;
     assert_eq!(returned["state"], "pending");
     h.shutdown().await;
