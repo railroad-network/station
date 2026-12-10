@@ -831,6 +831,46 @@ mod tests {
     }
 
     #[test]
+    fn an_append_that_fails_before_the_hook_leaves_the_guard_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let dir = GuardDir::open(tmp.path().join("guard"), &home, TargetOs::Other).unwrap();
+        let guard = Guard::new(&dir, member());
+        let held = Some(ChainHead {
+            position: 9,
+            entry_hash: [9u8; 32],
+        });
+        let before = Some(ChainHead {
+            position: 2,
+            entry_hash: [2u8; 32],
+        });
+        let next = ChainHead {
+            position: 3,
+            entry_hash: [3u8; 32],
+        };
+        guard.write(held).unwrap();
+        let stamp = std::fs::metadata(&guard.path).unwrap().modified().unwrap();
+
+        let err = guard
+            .advance_during(before, next, |_hook| {
+                Err(io::Error::other("refused before the hook"))
+            })
+            .unwrap_err();
+        assert_eq!(format!("{err:#}"), "refused before the hook");
+        assert_eq!(
+            guard.read().unwrap(),
+            Recorded::Head(held),
+            "a guard ahead of the home is not rolled back to it"
+        );
+        assert_eq!(
+            std::fs::metadata(&guard.path).unwrap().modified().unwrap(),
+            stamp,
+            "the guard file is not rewritten"
+        );
+    }
+
+    #[test]
     fn a_second_lock_on_one_key_is_refused_until_the_first_is_dropped() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
