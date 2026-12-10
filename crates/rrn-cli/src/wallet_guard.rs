@@ -22,8 +22,9 @@ use serde::{Deserialize, Serialize};
 /// Overrides the guard directory (tests, the demo, unusual layouts).
 pub(crate) const GUARD_DIR_ENV: &str = "RRN_WALLET_GUARD_DIR";
 
-/// The standard cache-directory tag (<https://bford.info/cachedir/>): borg,
-/// restic and `tar --exclude-caches` skip a directory holding it.
+/// The standard cache-directory tag (<https://bford.info/cachedir/>). borg
+/// and restic skip a directory holding it only when run with
+/// `--exclude-caches`, as does GNU tar.
 const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
 # This file is a cache directory tag created by rrn wallet.\n\
 # It keeps the wallet guard out of backups on purpose: a guard restored\n\
@@ -105,13 +106,14 @@ impl GuardDir {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 create_private_dir_all(&dir)
                     .with_context(|| format!("create the wallet guard dir {}", dir.display()))?;
-                exclude_from_backups(&dir, os)?;
             }
             Err(e) => {
                 return Err(e)
                     .with_context(|| format!("read the wallet guard dir {}", dir.display()))
             }
         }
+        restrict_to_owner(&dir)?;
+        exclude_from_backups(&dir, os)?;
         Ok(Self(
             std::fs::canonicalize(&dir).context("resolve the wallet guard dir")?,
         ))
@@ -154,30 +156,76 @@ fn create_private_dir_all(dir: &Path) -> io::Result<()> {
     builder.create(dir)
 }
 
-fn exclude_from_backups(dir: &Path, os: TargetOs) -> Result<()> {
-    match os {
-        TargetOs::Unix => std::fs::write(dir.join("CACHEDIR.TAG"), CACHEDIR_TAG)
-            .context("write CACHEDIR.TAG in the wallet guard dir"),
-        TargetOs::MacOs => {
-            let outcome = std::process::Command::new("/usr/bin/tmutil")
-                .arg("addexclusion")
-                .arg(dir)
-                .output();
-            let failure = match outcome {
-                Ok(out) if out.status.success() => None,
-                Ok(out) => Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-                Err(e) => Some(e.to_string()),
-            };
-            if let Some(why) = failure {
-                eprintln!(
-                    "could not exclude the wallet guard {} from Time Machine ({why}); exclude it \
-                     by hand so a restored backup cannot carry it",
-                    dir.display()
-                );
-            }
-            Ok(())
+/// Tightens a guard dir created or loosened by something else to `0700`.
+fn restrict_to_owner(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir)
+            .with_context(|| format!("read the wallet guard dir {}", dir.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).with_context(
+                || {
+                    format!(
+                        "restrict the wallet guard dir {} to its owner",
+                        dir.display()
+                    )
+                },
+            )?;
         }
-        TargetOs::Other => Ok(()),
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Marks the guard dir for exclusion from backups. Runs on every open, so a
+/// tag or exclusion that was removed, or never set on a dir made by hand, is
+/// put back.
+fn exclude_from_backups(dir: &Path, os: TargetOs) -> Result<()> {
+    if os == TargetOs::Other {
+        return Ok(());
+    }
+    let tag = dir.join("CACHEDIR.TAG");
+    match OpenOptions::new().write(true).create_new(true).open(&tag) {
+        Ok(mut file) => file
+            .write_all(CACHEDIR_TAG.as_bytes())
+            .context("write CACHEDIR.TAG in the wallet guard dir")?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).context("write CACHEDIR.TAG in the wallet guard dir"),
+    }
+    if os == TargetOs::MacOs && !excluded_from_time_machine(dir) {
+        let outcome = std::process::Command::new("/usr/bin/tmutil")
+            .arg("addexclusion")
+            .arg(dir)
+            .output();
+        let failure = match outcome {
+            Ok(out) if out.status.success() => None,
+            Ok(out) => Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(why) = failure {
+            eprintln!(
+                "could not exclude the wallet guard {} from Time Machine ({why}); exclude it by \
+                 hand so a restored backup cannot carry it",
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether `dir` carries the attribute `tmutil addexclusion` sets.
+fn excluded_from_time_machine(dir: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    return rustix::fs::getxattr_query(dir, "com.apple.metadata:com_apple_backup_excludeItem")
+        .is_ok();
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = dir;
+        false
     }
 }
 
@@ -475,6 +523,36 @@ mod tests {
         let other = tmp.path().join("other-guard");
         GuardDir::open(other.clone(), &home, TargetOs::Other).unwrap();
         assert!(!other.join("CACHEDIR.TAG").exists());
+    }
+
+    #[test]
+    fn an_existing_loose_guard_dir_is_tightened_and_excluded_on_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let dir = tmp.path().join("guard");
+        std::fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let os = TargetOs::current();
+        GuardDir::open(dir.clone(), &home, os).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            let tag = std::fs::read_to_string(dir.join("CACHEDIR.TAG")).unwrap();
+            assert!(tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"));
+        }
+        #[cfg(target_os = "macos")]
+        assert!(
+            excluded_from_time_machine(&dir),
+            "tmutil addexclusion ran on the existing dir"
+        );
     }
 
     #[test]
