@@ -407,7 +407,9 @@ pub enum WalletCertCmd {
     },
     /// List certificates the wallet holds.
     List,
-    /// Return an outstanding certificate early (chained record).
+    /// Return an outstanding certificate early (chained record). The return
+    /// declares what this wallet spent against it, or the whole cap when the
+    /// spend history is unknown; later spends past the declaration are refused.
     Return {
         /// The certificate id, hex or prefix.
         id: String,
@@ -2278,17 +2280,34 @@ impl Wallet {
         let keypair = self.unlock()?;
         let cert = self.load_held_cert(id)?;
         let now = now();
+        // The declaration bounds every later spend against the certificate
+        // (ADR-0040 §1). A home that does not know what was spent declares the
+        // cap: a stale total could convict the member for a spend another copy
+        // signed.
+        let id_hex = hex(&cert.payload.cert_id.0.to_bytes());
+        let spent = if self.cert_history_unknown(&id_hex)? {
+            cert.payload.cap_centi
+        } else {
+            self.cert_history_spent(&cert.payload.cert_id)?
+        };
         let record = CertificateReturn {
             member: Address::from_public_key(keypair.public_key()),
             cert_id: cert.payload.cert_id,
             returned_at: now,
+            spent_centi: Some(spent),
         };
         let signed = SignedPayload::sign(record, &keypair);
         self.append_record(&keypair, &signed, now)?;
-        let id = hex(&cert.payload.cert_id.0.to_bytes());
-        crate::emit(fmt, &json!({ "cert_id": id, "state": "pending" }), || {
-            Ok(format!("certificate {id} return signed (pending)"))
-        })
+        crate::emit(
+            fmt,
+            &json!({ "cert_id": id_hex, "state": "pending", "spent_centi": spent }),
+            || {
+                Ok(format!(
+                    "certificate {id_hex} return signed, declaring {} spent (pending)",
+                    fmt_commons(spent)
+                ))
+            },
+        )
     }
 
     fn cmd_export(

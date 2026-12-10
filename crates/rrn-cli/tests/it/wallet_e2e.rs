@@ -1909,6 +1909,62 @@ async fn certificates_do_not_survive_a_restore() {
     h.shutdown().await;
 }
 
+/// A copy of the home restored from before a certificate spend cannot know
+/// that spend, so its return declares the whole cap (ADR-0040 §7): the station
+/// admits it over the other copy's spend and records nothing. A stale total
+/// would declare 0 and be refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_a_history_unknown_certificate_declares_the_cap() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    let issued = wjson(&home, &["cert", "request", "5"]).await;
+    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
+
+    let backup = dir.path().join("backup");
+    copy_home(&home, &backup);
+    wjson(&home, &["pay", &h.station_addr, "2.00", "--cert", &cert_id]).await;
+    let submitted = wjson(&home, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
+
+    restore_home(&backup, &home);
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "anchored", "{synced}");
+    assert_eq!(
+        wjson(&home, &["cert", "list"]).await["certificates"][0]["history"],
+        "unknown"
+    );
+
+    let returned = wjson(&home, &["cert", "return", &cert_id]).await;
+    assert_eq!(returned["spent_centi"], 500, "{returned}");
+    let submitted = wjson(&home, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
+
+    let db = Database::open(&h.station_data_dir().join("station.db")).unwrap();
+    let station = *h.station_addr.parse::<Address>().unwrap().public_key();
+    let snap =
+        rrn_ledger::state::LedgerSnapshot::derive(&rrn_storage::log::AppendLog::new(&db), &station)
+            .unwrap();
+    let id = rrn_ledger::escrow::CertId(Hash::from_bytes(
+        rrn_station::core::unhex(&cert_id)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    ));
+    let state = snap.certificate(&id).unwrap();
+    assert_eq!(state.consumed_centi, 200, "the other copy's spend admitted");
+    match &state.status {
+        rrn_ledger::escrow::CertificateStatus::Returned { record, .. } => {
+            assert_eq!(record.payload.spent_centi, Some(500))
+        }
+        other => panic!("the return was not admitted: {other:?}"),
+    }
+    assert!(snap.equivocations().next().is_none());
+    h.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cert_import_is_history_unknown_and_must_be_ours() {
     let h = Harness::start(false).await;

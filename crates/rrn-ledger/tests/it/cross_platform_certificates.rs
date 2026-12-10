@@ -145,6 +145,7 @@ fn build_fixture() -> Fixture {
         member: member_addr,
         cert_id,
         returned_at: RETURNED_AT,
+        spent_centi: None,
     };
     let signed_return = SignedPayload::sign(return_record.clone(), &member);
     assert!(signed_return.verify().is_ok());

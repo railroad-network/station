@@ -153,6 +153,7 @@ fn append_cert_return(db: &Database, member: &Keypair, cert: CertId) {
         cert_id: cert,
         member: addr(member),
         returned_at: 2_000,
+        spent_centi: None,
     };
     AppendLog::new(db)
         .append(SignedPayload::sign(ret, member), 0)

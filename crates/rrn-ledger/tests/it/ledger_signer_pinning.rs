@@ -281,7 +281,7 @@ fn a_forged_equivocation_record_takes_no_slot_and_the_genuine_one_still_lands() 
 
     let snap = LedgerSnapshot::derive(&AppendLog::new(&db), &station.public_key()).unwrap();
     assert!(
-        !snap.has_cert_equivocation(&cert_id),
+        !snap.has_cert_equivocation(&cert_id, EquivocationBasis::CertOverspend),
         "member-signed record must not occupy the dedup slot"
     );
     assert!(!snap.has_active_equivocation(&member_addr));
@@ -292,7 +292,7 @@ fn a_forged_equivocation_record_takes_no_slot_and_the_genuine_one_still_lands() 
         .append(SignedPayload::sign(record, &station), 0)
         .unwrap();
     let snap = LedgerSnapshot::derive(&AppendLog::new(&db), &station.public_key()).unwrap();
-    assert!(snap.has_cert_equivocation(&cert_id));
+    assert!(snap.has_cert_equivocation(&cert_id, EquivocationBasis::CertOverspend));
     assert!(snap.has_active_equivocation(&member_addr));
     assert_eq!(snap.equivocations().count(), 1);
 }

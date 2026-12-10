@@ -145,23 +145,23 @@ impl Default for CreditConfig {
 /// `Settled` amounts are already in the balance and `Cancelled` ones never will
 /// be, so neither contributes.
 ///
-/// A still-`Proposed` transaction whose `expires_at` has passed (beyond the
-/// engine's clock-skew tolerance) no longer counts: the engine refuses a
-/// confirmation past that same boundary, so the debit can never land, and
-/// holding its headroom forever would let a counterparty who simply ignores a
-/// proposal permanently shrink the sender's credit.
+/// A still-`Proposed` transaction no longer counts once the engine would refuse
+/// its confirmation ([`LedgerSnapshot::confirmable_until`]): the debit can never
+/// land, and holding its headroom forever would let a counterparty who simply
+/// ignores a proposal permanently shrink the sender's credit. For an ordinary
+/// proposal that is its `expires_at` plus skew; for a cert-backed spend, its
+/// certificate's admissibility boundary (ADR-0040 §6).
 ///
-/// # Outstanding certificate reservations (ADR-0021 §2)
+/// # Certificate reservations (ADR-0021 §2, ADR-0040 §1)
 ///
-/// Each of `party`'s outstanding [headroom certificates](crate::escrow) reserves
-/// its *remaining* cap (`cap_centi − consumed_centi`, floored at 0) here, exactly
-/// as a pending signed debit does: issuing a certificate paid for that headroom
-/// up front so a later cert-backed spend can be admitted without a fresh floor
-/// check. The reservation releases when a spend against the certificate can no
-/// longer be admitted — past [`escrow::spend_admissible_until`](crate::escrow::spend_admissible_until),
-/// the *single shared boundary* the cert-backed-spend admission bound also uses — mirroring
-/// the proposal-expiry release discipline (ADR-0018 point 2). `config` supplies
-/// that boundary's grace and skew.
+/// Each of `party`'s [headroom certificates](crate::escrow) reserves
+/// [`CertificateState::reserved_centi`](crate::escrow::CertificateState::reserved_centi)
+/// here, exactly as a pending signed debit does: what is left of its spend limit
+/// (the cap, or a return's declaration) after what was consumed, until
+/// [`escrow::spend_admissible_until`](crate::escrow::spend_admissible_until) — the
+/// single shared boundary the cert-backed-spend admission bound also uses —
+/// mirroring the proposal-expiry release discipline (ADR-0018 point 2). `config`
+/// supplies that boundary's grace and skew.
 pub fn committed_debits_centi(
     snapshot: &LedgerSnapshot,
     party: &Address,
@@ -172,11 +172,7 @@ pub fn committed_debits_centi(
     for (_, state) in snapshot.iter() {
         let (proposal, receiver_committed) = match state {
             TransactionState::Proposed { proposal } => {
-                let expiry_cutoff = proposal
-                    .payload
-                    .expires_at
-                    .saturating_add(crate::engine::CLOCK_SKEW_TOLERANCE_SECS);
-                if now > expiry_cutoff {
+                if now > snapshot.confirmable_until(&proposal.payload, config) {
                     // Expired unconfirmed: the engine will never accept its
                     // confirmation, so it can no longer bind its sender.
                     continue;
@@ -197,15 +193,8 @@ pub fn committed_debits_centi(
         };
         total = total.saturating_add(debit);
     }
-    // Outstanding certificate reservations: the remaining cap of each of the
-    // member's *live* certificates (unreturned and still admissible — the shared
-    // escrow boundary). Past that boundary a certificate reserves nothing, so it
-    // is excluded by `live_certs_of`, exactly the cert-backed-spend admission bound and the
-    // proposal-expiry release discipline (ADR-0021 §2, ADR-0018 point 2).
-    for cert_state in snapshot.live_certs_of(party, now, config) {
-        let cert = &cert_state.certificate.payload;
-        let remaining = cert.cap_centi.saturating_sub(cert_state.consumed_centi);
-        total = total.saturating_add(remaining.max(0));
+    for cert_state in snapshot.certs_of(party) {
+        total = total.saturating_add(cert_state.reserved_centi(now, config));
     }
     total
 }

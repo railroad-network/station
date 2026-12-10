@@ -33,9 +33,9 @@ use crate::enrollment::{EnrollmentAction, EnrollmentBasis, EnrollmentRecord, ENR
 use crate::escrow::{
     spend_admissible_until, CertId, CertificateRequest, CertificateReturn, CertificateState,
     CertificateStatus, EquivocationBasis, EquivocationId, EquivocationRecord,
-    EquivocationVerdictRecord, HeadroomCertificate, RequestId, SignedEquivocationRecord,
-    SignedHeadroomCertificate, VerdictDecision, CERTIFICATE_KIND, CERT_REQUEST_KIND,
-    CERT_RETURN_KIND, EQUIVOCATION_KIND, EQUIVOCATION_VERDICT_KIND,
+    EquivocationVerdictRecord, HeadroomCertificate, RequestId, SignedCertificateReturn,
+    SignedEquivocationRecord, SignedHeadroomCertificate, VerdictDecision, CERTIFICATE_KIND,
+    CERT_REQUEST_KIND, CERT_RETURN_KIND, EQUIVOCATION_KIND, EQUIVOCATION_VERDICT_KIND,
 };
 use crate::settlement::{SettlementRecord, SETTLEMENT_KIND};
 use crate::transaction::{
@@ -400,12 +400,12 @@ pub struct LedgerSnapshot {
     /// with [`EquivocationRecord::verify_evidence`] before acting on it, so an
     /// unverified record here is not itself a consequence.
     equivocations: BTreeMap<EquivocationId, SignedEquivocationRecord>,
-    /// Dedup index: the equivocation already recorded against a certificate
-    /// (cert-overspend basis). One record per certificate — repeated overspend
-    /// attempts against an already-recorded cert append nothing further (the
+    /// Dedup index: the equivocation already recorded against a certificate on a
+    /// certificate basis (cert-overspend or cert-return). One record per
+    /// `(certificate, basis)` — repeated breaches append nothing further (the
     /// spends are still refused). A cert belongs to one member, so the cert id
-    /// alone keys the `(member, cert)` dedup.
-    equivocation_by_cert: BTreeMap<CertId, EquivocationId>,
+    /// and basis key the ADR-0025 §1 case identity `(member, basis, cert)`.
+    equivocation_by_cert: BTreeMap<(CertId, EquivocationBasis), EquivocationId>,
     /// Dedup index: the equivocation already recorded against an author's outbox
     /// position (outbox-fork basis), keyed by `(author pubkey, position)`.
     equivocation_by_fork: BTreeMap<([u8; 32], u64), EquivocationId>,
@@ -1025,21 +1025,32 @@ impl LedgerSnapshot {
     }
 
     /// Folds a decoded certificate return (`CERT_RETURN_KIND`): retires an
-    /// Outstanding certificate to `Returned`. Replay re-checks the one structural
-    /// invariant that matters — the return's member is the certificate's member —
-    /// so a stranger's gossiped return cannot release someone else's escrow. A
-    /// duplicate return keeps the first (tolerated at replay; refused at the
-    /// engine); a return of an unknown certificate is ignored.
+    /// Outstanding certificate to `Returned` with its declared amount (ADR-0040
+    /// §1). Replay re-checks the invariants the engine enforced — the return's
+    /// member is the certificate's member, and the declaration lies between what
+    /// was consumed and the cap — so a stranger's gossiped return cannot release
+    /// someone else's escrow and a hostile log copy cannot release more than the
+    /// engine would. A duplicate return keeps the first (tolerated at replay;
+    /// refused at the engine); a return of an unknown certificate is ignored.
     fn apply_cert_return(
         &mut self,
         return_record: CertificateReturn,
         entry: &LogEntry,
     ) -> Result<()> {
         if let Some(state) = self.certificates.get_mut(&return_record.cert_id) {
+            let declared_centi = state.declared_by(return_record.spent_centi);
             if return_record.member == state.certificate.payload.member
                 && matches!(state.status, CertificateStatus::Outstanding)
+                && state.admits_declaration(declared_centi)
             {
-                state.status = CertificateStatus::Returned { at_seq: entry.seq };
+                state.status = CertificateStatus::Returned {
+                    at_seq: entry.seq,
+                    record: SignedCertificateReturn {
+                        payload: return_record,
+                        signer: entry.payload.signer,
+                        signature: entry.payload.signature,
+                    },
+                };
             }
         }
         Ok(())
@@ -1072,13 +1083,10 @@ impl LedgerSnapshot {
         if stored.signer != *station {
             return Ok(());
         }
-        let cap = match record.basis {
-            EquivocationBasis::CertOverspend => record
-                .cert_id
-                .and_then(|c| self.certificates.get(&c))
-                .map(|c| c.certificate.payload.cap_centi),
-            EquivocationBasis::OutboxFork => None,
-        };
+        let cap = record
+            .cert_id
+            .and_then(|c| self.certificates.get(&c))
+            .map(|c| c.certificate.payload.cap_centi);
         if !record.verify_evidence(cap) {
             tracing::warn!(
                 member = ?record.member,
@@ -1088,9 +1096,11 @@ impl LedgerSnapshot {
         }
         let id = record.equivocation_id;
         match record.basis {
-            EquivocationBasis::CertOverspend => {
+            EquivocationBasis::CertOverspend | EquivocationBasis::CertReturn => {
                 if let Some(cert_id) = record.cert_id {
-                    self.equivocation_by_cert.entry(cert_id).or_insert(id);
+                    self.equivocation_by_cert
+                        .entry((cert_id, record.basis))
+                        .or_insert(id);
                 }
             }
             EquivocationBasis::OutboxFork => {
@@ -1313,24 +1323,46 @@ impl LedgerSnapshot {
     /// structural set; callers that care about time reach for
     /// [`live_certs_of`](Self::live_certs_of) instead.
     pub fn outstanding_certs_of(&self, member: &Address) -> Vec<&CertificateState> {
+        self.certs_of(member)
+            .filter(|c| matches!(c.status, CertificateStatus::Outstanding))
+            .collect()
+    }
+
+    /// The instant past which the admission clock refuses a confirmation of `p`,
+    /// and past which the debt floor stops counting it while still `Proposed`.
+    /// An ordinary proposal's is its `expires_at` plus skew; a cert-backed
+    /// spend's is its certificate's [`spend_admissible_until`] (ADR-0040 §6).
+    pub fn confirmable_until(&self, p: &TransactionProposal, config: &CreditConfig) -> i64 {
+        match p.cert_id.and_then(|c| self.certificates.get(&c)) {
+            Some(state) if state.certificate.payload.member == p.sender && p.amount_centi > 0 => {
+                spend_admissible_until(&state.certificate.payload, config)
+            }
+            _ => p
+                .expires_at
+                .saturating_add(crate::engine::CLOCK_SKEW_TOLERANCE_SECS),
+        }
+    }
+
+    /// Every certificate held by `member`, returned or not, in content-id order —
+    /// the set whose [`reserved_centi`](CertificateState::reserved_centi) the
+    /// debt floor sums.
+    pub fn certs_of(&self, member: &Address) -> impl Iterator<Item = &CertificateState> + '_ {
+        let member = *member;
         self.certificates
             .values()
-            .filter(|c| {
-                c.certificate.payload.member == *member
-                    && matches!(c.status, CertificateStatus::Outstanding)
-            })
-            .collect()
+            .filter(move |c| c.certificate.payload.member == member)
     }
 
     /// Every *live* certificate held by `member` as of `now`: outstanding
     /// (unreturned) **and** still within the window in which a spend against it
     /// could be admitted ([`spend_admissible_until`](crate::escrow::spend_admissible_until)).
     ///
-    /// This is the set that both reserves headroom
-    /// ([`crate::credit::committed_debits_centi`]) and counts toward the issuance
-    /// limit (`cert_max_outstanding`): a certificate past its admissibility
-    /// boundary reserves nothing, so it must not block new issuance or appear as
-    /// usable — exactly as an expired proposal stops counting (ADR-0018 point 2).
+    /// This is the set that counts toward the issuance limit
+    /// (`cert_max_outstanding`): a certificate past its admissibility boundary
+    /// reserves nothing, so it must not block new issuance or appear as usable —
+    /// exactly as an expired proposal stops counting (ADR-0018 point 2). A
+    /// returned certificate does not count, though it may still reserve the
+    /// residual of its declaration ([`certs_of`](Self::certs_of)).
     pub fn live_certs_of(
         &self,
         member: &Address,
@@ -1362,11 +1394,11 @@ impl LedgerSnapshot {
             .collect()
     }
 
-    /// Whether an equivocation is already recorded against `cert_id`
-    /// (cert-overspend). The station consults this before appending so a repeated
-    /// overspend attempt refuses the spend without appending a second record.
-    pub fn has_cert_equivocation(&self, cert_id: &CertId) -> bool {
-        self.equivocation_by_cert.contains_key(cert_id)
+    /// Whether an equivocation on `basis` is already recorded against `cert_id`.
+    /// The station consults this before appending so a repeated breach refuses
+    /// the spend without appending a second record.
+    pub fn has_cert_equivocation(&self, cert_id: &CertId, basis: EquivocationBasis) -> bool {
+        self.equivocation_by_cert.contains_key(&(*cert_id, basis))
     }
 
     /// Whether an equivocation is already recorded against `member`'s outbox
@@ -1382,8 +1414,9 @@ impl LedgerSnapshot {
     /// residual).
     pub fn equivocation_for_cert(&self, cert_id: &CertId) -> Option<&SignedEquivocationRecord> {
         self.equivocation_by_cert
-            .get(cert_id)
-            .and_then(|id| self.equivocations.get(id))
+            .iter()
+            .find(|((cert, _), _)| cert == cert_id)
+            .and_then(|(_, id)| self.equivocations.get(id))
     }
 
     /// Every equivocation record on the log, in content-id order.
@@ -1712,6 +1745,7 @@ mod tests {
                     member: Address::from_public_key(a.public_key()),
                     cert_id: cert.cert_id,
                     returned_at: 1,
+                    spent_centi: None,
                 }),
             ),
             (EQUIVOCATION_KIND, to_canonical_bytes(equiv.clone())),
@@ -1881,6 +1915,7 @@ mod tests {
             member,
             cert_id,
             returned_at: 200,
+            spent_centi: None,
         };
 
         {
@@ -2005,16 +2040,19 @@ mod tests {
             member: Address::from_public_key(mallory.public_key()),
             cert_id,
             returned_at: 150,
+            spent_centi: None,
         };
         let first_return = CertificateReturn {
             member,
             cert_id,
             returned_at: 200,
+            spent_centi: None,
         };
         let second_return = CertificateReturn {
             member,
             cert_id,
             returned_at: 300,
+            spent_centi: None,
         };
         {
             let mut log = AppendLog::new(&db);
@@ -2032,7 +2070,7 @@ mod tests {
         let state = snapshot.certificate(&cert_id).expect("certificate present");
         assert!(matches!(
             state.status,
-            CertificateStatus::Returned { at_seq: 4 }
+            CertificateStatus::Returned { at_seq: 4, .. }
         ));
     }
 
@@ -2084,7 +2122,7 @@ mod tests {
         // Replay ignores it: it neither reserves the dedup slot nor surfaces.
         let snap = LedgerSnapshot::derive(&AppendLog::new(&db), &station.public_key()).unwrap();
         assert!(
-            !snap.has_cert_equivocation(&cert_id),
+            !snap.has_cert_equivocation(&cert_id, EquivocationBasis::CertOverspend),
             "bogus record must not reserve the slot"
         );
         assert!(snap.equivocation_for_cert(&cert_id).is_none());
@@ -2102,7 +2140,7 @@ mod tests {
             .append(SignedPayload::sign(genuine, &station), 0)
             .unwrap();
         let snap = LedgerSnapshot::derive(&AppendLog::new(&db), &station.public_key()).unwrap();
-        assert!(snap.has_cert_equivocation(&cert_id));
+        assert!(snap.has_cert_equivocation(&cert_id, EquivocationBasis::CertOverspend));
         assert_eq!(snap.equivocations().count(), 1);
     }
     #[test]

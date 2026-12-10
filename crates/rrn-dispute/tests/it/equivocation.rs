@@ -233,6 +233,49 @@ fn case_opens_by_replay_with_the_right_subject() {
 }
 
 #[test]
+fn a_cert_return_breach_is_its_own_case() {
+    let fx = setup();
+    let cert = equivocation_cases(&fx.db, &fx.station.public_key()).unwrap()[0]
+        .cert_id
+        .unwrap();
+    // The subject declared 100 spent on returning the certificate, then signed
+    // 150 of spends to the payee (ADR-0040 §3).
+    let ret = rrn_ledger::escrow::CertificateReturn {
+        member: addr(&fx.subject),
+        cert_id: cert,
+        returned_at: T,
+        spent_centi: Some(100),
+    };
+    let evidence = vec![
+        EvidenceItem::from_signed(&SignedPayload::sign(ret, &fx.subject)),
+        cert_spend(&fx.subject, &addr(&fx.payee), cert, 150, 7),
+    ];
+    let record = EquivocationRecord::new(
+        addr(&fx.subject),
+        EquivocationBasis::CertReturn,
+        Some(cert),
+        evidence,
+        T,
+    );
+    assert!(record.verify_evidence(None));
+    AppendLog::new(&fx.db)
+        .append(SignedPayload::sign(record, &fx.station), T)
+        .unwrap();
+
+    // Case identity is `(subject, basis, cert)`: the overspend and the return
+    // breach on one certificate are two cases.
+    let cases = equivocation_cases(&fx.db, &fx.station.public_key()).unwrap();
+    assert_eq!(cases.len(), 2);
+    let breach = cases
+        .iter()
+        .find(|c| c.basis == EquivocationBasis::CertReturn)
+        .expect("a cert-return case");
+    assert_eq!(breach.subject, addr(&fx.subject));
+    assert_eq!(breach.cert_id, Some(cert));
+    assert!(breach.payees.contains(&addr(&fx.payee)));
+}
+
+#[test]
 fn two_proofs_of_one_offence_are_one_case() {
     let fx = setup();
     // A second, distinct valid proof of the *same* (subject, cert) overspend
