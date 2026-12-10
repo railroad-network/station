@@ -22,10 +22,13 @@ use serde::{Deserialize, Serialize};
 /// Overrides the guard directory (tests, the demo, unusual layouts).
 pub(crate) const GUARD_DIR_ENV: &str = "RRN_WALLET_GUARD_DIR";
 
-/// The standard cache-directory tag (<https://bford.info/cachedir/>). borg
-/// and restic skip a directory holding it only when run with
-/// `--exclude-caches`, as does GNU tar.
-const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+/// The line a cache-directory tag must start with.
+const CACHEDIR_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
+
+/// The rest of the standard cache-directory tag
+/// (<https://bford.info/cachedir/>). borg and restic skip a directory holding
+/// it only when run with `--exclude-caches`, as does GNU tar.
+const CACHEDIR_NOTE: &str = "\n\
 # This file is a cache directory tag created by rrn wallet.\n\
 # It keeps the wallet guard out of backups on purpose: a guard restored\n\
 # together with a wallet home cannot catch that restore.\n";
@@ -185,19 +188,16 @@ fn restrict_to_owner(dir: &Path) -> Result<()> {
 }
 
 /// Marks the guard dir for exclusion from backups. Runs on every open, so a
-/// tag or exclusion that was removed, or never set on a dir made by hand, is
-/// put back.
+/// tag or exclusion that was removed or never set on a dir made by hand, or a
+/// tag that lost its signature line, is put back.
 fn exclude_from_backups(dir: &Path, os: TargetOs) -> Result<()> {
     if os == TargetOs::Other {
         return Ok(());
     }
     let tag = dir.join("CACHEDIR.TAG");
-    match OpenOptions::new().write(true).create_new(true).open(&tag) {
-        Ok(mut file) => file
-            .write_all(CACHEDIR_TAG.as_bytes())
-            .context("write CACHEDIR.TAG in the wallet guard dir")?,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e).context("write CACHEDIR.TAG in the wallet guard dir"),
+    if !std::fs::read(&tag).is_ok_and(|b| b.starts_with(CACHEDIR_SIGNATURE.as_bytes())) {
+        std::fs::write(&tag, [CACHEDIR_SIGNATURE, CACHEDIR_NOTE].concat())
+            .context("write CACHEDIR.TAG in the wallet guard dir")?;
     }
     if os == TargetOs::MacOs && !excluded_from_time_machine(dir) {
         if let Err(why) = exclude_from_time_machine(dir) {
@@ -569,9 +569,20 @@ mod tests {
         let written = std::fs::read_to_string(&tag).unwrap();
         assert!(written.starts_with("Signature: 8a477f597d28d172789f06886806bc55"));
 
-        std::fs::write(&tag, "edited").unwrap();
+        let edited = "Signature: 8a477f597d28d172789f06886806bc55\nedited";
+        std::fs::write(&tag, edited).unwrap();
         GuardDir::open(dir.clone(), &home, TargetOs::Unix).unwrap();
-        assert_eq!(std::fs::read_to_string(&tag).unwrap(), "edited");
+        assert_eq!(std::fs::read_to_string(&tag).unwrap(), edited);
+
+        for damaged in ["", "Signature: 8a47"] {
+            std::fs::write(&tag, damaged).unwrap();
+            GuardDir::open(dir.clone(), &home, TargetOs::Unix).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&tag).unwrap(),
+                written,
+                "{damaged:?} is repaired"
+            );
+        }
 
         let other = tmp.path().join("other-guard");
         GuardDir::open(other.clone(), &home, TargetOs::Other).unwrap();
