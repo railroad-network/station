@@ -582,8 +582,8 @@ pub struct CreditSection {
     /// [`DEFAULT_CERT_DELIVERY_GRACE_SECS`] (14 days). Must be ≥ 0.
     #[serde(default = "default_cert_delivery_grace_seconds")]
     pub cert_delivery_grace_seconds: i64,
-    /// The maximum number of simultaneously outstanding certificates one member
-    /// may hold. Defaults to [`DEFAULT_CERT_MAX_OUTSTANDING`] (4).
+    /// The maximum number of certificates still reserving headroom one member
+    /// may hold, returned or not. Defaults to [`DEFAULT_CERT_MAX_OUTSTANDING`] (4).
     #[serde(default = "default_cert_max_outstanding")]
     pub cert_max_outstanding: u32,
 }

@@ -206,7 +206,7 @@ compile until it does.
 | `tier2-stake` | transient | a Tier-2 confirmer does not clear the Member band past bootstrap grace |
 | `cert-misuse` | final | a cert-backed proposal is not a positive-amount spend — a payment request cannot ride an escrow (ADR-0021 §3–§4) |
 | `cert-unknown` | final | a cert-backed proposal (or return) names a certificate the station never issued (ADR-0021 §3) |
-| `cert-returned` | final | a cert-backed proposal (or return) names a certificate already returned (ADR-0021 §2–§3) |
+| `cert-returned` | final | a return names a certificate already returned, or a cert-backed proposal would take a returned certificate past the amount its return declared (ADR-0021 §2–§3, ADR-0040 §3) |
 | `cert-wrong-member` | final | a cert-backed proposal names a certificate belonging to another member than its sender (ADR-0021 §3) |
 | `cert-expired` | final | a cert-backed proposal arrived past its certificate's spend-admissibility boundary (validity + grace + skew — ADR-0021 §4) |
 | `cert-overspent` | final | a cert-backed spend would exceed its certificate's cap (ADR-0021 §5); the excess is refused and is equivocation evidence |

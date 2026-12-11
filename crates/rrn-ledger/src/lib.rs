@@ -229,13 +229,15 @@ pub enum Error {
         /// The configured maximum ([`credit::CreditConfig::cert_max_cap_centi`]).
         max: i64,
     },
-    /// The member already holds the maximum number of outstanding certificates
-    /// ([`credit::CreditConfig::cert_max_outstanding`]); they must return or let
-    /// one expire before requesting another (ADR-0021 §1).
-    #[error("too many outstanding certificates: {outstanding} held, max {max}")]
+    /// The member already holds the maximum number of certificates that still
+    /// reserve headroom ([`credit::CreditConfig::cert_max_outstanding`]),
+    /// returned or not; one must be spent out, returned with a declaration that
+    /// releases it, or reach its admissibility boundary before another is issued
+    /// (ADR-0021 §1).
+    #[error("too many outstanding certificates: {reserving} held, max {max}")]
     TooManyCertificates {
-        /// How many the member currently holds outstanding.
-        outstanding: u32,
+        /// How many of the member's certificates still reserve headroom.
+        reserving: u32,
         /// The configured ceiling.
         max: u32,
     },
@@ -243,9 +245,7 @@ pub enum Error {
     #[error("certificate not found")]
     UnknownCertificate,
     /// The certificate is not `Outstanding` (already returned), so it cannot be
-    /// returned again — returning is idempotent (ADR-0021 §2). Also the outcome
-    /// of a cert-backed spend against a certificate its member has since returned
-    /// (ADR-0021 §3, the "cert status Outstanding" admission check).
+    /// returned again — returning is idempotent (ADR-0021 §2).
     #[error("certificate is not outstanding (already returned)")]
     CertificateNotOutstanding,
     /// A proposal names a certificate but is not a spend the certificate can back:
@@ -285,6 +285,37 @@ pub enum Error {
         /// The amount this refused spend attempted, in centicommons.
         attempted_centi: i64,
     },
+    /// A cert-backed spend against a returned certificate would push its
+    /// cumulative admitted spend past the amount the return declared, while
+    /// staying within the cap (ADR-0040 §3). The return and the spends are
+    /// member-signed, so ingest records the conflict as `cert-return`
+    /// equivocation.
+    #[error(
+        "certificate returned: declared {declared_centi} spent, already consumed \
+         {consumed_centi}, this spend of {attempted_centi} exceeds the declaration"
+    )]
+    CertificateReturnExceeded {
+        /// The amount the admitted return declared spent, in centicommons.
+        declared_centi: i64,
+        /// Cumulative admitted cert-backed spend before this one, in centicommons.
+        consumed_centi: i64,
+        /// The amount this refused spend attempted, in centicommons.
+        attempted_centi: i64,
+    },
+    /// A certificate return declares less than was already admitted against the
+    /// certificate, or more than its cap (ADR-0040 §1).
+    #[error(
+        "return declaration invalid: declared {declared_centi}, consumed \
+         {consumed_centi}, cap {cap_centi}"
+    )]
+    ReturnDeclarationInvalid {
+        /// The declared amount (the cap when the return omitted it).
+        declared_centi: i64,
+        /// Cumulative admitted cert-backed spend, in centicommons.
+        consumed_centi: i64,
+        /// The certificate's cap, in centicommons.
+        cap_centi: i64,
+    },
     /// A proposal's `memo` exceeds [`transaction::MAX_MEMO_BYTES`]. Bounded at the
     /// front door so an admitted cert-backed spend is always small enough to embed
     /// verbatim as equivocation evidence (well under
@@ -296,9 +327,10 @@ pub enum Error {
     },
     /// A cert-backed spend was refused because the certificate has already
     /// admitted the maximum number of cert-backed spends
-    /// ([`escrow::MAX_EVIDENCE_ITEMS`] − 1). The cap keeps a cumulative overspend
-    /// provable within [`escrow::MAX_EVIDENCE_ITEMS`] evidence items (one slot
-    /// reserved for the refused spend) — ADR-0021 §5. The spend is
+    /// ([`escrow::MAX_CERT_BACKED_SPENDS`]). The cap keeps every cumulative
+    /// overspend or declaration breach provable within
+    /// [`escrow::MAX_EVIDENCE_ITEMS`] evidence items (slots reserved for the
+    /// refused spend and a return) — ADR-0021 §5, ADR-0040 §4. The spend is
     /// refused; it is not itself an equivocation (there is no second commitment).
     #[error("certificate has reached its cert-backed spend limit ({max} admitted spends)")]
     CertBackedSpendLimit {

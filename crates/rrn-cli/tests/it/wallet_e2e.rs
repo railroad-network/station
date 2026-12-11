@@ -826,8 +826,7 @@ async fn a_confirmation_whose_payment_never_arrives_can_be_abandoned() {
 /// over the sealed channel — as a hostile or buggy client could — and returns
 /// its transaction id.
 async fn submit_hand_signed(h: &Harness, home: &Path, receiver: &str, amount_centi: i64) -> String {
-    let contents = WalletContents::load_from_file(&home.join("member.rrnwallet"), PASS).unwrap();
-    let kp = Keypair::from_secret(contents.secret_key.clone());
+    let kp = member_key(home);
     let now = now_secs();
     let p = TransactionProposal::new(
         Address::from_public_key(kp.public_key()),
@@ -838,8 +837,20 @@ async fn submit_hand_signed(h: &Harness, home: &Path, receiver: &str, amount_cen
         now,
         now + 86_400,
     );
+    submit_signed_as(h, &kp, p).await
+}
+
+fn member_key(home: &Path) -> Keypair {
+    let contents = WalletContents::load_from_file(&home.join("member.rrnwallet"), PASS).unwrap();
+    Keypair::from_secret(contents.secret_key.clone())
+}
+
+/// Signs `p` with `kp` and submits it over the sealed channel; returns its
+/// transaction id.
+async fn submit_signed_as(h: &Harness, kp: &Keypair, p: TransactionProposal) -> String {
+    let now = now_secs();
     let tx_id = hex(&p.id.to_bytes());
-    let signed = SignedProposal::sign(p, &kp);
+    let signed = SignedProposal::sign(p, kp);
     let frame = rrn_station::rpc_envelope::frame_signed_record(
         &rrn_crypto::serialize::to_canonical_bytes(signed.payload.clone()),
         &signed.signer,
@@ -856,7 +867,7 @@ async fn submit_hand_signed(h: &Harness, home: &Path, receiver: &str, amount_cen
         + 1_000;
     client
         .call(
-            &kp,
+            kp,
             "submit_proposal",
             &serde_json::json!({ "signed_proposal": hex(&frame) }),
             nonce,
@@ -891,6 +902,131 @@ async fn confirm_shows_payment_request_and_requires_accept_debit() {
     assert_eq!(confirmed["proposal_amount_centi"], -500);
     assert_eq!(confirmed["counterparty"], b.as_str());
     assert_eq!(pending_rows(&home_a, &a), 1);
+    h.shutdown().await;
+}
+
+/// The station admits a confirmation of a cert-backed spend until the
+/// certificate's admissibility boundary, not the proposal's own expiry
+/// (ADR-0040 §6), so the receiver's wallet signs one past that expiry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirm_signs_a_cert_backed_spend_past_its_own_expiry() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home_b, b) = init_wallet(dir.path(), "b", &h.station_addr).await;
+    let (home_c, c) = init_wallet(dir.path(), "c", &h.station_addr).await;
+    pair_and_confirm(&h, &home_b, &b).await;
+    pair_and_confirm(&h, &home_c, &c).await;
+    wjson(&home_b, &["sync"]).await;
+    wjson(&home_c, &["sync"]).await;
+    let issued = wjson(&home_b, &["cert", "request", "5"]).await;
+    let cert = rrn_ledger::escrow::CertId(Hash::from_bytes(
+        rrn_station::core::unhex(issued["cert_id"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    ));
+    let now = now_secs();
+    let spend = TransactionProposal::new(
+        b.parse().unwrap(),
+        c.parse().unwrap(),
+        200,
+        None,
+        1,
+        now - 1_000,
+        now - 900,
+    )
+    .with_certificate(cert);
+    let tx_id = submit_signed_as(&h, &member_key(&home_b), spend).await;
+
+    let confirmed = wjson(&home_c, &["confirm", &tx_id]).await;
+    assert_eq!(confirmed["direction"], "you-receive", "{confirmed}");
+    let submitted = wjson(&home_c, &["submit"]).await;
+    assert_eq!(
+        submitted["applied"].as_u64().unwrap(),
+        1,
+        "admitted past expires_at plus skew: {submitted}"
+    );
+    h.shutdown().await;
+}
+
+/// An ordinary proposal past its own expiry is refused before the receiver
+/// signs: the station would refuse the confirmation anyway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirm_refuses_an_ordinary_proposal_past_its_expiry() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home_a, a) = init_wallet(dir.path(), "a", &h.station_addr).await;
+    let (home_b, _b) = init_wallet(dir.path(), "b", &h.station_addr).await;
+    let paid = wjson(&home_b, &["pay", &a, "1.00", "--expires-in=-5"]).await;
+    let tx_id = paid["tx_id"].as_str().unwrap().to_string();
+    let out = dir.path().join("sheet");
+    wjson(&home_b, &["export", "qr", "--out", out.to_str().unwrap()]).await;
+    let sheet = out.join("bundle.txt");
+
+    let stderr = wfail(
+        &home_a,
+        Some(PASS),
+        &["confirm", &tx_id, "--from", sheet.to_str().unwrap()],
+    )
+    .await;
+    assert!(
+        stderr.contains("this proposal has expired"),
+        "got: {stderr}"
+    );
+    assert_eq!(pending_rows(&home_a, &a), 0, "nothing was signed");
+    h.shutdown().await;
+}
+
+/// Only a positive amount naming a certificate is judged by the certificate's
+/// window (`LedgerSnapshot::confirmable_until`); an expired payment request
+/// naming one is refused locally like any other proposal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirm_refuses_an_expired_payment_request_naming_a_certificate() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home_a, a) = init_wallet(dir.path(), "a", &h.station_addr).await;
+    let (home_b, b) = init_wallet(dir.path(), "b", &h.station_addr).await;
+    let kp = member_key(&home_b);
+    let b_addr: Address = b.parse().unwrap();
+    let now = now_secs();
+    let request = TransactionProposal::new(
+        b_addr,
+        a.parse().unwrap(),
+        -200,
+        None,
+        0,
+        now - 1_000,
+        now - 900,
+    )
+    .with_certificate(rrn_ledger::escrow::CertId(Hash::of(b"cert")));
+    let tx_id = hex(&request.id.to_bytes());
+    let signed = SignedProposal::sign(request, &kp);
+    let entry = OutboxEntry::wrapping(b_addr, 0, Hash::from_bytes([0u8; 32]), &signed, now);
+    let bundle = Bundle::new(
+        vec![EntryEnvelope::from_signed(&SignedPayload::sign(entry, &kp))],
+        now,
+    )
+    .encode();
+    let carried = dir.path().join("payload.bundle");
+    std::fs::write(&carried, bundle).unwrap();
+
+    let stderr = wfail(
+        &home_a,
+        Some(PASS),
+        &[
+            "confirm",
+            &tx_id,
+            "--from",
+            carried.to_str().unwrap(),
+            "--accept-debit",
+        ],
+    )
+    .await;
+    assert!(
+        stderr.contains("this proposal has expired"),
+        "got: {stderr}"
+    );
+    assert_eq!(pending_rows(&home_a, &a), 0, "nothing was signed");
     h.shutdown().await;
 }
 
@@ -1904,8 +2040,180 @@ async fn certificates_do_not_survive_a_restore() {
         stderr.contains("spend history is not known"),
         "got: {stderr}"
     );
+    assert!(
+        stderr.contains("declares the whole cap, so it frees no headroom"),
+        "returning it frees nothing until the boundary (ADR-0040 §2): {stderr}"
+    );
+    assert!(
+        stderr.contains("until its expiry plus the delivery grace and the clock-skew tolerance"),
+        "the boundary is spend_admissible_until: {stderr}"
+    );
     let returned = wjson(&home, &["cert", "return", &cert_id]).await;
     assert_eq!(returned["state"], "pending");
+    h.shutdown().await;
+}
+
+/// A copy of the home restored from before a certificate spend cannot know
+/// that spend, so its return declares the whole cap (ADR-0040 §7): the station
+/// admits it over the other copy's spend and records nothing. A stale total
+/// would declare 0 and be refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_a_history_unknown_certificate_declares_the_cap() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    let issued = wjson(&home, &["cert", "request", "5"]).await;
+    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
+
+    let backup = dir.path().join("backup");
+    copy_home(&home, &backup);
+    wjson(&home, &["pay", &h.station_addr, "2.00", "--cert", &cert_id]).await;
+    let submitted = wjson(&home, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
+
+    restore_home(&backup, &home);
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "anchored", "{synced}");
+    assert_eq!(
+        wjson(&home, &["cert", "list"]).await["certificates"][0]["history"],
+        "unknown"
+    );
+
+    let returned = wjson(&home, &["cert", "return", &cert_id]).await;
+    assert_eq!(returned["spent_centi"], 500, "{returned}");
+    let submitted = wjson(&home, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
+
+    let db = Database::open(&h.station_data_dir().join("station.db")).unwrap();
+    let station = *h.station_addr.parse::<Address>().unwrap().public_key();
+    let snap =
+        rrn_ledger::state::LedgerSnapshot::derive(&rrn_storage::log::AppendLog::new(&db), &station)
+            .unwrap();
+    let id = rrn_ledger::escrow::CertId(Hash::from_bytes(
+        rrn_station::core::unhex(&cert_id)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    ));
+    let state = snap.certificate(&id).unwrap();
+    assert_eq!(state.consumed_centi, 200, "the other copy's spend admitted");
+    match &state.status {
+        rrn_ledger::escrow::CertificateStatus::Returned { record, .. } => {
+            assert_eq!(record.payload.spent_centi, Some(500))
+        }
+        other => panic!("the return was not admitted: {other:?}"),
+    }
+    assert!(snap.equivocations().next().is_none());
+    h.shutdown().await;
+}
+
+/// Once a return is signed, the wallet refuses to spend against the
+/// certificate: a spend past the declaration would convict the member
+/// (ADR-0040 §3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paying_against_a_returned_certificate_is_refused() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    let issued = wjson(&home, &["cert", "request", "5"]).await;
+    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
+    wjson(&home, &["pay", &h.station_addr, "1.00", "--cert", &cert_id]).await;
+    let returned = wjson(&home, &["cert", "return", &cert_id]).await;
+    assert_eq!(returned["spent_centi"], 100, "{returned}");
+
+    let list = wjson(&home, &["cert", "list"]).await;
+    let row = &list["certificates"][0];
+    assert_eq!(row["state"], "returned", "{list}");
+    assert_eq!(row["remaining_centi"], 0, "{list}");
+    let stderr = wfail(
+        &home,
+        Some(PASS),
+        &["pay", &h.station_addr, "1.00", "--cert", &cert_id],
+    )
+    .await;
+    assert!(stderr.contains("was returned"), "got: {stderr}");
+    let stderr = wfail(&home, Some(PASS), &["cert", "return", &cert_id]).await;
+    assert!(stderr.contains("already returned"), "got: {stderr}");
+    assert_eq!(pending_rows(&home, &member), 2, "spend and return only");
+
+    let submitted = wjson(&home, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), 2, "{submitted}");
+    let db = Database::open(&h.station_data_dir().join("station.db")).unwrap();
+    let station = *h.station_addr.parse::<Address>().unwrap().public_key();
+    let snap =
+        rrn_ledger::state::LedgerSnapshot::derive(&rrn_storage::log::AppendLog::new(&db), &station)
+            .unwrap();
+    assert!(snap.equivocations().next().is_none());
+    h.shutdown().await;
+}
+
+/// The station admits at most `MAX_CERT_BACKED_SPENDS` spends against one
+/// certificate and refuses the next with no record, so the wallet refuses to
+/// sign it: a receiver handed it would be voided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paying_past_the_certificate_spend_limit_is_refused() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    let issued = wjson(&home, &["cert", "request", "5"]).await;
+    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
+    let max = rrn_ledger::escrow::MAX_CERT_BACKED_SPENDS;
+    for _ in 0..max {
+        wjson(&home, &["pay", &h.station_addr, "0.01", "--cert", &cert_id]).await;
+    }
+
+    let stderr = wfail(
+        &home,
+        Some(PASS),
+        &["pay", &h.station_addr, "0.01", "--cert", &cert_id],
+    )
+    .await;
+    assert!(stderr.contains("has no spends left"), "got: {stderr}");
+    assert!(
+        stderr.contains(&format!("rrn wallet cert return {cert_id}")),
+        "got: {stderr}"
+    );
+    assert_eq!(pending_rows(&home, &member), max);
+    let submitted = wjson(&home, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), max as u64);
+    h.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spend_that_fails_to_append_leaves_the_certificate_history_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    let issued = wjson(&home, &["cert", "request", "5"]).await;
+    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
+
+    let guard = guard_dir(&home);
+    std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let stderr = wfail(
+        &home,
+        Some(PASS),
+        &["pay", &h.station_addr, "1.00", "--cert", &cert_id],
+    )
+    .await;
+    std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(stderr.contains("append to outbox"), "got: {stderr}");
+    assert_eq!(pending_rows(&home, &member), 0);
+    let list = wjson(&home, &["cert", "list"]).await;
+    assert_eq!(list["certificates"][0]["remaining_centi"], 500, "{list}");
+
+    wjson(&home, &["pay", &h.station_addr, "1.00", "--cert", &cert_id]).await;
+    let list = wjson(&home, &["cert", "list"]).await;
+    assert_eq!(list["certificates"][0]["remaining_centi"], 400, "{list}");
     h.shutdown().await;
 }
 

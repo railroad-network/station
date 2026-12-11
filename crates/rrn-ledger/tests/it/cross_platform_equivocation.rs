@@ -22,8 +22,8 @@ use rrn_crypto::serialize::to_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_ledger::escrow::{
-    CertId, EquivocationBasis, EquivocationRecord, EquivocationVerdictRecord, EvidenceItem,
-    VerdictDecision,
+    CertId, CertificateReturn, EquivocationBasis, EquivocationRecord, EquivocationVerdictRecord,
+    EvidenceItem, VerdictDecision,
 };
 use rrn_ledger::transaction::TransactionProposal;
 use rrn_protocol::outbox::OutboxEntry;
@@ -86,9 +86,13 @@ struct Fixture {
     cert_overspend: EquivocationVector,
     outbox_fork: EquivocationVector,
     verdict: VerdictVector,
+    /// A cert-return record (ADR-0040 §3): the member's return declaring
+    /// `DECLARED_CENTI`, then spends past it.
+    cert_return: EquivocationVector,
 }
 
 const CAP_CENTI: i64 = 500;
+const DECLARED_CENTI: i64 = 200;
 const RECORDED_AT: i64 = 1_700_100_000;
 const DECIDED_AT: i64 = 1_700_200_000;
 
@@ -161,6 +165,32 @@ fn build_fixture() -> Fixture {
     let signed_fork = SignedPayload::sign(fork.clone(), &station);
     assert!(signed_fork.verify().is_ok());
 
+    let declared_return = SignedPayload::sign(
+        CertificateReturn {
+            member: member_addr,
+            cert_id: cert,
+            returned_at: RECORDED_AT - 1,
+            spent_centi: Some(DECLARED_CENTI),
+        },
+        &member,
+    );
+    let return_evidence = vec![
+        EvidenceItem::from_signed(&declared_return),
+        cert_spend(&member, &receiver, 150, 3),
+        cert_spend(&member, &receiver, 100, 4),
+    ];
+    let cert_return = EquivocationRecord::new(
+        member_addr,
+        EquivocationBasis::CertReturn,
+        Some(cert),
+        return_evidence.clone(),
+        RECORDED_AT,
+    );
+    assert!(cert_return.verify_evidence(None), "cert-return proof");
+    let cert_return_id = cert_return.equivocation_id;
+    let signed_cert_return = SignedPayload::sign(cert_return.clone(), &station);
+    assert!(signed_cert_return.verify().is_ok());
+
     // An overturn verdict on the cert-overspend record.
     let verdict = EquivocationVerdictRecord {
         equivocation_id: overspend_id,
@@ -173,7 +203,8 @@ fn build_fixture() -> Fixture {
     Fixture {
         comment: "Cross-platform equivocation wire fixtures (ADR-0021 §5). A \
             station-signed EquivocationRecord on each basis (cert-overspend, with a cert_id; \
-            outbox-fork, without) and a station-signed EquivocationVerdictRecord (overturn). \
+            outbox-fork, without) and a station-signed EquivocationVerdictRecord (overturn), then \
+            a cert-return record (ADR-0040), whose evidence opens with the member's return. \
             Evidence items carry each member-signed artifact in full as a signer/sig/body triple. \
             canonical_hex is each record's canonical dCBOR (== From<T> for CBOR); signature_hex is \
             the station's Ed25519 signature over it; equivocation_id is the Blake3 content address \
@@ -212,6 +243,17 @@ fn build_fixture() -> Fixture {
             decided_at: DECIDED_AT.to_string(),
             canonical_hex: hex::encode(to_canonical_bytes(verdict)),
             signature_hex: hex::encode(signed_verdict.signature.to_bytes()),
+        },
+        cert_return: EquivocationVector {
+            station_pubkey: hex::encode(station.public_key().to_bytes()),
+            member_pubkey: hex::encode(member.public_key().to_bytes()),
+            basis: EquivocationBasis::CertReturn.as_str().to_string(),
+            cert_id: Some(cert.0.to_hex()),
+            recorded_at: RECORDED_AT.to_string(),
+            evidence: return_evidence.iter().map(EvidenceItemVector::of).collect(),
+            canonical_hex: hex::encode(to_canonical_bytes(cert_return)),
+            signature_hex: hex::encode(signed_cert_return.signature.to_bytes()),
+            equivocation_id: cert_return_id.0.to_hex(),
         },
     }
 }
@@ -285,6 +327,15 @@ fn committed_bytes_match_the_typed_encoders() {
         fx.outbox_fork.equivocation_id
     );
     assert_eq!(rec.basis, EquivocationBasis::OutboxFork);
+    assert!(rec.verify_evidence(None));
+
+    let bytes = hex::decode(&fx.cert_return.canonical_hex).unwrap();
+    let rec: EquivocationRecord = from_canonical_bytes(&bytes).unwrap();
+    assert_eq!(
+        rec.equivocation_id.0.to_hex(),
+        fx.cert_return.equivocation_id
+    );
+    assert_eq!(rec.basis, EquivocationBasis::CertReturn);
     assert!(rec.verify_evidence(None));
 
     // Verdict decodes and names the cert-overspend record.

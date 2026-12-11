@@ -1369,6 +1369,7 @@ fn assert_exactly_the_planted_equivocations(db_path: &Path, operator: Address, f
                     "the outbox-fork equivocation must be attributed to the forker"
                 );
             }
+            EquivocationBasis::CertReturn => panic!("no cert-return equivocation was planted"),
         }
     }
     assert_eq!(

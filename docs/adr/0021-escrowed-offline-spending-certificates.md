@@ -180,3 +180,21 @@ Concretely:
   follows
 - Design overview §12 entrance criterion 1 (escrowed headroom), §3.1
 - `crates/rrn-ledger/src/credit.rs`, `crates/rrn-ledger/src/engine.rs`
+
+## Amended by ADR-0040 (Accepted, 2026-12-08)
+
+[ADR-0040](0040-certificate-backed-spends-cannot-be-voided-by-their-signer.md)
+makes "admitted unconditionally" and "provably dishonest" hold against the
+spender's own levers. A `CertificateReturn` gains an additive `spent_centi` that
+declares what was spent. Admitting it releases `cap − spent_centi` at once and
+holds the rest until the admissibility boundary, and a return without the field
+holds the whole cap (this replaces §2's release of the remainder on return).
+Spends against a returned certificate admit up to the declaration. A spend past
+it is refused and recorded as equivocation under a new `cert-return` basis
+(§5). A certificate-backed spend that passes the certificate checks is exempt
+from the per-sender nonce ordering, and its proposal and confirmation are judged
+by `spend_admissible_until` instead of the proposal's own `expires_at` (§4).
+A certificate counts toward the §1 issuance limit while it reserves headroom,
+returned or not.
+The receiver's offline check also refuses a spend dated past its clock plus
+skew and one that expires before its certificate (§3).

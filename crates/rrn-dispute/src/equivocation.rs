@@ -287,7 +287,7 @@ impl EquivCase {
         buf.extend_from_slice(&self.subject.public_key().to_bytes());
         buf.push(basis_byte(self.basis));
         match self.basis {
-            EquivocationBasis::CertOverspend => {
+            EquivocationBasis::CertOverspend | EquivocationBasis::CertReturn => {
                 if let Some(cert) = self.cert_id {
                     buf.extend_from_slice(&cert.to_bytes());
                 }
@@ -307,6 +307,7 @@ fn basis_byte(basis: EquivocationBasis) -> u8 {
     match basis {
         EquivocationBasis::CertOverspend => 0,
         EquivocationBasis::OutboxFork => 1,
+        EquivocationBasis::CertReturn => 2,
     }
 }
 

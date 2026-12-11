@@ -49,8 +49,8 @@ use rrn_identity::address::Address;
 use rrn_identity::vouch::{Vouch, VOUCH_KIND_TAG};
 use rrn_ledger::enrollment::{EnrollmentAction, EnrollmentBasis};
 use rrn_ledger::escrow::{
-    EquivocationBasis, EquivocationId, EquivocationRecord, EquivocationVerdictRecord,
-    VerdictDecision, EQUIVOCATION_KIND, EQUIVOCATION_VERDICT_KIND,
+    EquivocationId, EquivocationRecord, EquivocationVerdictRecord, VerdictDecision,
+    EQUIVOCATION_KIND, EQUIVOCATION_VERDICT_KIND,
 };
 use rrn_ledger::state::{CancelReason, LedgerSnapshot, TransactionState};
 use rrn_storage::db::Database;
@@ -369,17 +369,10 @@ impl ScoringContext {
                 let Ok(record) = EquivocationRecord::try_from(cbor) else {
                     continue;
                 };
-                // The cert-overspend cap is read from the prefix's certificate;
-                // `verify_evidence` does not depend on the scoring instant, so the
-                // verdict of "does the evidence re-derive the conflict" is settled
-                // once here.
-                let cap = match record.basis {
-                    EquivocationBasis::CertOverspend => record
-                        .cert_id
-                        .and_then(|c| ledger.certificate(&c))
-                        .map(|c| c.certificate.payload.cap_centi),
-                    EquivocationBasis::OutboxFork => None,
-                };
+                let cap = record
+                    .cert_id
+                    .and_then(|c| ledger.certificate(&c))
+                    .map(|c| c.certificate.payload.cap_centi);
                 let verified = record.verify_evidence(cap);
                 equivocations_by_member
                     .entry(record.member)

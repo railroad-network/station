@@ -604,8 +604,13 @@ fn describe(v: &OfflineSpendVerdict) -> VerdictVector {
         OfflineSpendVerdict::WrongReceiver => out.kind = "wrong_receiver".to_string(),
         OfflineSpendVerdict::NotADebit => out.kind = "not_a_debit".to_string(),
         OfflineSpendVerdict::ProposalExpired => out.kind = "proposal_expired".to_string(),
+        OfflineSpendVerdict::ProposalFutureDated => out.kind = "proposal_future_dated".to_string(),
+        OfflineSpendVerdict::ProposalExpiresBeforeCertificate => {
+            out.kind = "proposal_expires_before_certificate".to_string()
+        }
         OfflineSpendVerdict::ProposalInadmissible => out.kind = "proposal_inadmissible".to_string(),
         OfflineSpendVerdict::MalformedHistory => out.kind = "malformed_history".to_string(),
+        OfflineSpendVerdict::SpendLimitReached => out.kind = "spend_limit_reached".to_string(),
     }
     out
 }

@@ -6,9 +6,11 @@
 //!
 //! - **signatures** verify, and a proposal is signed by the sender it names (a
 //!   confirmation by the receiver it names);
-//! - a **per-sender monotonic nonce** with no gaps and no duplicates;
+//! - a **per-sender monotonic nonce** with no gaps and no duplicates, except
+//!   for a certificate-backed spend (ADR-0040 §5);
 //! - a **timestamp window**: `proposed_at <= now <= expires_at`, with
-//!   [`CLOCK_SKEW_TOLERANCE_SECS`] of drift allowance either side;
+//!   [`CLOCK_SKEW_TOLERANCE_SECS`] of drift allowance either side; a
+//!   certificate-backed spend's end is its certificate's (ADR-0040 §6);
 //! - **uniqueness**: a proposal whose id is already in the log is rejected;
 //! - the **debt floor** ([`crate::credit`], ADR-0018): a debit whose signer
 //!   would be committed below the floor — counting settled balance and every
@@ -27,9 +29,9 @@ use rrn_identity::address::Address;
 use crate::credit::{check_floor, CreditConfig};
 use crate::dispute::{dispute_responses, SignedDispute, SignedDisputeResponse};
 use crate::escrow::{
-    spend_admissible_until, CertId, CertificateStatus, HeadroomCertificate,
-    SignedCertificateRequest, SignedCertificateReturn, SignedHeadroomCertificate,
-    MAX_EVIDENCE_ITEMS,
+    spend_admissible_until, CertBreach, CertId, CertSpendRefusal, CertificateStatus,
+    HeadroomCertificate, SignedCertificateRequest, SignedCertificateReturn,
+    SignedHeadroomCertificate, MAX_CERT_BACKED_SPENDS,
 };
 use crate::settlement::SettlementConfig;
 use crate::state::{CancelReason, CancellationRecord, LedgerSnapshot, TransactionState};
@@ -84,18 +86,21 @@ impl<'db> Engine<'db> {
     }
 
     /// Validates a cert-backed spend against the certificate it names (ADR-0021
-    /// §3–§4). All checks pass ⇒ the caller admits the spend **without** a
-    /// debt-floor check: the headroom was reserved at issuance.
+    /// §3–§4, ADR-0040). All checks pass ⇒ the caller admits the spend **without**
+    /// a debt-floor check, a nonce-ordering check or a proposal-expiry check: the
+    /// headroom was reserved at issuance, and the certificate's window is the
+    /// spend's window.
     ///
     /// The checks, in order, each with a typed error: the proposal is a
     /// positive-amount spend (the certificate holder must be the debtor — a
-    /// payment request cannot ride an escrow); the certificate exists; it is still
-    /// `Outstanding` (not returned); its member is the proposal's sender; `now` is
-    /// at or before the shared spend-admissibility boundary
-    /// ([`spend_admissible_until`]); and this spend fits within the certificate's
-    /// remaining allowance (`cap − consumed`). The overspend error carries the
-    /// three amounts structurally — equivocation assembly reads them at ingest,
-    /// never by string-matching.
+    /// payment request cannot ride an escrow); the certificate exists; its member
+    /// is the proposal's sender; `now` is at or before the shared
+    /// spend-admissibility boundary ([`spend_admissible_until`]); this spend keeps
+    /// cumulative consumption within the cap, and then within the amount a return
+    /// declared ([`CertificateState::breach_by`]); and the certificate has room
+    /// for one more admitted spend. The breach errors carry their amounts
+    /// structurally — equivocation assembly reads them at ingest, never by
+    /// string-matching.
     fn check_cert_backed(
         &self,
         snapshot: &LedgerSnapshot,
@@ -111,11 +116,6 @@ impl<'db> Engine<'db> {
         let state = snapshot
             .certificate(cert_id)
             .ok_or(Error::UnknownCertificate)?;
-        // A returned (non-outstanding) certificate reserves nothing; no spend may
-        // ride it.
-        if !matches!(state.status, CertificateStatus::Outstanding) {
-            return Err(Error::CertificateNotOutstanding);
-        }
         let cert = &state.certificate.payload;
         // A member may only spend against their own certificate.
         if cert.member != p.sender {
@@ -127,33 +127,55 @@ impl<'db> Engine<'db> {
         if now > spend_admissible_until(cert, &self.credit) {
             return Err(Error::CertificateExpired);
         }
-        // Cumulative admitted spend must stay within the cap. Consumption is
-        // monotone (a cancellation never replenishes — ADR-0021 §5), so this is
-        // the honest bound on cert-backed exposure.
-        let remaining = cert.cap_centi.saturating_sub(state.consumed_centi);
-        if p.amount_centi > remaining {
-            return Err(Error::CertificateOverspent {
+        // Consumption is monotone (a cancellation never replenishes — ADR-0021
+        // §5), so the cap and a return's declaration bound cert-backed exposure.
+        let admitted_spends = snapshot.cert_backed_spends(cert_id).len();
+        match state.spend_refusal(p.amount_centi, admitted_spends) {
+            Some(CertSpendRefusal::Breach(CertBreach::Cap)) => Err(Error::CertificateOverspent {
                 cap_centi: cert.cap_centi,
                 consumed_centi: state.consumed_centi,
                 attempted_centi: p.amount_centi,
+            }),
+            Some(CertSpendRefusal::Breach(CertBreach::Declaration)) => {
+                Err(Error::CertificateReturnExceeded {
+                    declared_centi: state.spend_limit_centi(),
+                    consumed_centi: state.consumed_centi,
+                    attempted_centi: p.amount_centi,
+                })
+            }
+            Some(CertSpendRefusal::SpendLimit) => Err(Error::CertBackedSpendLimit {
+                max: MAX_CERT_BACKED_SPENDS,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// The ledger snapshot to admit `p` against, once `p` is in a serviceable
+    /// tier and not already on the log.
+    fn snapshot_for_new_proposal(
+        &self,
+        p: &crate::transaction::TransactionProposal,
+    ) -> Result<LedgerSnapshot> {
+        // Oracle tier: Phase 1 services Tiers 1 and 2 only. A transaction whose
+        // amount (or opt-up) reaches Tier 3+ is refused here, at the front door,
+        // so it never reaches the log — value sets the floor and is never lowered
+        // to fit what the phase can do (Overview §4.3).
+        let tier = p.effective_tier();
+        if !crate::tier::is_phase1_serviceable(tier) {
+            return Err(Error::TierNotSupported {
+                tier,
+                max: crate::tier::MAX_PHASE1_TIER,
             });
         }
-        // Bound the number of admitted cert-backed spends per certificate so a
-        // cumulative overspend always stays provable within `MAX_EVIDENCE_ITEMS`
-        // evidence items (ADR-0021 §5). Without this a member could
-        // fragment a cap into hundreds of tiny within-cap spends, so that proving a
-        // later overspend would need more admitted spends than one evidence bundle
-        // can carry. Capping admitted spends at `MAX_EVIDENCE_ITEMS - 1` keeps one
-        // slot for the refused overspend, so every overspend proof fits. This runs
-        // *after* the overspend check, so a genuine overspend is still reported as
-        // [`Error::CertificateOverspent`] (the refused half of its own proof); only
-        // a further *within-cap* spend beyond the limit is refused here.
-        if snapshot.cert_backed_spends(cert_id).len() >= MAX_EVIDENCE_ITEMS - 1 {
-            return Err(Error::CertBackedSpendLimit {
-                max: MAX_EVIDENCE_ITEMS - 1,
-            });
+
+        let snapshot =
+            LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
+
+        // Uniqueness: never process the same proposal twice.
+        if snapshot.get(&p.id).is_some() {
+            return Err(Error::DuplicateProposal);
         }
-        Ok(())
+        Ok(snapshot)
     }
 
     /// Submits a sender-signed proposal, enforcing replay protection.
@@ -184,64 +206,43 @@ impl<'db> Engine<'db> {
             });
         }
 
-        // Time window, with clock-skew tolerance on both ends.
+        // Time window, with clock-skew tolerance.
         if p.proposed_at > p.expires_at {
             return Err(Error::InvalidWindow);
         }
         if p.proposed_at > now.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
             return Err(Error::FutureDated);
         }
-        if now > p.expires_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
-            return Err(Error::Expired);
-        }
-
-        // Oracle tier: Phase 1 services Tiers 1 and 2 only. A transaction whose
-        // amount (or opt-up) reaches Tier 3+ is refused here, at the front door,
-        // so it never reaches the log — value sets the floor and is never lowered
-        // to fit what the phase can do (Overview §4.3).
-        let tier = p.effective_tier();
-        if !crate::tier::is_phase1_serviceable(tier) {
-            return Err(Error::TierNotSupported {
-                tier,
-                max: crate::tier::MAX_PHASE1_TIER,
-            });
-        }
-
-        let snapshot =
-            LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
-
-        // Uniqueness: never process the same proposal twice.
-        if snapshot.get(&p.id).is_some() {
-            return Err(Error::DuplicateProposal);
-        }
-
-        // Nonce ordering: exactly the next expected value for this sender.
-        let expected = snapshot.next_nonce(&p.sender.public_key().to_bytes());
-        if p.nonce != expected {
-            return Err(Error::BadNonce {
-                expected,
-                got: p.nonce,
-            });
-        }
 
         // A cert-backed spend rides the escrow reserved at issuance, so it is
         // admitted **without a fresh debt-floor check** — the headroom was paid
         // for when the certificate was issued (ADR-0021 §4). This is the single
-        // deliberate bypass of the debt floor in the codebase; every other
-        // proposal check (signature, sender match, window, tier, nonce,
-        // duplicate) above still applies unchanged. Note the window check
-        // `now > expires_at + skew → Expired` still governs, which is why wallets
-        // set a cert-backed proposal's `expires_at >= cert.expires_at` when they
-        // sign it (ADR-0021 §4); the engine does not enforce a minimum.
+        // deliberate bypass of the debt floor in the codebase. It is also exempt
+        // from nonce ordering (ADR-0040 §5): another record at its nonce cannot
+        // void it, and uniqueness, the cap and the spend-count limit still bound
+        // replay. Its nonce still folds into the sender's highest seen at replay.
         if let Some(cert_id) = p.cert_id {
+            let snapshot = self.snapshot_for_new_proposal(p)?;
             self.check_cert_backed(&snapshot, p, &cert_id, now)?;
-            // NB: check_debt_floor is intentionally NOT called here — see above.
-        } else if p.amount_centi > 0 {
+        } else {
+            if now > p.expires_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
+                return Err(Error::Expired);
+            }
+            let snapshot = self.snapshot_for_new_proposal(p)?;
+            let expected = snapshot.next_nonce(&p.sender.public_key().to_bytes());
+            if p.nonce != expected {
+                return Err(Error::BadNonce {
+                    expected,
+                    got: p.nonce,
+                });
+            }
             // Ordinary spend: a positive amount debits the sender, and their
             // signature on this proposal is their commitment to it. A negative
             // amount (a payment request) debits the receiver, who has signed
             // nothing yet — that side is checked at confirmation time instead.
-            self.check_debt_floor(&snapshot, &p.sender, p.amount_centi, now)?;
+            if p.amount_centi > 0 {
+                self.check_debt_floor(&snapshot, &p.sender, p.amount_centi, now)?;
+            }
         }
 
         let (id, nonce) = (p.id, p.nonce);
@@ -291,7 +292,7 @@ impl<'db> Engine<'db> {
         // meaningless. This boundary is also what lets the debt floor release the
         // headroom of an expired unconfirmed proposal: past it the debit can
         // never land (see [`crate::credit`]).
-        if now > p.expires_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
+        if now > snapshot.confirmable_until(p, &self.credit) {
             return Err(Error::Expired);
         }
 
@@ -396,13 +397,13 @@ impl<'db> Engine<'db> {
             return Err(Error::EquivocationBlocked);
         }
 
-        // Bound per-member idle-escrow sprawl. Only *live* certificates count —
-        // one past its admissibility boundary reserves nothing, so it must not
-        // block new issuance (mirrors how an expired proposal stops counting).
-        let outstanding = snapshot.live_certs_of(&r.member, now, &self.credit).len() as u32;
-        if outstanding >= self.credit.cert_max_outstanding {
+        let reserving = snapshot
+            .certs_of(&r.member)
+            .filter(|c| c.reserved_centi(now, &self.credit) > 0)
+            .count() as u32;
+        if reserving >= self.credit.cert_max_outstanding {
             return Err(Error::TooManyCertificates {
-                outstanding,
+                reserving,
                 max: self.credit.cert_max_outstanding,
             });
         }
@@ -434,12 +435,15 @@ impl<'db> Engine<'db> {
         Ok(signed)
     }
 
-    /// Returns an outstanding headroom certificate early, releasing its reserved
-    /// remainder once admitted (ADR-0021 §2).
+    /// Returns an outstanding headroom certificate early, declaring what was spent
+    /// against it (ADR-0021 §2, ADR-0040 §1–§2). Once admitted, `cap − declared`
+    /// releases and later spends admit up to the declaration.
     ///
     /// Checks, each with a typed error and nothing written on failure: the return
     /// signature verifies; the signer is the named member; the certificate exists,
-    /// its member matches, and it is still `Outstanding`. Returning is idempotent
+    /// its member matches, and it is still `Outstanding`; and the declaration (the
+    /// cap when absent) is at least what was already consumed and at most the
+    /// cap. Returning is idempotent
     /// — a second return of the same certificate is refused here as
     /// already-returned ([`Error::CertificateNotOutstanding`]); unlike a request
     /// it needs no nonce, because there is nothing to reorder.
@@ -472,6 +476,14 @@ impl<'db> Engine<'db> {
         }
         if !matches!(state.status, CertificateStatus::Outstanding) {
             return Err(Error::CertificateNotOutstanding);
+        }
+        let declared = state.declared_by(r.spent_centi);
+        if !state.admits_declaration(declared) {
+            return Err(Error::ReturnDeclarationInvalid {
+                declared_centi: declared,
+                consumed_centi: state.consumed_centi,
+                cap_centi: state.certificate.payload.cap_centi,
+            });
         }
 
         let cert_id = r.cert_id;
@@ -1838,11 +1850,13 @@ mod tests {
         member: &Keypair,
         cert_id: CertId,
         returned_at: i64,
+        spent_centi: Option<i64>,
     ) -> SignedCertificateReturn {
         let r = CertificateReturn {
             member: addr(member),
             cert_id,
             returned_at,
+            spent_centi,
         };
         SignedCertificateReturn::sign(r, member)
     }
@@ -1988,7 +2002,7 @@ mod tests {
         assert!(matches!(
             engine.submit_certificate_request(signed_cert_request(&alice, 100, 4, 100), 100),
             Err(Error::TooManyCertificates {
-                outstanding: 4,
+                reserving: 4,
                 max: 4
             })
         ));
@@ -2046,9 +2060,8 @@ mod tests {
             Err(Error::DebtFloorExceeded { .. })
         ));
 
-        // Returning the certificate releases its cap; the same proposal now fits.
         engine
-            .submit_certificate_return(signed_cert_return(&alice, cert_id, 200), 200)
+            .submit_certificate_return(signed_cert_return(&alice, cert_id, 200, Some(0)), 200)
             .unwrap();
         let fits = TransactionProposal::new(addr(&alice), addr(&bob), 1_500, None, 1, 100, 100_000);
         engine
@@ -2118,7 +2131,7 @@ mod tests {
         let future = 200 + CLOCK_SKEW_TOLERANCE_SECS + 1;
         assert!(matches!(
             engine.submit_certificate_return(
-                signed_cert_return(&alice, cert.payload.cert_id, future),
+                signed_cert_return(&alice, cert.payload.cert_id, future, None),
                 200
             ),
             Err(Error::FutureDated)
@@ -2177,10 +2190,10 @@ mod tests {
             .unwrap();
         let cert_id = cert.payload.cert_id;
         engine
-            .submit_certificate_return(signed_cert_return(&alice, cert_id, 200), 200)
+            .submit_certificate_return(signed_cert_return(&alice, cert_id, 200, None), 200)
             .unwrap();
         assert!(matches!(
-            engine.submit_certificate_return(signed_cert_return(&alice, cert_id, 300), 300),
+            engine.submit_certificate_return(signed_cert_return(&alice, cert_id, 300, None), 300),
             Err(Error::CertificateNotOutstanding)
         ));
     }
@@ -2193,7 +2206,7 @@ mod tests {
 
         let missing = CertId(rrn_crypto::hash::Hash::of(b"missing"));
         assert!(matches!(
-            engine.submit_certificate_return(signed_cert_return(&alice, missing, 100), 100),
+            engine.submit_certificate_return(signed_cert_return(&alice, missing, 100, None), 100),
             Err(Error::UnknownCertificate)
         ));
     }
@@ -2215,7 +2228,7 @@ mod tests {
         // Mallory signs a return naming themselves as member for Alice's cert.
         assert!(matches!(
             engine.submit_certificate_return(
-                signed_cert_return(&mallory, cert.payload.cert_id, 200),
+                signed_cert_return(&mallory, cert.payload.cert_id, 200, None),
                 200
             ),
             Err(Error::MemberMismatch)
@@ -2334,9 +2347,7 @@ mod tests {
             .unwrap();
         let cert_id = cert.payload.cert_id;
 
-        // MAX_EVIDENCE_ITEMS - 1 within-cap spends are admitted; the next is refused
-        // with the distinct limit error (not an overspend — it is within the cap).
-        for i in 0..(MAX_EVIDENCE_ITEMS - 1) {
+        for i in 0..MAX_CERT_BACKED_SPENDS {
             let p = TransactionProposal::new(
                 addr(&alice),
                 addr(&Keypair::generate()),
@@ -2356,7 +2367,7 @@ mod tests {
             addr(&Keypair::generate()),
             1,
             None,
-            MAX_EVIDENCE_ITEMS as u64,
+            (MAX_CERT_BACKED_SPENDS + 1) as u64,
             100,
             i64::MAX / 2,
         )

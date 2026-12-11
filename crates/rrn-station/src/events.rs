@@ -136,7 +136,10 @@ pub fn events_since(
             &snapshot,
             station,
         ) {
-            if let Some(row) = snapshot.get(&tx_id).and_then(|s| row_for(s, member)) {
+            if let Some(row) = snapshot
+                .get(&tx_id)
+                .and_then(|s| row_for(s, member, |_| None))
+            {
                 out.push(Event {
                     id: entry.seq,
                     kind,

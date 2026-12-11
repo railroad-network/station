@@ -26,8 +26,8 @@
 //!   certificate". Content-addressed by [`RequestId`].
 //! - [`HeadroomCertificate`] — station-signed grant, naming the request it
 //!   honors. Content-addressed by [`CertId`].
-//! - [`CertificateReturn`] — member-signed early return, releasing the reserved
-//!   remainder before expiry.
+//! - [`CertificateReturn`] — member-signed early return, declaring what was
+//!   spent and releasing the rest of the cap before expiry (ADR-0040).
 //!
 //! The request and the certificate are **both** appended to the log, request
 //! first, so replay can prove member consent and the station's grant
@@ -351,8 +351,12 @@ pub fn decode_certificate_envelope(bytes: &[u8]) -> Option<SignedHeadroomCertifi
     })
 }
 
-/// A member's signed early return of an outstanding certificate (ADR-0021 §2),
-/// releasing the reserved remainder before expiry.
+/// A member's signed early return of an outstanding certificate (ADR-0021 §2,
+/// ADR-0040 §1), declaring how much was spent against it.
+///
+/// Admitting it releases `cap − declared` at once and keeps `declared −
+/// consumed` reserved until [`spend_admissible_until`]; later spends admit up to
+/// the declaration (see [`CertificateState::spend_limit_centi`]).
 ///
 /// Unlike [`CertificateRequest`] this is **not** nonce-tracked: returning is
 /// idempotent (a second return of the same certificate is refused at the engine
@@ -367,6 +371,10 @@ pub struct CertificateReturn {
     pub cert_id: CertId,
     /// Unix seconds the return was made — testimony, used in no arithmetic.
     pub returned_at: i64,
+    /// What the member declares they spent against the certificate. `None`
+    /// declares the whole cap (ADR-0040 §2). Omitted from the CBOR when `None`,
+    /// so a return without it keeps its bytes (ADR-0010).
+    pub spent_centi: Option<i64>,
 }
 
 impl From<CertificateReturn> for CBOR {
@@ -376,6 +384,9 @@ impl From<CertificateReturn> for CBOR {
         m.insert("member", r.member);
         m.insert("cert_id", r.cert_id);
         m.insert("returned_at", r.returned_at);
+        if let Some(spent) = r.spent_centi {
+            m.insert("spent_centi", spent);
+        }
         m.into()
     }
 }
@@ -395,6 +406,10 @@ impl TryFrom<CBOR> for CertificateReturn {
             member: map.extract::<&str, Address>("member")?,
             cert_id: map.extract::<&str, CertId>("cert_id")?,
             returned_at: map.extract::<&str, i64>("returned_at")?,
+            spent_centi: map
+                .get::<&str, CBOR>("spent_centi")
+                .map(i64::try_from)
+                .transpose()?,
         })
     }
 }
@@ -403,15 +418,19 @@ impl TryFrom<CBOR> for CertificateReturn {
 pub type SignedCertificateReturn = SignedPayload<CertificateReturn>;
 
 /// Whether an outstanding certificate is live or has been returned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CertificateStatus {
     /// Live: unexpired-or-within-grace, unreturned, not fully spent. Its
     /// remaining cap is reserved against the member's headroom.
     Outstanding,
-    /// Returned early by its member at log seq `at_seq`; reserves nothing.
+    /// Returned by its member at log seq `at_seq`. The admitted return is kept
+    /// whole: its declaration bounds later spends (ADR-0040 §1), and it is the
+    /// member-signed half of a cert-return equivocation proof (§3).
     Returned {
         /// The log sequence of the admitting return entry.
         at_seq: u64,
+        /// The admitted, member-signed return.
+        record: SignedCertificateReturn,
     },
 }
 
@@ -428,6 +447,92 @@ pub struct CertificateState {
     /// an offline receiver is shown is a true floor. The reservation arithmetic in
     /// [`crate::credit`] subtracts it from the reserved cap.
     pub consumed_centi: i64,
+}
+
+/// The bound a cert-backed spend would cross (ADR-0040 §3). The cap is judged
+/// first, so a [`Declaration`](Self::Declaration) breach stays within the cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertBreach {
+    /// Cumulative spend would pass the certificate's cap.
+    Cap,
+    /// Cumulative spend would pass the amount a return declared, within the cap.
+    Declaration,
+}
+
+/// Why the engine refuses a further cert-backed spend. A breach outranks the
+/// spend-count limit: the refused spend is half of its own equivocation proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertSpendRefusal {
+    /// The spend would cross a bound ([`CertificateState::breach_by`]).
+    Breach(CertBreach),
+    /// The spend is within every bound, but the certificate already has
+    /// [`MAX_CERT_BACKED_SPENDS`] admitted spends.
+    SpendLimit,
+}
+
+impl CertificateState {
+    /// The most cumulative spend the certificate admits: its cap while
+    /// outstanding, the declared amount once returned.
+    pub fn spend_limit_centi(&self) -> i64 {
+        match &self.status {
+            CertificateStatus::Outstanding => self.certificate.payload.cap_centi,
+            CertificateStatus::Returned { record, .. } => {
+                self.declared_by(record.payload.spent_centi)
+            }
+        }
+    }
+
+    /// The headroom the certificate still reserves against its member at `now`:
+    /// what is left of its spend limit while a spend could still be admitted,
+    /// nothing after (ADR-0021 §2, ADR-0040 §1). A return lowers the limit from
+    /// the cap to the declaration, so `cap − declared` releases at once and the
+    /// rest releases at [`spend_admissible_until`].
+    pub fn reserved_centi(&self, now: i64, config: &CreditConfig) -> i64 {
+        if now > spend_admissible_until(&self.certificate.payload, config) {
+            return 0;
+        }
+        self.spend_limit_centi()
+            .saturating_sub(self.consumed_centi)
+            .max(0)
+    }
+
+    /// What a return carrying `spent_centi` declares: the declaration, or the
+    /// whole cap when it carries none (ADR-0040 §2).
+    pub fn declared_by(&self, spent_centi: Option<i64>) -> i64 {
+        spent_centi.unwrap_or(self.certificate.payload.cap_centi)
+    }
+
+    /// Whether a return may declare `declared_centi`: no less than what was
+    /// already consumed and no more than the cap (ADR-0040 §1).
+    pub fn admits_declaration(&self, declared_centi: i64) -> bool {
+        (self.consumed_centi..=self.certificate.payload.cap_centi).contains(&declared_centi)
+    }
+
+    /// Which bound a further spend of `attempted_centi` would cross, if any.
+    pub fn breach_by(&self, attempted_centi: i64) -> Option<CertBreach> {
+        let total = self.consumed_centi.saturating_add(attempted_centi);
+        if total > self.certificate.payload.cap_centi {
+            Some(CertBreach::Cap)
+        } else if total > self.spend_limit_centi() {
+            Some(CertBreach::Declaration)
+        } else {
+            None
+        }
+    }
+
+    /// Why a further spend of `attempted_centi` is refused, given the
+    /// `admitted_spends` already against the certificate, if it is.
+    pub fn spend_refusal(
+        &self,
+        attempted_centi: i64,
+        admitted_spends: usize,
+    ) -> Option<CertSpendRefusal> {
+        self.breach_by(attempted_centi)
+            .map(CertSpendRefusal::Breach)
+            .or_else(|| {
+                (admitted_spends >= MAX_CERT_BACKED_SPENDS).then_some(CertSpendRefusal::SpendLimit)
+            })
+    }
 }
 
 /// The admission-clock instant past which no spend against `cert` can ever be
@@ -471,7 +576,13 @@ pub const EQUIVOCATION_KIND: &str = "rrn.credit.equivocation";
 pub const EQUIVOCATION_VERDICT_KIND: &str = "rrn.credit.equivocation_verdict";
 
 /// Maximum evidence items in one record — a front-door DoS bound (ADR-0021 §5).
-pub const MAX_EVIDENCE_ITEMS: usize = 16;
+/// Room for every admitted spend a certificate allows, the refused spend, and a
+/// return (ADR-0040 §4).
+pub const MAX_EVIDENCE_ITEMS: usize = 17;
+/// Maximum admitted cert-backed spends per certificate, so a cert-return proof
+/// (the return, these spends and the refused one) always fits in
+/// [`MAX_EVIDENCE_ITEMS`] (ADR-0025 Mechanics 6, ADR-0040 §4).
+pub const MAX_CERT_BACKED_SPENDS: usize = MAX_EVIDENCE_ITEMS - 2;
 /// Maximum embedded bytes in one evidence item — a front-door DoS bound.
 pub const MAX_EVIDENCE_ITEM_BYTES: usize = 64 * 1024;
 
@@ -483,11 +594,15 @@ pub struct EquivocationId(pub Hash);
 hash_newtype_cbor!(EquivocationId);
 
 /// What proved a member's equivocation (ADR-0021 §5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum EquivocationBasis {
     /// Cert-referenced spends whose admitted+refused amounts jointly exceed the
     /// certificate's cap. `cert_id` names the certificate.
     CertOverspend,
+    /// The member's return of a certificate declared `spent_centi`, and their
+    /// cert-referenced spends sum past it (ADR-0040 §3). `cert_id` names the
+    /// certificate.
+    CertReturn,
     /// Two independently-valid outbox entries by the member at one chain
     /// position (ADR-0020 §2). Carries no `cert_id`.
     OutboxFork,
@@ -498,6 +613,7 @@ impl EquivocationBasis {
     pub fn as_str(&self) -> &'static str {
         match self {
             EquivocationBasis::CertOverspend => "cert-overspend",
+            EquivocationBasis::CertReturn => "cert-return",
             EquivocationBasis::OutboxFork => "outbox-fork",
         }
     }
@@ -505,6 +621,7 @@ impl EquivocationBasis {
     fn from_str(s: &str) -> Option<Self> {
         match s {
             "cert-overspend" => Some(EquivocationBasis::CertOverspend),
+            "cert-return" => Some(EquivocationBasis::CertReturn),
             "outbox-fork" => Some(EquivocationBasis::OutboxFork),
             _ => None,
         }
@@ -606,8 +723,9 @@ pub struct EquivocationRecord {
     pub member: Address,
     /// What proved the equivocation.
     pub basis: EquivocationBasis,
-    /// The certificate overspent — `Some` iff `basis` is
-    /// [`CertOverspend`](EquivocationBasis::CertOverspend), omitted from the CBOR
+    /// The certificate concerned — `Some` iff `basis` is
+    /// [`CertOverspend`](EquivocationBasis::CertOverspend) or
+    /// [`CertReturn`](EquivocationBasis::CertReturn), omitted from the CBOR
     /// otherwise (ADR-0010 additive-field discipline).
     pub cert_id: Option<CertId>,
     /// The member-signed artifacts that jointly prove the conflict (see the
@@ -640,6 +758,21 @@ impl EquivocationRecord {
         record
     }
 
+    /// Builds a record only when its evidence proves the equivocation
+    /// ([`verify_evidence`](Self::verify_evidence) against `cap_centi`), so a
+    /// station never signs a record a replica cannot verify.
+    pub fn proven(
+        member: Address,
+        basis: EquivocationBasis,
+        cert_id: Option<CertId>,
+        evidence: Vec<EvidenceItem>,
+        recorded_at: i64,
+        cap_centi: Option<i64>,
+    ) -> Option<Self> {
+        let record = Self::new(member, basis, cert_id, evidence, recorded_at);
+        record.verify_evidence(cap_centi).then_some(record)
+    }
+
     fn compute_id(&self) -> EquivocationId {
         use rrn_crypto::serialize::to_canonical_bytes;
         EquivocationId(Hash::of(&to_canonical_bytes(self.clone())))
@@ -657,6 +790,10 @@ impl EquivocationRecord {
     ///   the amounts sum **past the cap**. Fewer than two items, a foreign
     ///   member, a mismatched or absent `cert_id`, a non-positive amount, a
     ///   duplicated proposal, or a sum within the cap all fail.
+    /// - **Cert-return** (`cap_centi` ignored): exactly one item is the member's
+    ///   [`CertificateReturn`] of `cert_id` carrying `spent_centi`; every other
+    ///   item (at least one) is a distinct positive spend as above, and they sum
+    ///   **past the declared `spent_centi`** (ADR-0040 §3).
     /// - **Outbox-fork** (`cap_centi` ignored): exactly two items that
     ///   reconstruct to valid [`SignedOutboxEntry`]s which
     ///   [`is_fork`](rrn_protocol::outbox::is_fork) — same author (= `member`),
@@ -683,6 +820,7 @@ impl EquivocationRecord {
         }
         match self.basis {
             EquivocationBasis::CertOverspend => self.verify_cert_overspend(cap_centi),
+            EquivocationBasis::CertReturn => self.verify_cert_return(),
             EquivocationBasis::OutboxFork => self.verify_outbox_fork(),
         }
     }
@@ -694,30 +832,68 @@ impl EquivocationRecord {
         if self.evidence.len() < 2 {
             return false;
         }
+        self.validated_cert_spend_total(cert_id, &self.evidence)
+            .is_some_and(|sum| sum > cap)
+    }
+
+    fn verify_cert_return(&self) -> bool {
+        let Some(cert_id) = self.cert_id else {
+            return false;
+        };
+        let mut declared = None;
+        let mut spends = Vec::with_capacity(self.evidence.len());
+        for item in &self.evidence {
+            let Ok(r) = from_canonical_bytes::<CertificateReturn>(&item.bytes) else {
+                spends.push(item);
+                continue;
+            };
+            if declared.is_some()
+                || &item.signer != self.member.public_key()
+                || r.member != self.member
+                || r.cert_id != cert_id
+            {
+                return false;
+            }
+            let Some(spent) = r.spent_centi else {
+                return false;
+            };
+            declared = Some(spent);
+        }
+        let Some(declared) = declared else {
+            return false;
+        };
+        !spends.is_empty()
+            && self
+                .validated_cert_spend_total(cert_id, spends)
+                .is_some_and(|sum| sum > declared)
+    }
+
+    fn validated_cert_spend_total<'a>(
+        &self,
+        cert_id: CertId,
+        items: impl IntoIterator<Item = &'a EvidenceItem>,
+    ) -> Option<i64> {
         let member_pk = self.member.public_key();
         let mut seen: std::collections::BTreeSet<crate::transaction::TransactionId> =
             std::collections::BTreeSet::new();
         let mut sum: i64 = 0;
-        for item in &self.evidence {
+        for item in items {
             if &item.signer != member_pk {
-                return false;
+                return None;
             }
-            let Ok(p) =
-                from_canonical_bytes::<crate::transaction::TransactionProposal>(&item.bytes)
-            else {
-                return false;
-            };
+            let p = from_canonical_bytes::<crate::transaction::TransactionProposal>(&item.bytes)
+                .ok()?;
             if p.cert_id != Some(cert_id) || p.sender != self.member || p.amount_centi <= 0 {
-                return false;
+                return None;
             }
             // Distinct spends only — the same proposal listed twice is not proof
             // of two commitments.
             if !seen.insert(p.id) {
-                return false;
+                return None;
             }
             sum = sum.saturating_add(p.amount_centi);
         }
-        sum > cap
+        Some(sum)
     }
 
     fn verify_outbox_fork(&self) -> bool {
@@ -748,7 +924,7 @@ impl EquivocationRecord {
 
     /// The forked chain position, for `basis` [`OutboxFork`](EquivocationBasis::OutboxFork)
     /// — the second half of the `(member, position)` dedup key. `None` for a
-    /// cert-overspend record or unparseable fork evidence.
+    /// certificate record or unparseable fork evidence.
     pub fn fork_position(&self) -> Option<u64> {
         if self.basis != EquivocationBasis::OutboxFork {
             return None;
@@ -964,10 +1140,54 @@ mod tests {
             member: addr(),
             cert_id: CertId(Hash::of(b"cert")),
             returned_at: 42,
+            spent_centi: None,
         };
         let bytes = to_canonical_bytes(ret.clone());
         let decoded: CertificateReturn = from_canonical_bytes(&bytes).unwrap();
         assert_eq!(ret, decoded);
+    }
+
+    #[test]
+    fn a_return_without_spent_encodes_as_before() {
+        // The additive-field guard (ADR-0010): a return with no declaration is
+        // byte-identical to the map the record had before `spent_centi` existed,
+        // so its signature and content address are unchanged.
+        let ret = CertificateReturn {
+            member: addr(),
+            cert_id: CertId(Hash::of(b"cert")),
+            returned_at: 42,
+            spent_centi: None,
+        };
+        let mut legacy = Map::new();
+        legacy.insert("kind", CERT_RETURN_KIND);
+        legacy.insert("member", ret.member);
+        legacy.insert("cert_id", ret.cert_id);
+        legacy.insert("returned_at", ret.returned_at);
+        let legacy_bytes = CBOR::from(legacy).to_cbor_data();
+        assert_eq!(to_canonical_bytes(ret.clone()), legacy_bytes);
+
+        let declared = CertificateReturn {
+            spent_centi: Some(300),
+            ..ret
+        };
+        let bytes = to_canonical_bytes(declared.clone());
+        assert_ne!(bytes, legacy_bytes);
+        assert_eq!(
+            from_canonical_bytes::<CertificateReturn>(&bytes).unwrap(),
+            declared
+        );
+    }
+
+    #[test]
+    fn a_return_with_a_non_integer_spent_is_refused_at_decode() {
+        let mut map = Map::new();
+        map.insert("kind", CERT_RETURN_KIND);
+        map.insert("member", addr());
+        map.insert("cert_id", CertId(Hash::of(b"cert")));
+        map.insert("returned_at", 42);
+        map.insert("spent_centi", "300");
+        let bytes = CBOR::from(map).to_cbor_data();
+        assert!(from_canonical_bytes::<CertificateReturn>(&bytes).is_err());
     }
 
     #[test]
@@ -991,6 +1211,7 @@ mod tests {
             member: addr(),
             cert_id: CertId(Hash::of(b"c")),
             returned_at: 1,
+            spent_centi: None,
         };
         let ret_bytes = to_canonical_bytes(ret);
         assert!(from_canonical_bytes::<CertificateRequest>(&ret_bytes).is_err());
@@ -1013,6 +1234,63 @@ mod tests {
             spend_admissible_until(&cert, &cfg),
             5_000 + cfg.cert_delivery_grace_seconds + crate::engine::CLOCK_SKEW_TOLERANCE_SECS
         );
+    }
+
+    fn cert_state(cap: i64, consumed: i64, declared: Option<i64>) -> CertificateState {
+        let station = Keypair::generate();
+        let member = Keypair::generate();
+        let cert = HeadroomCertificate::new(
+            Address::from_public_key(member.public_key()),
+            cap,
+            RequestId(Hash::of(b"r")),
+            1_000,
+            5_000,
+        );
+        let status = match declared {
+            None => CertificateStatus::Outstanding,
+            Some(declared) => CertificateStatus::Returned {
+                at_seq: 1,
+                record: SignedPayload::sign(
+                    CertificateReturn {
+                        member: cert.member,
+                        cert_id: cert.cert_id,
+                        returned_at: 2_000,
+                        spent_centi: Some(declared),
+                    },
+                    &member,
+                ),
+            },
+        };
+        CertificateState {
+            certificate: SignedPayload::sign(cert, &station),
+            status,
+            consumed_centi: consumed,
+        }
+    }
+
+    #[test]
+    fn a_breach_past_the_spend_count_is_refused_as_the_breach() {
+        let at_limit = MAX_CERT_BACKED_SPENDS;
+        let outstanding = cert_state(500, 450, None);
+        assert_eq!(
+            outstanding.spend_refusal(51, at_limit),
+            Some(CertSpendRefusal::Breach(CertBreach::Cap))
+        );
+        let returned = cert_state(500, 200, Some(200));
+        assert_eq!(
+            returned.spend_refusal(1, at_limit),
+            Some(CertSpendRefusal::Breach(CertBreach::Declaration))
+        );
+    }
+
+    #[test]
+    fn a_spend_within_every_bound_is_refused_only_at_the_spend_count() {
+        let state = cert_state(500, 450, None);
+        assert_eq!(
+            state.spend_refusal(50, MAX_CERT_BACKED_SPENDS),
+            Some(CertSpendRefusal::SpendLimit)
+        );
+        assert_eq!(state.spend_refusal(50, MAX_CERT_BACKED_SPENDS - 1), None);
     }
 
     // --- equivocation records -----------------------------------------------
@@ -1084,6 +1362,71 @@ mod tests {
         (record, cap)
     }
 
+    fn cert_return_item(member_kp: &Keypair, cert: CertId, spent: Option<i64>) -> EvidenceItem {
+        let r = CertificateReturn {
+            member: Address::from_public_key(member_kp.public_key()),
+            cert_id: cert,
+            returned_at: 5_000,
+            spent_centi: spent,
+        };
+        EvidenceItem::from_signed(&SignedPayload::sign(r, member_kp))
+    }
+
+    fn cert_return_record(
+        member_kp: &Keypair,
+        cert: CertId,
+        spent: Option<i64>,
+        amounts: &[i64],
+    ) -> EquivocationRecord {
+        let mut evidence = vec![cert_return_item(member_kp, cert, spent)];
+        for (n, amount) in amounts.iter().enumerate() {
+            evidence.push(EvidenceItem::from_signed(&cert_spend(
+                member_kp, cert, *amount, n as u64,
+            )));
+        }
+        EquivocationRecord::new(
+            Address::from_public_key(member_kp.public_key()),
+            EquivocationBasis::CertReturn,
+            Some(cert),
+            evidence,
+            7_000,
+        )
+    }
+
+    #[test]
+    fn verify_evidence_accepts_spends_past_a_declared_return() {
+        let kp = Keypair::generate();
+        let cert = CertId(Hash::of(b"cert"));
+        let record = cert_return_record(&kp, cert, Some(200), &[150, 100]);
+        assert!(record.verify_evidence(None));
+        assert!(cert_return_record(&kp, cert, Some(0), &[1]).verify_evidence(None));
+        let decoded: EquivocationRecord =
+            from_canonical_bytes(&to_canonical_bytes(record.clone())).unwrap();
+        assert_eq!(decoded, record);
+        assert_eq!(decoded.basis.as_str(), "cert-return");
+    }
+
+    #[test]
+    fn verify_evidence_rejects_a_cert_return_that_does_not_prove_the_breach() {
+        let kp = Keypair::generate();
+        let cert = CertId(Hash::of(b"cert"));
+        assert!(!cert_return_record(&kp, cert, Some(250), &[150, 100]).verify_evidence(None));
+        assert!(!cert_return_record(&kp, cert, None, &[150, 100]).verify_evidence(Some(200)));
+        assert!(!cert_return_record(&kp, cert, Some(0), &[]).verify_evidence(None));
+        let mut other = cert_return_record(&kp, cert, Some(0), &[100]);
+        other.evidence[0] = cert_return_item(&kp, CertId(Hash::of(b"other")), Some(0));
+        assert!(!other.verify_evidence(None));
+        let mut foreign = cert_return_record(&kp, cert, Some(0), &[100]);
+        foreign.evidence[0] = cert_return_item(&Keypair::generate(), cert, Some(0));
+        assert!(!foreign.verify_evidence(None));
+        let mut twice = cert_return_record(&kp, cert, Some(0), &[100]);
+        twice.evidence.push(cert_return_item(&kp, cert, Some(50)));
+        assert!(!twice.verify_evidence(None));
+        let mut relabelled = cert_return_record(&kp, cert, Some(0), &[600]);
+        relabelled.basis = EquivocationBasis::CertOverspend;
+        assert!(!relabelled.verify_evidence(Some(500)));
+    }
+
     #[test]
     fn equivocation_record_roundtrip_and_content_address() {
         let (record, _) = cert_overspend_record(&Keypair::generate());
@@ -1117,6 +1460,30 @@ mod tests {
     fn verify_evidence_accepts_a_genuine_overspend() {
         let (record, cap) = cert_overspend_record(&Keypair::generate());
         assert!(record.verify_evidence(Some(cap)));
+    }
+
+    #[test]
+    fn a_proven_record_is_built_only_from_evidence_that_verifies() {
+        let kp = Keypair::generate();
+        let (genuine, cap) = cert_overspend_record(&kp);
+        let proven = |evidence: Vec<EvidenceItem>| {
+            EquivocationRecord::proven(
+                genuine.member,
+                genuine.basis,
+                genuine.cert_id,
+                evidence,
+                genuine.recorded_at,
+                Some(cap),
+            )
+        };
+        assert_eq!(proven(genuine.evidence.clone()), Some(genuine.clone()));
+        let lone_over_cap = vec![EvidenceItem::from_signed(&cert_spend(
+            &kp,
+            genuine.cert_id.unwrap(),
+            cap + 1,
+            2,
+        ))];
+        assert_eq!(proven(lone_over_cap), None);
     }
 
     #[test]
@@ -1250,8 +1617,6 @@ mod tests {
         let member_kp = Keypair::generate();
         let cert = CertId(Hash::of(b"cert"));
         let member = Address::from_public_key(member_kp.public_key());
-        // 17 items exceeds MAX_EVIDENCE_ITEMS (16) — rejected before any semantic
-        // check, so an over-cap record cannot be forced through.
         let evidence: Vec<EvidenceItem> = (0..(MAX_EVIDENCE_ITEMS as u64 + 1))
             .map(|n| EvidenceItem::from_signed(&cert_spend(&member_kp, cert, 300, n)))
             .collect();

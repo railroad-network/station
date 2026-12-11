@@ -85,6 +85,7 @@ scheme (ADR-0017 renumbered: Phase 2 is now single-community resilience).
 | [0037](0037-localization-codes-on-the-wire-readers-translate.md) | Localization: the wire carries codes, readers translate | Accepted |
 | [0038](0038-enrollment-and-standing-accrual.md) | Enrollment: who may go into debt and whose activity earns standing | Accepted |
 | [0039](0039-cosign-threshold-clamps-at-every-electorate-size.md) | The co-sign threshold clamps to the electorate at every size | Accepted |
+| [0040](0040-certificate-backed-spends-cannot-be-voided-by-their-signer.md) | A certificate-backed spend cannot be voided by its signer | Accepted |
 
 See also [`docs/threat-model.md`](../threat-model.md) for the project's living
 threat model, which references decisions recorded here, and the docs site's

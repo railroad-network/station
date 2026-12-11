@@ -66,6 +66,10 @@ struct ReturnVector {
     member_pubkey: String,
     cert_id: String,
     returned_at: String,
+    /// The declared amount spent (ADR-0040 §1); absent from both the JSON and
+    /// the canonical CBOR when the return carries none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spent_centi: Option<String>,
     canonical_hex: String,
     signature_hex: String,
 }
@@ -100,6 +104,7 @@ struct Fixture {
     certificate: CertificateVector,
     certificate_return: ReturnVector,
     cert_backed_proposal: CertBackedProposalVector,
+    certificate_return_declared: ReturnVector,
 }
 
 const CAP_CENTI: i64 = 1_000;
@@ -116,6 +121,7 @@ const SPEND_CENTI: i64 = 300;
 const SPEND_NONCE: u64 = 4;
 const SPEND_PROPOSED_AT: i64 = 1_700_000_200;
 const SPEND_EXPIRES_AT: i64 = 1_700_700_000;
+const DECLARED_CENTI: i64 = SPEND_CENTI;
 
 fn build_fixture() -> Fixture {
     let member = keypair("rrn-cert-fixture:v1:member:");
@@ -145,9 +151,16 @@ fn build_fixture() -> Fixture {
         member: member_addr,
         cert_id,
         returned_at: RETURNED_AT,
+        spent_centi: None,
     };
     let signed_return = SignedPayload::sign(return_record.clone(), &member);
     assert!(signed_return.verify().is_ok());
+    let declared_return = CertificateReturn {
+        spent_centi: Some(DECLARED_CENTI),
+        ..return_record.clone()
+    };
+    let signed_declared = SignedPayload::sign(declared_return.clone(), &member);
+    assert!(signed_declared.verify().is_ok());
 
     // A cert-backed spend against it, signed by the member (the sender).
     let receiver = keypair("rrn-cert-fixture:v1:receiver:");
@@ -170,7 +183,8 @@ fn build_fixture() -> Fixture {
         comment: "Cross-platform headroom-certificate wire fixtures (ADR-0021). \
             One fully-populated vector per signed record kind: member certificate request, station \
             headroom certificate, member certificate return, and a member-signed cert-backed \
-            spend (a TransactionProposal carrying the additive `cert_id`). \
+            spend (a TransactionProposal carrying the additive `cert_id`), and a return \
+            declaring what was spent (the additive `spent_centi`, ADR-0040). \
             `canonical_hex` is each record's canonical dCBOR (== From<T> for CBOR); \
             `signature_hex` is the Ed25519 signature over those bytes. request_id/cert_id/\
             proposal_id are the Blake3 content addresses (omitted from the CBOR, recomputed on \
@@ -202,6 +216,7 @@ fn build_fixture() -> Fixture {
             member_pubkey: hex::encode(member.public_key().to_bytes()),
             cert_id: cert_id.0.to_hex(),
             returned_at: RETURNED_AT.to_string(),
+            spent_centi: None,
             canonical_hex: hex::encode(to_canonical_bytes(return_record)),
             signature_hex: hex::encode(signed_return.signature.to_bytes()),
         },
@@ -216,6 +231,14 @@ fn build_fixture() -> Fixture {
             canonical_hex: hex::encode(to_canonical_bytes(spend)),
             signature_hex: hex::encode(signed_spend.signature.to_bytes()),
             proposal_id: proposal_id.0.to_hex(),
+        },
+        certificate_return_declared: ReturnVector {
+            member_pubkey: hex::encode(member.public_key().to_bytes()),
+            cert_id: cert_id.0.to_hex(),
+            returned_at: RETURNED_AT.to_string(),
+            spent_centi: Some(DECLARED_CENTI.to_string()),
+            canonical_hex: hex::encode(to_canonical_bytes(declared_return)),
+            signature_hex: hex::encode(signed_declared.signature.to_bytes()),
         },
     }
 }
@@ -281,6 +304,21 @@ fn committed_bytes_match_the_typed_encoders() {
     assert_eq!(
         return_record.cert_id.0.to_hex(),
         fx.certificate_return.cert_id
+    );
+    assert_eq!(return_record.spent_centi, None);
+    assert!(
+        !ret_bytes
+            .windows(b"spent_centi".len())
+            .any(|w| w == b"spent_centi"),
+        "a return without a declaration must omit the spent_centi key"
+    );
+
+    let declared_bytes = hex::decode(&fx.certificate_return_declared.canonical_hex).unwrap();
+    let declared: CertificateReturn = from_canonical_bytes(&declared_bytes).unwrap();
+    assert_eq!(declared.spent_centi, Some(DECLARED_CENTI));
+    assert_eq!(
+        declared.cert_id.0.to_hex(),
+        fx.certificate_return_declared.cert_id
     );
 
     // The cert-backed proposal's canonical bytes carry the `cert_id` key, decode

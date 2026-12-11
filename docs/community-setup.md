@@ -423,10 +423,21 @@ confirmed a payment whose sender lost their laptop before sending it —
 you pay — needs `--accept-debit`. It signs only a proposal it has checked: by id
 against the station's copy when online, or straight from the payer's carried
 voucher or exported bundle with `--from <file>` when not.
-That is not a revocation: a copy already carried can still be admitted. When you
-upgrade the station, have laptop members upgrade `rrn wallet` too: a station can
+That is not a revocation: a copy already carried can still be admitted.
+Before upgrading a station whose log already holds a certificate return or an
+unconfirmed certificate-backed payment, check that each such certificate has
+passed its expiry plus the delivery grace (`[credit]
+cert_delivery_grace_seconds`, 14 days by default) and the clock-skew
+tolerance, or start on a fresh log. An older version released a returned
+certificate at once and stopped counting an unconfirmed payment past its own
+expiry; the upgraded station holds both again, which can leave that member past
+the debt floor (ADR-0040). When you upgrade the station, have laptop members upgrade `rrn wallet` too: a station can
 answer with a refusal reason an older wallet does not know (such as `tx-closed`),
 and an older wallet then rejects the whole receipt until it is upgraded.
+Do not downgrade `rrn wallet` once a member has returned a certificate with
+this version: an older wallet does not know the returned mark, lets the member
+spend against the certificate, and a spend past what the return declared is
+recorded as equivocation against them.
 Upgrade the station before the wallets: a restored or moved wallet re-anchors
 only on an answer that names the writer, which an older station does not give.
 A wallet home that has already signed is treated as restored the first time
@@ -480,8 +491,11 @@ back with the guard in it goes unnoticed. Records an older copy signed that are
 still being carried on paper, radio or SMS are invisible to the station and the
 wallet, which is why you restore only once everything has arrived. Certificates do not carry over a restore: the backup's record of
 what was spent against them may be out of date, so return them
-(`rrn wallet cert return`) and request new ones. The wallet enforces this after
-a restore it notices. A key that has only ever been used on a phone starts its
+(`rrn wallet cert return`) and request new ones. Such a return declares the
+whole cap spent, so its headroom stays reserved until the certificate's
+admissibility boundary (its expiry plus the delivery grace and the clock-skew
+tolerance) rather than coming
+back at once. The wallet enforces this after a restore it notices. A key that has only ever been used on a phone starts its
 laptop chain with `rrn wallet sync --start-new-chain`.
 
 **Members who never pair** — someone who only ever transacts on paper, or only
@@ -1150,7 +1164,7 @@ defaults shown):
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `cert_max_cap_centi` | 1000 (10 Commons) | The most one certificate can reserve. |
-| `cert_max_outstanding` | 4 | How many live certificates one member may hold. |
+| `cert_max_outstanding` | 4 | How many certificates still reserving headroom one member may hold, returned or not. |
 | `cert_validity_seconds` | 7 days | How long a certificate can be spent against. |
 | `cert_delivery_grace_seconds` | 14 days | How late a spend against it may *arrive* and still be admitted. |
 
@@ -1166,7 +1180,7 @@ rules apply to the steward):
 
 ```sh
 rrn cert request 10          # reserve a 10-Common certificate (Commons, not centicommons)
-rrn cert list                # what is outstanding, with caps and expiries
+rrn cert list                # what still reserves headroom (returned too), with caps and expiries
 rrn paper cert --cert-id <hex> --out cards/   # print it as a wallet card (Part 5)
 ```
 

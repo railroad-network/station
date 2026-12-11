@@ -135,12 +135,13 @@ impl UnknownReason {
     }
 }
 
-/// Whether this home holds every spend made against a certificate: it
-/// requested it here, or it was imported (spends signed elsewhere, if any).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum CertHistory {
+enum CertState {
     Known,
     Unknown,
+    /// Its return is signed. A further spend could pass the declaration and
+    /// be recorded as equivocation (ADR-0040 §3).
+    Returned,
 }
 
 /// A chain state the wallet may sign from.
@@ -407,7 +408,10 @@ pub enum WalletCertCmd {
     },
     /// List certificates the wallet holds.
     List,
-    /// Return an outstanding certificate early (chained record).
+    /// Return an outstanding certificate early (chained record). The return
+    /// declares what this wallet spent against it, or the whole cap when the
+    /// spend history is unknown. A later spend past the declaration is recorded
+    /// as equivocation, so this wallet refuses to spend against it again.
     Return {
         /// The certificate id, hex or prefix.
         id: String,
@@ -1090,7 +1094,7 @@ impl Wallet {
     fn mark_signable(&self, state: Signable) -> Result<()> {
         if self.chain_state()? == "unknown" {
             for id in self.held_cert_ids()? {
-                self.set_meta(&Self::cert_history_state_key(&id), "unknown")?;
+                self.mark_cert_history_unknown(&id)?;
             }
         }
         self.set_meta(K_CHAIN_STATE, state.as_str())?;
@@ -1113,7 +1117,7 @@ impl Wallet {
             return Ok(false);
         }
         for id in self.held_cert_ids()? {
-            self.set_meta(&Self::cert_history_state_key(&id), "unknown")?;
+            self.mark_cert_history_unknown(&id)?;
         }
         self.mark_unknown(reason)?;
         Ok(true)
@@ -1211,14 +1215,12 @@ impl Wallet {
 
     // --- chained signing --------------------------------------------------
 
-    /// Wraps a freshly-signed record into the next outbox entry and appends it.
-    /// Signing the record and appending the entry are one unit: on append
-    /// failure nothing is kept and the caller does not advance the cursor.
     fn append_record<T: Clone + Into<CBOR>>(
         &self,
         keypair: &Keypair,
         signed_record: &SignedPayload<T>,
         now: i64,
+        meta_committed_with_entry: &[(String, String)],
     ) -> Result<()> {
         // Both the chain owner and the entry's author come from the unlocked
         // keypair, never the plaintext meta `address` — a tampered meta row must
@@ -1260,7 +1262,14 @@ impl Wallet {
                         envelope: &envelope,
                         authored_at: now,
                     },
-                    hook,
+                    || {
+                        for (key, value) in meta_committed_with_entry {
+                            WalletMeta::new(&self.db)
+                                .set(key, value)
+                                .map_err(std::io::Error::other)?;
+                        }
+                        hook()
+                    },
                 )
             })
             .context("append to outbox")
@@ -1779,13 +1788,21 @@ impl Wallet {
 
         if let Some(c) = &cert_state {
             let id = hex(&c.payload.cert_id.0.to_bytes());
-            if self.cert_history_unknown(&id)? {
-                bail!(
+            match self.cert_state(&id)? {
+                CertState::Known => {}
+                CertState::Unknown => bail!(
                     "certificate {id}'s spend history is not known to this wallet (imported, \
                      restored or moved); spending against it could over-spend and be recorded \
-                     as equivocation. Return it with `rrn wallet cert return {id}` and request a \
-                     new one."
-                );
+                     as equivocation. Returning it (`rrn wallet cert return {id}`) declares the \
+                     whole cap, so it frees no headroom: it stays reserved, and counts toward \
+                     your certificate limit, until its expiry plus the delivery grace and the \
+                     clock-skew tolerance. A new certificate needs free headroom and a free \
+                     certificate slot."
+                ),
+                CertState::Returned => bail!(
+                    "certificate {id} was returned; a spend past what the return declared is \
+                     recorded as equivocation. Request a new certificate."
+                ),
             }
             // Local guards mirroring the engine, so an obviously-doomed spend
             // fails here rather than at admission.
@@ -1806,22 +1823,31 @@ impl Wallet {
                     fmt_commons(c.payload.cap_centi.saturating_sub(spent))
                 );
             }
+            if self.cert_history(&c.payload.cert_id)?.len() >= escrow::MAX_CERT_BACKED_SPENDS {
+                bail!(
+                    "certificate {id} has no spends left: the station admits at most {} \
+                     spends against one certificate. Return it with `rrn wallet cert return {id}`.",
+                    escrow::MAX_CERT_BACKED_SPENDS
+                );
+            }
             proposal = proposal.with_certificate(c.payload.cert_id);
         }
 
         let signed = SignedProposal::sign(proposal.clone(), &keypair);
-        self.append_record(&keypair, &signed, now)?;
+        let prop_env = signed_record_envelope(&signed);
+        let history_committed_with_spend = match &cert_state {
+            Some(c) => vec![(
+                Self::cert_history_key(&c.payload.cert_id),
+                self.cert_history_with(&c.payload.cert_id, &prop_env)?,
+            )],
+            None => Vec::new(),
+        };
+        self.append_record(&keypair, &signed, now, &history_committed_with_spend)?;
         // Only after a successful append does the cursor advance (ADR-0028 §3.4).
         self.set_meta(K_NONCE_CURSOR, &nonce.saturating_add(1).to_string())?;
 
-        // Record the spend against the certificate's history, and optionally
-        // emit an offline spend voucher for the receiver.
-        if let Some(c) = &cert_state {
-            let prop_env = signed_record_envelope(&signed);
-            self.push_cert_history(&c.payload.cert_id, &prop_env)?;
-            if let Some(path) = voucher_out {
-                self.write_spend_voucher(path, &c.payload.cert_id, &prop_env)?;
-            }
+        if let (Some(c), Some(path)) = (&cert_state, voucher_out) {
+            self.write_spend_voucher(path, &c.payload.cert_id, &prop_env)?;
         }
 
         let tx_id = hex(&proposal.id.0.to_bytes());
@@ -1833,10 +1859,10 @@ impl Wallet {
     }
 
     /// Confirms a proposal only after checking it: the bytes hash to the id,
-    /// are a proposal signed by its sender, name this wallet as receiver, and
-    /// are unexpired — and, for a payment request (a negative amount, which
-    /// debits the confirmer, ADR-0018), only with `accept_debit`. Nothing is
-    /// signed before every check passes.
+    /// are a proposal signed by its sender, name this wallet as receiver, and,
+    /// unless they name a certificate, are unexpired — and, for a payment
+    /// request (a negative amount, which debits the confirmer, ADR-0018), only
+    /// with `accept_debit`. Nothing is signed before every check passes.
     async fn cmd_confirm(
         &self,
         fmt: Format,
@@ -1885,7 +1911,13 @@ impl Wallet {
         if p.receiver != own {
             bail!("this proposal is not addressed to you");
         }
-        if now > p.expires_at {
+        // A cert-backed spend (a positive amount naming a certificate) stays
+        // confirmable until its certificate's admissibility boundary (ADR-0040
+        // §6). That needs the station's delivery grace, which no wallet holds, so
+        // the station judges it: a late confirmation is refused at no cost, a
+        // wrongly refused one costs the receiver the payment.
+        let cert_backed_spend = p.cert_id.is_some() && p.amount_centi > 0;
+        if !cert_backed_spend && now > p.expires_at {
             bail!("this proposal has expired");
         }
         let summary = confirm_summary(p);
@@ -1908,7 +1940,7 @@ impl Wallet {
             confirmed_at: now,
         };
         let signed = SignedConfirmation::sign(confirmation, &keypair);
-        self.append_record(&keypair, &signed, now)?;
+        self.append_record(&keypair, &signed, now, &[])?;
         let tx_id = hex(&id.to_bytes());
         let direction = match p.amount_centi.signum() {
             -1 => "you-pay",
@@ -2073,7 +2105,7 @@ impl Wallet {
             cast_at: now,
         };
         let signed = SignedPayload::sign(vote, &keypair);
-        self.append_record(&keypair, &signed, now)?;
+        self.append_record(&keypair, &signed, now, &[])?;
         crate::emit(
             fmt,
             &json!({ "proposal_id": proposal_id, "state": "pending" }),
@@ -2103,7 +2135,7 @@ impl Wallet {
             opened_at: now,
         };
         let signed = SignedPayload::sign(record, &keypair);
-        self.append_record(&keypair, &signed, now)?;
+        self.append_record(&keypair, &signed, now, &[])?;
         crate::emit(fmt, &json!({ "tx_id": tx_id, "state": "pending" }), || {
             Ok(format!("dispute raised on {tx_id} (pending)"))
         })
@@ -2192,7 +2224,7 @@ impl Wallet {
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("station reply had no certificate"))?;
         let (cert, bytes) = self.verify_cert(cert_hex)?;
-        self.store_cert(&cert, &bytes, CertHistory::Known)?;
+        self.store_cert(&cert, &bytes, CertState::Known)?;
         let id = hex(&cert.payload.cert_id.0.to_bytes());
         crate::emit(
             fmt,
@@ -2233,7 +2265,7 @@ impl Wallet {
             cert_hex.ok_or_else(|| anyhow!("no certificate found in {}", input.display()))?;
         let (cert, bytes) = self.verify_cert(&cert_hex)?;
         let id = hex(&cert.payload.cert_id.0.to_bytes());
-        self.store_cert(&cert, &bytes, CertHistory::Unknown)?;
+        self.store_cert(&cert, &bytes, CertState::Unknown)?;
         crate::emit(fmt, &json!({ "cert_id": id, "history": "unknown" }), || {
             Ok(format!(
                 "imported certificate {id} (spend history unknown: return it, do not spend it)"
@@ -2246,24 +2278,37 @@ impl Wallet {
         let mut lines = Vec::new();
         for id in self.held_cert_ids()? {
             if let Some(cert) = self.load_cert_by_id(&id)? {
-                let remaining = if self.cert_history_unknown(&id)? {
-                    None
-                } else {
-                    let spent = self.cert_history_spent(&cert.payload.cert_id)?;
-                    Some(cert.payload.cap_centi.saturating_sub(spent))
+                let state = self.cert_state(&id)?;
+                let remaining = match state {
+                    CertState::Known => {
+                        let spent = self.cert_history_spent(&cert.payload.cert_id)?;
+                        Some(cert.payload.cap_centi.saturating_sub(spent))
+                    }
+                    CertState::Unknown => None,
+                    CertState::Returned => Some(0),
+                };
+                let remaining_text = match (state, remaining) {
+                    (CertState::Returned, _) => "none (returned)".to_string(),
+                    (_, Some(r)) => fmt_commons(r),
+                    (_, None) => "unknown".to_string(),
                 };
                 lines.push(format!(
                     "{}\tcap {}\tremaining {}\texpires {}",
                     id,
                     fmt_commons(cert.payload.cap_centi),
-                    remaining.map_or_else(|| "unknown".to_string(), fmt_commons),
+                    remaining_text,
                     cert.payload.expires_at
                 ));
                 rows.push(json!({
                     "cert_id": id,
                     "cap_centi": cert.payload.cap_centi,
                     "remaining_centi": remaining,
-                    "history": if remaining.is_some() { "known" } else { "unknown" },
+                    "state": if state == CertState::Returned { "returned" } else { "held" },
+                    "history": match state {
+                        CertState::Known => Some("known"),
+                        CertState::Unknown => Some("unknown"),
+                        CertState::Returned => None,
+                    },
                     "expires_at": cert.payload.expires_at,
                 }));
             }
@@ -2278,17 +2323,38 @@ impl Wallet {
         let keypair = self.unlock()?;
         let cert = self.load_held_cert(id)?;
         let now = now();
+        // The declaration bounds every later spend against the certificate
+        // (ADR-0040 §1). A home that does not know what was spent declares the
+        // cap: a stale total could convict the member for a spend another copy
+        // signed.
+        let id_hex = hex(&cert.payload.cert_id.0.to_bytes());
+        let spent = match self.cert_state(&id_hex)? {
+            CertState::Known => self.cert_history_spent(&cert.payload.cert_id)?,
+            CertState::Unknown => cert.payload.cap_centi,
+            CertState::Returned => bail!("certificate {id_hex} is already returned"),
+        };
         let record = CertificateReturn {
             member: Address::from_public_key(keypair.public_key()),
             cert_id: cert.payload.cert_id,
             returned_at: now,
+            spent_centi: Some(spent),
         };
         let signed = SignedPayload::sign(record, &keypair);
-        self.append_record(&keypair, &signed, now)?;
-        let id = hex(&cert.payload.cert_id.0.to_bytes());
-        crate::emit(fmt, &json!({ "cert_id": id, "state": "pending" }), || {
-            Ok(format!("certificate {id} return signed (pending)"))
-        })
+        let returned = (
+            Self::cert_history_state_key(&id_hex),
+            "returned".to_string(),
+        );
+        self.append_record(&keypair, &signed, now, &[returned])?;
+        crate::emit(
+            fmt,
+            &json!({ "cert_id": id_hex, "state": "pending", "spent_centi": spent }),
+            || {
+                Ok(format!(
+                    "certificate {id_hex} return signed, declaring {} spent (pending)",
+                    fmt_commons(spent)
+                ))
+            },
+        )
     }
 
     fn cmd_export(
@@ -2785,10 +2851,21 @@ impl Wallet {
         format!("cert_history_state:{id_hex}")
     }
 
-    /// Whether this home cannot know what was spent against the certificate:
-    /// it was imported, or held when the chain left `unknown`.
-    fn cert_history_unknown(&self, id_hex: &str) -> Result<bool> {
-        Ok(self.meta(&Self::cert_history_state_key(id_hex))?.as_deref() == Some("unknown"))
+    fn cert_state(&self, id_hex: &str) -> Result<CertState> {
+        Ok(
+            match self.meta(&Self::cert_history_state_key(id_hex))?.as_deref() {
+                Some("unknown") => CertState::Unknown,
+                Some("returned") => CertState::Returned,
+                _ => CertState::Known,
+            },
+        )
+    }
+
+    fn mark_cert_history_unknown(&self, id_hex: &str) -> Result<()> {
+        if self.cert_state(id_hex)? == CertState::Returned {
+            return Ok(());
+        }
+        self.set_meta(&Self::cert_history_state_key(id_hex), "unknown")
     }
 
     fn held_cert_ids(&self) -> Result<Vec<String>> {
@@ -2822,11 +2899,10 @@ impl Wallet {
         &self,
         cert: &escrow::SignedHeadroomCertificate,
         bytes: &[u8],
-        history: CertHistory,
+        history: CertState,
     ) -> Result<()> {
-        if history == CertHistory::Unknown {
-            let id = hex(&cert.payload.cert_id.0.to_bytes());
-            self.set_meta(&Self::cert_history_state_key(&id), "unknown")?;
+        if history == CertState::Unknown {
+            self.mark_cert_history_unknown(&hex(&cert.payload.cert_id.0.to_bytes()))?;
         }
         self.set_meta(&Self::cert_meta_key(&cert.payload.cert_id), &hex(bytes))
     }
@@ -2881,13 +2957,10 @@ impl Wallet {
         }
     }
 
-    fn push_cert_history(&self, id: &CertId, proposal_envelope: &[u8]) -> Result<()> {
+    fn cert_history_with(&self, id: &CertId, proposal_envelope: &[u8]) -> Result<String> {
         let mut history = self.cert_history(id)?;
         history.push(hex(proposal_envelope));
-        self.set_meta(
-            &Self::cert_history_key(id),
-            &serde_json::to_string(&history).context("encode cert history")?,
-        )
+        serde_json::to_string(&history).context("encode cert history")
     }
 
     /// Writes `rrnspend:` voucher lines for a cert-backed spend so a receiver can

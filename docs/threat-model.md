@@ -1204,7 +1204,8 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   remaining cap for its member exactly as a pending signed debit, so a request
   whose cap would take the projected position below the floor is refused — stacked
   requests can no more breach the floor than stacked proposals can. The
-  per-member outstanding cap (`cert_max_outstanding`, default 4) and the
+  per-member cap on certificates that still reserve headroom, returned or not
+  (`cert_max_outstanding`, default 4), and the
   per-certificate cap (`cert_max_cap_centi`, default 10 Commons) bound both idle
   escrow and the honest-receiver worst-case incident exposure.
 - *Threat: reserved headroom that never releases (a self-inflicted denial of
@@ -1217,8 +1218,11 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   function is the coupling that prevents over-reservation (headroom held after
   spends are refused) and under-reservation (a spend admitted after the headroom
   released, which could breach the floor); a dedicated boundary test asserts they
-  coincide one second either side. An early `CertificateReturn` releases the
-  remainder sooner. Because expiry is judged by the *admission clock* (ADR-0022),
+  coincide one second either side. An early `CertificateReturn` declares what was
+  spent (`spent_centi`, ADR-0040 §1): `cap − declared` releases at once and
+  `declared − consumed` stays reserved to the same boundary, so the two sum to the
+  reservation the certificate held. A return without a declaration releases
+  nothing early. Because expiry is judged by the *admission clock* (ADR-0022),
   a member cannot backdate their way past the boundary.
 - *Threat: forging or replaying a request/certificate/return.* Requesting or
   returning a certificate as another member; replaying a request to consume its
@@ -1253,19 +1257,77 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   signed certificate on the log, before the floor check is skipped:
   (1) the proposal is a positive-amount spend — a payment request (which debits
   the *receiver*) cannot ride an escrow (`CertificateMisuse`); (2) the certificate
-  exists (`UnknownCertificate`); (3) it is still `Outstanding`, not returned
-  (`CertificateNotOutstanding`); (4) its member is the proposal's sender
-  (`CertificateWrongMember`); (5) `now` is at or before the shared
-  `spend_admissible_until` boundary (`CertificateExpired`); and (6) the spend fits
-  within `cap − consumed` (`CertificateOverspent`, carrying the three amounts
-  structurally for the equivocation evidence, never string-matched). Every *other*
-  proposal check (signature, sender match, tier, nonce, duplicate, and the
-  admission-clock window) still applies unchanged, so DTN is not a bypass of any of
-  them. The ADR-0021 §6 floor invariant — after every admitted operation, every
+  exists (`UnknownCertificate`); (3) its member is the proposal's sender
+  (`CertificateWrongMember`); (4) `now` is at or before the shared
+  `spend_admissible_until` boundary (`CertificateExpired`); (5) the spend fits
+  within `cap − consumed` (`CertificateOverspent`) and, once the certificate is
+  returned, within `declared − consumed` (`CertificateReturnExceeded`, ADR-0040
+  §3), each carrying its amounts structurally for the equivocation evidence, never
+  string-matched; and (6) the certificate has admitted fewer than
+  `MAX_CERT_BACKED_SPENDS` spends. Such a spend skips the nonce ordering and the
+  proposal's own expiry, which the certificate's window replaces (ADR-0040 §5–§6).
+  Every *other* proposal check (signature, sender match, memo, tier, inverted or
+  future-dated window, duplicate) still applies unchanged, so DTN is not a bypass
+  of any of them. The ADR-0021 §6 floor invariant — after every admitted operation, every
   member's `settled − committed ≥ floor` (and hence `settled ≥ floor`) — is
   asserted by a seeded proptest over arbitrary interleavings of issuance, plain and
-  cert-backed spends, confirmations, cancellations, returns, and settlement
-  sweeps.
+  cert-backed spends (at stale nonces and with short expiries), confirmations,
+  cancellations, returns with any declaration, and settlement sweeps. The same
+  proptest checks that an admitted return's release plus its residual equals the
+  reservation before it, and that no certificate admits past its cap or
+  declaration.
+- *Threat: the spender voids a spend the receiver already accepted (RRN-A-019).*
+  The receiver delivered goods against a spend that verified offline; the spender
+  then makes the station refuse it with an ordinary refusal and no record, by
+  returning the certificate first, by burning the spend's nonce with another
+  record, or by signing a future `proposed_at` or a short `expires_at`.
+- *Mitigation (ADR-0040):* (1) **return** — a return declares what was spent;
+  spends within the declaration are admitted after it, and a spend past it is
+  refused `cert-returned` and recorded as `cert-return` equivocation. A return
+  without a declaration holds the whole cap, so omitting it gains nothing.
+  `rrn wallet cert return` declares its signed total, or the cap when its history
+  is unknown (imported, restored or moved), so an honest copy never under-declares.
+  (2) **nonce** — a cert-backed spend that passes the certificate checks skips
+  nonce ordering; its nonce still folds into the sender's highest seen, so
+  ordinary proposals keep the rule. Uniqueness, the cap and
+  `MAX_CERT_BACKED_SPENDS` still bound replay. (3) **window** — such a spend's
+  proposal, its confirmation and the floor's release of it while `Proposed` read
+  `spend_admissible_until`, not `expires_at + skew`; a future-dated or inverted
+  window is still refused, and the receiver's offline check now refuses both
+  (see the `rrn-mobile-ffi` section). All tested
+  (`cert_backed_spends`, the station's `cert-return` recording tests,
+  `wallet_e2e::returning_a_history_unknown_certificate_declares_the_cap`).
+- *Residual risk:* a return without a declaration on an existing log now holds
+  the remaining cap until the boundary on replay, so a member who returned one
+  before ADR-0040 has less headroom for up to the validity plus grace. If that
+  member spent the headroom the legacy return freed, the replayed position sits
+  past the floor and further spends against the certificate still admit up to
+  its cap: the floor invariant does not hold for such a log. The same holds for
+  a cert-backed spend still unconfirmed past its own `expires_at` on a
+  pre-ADR-0040 log: the older engine stopped counting it, and on replay it counts
+  again and is confirmable until the boundary. ADR-0040 makes it an upgrade
+  precondition that no certificate with a pre-upgrade return or a
+  still-unconfirmed pre-upgrade cert-backed spend is inside its
+  `spend_admissible_until`, or that the community starts on a fresh log. A
+  cert-backed proposal signed to expire after `spend_admissible_until` can no
+  longer be confirmed after that boundary; `rrn wallet pay` signs one only when
+  `--expires-in` exceeds the certificate's validity plus the delivery grace.
+- *Residual:* two copies of one wallet home that the wallet has not detected as
+  copies can convict their member under `cert-return`: one returns the
+  certificate declaring its own spends, the other then spends against it. One
+  wallet never does this, since it refuses to spend against a certificate it
+  returned and records each spend and the return in the transaction that
+  appends them to the outbox (ADR-0040 §7). In the other order, the other
+  copy's admitted spends pass the declaration and the station keeps refusing
+  the return (`rejected`). The wallet marks the certificate returned when it
+  appends the return, not when it is admitted, so that home can then neither
+  spend against the certificate nor return it again; the remaining cap
+  releases at `spend_admissible_until`.
+- *Residual:* the payer can withhold the spend. `rrn wallet confirm --from`
+  appends only the receiver's confirmation; the payer's signed proposal reaches
+  the station only through the payer's own outbox, so a payer who never
+  delivers it leaves the confirmation pending, with no transaction and no
+  equivocation record. This is outside the three levers ADR-0040 closes.
 - *Threat: replenishment understating exposure.* If a cancelled cert-backed spend
   gave its allowance back, a spender could show an offline receiver a spend history
   that understates how much of the cap is truly committed elsewhere.
@@ -1309,7 +1371,10 @@ The record kinds are `rrn.credit.equivocation` and
   re-checks **every embedded member signature** and re-derives the conflict from
   the record itself — for cert-overspend, that the member signed distinct
   cert-referenced spends whose amounts sum past the cap (read from the certificate
-  on the same log); for a fork, that two entries validate under
+  on the same log); for cert-return (ADR-0040 §3), that exactly one item is the
+  member's return of the named certificate carrying `spent_centi` and the member's
+  distinct spends against it sum past that declaration, with nothing read from the
+  log; for a fork, that two entries validate under
   `outbox::is_fork` at one position by the named member. A station cannot forge
   member signatures, so it cannot manufacture the evidence. **Both reputation
   scoring and `LedgerSnapshot` derivation call `verify_evidence` on replay** and
@@ -1331,7 +1396,7 @@ The record kinds are `rrn.credit.equivocation` and
   cross-station sync admits foreign records) is inert.
 - *Threat: evidence-size denial of service.* A record padded with many or huge
   evidence blobs bloats the log and every replica's replay.
-- *Mitigation:* front-door caps — at most `MAX_EVIDENCE_ITEMS` (16) items, each at
+- *Mitigation:* front-door caps — at most `MAX_EVIDENCE_ITEMS` (17) items, each at
   most `MAX_EVIDENCE_ITEM_BYTES` (64 KiB) — re-enforced inside `verify_evidence`,
   so an over-cap record verifies as false rather than being processed. The station
   builds cert-overspend evidence as a *minimal* proof (the refused spend plus the
@@ -1349,12 +1414,15 @@ The record kinds are `rrn.credit.equivocation` and
   cap doing its job (a bounded record) at the cost of completeness. **Both gaps
   are now closed** by two front-door admission rules described in the jury
   subsection: the proposal `memo` is capped at `MAX_MEMO_BYTES`, and a
-  certificate's `MAX_EVIDENCE_ITEMS`-th admitted spend is refused
-  (`CertBackedSpendLimit`), so every overspend stays provable in ≤ 16 items.
+  certificate admits at most `MAX_CERT_BACKED_SPENDS` (15) spends
+  (`CertBackedSpendLimit`), so every overspend or declaration breach stays
+  provable in ≤ 17 items (the spends, the refused spend and, for `cert-return`,
+  the return).
 - *Threat: duplicate records amplifying one offence.* Repeated overspend attempts,
   or repeated presentations of a fork, appending a record each time.
-- *Mitigation:* one record per `(member, certificate)` and per `(member, fork
-  position)` — the snapshot indexes existing records and the station consults it
+- *Mitigation:* one record per `(member, basis, certificate)` and per `(member,
+  fork position)` (the ADR-0025 §1 case identity) — the snapshot indexes existing
+  records and the station consults it
   before appending, so a repeated attempt is refused without a second record
   (tested). A refused spend is never admitted, so it also cannot re-enter via the
   log-dedup path.
@@ -1372,7 +1440,7 @@ The record kinds are `rrn.credit.equivocation` and
   that *produces* an `EquivocationVerdictRecord` is the next
   subsection. **Compensating the stranded receiver** of a refused cert-backed
   spend remains out of scope (a governance question; ADR-0021 residual) — the
-  receiver can *see* the proof (`equivocation_for_cert`), but making them whole is
+  receiver can *see* the proof (`equivocations_for_cert`), but making them whole is
   future work.
 
 #### Equivocation jury (ADR-0025)
@@ -1446,11 +1514,11 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
   pads a spend's `memo` past `MAX_EVIDENCE_ITEM_BYTES` so its admitted half cannot
   be embedded.
 - *Mitigation (the jury path, step 9):* the ledger caps a proposal's `memo` at
-  `MAX_MEMO_BYTES` (well under the evidence-item ceiling) and refuses the
-  `MAX_EVIDENCE_ITEMS`-th admitted cert-backed spend per certificate
-  (`CertBackedSpendLimit`), reserving one slot for the refused overspend — so every
-  overspend stays provable in ≤ `MAX_EVIDENCE_ITEMS` items (both tested). These are
-  admission-rule refinements under ADR-0021.
+  `MAX_MEMO_BYTES` (well under the evidence-item ceiling) and refuses a
+  cert-backed spend past `MAX_CERT_BACKED_SPENDS` per certificate
+  (`CertBackedSpendLimit`), reserving slots for the refused spend and a return
+  (ADR-0040 §4) — so every breach stays provable in ≤ `MAX_EVIDENCE_ITEMS` items
+  (both tested). These are admission-rule refinements under ADR-0021.
 - *Known limitation:* nothing ships that casts or carries an equivocation ballot
   or re-seat. DTN refuses both kinds (`UnroutableKind`), and no station RPC, `rrn`
   command or mobile-channel method builds one. The station's resolution timer
@@ -3657,14 +3725,25 @@ carried through the DTN/cert signers.
   `WrongReceiver`), a positive-debit amount, the proposal's own payload-only
   admissibility (window / memo / tier — the refusals the station judges before the
   certificate carve-out, so an `Ok` cannot promise admission of a spend the
-  station would decline anyway), proposal and certificate validity at `now`, and —
+  station would decline anyway), **a `proposed_at` no later than `now` plus the
+  engine's skew** (`ProposalFutureDated`: the station admits later, by a clock that
+  can only be further ahead, so this is exact) **and an `expires_at` no earlier
+  than the certificate's** (`ProposalExpiresBeforeCertificate`, the ADR-0021 §4
+  wallet rule), proposal and certificate validity at `now`, and —
   over the presented history — the cap, mirroring the station's `submit_proposal` /
-  `check_cert_backed` receiver-facing rules. The verdict is a typed enum,
+  `check_cert_backed` receiver-facing rules, including the per-certificate spend
+  count (`SpendLimitReached` once the presented history holds
+  `MAX_CERT_BACKED_SPENDS` spends). A receiver's `Ok` therefore excludes every
+  station refusal computable from the history the receiver holds; hidden
+  history, including spends hidden to fill the count, stays the residual
+  (below); since ADR-0040 the spender's own levers (a return, a burned nonce, a
+  short expiry) no longer void a spend the receiver accepted. The verdict is a typed enum,
   not a bool, so a UI states *why*. Locked by `cross_platform_dtn_certs.json`,
   which drives this function over recorded bytes to recorded verdicts. *Residual
   risk:* the fixtures cover the enumerated scenarios, not the whole input space;
   the in-crate matrix tests (good / at-cap boundary / duplicated-history dedup /
-  overspend / hidden-history / cert-expired / proposal-expired / non-debit /
+  overspend / hidden-history / cert-expired / proposal-expired / future-dated /
+  expires-before-certificate / spend-limit / non-debit /
   wrong-receiver / bad-proposal-signature / forged station sig / member-mismatch /
   malformed cert or proposal / tampered-history / not-referenced) widen it.
 - **The clock is testimony, and the receiver's is the best available (ADR-0022).**

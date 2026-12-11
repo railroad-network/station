@@ -32,7 +32,7 @@ use std::collections::BTreeSet;
 use rrn_crypto::keypair::PublicKey;
 use rrn_identity::address::Address;
 
-use crate::escrow::SignedHeadroomCertificate;
+use crate::escrow::{SignedHeadroomCertificate, MAX_CERT_BACKED_SPENDS};
 use crate::transaction::{SignedProposal, TransactionId};
 
 /// The receiver's verdict on an offline certificate-backed spend.
@@ -66,8 +66,17 @@ pub enum OfflineSpendVerdict {
     NotADebit,
     /// The certificate had expired by the receiver's clock.
     CertExpired,
+    /// The proposal is dated past the receiver's clock plus the engine's skew
+    /// tolerance. The station's clock at admission can only be later than the
+    /// receiver's, so it would refuse the spend as future-dated.
+    ProposalFutureDated,
+    /// The proposal expires before its certificate does, which no honest wallet
+    /// signs (ADR-0021 §4).
+    ProposalExpiresBeforeCertificate,
     /// The proposal itself had expired by the receiver's clock. The station
-    /// judges proposal expiry before the certificate carve-out.
+    /// judges a cert-backed spend by its certificate's window (ADR-0040 §6),
+    /// but a proposal that expires no earlier than its certificate (checked
+    /// above) is past the certificate's expiry too.
     ProposalExpired,
     /// The station would refuse the proposal for a payload reason independent of
     /// the certificate: an inverted window, an over-long memo, or an oracle tier
@@ -83,6 +92,10 @@ pub enum OfflineSpendVerdict {
     /// A presented-history entry was undecodable, not signed by the member, did
     /// not reference this certificate, or was not a positive debit.
     MalformedHistory,
+    /// The presented history already holds as many spends as the station admits
+    /// against one certificate ([`MAX_CERT_BACKED_SPENDS`]), so it would refuse
+    /// this one, with no equivocation record.
+    SpendLimitReached,
 }
 
 impl OfflineSpendVerdict {
@@ -98,10 +111,13 @@ impl OfflineSpendVerdict {
             Self::WrongReceiver => "wrong-receiver",
             Self::NotADebit => "not-a-debit",
             Self::CertExpired => "cert-expired",
+            Self::ProposalFutureDated => "proposal-future-dated",
+            Self::ProposalExpiresBeforeCertificate => "proposal-expires-before-certificate",
             Self::ProposalExpired => "proposal-expired",
             Self::ProposalInadmissible => "proposal-inadmissible",
             Self::Overspent { .. } => "overspent",
             Self::MalformedHistory => "malformed-history",
+            Self::SpendLimitReached => "spend-limit-reached",
         }
     }
 }
@@ -121,11 +137,14 @@ pub fn certificate_signed_by(cert: &SignedHeadroomCertificate, station: &PublicK
 /// references this certificate; the spend is addressed to `receiver`; the amount
 /// is a positive debit; the proposal would not be refused for a payload reason
 /// the station judges before the certificate carve-out (window, memo, tier); the
-/// proposal and then the certificate are unexpired at `now`; every history entry
+/// proposal is not dated past `now` plus the engine's skew tolerance; the
+/// proposal does not expire before the certificate; the proposal and then the
+/// certificate are unexpired at `now`; every history entry
 /// decoded (`Some`), is signed by the member, references this certificate and is
-/// a positive debit; and the amount fits the allowance left (`cap − Σ` distinct
-/// history). A copy of the current proposal in the history is not counted
-/// against itself.
+/// a positive debit; the amount fits the allowance left (`cap − Σ` distinct
+/// history); and the distinct history holds fewer than
+/// [`MAX_CERT_BACKED_SPENDS`] spends. A copy of the current proposal in the
+/// history is not counted against itself.
 pub fn verify_offline_spend(
     cert: &SignedHeadroomCertificate,
     proposal: &SignedProposal,
@@ -171,6 +190,12 @@ pub fn verify_offline_spend(
     {
         return ProposalInadmissible;
     }
+    if p.proposed_at > now.saturating_add(crate::engine::CLOCK_SKEW_TOLERANCE_SECS) {
+        return ProposalFutureDated;
+    }
+    if p.expires_at < c.expires_at {
+        return ProposalExpiresBeforeCertificate;
+    }
     if now > p.expires_at {
         return ProposalExpired;
     }
@@ -178,8 +203,7 @@ pub fn verify_offline_spend(
         return CertExpired;
     }
 
-    let mut seen: BTreeSet<TransactionId> = BTreeSet::new();
-    seen.insert(p.id);
+    let mut prior_spends: BTreeSet<TransactionId> = BTreeSet::new();
     let mut spent: i64 = 0;
     for item in history {
         let Some(h) = item else {
@@ -193,7 +217,7 @@ pub fn verify_offline_spend(
             return MalformedHistory;
         }
         // A repeated presentation of the same spend is not new consumption.
-        if seen.insert(hp.id) {
+        if hp.id != p.id && prior_spends.insert(hp.id) {
             spent = spent.saturating_add(hp.amount_centi);
         }
     }
@@ -204,6 +228,9 @@ pub fn verify_offline_spend(
             available_centi: available,
             attempted_centi: p.amount_centi,
         };
+    }
+    if prior_spends.len() >= MAX_CERT_BACKED_SPENDS {
+        return SpendLimitReached;
     }
     Ok {
         amount_centi: p.amount_centi,
@@ -362,6 +389,25 @@ mod tests {
     }
 
     #[test]
+    fn a_history_at_the_spend_limit_leaves_no_room_for_another() {
+        let s = scene();
+        let history: Vec<_> = (0..MAX_CERT_BACKED_SPENDS as u64)
+            .map(|n| Some(s.spend(1, n)))
+            .collect();
+        let next = s.spend(1, MAX_CERT_BACKED_SPENDS as u64);
+        let v = s.verify(&next, &history, 1_000);
+        assert_eq!(v, OfflineSpendVerdict::SpendLimitReached);
+        assert_eq!(v.slug(), "spend-limit-reached");
+        let mut repeated = history[1..].to_vec();
+        repeated.push(history[1].clone());
+        repeated.push(Some(next.clone()));
+        assert!(matches!(
+            s.verify(&next, &repeated, 1_000),
+            OfflineSpendVerdict::Ok { .. }
+        ));
+    }
+
+    #[test]
     fn slugs_are_distinct() {
         let all = [
             OfflineSpendVerdict::Ok {
@@ -375,6 +421,8 @@ mod tests {
             OfflineSpendVerdict::WrongReceiver,
             OfflineSpendVerdict::NotADebit,
             OfflineSpendVerdict::CertExpired,
+            OfflineSpendVerdict::ProposalFutureDated,
+            OfflineSpendVerdict::ProposalExpiresBeforeCertificate,
             OfflineSpendVerdict::ProposalExpired,
             OfflineSpendVerdict::ProposalInadmissible,
             OfflineSpendVerdict::Overspent {
@@ -382,6 +430,7 @@ mod tests {
                 attempted_centi: 0,
             },
             OfflineSpendVerdict::MalformedHistory,
+            OfflineSpendVerdict::SpendLimitReached,
         ];
         let slugs: BTreeSet<&str> = all.iter().map(|v| v.slug()).collect();
         assert_eq!(slugs.len(), all.len());

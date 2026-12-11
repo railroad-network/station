@@ -510,6 +510,8 @@ pub struct TransactionRow {
     /// Unix seconds the proposal was made (the row's sort key).
     pub timestamp: i64,
     /// Unix seconds an unconfirmed proposal auto-cancels; present while pending.
+    /// For a cert-backed spend it is the certificate's admissibility boundary
+    /// (ADR-0040 §6), and a push event omits it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
     /// Unix seconds the receiver *claims* they confirmed — plausibility-bounded
@@ -928,7 +930,7 @@ pub struct CertListParams {
     pub address: Option<String>,
 }
 
-/// One outstanding certificate in a `cert_list` result.
+/// One certificate still reserving headroom in a `cert_list` result.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CertRow {
     /// The certificate's content address, hex-encoded.
@@ -938,18 +940,23 @@ pub struct CertRow {
     /// Cumulative admitted cert-backed spend so far, in centicommons (always 0
     /// until cert-backed spends land).
     pub consumed_centi: i64,
-    /// The still-reservable remainder (`cap_centi − consumed_centi`).
+    /// What a spend may still draw: the cap, or a return's declaration, less
+    /// `consumed_centi` (ADR-0040 §1).
     pub remaining_centi: i64,
     /// Admission-clock seconds at issuance.
     pub issued_at: i64,
     /// Admission-clock seconds the certificate expires.
     pub expires_at: i64,
+    /// `outstanding`, or `returned` while its declaration still reserves
+    /// headroom.
+    pub state: String,
 }
 
-/// `cert_list` result — a member's outstanding certificates, in content-id order.
+/// `cert_list` result — a member's certificates still reserving headroom, in
+/// content-id order.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CertListResult {
-    /// The outstanding certificates.
+    /// The certificates.
     pub certificates: Vec<CertRow>,
 }
 
