@@ -1527,9 +1527,11 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
   The two channel writes bind the record's signer to the authenticated mobile
   before the gate runs, and the gates alone decide seating, round and
   eligibility; the operator writes take `round` from the case's derived state.
-  *Residual:* any paired member can list cases and read a case's round and seated
-  jury (`equivocation_cases`, `equivocation_case`) — the audience of the
-  `disputes`/`dispute` reads; per-caller scoping is separate work.
+  *Residual:* any paired member can list cases and read a case's round, seated
+  jury and each juror's live ballot (`equivocation_cases`, `equivocation_case`),
+  so a juror who has not voted sees how the others voted. This is the audience
+  of the `disputes`/`dispute` reads; scoping live verdicts to the caller belongs
+  to the fix for RRN-A-040 (the 2026-10 internal review), which covers both.
 - *Known limitation:* the per-`(member, certificate)` / per-`(member, fork
   position)` dedup is first-wins, so after a case is **overturned** a *later*
   genuine overspend on the same certificate is refused by the engine (no ledger
@@ -1975,8 +1977,9 @@ cursors); the wallet's trust anchor (the pinned station address).
   equivocation evidence (ADR-0021 §5), and the member is accountable for their
   own key, as on a phone.
   A fork recorded against an honest member is overturned by its equivocation
-  jury (ADR-0025); until the phone app has a screen for it, only a juror with
-  the operator CLI can rule.
+  jury (ADR-0025). From the operator CLI only the station wallet can rule; a
+  seated juror rules from the phone over the sealed channel once the app has a
+  screen for it.
   *Residual:* after a `behind-station` re-anchor, a pending record below the
   anchor can still conflict with the other device's entry there. The wallet
   names it and the member can abandon it, but a pending proposal cannot be
@@ -4034,10 +4037,11 @@ pipeline enforces.
 - **Signing over an id the client did not build.** *Threat:* a confirmation,
   juror verdict, escalation ballot, vote, co-sign, equivocation ballot or
   equivocation re-seat names its subject only by content id. A client that
-  signs over an id on the strength of a station-rendered row (or a counterparty's "confirm this id, I paid you") can
-  be steered into signing something else — a payment *request* that debits the
-  confirmer (ADR-0018), or a proposal it was never shown. *Mitigation:* the
-  `signed_record` channel read returns the log row's verbatim bytes for an id —
+  signs over an id on the strength of a station-rendered row (or a
+  counterparty's "confirm this id, I paid you") can be steered into signing
+  something else — a payment *request* that debits the confirmer (ADR-0018), or
+  a proposal it was never shown. *Mitigation:* the `signed_record` channel
+  read returns the log row's verbatim bytes for an id —
   the canonical body its author signed, the signer and the signature — so a
   client checks that the body hashes to the id it is about to sign over,
   decodes as the expected kind, and is signed by its own author before showing
@@ -4056,10 +4060,11 @@ pipeline enforces.
   `cert_overspend` record's cap, which is in the certificate and not the record;
   it checks the spends with the cap taken as zero. A phone must not treat an
   opened `cert_overspend` record as proof the cap was crossed without the
-  certificate. *Residual:* any paired
-  member may read any served record — the same audience as today's
-  `transactions`/`dispute`/`governance_proposal` reads; per-caller scoping is
-  separate work. The phone app does not yet consume the read.
+  certificate. *Residual:* any paired member may read any served record — the
+  same audience as today's `transactions`/`dispute`/`governance_proposal` reads;
+  per-caller scoping is separate work. The phone app does not yet consume the
+  read. An outbox-fork record's evidence names, for each entry, the record it
+  carries (`record_kind`, `record_signer`), whose signature the opener checks.
 
 ### DTN bundle ingest (station, ADR-0020)
 
