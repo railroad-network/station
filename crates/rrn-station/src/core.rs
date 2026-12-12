@@ -23,7 +23,12 @@ use tokio::sync::{oneshot, watch};
 
 use rrn_crypto::keypair::Keypair;
 use rrn_crypto::serialize::{checked_from_data, from_canonical_bytes, to_canonical_bytes};
-use rrn_dispute::equivocation::{equivocation_cases, resolve_equivocation, EquivResolution};
+use rrn_dispute::equivocation::{
+    append_equivocation_ballot, append_equivocation_reseat, case_for_record,
+    equivocation_case_status, equivocation_cases, resolve_equivocation, EquivCase, EquivCaseStatus,
+    EquivResolution, EquivocationBallot, EquivocationReseat, SignedEquivocationBallot,
+    SignedEquivocationReseat,
+};
 use rrn_dispute::escalation::{
     EscalationBallot, EscalationReason, EscalationRecord, SignedEscalation, SignedEscalationBallot,
 };
@@ -55,8 +60,8 @@ use rrn_ledger::enrollment::{
     append_enrollment, sign_enrollment, EnrollmentAction, EnrollmentBasis, ENROLLMENT_KIND,
 };
 use rrn_ledger::escrow::{
-    CertBreach, CertificateReturn, CertificateStatus, EquivocationBasis, EquivocationRecord,
-    EvidenceItem,
+    CertBreach, CertificateReturn, CertificateStatus, EquivocationBasis, EquivocationId,
+    EquivocationRecord, EvidenceItem,
 };
 use rrn_ledger::settlement::{SettlementConfig, Settler};
 use rrn_ledger::state::{LedgerSnapshot, TransactionState};
@@ -1187,6 +1192,10 @@ impl Core {
             "dispute_resolve" => self.m_dispute_resolve(req),
             "dispute_escalate" => self.m_dispute_escalate(req),
             "dispute_escalation_vote" => self.m_dispute_escalation_vote(req),
+            "equivocation_cases" => self.m_equivocation_cases(),
+            "equivocation_case" => self.m_equivocation_case(req),
+            "equivocation_rule" => self.m_equivocation_rule(req),
+            "equivocation_reseat" => self.m_equivocation_reseat(req),
             // Operator-facing pairing management, invoked by the
             // `station` binary over this same Unix socket.
             "pair_list_pending" => self.m_pair_list_pending(),
@@ -4308,6 +4317,124 @@ impl Core {
         })
     }
 
+    fn m_equivocation_cases(&self) -> Result<serde_json::Value, rpc::RpcError> {
+        let cases = dispute_view::equivocation_cases_view(
+            &self.db,
+            &self.dispute_founders()?,
+            &self.dispute_params(),
+            &self.dispute_anchor(),
+            self.clock.now(),
+            &self.station_pubkey(),
+        )
+        .map_err(dispute_err)?;
+        Ok(serde_json::json!({ "cases": cases }))
+    }
+
+    fn m_equivocation_case(&self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+        let params: rpc::EquivocationCaseParams = parse_params(req)?;
+        let id = parse_equivocation_id(&params.case_id)?;
+        dispute_view::equivocation_case_view_for_record(
+            &self.db,
+            &self.dispute_founders()?,
+            &id,
+            &self.dispute_params(),
+            &self.dispute_anchor(),
+            self.clock.now(),
+            &self.station_pubkey(),
+        )
+        .map_err(dispute_err)?
+        .map_or_else(|| Err(no_equivocation_case(&params.case_id)), |v| ok(&v))
+    }
+
+    fn equivocation_case_at(
+        &self,
+        case_id: &str,
+        now: i64,
+    ) -> Result<(EquivCase, EquivCaseStatus), rpc::RpcError> {
+        let id = parse_equivocation_id(case_id)?;
+        let case = case_for_record(&self.db, &id, &self.station_pubkey())
+            .map_err(dispute_err)?
+            .ok_or_else(|| no_equivocation_case(case_id))?;
+        let status = equivocation_case_status(
+            &self.db,
+            &self.dispute_founders()?,
+            &case,
+            &self.dispute_params(),
+            &self.dispute_anchor(),
+            now,
+            &self.station_pubkey(),
+        )
+        .map_err(dispute_err)?;
+        Ok((case, status))
+    }
+
+    /// `equivocation_rule` — cast the station wallet's ballot in the case's
+    /// current round. [`append_equivocation_ballot`] decides whether the wallet
+    /// holds a live seat.
+    fn m_equivocation_rule(
+        &mut self,
+        req: &rpc::Request,
+    ) -> Result<serde_json::Value, rpc::RpcError> {
+        let params: rpc::EquivocationRuleParams = parse_params(req)?;
+        let now = self.clock.now();
+        let (case, status) = self.equivocation_case_at(&params.case_id, now)?;
+        let ballot = EquivocationBallot {
+            equivocation_id: case.case_id,
+            juror: self.wallet.address,
+            round: status.round,
+            decision: params.decision.into(),
+            cast_at: now,
+        };
+        append_equivocation_ballot(
+            &self.db,
+            &self.dispute_founders()?,
+            &self.dispute_params(),
+            &self.dispute_anchor(),
+            SignedEquivocationBallot::sign(ballot, &self.station_keypair()),
+            now,
+            &self.station_pubkey(),
+        )
+        .map_err(dispute_err)?;
+        ok(&rpc::EquivocationRuleResult {
+            case_id: case.case_id.0.to_string(),
+            round: status.round,
+            decision: params.decision,
+        })
+    }
+
+    /// `equivocation_reseat` — re-seat a lapsed case in the round after its
+    /// current one, signed by the station wallet. [`append_equivocation_reseat`]
+    /// decides whether the case is lapsed and the wallet may ask.
+    fn m_equivocation_reseat(
+        &mut self,
+        req: &rpc::Request,
+    ) -> Result<serde_json::Value, rpc::RpcError> {
+        let params: rpc::EquivocationReseatParams = parse_params(req)?;
+        let now = self.clock.now();
+        let (case, status) = self.equivocation_case_at(&params.case_id, now)?;
+        let round = status.round + 1;
+        let reseat = EquivocationReseat {
+            equivocation_id: case.case_id,
+            requester: self.wallet.address,
+            round,
+            requested_at: now,
+        };
+        append_equivocation_reseat(
+            &self.db,
+            &self.dispute_founders()?,
+            &self.dispute_params(),
+            &self.dispute_anchor(),
+            SignedEquivocationReseat::sign(reseat, &self.station_keypair()),
+            now,
+            &self.station_pubkey(),
+        )
+        .map_err(dispute_err)?;
+        ok(&rpc::EquivocationReseatResult {
+            case_id: case.case_id.0.to_string(),
+            round,
+        })
+    }
+
     // --- governance mobile writes --------------------------------
 
     /// `governance_submit_proposal` — accept a mobile-signed governance
@@ -4579,6 +4706,87 @@ impl Core {
         )
         .map_err(dispute_err_pair)?;
         Ok(serde_json::json!({ "tx_id": tx_id, "uphold": uphold }))
+    }
+
+    /// `submit_equivocation_ballot` — accept a member-signed
+    /// [`SignedEquivocationBallot`]. The signer must be the authenticated mobile;
+    /// [`append_equivocation_ballot`] decides the seat, round, and window.
+    fn channel_submit_equivocation_ballot(
+        &mut self,
+        envelope: &RequestEnvelope,
+    ) -> Result<serde_json::Value, (i32, String)> {
+        let bytes = hex_param(&envelope.params, "signed_ballot")?;
+        let signed: SignedEquivocationBallot =
+            rpc_envelope::parse_signed_record(&bytes).map_err(|_| {
+                (
+                    rpc::INVALID_PARAMS,
+                    "malformed signed equivocation ballot".into(),
+                )
+            })?;
+        if signed.signer.to_bytes() != envelope.signer.to_bytes() {
+            return Err((
+                rpc::INVALID_PARAMS,
+                "juror is not the authenticated mobile".into(),
+            ));
+        }
+        let b = &signed.payload;
+        let reply = serde_json::json!({
+            "equivocation_id": b.equivocation_id.0.to_string(),
+            "round": b.round,
+            "decision": b.decision.as_str(),
+        });
+        let now = self.clock.now();
+        append_equivocation_ballot(
+            &self.db,
+            &self.dispute_founders_pair()?,
+            &self.dispute_params(),
+            &self.dispute_anchor(),
+            signed,
+            now,
+            &self.station_pubkey(),
+        )
+        .map_err(dispute_err_pair)?;
+        Ok(reply)
+    }
+
+    /// `submit_equivocation_reseat` — accept a member-signed
+    /// [`SignedEquivocationReseat`]. The signer must be the authenticated mobile;
+    /// [`append_equivocation_reseat`] decides whether the case is lapsed, the
+    /// round is next, and the requester is eligible.
+    fn channel_submit_equivocation_reseat(
+        &mut self,
+        envelope: &RequestEnvelope,
+    ) -> Result<serde_json::Value, (i32, String)> {
+        let bytes = hex_param(&envelope.params, "signed_reseat")?;
+        let signed: SignedEquivocationReseat =
+            rpc_envelope::parse_signed_record(&bytes).map_err(|_| {
+                (
+                    rpc::INVALID_PARAMS,
+                    "malformed signed equivocation re-seat".into(),
+                )
+            })?;
+        if signed.signer.to_bytes() != envelope.signer.to_bytes() {
+            return Err((
+                rpc::INVALID_PARAMS,
+                "re-seat requester is not the authenticated mobile".into(),
+            ));
+        }
+        let reply = serde_json::json!({
+            "equivocation_id": signed.payload.equivocation_id.0.to_string(),
+            "round": signed.payload.round,
+        });
+        let now = self.clock.now();
+        append_equivocation_reseat(
+            &self.db,
+            &self.dispute_founders_pair()?,
+            &self.dispute_params(),
+            &self.dispute_anchor(),
+            signed,
+            now,
+            &self.station_pubkey(),
+        )
+        .map_err(dispute_err_pair)?;
+        Ok(reply)
     }
 
     /// Puts every passed proposal whose implementation delay has run into force,
@@ -6439,6 +6647,8 @@ impl Core {
             "submit_verdict" => self.channel_submit_verdict(envelope),
             "submit_escalation" => self.channel_submit_escalation(envelope),
             "submit_escalation_ballot" => self.channel_submit_escalation_ballot(envelope),
+            "submit_equivocation_ballot" => self.channel_submit_equivocation_ballot(envelope),
+            "submit_equivocation_reseat" => self.channel_submit_equivocation_reseat(envelope),
             "whoami"
             | "balance"
             | "transactions"
@@ -6449,7 +6659,9 @@ impl Core {
             | "governance_proposal"
             | "governance_statutes"
             | "disputes"
-            | "dispute" => {
+            | "dispute"
+            | "equivocation_cases"
+            | "equivocation_case" => {
                 let params = serde_json::from_str(&envelope.params)
                     .map_err(|e| (rpc::INVALID_PARAMS, format!("params not valid JSON: {e}")))?;
                 let req = rpc::Request {
@@ -7998,6 +8210,19 @@ fn parse_tx_id(s: &str) -> Result<TransactionId, rpc::RpcError> {
     Ok(TransactionId(Hash::from_bytes(arr)))
 }
 
+fn parse_equivocation_id(s: &str) -> Result<EquivocationId, rpc::RpcError> {
+    let bytes = unhex(s).ok_or_else(|| invalid_params(format!("invalid case id {s:?}")))?;
+    let arr: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| invalid_params("case id must be 32 bytes"))?;
+    Ok(EquivocationId(Hash::from_bytes(arr)))
+}
+
+fn no_equivocation_case(case_id: &str) -> rpc::RpcError {
+    invalid_params(format!("no equivocation case for record {case_id}"))
+}
+
 /// Parses a `rrn1…` address list into 32-byte author public keys — the `author`
 /// column of `receipt_deliveries`. Each must be a valid address.
 fn parse_author_keys(addrs: &[String]) -> Result<Vec<[u8; 32]>, rpc::RpcError> {
@@ -8189,6 +8414,8 @@ fn operator_method_is_replica_safe(method: &str) -> bool {
             // Dispute reads.
             | "disputes"
             | "dispute"
+            | "equivocation_cases"
+            | "equivocation_case"
             // Pairing management (no log writes; lets a phone browse a replica).
             | "pair_list_pending"
             | "pair_confirm"
@@ -8234,6 +8461,8 @@ fn channel_method_is_replica_safe(method: &str) -> bool {
             | "governance_statutes"
             | "disputes"
             | "dispute"
+            | "equivocation_cases"
+            | "equivocation_case"
             | "receipts_fetch"
             | "outbox_head"
             | "signed_record"
@@ -11478,6 +11707,322 @@ mod tests {
         }
         assert_eq!(consumed_of(&core, &cert), 500);
         assert!(equivocations(&core).is_empty());
+    }
+
+    fn overspend_case(core: &mut Core, founders: &[&Keypair]) -> (Keypair, String) {
+        let secrets: Vec<String> = founders
+            .iter()
+            .map(|k| hex(&k.secret_key().to_bytes()))
+            .collect();
+        call(
+            core,
+            "governance_init_charter",
+            serde_json::json!({ "community_id": "commons", "founder_secrets_hex": secrets }),
+        );
+        let alice = Keypair::generate();
+        let bob = Keypair::generate();
+        enroll(core, &alice);
+        enroll(core, &bob);
+        let cert = issue_cert_for(core, &alice, 500, core.clock.now());
+        let spend0 = cert_backed_proposal(&alice, &bob, 300, cert, 1, 900, 901_000);
+        let e0 = outbox_entry(&alice, 0, zero(), &spend0, 900);
+        let spend1 = cert_backed_proposal(&alice, &bob, 201, cert, 2, 900, 901_000);
+        let e1 = outbox_entry(&alice, 1, e0.payload.entry_hash(), &spend1, 901);
+        submit_bundle(core, &[e0, e1], 1000);
+        let cases = call(core, "equivocation_cases", serde_json::json!({}));
+        let case_id = cases["cases"][0]["case_id"].as_str().unwrap().to_string();
+        (alice, case_id)
+    }
+
+    fn equivocation_id(case_id: &str) -> rrn_ledger::escrow::EquivocationId {
+        parse_equivocation_id(case_id).unwrap()
+    }
+
+    fn overturn_ballot_hex(juror: &Keypair, case_id: &str, round: u64) -> String {
+        let ballot = EquivocationBallot {
+            equivocation_id: equivocation_id(case_id),
+            juror: Address::from_public_key(juror.public_key()),
+            round,
+            decision: rrn_ledger::escrow::VerdictDecision::Overturn,
+            cast_at: NOW,
+        };
+        let signed = SignedEquivocationBallot::sign(ballot, juror);
+        hex(&rpc_envelope::frame_signed_record(
+            &to_canonical_bytes(signed.payload.clone()),
+            &signed.signer,
+            &signed.signature,
+        ))
+    }
+
+    fn signed_reseat_hex(requester: &Keypair, case_id: &str, round: u64) -> String {
+        let reseat = EquivocationReseat {
+            equivocation_id: equivocation_id(case_id),
+            requester: Address::from_public_key(requester.public_key()),
+            round,
+            requested_at: NOW,
+        };
+        let signed = SignedEquivocationReseat::sign(reseat, requester);
+        hex(&rpc_envelope::frame_signed_record(
+            &to_canonical_bytes(signed.payload.clone()),
+            &signed.signer,
+            &signed.signature,
+        ))
+    }
+
+    fn request_cert(core: &Core, member: &Keypair) -> Result<(), rrn_ledger::Error> {
+        let nonce = LedgerSnapshot::derive(&AppendLog::new(&core.db), &core.station_pubkey())
+            .unwrap()
+            .next_nonce(&member.public_key().to_bytes());
+        let now = core.clock.now();
+        let req = rrn_ledger::escrow::CertificateRequest::new(
+            Address::from_public_key(member.public_key()),
+            100,
+            nonce,
+            now,
+        );
+        Engine::new(&core.db, core.station_keypair())
+            .with_credit_config(core.credit)
+            .submit_certificate_request(SignedPayload::sign(req, member), now)
+            .map(|_| ())
+    }
+
+    #[test]
+    fn an_equivocation_case_is_overturned_over_rpc_and_the_channel() {
+        let mut core = test_core();
+        let (station, f2, f3) = (
+            core.station_keypair(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let (alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
+
+        let cases = call(&mut core, "equivocation_cases", serde_json::json!({}));
+        let cases = cases["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 1);
+        let case = &cases[0];
+        assert_eq!(case["basis"], "cert_overspend");
+        assert!(case["cert_id"].is_string());
+        assert_eq!(case["round"], 0);
+        assert_eq!(case["resolution"], "pending");
+        assert_eq!(case["next_reseat_round"], serde_json::Value::Null);
+        let seats = case["panel"].as_array().unwrap();
+        assert_eq!(seats.len(), 3);
+        assert!(seats.iter().all(|s| s["verdict"] == "awaiting"));
+        assert!(matches!(
+            request_cert(&core, &alice),
+            Err(rrn_ledger::Error::EquivocationBlocked)
+        ));
+
+        let ruled = call(
+            &mut core,
+            "equivocation_rule",
+            serde_json::json!({ "case_id": case_id, "decision": "overturn" }),
+        );
+        assert_eq!(ruled["round"], 0);
+        assert_eq!(ruled["decision"], "overturn");
+
+        let env = envelope(
+            &f2,
+            "submit_equivocation_ballot",
+            serde_json::json!({ "signed_ballot": overturn_ballot_hex(&f2, &case_id, 0) }),
+        );
+        core.route_channel_method(&env).unwrap();
+
+        assert!(core.do_resolve_disputes() >= 1);
+        let view = call(
+            &mut core,
+            "equivocation_case",
+            serde_json::json!({ "case_id": case_id }),
+        );
+        assert_eq!(view["resolution"], "overturned");
+        let snapshot =
+            LedgerSnapshot::derive(&AppendLog::new(&core.db), &core.station_pubkey()).unwrap();
+        assert_eq!(
+            snapshot.equivocation_terminal(&equivocation_id(&case_id)),
+            Some(rrn_ledger::escrow::VerdictDecision::Overturn)
+        );
+        assert!(
+            request_cert(&core, &alice).is_ok(),
+            "an overturn lifts the certificate block"
+        );
+    }
+
+    #[test]
+    fn a_lapsed_equivocation_case_is_reseated_over_the_channel() {
+        let mut core = test_core();
+        let (station, f2, f3) = (
+            core.station_keypair(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let (_alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
+
+        core.clock
+            .advance(DisputeParams::default().window_seconds + 1);
+        let lapsed = call(
+            &mut core,
+            "equivocation_case",
+            serde_json::json!({ "case_id": case_id }),
+        );
+        assert_eq!(lapsed["resolution"], "lapsed");
+        assert_eq!(lapsed["next_reseat_round"], 1);
+
+        let env = envelope(
+            &f2,
+            "submit_equivocation_reseat",
+            serde_json::json!({ "signed_reseat": signed_reseat_hex(&f2, &case_id, 1) }),
+        );
+        core.route_channel_method(&env).unwrap();
+        let admitted_at = AppendLog::new(&core.db).tail().unwrap().unwrap().created_at;
+
+        let reseated = call(
+            &mut core,
+            "equivocation_case",
+            serde_json::json!({ "case_id": case_id }),
+        );
+        assert_eq!(reseated["round"], 1);
+        assert_eq!(reseated["resolution"], "pending");
+        assert_eq!(reseated["round_opened_at"], admitted_at);
+        assert_eq!(reseated["next_reseat_round"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn equivocation_channel_writes_bind_the_signer() {
+        let mut core = test_core();
+        let (station, f2, f3) = (
+            core.station_keypair(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let (_alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
+
+        let env = envelope(
+            &f2,
+            "submit_equivocation_ballot",
+            serde_json::json!({ "signed_ballot": overturn_ballot_hex(&f3, &case_id, 0) }),
+        );
+        let (code, msg) = core.route_channel_method(&env).unwrap_err();
+        assert_eq!(code, rpc::INVALID_PARAMS);
+        assert_eq!(msg, "juror is not the authenticated mobile");
+
+        core.clock
+            .advance(DisputeParams::default().window_seconds + 1);
+        let env = envelope(
+            &f2,
+            "submit_equivocation_reseat",
+            serde_json::json!({ "signed_reseat": signed_reseat_hex(&f3, &case_id, 1) }),
+        );
+        let (code, msg) = core.route_channel_method(&env).unwrap_err();
+        assert_eq!(code, rpc::INVALID_PARAMS);
+        assert_eq!(msg, "re-seat requester is not the authenticated mobile");
+    }
+
+    #[test]
+    fn equivocation_rule_refuses_an_unseated_wallet_and_an_unknown_decision() {
+        let mut core = test_core();
+        let (f1, f2, f3) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let (_alice, case_id) = overspend_case(&mut core, &[&f1, &f2, &f3]);
+
+        let err = call_err(
+            &mut core,
+            "equivocation_rule",
+            serde_json::json!({ "case_id": case_id, "decision": "overturn" }),
+        );
+        assert_eq!(err.code, rpc::INVALID_PARAMS);
+        assert_eq!(err.message, rrn_dispute::Error::NotSeated.to_string());
+
+        let err = call_err(
+            &mut core,
+            "equivocation_rule",
+            serde_json::json!({ "case_id": case_id, "decision": "maybe" }),
+        );
+        assert_eq!(err.code, rpc::INVALID_PARAMS);
+
+        let unknown = hex(&[0x11; 32]);
+        let err = call_err(
+            &mut core,
+            "equivocation_rule",
+            serde_json::json!({ "case_id": unknown, "decision": "confirm" }),
+        );
+        assert_eq!(err.code, rpc::INVALID_PARAMS);
+        assert!(
+            err.message.contains("no equivocation case"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn equivocation_reads_serve_and_writes_refuse_on_a_replica() {
+        let mut core = test_core();
+        let (station, f2, f3) = (
+            core.station_keypair(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let (_alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
+        let mut core = core.with_role(crate::config::StationRole::Replica);
+
+        let cases = call(&mut core, "equivocation_cases", serde_json::json!({}));
+        assert_eq!(cases["cases"].as_array().unwrap().len(), 1);
+        let case = serde_json::json!({ "case_id": case_id });
+        assert_eq!(
+            call(&mut core, "equivocation_case", case.clone())["case_id"],
+            case_id.as_str()
+        );
+        let env = envelope(&f2, "equivocation_cases", serde_json::json!({}));
+        assert!(core.route_channel_method(&env).is_ok());
+        let env = envelope(&f2, "equivocation_case", case.clone());
+        assert!(core.route_channel_method(&env).is_ok());
+
+        for method in ["equivocation_rule", "equivocation_reseat"] {
+            let params = serde_json::json!({ "case_id": case_id, "decision": "overturn" });
+            assert_eq!(call_err(&mut core, method, params).code, rpc::READ_REPLICA);
+        }
+        let ballot = envelope(
+            &f2,
+            "submit_equivocation_ballot",
+            serde_json::json!({ "signed_ballot": overturn_ballot_hex(&f2, &case_id, 0) }),
+        );
+        let reseat = envelope(
+            &f2,
+            "submit_equivocation_reseat",
+            serde_json::json!({ "signed_reseat": signed_reseat_hex(&f2, &case_id, 1) }),
+        );
+        for env in [ballot, reseat] {
+            assert_eq!(
+                core.route_channel_method(&env).unwrap_err().0,
+                rpc::READ_REPLICA
+            );
+        }
+    }
+
+    #[test]
+    fn a_cert_return_case_reads_with_its_basis() {
+        let mut core = test_core();
+        let now = core.clock.now();
+        let alice = Keypair::generate();
+        let bob = Keypair::generate();
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let cert = issue_cert_for(&core, &alice, 500, now);
+        let spend0 = cert_backed_proposal(&alice, &bob, 200, cert, 1, now, now + 900_000);
+        let e0 = outbox_entry(&alice, 0, zero(), &spend0, now);
+        let ret = cert_return(&alice, cert, Some(200), now);
+        let e1 = outbox_entry(&alice, 1, e0.payload.entry_hash(), &ret, now);
+        let spend1 = cert_backed_proposal(&alice, &bob, 100, cert, 2, now, now + 900_000);
+        let e2 = outbox_entry(&alice, 2, e1.payload.entry_hash(), &spend1, now);
+        submit_bundle(&mut core, &[e0, e1, e2], now);
+
+        let cases = call(&mut core, "equivocation_cases", serde_json::json!({}));
+        let case = &cases["cases"][0];
+        assert_eq!(case["basis"], "cert_return");
+        assert_eq!(case["cert_id"], cert.0.to_string());
+        assert!(case.get("position").is_none());
     }
 
     /// `cert_list` lists exactly what the issuance limit counts (ADR-0040 §1):
