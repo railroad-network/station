@@ -34,13 +34,15 @@
 //! independently.
 
 use dcbor::prelude::*;
-use rrn_crypto::hash::Hash;
+use rrn_crypto::hash::{Hash, Hasher};
 use rrn_crypto::keypair::{PublicKey, Signature};
 use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_protocol::outbox::{self, OutboxEntry, SignedOutboxEntry};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use crate::credit::CreditConfig;
 
@@ -586,6 +588,16 @@ pub const MAX_CERT_BACKED_SPENDS: usize = MAX_EVIDENCE_ITEMS - 2;
 /// Maximum embedded bytes in one evidence item — a front-door DoS bound.
 pub const MAX_EVIDENCE_ITEM_BYTES: usize = 64 * 1024;
 
+const EVIDENCE_MEMO_CAPACITY: usize = 1 << 12;
+
+type EvidenceMemo = HashMap<(Hash, Option<i64>), bool>;
+
+static EVIDENCE_MEMO: LazyLock<Mutex<EvidenceMemo>> = LazyLock::new(Mutex::default);
+
+fn evidence_memo() -> MutexGuard<'static, EvidenceMemo> {
+    EVIDENCE_MEMO.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The content address of an [`EquivocationRecord`]: the Blake3 hash of its
 /// canonical bytes. Derived, like the other ids in this module.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -803,6 +815,49 @@ impl EquivocationRecord {
     /// re-enforced here too: a decoded record that exceeds them verifies as
     /// false, never panicking.
     pub fn verify_evidence(&self, cap_centi: Option<i64>) -> bool {
+        let key = (self.evidence_digest(), cap_centi);
+        let remembered = evidence_memo().get(&key).copied();
+        if let Some(verified) = remembered {
+            return verified;
+        }
+        let verified = self.verify_evidence_uncached(cap_centi);
+        let mut memo = evidence_memo();
+        if memo.len() >= EVIDENCE_MEMO_CAPACITY {
+            memo.clear();
+        }
+        memo.insert(key, verified);
+        verified
+    }
+
+    fn evidence_digest(&self) -> Hash {
+        let EquivocationRecord {
+            equivocation_id: _,
+            member,
+            basis,
+            cert_id,
+            evidence,
+            recorded_at: _,
+        } = self;
+        let mut hasher = Hasher::new();
+        hasher
+            .update(&member.public_key().to_bytes())
+            .update(&[*basis as u8]);
+        match cert_id {
+            Some(cert_id) => hasher.update(&[1]).update(&cert_id.0.to_bytes()),
+            None => hasher.update(&[0]),
+        };
+        hasher.update(&(evidence.len() as u64).to_le_bytes());
+        for item in evidence {
+            hasher
+                .update(&item.signer.to_bytes())
+                .update(&item.signature.to_bytes())
+                .update(&(item.bytes.len() as u64).to_le_bytes())
+                .update(&item.bytes);
+        }
+        hasher.finalize()
+    }
+
+    fn verify_evidence_uncached(&self, cap_centi: Option<i64>) -> bool {
         if self.evidence.len() > MAX_EVIDENCE_ITEMS {
             return false;
         }
@@ -1493,6 +1548,43 @@ mod tests {
         let last = record.evidence[0].bytes.len() - 1;
         record.evidence[0].bytes[last] ^= 0x01;
         assert!(!record.verify_evidence(Some(cap)));
+    }
+
+    #[test]
+    fn verify_evidence_answers_by_content_and_cap_on_every_call() {
+        let member_kp = Keypair::generate();
+        let (overspend, cap) = cert_overspend_record(&member_kp);
+        let mut tampered = overspend.clone();
+        let last = tampered.evidence[0].bytes.len() - 1;
+        tampered.evidence[0].bytes[last] ^= 0x01;
+        let mut relabelled = overspend.clone();
+        relabelled.basis = EquivocationBasis::CertReturn;
+        assert_eq!(tampered.equivocation_id, overspend.equivocation_id);
+        assert_eq!(relabelled.equivocation_id, overspend.equivocation_id);
+        let a = signed_entry(&member_kp, 4, &plain_spend(&member_kp, 100, 0));
+        let b = signed_entry(&member_kp, 4, &plain_spend(&member_kp, 200, 1));
+        let fork = EquivocationRecord::new(
+            Address::from_public_key(member_kp.public_key()),
+            EquivocationBasis::OutboxFork,
+            None,
+            vec![EvidenceItem::from_signed(&a), EvidenceItem::from_signed(&b)],
+            7_000,
+        );
+        let cases = [
+            (&overspend, Some(cap), true),
+            (&overspend, Some(i64::MAX), false),
+            (&overspend, None, false),
+            (&tampered, Some(cap), false),
+            (&relabelled, Some(cap), false),
+            (&fork, None, true),
+            (&fork, Some(cap), true),
+        ];
+        for _ in 0..2 {
+            for (record, cap, proves) in cases {
+                assert_eq!(record.verify_evidence(cap), proves, "{cap:?}");
+                assert_eq!(record.verify_evidence_uncached(cap), proves, "{cap:?}");
+            }
+        }
     }
 
     #[test]
