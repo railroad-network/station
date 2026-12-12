@@ -542,6 +542,38 @@ enum DisputeCmd {
         /// `uphold` (void the transfer) or `reject` (let it settle).
         ruling: String,
     },
+    /// Equivocation cases: list them, show one, rule as a seated juror, or
+    /// re-seat a lapsed one (ADR-0025).
+    Equivocation {
+        #[command(subcommand)]
+        cmd: EquivocationCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum EquivocationCmd {
+    /// List every equivocation case, terminal ones included.
+    List,
+    /// Show one case: its evidence records, current round, and seated jury.
+    Show {
+        /// The hex id of any equivocation record attached to the case.
+        case_id: String,
+    },
+    /// Cast the station wallet's ballot in the case's current round (must hold
+    /// a live seat).
+    Rule {
+        /// The hex id of any equivocation record attached to the case.
+        case_id: String,
+        /// `confirm` (the penalty stands) or `overturn` (lift it).
+        #[arg(value_parser = PossibleValuesParser::new(["confirm", "overturn"]))]
+        decision: String,
+    },
+    /// Re-seat a lapsed case in its next round, signed by the station wallet
+    /// (must be an established member other than the subject).
+    Reseat {
+        /// The hex id of any equivocation record attached to the case.
+        case_id: String,
+    },
 }
 
 /// The `rrn governance …` subcommands.
@@ -1771,6 +1803,45 @@ async fn cmd_dispute(
                 ))
             })
         }
+        DisputeCmd::Equivocation { cmd } => cmd_equivocation(client, fmt, cmd).await,
+    }
+}
+
+async fn cmd_equivocation(client: &UnixClient, fmt: Format, cmd: EquivocationCmd) -> Result<()> {
+    match cmd {
+        EquivocationCmd::List => {
+            let v = client.call("equivocation_cases", json!({})).await?;
+            emit(fmt, &v, || Ok(render_equivocation_cases(&v["cases"])))
+        }
+        EquivocationCmd::Show { case_id } => {
+            let v = client
+                .call("equivocation_case", json!({ "case_id": case_id }))
+                .await?;
+            emit(fmt, &v, || Ok(render_equivocation_case(&v)))
+        }
+        EquivocationCmd::Rule { case_id, decision } => {
+            let v = client
+                .call(
+                    "equivocation_rule",
+                    json!({ "case_id": case_id, "decision": decision }),
+                )
+                .await?;
+            emit(fmt, &v, || {
+                Ok(format!(
+                    "ballot recorded: {} in round {}",
+                    s(&v, "decision"),
+                    v["round"]
+                ))
+            })
+        }
+        EquivocationCmd::Reseat { case_id } => {
+            let v = client
+                .call("equivocation_reseat", json!({ "case_id": case_id }))
+                .await?;
+            emit(fmt, &v, || {
+                Ok(format!("case re-seated in round {}", v["round"]))
+            })
+        }
     }
 }
 
@@ -2122,6 +2193,72 @@ fn render_dispute_detail(v: &serde_json::Value) -> String {
             if e.quorum_met { "met" } else { "unmet" },
             if e.approval_met { "met" } else { "unmet" },
             e.closes_at,
+        ));
+    }
+    out
+}
+
+fn render_equivocation_cases(cases: &serde_json::Value) -> String {
+    let rows = cases.as_array().map(Vec::as_slice).unwrap_or_default();
+    if rows.is_empty() {
+        return "no equivocation cases".to_string();
+    }
+    rows.iter()
+        .map(|c| {
+            format!(
+                "{}  {}  {}  round {}  {}",
+                s(c, "case_id").chars().take(12).collect::<String>(),
+                s(c, "subject"),
+                s(c, "basis"),
+                c["round"],
+                s(c, "resolution"),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_equivocation_case(c: &serde_json::Value) -> String {
+    let mut out = format!(
+        "equivocation case {}\n  subject:    {}\n  basis:      {}",
+        s(c, "case_id"),
+        s(c, "subject"),
+        s(c, "basis"),
+    );
+    if let Some(cert_id) = c.get("cert_id").and_then(|x| x.as_str()) {
+        out.push_str(&format!("\n  cert:       {cert_id}"));
+    }
+    if let Some(position) = c.get("position").and_then(|x| x.as_u64()) {
+        out.push_str(&format!("\n  position:   {position}"));
+    }
+    for id in c["attached"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        out.push_str(&format!("\n  record:     {}", id.as_str().unwrap_or("")));
+    }
+    out.push_str(&format!(
+        "\n  status:     {}\n  round:      {} (opened {} → closes {})\n  pool:       {}",
+        s(c, "resolution"),
+        c["round"],
+        c["round_opened_at"],
+        c["round_closes_at"],
+        c["eligible_pool_size"],
+    ));
+    if let Some(next) = c.get("next_reseat_round").and_then(|x| x.as_u64()) {
+        out.push_str(&format!("\n  re-seat:    round {next}"));
+    }
+    let seats = c["panel"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if seats.is_empty() {
+        out.push_str("\n  seats:      (no jury seated — pool too small)");
+    }
+    for seat in seats {
+        out.push_str(&format!(
+            "\n  seat:       {}  {}  (seated {})",
+            s(seat, "juror"),
+            s(seat, "verdict"),
+            seat["seated_at"],
         ));
     }
     out
@@ -2702,6 +2839,46 @@ fn default_socket() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_equivocation_case_renders_as_a_row_and_in_full() {
+        let case = serde_json::json!({
+            "case_id": "ab".repeat(32),
+            "subject": "rrn1subject",
+            "basis": "cert_return",
+            "cert_id": "cd".repeat(32),
+            "attached": ["ab".repeat(32)],
+            "round": 0,
+            "round_opened_at": 1000,
+            "round_closes_at": 1_210_600,
+            "panel": [{ "juror": "rrn1juror", "seated_at": 1000, "verdict": "overturn" }],
+            "eligible_pool_size": 3,
+            "resolution": "lapsed",
+            "next_reseat_round": 1,
+        });
+        assert_eq!(
+            render_equivocation_cases(&serde_json::json!([case])),
+            format!(
+                "{}  rrn1subject  cert_return  round 0  lapsed",
+                "ab".repeat(6)
+            )
+        );
+        assert_eq!(
+            render_equivocation_cases(&serde_json::json!([])),
+            "no equivocation cases"
+        );
+        let shown = render_equivocation_case(&case);
+        assert!(
+            shown.contains(&format!("\n  cert:       {}", "cd".repeat(32))),
+            "{shown}"
+        );
+        assert!(!shown.contains("position:"), "{shown}");
+        assert!(shown.contains("\n  re-seat:    round 1"), "{shown}");
+        assert!(
+            shown.ends_with("\n  seat:       rrn1juror  overturn  (seated 1000)"),
+            "{shown}"
+        );
+    }
 
     #[test]
     fn render_proposal_detail_lists_charter_changes() {

@@ -128,6 +128,11 @@ async fn cli_drives_daemon() {
         let v: serde_json::Value = serde_json::from_str(&j).expect("valid json");
         assert!(v["vouch_id"].as_str().unwrap().len() == 64);
 
+        assert_eq!(
+            rrn(&socket, &["dispute", "equivocation", "list"]),
+            "no equivocation cases"
+        );
+
         // init prints guidance and exits 0 (no daemon contact).
         let out = Command::new(RRN).arg("init").output().unwrap();
         assert!(out.status.success());
