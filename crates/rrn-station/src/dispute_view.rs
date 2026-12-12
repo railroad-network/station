@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use rrn_crypto::keypair::PublicKey;
 use rrn_dispute::equivocation::{
-    case_for_record, equivocation_case_status, equivocation_cases, EquivCase, EquivResolution,
+    case_for_record, equivocation_case_status, equivocation_case_statuses, EquivCase,
+    EquivCaseStatus, EquivResolution,
 };
 use rrn_dispute::escalation::{
     count_escalation, escalation_ballots, escalation_electorate, escalation_of, EscalationReason,
@@ -466,10 +467,12 @@ pub fn equivocation_cases_view(
     now: i64,
     station: &PublicKey,
 ) -> rrn_dispute::Result<Vec<EquivocationCaseView>> {
-    equivocation_cases(db, station)?
-        .iter()
-        .map(|case| equivocation_case_view(db, founders, case, params, anchor, now, station))
-        .collect()
+    Ok(
+        equivocation_case_statuses(db, founders, params, anchor, now, station)?
+            .into_iter()
+            .map(|(case, status)| equivocation_case_view(&case, status))
+            .collect(),
+    )
 }
 
 /// The case that equivocation record `id` is attached to, or `None` if no case
@@ -484,21 +487,16 @@ pub fn equivocation_case_view_for_record(
     station: &PublicKey,
 ) -> rrn_dispute::Result<Option<EquivocationCaseView>> {
     case_for_record(db, id, station)?
-        .map(|case| equivocation_case_view(db, founders, &case, params, anchor, now, station))
+        .map(|case| {
+            let status =
+                equivocation_case_status(db, founders, &case, params, anchor, now, station)?;
+            Ok(equivocation_case_view(&case, status))
+        })
         .transpose()
 }
 
-fn equivocation_case_view(
-    db: &Database,
-    founders: &[Address],
-    case: &EquivCase,
-    params: &DisputeParams,
-    anchor: &[u8],
-    now: i64,
-    station: &PublicKey,
-) -> rrn_dispute::Result<EquivocationCaseView> {
-    let status = equivocation_case_status(db, founders, case, params, anchor, now, station)?;
-    Ok(EquivocationCaseView {
+fn equivocation_case_view(case: &EquivCase, status: EquivCaseStatus) -> EquivocationCaseView {
+    EquivocationCaseView {
         case_id: case.case_id.0.to_string(),
         subject: case.subject.to_string(),
         basis: case.basis.into(),
@@ -513,7 +511,7 @@ fn equivocation_case_view(
         resolution: status.resolution.into(),
         next_reseat_round: (status.resolution == EquivResolution::Lapsed)
             .then_some(status.round + 1),
-    })
+    }
 }
 
 fn equivocation_seat(s: &SeatedJuror) -> PanelSeatView {

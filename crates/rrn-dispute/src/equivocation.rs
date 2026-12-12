@@ -337,8 +337,10 @@ fn payees_of(evidence_bytes: &[Vec<u8>]) -> HashSet<Address> {
 /// [`LedgerSnapshot::equivocations`], so every case here rests on proven evidence.
 pub fn equivocation_cases(db: &Database, station: &PublicKey) -> Result<Vec<EquivCase>> {
     let log = AppendLog::new(db);
-    let snapshot = LedgerSnapshot::derive(&log, station)?;
+    cases_in(&log, &LedgerSnapshot::derive(&log, station)?)
+}
 
+fn cases_in(log: &AppendLog, snapshot: &LedgerSnapshot) -> Result<Vec<EquivCase>> {
     // Gather each verified record with its admission position, grouped by identity.
     struct Attached {
         id: EquivocationId,
@@ -423,66 +425,113 @@ struct Round {
     opened_at: i64,
 }
 
-/// The rounds a case has opened, in order, as of `now` — round 0 at the opening
-/// record, then one per *valid* [`EquivocationReseat`] (ADR-0025 §5). A re-seat is
-/// valid only if it opens the round after the current one, its previous round has
-/// lapsed (window closed with no majority), and its requester was an established
-/// non-subject member at its admission.
+/// A record as the log admitted it: who signed it, and its admission position
+/// and time (ADR-0022).
+struct Admitted<T> {
+    record: T,
+    signer: Address,
+    seq: u64,
+    created_at: i64,
+}
+
+/// Every equivocation re-seat and ballot on the log, in log order — read in one
+/// scan, however many cases are then derived from it.
+struct CaseRecords {
+    reseats: Vec<Admitted<EquivocationReseat>>,
+    ballots: Vec<Admitted<EquivocationBallot>>,
+}
+
+impl CaseRecords {
+    fn read(db: &Database) -> Result<Self> {
+        let mut out = Self {
+            reseats: Vec::new(),
+            ballots: Vec::new(),
+        };
+        for entry in AppendLog::new(db).iter_from(1) {
+            let entry = entry?;
+            let bytes = &entry.payload.bytes;
+            let signer = Address::from_public_key(entry.payload.signer);
+            let (seq, created_at) = (entry.seq, entry.created_at);
+            if let Ok(record) = from_canonical_bytes::<EquivocationReseat>(bytes) {
+                out.reseats.push(Admitted {
+                    record,
+                    signer,
+                    seq,
+                    created_at,
+                });
+            } else if let Ok(record) = from_canonical_bytes::<EquivocationBallot>(bytes) {
+                out.ballots.push(Admitted {
+                    record,
+                    signer,
+                    seq,
+                    created_at,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A round's seating order and the size of the pool it was drawn from. Fixed
+/// once the round opens, and the costly part of a panel: the pool is a scoring
+/// replay of the log prefix the round anchors at.
+struct Draw {
+    sequence: Vec<Address>,
+    pool_size: usize,
+}
+
+/// The rounds a case has opened, in order, as of `now`, each with its draw —
+/// round 0 at the opening record, then one per *valid* [`EquivocationReseat`]
+/// (ADR-0025 §5). A re-seat is valid only if it opens the round after the
+/// current one, its previous round has lapsed (window closed with no majority),
+/// and its requester was an established non-subject member at its admission.
+#[allow(clippy::too_many_arguments)]
 fn rounds(
     db: &Database,
     founders: &[Address],
     case: &EquivCase,
+    records: &CaseRecords,
     params: &DisputeParams,
     anchor: &[u8],
     now: i64,
     station: &PublicKey,
-) -> Result<Vec<Round>> {
-    let mut rounds = vec![Round {
+) -> Result<Vec<(Round, Draw)>> {
+    let round0 = Round {
         index: 0,
         anchor_seq: case.anchor_seq0,
         opened_at: case.opened_at0,
-    }];
+    };
+    let mut rounds = vec![(
+        round0,
+        draw(db, founders, case, &round0, params, anchor, station)?,
+    )];
 
-    let log = AppendLog::new(db);
-    for entry in log.iter_from(1) {
-        let entry = entry?;
-        let Ok(reseat) = from_canonical_bytes::<EquivocationReseat>(&entry.payload.bytes) else {
-            continue;
-        };
+    for admitted in &records.reseats {
+        let reseat = &admitted.record;
         if !case.attached.contains(&reseat.equivocation_id) {
             continue;
         }
         // Admission time is the log entry's own `created_at` (ADR-0022); a re-seat
         // not yet admitted as of `now` does not open a round in this view.
-        if entry.created_at > now {
+        if admitted.created_at > now {
             continue;
         }
         // The signer must be the requester (also enforced at append; re-checked so a
         // hostile log copy cannot smuggle a mismatched record into a round).
-        if Address::from_public_key(entry.payload.signer) != reseat.requester {
+        if admitted.signer != reseat.requester {
             continue;
         }
-        let cur = *rounds.last().expect("round 0 is always present");
+        let (cur, cur_draw) = rounds.last().expect("round 0 is always present");
         if reseat.round != cur.index + 1 {
             continue;
         }
         // The previous round must have lapsed: its window closed with no majority.
         let closed = cur.opened_at.saturating_add(params.window_seconds);
-        if entry.created_at < closed {
+        if admitted.created_at < closed {
             continue;
         }
-        if round_decision(
-            db,
-            founders,
-            case,
-            &cur,
-            params,
-            anchor,
-            entry.created_at,
-            station,
-        )?
-        .is_some()
-        {
+        let panel = seat(case, records, cur, cur_draw, params, admitted.created_at);
+        if decision(&panel, params).is_some() {
             continue;
         }
         // The requester must be an established, non-subject member at admission,
@@ -494,17 +543,19 @@ fn rounds(
             founders,
             case,
             &reseat.requester,
-            entry.created_at,
-            entry.seq,
+            admitted.created_at,
+            admitted.seq,
             station,
         )? {
             continue;
         }
-        rounds.push(Round {
+        let round = Round {
             index: reseat.round,
-            anchor_seq: entry.seq,
-            opened_at: entry.created_at,
-        });
+            anchor_seq: admitted.seq,
+            opened_at: admitted.created_at,
+        };
+        let drawn = draw(db, founders, case, &round, params, anchor, station)?;
+        rounds.push((round, drawn));
     }
     Ok(rounds)
 }
@@ -532,20 +583,17 @@ fn reseat_eligible(
     Ok(grace_electorate_asof(db, founders, at_time, max_seq, station)?.contains(requester))
 }
 
-/// The seated panel for one round of a case as of `now`, and the size of the
-/// pool it was drawn from — the shared derivation [`round_decision`] and the
-/// ballot append-gate both key off.
-#[allow(clippy::too_many_arguments)]
-fn round_panel(
+/// Draws one round's jury: the eligible pool and its standing-weighted seating
+/// order (ADR-0025 §2).
+fn draw(
     db: &Database,
     founders: &[Address],
     case: &EquivCase,
     round: &Round,
     params: &DisputeParams,
     anchor: &[u8],
-    now: i64,
     station: &PublicKey,
-) -> Result<(Panel, usize)> {
+) -> Result<Draw> {
     let hard = case.hard_excluded();
     // The subject's vouchers and vouchees, one soft tier (ADR-0038 §11).
     let mut soft = vouchers_of_until(db, &case.subject, round.anchor_seq)?;
@@ -565,32 +613,35 @@ fn round_panel(
         &soft,
         station,
     )?;
-    let sequence = draw_sequence(&pool, case.seed(round.anchor_seq, anchor));
-    let ballots = round_ballots(db, case, round.index)?;
-    let panel = resolve_panel(&sequence, &ballots, round.opened_at, params, now);
-    Ok((panel, pool.len()))
+    Ok(Draw {
+        sequence: draw_sequence(&pool, case.seed(round.anchor_seq, anchor)),
+        pool_size: pool.len(),
+    })
 }
 
-/// The decision a round has reached as of `now`, if a majority has formed —
-/// mapping the shared [`tally`] onto the equivocation verdict space
-/// (`Upheld` ⇒ `Overturn`, `Rejected` ⇒ `Confirm`). `None` while the jury is short
-/// of a majority.
-#[allow(clippy::too_many_arguments)]
-fn round_decision(
-    db: &Database,
-    founders: &[Address],
+/// The panel seated for `round` as of `now`: its draw, with every ballot
+/// admitted in that round — the derivation the ballot gate and every view key
+/// off.
+fn seat(
     case: &EquivCase,
+    records: &CaseRecords,
     round: &Round,
+    draw: &Draw,
     params: &DisputeParams,
-    anchor: &[u8],
     now: i64,
-    station: &PublicKey,
-) -> Result<Option<VerdictDecision>> {
-    let (panel, _) = round_panel(db, founders, case, round, params, anchor, now, station)?;
-    Ok(tally(&panel, params).map(|o| match o {
+) -> Panel {
+    let ballots = round_ballots(case, records, round.index);
+    resolve_panel(&draw.sequence, &ballots, round.opened_at, params, now)
+}
+
+/// The decision a panel has reached, if a majority has formed — mapping the
+/// shared [`tally`] onto the equivocation verdict space (`Upheld` ⇒ `Overturn`,
+/// `Rejected` ⇒ `Confirm`). `None` while the jury is short of a majority.
+fn decision(panel: &Panel, params: &DisputeParams) -> Option<VerdictDecision> {
+    tally(panel, params).map(|o| match o {
         DisputeOutcome::Upheld => VerdictDecision::Overturn,
         DisputeOutcome::Rejected => VerdictDecision::Confirm,
-    }))
+    })
 }
 
 /// Every juror's ballot in `round` of the case, keyed by juror, as
@@ -602,30 +653,26 @@ fn round_decision(
 /// the first ballot each juror was *admitted* with (a ballot is final), and only
 /// from a signer who is the juror they name.
 fn round_ballots(
-    db: &Database,
     case: &EquivCase,
+    records: &CaseRecords,
     round: u64,
-) -> Result<HashMap<Address, (bool, i64)>> {
-    let log = AppendLog::new(db);
+) -> HashMap<Address, (bool, i64)> {
     let mut out: HashMap<Address, (bool, i64)> = HashMap::new();
-    for entry in log.iter_from(1) {
-        let entry = entry?;
-        let Ok(ballot) = from_canonical_bytes::<EquivocationBallot>(&entry.payload.bytes) else {
-            continue;
-        };
+    for admitted in &records.ballots {
+        let ballot = &admitted.record;
         if ballot.round != round || !case.attached.contains(&ballot.equivocation_id) {
             continue;
         }
         // The signer must be the named juror (defends a hostile log copy).
-        if Address::from_public_key(entry.payload.signer) != ballot.juror {
+        if admitted.signer != ballot.juror {
             continue;
         }
         out.entry(ballot.juror).or_insert((
             ballot.decision == VerdictDecision::Overturn,
-            entry.created_at,
+            admitted.created_at,
         ));
     }
-    Ok(out)
+    out
 }
 
 /// Where a case stands as of `now`: its current round and that round's window,
@@ -661,17 +708,73 @@ pub fn equivocation_case_status(
     now: i64,
     station: &PublicKey,
 ) -> Result<EquivCaseStatus> {
-    let rounds = rounds(db, founders, case, params, anchor, now, station)?;
-    let cur = *rounds.last().expect("round 0 is always present");
-    let (panel, eligible_pool_size) =
-        round_panel(db, founders, case, &cur, params, anchor, now, station)?;
+    let snapshot = LedgerSnapshot::derive(&AppendLog::new(db), station)?;
+    let records = CaseRecords::read(db)?;
+    status_of(
+        db, founders, case, &snapshot, &records, params, anchor, now, station,
+    )
+}
+
+/// Every equivocation case with its [`EquivCaseStatus`] as of `now`, in the
+/// order [`equivocation_cases`] returns them. Derives the ledger and reads the
+/// log's re-seats and ballots once for all cases; each round still draws its
+/// own jury.
+pub fn equivocation_case_statuses(
+    db: &Database,
+    founders: &[Address],
+    params: &DisputeParams,
+    anchor: &[u8],
+    now: i64,
+    station: &PublicKey,
+) -> Result<Vec<(EquivCase, EquivCaseStatus)>> {
+    let log = AppendLog::new(db);
+    let snapshot = LedgerSnapshot::derive(&log, station)?;
+    let records = CaseRecords::read(db)?;
+    cases_in(&log, &snapshot)?
+        .into_iter()
+        .map(|case| {
+            let status = status_of(
+                db, founders, &case, &snapshot, &records, params, anchor, now, station,
+            )?;
+            Ok((case, status))
+        })
+        .collect()
+}
+
+/// A case's status from a derived ledger and the log's re-seats and ballots. A
+/// station-signed terminal ruling, if one is on the log, is final; otherwise the
+/// current round's tally governs, and a window that has closed with no majority
+/// is a lapse.
+#[allow(clippy::too_many_arguments)]
+fn status_of(
+    db: &Database,
+    founders: &[Address],
+    case: &EquivCase,
+    snapshot: &LedgerSnapshot,
+    records: &CaseRecords,
+    params: &DisputeParams,
+    anchor: &[u8],
+    now: i64,
+    station: &PublicKey,
+) -> Result<EquivCaseStatus> {
+    let (cur, draw) = rounds(db, founders, case, records, params, anchor, now, station)?
+        .pop()
+        .expect("round 0 is always present");
+    let panel = seat(case, records, &cur, &draw, params, now);
+    let round_closes_at = cur.opened_at.saturating_add(params.window_seconds);
+    let resolution = match terminal_of(snapshot, case).or_else(|| decision(&panel, params)) {
+        Some(VerdictDecision::Overturn) => EquivResolution::Overturned,
+        Some(VerdictDecision::Confirm) => EquivResolution::Confirmed,
+        None if now >= round_closes_at => EquivResolution::Lapsed,
+        None => EquivResolution::Pending,
+    };
     Ok(EquivCaseStatus {
         round: cur.index,
         round_opened_at: cur.opened_at,
-        round_closes_at: cur.opened_at.saturating_add(params.window_seconds),
+        round_closes_at,
         panel,
-        eligible_pool_size,
-        resolution: decide_equivocation(db, founders, case, params, anchor, now, station)?,
+        eligible_pool_size: draw.pool_size,
+        resolution,
     })
 }
 
@@ -686,39 +789,7 @@ pub fn preview_equivocation(
     now: i64,
     station: &PublicKey,
 ) -> Result<EquivResolution> {
-    decide_equivocation(db, founders, case, params, anchor, now, station)
-}
-
-/// The pure decision for a case as of `now`. A station-signed terminal ruling, if
-/// one is on the log, is final; otherwise the current round's tally governs, and a
-/// window that has closed with no majority is a lapse. Writes nothing.
-fn decide_equivocation(
-    db: &Database,
-    founders: &[Address],
-    case: &EquivCase,
-    params: &DisputeParams,
-    anchor: &[u8],
-    now: i64,
-    station: &PublicKey,
-) -> Result<EquivResolution> {
-    let snapshot = LedgerSnapshot::derive(&AppendLog::new(db), station)?;
-    if let Some(decision) = terminal_of(&snapshot, case) {
-        return Ok(match decision {
-            VerdictDecision::Overturn => EquivResolution::Overturned,
-            VerdictDecision::Confirm => EquivResolution::Confirmed,
-        });
-    }
-
-    let rounds = rounds(db, founders, case, params, anchor, now, station)?;
-    let cur = *rounds.last().expect("round 0 is always present");
-    match round_decision(db, founders, case, &cur, params, anchor, now, station)? {
-        Some(VerdictDecision::Overturn) => Ok(EquivResolution::Overturned),
-        Some(VerdictDecision::Confirm) => Ok(EquivResolution::Confirmed),
-        None if now >= cur.opened_at.saturating_add(params.window_seconds) => {
-            Ok(EquivResolution::Lapsed)
-        }
-        None => Ok(EquivResolution::Pending),
-    }
+    Ok(equivocation_case_status(db, founders, case, params, anchor, now, station)?.resolution)
 }
 
 /// The station-signed terminal ruling recorded for any of a case's attached
@@ -746,7 +817,8 @@ pub fn resolve_equivocation(
     now: i64,
 ) -> Result<EquivResolution> {
     let station_pub = station.public_key();
-    let outcome = decide_equivocation(db, founders, case, params, anchor, now, &station_pub)?;
+    let outcome =
+        equivocation_case_status(db, founders, case, params, anchor, now, &station_pub)?.resolution;
     let decision = match outcome {
         EquivResolution::Overturned => VerdictDecision::Overturn,
         EquivResolution::Confirmed => VerdictDecision::Confirm,
@@ -808,14 +880,23 @@ pub fn append_equivocation_ballot(
     if cast_at > admitted_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
         return Err(Error::NotSeated);
     }
-    let rounds = rounds(db, founders, &case, params, anchor, admitted_at, station)?;
-    let round_anchor = rounds
+    let records = CaseRecords::read(db)?;
+    let rounds = rounds(
+        db,
+        founders,
+        &case,
+        &records,
+        params,
+        anchor,
+        admitted_at,
+        station,
+    )?;
+    let (round_anchor, draw) = rounds
         .iter()
-        .find(|r| r.index == round)
+        .find(|(r, _)| r.index == round)
         .ok_or(Error::NotSeated)?;
 
-    let existing = round_ballots(db, &case, round)?;
-    if existing.contains_key(&juror) {
+    if round_ballots(&case, &records, round).contains_key(&juror) {
         return Err(Error::AlreadyVoted);
     }
 
@@ -825,16 +906,7 @@ pub fn append_equivocation_ballot(
     // had their seat redrawn, so this fails — a late ballot cannot be backdated in.
     // `cast_at` is retained on the record as testimony; beyond the future-dating
     // bound above it enters no arithmetic.
-    let (panel, _) = round_panel(
-        db,
-        founders,
-        &case,
-        round_anchor,
-        params,
-        anchor,
-        admitted_at,
-        station,
-    )?;
+    let panel = seat(&case, &records, round_anchor, draw, params, admitted_at);
     match panel.seat_of(&juror) {
         Some(seat) if seat.verdict.is_none() => {}
         _ => return Err(Error::NotSeated),
@@ -880,14 +952,9 @@ pub fn append_equivocation_reseat(
     // The case must currently be lapsed, and this request must open the very next
     // round. A terminal (confirmed/overturned) or still-pending case is not
     // re-seatable, and a round that does not follow the current one is refused.
-    if decide_equivocation(db, founders, &case, params, anchor, admitted_at, station)?
-        != EquivResolution::Lapsed
-    {
-        return Err(Error::NotReseatable);
-    }
-    let rounds = rounds(db, founders, &case, params, anchor, admitted_at, station)?;
-    let cur = rounds.last().expect("round 0 is always present");
-    if round != cur.index + 1 {
+    let status =
+        equivocation_case_status(db, founders, &case, params, anchor, admitted_at, station)?;
+    if status.resolution != EquivResolution::Lapsed || round != status.round + 1 {
         return Err(Error::NotReseatable);
     }
     // The live front door has no admitted position yet, so eligibility is judged
