@@ -5052,20 +5052,25 @@ impl Core {
     ///
     /// A client about to sign over a content id it did not build — a
     /// confirmation, verdict or escalation ballot over a transaction id, a vote
-    /// or co-sign over a governance proposal id — fetches the record here and
+    /// or co-sign over a governance proposal id, an equivocation ballot or
+    /// re-seat over an equivocation record id — fetches the record here and
     /// checks it, so what it shows is what the id names.
     ///
-    /// Serves only `rrn.tx.proposal` and `rrn.gov.proposal`; an unknown id and
-    /// a record of another kind get the same answer, so the read is no oracle
-    /// for which other ids exist. Any paired member may read it — the audience
-    /// of the `transactions`, `dispute` and `governance_proposal` reads. No
-    /// write, no cache row. A read: served on a replica, which holds the pulled
-    /// log.
+    /// Serves only `rrn.tx.proposal`, `rrn.gov.proposal` and
+    /// `rrn.credit.equivocation`; an unknown id and a record of another kind
+    /// get the same answer, so the read is no oracle for which other ids exist.
+    /// Any paired member may read it — the audience of the `transactions`,
+    /// `dispute` and `governance_proposal` reads. No write, no cache row. A read:
+    /// served on a replica, which holds the pulled log.
     fn channel_signed_record(
         &mut self,
         envelope: &RequestEnvelope,
     ) -> Result<serde_json::Value, (i32, String)> {
-        const SERVED_KINDS: [&str; 2] = [rrn_ledger::transaction::PROPOSAL_KIND, KIND_GOV_PROPOSAL];
+        const SERVED_KINDS: [&str; 3] = [
+            rrn_ledger::transaction::PROPOSAL_KIND,
+            KIND_GOV_PROPOSAL,
+            rrn_ledger::escrow::EQUIVOCATION_KIND,
+        ];
         let not_servable = || {
             (
                 rpc::INVALID_PARAMS,
@@ -10214,6 +10219,29 @@ mod tests {
         );
         // Nothing was written by the reads.
         assert_eq!(AppendLog::new(&core.db).tail().unwrap().unwrap().seq, 1);
+    }
+
+    #[test]
+    fn signed_record_serves_an_equivocation_record_signed_by_the_station() {
+        let mut core = test_core();
+        let (station, f2, f3) = (
+            core.station_keypair(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let (alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
+        let env = envelope(&f2, "signed_record", serde_json::json!({ "id": case_id }));
+        let r = core.route_channel_method(&env).unwrap();
+        assert_eq!(r["kind"], "rrn.credit.equivocation");
+        let body = unhex(r["body_hex"].as_str().unwrap()).unwrap();
+        assert_eq!(hex(&Hash::of(&body).to_bytes()), case_id);
+        assert_eq!(
+            r["signer_hex"],
+            hex(&core.station_pubkey().to_bytes()),
+            "the station signs equivocation records"
+        );
+        let record: EquivocationRecord = from_canonical_bytes(&body).unwrap();
+        assert_eq!(record.member, Address::from_public_key(alice.public_key()));
     }
 
     #[test]

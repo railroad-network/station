@@ -49,7 +49,7 @@ pub use cert::{
 };
 
 mod record;
-pub use record::{signed_record_open, RecordError, VerifiedRecord};
+pub use record::{signed_record_open, EquivocationEvidence, RecordError, VerifiedRecord};
 
 mod pairing;
 pub use pairing::{

@@ -4027,8 +4027,8 @@ pipeline enforces.
   fetch events without carrying a transacting key; that is a future cross-repo
   change, out of scope for Phase 1.
 - **Signing over an id the client did not build.** *Threat:* a confirmation,
-  juror verdict, escalation ballot, vote or co-sign names its subject only by
-  content id. A client that signs over an id on the strength of a
+  juror verdict, escalation ballot, vote, co-sign, equivocation ballot or
+  equivocation re-seat names its subject only by content id. A client that signs over an id on the strength of a
   station-rendered row (or a counterparty's "confirm this id, I paid you") can
   be steered into signing something else — a payment *request* that debits the
   confirmer (ADR-0018), or a proposal it was never shown. *Mitigation:* the
@@ -4040,9 +4040,13 @@ pipeline enforces.
   `signed_record_open` for the phone). `rrn wallet confirm` signs only a
   proposal it opened this way (or from a carried voucher or bundle), names who
   pays whom, refuses one not addressed to the member, and requires
-  `--accept-debit` for a payment request. The read serves two kinds
-  (`rrn.tx.proposal`, `rrn.gov.proposal`), answers an unknown id and an unserved
-  kind identically, writes nothing, and is replica-safe. *Residual:* any paired
+  `--accept-debit` for a payment request. The read serves three kinds
+  (`rrn.tx.proposal`, `rrn.gov.proposal`, `rrn.credit.equivocation`), answers an
+  unknown id and an unserved kind identically, writes nothing, and is
+  replica-safe. An equivocation record is signed by the station, not its
+  subject, so `signed_record_open` takes the community station key from the
+  caller and refuses a record signed by any other key, then checks that every
+  embedded evidence item is a record validly signed by the subject. *Residual:* any paired
   member may read any served record — the same audience as today's
   `transactions`/`dispute`/`governance_proposal` reads; per-caller scoping is
   separate work. The phone app does not yet consume the read.
