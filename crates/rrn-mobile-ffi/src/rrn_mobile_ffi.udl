@@ -526,7 +526,9 @@ enum RecordError {
     "SignerNotAuthor",
     // An equivocation record not signed by the pinned station key.
     "SignerNotStation",
-    // An evidence item not validly signed by the record's subject.
+    // An equivocation record whose evidence does not prove the conflict its
+    // basis claims (a cert overspend's cap excepted: it is in the certificate,
+    // not the record).
     "BadEvidence",
 };
 

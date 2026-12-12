@@ -4050,8 +4050,13 @@ pipeline enforces.
   unknown id and an unserved kind identically, writes nothing, and is
   replica-safe. An equivocation record is signed by the station, not its
   subject, so `signed_record_open` takes the community station key from the
-  caller and refuses a record signed by any other key, then checks that every
-  embedded evidence item is a record validly signed by the subject. *Residual:* any paired
+  caller and refuses a record signed by any other key, then refuses one whose
+  evidence does not prove the conflict its basis claims, by the check a replica
+  runs (`verify_evidence`). *Residual:* the opener cannot check a
+  `cert_overspend` record's cap, which is in the certificate and not the record;
+  it checks the spends with the cap taken as zero. A phone must not treat an
+  opened `cert_overspend` record as proof the cap was crossed without the
+  certificate. *Residual:* any paired
   member may read any served record — the same audience as today's
   `transactions`/`dispute`/`governance_proposal` reads; per-caller scoping is
   separate work. The phone app does not yet consume the read.
