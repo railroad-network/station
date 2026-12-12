@@ -535,12 +535,16 @@ enum RecordError {
 // One subject-signed record embedded in an equivocation record: its signer
 // (`rrn1…`, always the subject), its kind, and the amount and receiver of the
 // spend it is or carries (a certificate return's amount is what it declares
-// spent).
+// spent). For an outbox entry (`rrn.dtn.outbox`, the `outbox_fork` basis),
+// `record_kind` and `record_signer` name the record it carries, whose signature
+// is checked; both are absent for any other evidence.
 dictionary EquivocationEvidence {
     string signer;
     string kind;
     i64? amount_centi;
     string? receiver;
+    string? record_kind;
+    string? record_signer;
 };
 
 // A verified record's display fields. Addresses are `rrn1…`, ids/hashes are
