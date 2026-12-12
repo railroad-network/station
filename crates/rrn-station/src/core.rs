@@ -4317,13 +4317,18 @@ impl Core {
         })
     }
 
+    /// `equivocation_cases` — every case as of the admission instant, the
+    /// instant the ballot and re-seat gates judge at (ADR-0022 §6), so the
+    /// round shown is the round a ballot signed now must name even after the
+    /// clock steps back. `equivocation_case` and the operator writes read it
+    /// the same way.
     fn m_equivocation_cases(&self) -> Result<serde_json::Value, rpc::RpcError> {
         let cases = dispute_view::equivocation_cases_view(
             &self.db,
             &self.dispute_founders()?,
             &self.dispute_params(),
             &self.dispute_anchor(),
-            self.clock.now(),
+            self.admission_instant().map_err(internal)?,
             &self.station_pubkey(),
         )
         .map_err(dispute_err)?;
@@ -4339,7 +4344,7 @@ impl Core {
             &id,
             &self.dispute_params(),
             &self.dispute_anchor(),
-            self.clock.now(),
+            self.admission_instant().map_err(internal)?,
             &self.station_pubkey(),
         )
         .map_err(dispute_err)?
@@ -4376,7 +4381,7 @@ impl Core {
         req: &rpc::Request,
     ) -> Result<serde_json::Value, rpc::RpcError> {
         let params: rpc::EquivocationRuleParams = parse_params(req)?;
-        let now = self.clock.now();
+        let now = self.admission_instant().map_err(internal)?;
         let (case, status) = self.equivocation_case_at(&params.case_id, now)?;
         let ballot = EquivocationBallot {
             equivocation_id: case.case_id,
@@ -4410,7 +4415,7 @@ impl Core {
         req: &rpc::Request,
     ) -> Result<serde_json::Value, rpc::RpcError> {
         let params: rpc::EquivocationReseatParams = parse_params(req)?;
-        let now = self.clock.now();
+        let now = self.admission_instant().map_err(internal)?;
         let (case, status) = self.equivocation_case_at(&params.case_id, now)?;
         let round = status.round + 1;
         let reseat = EquivocationReseat {
@@ -11912,6 +11917,69 @@ mod tests {
         assert_eq!(reseated["resolution"], "pending");
         assert_eq!(reseated["round_opened_at"], admitted_at);
         assert_eq!(reseated["next_reseat_round"], serde_json::Value::Null);
+    }
+
+    /// The reads and the operator writes judge the case at the instant the
+    /// gates do: after the station clock steps back below the log tail, the
+    /// view still shows the round the re-seat opened and `equivocation_rule`
+    /// signs a ballot in it.
+    #[test]
+    fn equivocation_reads_and_rule_use_the_admission_instant_after_a_clock_step_back() {
+        let mut core = test_core();
+        let (station, f2, f3) = (
+            core.station_keypair(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let (_alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
+        core.clock
+            .advance(DisputeParams::default().window_seconds + 1);
+        let env = envelope(
+            &f2,
+            "submit_equivocation_reseat",
+            serde_json::json!({ "signed_reseat": signed_reseat_hex(&f2, &case_id, 1) }),
+        );
+        core.route_channel_method(&env).unwrap();
+        let tail = AppendLog::new(&core.db).tail().unwrap().unwrap().created_at;
+
+        core.clock.set(tail - 60);
+        let listed = core
+            .route_channel_method(&envelope(
+                &Keypair::generate(),
+                "equivocation_cases",
+                serde_json::json!({}),
+            ))
+            .unwrap();
+        assert_eq!(listed["cases"][0]["round"], 1);
+        let case = call(
+            &mut core,
+            "equivocation_case",
+            serde_json::json!({ "case_id": case_id }),
+        );
+        assert_eq!(
+            (&case["round"], &case["resolution"]),
+            (&1.into(), &"pending".into())
+        );
+
+        let ruled = call(
+            &mut core,
+            "equivocation_rule",
+            serde_json::json!({ "case_id": case_id, "decision": "confirm" }),
+        );
+        assert_eq!(ruled["round"], 1);
+        let case = call(
+            &mut core,
+            "equivocation_case",
+            serde_json::json!({ "case_id": case_id }),
+        );
+        let me = Address::from_public_key(station.public_key()).to_string();
+        let seat = case["panel"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["juror"] == me.as_str())
+            .expect("the station wallet is seated in round 1");
+        assert_eq!(seat["verdict"], "confirm");
     }
 
     #[test]
