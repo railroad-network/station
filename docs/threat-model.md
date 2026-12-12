@@ -1519,13 +1519,17 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
   (`CertBackedSpendLimit`), reserving slots for the refused spend and a return
   (ADR-0040 §4) — so every breach stays provable in ≤ `MAX_EVIDENCE_ITEMS` items
   (both tested). These are admission-rule refinements under ADR-0021.
-- *Known limitation:* nothing ships that casts or carries an equivocation ballot
-  or re-seat. DTN refuses both kinds (`UnroutableKind`), and no station RPC, `rrn`
-  command or mobile-channel method builds one. The station's resolution timer
-  still runs, but with no ballot it can only lapse a case. A lapse leaves the
-  penalty and the issuance gate standing, and nothing can re-seat the case. Until
-  those surfaces ship, no equivocation case can be confirmed or overturned. Juror
-  participation (operator, mobile and DTN casting) is follow-up work.
+- *Known limitation:* Jurors cast ballots and members re-seat lapsed cases over
+  the sealed channel (`submit_equivocation_ballot`, `submit_equivocation_reseat`)
+  and the operator socket (`rrn dispute equivocation rule | reseat`); neither
+  kind is routed over DTN. The phone app has no screen for them until the mobile
+  follow-up ships, so until then a juror without the operator CLI cannot act.
+  The two channel writes bind the record's signer to the authenticated mobile
+  before the gate runs, and the gates alone decide seating, round and
+  eligibility; the operator writes take `round` from the case's derived state.
+  *Residual:* any paired member can list cases and read a case's round and seated
+  jury (`equivocation_cases`, `equivocation_case`) — the audience of the
+  `disputes`/`dispute` reads; per-caller scoping is separate work.
 - *Known limitation:* the per-`(member, certificate)` / per-`(member, fork
   position)` dedup is first-wins, so after a case is **overturned** a *later*
   genuine overspend on the same certificate is refused by the engine (no ledger
@@ -1970,8 +1974,9 @@ cursors); the wallet's trust anchor (the pinned station address).
   is a self-fork the member attests to; the station detects and records it as
   equivocation evidence (ADR-0021 §5), and the member is accountable for their
   own key, as on a phone.
-  Until the equivocation ballot and re-seat surfaces ship, a fork recorded
-  against an honest member cannot be overturned.
+  A fork recorded against an honest member is overturned by its equivocation
+  jury (ADR-0025); until the phone app has a screen for it, only a juror with
+  the operator CLI can rule.
   *Residual:* after a `behind-station` re-anchor, a pending record below the
   anchor can still conflict with the other device's entry there. The wallet
   names it and the member can abandon it, but a pending proposal cannot be
@@ -4028,8 +4033,8 @@ pipeline enforces.
   change, out of scope for Phase 1.
 - **Signing over an id the client did not build.** *Threat:* a confirmation,
   juror verdict, escalation ballot, vote, co-sign, equivocation ballot or
-  equivocation re-seat names its subject only by content id. A client that signs over an id on the strength of a
-  station-rendered row (or a counterparty's "confirm this id, I paid you") can
+  equivocation re-seat names its subject only by content id. A client that
+  signs over an id on the strength of a station-rendered row (or a counterparty's "confirm this id, I paid you") can
   be steered into signing something else — a payment *request* that debits the
   confirmer (ADR-0018), or a proposal it was never shown. *Mitigation:* the
   `signed_record` channel read returns the log row's verbatim bytes for an id —
@@ -5267,8 +5272,12 @@ entry citing its ADR or the section that owns it.
   remain.** After an `Overturn`, a later genuine overspend on the same
   certificate is refused but records no fresh proof or penalty (first-wins
   dedup); compensating the stranded receiver is a governance question
-  (ADR-0021). Nothing ships that casts a juror ballot or re-seat, so every case
-  lapses with its penalty standing and none can be confirmed or overturned.
+  (ADR-0021). Jurors cast ballots and members re-seat lapsed cases over the
+  sealed channel (`submit_equivocation_ballot`, `submit_equivocation_reseat`)
+  and the operator socket (`rrn dispute equivocation rule | reseat`); neither
+  kind is routed over DTN. The phone app has no screen for them until the
+  mobile follow-up ships, so until then a juror without the operator CLI cannot
+  act.
 - **Debt is bounded, not managed.** The debt floor (ADR-0018) caps how far a
   member can sign themselves into debt, counts contract charges, and holds
   each charge to it (ADR-0018 Clarification (2026-10-12) point 2), but the
