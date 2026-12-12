@@ -226,18 +226,15 @@ impl ScoringContext {
 
         // Trade, confirmation, upheld-dispute evidence, certificate caps and the
         // enrollment fold come from the ledger state of the prefix.
-        let ledger = LedgerSnapshot::derive_to(&log, max_seq, &station)?;
-
         // Known addresses are enumerated over the *whole* log (not the prefix).
-        // When unbounded the prefix ledger already is the whole ledger; otherwise
-        // derive it once more.
-        let full_ledger_owned;
-        let full_ledger: &LedgerSnapshot = if max_seq == u64::MAX {
-            &ledger
+        // When unbounded the prefix ledger already is the whole ledger.
+        let (ledger, whole) = if max_seq == u64::MAX {
+            (LedgerSnapshot::derive(&log, &station)?, None)
         } else {
-            full_ledger_owned = LedgerSnapshot::derive(&log, &station)?;
-            &full_ledger_owned
+            let (prefix, whole) = LedgerSnapshot::derive_to_and_whole(&log, max_seq, &station)?;
+            (prefix, Some(whole))
         };
+        let full_ledger = whole.as_ref().unwrap_or(&ledger);
 
         let mut known: HashSet<Address> = HashSet::new();
         let mut trade: HashMap<Address, Vec<Event>> = HashMap::new();

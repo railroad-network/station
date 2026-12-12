@@ -652,6 +652,27 @@ proptest! {
             "dispatch and trial-decode snapshots differ at max_seq={max_seq}"
         );
     }
+
+    #[test]
+    fn one_replay_matches_a_prefix_and_a_whole_replay(
+        (num_members, plan) in plan_strategy(),
+        pct in 0u64..=100,
+    ) {
+        let db = Database::open_in_memory().unwrap();
+        migrations::run(&db).unwrap();
+        let station = Keypair::generate();
+        let members: Vec<Keypair> = (0..num_members).map(|_| Keypair::generate()).collect();
+
+        let tail = build_log(&db, &members, &station, &plan);
+        let max_seq = tail * pct / 100;
+        let station_pub = station.public_key();
+        let log = AppendLog::new(&db);
+
+        let (prefix, whole) =
+            LedgerSnapshot::derive_to_and_whole(&log, max_seq, &station_pub).unwrap();
+        prop_assert!(prefix == LedgerSnapshot::derive_to(&log, max_seq, &station_pub).unwrap());
+        prop_assert!(whole == LedgerSnapshot::derive(&log, &station_pub).unwrap());
+    }
 }
 
 /// A hand-built log that provably lands on every ledger arm — a full settle, a
@@ -749,6 +770,13 @@ fn a_deterministic_rich_log_matches_and_is_non_empty() {
         assert!(
             dispatched == reference,
             "dispatch and trial-decode differ at max_seq={max_seq}"
+        );
+        let (prefix, one_replay_whole) =
+            LedgerSnapshot::derive_to_and_whole(&log, max_seq, &station_pub).unwrap();
+        assert!(prefix == dispatched, "prefix differs at max_seq={max_seq}");
+        assert!(
+            one_replay_whole == whole,
+            "whole differs at max_seq={max_seq}"
         );
     }
 }
