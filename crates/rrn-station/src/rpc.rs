@@ -1516,3 +1516,77 @@ pub struct DisputeEscalationVoteResult {
     /// The ballot recorded: `true` upheld, `false` rejected.
     pub uphold: bool,
 }
+
+// --- Equivocation cases (ADR-0025) -----------------------------------
+//
+// `equivocation_case` answers with a
+// [`crate::dispute_view::EquivocationCaseView`] and `equivocation_cases` with
+// `{"cases": [EquivocationCaseView]}`, on both the operator socket and the
+// channel. The operator writes are signed by the station's own
+// wallet and take `round` from the case's current state; a member signs its own
+// ballot or re-seat and submits it over the channel
+// (`submit_equivocation_ballot` / `submit_equivocation_reseat`).
+
+/// `equivocation_case` params — one case, by any record id attached to it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EquivocationCaseParams {
+    /// The hex id of an equivocation record attached to the case.
+    pub case_id: String,
+}
+
+/// An equivocation juror's ruling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EquivocationDecision {
+    /// The evidence stands; so does the penalty.
+    Confirm,
+    /// The evidence is invalid; the penalty is lifted.
+    Overturn,
+}
+
+impl From<EquivocationDecision> for rrn_ledger::escrow::VerdictDecision {
+    fn from(d: EquivocationDecision) -> Self {
+        match d {
+            EquivocationDecision::Confirm => Self::Confirm,
+            EquivocationDecision::Overturn => Self::Overturn,
+        }
+    }
+}
+
+/// `equivocation_rule` params — the station wallet's ballot in the case's
+/// current round (daemon-signed).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EquivocationRuleParams {
+    /// The hex id of an equivocation record attached to the case.
+    pub case_id: String,
+    /// The ruling.
+    pub decision: EquivocationDecision,
+}
+
+/// `equivocation_rule` result.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EquivocationRuleResult {
+    /// The case handle, hex.
+    pub case_id: String,
+    /// The round the ballot was cast in.
+    pub round: u64,
+    /// The ruling recorded.
+    pub decision: EquivocationDecision,
+}
+
+/// `equivocation_reseat` params — re-seat a lapsed case in its next round
+/// (daemon-signed).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EquivocationReseatParams {
+    /// The hex id of an equivocation record attached to the case.
+    pub case_id: String,
+}
+
+/// `equivocation_reseat` result.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EquivocationReseatResult {
+    /// The case handle, hex.
+    pub case_id: String,
+    /// The round the re-seat opened.
+    pub round: u64,
+}
