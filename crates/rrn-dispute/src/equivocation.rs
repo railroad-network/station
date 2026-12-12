@@ -532,8 +532,9 @@ fn reseat_eligible(
     Ok(grace_electorate_asof(db, founders, at_time, max_seq, station)?.contains(requester))
 }
 
-/// The seated panel for one round of a case as of `now` — the shared derivation
-/// [`round_decision`] and the ballot append-gate both key off.
+/// The seated panel for one round of a case as of `now`, and the size of the
+/// pool it was drawn from — the shared derivation [`round_decision`] and the
+/// ballot append-gate both key off.
 #[allow(clippy::too_many_arguments)]
 fn round_panel(
     db: &Database,
@@ -544,7 +545,7 @@ fn round_panel(
     anchor: &[u8],
     now: i64,
     station: &PublicKey,
-) -> Result<Panel> {
+) -> Result<(Panel, usize)> {
     let hard = case.hard_excluded();
     // The subject's vouchers and vouchees, one soft tier (ADR-0038 §11).
     let mut soft = vouchers_of_until(db, &case.subject, round.anchor_seq)?;
@@ -566,13 +567,8 @@ fn round_panel(
     )?;
     let sequence = draw_sequence(&pool, case.seed(round.anchor_seq, anchor));
     let ballots = round_ballots(db, case, round.index)?;
-    Ok(resolve_panel(
-        &sequence,
-        &ballots,
-        round.opened_at,
-        params,
-        now,
-    ))
+    let panel = resolve_panel(&sequence, &ballots, round.opened_at, params, now);
+    Ok((panel, pool.len()))
 }
 
 /// The decision a round has reached as of `now`, if a majority has formed —
@@ -590,7 +586,7 @@ fn round_decision(
     now: i64,
     station: &PublicKey,
 ) -> Result<Option<VerdictDecision>> {
-    let panel = round_panel(db, founders, case, round, params, anchor, now, station)?;
+    let (panel, _) = round_panel(db, founders, case, round, params, anchor, now, station)?;
     Ok(tally(&panel, params).map(|o| match o {
         DisputeOutcome::Upheld => VerdictDecision::Overturn,
         DisputeOutcome::Rejected => VerdictDecision::Confirm,
@@ -630,6 +626,53 @@ fn round_ballots(
         ));
     }
     Ok(out)
+}
+
+/// Where a case stands as of `now`: its current round and that round's window,
+/// the panel seated for it, the eligible pool it was drawn from, and what a
+/// resolution pass would return. Read-only; what a client reads to sign a ballot
+/// or re-seat with the right `round`.
+#[derive(Clone, Debug)]
+pub struct EquivCaseStatus {
+    /// The current round: 0, or the round the latest valid re-seat opened.
+    pub round: u64,
+    /// The current round's admission anchor time (ADR-0022).
+    pub round_opened_at: i64,
+    /// When the current round's window closes: `round_opened_at` plus the case
+    /// window.
+    pub round_closes_at: i64,
+    /// The current round's seated panel. A seat's `Some(true)` verdict is an
+    /// overturn ballot, `Some(false)` a confirm.
+    pub panel: Panel,
+    /// How many members were eligible for the current round's draw.
+    pub eligible_pool_size: usize,
+    /// What a resolution pass would return now.
+    pub resolution: EquivResolution,
+}
+
+/// The [`EquivCaseStatus`] of `case` as of `now`, derived exactly as the ballot
+/// and re-seat gates derive it.
+pub fn equivocation_case_status(
+    db: &Database,
+    founders: &[Address],
+    case: &EquivCase,
+    params: &DisputeParams,
+    anchor: &[u8],
+    now: i64,
+    station: &PublicKey,
+) -> Result<EquivCaseStatus> {
+    let rounds = rounds(db, founders, case, params, anchor, now, station)?;
+    let cur = *rounds.last().expect("round 0 is always present");
+    let (panel, eligible_pool_size) =
+        round_panel(db, founders, case, &cur, params, anchor, now, station)?;
+    Ok(EquivCaseStatus {
+        round: cur.index,
+        round_opened_at: cur.opened_at,
+        round_closes_at: cur.opened_at.saturating_add(params.window_seconds),
+        panel,
+        eligible_pool_size,
+        resolution: decide_equivocation(db, founders, case, params, anchor, now, station)?,
+    })
 }
 
 /// What a resolution pass *would* return for a case as of `now`, without touching
@@ -782,7 +825,7 @@ pub fn append_equivocation_ballot(
     // had their seat redrawn, so this fails — a late ballot cannot be backdated in.
     // `cast_at` is retained on the record as testimony; beyond the future-dating
     // bound above it enters no arithmetic.
-    let panel = round_panel(
+    let (panel, _) = round_panel(
         db,
         founders,
         &case,
