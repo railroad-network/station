@@ -42,6 +42,9 @@ use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::Keypair;
 use rrn_crypto::serialize::to_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
+use rrn_dispute::equivocation::{
+    EquivocationBallot, EquivocationReseat, SignedEquivocationBallot, SignedEquivocationReseat,
+};
 use rrn_governance::proposal::ProposalId;
 use rrn_governance::vote::{Vote, VoteChoice};
 use rrn_identity::address::Address;
@@ -50,7 +53,7 @@ use rrn_identity::vouch::create_vouch;
 use rrn_identity::wallet::WalletContents;
 use rrn_ledger::dispute::DisputeRecord;
 use rrn_ledger::escrow::{
-    self, CertId, CertificateRequest, CertificateReturn, SignedCertificateRequest,
+    self, CertId, CertificateRequest, CertificateReturn, EquivocationId, SignedCertificateRequest,
 };
 use rrn_ledger::transaction::{
     SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionId, TransactionProposal,
@@ -62,7 +65,9 @@ use rrn_protocol::paper::{
 };
 use rrn_protocol::receipt::{self, Disposition};
 use rrn_station::channel_client::{ChannelClient, ChannelClientError};
+use rrn_station::dispute_view::{EquivocationCaseView, EquivocationResolutionView};
 use rrn_station::history::fmt_commons;
+use rrn_station::rpc::{EquivocationDecision, EquivocationReseatResult, EquivocationRuleResult};
 use rrn_station::station::{CONFIG_FILE, DB_FILE, SOCKET_FILE, WALLET_FILE};
 use rrn_storage::db::Database;
 use rrn_storage::migrations;
@@ -194,6 +199,23 @@ impl From<VoteChoiceArg> for VoteChoice {
             VoteChoiceArg::Yes => VoteChoice::Yes,
             VoteChoiceArg::No => VoteChoice::No,
             VoteChoiceArg::Abstain => VoteChoice::Abstain,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum DecisionArg {
+    /// The evidence stands, and so does the penalty.
+    Confirm,
+    /// The evidence is invalid, and the penalty is lifted.
+    Overturn,
+}
+
+impl From<DecisionArg> for EquivocationDecision {
+    fn from(d: DecisionArg) -> Self {
+        match d {
+            DecisionArg::Confirm => EquivocationDecision::Confirm,
+            DecisionArg::Overturn => EquivocationDecision::Overturn,
         }
     }
 }
@@ -331,6 +353,12 @@ pub enum WalletCmd {
         #[command(subcommand)]
         cmd: WalletCertCmd,
     },
+    /// Equivocation cases, online only (ADR-0025): list them, show one, rule
+    /// as a seated juror, or re-seat a lapsed one.
+    Equivocation {
+        #[command(subcommand)]
+        cmd: WalletEquivocationCmd,
+    },
     /// Export pending outbox entries as QR sheets or a raw bundle (offline path).
     ///
     /// The encoding is a positional argument (`qr` or `bundle`): the global
@@ -415,6 +443,32 @@ pub enum WalletCertCmd {
     Return {
         /// The certificate id, hex or prefix.
         id: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum WalletEquivocationCmd {
+    /// List every equivocation case, terminal ones included.
+    List,
+    /// Show one case: its evidence records, current round, and seated jury.
+    Show {
+        /// The hex id of any equivocation record attached to the case.
+        case_id: String,
+    },
+    /// Cast this wallet's ballot in the case's current round (it must hold a
+    /// live seat).
+    Rule {
+        /// The hex id of any equivocation record attached to the case.
+        case_id: String,
+        /// `confirm` (the penalty stands) or `overturn` (lift it).
+        #[arg(value_enum)]
+        decision: DecisionArg,
+    },
+    /// Re-seat a lapsed case in its next round (this wallet must be an
+    /// established member other than the subject).
+    Reseat {
+        /// The hex id of any equivocation record attached to the case.
+        case_id: String,
     },
 }
 
@@ -515,6 +569,7 @@ pub async fn cmd_wallet(
             stake,
         } => wallet.cmd_vouch(fmt, &address, &statement, &stake).await,
         WalletCmd::Cert { cmd } => wallet.cmd_cert(fmt, cmd).await,
+        WalletCmd::Equivocation { cmd } => wallet.cmd_equivocation(fmt, cmd).await,
         WalletCmd::Export {
             encoding,
             out,
@@ -2190,6 +2245,133 @@ impl Wallet {
         }
     }
 
+    async fn cmd_equivocation(&self, fmt: Format, cmd: WalletEquivocationCmd) -> Result<()> {
+        if self.meta(K_STATION_URL)?.is_none() {
+            bail!(
+                "equivocation cases are read and ruled on live, so the station must be \
+                 reachable; run `rrn wallet pair --url host:port` first"
+            );
+        }
+        let client = self.client()?;
+        let keypair = self.unlock()?;
+        match cmd {
+            WalletEquivocationCmd::List => {
+                let v = self
+                    .call(&client, &keypair, "equivocation_cases", &json!({}))
+                    .await?;
+                crate::emit(fmt, &v, || {
+                    Ok(crate::render_equivocation_cases(&v["cases"]))
+                })
+            }
+            WalletEquivocationCmd::Show { case_id } => {
+                let v = self
+                    .call(
+                        &client,
+                        &keypair,
+                        "equivocation_case",
+                        &json!({ "case_id": case_id }),
+                    )
+                    .await?;
+                crate::emit(fmt, &v, || Ok(crate::render_equivocation_case(&v)))
+            }
+            WalletEquivocationCmd::Rule { case_id, decision } => {
+                let (equivocation_id, case) =
+                    self.equivocation_case(&client, &keypair, &case_id).await?;
+                match case.resolution {
+                    EquivocationResolutionView::Pending => {}
+                    EquivocationResolutionView::Lapsed => bail!(
+                        "case {} lapsed in round {} with no majority and takes no more \
+                         ballots; open its next round with `rrn wallet equivocation reseat {}`, \
+                         which any established member other than the accused can run",
+                        case.case_id,
+                        case.round,
+                        case.case_id
+                    ),
+                    EquivocationResolutionView::Confirmed => {
+                        bail!(
+                            "case {} is decided (confirmed) and takes no more ballots",
+                            case.case_id
+                        )
+                    }
+                    EquivocationResolutionView::Overturned => bail!(
+                        "case {} is decided (overturned) and takes no more ballots",
+                        case.case_id
+                    ),
+                }
+                let decision = EquivocationDecision::from(decision);
+                let ballot = EquivocationBallot {
+                    equivocation_id,
+                    juror: Address::from_public_key(keypair.public_key()),
+                    round: case.round,
+                    decision: decision.into(),
+                    cast_at: now(),
+                };
+                let recorded = EquivocationRuleResult {
+                    case_id: ballot.equivocation_id.0.to_string(),
+                    round: ballot.round,
+                    decision,
+                };
+                let text = format!(
+                    "ballot recorded: {} in round {}",
+                    ballot.decision.as_str(),
+                    ballot.round
+                );
+                let signed = SignedEquivocationBallot::sign(ballot, &keypair);
+                self.call(
+                    &client,
+                    &keypair,
+                    "submit_equivocation_ballot",
+                    &json!({ "signed_ballot": hex(&channel_frame(&signed)) }),
+                )
+                .await?;
+                crate::emit(fmt, &serde_json::to_value(&recorded)?, || Ok(text))
+            }
+            WalletEquivocationCmd::Reseat { case_id } => {
+                let (equivocation_id, case) =
+                    self.equivocation_case(&client, &keypair, &case_id).await?;
+                let reseat = EquivocationReseat {
+                    equivocation_id,
+                    requester: Address::from_public_key(keypair.public_key()),
+                    round: case.round + 1,
+                    requested_at: now(),
+                };
+                let recorded = EquivocationReseatResult {
+                    case_id: reseat.equivocation_id.0.to_string(),
+                    round: reseat.round,
+                };
+                let text = format!("case re-seated in round {}", reseat.round);
+                let signed = SignedEquivocationReseat::sign(reseat, &keypair);
+                self.call(
+                    &client,
+                    &keypair,
+                    "submit_equivocation_reseat",
+                    &json!({ "signed_reseat": hex(&channel_frame(&signed)) }),
+                )
+                .await?;
+                crate::emit(fmt, &serde_json::to_value(&recorded)?, || Ok(text))
+            }
+        }
+    }
+
+    async fn equivocation_case(
+        &self,
+        client: &ChannelClient,
+        keypair: &Keypair,
+        case_id: &str,
+    ) -> Result<(EquivocationId, EquivocationCaseView)> {
+        let v = self
+            .call(
+                client,
+                keypair,
+                "equivocation_case",
+                &json!({ "case_id": case_id }),
+            )
+            .await?;
+        let case: EquivocationCaseView =
+            serde_json::from_value(v).context("decode the station's equivocation case")?;
+        Ok((answered_case_id(case_id, &case)?, case))
+    }
+
     async fn cert_request(&self, fmt: Format, cap: &str) -> Result<()> {
         // A certificate request consumes a nonce, so it is a signing verb: a
         // restored chain must re-anchor first (ADR-0028 §7).
@@ -3390,9 +3572,88 @@ fn resolve_expiry(
     expires_at
 }
 
+/// The id of the case the station answered with, once it is shown to be the
+/// case `requested` names. A station that answered a query for one case with
+/// another would otherwise get this member's decision signed on the wrong case.
+fn answered_case_id(requested: &str, case: &EquivocationCaseView) -> Result<EquivocationId> {
+    let id = Hash::from_hex(&case.case_id)
+        .map_err(|_| anyhow!("station returned a malformed case id {:?}", case.case_id))?;
+    let named = Hash::from_hex(requested).is_ok_and(|asked| {
+        asked == id
+            || case
+                .attached
+                .iter()
+                .any(|record| Hash::from_hex(record).is_ok_and(|record| record == asked))
+    });
+    if !named {
+        bail!(
+            "the station answered with case {}, which does not include record {requested}; \
+             nothing was signed",
+            case.case_id
+        );
+    }
+    Ok(EquivocationId(id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_equivocation_ruling_parses_to_its_verdict_and_nothing_else() {
+        use clap::Parser;
+        let decision = |word: &str| -> Result<EquivocationDecision, clap::Error> {
+            let cli =
+                crate::Cli::try_parse_from(["rrn", "wallet", "equivocation", "rule", "ab", word])?;
+            match cli.command {
+                crate::Command::Wallet {
+                    cmd:
+                        WalletCmd::Equivocation {
+                            cmd: WalletEquivocationCmd::Rule { decision, .. },
+                        },
+                    ..
+                } => Ok(decision.into()),
+                _ => panic!("parsed as another command"),
+            }
+        };
+        assert_eq!(decision("confirm").unwrap(), EquivocationDecision::Confirm);
+        assert_eq!(
+            decision("overturn").unwrap(),
+            EquivocationDecision::Overturn
+        );
+        assert!(decision("uphold").is_err());
+    }
+
+    #[test]
+    fn a_ruling_is_signed_only_on_the_case_the_member_named() {
+        let [opening, attached, other] = [1u8, 2, 3].map(|b| Hash::from_bytes([b; 32]).to_hex());
+        let case = EquivocationCaseView {
+            case_id: opening.clone(),
+            subject: String::new(),
+            basis: rrn_station::dispute_view::EquivocationBasisView::OutboxFork,
+            cert_id: None,
+            position: Some(0),
+            attached: vec![opening.clone(), attached.clone()],
+            round: 0,
+            round_opened_at: 0,
+            round_closes_at: 0,
+            panel: Vec::new(),
+            eligible_pool_size: 0,
+            resolution: EquivocationResolutionView::Pending,
+            next_reseat_round: None,
+        };
+        for named in [&opening, &attached, &attached.to_uppercase()] {
+            assert_eq!(
+                answered_case_id(named, &case).unwrap().0.to_hex(),
+                opening,
+                "{named} names the case"
+            );
+        }
+        for stranger in [other.as_str(), "not hex"] {
+            let err = answered_case_id(stranger, &case).unwrap_err().to_string();
+            assert!(err.contains("nothing was signed"), "{stranger}: {err}");
+        }
+    }
 
     #[test]
     fn sync_never_anchors_below_a_guard_ahead_of_the_home() {

@@ -36,6 +36,9 @@ rrn-storage = { path = "../rrn-storage", version = "0.1" }
 # The wallet signs governance ballots offline (ADR-0028); it builds the `Vote`
 # record locally, exactly as it does a proposal or dispute.
 rrn-governance = { path = "../rrn-governance", version = "0.1" }
+# The wallet signs a seated juror's equivocation ballot and re-seat request
+# (ADR-0025); the record types live here.
+rrn-dispute = { path = "../rrn-dispute", version = "0.1" }
 # Peeking the `kind` discriminator and decoding the house `{signer,sig,body}`
 # envelope for `paper show` — the canonical CBOR model (ADR-0002).
 dcbor = "0.25"

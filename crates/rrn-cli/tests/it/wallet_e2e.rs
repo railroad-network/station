@@ -80,6 +80,10 @@ struct Harness {
 
 impl Harness {
     async fn start(replica: bool) -> Self {
+        Self::start_at(replica, now_secs()).await
+    }
+
+    async fn start_at(replica: bool, start: i64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         Station::init(dir.path(), STATION_PASS).unwrap();
         let port = free_port();
@@ -87,7 +91,7 @@ impl Harness {
         let station = Station::open(StationParams {
             data_dir: dir.path().to_path_buf(),
             passphrase: STATION_PASS.into(),
-            clock: Clock::manual(now_secs()),
+            clock: Clock::manual(start),
         })
         .await
         .unwrap();
@@ -3226,6 +3230,207 @@ fn run_paper(socket: &str, args: &[&str]) -> serde_json::Value {
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).unwrap_or_default()
+}
+
+async fn charter_with_founders(h: &Harness, founders: &[&Path]) {
+    let secrets: Vec<String> = founders
+        .iter()
+        .map(|home| hex(&member_key(home).secret_key().to_bytes()))
+        .collect();
+    socket_call(
+        &h.client(),
+        "governance_init_charter",
+        serde_json::json!({ "community_id": "commons", "founder_secrets_hex": secrets }),
+    )
+    .await;
+}
+
+async fn record_outbox_fork(h: &Harness, at: i64) -> String {
+    let subject = Keypair::generate();
+    let addr = Address::from_public_key(subject.public_key());
+    for amount in [100, 200] {
+        let prop = SignedProposal::sign(
+            TransactionProposal::new(
+                addr,
+                h.station_addr.parse().unwrap(),
+                amount,
+                None,
+                0,
+                at,
+                at + 100_000,
+            ),
+            &subject,
+        );
+        let entry = OutboxEntry::wrapping(addr, 0, Hash::from_bytes([0u8; 32]), &prop, at);
+        let bundle = Bundle::new(
+            vec![EntryEnvelope::from_signed(&SignedPayload::sign(
+                entry, &subject,
+            ))],
+            at,
+        )
+        .encode();
+        socket_call(
+            &h.client(),
+            "bundle_submit",
+            serde_json::json!({ "bundle_hex": hex(&bundle) }),
+        )
+        .await;
+    }
+    let cases = socket_call(&h.client(), "equivocation_cases", serde_json::json!({})).await;
+    let cases = cases["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 1, "the fork opens one case: {cases:?}");
+    cases[0]["case_id"].as_str().unwrap().to_string()
+}
+
+fn seat_of<'a>(case: &'a serde_json::Value, juror: &str) -> Option<&'a serde_json::Value> {
+    case["panel"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|seat| seat["juror"] == juror)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_wallet_jurors_decide_an_equivocation_case_without_the_operator() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home1, juror1) = init_wallet(dir.path(), "j1", &h.station_addr).await;
+    let (home2, juror2) = init_wallet(dir.path(), "j2", &h.station_addr).await;
+    let (home3, _) = init_wallet(dir.path(), "j3", &h.station_addr).await;
+    let (outsider, outsider_addr) = init_wallet(dir.path(), "o", &h.station_addr).await;
+
+    let stderr = wfail(
+        &home1,
+        Some(PASS),
+        &["equivocation", "rule", &"ab".repeat(32), "overturn"],
+    )
+    .await;
+    assert!(stderr.contains("reachable"), "got: {stderr}");
+    assert_eq!(
+        pending_rows(&home1, &juror1),
+        0,
+        "a ballot never touches the outbox"
+    );
+
+    charter_with_founders(&h, &[&home1, &home2, &home3]).await;
+    let case_id = record_outbox_fork(&h, now_secs()).await;
+    for (home, addr) in [
+        (&home1, &juror1),
+        (&home2, &juror2),
+        (&outsider, &outsider_addr),
+    ] {
+        pair_and_confirm(&h, home, addr).await;
+    }
+
+    let listed = wjson(&home1, &["equivocation", "list"]).await;
+    assert_eq!(listed["cases"][0]["case_id"], case_id.as_str());
+    let before = wjson(&home1, &["equivocation", "show", &case_id]).await;
+    assert_eq!(seat_of(&before, &juror1).unwrap()["verdict"], "awaiting");
+
+    let ruled = wjson(&home1, &["equivocation", "rule", &case_id, "overturn"]).await;
+    assert_eq!(
+        ruled,
+        serde_json::json!({ "case_id": case_id, "round": 0, "decision": "overturn" }),
+        "the operator's `rule` result shape"
+    );
+    let one_ballot = wjson(&home2, &["equivocation", "show", &case_id]).await;
+    assert_eq!(
+        seat_of(&one_ballot, &juror1).unwrap()["verdict"],
+        "overturn"
+    );
+    assert_eq!(one_ballot["resolution"], "pending");
+    assert_eq!(
+        pending_rows(&home1, &juror1),
+        0,
+        "a ballot never touches the outbox"
+    );
+
+    let stderr = wfail(
+        &outsider,
+        Some(PASS),
+        &["equivocation", "rule", &case_id, "confirm"],
+    )
+    .await;
+    assert!(
+        stderr.contains("juror does not hold a live seat on the panel"),
+        "got: {stderr}"
+    );
+
+    wjson(&home2, &["equivocation", "rule", &case_id, "overturn"]).await;
+    let decided = wjson(&home1, &["equivocation", "show", &case_id]).await;
+    assert_eq!(decided["resolution"], "overturned", "{decided}");
+
+    let stderr = wfail(&home1, Some(PASS), &["equivocation", "reseat", &case_id]).await;
+    assert!(
+        stderr.contains("this equivocation case cannot be re-seated right now"),
+        "got: {stderr}"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wallet_reseats_a_lapsed_equivocation_case_in_its_next_round() {
+    let window = rrn_dispute::DisputeParams::default().window_seconds;
+    let opened = now_secs() - window - 3_600;
+    let h = Harness::start_at(false, opened).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home1, juror1) = init_wallet(dir.path(), "j1", &h.station_addr).await;
+    let (home2, juror2) = init_wallet(dir.path(), "j2", &h.station_addr).await;
+    let (home3, _) = init_wallet(dir.path(), "j3", &h.station_addr).await;
+    charter_with_founders(&h, &[&home1, &home2, &home3]).await;
+    let case_id = record_outbox_fork(&h, opened).await;
+    h.station.clock().set(now_secs());
+    pair_and_confirm(&h, &home1, &juror1).await;
+    pair_and_confirm(&h, &home2, &juror2).await;
+
+    let lapsed = wjson(&home1, &["equivocation", "show", &case_id]).await;
+    assert_eq!(
+        (
+            &lapsed["resolution"],
+            &lapsed["round"],
+            &lapsed["next_reseat_round"]
+        ),
+        (
+            &serde_json::json!("lapsed"),
+            &serde_json::json!(0),
+            &serde_json::json!(1)
+        ),
+    );
+
+    let stderr = wfail(
+        &home1,
+        Some(PASS),
+        &["equivocation", "rule", &case_id, "confirm"],
+    )
+    .await;
+    assert!(
+        stderr.contains(&format!("rrn wallet equivocation reseat {case_id}")),
+        "a lapsed case points the juror at reseat: {stderr}"
+    );
+
+    let reseated = wjson(&home1, &["equivocation", "reseat", &case_id]).await;
+    assert_eq!(
+        reseated,
+        serde_json::json!({ "case_id": case_id, "round": 1 }),
+        "the operator's `reseat` result shape"
+    );
+    let reopened = wjson(&home1, &["equivocation", "show", &case_id]).await;
+    assert_eq!(
+        (&reopened["resolution"], &reopened["round"]),
+        (&serde_json::json!("pending"), &serde_json::json!(1)),
+    );
+    for (home, juror) in [(&home1, &juror1), (&home2, &juror2)] {
+        assert_eq!(seat_of(&reopened, juror).unwrap()["verdict"], "awaiting");
+        let ruled = wjson(home, &["equivocation", "rule", &case_id, "confirm"]).await;
+        assert_eq!(
+            ruled,
+            serde_json::json!({ "case_id": case_id, "round": 1, "decision": "confirm" }),
+            "the operator's `rule` result shape"
+        );
+    }
+    let decided = wjson(&home1, &["equivocation", "show", &case_id]).await;
+    assert_eq!(decided["resolution"], "confirmed", "{decided}");
+    h.shutdown().await;
 }
 
 fn hex(bytes: &[u8]) -> String {
