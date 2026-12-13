@@ -21,7 +21,7 @@ use rrn_storage::migrations;
 use rrn_dispute::equivocation::{
     append_equivocation_ballot, append_equivocation_reseat, equivocation_case_status,
     equivocation_case_statuses, equivocation_cases, preview_equivocation, resolve_equivocation,
-    EquivResolution, EquivocationBallot, EquivocationReseat,
+    EquivCaseStatus, EquivResolution, EquivocationBallot, EquivocationReseat,
 };
 use rrn_dispute::{DisputeParams, Error};
 use rrn_reputation::scoring::ReputationScorer;
@@ -31,6 +31,7 @@ const ANCHOR: &[u8] = b"commons";
 /// Ten 30-day months in, so seeded standing is decay-free at scoring time.
 const T: i64 = 10 * 30 * 86_400;
 const CAP: i64 = 500;
+const WINDOW: i64 = 1000;
 
 fn fresh_db() -> Database {
     let db = Database::open_in_memory().unwrap();
@@ -58,7 +59,7 @@ fn addr(k: &Keypair) -> Address {
 
 fn params() -> DisputeParams {
     DisputeParams {
-        window_seconds: 1000,
+        window_seconds: WINDOW,
         juror_response_seconds: 1000,
         panel_size: 3,
         appeal_window_seconds: 0,
@@ -966,4 +967,277 @@ fn the_case_list_agrees_with_each_case_read() {
     let (mine, _) = agree(T + 1100);
     assert_eq!((mine.round, mine.resolution), (1, EquivResolution::Pending));
     assert_eq!(agree(T + 2000).0.resolution, EquivResolution::Lapsed);
+}
+
+const CLOSE: i64 = T + WINDOW;
+const RESPONSE: i64 = 300;
+/// With every seated juror a no-show, the third redraw.
+const LAST_REDRAW: i64 = T + 3 * RESPONSE;
+
+fn short_response() -> DisputeParams {
+    DisputeParams {
+        juror_response_seconds: RESPONSE,
+        ..params()
+    }
+}
+
+struct LateFixture {
+    db: Database,
+    members: Vec<Keypair>,
+    station: Keypair,
+    id: EquivocationId,
+}
+
+fn late_setup() -> LateFixture {
+    let db = fresh_db();
+    let station = test_station();
+    let members: Vec<Keypair> = (0..13)
+        .map(|i| kp(&format!("equiv:late:member:{i}")))
+        .collect();
+    establish(&db, &station, &members, T);
+    let subject = kp("equiv:late:subject");
+    earn_standing(&db, &station, &subject, &kp("equiv:late:partner"), T);
+    vouch(&db, &members[0], &addr(&subject), T);
+    let cert = append_certificate(&db, &subject, &station, T);
+    let id = append_overspend(
+        &db,
+        &subject,
+        &station,
+        &addr(&members[1]),
+        cert,
+        &[(300, 1), (300, 2)],
+        T,
+    );
+    let fx = LateFixture {
+        db,
+        members,
+        station,
+        id,
+    };
+    assert_eq!(fx.status(T).eligible_pool_size, 11);
+    let live_at_close = fx
+        .status(CLOSE)
+        .panel
+        .seats
+        .iter()
+        .filter(|s| s.seated_at == LAST_REDRAW)
+        .count();
+    assert_eq!(
+        live_at_close, 2,
+        "seats redrawn last are live past the close"
+    );
+    fx
+}
+
+impl LateFixture {
+    fn status(&self, now: i64) -> EquivCaseStatus {
+        let station = self.station.public_key();
+        let case = &equivocation_cases(&self.db, &station).unwrap()[0];
+        equivocation_case_status(
+            &self.db,
+            &[],
+            case,
+            &short_response(),
+            ANCHOR,
+            now,
+            &station,
+        )
+        .unwrap()
+    }
+
+    fn resolution(&self, now: i64) -> EquivResolution {
+        self.status(now).resolution
+    }
+
+    fn verdict_of(&self, juror: &Keypair, now: i64) -> Option<bool> {
+        self.status(now)
+            .panel
+            .seat_of(&addr(juror))
+            .expect("juror holds a seat")
+            .verdict
+    }
+
+    fn redrawn_late(&self, now: i64) -> Vec<&Keypair> {
+        let panel = self.status(now).panel;
+        let late: Vec<&Keypair> = self
+            .members
+            .iter()
+            .filter(|m| {
+                panel
+                    .seat_of(&addr(m))
+                    .is_some_and(|s| s.seated_at == LAST_REDRAW && s.verdict.is_none())
+            })
+            .collect();
+        assert_eq!(late.len(), 2, "two unvoted seats from the last redraw");
+        late
+    }
+
+    fn ballot(&self, juror: &Keypair, at: i64) -> SignedPayload<EquivocationBallot> {
+        SignedPayload::sign(
+            EquivocationBallot {
+                equivocation_id: self.id,
+                juror: addr(juror),
+                round: 0,
+                decision: VerdictDecision::Overturn,
+                cast_at: at,
+            },
+            juror,
+        )
+    }
+
+    fn cast(&self, juror: &Keypair, now: i64) -> Result<(), Error> {
+        append_equivocation_ballot(
+            &self.db,
+            &[],
+            &short_response(),
+            ANCHOR,
+            self.ballot(juror, now),
+            now,
+            &self.station.public_key(),
+        )
+    }
+
+    fn append_ungated(&self, juror: &Keypair, at: i64) {
+        AppendLog::new(&self.db)
+            .append(self.ballot(juror, at), at)
+            .unwrap();
+    }
+
+    fn reseat(&self, requester: &Keypair, round: u64, now: i64) -> Result<(), Error> {
+        let signed = SignedPayload::sign(
+            EquivocationReseat {
+                equivocation_id: self.id,
+                requester: addr(requester),
+                round,
+                requested_at: now,
+            },
+            requester,
+        );
+        append_equivocation_reseat(
+            &self.db,
+            &[],
+            &short_response(),
+            ANCHOR,
+            signed,
+            now,
+            &self.station.public_key(),
+        )
+    }
+
+    fn push_log_tail_to(&self, at: i64) {
+        let bystander = kp("equiv:late:bystander");
+        let request = CertificateRequest::new(addr(&bystander), CAP, 100, at);
+        AppendLog::new(&self.db)
+            .append(SignedPayload::sign(request, &bystander), at)
+            .unwrap();
+    }
+
+    fn sweep(&self, now: i64) -> EquivResolution {
+        let case = &equivocation_cases(&self.db, &self.station.public_key()).unwrap()[0];
+        resolve_equivocation(
+            &self.db,
+            &[],
+            &self.station,
+            case,
+            &short_response(),
+            ANCHOR,
+            now,
+        )
+        .unwrap()
+    }
+
+    fn log_len(&self) -> u64 {
+        AppendLog::new(&self.db).tail().unwrap().unwrap().seq
+    }
+}
+
+#[test]
+fn a_ballot_admitted_after_the_round_closed_is_refused() {
+    let fx = late_setup();
+    assert_eq!(fx.resolution(CLOSE + 50), EquivResolution::Lapsed);
+    for juror in fx.redrawn_late(CLOSE + 50) {
+        let refused = fx.cast(juror, CLOSE + 100);
+        assert!(
+            matches!(refused, Err(Error::NotSeated)),
+            "expected NotSeated, got {refused:?}"
+        );
+    }
+    assert_eq!(fx.resolution(CLOSE + 150), EquivResolution::Lapsed);
+    let before = fx.log_len();
+    assert_eq!(fx.sweep(CLOSE + 150), EquivResolution::Lapsed);
+    assert_eq!(fx.log_len(), before);
+}
+
+#[test]
+fn a_late_ballot_already_on_the_log_is_inert_on_replay() {
+    let fx = late_setup();
+    for juror in fx.redrawn_late(CLOSE + 50) {
+        fx.append_ungated(juror, CLOSE + 100);
+    }
+    assert_eq!(fx.resolution(CLOSE + 150), EquivResolution::Lapsed);
+    let before = fx.log_len();
+    assert_eq!(fx.sweep(CLOSE + 150), EquivResolution::Lapsed);
+    assert_eq!(fx.log_len(), before);
+
+    fx.reseat(&fx.members[5], 1, CLOSE + 200).unwrap();
+    let status = fx.status(CLOSE + 250);
+    assert_eq!(
+        (status.round, status.resolution),
+        (1, EquivResolution::Pending)
+    );
+}
+
+#[test]
+fn a_ballot_at_the_close_is_refused_and_one_a_second_before_counts() {
+    let fx = late_setup();
+    let late = fx.redrawn_late(CLOSE - 1);
+    fx.cast(late[0], CLOSE - 1).unwrap();
+    let refused = fx.cast(late[1], CLOSE);
+    assert!(
+        matches!(refused, Err(Error::NotSeated)),
+        "expected NotSeated, got {refused:?}"
+    );
+    assert_eq!(fx.verdict_of(late[0], CLOSE), Some(true));
+    assert_eq!(fx.resolution(CLOSE), EquivResolution::Lapsed);
+}
+
+#[test]
+fn the_round_close_is_judged_at_the_admission_instant() {
+    let fx = late_setup();
+    let juror = fx.redrawn_late(CLOSE - 5)[0];
+    fx.push_log_tail_to(CLOSE);
+    let refused = fx.cast(juror, CLOSE - 5);
+    assert!(
+        matches!(refused, Err(Error::NotSeated)),
+        "expected NotSeated, got {refused:?}"
+    );
+}
+
+#[test]
+fn a_raw_ballot_at_the_close_is_inert_and_one_a_second_before_counts() {
+    let fx = late_setup();
+    let late = fx.redrawn_late(CLOSE - 1);
+    fx.append_ungated(late[0], CLOSE - 1);
+    fx.append_ungated(late[1], CLOSE);
+    assert_eq!(fx.verdict_of(late[0], CLOSE), Some(true));
+    assert_eq!(fx.verdict_of(late[1], CLOSE), None);
+}
+
+#[test]
+fn late_ballots_in_a_reseated_round_are_refused() {
+    let fx = late_setup();
+    let late = fx.redrawn_late(CLOSE + 50);
+    fx.reseat(&fx.members[5], 1, CLOSE + 50).unwrap();
+    for juror in late {
+        let refused = fx.cast(juror, CLOSE + 100);
+        assert!(
+            matches!(refused, Err(Error::NotSeated)),
+            "expected NotSeated, got {refused:?}"
+        );
+    }
+    let status = fx.status(CLOSE + 150);
+    assert_eq!(
+        (status.round, status.resolution),
+        (1, EquivResolution::Pending)
+    );
 }
