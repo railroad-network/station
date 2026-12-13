@@ -1201,6 +1201,28 @@ to nothing, they can issue no new certificates, and a jury case opens
 (ADR-0025). Tell members this plainly. It is the one fraud the system cannot
 prevent offline, only price.
 
+**How a juror rules from a laptop wallet.** An equivocation case seats three
+jurors from the jury pool, and two matching ballots decide it. A juror who uses
+`rrn wallet` signs their own ballot with their own key and sends it to the
+station over their paired connection:
+
+```sh
+rrn wallet equivocation list                        # every case and where it stands
+rrn wallet equivocation show <case>                 # the evidence, the round, who holds a seat
+rrn wallet equivocation rule <case> overturn        # or `confirm`; the station checks the seat
+rrn wallet equivocation reseat <case>               # open the next round of a lapsed case
+```
+
+`confirm` means the evidence stands and so does the penalty; `overturn` lifts
+it. The station refuses a ballot from a wallet that holds no seat in the
+current round, and says so. If a round's 14-day window closes with no
+majority, the case lapses and the penalty stays; any established member other
+than the accused can then open the next round with `reseat`. These commands
+need the station reachable: a ballot is never carried on paper. Your
+`rrn dispute equivocation rule` casts only the station wallet's ballot, and
+only when the station wallet holds a seat, so a ruling needs jurors who rule
+from their own wallets. The phone app cannot cast this ballot yet.
+
 ### 6.2 The courier workflow
 
 A **courier** is anyone who physically moves records between a cut-off member
@@ -1447,6 +1469,7 @@ rrn governance emergency-declare <reason> <scope> [--duration-secs N]
 rrn governance emergency-cosign <hash> | emergency-lapse <hash>
 rrn governance emergency-status | emergency-report
 rrn dispute equivocation list | show | rule <id> <confirm|overturn> | reseat <id>
+rrn wallet equivocation list | show | rule <id> <confirm|overturn> | reseat <id>  # a member juror (§6.1)
 scripts/demo-phase-2-outage.sh [1|2|3]                    # the narrated 72-hour simulation
 
 # everyday admin / poking around
