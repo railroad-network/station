@@ -1446,6 +1446,7 @@ rrn dtn push --peer <hex|addr> --bundle <file> | status | bind --destination <he
 rrn governance emergency-declare <reason> <scope> [--duration-secs N]
 rrn governance emergency-cosign <hash> | emergency-lapse <hash>
 rrn governance emergency-status | emergency-report
+rrn dispute equivocation list | show | rule <id> <confirm|overturn> | reseat <id>
 scripts/demo-phase-2-outage.sh [1|2|3]                    # the narrated 72-hour simulation
 
 # everyday admin / poking around

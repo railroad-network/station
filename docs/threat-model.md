@@ -1519,13 +1519,24 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
   (`CertBackedSpendLimit`), reserving slots for the refused spend and a return
   (ADR-0040 §4) — so every breach stays provable in ≤ `MAX_EVIDENCE_ITEMS` items
   (both tested). These are admission-rule refinements under ADR-0021.
-- *Known limitation:* nothing ships that casts or carries an equivocation ballot
-  or re-seat. DTN refuses both kinds (`UnroutableKind`), and no station RPC, `rrn`
-  command or mobile-channel method builds one. The station's resolution timer
-  still runs, but with no ballot it can only lapse a case. A lapse leaves the
-  penalty and the issuance gate standing, and nothing can re-seat the case. Until
-  those surfaces ship, no equivocation case can be confirmed or overturned. Juror
-  participation (operator, mobile and DTN casting) is follow-up work.
+- *Known limitation:* Jurors cast ballots and members re-seat lapsed cases over
+  the sealed channel (`submit_equivocation_ballot`, `submit_equivocation_reseat`)
+  and the operator socket (`rrn dispute equivocation rule | reseat`); neither
+  kind is routed over DTN. A ruling needs two of the three seated ballots, and
+  the operator CLI casts only the station wallet's, when that wallet is seated.
+  The phone app has no ballot screen until the mobile follow-up ships, and the
+  member wallet (`rrn wallet`) has no ballot command. Until one of them does, a
+  case is overturned only if a second seated juror signs a ballot and submits it
+  over the sealed channel with a client of their own, so in practice cases
+  still lapse.
+  The two channel writes bind the record's signer to the authenticated mobile
+  before the gate runs, and the gates alone decide seating, round and
+  eligibility; the operator writes take `round` from the case's derived state.
+  *Residual:* any paired member can list cases and read a case's round, seated
+  jury and each juror's live ballot (`equivocation_cases`, `equivocation_case`),
+  so a juror who has not voted sees how the others voted. This is the audience
+  of the `disputes`/`dispute` reads; scoping live verdicts to the caller belongs
+  to the fix for RRN-A-040 (the 2026-10 internal review), which covers both.
 - *Known limitation:* the per-`(member, certificate)` / per-`(member, fork
   position)` dedup is first-wins, so after a case is **overturned** a *later*
   genuine overspend on the same certificate is refused by the engine (no ledger
@@ -1970,8 +1981,12 @@ cursors); the wallet's trust anchor (the pinned station address).
   is a self-fork the member attests to; the station detects and records it as
   equivocation evidence (ADR-0021 §5), and the member is accountable for their
   own key, as on a phone.
-  Until the equivocation ballot and re-seat surfaces ship, a fork recorded
-  against an honest member cannot be overturned.
+  A fork recorded against an honest member is overturned by its equivocation
+  jury (ADR-0025). The operator CLI casts the station wallet's ballot, one of
+  the two a ruling needs, and only when that wallet is seated. Other seated
+  jurors vote over the sealed channel, which the phone app has no ballot screen
+  for yet and `rrn wallet` has no command for, so until the mobile follow-up
+  ships such a case in practice lapses with its penalty standing.
   *Residual:* after a `behind-station` re-anchor, a pending record below the
   anchor can still conflict with the other device's entry there. The wallet
   names it and the member can abandon it, but a pending proposal cannot be
@@ -4027,12 +4042,13 @@ pipeline enforces.
   fetch events without carrying a transacting key; that is a future cross-repo
   change, out of scope for Phase 1.
 - **Signing over an id the client did not build.** *Threat:* a confirmation,
-  juror verdict, escalation ballot, vote or co-sign names its subject only by
-  content id. A client that signs over an id on the strength of a
-  station-rendered row (or a counterparty's "confirm this id, I paid you") can
-  be steered into signing something else — a payment *request* that debits the
-  confirmer (ADR-0018), or a proposal it was never shown. *Mitigation:* the
-  `signed_record` channel read returns the log row's verbatim bytes for an id —
+  juror verdict, escalation ballot, vote, co-sign, equivocation ballot or
+  equivocation re-seat names its subject only by content id. A client that
+  signs over an id on the strength of a station-rendered row (or a
+  counterparty's "confirm this id, I paid you") can be steered into signing
+  something else — a payment *request* that debits the confirmer (ADR-0018), or
+  a proposal it was never shown. *Mitigation:* the `signed_record` channel
+  read returns the log row's verbatim bytes for an id —
   the canonical body its author signed, the signer and the signature — so a
   client checks that the body hashes to the id it is about to sign over,
   decodes as the expected kind, and is signed by its own author before showing
@@ -4040,12 +4056,22 @@ pipeline enforces.
   `signed_record_open` for the phone). `rrn wallet confirm` signs only a
   proposal it opened this way (or from a carried voucher or bundle), names who
   pays whom, refuses one not addressed to the member, and requires
-  `--accept-debit` for a payment request. The read serves two kinds
-  (`rrn.tx.proposal`, `rrn.gov.proposal`), answers an unknown id and an unserved
-  kind identically, writes nothing, and is replica-safe. *Residual:* any paired
-  member may read any served record — the same audience as today's
-  `transactions`/`dispute`/`governance_proposal` reads; per-caller scoping is
-  separate work. The phone app does not yet consume the read.
+  `--accept-debit` for a payment request. The read serves three kinds
+  (`rrn.tx.proposal`, `rrn.gov.proposal`, `rrn.credit.equivocation`), answers an
+  unknown id and an unserved kind identically, writes nothing, and is
+  replica-safe. An equivocation record is signed by the station, not its
+  subject, so `signed_record_open` takes the community station key from the
+  caller and refuses a record signed by any other key, then refuses one whose
+  evidence does not prove the conflict its basis claims, by the check a replica
+  runs (`verify_evidence`). *Residual:* the opener cannot check a
+  `cert_overspend` record's cap, which is in the certificate and not the record;
+  it checks the spends with the cap taken as zero. A phone must not treat an
+  opened `cert_overspend` record as proof the cap was crossed without the
+  certificate. *Residual:* any paired member may read any served record — the
+  same audience as today's `transactions`/`dispute`/`governance_proposal` reads;
+  per-caller scoping is separate work. The phone app does not yet consume the
+  read. An outbox-fork record's evidence names, for each entry, the record it
+  carries (`record_kind`, `record_signer`), whose signature the opener checks.
 
 ### DTN bundle ingest (station, ADR-0020)
 
@@ -5263,8 +5289,19 @@ entry citing its ADR or the section that owns it.
   remain.** After an `Overturn`, a later genuine overspend on the same
   certificate is refused but records no fresh proof or penalty (first-wins
   dedup); compensating the stranded receiver is a governance question
-  (ADR-0021). Nothing ships that casts a juror ballot or re-seat, so every case
-  lapses with its penalty standing and none can be confirmed or overturned.
+  (ADR-0021). Jurors cast ballots and members re-seat lapsed cases over the
+  sealed channel (`submit_equivocation_ballot`, `submit_equivocation_reseat`)
+  and the operator socket (`rrn dispute equivocation rule | reseat`); neither
+  kind is routed over DTN. The operator CLI casts only the station wallet's
+  ballot, one of the two a ruling needs. The phone app has no ballot screen
+  until the mobile follow-up ships and `rrn wallet` has no ballot command, so
+  in practice cases still lapse.
+- **Equivocation cases cost a scoring replay each.** One member can open one
+  case per forked outbox position. Each case's jury is drawn from a scoring
+  replay of its own log prefix, so the case list read and the hourly sweep are
+  quadratic in the number of cases: 64 cases take about 3.5 s to list and 5.3 s
+  to sweep (release build, laptop). A follow-up reduces the constant; the
+  growth stays quadratic.
 - **Debt is bounded, not managed.** The debt floor (ADR-0018) caps how far a
   member can sign themselves into debt, counts contract charges, and holds
   each charge to it (ADR-0018 Clarification (2026-10-12) point 2), but the

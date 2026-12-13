@@ -20,10 +20,14 @@
 use serde::{Deserialize, Serialize};
 
 use rrn_crypto::keypair::PublicKey;
+use rrn_dispute::equivocation::{
+    case_for_record, equivocation_case_status, equivocation_case_statuses, EquivCase,
+    EquivCaseStatus, EquivResolution,
+};
 use rrn_dispute::escalation::{
     count_escalation, escalation_ballots, escalation_electorate, escalation_of, EscalationReason,
 };
-use rrn_dispute::panel::resolve_panel;
+use rrn_dispute::panel::{resolve_panel, SeatedJuror};
 use rrn_dispute::resolution::{preview, Resolution};
 use rrn_dispute::sortition::{
     disputed_info_from_snapshot, draw_sequence, eligible_pool, sortition_seed,
@@ -32,6 +36,7 @@ use rrn_dispute::verdict::verdicts;
 use rrn_dispute::DisputeParams;
 use rrn_identity::address::Address;
 use rrn_ledger::dispute::dispute_responses;
+use rrn_ledger::escrow::{EquivocationBasis, EquivocationId};
 use rrn_ledger::state::{LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::TransactionId;
 use rrn_storage::db::Database;
@@ -363,5 +368,161 @@ fn resolution_str(r: Resolution) -> &'static str {
         Resolution::EscalationUpheld => "escalation_upheld",
         Resolution::EscalationRejected => "escalation_rejected",
         Resolution::EscalationLapsed => "escalation_lapsed",
+    }
+}
+
+/// What proved an equivocation case, as its wire string.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EquivocationBasisView {
+    /// Spends against one certificate past its cap.
+    CertOverspend,
+    /// Spends against one certificate past what its return declared spent.
+    CertReturn,
+    /// Two entries at one outbox chain position.
+    OutboxFork,
+}
+
+impl From<EquivocationBasis> for EquivocationBasisView {
+    fn from(b: EquivocationBasis) -> Self {
+        match b {
+            EquivocationBasis::CertOverspend => Self::CertOverspend,
+            EquivocationBasis::CertReturn => Self::CertReturn,
+            EquivocationBasis::OutboxFork => Self::OutboxFork,
+        }
+    }
+}
+
+/// Where an equivocation case stands, as its wire string.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EquivocationResolutionView {
+    /// The current round's jury is sitting and its window is open.
+    Pending,
+    /// The current round's window closed with no majority; the penalty stands
+    /// and the case can be re-seated.
+    Lapsed,
+    /// A jury affirmed the evidence (terminal).
+    Confirmed,
+    /// A jury invalidated the evidence and the penalty is lifted (terminal).
+    Overturned,
+}
+
+impl From<EquivResolution> for EquivocationResolutionView {
+    fn from(r: EquivResolution) -> Self {
+        match r {
+            EquivResolution::Pending => Self::Pending,
+            EquivResolution::Lapsed => Self::Lapsed,
+            EquivResolution::Confirmed => Self::Confirmed,
+            EquivResolution::Overturned => Self::Overturned,
+        }
+    }
+}
+
+/// One equivocation case (ADR-0025): the offence, every record that proves it,
+/// and its current round — what a juror or re-seat requester needs to sign a
+/// ballot or re-seat with the right `round`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EquivocationCaseView {
+    /// The case handle: the opening record's id, hex.
+    pub case_id: String,
+    /// The member accused of equivocating, `rrn1…`.
+    pub subject: String,
+    /// What proved the equivocation.
+    pub basis: EquivocationBasisView,
+    /// The certificate concerned, hex, for a certificate basis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_id: Option<String>,
+    /// The forked chain position, for an outbox-fork case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<u64>,
+    /// Every equivocation record id attached to the case, hex. A ballot or
+    /// re-seat may name any of them.
+    pub attached: Vec<String>,
+    /// The current round.
+    pub round: u64,
+    /// Unix seconds the current round opened (its admission anchor).
+    pub round_opened_at: i64,
+    /// Unix seconds the current round's window closes.
+    pub round_closes_at: i64,
+    /// The current round's seated jury. A seat's verdict is `overturn`,
+    /// `confirm`, or `awaiting`.
+    pub panel: Vec<PanelSeatView>,
+    /// How many members were eligible for the current round's draw.
+    pub eligible_pool_size: u32,
+    /// Where the case stands now.
+    pub resolution: EquivocationResolutionView,
+    /// The round a re-seat must name: `round + 1` while the case is lapsed,
+    /// otherwise `None`.
+    pub next_reseat_round: Option<u64>,
+}
+
+/// Every equivocation case on the log, terminal ones included, in the order
+/// [`equivocation_cases`] derives them.
+pub fn equivocation_cases_view(
+    db: &Database,
+    founders: &[Address],
+    params: &DisputeParams,
+    anchor: &[u8],
+    now: i64,
+    station: &PublicKey,
+) -> rrn_dispute::Result<Vec<EquivocationCaseView>> {
+    Ok(
+        equivocation_case_statuses(db, founders, params, anchor, now, station)?
+            .into_iter()
+            .map(|(case, status)| equivocation_case_view(&case, status))
+            .collect(),
+    )
+}
+
+/// The case that equivocation record `id` is attached to, or `None` if no case
+/// carries it.
+pub fn equivocation_case_view_for_record(
+    db: &Database,
+    founders: &[Address],
+    id: &EquivocationId,
+    params: &DisputeParams,
+    anchor: &[u8],
+    now: i64,
+    station: &PublicKey,
+) -> rrn_dispute::Result<Option<EquivocationCaseView>> {
+    case_for_record(db, id, station)?
+        .map(|case| {
+            let status =
+                equivocation_case_status(db, founders, &case, params, anchor, now, station)?;
+            Ok(equivocation_case_view(&case, status))
+        })
+        .transpose()
+}
+
+fn equivocation_case_view(case: &EquivCase, status: EquivCaseStatus) -> EquivocationCaseView {
+    EquivocationCaseView {
+        case_id: case.case_id.0.to_string(),
+        subject: case.subject.to_string(),
+        basis: case.basis.into(),
+        cert_id: case.cert_id.map(|c| c.0.to_string()),
+        position: case.position,
+        attached: case.attached.iter().map(|id| id.0.to_string()).collect(),
+        round: status.round,
+        round_opened_at: status.round_opened_at,
+        round_closes_at: status.round_closes_at,
+        panel: status.panel.seats.iter().map(equivocation_seat).collect(),
+        eligible_pool_size: status.eligible_pool_size as u32,
+        resolution: status.resolution.into(),
+        next_reseat_round: (status.resolution == EquivResolution::Lapsed)
+            .then_some(status.round + 1),
+    }
+}
+
+fn equivocation_seat(s: &SeatedJuror) -> PanelSeatView {
+    PanelSeatView {
+        juror: s.juror.to_string(),
+        seated_at: s.seated_at,
+        verdict: match s.verdict {
+            Some(true) => "overturn",
+            Some(false) => "confirm",
+            None => "awaiting",
+        }
+        .to_string(),
     }
 }

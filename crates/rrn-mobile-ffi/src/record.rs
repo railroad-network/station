@@ -12,12 +12,23 @@
 //! No verification logic of its own: a transaction proposal opens through
 //! `rrn_ledger::transaction::open_signed_proposal`, the helper `rrn wallet
 //! confirm` uses; a governance proposal through the same four checks over
-//! `rrn-governance`'s record type.
+//! `rrn-governance`'s record type. An equivocation record's author is the
+//! station, so its signer must be the community station key the caller pins,
+//! and its evidence must prove the conflict as a replica checks it — except a
+//! cert overspend's cap, which lives in the certificate the phone is not given.
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{PublicKey, Signature};
+use rrn_crypto::serialize::{decode_kinded, from_canonical_bytes, from_canonical_bytes_if_kind};
 use rrn_governance::proposal::{Proposal, ProposalKind};
-use rrn_ledger::transaction::{self, OpenProposalError, TransactionId, PROPOSAL_KIND};
+use rrn_identity::address::Address;
+use rrn_ledger::escrow::{
+    CertificateReturn, EquivocationBasis, EquivocationRecord, EvidenceItem, EQUIVOCATION_KIND,
+};
+use rrn_ledger::transaction::{
+    self, OpenProposalError, TransactionId, TransactionProposal, PROPOSAL_KIND,
+};
+use rrn_protocol::outbox::OutboxEntry;
 
 /// The governance proposal kind the station's `signed_record` read serves.
 const GOV_PROPOSAL_KIND: &str = "rrn.gov.proposal";
@@ -26,7 +37,7 @@ const GOV_PROPOSAL_KIND: &str = "rrn.gov.proposal";
 /// FFI error enums; variants follow the order the checks run.
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
-    /// `kind` is not one of the two kinds the station serves.
+    /// `kind` is not one of the kinds the station serves.
     #[error("unknown record kind")]
     UnknownKind,
     /// The body does not hash to the expected id (or the id is not 32 bytes).
@@ -45,6 +56,13 @@ pub enum RecordError {
     /// A governance proposal not signed by its author.
     #[error("the proposal is not signed by its author")]
     SignerNotAuthor,
+    /// An equivocation record not signed by the community station key.
+    #[error("the record is not signed by the station")]
+    SignerNotStation,
+    /// An equivocation record whose evidence does not prove the conflict its
+    /// basis claims, or carries an item not validly signed by the subject.
+    #[error("the record's evidence does not prove the equivocation")]
+    BadEvidence,
 }
 
 impl From<OpenProposalError> for RecordError {
@@ -110,22 +128,69 @@ pub enum VerifiedRecord {
         /// The author's clock at creation — testimony (ADR-0022).
         created_at: i64,
     },
+    /// A station-signed record that `subject` equivocated
+    /// (`rrn.credit.equivocation`, ADR-0021 §5): the case a juror rules on and
+    /// a re-seat names (ADR-0025).
+    EquivocationRecord {
+        /// The record id (the hash of the body).
+        id: String,
+        /// The member accused of equivocating.
+        subject: String,
+        /// `cert_overspend`, `cert_return` or `outbox_fork`.
+        basis: String,
+        /// The certificate concerned, as hex, for a certificate basis.
+        cert_id: Option<String>,
+        /// The forked chain position, for `outbox_fork`.
+        position: Option<u64>,
+        /// The station's admission clock when it recorded the equivocation.
+        recorded_at: i64,
+        /// The subject-signed records that prove it, in record order.
+        evidence: Vec<EquivocationEvidence>,
+    },
+}
+
+/// One subject-signed record embedded in an equivocation record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EquivocationEvidence {
+    /// Who signed it — always the subject, or the record is refused.
+    pub signer: String,
+    /// The embedded record's kind, e.g. `rrn.tx.proposal` or, for an
+    /// `outbox_fork`, `rrn.dtn.outbox`.
+    pub kind: String,
+    /// A spend's amount, or the amount a certificate return declares spent —
+    /// read from the carried record when this is an outbox entry.
+    pub amount_centi: Option<i64>,
+    /// A spend's receiver — read from the carried record when this is an
+    /// outbox entry.
+    pub receiver: Option<String>,
+    /// The kind of the record an outbox entry carries; `None` for any other
+    /// evidence.
+    pub record_kind: Option<String>,
+    /// Who signed the record an outbox entry carries (its signature is
+    /// checked); `None` for any other evidence.
+    pub record_signer: Option<String>,
 }
 
 /// Opens a record served by the station's `signed_record` read, verifying it
 /// against `expected_id` — the id the caller is about to sign over. Checks, in
 /// order: the kind is served; the body hashes to `expected_id`; the body is a
 /// canonical record of that kind; the signature verifies over the body; the
-/// signer is the record's sender (a transaction proposal) or author (a
-/// governance proposal).
+/// signer is the record's sender (a transaction proposal), author (a
+/// governance proposal), or `station_key` (an equivocation record, whose
+/// evidence must then prove the conflict its basis claims). `station_key` is
+/// the community station key and is read only for an equivocation record.
+///
+/// An opened `cert_overspend` record does not prove the certificate's cap was
+/// crossed: the cap is not in the record, so only the certificate shows it.
 pub fn signed_record_open(
     kind: String,
     body: Vec<u8>,
     signer: Vec<u8>,
     signature: Vec<u8>,
     expected_id: Vec<u8>,
+    station_key: Vec<u8>,
 ) -> Result<VerifiedRecord, RecordError> {
-    if kind != PROPOSAL_KIND && kind != GOV_PROPOSAL_KIND {
+    if kind != PROPOSAL_KIND && kind != GOV_PROPOSAL_KIND && kind != EQUIVOCATION_KIND {
         return Err(RecordError::UnknownKind);
     }
     let expected: [u8; 32] = expected_id
@@ -178,6 +243,10 @@ pub fn signed_record_open(
         });
     }
 
+    if kind == EQUIVOCATION_KIND {
+        return open_equivocation(&body, expected, signer, signature, &station_key);
+    }
+
     let proposal: Proposal =
         match rrn_crypto::serialize::from_canonical_bytes_if_kind(&body, GOV_PROPOSAL_KIND) {
             Ok(Some(p)) => p,
@@ -215,6 +284,98 @@ pub fn signed_record_open(
     })
 }
 
+fn open_equivocation(
+    body: &[u8],
+    expected: Hash,
+    signer: Option<PublicKey>,
+    signature: Option<Signature>,
+    station_key: &[u8],
+) -> Result<VerifiedRecord, RecordError> {
+    let record: EquivocationRecord = match from_canonical_bytes_if_kind(body, EQUIVOCATION_KIND) {
+        Ok(Some(r)) => r,
+        _ => return Err(RecordError::Malformed),
+    };
+    if record.equivocation_id.0 != expected {
+        return Err(RecordError::Malformed);
+    }
+    let (Some(signer), Some(signature)) = (signer, signature) else {
+        return Err(RecordError::BadSignature);
+    };
+    if signer.verify(body, &signature).is_err() {
+        return Err(RecordError::BadSignature);
+    }
+    if signer.to_bytes().as_slice() != station_key {
+        return Err(RecordError::SignerNotStation);
+    }
+    // The same check a replica runs before the record counts. A cert
+    // overspend's cap lives in the certificate, which the phone is not given:
+    // a zero cap leaves the sum check vacuous (every spend must be positive)
+    // and checks everything else.
+    if !record.verify_evidence(Some(0)) {
+        return Err(RecordError::BadEvidence);
+    }
+    let evidence = record
+        .evidence
+        .iter()
+        .map(|item| verified_evidence(item, &record.member))
+        .collect::<Result<_, _>>()?;
+    Ok(VerifiedRecord::EquivocationRecord {
+        id: hex::encode(record.equivocation_id.0.to_bytes()),
+        subject: record.member.to_string(),
+        basis: match record.basis {
+            EquivocationBasis::CertOverspend => "cert_overspend",
+            EquivocationBasis::CertReturn => "cert_return",
+            EquivocationBasis::OutboxFork => "outbox_fork",
+        }
+        .to_string(),
+        cert_id: record.cert_id.map(|c| hex::encode(c.0.to_bytes())),
+        position: record.fork_position(),
+        recorded_at: record.recorded_at,
+        evidence,
+    })
+}
+
+fn verified_evidence(
+    item: &EvidenceItem,
+    subject: &Address,
+) -> Result<EquivocationEvidence, RecordError> {
+    if &item.signer != subject.public_key() || !item.signature_verifies() {
+        return Err(RecordError::BadEvidence);
+    }
+    let kind = decode_kinded(&item.bytes)
+        .ok()
+        .and_then(|k| k.kind)
+        .ok_or(RecordError::BadEvidence)?;
+    let carried = from_canonical_bytes::<OutboxEntry>(&item.bytes).ok();
+    if let Some(entry) = &carried {
+        entry
+            .verify_embedded()
+            .map_err(|_| RecordError::BadEvidence)?;
+    }
+    let (amount_centi, receiver) = amount_and_receiver(
+        carried
+            .as_ref()
+            .map_or(item.bytes.as_slice(), |e| e.record_bytes.as_slice()),
+    );
+    Ok(EquivocationEvidence {
+        signer: subject.to_string(),
+        kind,
+        amount_centi,
+        receiver,
+        record_kind: carried.as_ref().and_then(OutboxEntry::record_kind),
+        record_signer: carried.map(|e| Address::from_public_key(e.record_signer).to_string()),
+    })
+}
+
+/// A spend's amount and receiver, or the amount a certificate return declares
+/// spent.
+fn amount_and_receiver(bytes: &[u8]) -> (Option<i64>, Option<String>) {
+    if let Ok(p) = from_canonical_bytes::<TransactionProposal>(bytes) {
+        return (Some(p.amount_centi), Some(p.receiver.to_string()));
+    }
+    from_canonical_bytes::<CertificateReturn>(bytes).map_or((None, None), |r| (r.spent_centi, None))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,7 +383,7 @@ mod tests {
     use rrn_crypto::serialize::to_canonical_bytes;
     use rrn_crypto::signed::SignedPayload;
     use rrn_identity::address::Address;
-    use rrn_ledger::transaction::TransactionProposal;
+    use rrn_ledger::escrow::CertId;
 
     /// Parts as the `signed_record` read serves them: (body, signer, sig, id).
     type Served = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
@@ -264,7 +425,199 @@ mod tests {
     }
 
     fn open(kind: &str, s: Served) -> Result<VerifiedRecord, RecordError> {
-        signed_record_open(kind.into(), s.0, s.1, s.2, s.3)
+        signed_record_open(kind.into(), s.0, s.1, s.2, s.3, vec![])
+    }
+
+    fn spend(sender: &Keypair, receiver: &Address, amount: i64, cert: CertId) -> EvidenceItem {
+        let p = TransactionProposal::new(
+            Address::from_public_key(sender.public_key()),
+            *receiver,
+            amount,
+            None,
+            1,
+            1_000,
+            2_000,
+        )
+        .with_certificate(cert);
+        EvidenceItem::from_signed(&SignedPayload::sign(p, sender))
+    }
+
+    fn equivocation(
+        basis: EquivocationBasis,
+        evidence: Vec<EvidenceItem>,
+        member: &Keypair,
+        cert: CertId,
+        station: &Keypair,
+    ) -> (Served, Vec<u8>) {
+        let record = EquivocationRecord::new(
+            Address::from_public_key(member.public_key()),
+            basis,
+            Some(cert),
+            evidence,
+            3_000,
+        );
+        (
+            served(SignedPayload::sign(record, station)),
+            station.public_key().to_bytes().to_vec(),
+        )
+    }
+
+    fn open_equivocation_parts(
+        s: Served,
+        station_key: Vec<u8>,
+    ) -> Result<VerifiedRecord, RecordError> {
+        signed_record_open(EQUIVOCATION_KIND.into(), s.0, s.1, s.2, s.3, station_key)
+    }
+
+    #[test]
+    fn an_equivocation_record_round_trips() {
+        let (alice, station) = (Keypair::generate(), Keypair::generate());
+        let bob = Address::from_public_key(Keypair::generate().public_key());
+        let cert = CertId(Hash::of(b"certificate"));
+        let evidence = vec![
+            spend(&alice, &bob, 300, cert),
+            spend(&alice, &bob, 201, cert),
+        ];
+        let (s, key) = equivocation(
+            EquivocationBasis::CertOverspend,
+            evidence,
+            &alice,
+            cert,
+            &station,
+        );
+        let id_hex = hex::encode(&s.3);
+        match open_equivocation_parts(s, key).unwrap() {
+            VerifiedRecord::EquivocationRecord {
+                id,
+                subject,
+                basis,
+                cert_id,
+                position,
+                recorded_at,
+                evidence,
+            } => {
+                let alice = Address::from_public_key(alice.public_key()).to_string();
+                assert_eq!(id, id_hex);
+                assert_eq!(subject, alice);
+                assert_eq!(basis, "cert_overspend");
+                assert_eq!(cert_id, Some(hex::encode(cert.0.to_bytes())));
+                assert_eq!((position, recorded_at), (None, 3_000));
+                let amounts: Vec<_> = evidence.iter().map(|e| e.amount_centi).collect();
+                assert_eq!(amounts, [Some(300), Some(201)]);
+                assert!(evidence.iter().all(|e| e.signer == alice
+                    && e.kind == PROPOSAL_KIND
+                    && e.receiver == Some(bob.to_string())));
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_cert_return_record_opens_with_the_return_as_evidence() {
+        let (alice, station) = (Keypair::generate(), Keypair::generate());
+        let bob = Address::from_public_key(Keypair::generate().public_key());
+        let cert = CertId(Hash::of(b"certificate"));
+        let ret = CertificateReturn {
+            member: Address::from_public_key(alice.public_key()),
+            cert_id: cert,
+            returned_at: 1_500,
+            spent_centi: Some(200),
+        };
+        let evidence = vec![
+            spend(&alice, &bob, 200, cert),
+            EvidenceItem::from_signed(&SignedPayload::sign(ret, &alice)),
+            spend(&alice, &bob, 100, cert),
+        ];
+        let (s, key) = equivocation(
+            EquivocationBasis::CertReturn,
+            evidence,
+            &alice,
+            cert,
+            &station,
+        );
+        match open_equivocation_parts(s, key).unwrap() {
+            VerifiedRecord::EquivocationRecord {
+                basis, evidence, ..
+            } => {
+                assert_eq!(basis, "cert_return");
+                let returned = &evidence[1];
+                assert_eq!(returned.kind, "rrn.credit.cert_return");
+                assert_eq!(
+                    (returned.amount_centi, &returned.receiver),
+                    (Some(200), &None)
+                );
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_equivocation_record_not_signed_by_the_station_is_refused() {
+        let alice = Keypair::generate();
+        let bob = Address::from_public_key(Keypair::generate().public_key());
+        let cert = CertId(Hash::of(b"certificate"));
+        let evidence = vec![
+            spend(&alice, &bob, 300, cert),
+            spend(&alice, &bob, 201, cert),
+        ];
+        let (s, _) = equivocation(
+            EquivocationBasis::CertOverspend,
+            evidence,
+            &alice,
+            cert,
+            &Keypair::generate(),
+        );
+        let community_station = Keypair::generate().public_key().to_bytes().to_vec();
+        assert!(matches!(
+            open_equivocation_parts(s, community_station),
+            Err(RecordError::SignerNotStation)
+        ));
+    }
+
+    #[test]
+    fn an_equivocation_record_with_tampered_evidence_is_refused() {
+        let (alice, station) = (Keypair::generate(), Keypair::generate());
+        let bob = Address::from_public_key(Keypair::generate().public_key());
+        let cert = CertId(Hash::of(b"certificate"));
+        let mut tampered = spend(&alice, &bob, 201, cert);
+        tampered.bytes = to_canonical_bytes(
+            TransactionProposal::new(
+                Address::from_public_key(alice.public_key()),
+                bob,
+                9_999,
+                None,
+                1,
+                1_000,
+                2_000,
+            )
+            .with_certificate(cert),
+        );
+        let evidence = vec![spend(&alice, &bob, 300, cert), tampered];
+        let (s, key) = equivocation(
+            EquivocationBasis::CertOverspend,
+            evidence,
+            &alice,
+            cert,
+            &station,
+        );
+        assert!(matches!(
+            open_equivocation_parts(s, key),
+            Err(RecordError::BadEvidence)
+        ));
+
+        let impostor = spend(&Keypair::generate(), &bob, 201, cert);
+        let evidence = vec![spend(&alice, &bob, 300, cert), impostor];
+        let (s, key) = equivocation(
+            EquivocationBasis::CertOverspend,
+            evidence,
+            &alice,
+            cert,
+            &station,
+        );
+        assert!(matches!(
+            open_equivocation_parts(s, key),
+            Err(RecordError::BadEvidence)
+        ));
     }
 
     #[test]
@@ -394,6 +747,217 @@ mod tests {
         assert!(matches!(
             open("rrn.gov.proposal", s),
             Err(RecordError::SignerNotAuthor)
+        ));
+    }
+
+    /// Signs a record over `evidence` with a fresh station key and opens it
+    /// pinned to that key.
+    fn open_record(
+        member: &Keypair,
+        basis: EquivocationBasis,
+        cert: Option<CertId>,
+        evidence: Vec<EvidenceItem>,
+    ) -> Result<VerifiedRecord, RecordError> {
+        let station = Keypair::generate();
+        let record = EquivocationRecord::new(
+            Address::from_public_key(member.public_key()),
+            basis,
+            cert,
+            evidence,
+            3_000,
+        );
+        open_equivocation_parts(
+            served(SignedPayload::sign(record, &station)),
+            station.public_key().to_bytes().to_vec(),
+        )
+    }
+
+    fn cert_return(member: &Keypair, cert: CertId, spent_centi: i64) -> EvidenceItem {
+        let r = CertificateReturn {
+            member: Address::from_public_key(member.public_key()),
+            cert_id: cert,
+            returned_at: 1_500,
+            spent_centi: Some(spent_centi),
+        };
+        EvidenceItem::from_signed(&SignedPayload::sign(r, member))
+    }
+
+    /// An outbox entry at `position` carrying `record`, signed by `member`.
+    fn entry<T: Clone + Into<dcbor::CBOR>>(
+        member: &Keypair,
+        position: u64,
+        record: &SignedPayload<T>,
+    ) -> EvidenceItem {
+        let author = Address::from_public_key(member.public_key());
+        let e = OutboxEntry::wrapping(author, position, Hash::from_bytes([0u8; 32]), record, 1_000);
+        EvidenceItem::from_signed(&SignedPayload::sign(e, member))
+    }
+
+    fn proposal(
+        sender: &Keypair,
+        receiver: &Address,
+        amount: i64,
+    ) -> SignedPayload<TransactionProposal> {
+        let p = TransactionProposal::new(
+            Address::from_public_key(sender.public_key()),
+            *receiver,
+            amount,
+            None,
+            1,
+            1_000,
+            2_000,
+        );
+        SignedPayload::sign(p, sender)
+    }
+
+    #[test]
+    fn an_equivocation_record_whose_evidence_proves_no_conflict_is_refused() {
+        let alice = Keypair::generate();
+        let bob = Address::from_public_key(Keypair::generate().public_key());
+        let (x, y) = (CertId(Hash::of(b"cert-x")), CertId(Hash::of(b"cert-y")));
+        let once = spend(&alice, &bob, 300, x);
+        let one_entry = entry(&alice, 4, &proposal(&alice, &bob, 10));
+        use EquivocationBasis::{CertOverspend, CertReturn, OutboxFork};
+        let cases: Vec<(&str, EquivocationBasis, Option<CertId>, Vec<EvidenceItem>)> = vec![
+            (
+                "overspend whose spends draw on another certificate",
+                CertOverspend,
+                Some(x),
+                vec![spend(&alice, &bob, 300, y), spend(&alice, &bob, 201, y)],
+            ),
+            (
+                "overspend listing one spend twice",
+                CertOverspend,
+                Some(x),
+                vec![once.clone(), once],
+            ),
+            ("overspend with no evidence", CertOverspend, Some(x), vec![]),
+            ("return with no evidence", CertReturn, Some(x), vec![]),
+            ("fork with no evidence", OutboxFork, None, vec![]),
+            (
+                "return with no return",
+                CertReturn,
+                Some(x),
+                vec![spend(&alice, &bob, 200, x), spend(&alice, &bob, 100, x)],
+            ),
+            (
+                "return for another certificate",
+                CertReturn,
+                Some(x),
+                vec![spend(&alice, &bob, 200, x), cert_return(&alice, y, 0)],
+            ),
+            (
+                "honest return: spends within the declaration",
+                CertReturn,
+                Some(x),
+                vec![spend(&alice, &bob, 200, x), cert_return(&alice, x, 200)],
+            ),
+            (
+                "fork from two plain spends",
+                OutboxFork,
+                None,
+                vec![spend(&alice, &bob, 10, x), spend(&alice, &bob, 20, x)],
+            ),
+            (
+                "fork from one entry listed twice",
+                OutboxFork,
+                None,
+                vec![one_entry.clone(), one_entry],
+            ),
+        ];
+        let opened: Vec<_> = cases
+            .into_iter()
+            .filter(|(_, basis, cert, evidence)| {
+                !matches!(
+                    open_record(&alice, *basis, *cert, evidence.clone()),
+                    Err(RecordError::BadEvidence)
+                )
+            })
+            .map(|(label, ..)| label)
+            .collect();
+        assert!(opened.is_empty(), "opened: {opened:?}");
+    }
+
+    /// The residual the threat model records: the cap a cert overspend
+    /// crossed is in the certificate, not the record, so two spends within it
+    /// open. Only the certificate shows whether the cap was crossed.
+    #[test]
+    fn an_overspend_record_within_the_cap_opens_because_the_cap_is_not_in_it() {
+        let alice = Keypair::generate();
+        let bob = Address::from_public_key(Keypair::generate().public_key());
+        let x = CertId(Hash::of(b"cert-x"));
+        let evidence = vec![spend(&alice, &bob, 100, x), spend(&alice, &bob, 150, x)];
+        assert!(open_record(&alice, EquivocationBasis::CertOverspend, Some(x), evidence).is_ok());
+    }
+
+    #[test]
+    fn an_outbox_fork_names_the_records_its_entries_carry() {
+        let (alice, carol) = (Keypair::generate(), Keypair::generate());
+        let bob = Address::from_public_key(Keypair::generate().public_key());
+        let x = CertId(Hash::of(b"cert-x"));
+        let returned = CertificateReturn {
+            member: Address::from_public_key(alice.public_key()),
+            cert_id: x,
+            returned_at: 1_500,
+            spent_centi: Some(40),
+        };
+        // Alice's entry at position 4 carries a spend Carol signed; her other
+        // entry at 4 carries her own certificate return.
+        let evidence = vec![
+            entry(&alice, 4, &proposal(&carol, &bob, 10)),
+            entry(&alice, 4, &SignedPayload::sign(returned, &alice)),
+        ];
+        let opened = open_record(&alice, EquivocationBasis::OutboxFork, None, evidence);
+        let Ok(VerifiedRecord::EquivocationRecord {
+            basis,
+            position,
+            evidence,
+            ..
+        }) = opened
+        else {
+            panic!("did not open: {opened:?}");
+        };
+        let (alice, carol) = (
+            Address::from_public_key(alice.public_key()).to_string(),
+            Address::from_public_key(carol.public_key()).to_string(),
+        );
+        assert_eq!((basis.as_str(), position), ("outbox_fork", Some(4)));
+        assert_eq!(
+            evidence,
+            [
+                EquivocationEvidence {
+                    signer: alice.clone(),
+                    kind: "rrn.dtn.outbox".into(),
+                    amount_centi: Some(10),
+                    receiver: Some(bob.to_string()),
+                    record_kind: Some(PROPOSAL_KIND.into()),
+                    record_signer: Some(carol),
+                },
+                EquivocationEvidence {
+                    signer: alice.clone(),
+                    kind: "rrn.dtn.outbox".into(),
+                    amount_centi: Some(40),
+                    receiver: None,
+                    record_kind: Some("rrn.credit.cert_return".into()),
+                    record_signer: Some(alice),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_outbox_fork_whose_carried_record_is_not_signed_by_its_signer_is_refused() {
+        let alice = Keypair::generate();
+        let bob = Address::from_public_key(Keypair::generate().public_key());
+        let mut forged = proposal(&alice, &bob, 10);
+        forged.signer = Keypair::generate().public_key();
+        let evidence = vec![
+            entry(&alice, 4, &forged),
+            entry(&alice, 4, &proposal(&alice, &bob, 20)),
+        ];
+        assert!(matches!(
+            open_record(&alice, EquivocationBasis::OutboxFork, None, evidence),
+            Err(RecordError::BadEvidence)
         ));
     }
 }
