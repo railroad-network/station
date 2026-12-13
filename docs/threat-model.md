@@ -1418,6 +1418,25 @@ The record kinds are `rrn.credit.equivocation` and
   (`CertBackedSpendLimit`), so every overspend or declaration breach stays
   provable in ≤ 17 items (the spends, the refused spend and, for `cert-return`,
   the return).
+- *Threat: a remembered verdict answering for a different record.* Replay
+  re-verifies the same records many times, so `verify_evidence` remembers its
+  verdicts for the life of the process. If the memo's key left out an input the
+  check reads, a forged record that matched a genuine one on the key would
+  inherit the genuine record's pass.
+- *Mitigation:* the key is the cap plus a Blake3 digest of every field the check
+  reads: `member`, `basis`, `cert_id` with a presence tag, the item count, and
+  each item's signer, signature, byte length, and bytes. It leaves out only
+  `equivocation_id` and `recorded_at`, which the check never reads. The verdict
+  is a pure function of the key, so a remembered verdict is the one a fresh
+  check would return. This safety rests on the key covering every input, and
+  tests pin it: every single-field edit of a verified record gets the fresh
+  verdict, evidence split into items at different points gets a different
+  digest, and removing any part of the key fails the suite except the item
+  count, which is redundant because each item's fixed-width signer and signature
+  and its byte length already delimit it. The memo holds at most 4,096 verdicts
+  (a full memo replaces the entry at a slot the new key's digest picks), lives
+  only in memory, and is never persisted. The DoS bounds are checked before
+  hashing, so an over-cap record is refused without being hashed.
 - *Threat: duplicate records amplifying one offence.* Repeated overspend attempts,
   or repeated presentations of a fork, appending a record each time.
 - *Mitigation:* one record per `(member, basis, certificate)` and per `(member,

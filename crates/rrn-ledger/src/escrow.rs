@@ -588,9 +588,43 @@ pub const MAX_CERT_BACKED_SPENDS: usize = MAX_EVIDENCE_ITEMS - 2;
 /// Maximum embedded bytes in one evidence item — a front-door DoS bound.
 pub const MAX_EVIDENCE_ITEM_BYTES: usize = 64 * 1024;
 
+/// How many [`EquivocationRecord::verify_evidence`] verdicts the process
+/// remembers at once.
 const EVIDENCE_MEMO_CAPACITY: usize = 1 << 12;
 
-type EvidenceMemo = HashMap<(Hash, Option<i64>), bool>;
+/// An evidence digest and the cap it was verified against.
+type EvidenceKey = (Hash, Option<i64>);
+
+/// Remembered verdicts, never more than [`EVIDENCE_MEMO_CAPACITY`]. Once full, a
+/// new verdict takes the slot its digest picks, so a working set past the
+/// capacity keeps a share of its hits instead of losing them all at once.
+#[derive(Default)]
+struct EvidenceMemo {
+    verdicts: HashMap<EvidenceKey, bool>,
+    slots: Vec<EvidenceKey>,
+}
+
+impl EvidenceMemo {
+    fn get(&self, key: &EvidenceKey) -> Option<bool> {
+        self.verdicts.get(key).copied()
+    }
+
+    fn insert(&mut self, key: EvidenceKey, verified: bool) {
+        if self.verdicts.contains_key(&key) {
+            return;
+        }
+        if self.slots.len() < EVIDENCE_MEMO_CAPACITY {
+            self.slots.push(key);
+        } else {
+            let [a, b, c, d, e, f, g, h, ..] = key.0.to_bytes();
+            let digest_low = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+            let slot = (digest_low % EVIDENCE_MEMO_CAPACITY as u64) as usize;
+            let evicted = std::mem::replace(&mut self.slots[slot], key);
+            self.verdicts.remove(&evicted);
+        }
+        self.verdicts.insert(key, verified);
+    }
+}
 
 static EVIDENCE_MEMO: LazyLock<Mutex<EvidenceMemo>> = LazyLock::new(Mutex::default);
 
@@ -827,16 +861,12 @@ impl EquivocationRecord {
             return false;
         }
         let key = (self.evidence_digest(), cap_centi);
-        let remembered = evidence_memo().get(&key).copied();
+        let remembered = evidence_memo().get(&key);
         if let Some(verified) = remembered {
             return verified;
         }
         let verified = self.evidence_proves(cap_centi);
-        let mut memo = evidence_memo();
-        if memo.len() >= EVIDENCE_MEMO_CAPACITY {
-            memo.clear();
-        }
-        memo.insert(key, verified);
+        evidence_memo().insert(key, verified);
         verified
     }
 
@@ -1823,6 +1853,35 @@ mod tests {
             1,
         );
         assert_ne!(none.evidence_digest(), some.evidence_digest());
+    }
+
+    #[test]
+    fn a_full_evidence_memo_keeps_answering_most_of_a_working_set_past_its_capacity() {
+        let key = |n: u64| (Hash::of(&n.to_le_bytes()), None);
+        // The share of reads a round-robin reader gets from the memo once it is
+        // warm, the way replay reads every record per case.
+        let hit_rate = |working_set: u64| {
+            let mut memo = EvidenceMemo::default();
+            let mut hits = 0;
+            for pass in 0..4 {
+                for n in 0..working_set {
+                    match memo.get(&key(n)) {
+                        Some(verified) => {
+                            assert_eq!(verified, n % 3 == 0, "key {n} got another key's verdict");
+                            hits += u64::from(pass == 3);
+                        }
+                        None => memo.insert(key(n), n % 3 == 0),
+                    }
+                    assert!(memo.verdicts.len() <= EVIDENCE_MEMO_CAPACITY);
+                }
+            }
+            hits as f64 / working_set as f64
+        };
+        let capacity = EVIDENCE_MEMO_CAPACITY as u64;
+        assert_eq!(hit_rate(capacity), 1.0);
+        assert!(hit_rate(capacity + 1) > 0.99);
+        assert!(hit_rate(capacity * 3 / 2) > 0.3);
+        assert!(hit_rate(capacity * 2) > 0.15);
     }
 
     #[test]
