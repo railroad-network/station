@@ -1556,11 +1556,11 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
   and the operator socket (`rrn dispute equivocation rule | reseat`); neither
   kind is routed over DTN. A ruling needs two of the three seated ballots, and
   the operator CLI casts only the station wallet's, when that wallet is seated.
-  The phone app has no ballot screen until the mobile follow-up ships, and the
-  member wallet (`rrn wallet`) has no ballot command. Until one of them does, a
-  case is overturned only if a second seated juror signs a ballot and submits it
-  over the sealed channel with a client of their own, so in practice cases
-  still lapse.
+  Member wallets sign and submit their own ballots and re-seats over the sealed
+  channel (`rrn wallet equivocation rule | reseat`). The phone app has no
+  ballot screen until the mobile follow-up ships, so a seated juror who holds
+  only a phone cannot rule, and a case still lapses when fewer than two seated
+  jurors can.
   The two channel writes bind the record's signer to the authenticated mobile
   before the gate runs, and the gates alone decide seating, round and
   eligibility; the operator writes take `round` from the case's derived state.
@@ -2016,9 +2016,9 @@ cursors); the wallet's trust anchor (the pinned station address).
   A fork recorded against an honest member is overturned by its equivocation
   jury (ADR-0025). The operator CLI casts the station wallet's ballot, one of
   the two a ruling needs, and only when that wallet is seated. Other seated
-  jurors vote over the sealed channel, which the phone app has no ballot screen
-  for yet and `rrn wallet` has no command for, so until the mobile follow-up
-  ships such a case in practice lapses with its penalty standing.
+  jurors vote over the sealed channel with `rrn wallet equivocation rule`. The
+  phone app has no ballot screen for it yet, so such a case lapses with its
+  penalty standing when fewer than two seated jurors can rule.
   *Residual:* after a `behind-station` re-anchor, a pending record below the
   anchor can still conflict with the other device's entry there. The wallet
   names it and the member can abandon it, but a pending proposal cannot be
@@ -5325,9 +5325,11 @@ entry citing its ADR or the section that owns it.
   sealed channel (`submit_equivocation_ballot`, `submit_equivocation_reseat`)
   and the operator socket (`rrn dispute equivocation rule | reseat`); neither
   kind is routed over DTN. The operator CLI casts only the station wallet's
-  ballot, one of the two a ruling needs. The phone app has no ballot screen
-  until the mobile follow-up ships and `rrn wallet` has no ballot command, so
-  in practice cases still lapse.
+  ballot, one of the two a ruling needs. Member wallets cast their own ballots
+  and re-seats (`rrn wallet equivocation rule | reseat`), so two member jurors
+  can decide a case. The phone app has no ballot screen until the mobile
+  follow-up ships, so a seated juror who holds only a phone cannot rule, and a
+  case still lapses when fewer than two seated jurors can.
 - **Equivocation cases cost a scoring replay each.** One member can open one
   case per forked outbox position. Each case's jury is drawn from a scoring
   replay of its own log prefix, so the case list read and the hourly sweep are
