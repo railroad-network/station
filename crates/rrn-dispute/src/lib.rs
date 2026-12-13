@@ -168,7 +168,9 @@ pub enum Error {
     BadVerdict,
     /// The juror is not seated on the panel as of the verdict's admission — never
     /// drawn, already replaced as a no-show, or past their response deadline — or
-    /// the verdict is dated into the future beyond the clock-skew tolerance.
+    /// the verdict is dated into the future beyond the clock-skew tolerance, or it
+    /// is admitted after its dispute's window closed or at or after its equivocation
+    /// round's window closed.
     #[error("juror does not hold a live seat on the panel")]
     NotSeated,
     /// The juror has already cast a verdict on this dispute; a verdict is final.

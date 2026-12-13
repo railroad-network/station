@@ -1035,14 +1035,21 @@ transition; the derivability of all state from the log.
   stranger's self-signed escalation still holds the slot there, and that
   copy's view refuses the real party's escalation (`AlreadyEscalated`).
   `decide` ignores a non-party initiator, so the jury path still runs.
-  The equivocation ballot carries the same future-dating bound. Regression coverage:
+  The equivocation ballot carries the same future-dating bound and the
+  round-window bound. Regression coverage:
   `jury.rs::a_late_juror_cannot_backdate_a_verdict_into_their_lapsed_seat`,
   `a_raw_appended_backdated_verdict_is_inert_on_replay`,
   `jurors_cannot_backdate_a_ruling_to_erase_the_appeal_window`,
   `a_late_voter_cannot_backdate_an_escalation_ballot`,
   `a_future_dated_verdict_is_refused_and_an_old_one_is_admitted`,
   `a_verdict_entry_before_the_dispute_does_not_count`, and
-  `equivocation.rs::a_future_dated_equivocation_ballot_is_refused`. Beyond the
+  `equivocation.rs::a_future_dated_equivocation_ballot_is_refused`,
+  `a_ballot_admitted_after_the_round_closed_is_refused`,
+  `a_late_ballot_already_on_the_log_is_inert_on_replay`,
+  `a_ballot_at_the_close_is_refused_and_one_a_second_before_counts`,
+  `the_round_close_is_judged_at_the_admission_instant`,
+  `a_raw_ballot_at_the_close_is_inert_and_one_a_second_before_counts`, and
+  `late_ballots_in_a_reseated_round_are_refused`. Beyond the
   *time* anchor, the *membership*
   computations are now **prefix-bounded at the anchoring admission seq**: the jury
   pool, its recusal (voucher) graph, and every draw weight are computed over the
@@ -1519,6 +1526,12 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
   full window and yields one seed the requester cannot choose, strictly weaker than
   the station's pre-existing coarse-timing influence ADR-0014 already accepts. A
   `Confirmed`/`Overturned` case is final and refuses further re-seats.
+- *Threat: a late juror rules a lapsed case.* A seat redrawn near the end of a
+  round stays live for a full juror response window, past the round's close.
+- *Mitigation:* a ballot counts only when it is admitted inside its juror's
+  response window and before its round's window closes. The gate refuses a later
+  ballot and replay ignores one already on the log, so a case that reads `Lapsed`
+  stays lapsed until a re-seat.
 - *Threat: an equivocator with little reputation to lose shrugs off the penalty and
   keeps issuing offline credit.* Zeroing two already-low dimensions barely bites a
   newcomer.
