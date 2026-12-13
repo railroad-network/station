@@ -425,6 +425,12 @@ struct Round {
     opened_at: i64,
 }
 
+impl Round {
+    fn closes_at(&self, params: &DisputeParams) -> i64 {
+        self.opened_at.saturating_add(params.window_seconds)
+    }
+}
+
 /// A record as the log admitted it: who signed it, and its admission position
 /// and time (ADR-0022).
 struct Admitted<T> {
@@ -526,8 +532,7 @@ fn rounds(
             continue;
         }
         // The previous round must have lapsed: its window closed with no majority.
-        let closed = cur.opened_at.saturating_add(params.window_seconds);
-        if admitted.created_at < closed {
+        if admitted.created_at < cur.closes_at(params) {
             continue;
         }
         let panel = seat(case, records, cur, cur_draw, params, admitted.created_at);
@@ -630,7 +635,7 @@ fn seat(
     params: &DisputeParams,
     now: i64,
 ) -> Panel {
-    let ballots = round_ballots(case, records, round.index);
+    let ballots = round_ballots(case, records, round, params);
     resolve_panel(&draw.sequence, &ballots, round.opened_at, params, now)
 }
 
@@ -651,16 +656,21 @@ fn decision(panel: &Panel, params: &DisputeParams) -> Option<VerdictDecision> {
 /// arithmetic, or a juror past their deadline could backdate a ballot inside their
 /// window and flip (or, via `rounds()`, retroactively invalidate) a round. Keeps
 /// the first ballot each juror was *admitted* with (a ballot is final), and only
-/// from a signer who is the juror they name.
+/// from a signer who is the juror they name. A ballot admitted at or after the
+/// round's close is skipped: it stays on the log and counts nowhere.
 fn round_ballots(
     case: &EquivCase,
     records: &CaseRecords,
-    round: u64,
+    round: &Round,
+    params: &DisputeParams,
 ) -> HashMap<Address, (bool, i64)> {
     let mut out: HashMap<Address, (bool, i64)> = HashMap::new();
     for admitted in &records.ballots {
         let ballot = &admitted.record;
-        if ballot.round != round || !case.attached.contains(&ballot.equivocation_id) {
+        if ballot.round != round.index || !case.attached.contains(&ballot.equivocation_id) {
+            continue;
+        }
+        if admitted.created_at >= round.closes_at(params) {
             continue;
         }
         // The signer must be the named juror (defends a hostile log copy).
@@ -761,7 +771,7 @@ fn status_of(
         .pop()
         .expect("round 0 is always present");
     let panel = seat(case, records, &cur, &draw, params, now);
-    let round_closes_at = cur.opened_at.saturating_add(params.window_seconds);
+    let round_closes_at = cur.closes_at(params);
     let resolution = match terminal_of(snapshot, case).or_else(|| decision(&panel, params)) {
         Some(VerdictDecision::Overturn) => EquivResolution::Overturned,
         Some(VerdictDecision::Confirm) => EquivResolution::Confirmed,
@@ -895,8 +905,11 @@ pub fn append_equivocation_ballot(
         .iter()
         .find(|(r, _)| r.index == round)
         .ok_or(Error::NotSeated)?;
+    if admitted_at >= round_anchor.closes_at(params) {
+        return Err(Error::NotSeated);
+    }
 
-    if round_ballots(&case, &records, round).contains_key(&juror) {
+    if round_ballots(&case, &records, round_anchor, params).contains_key(&juror) {
         return Err(Error::AlreadyVoted);
     }
 
