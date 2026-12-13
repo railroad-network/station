@@ -18,7 +18,8 @@ use rrn_identity::address::Address;
 use rrn_identity::vouch::Vouch;
 use rrn_ledger::state::{LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::TransactionId;
-use rrn_reputation::staking::{grace_electorate_asof, tier2_stake_centi_asof};
+use rrn_reputation::context::ScoringContext;
+use rrn_reputation::staking::composite_to_centi;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
@@ -267,38 +268,36 @@ pub fn eligible_pool_excluding(
     soft_excluded: &HashSet<Address>,
     station: &PublicKey,
 ) -> Result<Vec<(Address, u64)>> {
-    let electorate = grace_electorate_asof(db, founders, at_time, max_seq, station)?;
+    // One replay of the prefix answers the electorate and every weight.
+    let ctx = ScoringContext::new(db, station, max_seq)?;
+    let electorate = ctx.grace_electorate(founders, at_time);
 
-    let weigh = |db: &Database, addr: &Address| -> Result<(Address, u64)> {
-        // Established members hold composite ≥ the Member band, so their raw
-        // standing is positive; a founder seated during grace may have none, so the
-        // `max(1)` floor — defensive against a zero weight stalling the draw — is
-        // what keeps such a founder selectable. Bounded to the same prefix as the
-        // electorate so a back-dated settlement cannot shift a draw weight.
-        Ok((
-            *addr,
-            tier2_stake_centi_asof(db, addr, at_time, max_seq, station)?.max(1),
-        ))
+    // Established members hold composite ≥ the Member band, so their raw
+    // standing is positive; a founder seated during grace may have none, so the
+    // `max(1)` floor — defensive against a zero weight stalling the draw — is
+    // what keeps such a founder selectable. The weight is the Tier-2 stake
+    // (`tier2_stake_centi_asof`) over the same prefix as the electorate, so a
+    // back-dated settlement cannot shift a draw weight.
+    let weigh = |addr: &Address| {
+        let stake = composite_to_centi(ctx.score_raw(addr, at_time).composite());
+        (*addr, stake.max(1))
     };
 
-    let mut strict = Vec::new();
-    for addr in &electorate {
-        if !hard_excluded.contains(addr) && !soft_excluded.contains(addr) {
-            strict.push(weigh(db, addr)?);
-        }
-    }
+    let strict: Vec<_> = electorate
+        .iter()
+        .filter(|a| !hard_excluded.contains(a) && !soft_excluded.contains(a))
+        .map(weigh)
+        .collect();
     if strict.len() >= params.panel_size {
         return Ok(strict);
     }
 
     // Relax: drop the soft recusal, keep the hard recusal, and try again.
-    let mut relaxed = Vec::new();
-    for addr in &electorate {
-        if !hard_excluded.contains(addr) {
-            relaxed.push(weigh(db, addr)?);
-        }
-    }
-    Ok(relaxed)
+    Ok(electorate
+        .iter()
+        .filter(|a| !hard_excluded.contains(a))
+        .map(weigh)
+        .collect())
 }
 
 /// Orders the whole pool by a deterministic, standing-weighted draw: repeatedly

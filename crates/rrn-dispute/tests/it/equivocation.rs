@@ -19,9 +19,9 @@ use rrn_storage::log::AppendLog;
 use rrn_storage::migrations;
 
 use rrn_dispute::equivocation::{
-    append_equivocation_ballot, append_equivocation_reseat, equivocation_cases,
-    preview_equivocation, resolve_equivocation, EquivResolution, EquivocationBallot,
-    EquivocationReseat,
+    append_equivocation_ballot, append_equivocation_reseat, equivocation_case_status,
+    equivocation_case_statuses, equivocation_cases, preview_equivocation, resolve_equivocation,
+    EquivResolution, EquivocationBallot, EquivocationReseat,
 };
 use rrn_dispute::{DisputeParams, Error};
 use rrn_reputation::scoring::ReputationScorer;
@@ -882,4 +882,88 @@ fn a_future_dated_equivocation_ballot_is_refused() {
         T + 10,
     )
     .unwrap();
+}
+
+/// The list read derives every case in one pass; each entry must equal what the
+/// single-case read derives for it, in every state a case passes through.
+#[test]
+fn the_case_list_agrees_with_each_case_read() {
+    let fx = setup();
+    let station = fx.station.public_key();
+    let other = kp("equiv:subject:2");
+    earn_standing(&fx.db, &test_station(), &other, &kp("equiv:partner:2"), T);
+    let cert = append_certificate(&fx.db, &other, &fx.station, T + 10);
+    append_overspend(
+        &fx.db,
+        &other,
+        &fx.station,
+        &addr(&fx.payee),
+        cert,
+        &[(300, 1), (300, 2)],
+        T + 10,
+    );
+
+    let agree = |now: i64| {
+        let listed =
+            equivocation_case_statuses(&fx.db, &[], &params(), ANCHOR, now, &station).unwrap();
+        assert_eq!(listed.len(), 2);
+        for (case, status) in &listed {
+            let one = equivocation_case_status(&fx.db, &[], case, &params(), ANCHOR, now, &station)
+                .unwrap();
+            assert_eq!(format!("{status:?}"), format!("{one:?}"), "at {now}");
+        }
+        let (mine, theirs): (Vec<_>, Vec<_>) = listed
+            .into_iter()
+            .partition(|(case, _)| case.case_id == fx.id);
+        (mine[0].1.clone(), theirs.into_iter().next().unwrap())
+    };
+
+    // Both pending; then the second case's seated jury confirms it.
+    let (_, (second, status)) = agree(T + 500);
+    let jurors: Vec<&Keypair> = fx
+        .members
+        .iter()
+        .chain([&fx.subject])
+        .filter(|k| status.panel.seat_of(&addr(k)).is_some())
+        .collect();
+    for juror in jurors {
+        cast(
+            &fx.db,
+            second.case_id,
+            juror,
+            0,
+            VerdictDecision::Confirm,
+            T + 600,
+            T + 600,
+        )
+        .unwrap();
+    }
+    let (_, (_, ruled)) = agree(T + 700);
+    assert_eq!(ruled.resolution, EquivResolution::Confirmed);
+    resolve_equivocation(
+        &fx.db,
+        &[],
+        &fx.station,
+        &second,
+        &params(),
+        ANCHOR,
+        T + 700,
+    )
+    .unwrap();
+
+    // The first lapses, is re-seated into round 1, and lapses again.
+    assert_eq!(agree(T + 1000).0.resolution, EquivResolution::Lapsed);
+    let reseat = SignedPayload::sign(
+        EquivocationReseat {
+            equivocation_id: fx.id,
+            requester: addr(&fx.members[2]),
+            round: 1,
+            requested_at: T + 1000,
+        },
+        &fx.members[2],
+    );
+    append_equivocation_reseat(&fx.db, &[], &params(), ANCHOR, reseat, T + 1000, &station).unwrap();
+    let (mine, _) = agree(T + 1100);
+    assert_eq!((mine.round, mine.resolution), (1, EquivResolution::Pending));
+    assert_eq!(agree(T + 2000).0.resolution, EquivResolution::Lapsed);
 }
