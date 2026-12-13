@@ -376,7 +376,7 @@ pub struct EnrollmentEvent {
 /// [`Settler`](crate::settlement::Settler) both build a snapshot on demand
 /// rather than trusting a mutable cache. Phase 0 logs are small, so a full
 /// replay per operation is fine.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LedgerSnapshot {
     states: BTreeMap<TransactionId, TransactionState>,
     /// Highest proposal nonce seen per sender (keyed by raw 32-byte pubkey).
@@ -487,6 +487,30 @@ impl LedgerSnapshot {
             snapshot.apply(&entry, station)?;
         }
         Ok(snapshot)
+    }
+
+    /// [`derive_to`](Self::derive_to) at `max_seq` and [`derive`](Self::derive)
+    /// from one replay: the prefix is the whole-log fold as it stood after
+    /// `max_seq`. Fails if either derivation would.
+    pub fn derive_to_and_whole(
+        log: &AppendLog,
+        max_seq: u64,
+        station: &PublicKey,
+    ) -> Result<(Self, Self)> {
+        let mut snapshot = LedgerSnapshot {
+            station_address: Some(Address::from_public_key(*station)),
+            ..LedgerSnapshot::default()
+        };
+        let mut prefix = None;
+        for entry in log.iter_from(1) {
+            let entry = entry?;
+            if entry.seq > max_seq && prefix.is_none() {
+                prefix = Some(snapshot.clone());
+            }
+            snapshot.apply(&entry, station)?;
+        }
+        let prefix = prefix.unwrap_or_else(|| snapshot.clone());
+        Ok((prefix, snapshot))
     }
 
     /// Like [`derive_to`](Self::derive_to), but folds each entry through the

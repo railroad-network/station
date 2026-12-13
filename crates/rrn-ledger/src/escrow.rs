@@ -34,13 +34,15 @@
 //! independently.
 
 use dcbor::prelude::*;
-use rrn_crypto::hash::Hash;
+use rrn_crypto::hash::{Hash, Hasher};
 use rrn_crypto::keypair::{PublicKey, Signature};
 use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_protocol::outbox::{self, OutboxEntry, SignedOutboxEntry};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use crate::credit::CreditConfig;
 
@@ -586,6 +588,50 @@ pub const MAX_CERT_BACKED_SPENDS: usize = MAX_EVIDENCE_ITEMS - 2;
 /// Maximum embedded bytes in one evidence item — a front-door DoS bound.
 pub const MAX_EVIDENCE_ITEM_BYTES: usize = 64 * 1024;
 
+/// How many [`EquivocationRecord::verify_evidence`] verdicts the process
+/// remembers at once.
+const EVIDENCE_MEMO_CAPACITY: usize = 1 << 12;
+
+/// An evidence digest and the cap it was verified against.
+type EvidenceKey = (Hash, Option<i64>);
+
+/// Remembered verdicts, never more than [`EVIDENCE_MEMO_CAPACITY`]. Once full, a
+/// new verdict takes the slot its digest picks, so a working set past the
+/// capacity keeps a share of its hits instead of losing them all at once.
+#[derive(Default)]
+struct EvidenceMemo {
+    verdicts: HashMap<EvidenceKey, bool>,
+    slots: Vec<EvidenceKey>,
+}
+
+impl EvidenceMemo {
+    fn get(&self, key: &EvidenceKey) -> Option<bool> {
+        self.verdicts.get(key).copied()
+    }
+
+    fn insert(&mut self, key: EvidenceKey, verified: bool) {
+        if self.verdicts.contains_key(&key) {
+            return;
+        }
+        if self.slots.len() < EVIDENCE_MEMO_CAPACITY {
+            self.slots.push(key);
+        } else {
+            let [a, b, c, d, e, f, g, h, ..] = key.0.to_bytes();
+            let digest_low = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+            let slot = (digest_low % EVIDENCE_MEMO_CAPACITY as u64) as usize;
+            let evicted = std::mem::replace(&mut self.slots[slot], key);
+            self.verdicts.remove(&evicted);
+        }
+        self.verdicts.insert(key, verified);
+    }
+}
+
+static EVIDENCE_MEMO: LazyLock<Mutex<EvidenceMemo>> = LazyLock::new(Mutex::default);
+
+fn evidence_memo() -> MutexGuard<'static, EvidenceMemo> {
+    EVIDENCE_MEMO.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The content address of an [`EquivocationRecord`]: the Blake3 hash of its
 /// canonical bytes. Derived, like the other ids in this module.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -802,17 +848,72 @@ impl EquivocationRecord {
     /// The DoS bounds ([`MAX_EVIDENCE_ITEMS`], [`MAX_EVIDENCE_ITEM_BYTES`]) are
     /// re-enforced here too: a decoded record that exceeds them verifies as
     /// false, never panicking.
+    ///
+    /// Replay re-verifies the same records many times, so the process remembers
+    /// each verdict, keyed by the cap and a Blake3 digest of every field this
+    /// check reads (`member`, `basis`, `cert_id`, and each evidence item's
+    /// signer, signature, and bytes, length-framed). The verdict is a pure
+    /// function of that key, so a remembered answer is the answer a fresh check
+    /// would give. The memo holds at most 4,096 verdicts, lives only in memory,
+    /// and is never persisted or shared between processes.
     pub fn verify_evidence(&self, cap_centi: Option<i64>) -> bool {
-        if self.evidence.len() > MAX_EVIDENCE_ITEMS {
+        if !self.within_evidence_bounds() {
             return false;
         }
-        if self
-            .evidence
-            .iter()
-            .any(|e| e.bytes.len() > MAX_EVIDENCE_ITEM_BYTES)
+        let key = (self.evidence_digest(), cap_centi);
+        let remembered = evidence_memo().get(&key);
+        if let Some(verified) = remembered {
+            return verified;
+        }
+        let verified = self.evidence_proves(cap_centi);
+        evidence_memo().insert(key, verified);
+        verified
+    }
+
+    fn within_evidence_bounds(&self) -> bool {
+        self.evidence.len() <= MAX_EVIDENCE_ITEMS
+            && self
+                .evidence
+                .iter()
+                .all(|e| e.bytes.len() <= MAX_EVIDENCE_ITEM_BYTES)
+    }
+
+    fn evidence_digest(&self) -> Hash {
+        let EquivocationRecord {
+            equivocation_id: _,
+            member,
+            basis,
+            cert_id,
+            evidence,
+            recorded_at: _,
+        } = self;
+        let mut hasher = Hasher::new();
+        hasher
+            .update(&member.public_key().to_bytes())
+            .update(&[*basis as u8]);
+        match cert_id {
+            Some(cert_id) => hasher.update(&[1]).update(&cert_id.0.to_bytes()),
+            None => hasher.update(&[0]),
+        };
+        hasher.update(&(evidence.len() as u64).to_le_bytes());
+        for EvidenceItem {
+            signer,
+            signature,
+            bytes,
+        } in evidence
         {
-            return false;
+            hasher
+                .update(&signer.to_bytes())
+                .update(&signature.to_bytes())
+                .update(&(bytes.len() as u64).to_le_bytes())
+                .update(bytes);
         }
+        hasher.finalize()
+    }
+
+    /// The check [`verify_evidence`](Self::verify_evidence) remembers, for a
+    /// record already within the DoS bounds.
+    fn evidence_proves(&self, cap_centi: Option<i64>) -> bool {
         // Every embedded artifact must carry a signature that verifies over its
         // own bytes — the station cannot forge these.
         if !self.evidence.iter().all(EvidenceItem::signature_verifies) {
@@ -1342,6 +1443,24 @@ mod tests {
         SignedPayload::sign(entry, member_kp)
     }
 
+    impl EquivocationRecord {
+        fn verify_evidence_fresh(&self, cap_centi: Option<i64>) -> bool {
+            self.within_evidence_bounds() && self.evidence_proves(cap_centi)
+        }
+    }
+
+    fn fork_record(member_kp: &Keypair) -> EquivocationRecord {
+        let a = signed_entry(member_kp, 4, &plain_spend(member_kp, 100, 0));
+        let b = signed_entry(member_kp, 4, &plain_spend(member_kp, 200, 1));
+        EquivocationRecord::new(
+            Address::from_public_key(member_kp.public_key()),
+            EquivocationBasis::OutboxFork,
+            None,
+            vec![EvidenceItem::from_signed(&a), EvidenceItem::from_signed(&b)],
+            7_000,
+        )
+    }
+
     fn cert_overspend_record(member_kp: &Keypair) -> (EquivocationRecord, i64) {
         // cap 500; admitted 300 + refused 300 = 600 > cap → overspend.
         let cert = CertId(Hash::of(b"cert"));
@@ -1493,6 +1612,276 @@ mod tests {
         let last = record.evidence[0].bytes.len() - 1;
         record.evidence[0].bytes[last] ^= 0x01;
         assert!(!record.verify_evidence(Some(cap)));
+    }
+
+    #[test]
+    fn verify_evidence_answers_by_content_and_cap_on_every_call() {
+        let member_kp = Keypair::generate();
+        let (overspend, cap) = cert_overspend_record(&member_kp);
+        let mut tampered = overspend.clone();
+        let last = tampered.evidence[0].bytes.len() - 1;
+        tampered.evidence[0].bytes[last] ^= 0x01;
+        let mut relabelled = overspend.clone();
+        relabelled.basis = EquivocationBasis::CertReturn;
+        assert_eq!(tampered.equivocation_id, overspend.equivocation_id);
+        assert_eq!(relabelled.equivocation_id, overspend.equivocation_id);
+        let fork = fork_record(&member_kp);
+        let cases = [
+            (&overspend, Some(cap), true),
+            (&overspend, Some(i64::MAX), false),
+            (&overspend, None, false),
+            (&tampered, Some(cap), false),
+            (&relabelled, Some(cap), false),
+            (&fork, None, true),
+            (&fork, Some(cap), true),
+        ];
+        for _ in 0..2 {
+            for (record, cap, proves) in cases {
+                assert_eq!(record.verify_evidence(cap), proves, "{cap:?}");
+                assert_eq!(record.verify_evidence_fresh(cap), proves, "{cap:?}");
+            }
+        }
+    }
+
+    /// Single-field edits of `base`, the kind a forger would try.
+    fn single_field_edits(base: &EquivocationRecord) -> Vec<(String, EquivocationRecord)> {
+        let stranger = Keypair::generate();
+        let mut edits: Vec<(String, EquivocationRecord)> = Vec::new();
+        let mut edit = |name: String, f: &dyn Fn(&mut EquivocationRecord)| {
+            let mut record = base.clone();
+            f(&mut record);
+            edits.push((name, record));
+        };
+        edit("member".into(), &|r| {
+            r.member = Address::from_public_key(stranger.public_key())
+        });
+        for basis in [
+            EquivocationBasis::CertOverspend,
+            EquivocationBasis::CertReturn,
+            EquivocationBasis::OutboxFork,
+        ] {
+            edit(format!("basis={basis:?}"), &|r| r.basis = basis);
+        }
+        edit("cert_id=None".into(), &|r| r.cert_id = None);
+        edit("cert_id=other".into(), &|r| {
+            r.cert_id = Some(CertId(Hash::of(b"another cert")))
+        });
+        edit("cert_id=zero".into(), &|r| {
+            r.cert_id = Some(CertId(Hash::from_bytes([0u8; 32])))
+        });
+        edit("evidence=empty".into(), &|r| r.evidence.clear());
+        edit("evidence=reversed".into(), &|r| r.evidence.reverse());
+        for i in 0..base.evidence.len() {
+            edit(format!("drop[{i}]"), &|r| {
+                r.evidence.remove(i);
+            });
+            edit(format!("dup[{i}]"), &|r| {
+                let item = r.evidence[i].clone();
+                r.evidence.push(item);
+            });
+            edit(format!("signer[{i}]"), &|r| {
+                r.evidence[i].signer = stranger.public_key()
+            });
+            for at in [0usize, 31, 32, 63] {
+                edit(format!("signature[{i}]^{at}"), &|r| {
+                    let mut sig = r.evidence[i].signature.to_bytes();
+                    sig[at] ^= 0x01;
+                    r.evidence[i].signature = Signature::from_bytes(sig).unwrap();
+                });
+            }
+            let len = base.evidence[i].bytes.len();
+            for at in [0usize, len / 2, len - 1] {
+                edit(format!("bytes[{i}]^{at}"), &|r| {
+                    r.evidence[i].bytes[at] ^= 0x01
+                });
+            }
+            edit(format!("bytes[{i}]-truncate"), &|r| {
+                r.evidence[i].bytes.pop();
+            });
+            edit(format!("bytes[{i}]-extend"), &|r| {
+                r.evidence[i].bytes.push(0)
+            });
+            edit(format!("bytes[{i}]-empty"), &|r| {
+                r.evidence[i].bytes.clear()
+            });
+            for j in (0..base.evidence.len()).filter(|j| *j != i) {
+                edit(format!("signature-swap[{i},{j}]"), &|r| {
+                    let sig = r.evidence[i].signature;
+                    r.evidence[i].signature = r.evidence[j].signature;
+                    r.evidence[j].signature = sig;
+                });
+                edit(format!("bytes-swap[{i},{j}]"), &|r| {
+                    let bytes = r.evidence[i].bytes.clone();
+                    r.evidence[i].bytes = r.evidence[j].bytes.clone();
+                    r.evidence[j].bytes = bytes;
+                });
+            }
+        }
+        edits
+    }
+
+    #[test]
+    fn an_edited_record_never_gets_the_verdict_remembered_for_the_original() {
+        let member_kp = Keypair::generate();
+        let (overspend, cap) = cert_overspend_record(&member_kp);
+        let cert_return =
+            cert_return_record(&member_kp, CertId(Hash::of(b"cert")), Some(100), &[80, 80]);
+        let fork = fork_record(&member_kp);
+        let caps = [
+            None,
+            Some(cap),
+            Some(cap - 1),
+            Some(599),
+            Some(600),
+            Some(0),
+            Some(i64::MIN),
+            Some(i64::MAX),
+        ];
+        let mut passes_an_edit_must_not_inherit = 0usize;
+        for base in [&overspend, &cert_return, &fork] {
+            for c in caps {
+                assert_eq!(base.verify_evidence(c), base.verify_evidence_fresh(c));
+            }
+            assert!(caps.iter().any(|c| base.verify_evidence(*c)));
+            for (name, edited) in single_field_edits(base) {
+                for c in caps {
+                    let fresh = edited.verify_evidence_fresh(c);
+                    assert_eq!(edited.verify_evidence(c), fresh, "{name} {c:?}");
+                    assert_eq!(edited.verify_evidence(c), fresh, "{name} {c:?} again");
+                    if base.verify_evidence_fresh(c) && !fresh {
+                        passes_an_edit_must_not_inherit += 1;
+                    }
+                }
+            }
+            // The id and the timestamp are not evidence: a record that differs
+            // only there gets the same verdict, remembered or not.
+            let mut restamped = base.clone();
+            restamped.recorded_at = i64::MAX;
+            restamped.equivocation_id = EquivocationId(Hash::of(b"not this record's id"));
+            for c in caps {
+                assert_eq!(restamped.verify_evidence(c), base.verify_evidence_fresh(c));
+            }
+        }
+        assert!(passes_an_edit_must_not_inherit > 50);
+    }
+
+    #[test]
+    fn evidence_split_differently_into_items_gets_a_different_memo_key() {
+        let kp = Keypair::generate();
+        let member = Address::from_public_key(kp.public_key());
+        let cert = CertId(Hash::of(b"c"));
+        let a = EvidenceItem::from_signed(&cert_spend(&kp, cert, 10, 0));
+        let b = EvidenceItem::from_signed(&cert_spend(&kp, cert, 20, 1));
+        let record = |cert_id, evidence| {
+            EquivocationRecord::new(
+                member,
+                EquivocationBasis::CertOverspend,
+                cert_id,
+                evidence,
+                1,
+            )
+        };
+
+        // Two items against one item whose bytes run on into the second item.
+        let mut glued = a.bytes.clone();
+        glued.extend_from_slice(&b.signer.to_bytes());
+        glued.extend_from_slice(&b.signature.to_bytes());
+        glued.extend_from_slice(&b.bytes);
+        let two = record(Some(cert), vec![a.clone(), b.clone()]);
+        let one = record(
+            Some(cert),
+            vec![EvidenceItem {
+                signer: a.signer,
+                signature: a.signature,
+                bytes: glued,
+            }],
+        );
+        assert!(two.verify_evidence(Some(15)));
+        assert!(!one.verify_evidence(Some(15)));
+        assert_ne!(one.evidence_digest(), two.evidence_digest());
+
+        // The same item count and the same concatenated stream, split at a
+        // different point.
+        let other = Keypair::generate();
+        let mut tail = vec![0xEEu8; 5];
+        tail.extend_from_slice(&other.public_key().to_bytes());
+        tail.extend_from_slice(&[0x11u8; 64]);
+        tail.extend_from_slice(b"rest");
+        let early = record(
+            None,
+            vec![
+                EvidenceItem {
+                    signer: a.signer,
+                    signature: a.signature,
+                    bytes: b"head".to_vec(),
+                },
+                EvidenceItem {
+                    signer: b.signer,
+                    signature: b.signature,
+                    bytes: tail.clone(),
+                },
+            ],
+        );
+        let mut long_head = b"head".to_vec();
+        long_head.extend_from_slice(&b.signer.to_bytes());
+        long_head.extend_from_slice(&b.signature.to_bytes());
+        long_head.extend_from_slice(&tail[..5]);
+        let late = record(
+            None,
+            vec![
+                EvidenceItem {
+                    signer: a.signer,
+                    signature: a.signature,
+                    bytes: long_head,
+                },
+                EvidenceItem {
+                    signer: other.public_key(),
+                    signature: Signature::from_bytes([0x11u8; 64]).unwrap(),
+                    bytes: b"rest".to_vec(),
+                },
+            ],
+        );
+        assert_ne!(early.evidence_digest(), late.evidence_digest());
+
+        // An absent cert id against an all-zero one.
+        let none = EquivocationRecord::new(member, EquivocationBasis::OutboxFork, None, vec![], 1);
+        let some = EquivocationRecord::new(
+            member,
+            EquivocationBasis::OutboxFork,
+            Some(CertId(Hash::from_bytes([0u8; 32]))),
+            vec![],
+            1,
+        );
+        assert_ne!(none.evidence_digest(), some.evidence_digest());
+    }
+
+    #[test]
+    fn a_full_evidence_memo_keeps_answering_most_of_a_working_set_past_its_capacity() {
+        let key = |n: u64| (Hash::of(&n.to_le_bytes()), None);
+        // The share of reads a round-robin reader gets from the memo once it is
+        // warm, the way replay reads every record per case.
+        let hit_rate = |working_set: u64| {
+            let mut memo = EvidenceMemo::default();
+            let mut hits = 0;
+            for pass in 0..4 {
+                for n in 0..working_set {
+                    match memo.get(&key(n)) {
+                        Some(verified) => {
+                            assert_eq!(verified, n % 3 == 0, "key {n} got another key's verdict");
+                            hits += u64::from(pass == 3);
+                        }
+                        None => memo.insert(key(n), n % 3 == 0),
+                    }
+                    assert!(memo.verdicts.len() <= EVIDENCE_MEMO_CAPACITY);
+                }
+            }
+            hits as f64 / working_set as f64
+        };
+        let capacity = EVIDENCE_MEMO_CAPACITY as u64;
+        assert_eq!(hit_rate(capacity), 1.0);
+        assert!(hit_rate(capacity + 1) > 0.99);
+        assert!(hit_rate(capacity * 3 / 2) > 0.3);
+        assert!(hit_rate(capacity * 2) > 0.15);
     }
 
     #[test]
