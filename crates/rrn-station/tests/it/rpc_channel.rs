@@ -43,6 +43,8 @@ const REPAIR_PEER_PORT: u16 = 7533;
 /// Ports for the subscribe-binding test's own station.
 const SUBSCRIBE_MOBILE_PORT: u16 = 7534;
 const SUBSCRIBE_PEER_PORT: u16 = 7535;
+const REFUSAL_MOBILE_PORT: u16 = 7536;
+const REFUSAL_PEER_PORT: u16 = 7537;
 
 fn write_config(dir: &Path) {
     write_config_on(dir, MOBILE_PORT, PEER_PORT);
@@ -1033,6 +1035,51 @@ async fn a_request_below_the_mark_after_re_pairing_is_a_replay() {
     let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     open_reply(&mobile, &station_pk, &body, &req.sent);
+
+    station.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paired_device_refused_for_another_reason_is_not_told_to_pair() {
+    let port = REFUSAL_MOBILE_PORT;
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    write_config_on(dir.path(), port, REFUSAL_PEER_PORT);
+    let station = open_station(dir.path()).await;
+    let socket = station.socket_path().to_path_buf();
+    let station_pk = station_key(&station);
+    let mobile = Keypair::generate();
+    pair_mobile_on(port, &socket, &station_pk, &mobile).await;
+    let client = ChannelClient::new(format!("127.0.0.1:{port}"), station_pk);
+    let whoami = serde_json::json!(null);
+
+    for (nonce, skew) in [(1, 3600), (2, -3600)] {
+        let err = client
+            .call(&mobile, "whoami", &whoami, nonce, now_secs() + skew)
+            .await
+            .expect_err("a timestamp outside the skew window is refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("clock") && message.contains("300 seconds"),
+            "clock {skew:+}s off: {message}"
+        );
+    }
+
+    let wrong_pin = ChannelClient::new(
+        format!("127.0.0.1:{port}"),
+        Keypair::generate().public_key(),
+    );
+    let message = wrong_pin
+        .call(&mobile, "whoami", &whoami, 3, now_secs())
+        .await
+        .expect_err("a request sealed to another key is refused")
+        .to_string();
+    assert!(!message.contains("paired"), "{message}");
+
+    client
+        .call(&mobile, "whoami", &whoami, 4, now_secs() + 240)
+        .await
+        .expect("a clock inside the skew window is served");
 
     station.shutdown().await;
 }
