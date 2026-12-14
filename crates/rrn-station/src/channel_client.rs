@@ -51,7 +51,7 @@ use crate::core::hex;
 use crate::pairing::{PairFinish, PairFinished, PairOffer, PairStart, PAIRING_VERSION};
 use crate::rpc_envelope::{
     frame_signed_request, request_hash, request_payload_bytes, response_signed_message,
-    RequestEnvelope, ResponseEnvelope, ENVELOPE_V2,
+    ChannelError, RequestEnvelope, ResponseEnvelope, ENVELOPE_V2, TIMESTAMP_SKEW_SECS,
 };
 
 /// How long a single request waits for the station's response before giving up.
@@ -84,7 +84,7 @@ pub enum ChannelClientError {
     /// The station did not answer within [`RESPONSE_TIMEOUT`].
     #[error("the station did not respond within {0:?}")]
     Timeout(Duration),
-    /// The signer is not (yet) a paired mobile — HTTP 401 on `/rpc`. For a
+    /// The station refused the signer as not (yet) a paired mobile. For a
     /// freshly paired wallet this means the operator has not confirmed the pair.
     #[error("the station has not confirmed this device is paired")]
     NotPaired,
@@ -94,7 +94,16 @@ pub enum ChannelClientError {
     /// latest, or a clock behind.
     #[error("the station has already seen a newer transport nonce from this key")]
     StaleNonce,
-    /// A non-success HTTP status other than 401.
+    /// The station refused the request's timestamp as more than
+    /// [`TIMESTAMP_SKEW_SECS`] from its own clock.
+    #[error(
+        "this computer's clock is more than {} seconds away from the station's — set its date, \
+         time and time zone correctly and retry (if they are already right, the station's \
+         clock is off; tell its operator)",
+        TIMESTAMP_SKEW_SECS
+    )]
+    ClockSkew,
+    /// Any other non-success answer: the HTTP status and the station's body.
     #[error("station returned HTTP {status}: {message}")]
     Http {
         /// The HTTP status code.
@@ -274,8 +283,10 @@ impl ChannelClient {
     ///
     /// Returns the method's result as a `serde_json::Value`, or a typed error: a
     /// [`ChannelClientError::Method`] when the station reached the method and it
-    /// declined, [`ChannelClientError::StaleNonce`] on a 401 refusing the nonce,
-    /// [`ChannelClientError::NotPaired`] on any other 401, and the transport /
+    /// declined, [`ChannelClientError::NotPaired`],
+    /// [`ChannelClientError::StaleNonce`] or [`ChannelClientError::ClockSkew`]
+    /// for the station's not-paired, replay and stale-timestamp refusals,
+    /// [`ChannelClientError::Http`] for any other refusal, and the transport /
     /// crypto variants otherwise. The caller is responsible for persisting the
     /// transport nonce *before* calling (ADR-0028 §3.1), so a strictly increasing
     /// nonce is used even across a crash.
@@ -293,22 +304,8 @@ impl ChannelClient {
         let (status, body) = self
             .http_post("/rpc", "application/octet-stream", &sealed_req)
             .await?;
-        match status {
-            200 => {}
-            401 if body
-                == crate::rpc_envelope::ChannelError::Replay
-                    .as_str()
-                    .as_bytes() =>
-            {
-                return Err(ChannelClientError::StaleNonce)
-            }
-            401 => return Err(ChannelClientError::NotPaired),
-            other => {
-                return Err(ChannelClientError::Http {
-                    status: other,
-                    message: String::from_utf8_lossy(&body).into_owned(),
-                })
-            }
+        if status != 200 {
+            return Err(refusal(status, &body));
         }
 
         let reply = self.verify_reply(member, &body, &sent)?;
@@ -473,6 +470,26 @@ impl ChannelClient {
             .and_then(|code| code.parse().ok())
             .ok_or(ChannelClientError::Malformed)?;
         Ok((status, resp_body))
+    }
+}
+
+fn refusal(status: u16, body: &[u8]) -> ChannelClientError {
+    match ChannelError::from_reason(body) {
+        Some(ChannelError::NotPaired) => ChannelClientError::NotPaired,
+        Some(ChannelError::Replay) => ChannelClientError::StaleNonce,
+        Some(ChannelError::StaleTimestamp) => ChannelClientError::ClockSkew,
+        Some(
+            ChannelError::Sealed
+            | ChannelError::Malformed
+            | ChannelError::UnsupportedVersion
+            | ChannelError::BadSignature
+            | ChannelError::WrongRecipient
+            | ChannelError::Unavailable,
+        )
+        | None => ChannelClientError::Http {
+            status,
+            message: String::from_utf8_lossy(body).into_owned(),
+        },
     }
 }
 

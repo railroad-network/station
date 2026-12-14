@@ -105,6 +105,26 @@ pub enum ChannelError {
 }
 
 impl ChannelError {
+    const ALL: [ChannelError; 9] = [
+        ChannelError::Sealed,
+        ChannelError::Malformed,
+        ChannelError::UnsupportedVersion,
+        ChannelError::BadSignature,
+        ChannelError::WrongRecipient,
+        ChannelError::NotPaired,
+        ChannelError::StaleTimestamp,
+        ChannelError::Replay,
+        ChannelError::Unavailable,
+    ];
+
+    /// The rejection whose [`ChannelError::as_str`] is `reason`, or `None` for
+    /// any other text.
+    pub fn from_reason(reason: &[u8]) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|e| e.as_str().as_bytes() == reason)
+    }
+
     /// A short, safe-to-return reason string.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -463,6 +483,14 @@ where
 mod tests {
     use super::*;
     use rrn_crypto::keypair::Keypair;
+
+    #[test]
+    fn every_rejection_reads_back_from_its_reason() {
+        for e in ChannelError::ALL {
+            assert_eq!(ChannelError::from_reason(e.as_str().as_bytes()), Some(e));
+        }
+        assert_eq!(ChannelError::from_reason(b"unauthorized"), None);
+    }
 
     fn sample(mobile: &Keypair, station: &Keypair, nonce: u64, ts: i64) -> RequestEnvelope {
         RequestEnvelope {
