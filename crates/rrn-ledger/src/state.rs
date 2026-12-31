@@ -379,10 +379,9 @@ pub struct EnrollmentEvent {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LedgerSnapshot {
     states: BTreeMap<TransactionId, TransactionState>,
-    /// Highest proposal nonce seen per sender (keyed by raw 32-byte pubkey).
-    /// Certificate requests share this sequence (ADR-0021 §1), so replay bumps it
-    /// for them too — one monotonic nonce per key keeps replay protection
-    /// single-tracked across proposals and certificate requests.
+    /// Highest nonce seen per sender (keyed by raw 32-byte pubkey) over
+    /// ordinary proposals and certificate requests, which share one sequence
+    /// (ADR-0021 §1). A certificate-backed spend is outside it (ADR-0041).
     max_nonce: BTreeMap<[u8; 32], u64>,
     /// Admission metadata per transaction (ADR-0022), captured during replay
     /// from the admitting log entry of each lifecycle record.
@@ -703,13 +702,17 @@ impl LedgerSnapshot {
     }
 
     /// Folds a decoded proposal (`PROPOSAL_KIND`): opens the transaction, seeds
-    /// admission metadata, bumps the sender's nonce and consumes any cert-backed
-    /// spend from its certificate.
+    /// admission metadata, then advances the sender's nonce for an ordinary
+    /// proposal or consumes a cert-backed spend from its certificate.
     fn apply_proposal(&mut self, proposal: TransactionProposal, entry: &LogEntry) -> Result<()> {
         let stored = &entry.payload;
-        let nonce_key = proposal.sender.public_key().to_bytes();
-        let slot = self.max_nonce.entry(nonce_key).or_insert(proposal.nonce);
-        *slot = (*slot).max(proposal.nonce);
+        // A cert-backed spend takes no number (ADR-0041): delivered ahead of
+        // the sender's earlier proposals, it must not make them stale.
+        if proposal.cert_id.is_none() {
+            let nonce_key = proposal.sender.public_key().to_bytes();
+            let slot = self.max_nonce.entry(nonce_key).or_insert(proposal.nonce);
+            *slot = (*slot).max(proposal.nonce);
+        }
         let id = proposal.id;
         // A cert-backed spend consumes from its certificate monotonically
         // (ADR-0021 §5): capture the link, spender, and amount before the
@@ -1312,8 +1315,8 @@ impl LedgerSnapshot {
         self.admissions.get(id)
     }
 
-    /// The next nonce expected from `sender`: one past the highest seen, or 0 if
-    /// the sender has never proposed.
+    /// The next nonce expected from `sender`: one past the highest seen on an
+    /// ordinary proposal or a certificate request, or 0 if there is none.
     pub fn next_nonce(&self, sender_pubkey: &[u8; 32]) -> u64 {
         self.max_nonce
             .get(sender_pubkey)

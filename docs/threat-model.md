@@ -941,7 +941,9 @@ transition; the derivability of all state from the log.
 - *Mitigation:* **replay protection** — each sender has a monotonic
   nonce with no gaps and no duplicates (`Error::BadNonce`), and a proposal whose
   content-addressed id is already in the log is rejected
-  (`Error::DuplicateProposal`). A proposal is only valid inside its time window
+  (`Error::DuplicateProposal`). A certificate-backed spend is outside the nonce
+  sequence (ADR-0041): its id, its certificate's cap and the spend limit protect
+  it. A proposal is only valid inside its time window
   `proposed_at <= now <= expires_at`, with **±5 minutes** (`CLOCK_SKEW_TOLERANCE_SECS`)
   of drift tolerance, so a stale capture cannot be replayed indefinitely.
   Settlement is **idempotent**: `Settler::settle` checks the derived state is
@@ -1245,8 +1247,8 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
 - *Mitigation:* every record is a `SignedPayload`; the engine checks
   `member == signer` on requests and returns, and replay re-checks that a return's
   member is the certificate's member before honoring it. Requests share the
-  member's monotonic proposal nonce sequence, so a replayed request is a duplicate
-  nonce and refused. A certificate is station-signed and content-addressed, and
+  member's monotonic ordinary-proposal nonce sequence, so a replayed request is a
+  duplicate nonce and refused. A certificate is station-signed and content-addressed, and
   replay rejects a certificate whose request is not already on the log
   (`Error::Invalid`) — a certificate without provable member consent cannot
   reserve headroom.
@@ -1279,14 +1281,15 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   returned, within `declared − consumed` (`CertificateReturnExceeded`, ADR-0040
   §3), each carrying its amounts structurally for the equivocation evidence, never
   string-matched; and (6) the certificate has admitted fewer than
-  `MAX_CERT_BACKED_SPENDS` spends. Such a spend skips the nonce ordering and the
-  proposal's own expiry, which the certificate's window replaces (ADR-0040 §5–§6).
+  `MAX_CERT_BACKED_SPENDS` spends. Such a spend is outside the nonce sequence
+  (ADR-0040 §5, ADR-0041) and skips the proposal's own expiry, which the
+  certificate's window replaces (ADR-0040 §6).
   Every *other* proposal check (signature, sender match, memo, tier, inverted or
   future-dated window, duplicate) still applies unchanged, so DTN is not a bypass
   of any of them. The ADR-0021 §6 floor invariant — after every admitted operation, every
   member's `settled − committed ≥ floor` (and hence `settled ≥ floor`) — is
   asserted by a seeded proptest over arbitrary interleavings of issuance, plain and
-  cert-backed spends (at stale nonces and with short expiries), confirmations,
+  cert-backed spends (at any nonce and with short expiries), confirmations,
   cancellations, returns with any declaration, and settlement sweeps. The same
   proptest checks that an admitted return's release plus its residual equals the
   reservation before it, and that no certificate admits past its cap or
@@ -1303,9 +1306,12 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   `rrn wallet cert return` declares its signed total, or the cap when its history
   is unknown (imported, restored or moved), so an honest copy never under-declares.
   (2) **nonce** — a cert-backed spend that passes the certificate checks skips
-  nonce ordering; its nonce still folds into the sender's highest seen, so
-  ordinary proposals keep the rule. Uniqueness, the cap and
-  `MAX_CERT_BACKED_SPENDS` still bound replay. (3) **window** — such a spend's
+  nonce ordering and records no nonce (ADR-0041), so whoever delivers it first
+  cannot make the sender's earlier ordinary proposals stale. Ordinary proposals
+  and certificate requests keep the rule. Uniqueness, the cap and
+  `MAX_CERT_BACKED_SPENDS` bound replay. *Residual:* at the upgrade to this rule,
+  an ordinary proposal signed above a cert-backed spend is refused `nonce-gap`
+  but stays admissible until it expires (ADR-0041, upgrade order). (3) **window** — such a spend's
   proposal, its confirmation and the floor's release of it while `Proposed` read
   `spend_admissible_until`, not `expires_at + skew`; a future-dated or inverted
   window is still refused, and the receiver's offline check now refuses both
@@ -2123,8 +2129,8 @@ cursors); the wallet's trust anchor (the pinned station address).
   view). Abandoning a record the station never received leaves that chain position
   empty on the station for good — the ADR-0028 §7 "hole below the head", which
   `sync` reports and the abandon command warns about; admission continues. A
-  proposal can never be abandoned (its nonce is in flight; test:
-  `abandon_refuses_a_proposal`). *Residual:* until the member
+  proposal can never be abandoned, certificate-backed ones included (it is in
+  flight; test: `abandon_refuses_a_proposal`). *Residual:* until the member
   abandons it, a stuck row still takes one bundle slot per submit and costs the
   station a re-validation per presentation.
 
@@ -5232,7 +5238,9 @@ property of any one signature but of the *log + ledger* enforcing single use:
   its canonical bytes), so a verbatim replay collides with the existing id and
   is rejected (`Error::DuplicateProposal`).
 - Each sender carries a **monotonic, gap-free nonce**; a replayed or out-of-order
-  proposal fails `Error::BadNonce`.
+  proposal fails `Error::BadNonce`. A certificate-backed spend is outside the
+  sequence (ADR-0041) and rests on its id, its certificate's cap and the spend
+  limit.
 - A proposal is valid only inside `proposed_at ≤ now ≤ expires_at` (±5 min skew,
   `CLOCK_SKEW_TOLERANCE_SECS`), so a stale capture cannot be replayed forever.
 - Settlement is **idempotent**: `Settler::settle` checks the derived state is not

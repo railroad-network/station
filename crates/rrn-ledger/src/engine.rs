@@ -217,10 +217,10 @@ impl<'db> Engine<'db> {
         // A cert-backed spend rides the escrow reserved at issuance, so it is
         // admitted **without a fresh debt-floor check** — the headroom was paid
         // for when the certificate was issued (ADR-0021 §4). This is the single
-        // deliberate bypass of the debt floor in the codebase. It is also exempt
-        // from nonce ordering (ADR-0040 §5): another record at its nonce cannot
-        // void it, and uniqueness, the cap and the spend-count limit still bound
-        // replay. Its nonce still folds into the sender's highest seen at replay.
+        // deliberate bypass of the debt floor in the codebase. It is also outside
+        // the sender's nonce sequence (ADR-0040 §5, ADR-0041): another record at
+        // its nonce cannot void it, and its nonce does not advance the sequence.
+        // Uniqueness, the cap and the spend-count limit bound replay.
         if let Some(cert_id) = p.cert_id {
             let snapshot = self.snapshot_for_new_proposal(p)?;
             self.check_cert_backed(&snapshot, p, &cert_id, now)?;

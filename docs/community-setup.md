@@ -434,6 +434,13 @@ expiry; the upgraded station holds both again, which can leave that member past
 the debt floor (ADR-0040). When you upgrade the station, have laptop members upgrade `rrn wallet` too: a station can
 answer with a refusal reason an older wallet does not know (such as `tx-closed`),
 and an older wallet then rejects the whole receipt until it is upgraded.
+Before upgrading to a version that keeps certificate-backed payments out of the
+nonce sequence (ADR-0041), have every member deliver their outbox. Then upgrade
+the station and the laptop wallets together, with nothing signed in between, and
+have each laptop member run `rrn wallet sync`. A station and a wallet on
+different sides of this change refuse ordinary payments as `nonce-gap`. A member
+who had an ordinary payment still undelivered checks `rrn wallet transactions`
+before paying it again.
 Do not downgrade `rrn wallet` once a member has returned a certificate with
 this version: an older wallet does not know the returned mark, lets the member
 spend against the certificate, and a spend past what the return declared is

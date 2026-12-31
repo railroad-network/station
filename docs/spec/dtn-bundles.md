@@ -193,7 +193,7 @@ compile until it does.
 | slug | Final? | meaning |
 |---|---|---|
 | `bad-signature` | final | a record or outbox-entry signature did not verify |
-| `nonce-gap` | transient | the sender's per-sender nonce was a gap or duplicate |
+| `nonce-gap` | transient | the nonce of an ordinary proposal or certificate request was a gap or duplicate; a certificate-backed spend is outside the sequence (ADR-0041) |
 | `debt-floor` | transient | admitting the record would commit its signer below the debt floor (ADR-0018) |
 | `not-enrolled` | transient | the signer is not enrolled in this community, so it may spend only what it holds and this record would take it below zero; or an unenrolled key presented an `rrn.net.binding` / `rrn.net.sms_binding` (ADR-0038 §3–§4). State-dependent: the record can be admitted after an inflow or after enrollment when presented again |
 | `expired` | final | the proposal had expired by the admission clock (ADR-0022 §4) |

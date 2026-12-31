@@ -26,8 +26,9 @@
 //! home whose instance binding no longer matches (copied, moved, or restored
 //! onto a new inode), refuses every signing verb until one `sync` re-anchors
 //! it on the station's highest-*seen* position (ADR-0028 §7); the nonce cursor
-//! advances at signing time and is reset from the station only when nothing is
-//! pending.
+//! advances when an ordinary proposal or a certificate request is signed and is
+//! reset from the station only when no ordinary proposal is pending. A
+//! certificate-backed spend takes no number from it (ADR-0041).
 //! There is no manual position/hash override — that is the self-fork footgun.
 
 use std::path::{Path, PathBuf};
@@ -1561,8 +1562,8 @@ impl Wallet {
             .await?;
         let station_next = nn.get("nonce").and_then(|v| v.as_u64()).unwrap_or(0);
         let cursor = self.meta_u64(K_NONCE_CURSOR)?;
-        let has_pending_proposals = self.pending_proposal_count()? > 0;
-        let new_cursor = if has_pending_proposals {
+        let has_pending_ordinary = self.pending_ordinary_proposal_count()? > 0;
+        let new_cursor = if has_pending_ordinary {
             station_next.max(cursor)
         } else {
             station_next
@@ -1829,12 +1830,17 @@ impl Wallet {
             .map_err(|_| anyhow!("invalid receiver address {receiver:?}"))?;
         let amount_centi = crate::parse_amount(amount)?;
         let now = now();
-        let nonce = self.meta_u64(K_NONCE_CURSOR)?;
 
         // Resolve a certificate first, since it constrains the expiry and cap.
         let cert_state = match cert {
             Some(prefix) => Some(self.load_held_cert(prefix)?),
             None => None,
+        };
+        // A cert-backed spend takes no number from the cursor (ADR-0041). Its
+        // nonce only keeps its id unique within the certificate.
+        let nonce = match &cert_state {
+            Some(c) => self.cert_history(&c.payload.cert_id)?.len() as u64,
+            None => self.meta_u64(K_NONCE_CURSOR)?,
         };
 
         let expires_at = resolve_expiry(
@@ -1912,7 +1918,9 @@ impl Wallet {
         };
         self.append_record(&keypair, &signed, now, &history_committed_with_spend)?;
         // Only after a successful append does the cursor advance (ADR-0028 §3.4).
-        self.set_meta(K_NONCE_CURSOR, &nonce.saturating_add(1).to_string())?;
+        if cert_state.is_none() {
+            self.set_meta(K_NONCE_CURSOR, &nonce.saturating_add(1).to_string())?;
+        }
 
         if let (Some(c), Some(path)) = (&cert_state, voucher_out) {
             self.write_spend_voucher(path, &c.payload.cert_id, &prop_env)?;
@@ -2683,7 +2691,7 @@ impl Wallet {
         };
         let short = short_hex(&row.record_hash);
         if row.record_kind == rrn_ledger::transaction::PROPOSAL_KIND {
-            bail!("a proposal cannot be abandoned: its nonce is in flight — wait for its receipt");
+            bail!("a proposal cannot be abandoned: it is in flight — wait for its receipt");
         }
         if row.acked_outcome.is_some() {
             bail!("{short} is not pending; there is nothing to abandon");
@@ -2984,7 +2992,8 @@ impl Wallet {
         if nonce_gap {
             eprintln!(
                 "warning: a proposal was refused for a nonce gap. Any proposals you signed \
-                 after it will be refused too — run `rrn wallet sync` and re-pay them."
+                 after it without a certificate will be refused too — run `rrn wallet sync` \
+                 and re-pay them."
             );
         }
         Ok(applied)
@@ -3026,13 +3035,15 @@ impl Wallet {
 
     // --- outbox / bundle helpers -----------------------------------------
 
-    fn pending_proposal_count(&self) -> Result<usize> {
+    fn pending_ordinary_proposal_count(&self) -> Result<usize> {
         let author = self.author()?;
         let store = OutboxStore::new(&self.db);
         Ok(store
             .pending(&author, None)?
             .into_iter()
-            .filter(|r| r.record_kind == "rrn.tx.proposal")
+            .filter(|r| {
+                r.record_kind == rrn_ledger::transaction::PROPOSAL_KIND && !is_cert_backed(r)
+            })
             .count())
     }
 
@@ -3481,6 +3492,19 @@ fn signed_record_envelope<T: Clone + Into<CBOR>>(signed: &SignedPayload<T>) -> V
         CBOR::to_byte_string(to_canonical_bytes(signed.payload.clone())),
     );
     CBOR::from(m).to_cbor_data()
+}
+
+fn is_cert_backed(row: &OutboxRow) -> bool {
+    rrn_crypto::serialize::from_canonical_bytes::<EntryEnvelope>(&row.envelope)
+        .ok()
+        .and_then(|envelope| envelope.to_signed().ok())
+        .and_then(|entry| {
+            rrn_crypto::serialize::from_canonical_bytes::<TransactionProposal>(
+                &entry.payload.record_bytes,
+            )
+            .ok()
+        })
+        .is_some_and(|proposal| proposal.cert_id.is_some())
 }
 
 /// Decodes the repo's `{signer, sig, body}` envelope (signer, sig, body bytes).

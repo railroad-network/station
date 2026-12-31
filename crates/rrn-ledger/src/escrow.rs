@@ -124,8 +124,8 @@ pub struct CertificateRequest {
     /// The cap requested, in centicommons. Must be `> 0` and `<=` the engine's
     /// `cert_max_cap_centi`.
     pub cap_centi: i64,
-    /// A per-member monotonic nonce that **shares the member's proposal nonce
-    /// sequence** ([`LedgerSnapshot::next_nonce`](crate::state::LedgerSnapshot::next_nonce)):
+    /// A per-member monotonic nonce that **shares the member's ordinary-proposal
+    /// nonce sequence** ([`LedgerSnapshot::next_nonce`](crate::state::LedgerSnapshot::next_nonce)):
     /// one sequence per key keeps replay protection single-tracked and gives a
     /// request replay protection for free.
     pub nonce: u64,
