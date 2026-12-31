@@ -75,8 +75,8 @@ pub struct DataDirLock {
 }
 
 impl DataDirLock {
-    /// Takes the lock on `dir`. Fails, naming `dir`, when another process has
-    /// it, and when the disk cannot lock files.
+    /// Takes the lock on `dir`. Fails, naming `dir`, when another process is
+    /// using it, and when the disk cannot lock files.
     pub fn acquire(dir: &Path) -> Result<Self> {
         let path = dir.join(LOCK_FILE);
         let mut options = std::fs::OpenOptions::new();
@@ -109,17 +109,17 @@ impl DataDirLock {
                 })
             }
         }
-        // A station from a release that took no lock shows only by its socket.
-        if daemon_socket_live(dir) {
+        if pre_lock_daemon_live(dir) {
             return Err(in_use());
         }
         Ok(Self { _file: file })
     }
 }
 
-/// Whether a station daemon is serving on the socket in `boot_dir`. A socket
-/// file nothing listens on, left by a crash, does not count.
-fn daemon_socket_live(boot_dir: &Path) -> bool {
+/// Whether a station from a release that took no lock is serving on the socket
+/// in `boot_dir`. A socket file nothing listens on, left by a crash, does not
+/// count.
+fn pre_lock_daemon_live(boot_dir: &Path) -> bool {
     let socket = boot_dir.join(SOCKET_FILE);
     #[cfg(unix)]
     {
@@ -173,8 +173,8 @@ pub struct Station {
     address: String,
     clock: Clock,
     config: StationConfig,
-    /// The data dir and, under the encrypted profile, the state dir.
-    _locks: (DataDirLock, Option<DataDirLock>),
+    _data_dir_lock: DataDirLock,
+    _state_dir_lock: Option<DataDirLock>,
 }
 
 impl Station {
@@ -232,8 +232,7 @@ impl Station {
         // here so a locked node can read it.
         let config = crate::storage::admin::load_config(&data_dir).context("load config")?;
         refuse_encrypted_artifacts_without_profile(&data_dir, &config)?;
-        // Taken before anything in the directory is written.
-        let lock = DataDirLock::acquire(&data_dir)?;
+        let data_dir_lock = DataDirLock::acquire(&data_dir)?;
         let config_path = data_dir.join(CONFIG_FILE);
         if !config_path.exists() {
             config.save(&config_path).context("write config")?;
@@ -294,9 +293,7 @@ impl Station {
             }
         }
 
-        // An encrypted station's state dir can also be named as a data dir of
-        // its own, so it is locked too, once it is known to be mounted.
-        let state_lock = layout
+        let state_dir_lock = layout
             .is_encrypted()
             .then(|| DataDirLock::acquire(layout.state_dir()))
             .transpose()?;
@@ -806,7 +803,8 @@ impl Station {
             address,
             clock: params.clock,
             config,
-            _locks: (lock, state_lock),
+            _data_dir_lock: data_dir_lock,
+            _state_dir_lock: state_dir_lock,
         })
     }
 

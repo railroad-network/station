@@ -637,8 +637,6 @@ fn station_runs_on_the_encrypted_volume_and_leaves_no_plaintext_at_rest() {
     );
 }
 
-/// Under the encrypted profile the boot dir holds the socket and the state dir
-/// holds the ledger, and either can be named as `--data-dir`.
 #[test]
 #[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
 fn a_running_encrypted_station_holds_its_boot_and_state_dirs() {

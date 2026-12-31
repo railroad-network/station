@@ -26,17 +26,15 @@ pub(crate) fn station(dir: &Path, args: &[&str]) -> Command {
     command
 }
 
-/// A child that is killed when the test ends, however it ends.
-struct Running(Child);
+struct KillOnDrop(Child);
 
-impl Drop for Running {
+impl Drop for KillOnDrop {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
-/// A port nothing listens on right now.
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -61,8 +59,7 @@ fn init(dir: &Path, peer_port: u16) {
     write_config(dir, peer_port);
 }
 
-/// Whether the daemon on `dir`'s socket answers `whoami`.
-fn answers(dir: &Path) -> bool {
+fn answers_whoami(dir: &Path) -> bool {
     let Ok(mut stream) = UnixStream::connect(dir.join("station.sock")) else {
         return false;
     };
@@ -74,15 +71,15 @@ fn answers(dir: &Path) -> bool {
         && line.contains("rrn1")
 }
 
-fn start(dir: &Path) -> Running {
-    let mut daemon = Running(
+fn start(dir: &Path) -> KillOnDrop {
+    let mut daemon = KillOnDrop(
         station(dir, &["run"])
             .stderr(Stdio::null())
             .spawn()
             .unwrap(),
     );
     let began = Instant::now();
-    while !answers(dir) {
+    while !answers_whoami(dir) {
         assert!(
             daemon.0.try_wait().unwrap().is_none(),
             "the daemon exited at startup"
@@ -93,10 +90,8 @@ fn start(dir: &Path) -> Running {
     daemon
 }
 
-/// Runs a command that must end by itself. A second daemon that is let in
-/// never does.
-fn finish(mut command: Command) -> Output {
-    let mut child = Running(command.spawn().unwrap());
+fn run_to_exit(mut command: Command) -> Output {
+    let mut child = KillOnDrop(command.spawn().unwrap());
     let began = Instant::now();
     while child.0.try_wait().unwrap().is_none() {
         assert!(
@@ -116,7 +111,7 @@ fn finish(mut command: Command) -> Output {
 
 #[track_caller]
 pub(crate) fn assert_refused(command: Command, dir: &Path) {
-    let out = finish(command);
+    let out = run_to_exit(command);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let expected = format!(
         "another station process is using {}; stop it first",
@@ -139,15 +134,14 @@ fn a_second_start_is_refused_and_the_first_station_is_unharmed() {
 
     let archive = work.path().join("backup.rrnbak");
     let archive = archive.to_str().unwrap();
-    let backup = finish(station(&dir, &["backup", "--out", archive]));
+    let backup = run_to_exit(station(&dir, &["backup", "--out", archive]));
     assert!(backup.status.success(), "a live station can be backed up");
 
-    // Same ports as the running station, then ports of its own.
     for ports in [port, 0] {
         write_config(&dir, ports);
         assert_refused(station(&dir, &["run"]), &dir);
         assert!(
-            answers(&dir),
+            answers_whoami(&dir),
             "the first station stopped answering its socket"
         );
     }
@@ -160,7 +154,7 @@ fn a_second_start_is_refused_and_the_first_station_is_unharmed() {
         ),
         &dir,
     );
-    assert!(answers(&dir));
+    assert!(answers_whoami(&dir));
 }
 
 #[test]
@@ -180,18 +174,17 @@ fn a_station_cannot_start_under_a_recovery_restore() {
     init(&dir, 0);
     let archive = work.path().join("backup.rrnbak");
     let archive = archive.to_str().unwrap();
-    assert!(finish(station(&dir, &["backup", "--out", archive]))
+    assert!(run_to_exit(station(&dir, &["backup", "--out", archive]))
         .status
         .success());
 
-    // The restore waits on stdin for holder responses until this test ends.
-    let mut restore = Running(
+    let mut restore_awaiting_responses = KillOnDrop(
         station(&dir, &["recovery", "restore", "--from-backup", archive])
             .stdin(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let mut prompts = BufReader::new(restore.0.stderr.take().unwrap()).lines();
+    let mut prompts = BufReader::new(restore_awaiting_responses.0.stderr.take().unwrap()).lines();
     assert!(
         prompts.any(|line| line.unwrap().contains("Paste each holder's response")),
         "the restore never asked for responses"
@@ -200,8 +193,6 @@ fn a_station_cannot_start_under_a_recovery_restore() {
     assert_refused(station(&dir, &["run"]), &dir);
 }
 
-/// `encrypt-in-place` is Linux only. The refusal comes before anything is
-/// provisioned, so this needs no root and no dm-crypt.
 #[cfg(target_os = "linux")]
 #[test]
 fn encrypt_in_place_is_refused_under_a_running_station() {
@@ -223,5 +214,5 @@ fn encrypt_in_place_is_refused_under_a_running_station() {
     }
     assert_refused(encrypt, &dir);
     assert!(!dir.join("state.img").exists());
-    assert!(answers(&dir));
+    assert!(answers_whoami(&dir));
 }

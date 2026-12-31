@@ -58,9 +58,8 @@ impl Database {
 
     /// Borrows the underlying connection for query execution by sibling modules.
     ///
-    /// Transactions are opened from a shared borrow (rusqlite's unchecked
-    /// forms), so a shared borrow is sufficient throughout: each `Database` is
-    /// used by one thread, and never nests one transaction in another.
+    /// Transactions are opened from a shared borrow too, with rusqlite's
+    /// unchecked forms.
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
     }

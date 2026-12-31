@@ -473,8 +473,6 @@ mod linux {
         threshold: u8,
         confirm_shares: &mut dyn FnMut(&ArmedVmk) -> Result<()>,
     ) -> Result<()> {
-        // A live daemon would keep appending to the plaintext DB after the
-        // snapshot, and the erase below would pull the file out from under it.
         let _lock = crate::station::DataDirLock::acquire(data_dir)?;
         let config = load_config(data_dir)?;
         if config.storage.at_rest == AtRestProfile::Encrypted {

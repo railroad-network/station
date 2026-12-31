@@ -597,8 +597,6 @@ fn ops_target(data_dir: &std::path::Path) -> Result<OpsTarget> {
     })
 }
 
-/// [`ops_target`] for a command that replaces the station's files: no other
-/// station process may use the directory while the returned locks are held.
 fn lock_ops_target(data_dir: &std::path::Path) -> Result<(OpsTarget, Vec<DataDirLock>)> {
     rrn_station::fsutil::create_private_dir_all(data_dir)
         .with_context(|| format!("create data dir {}", data_dir.display()))?;
