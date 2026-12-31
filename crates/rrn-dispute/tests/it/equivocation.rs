@@ -494,7 +494,7 @@ fn an_unruled_case_lapses_then_can_be_reseated() {
     };
     assert!(matches!(
         reseat_by(&fx.subject, 1, T + 1000),
-        Err(Error::NotReseatable)
+        Err(Error::SubjectCannotReseat)
     ));
     reseat_by(&fx.members[2], 1, T + 1000).unwrap();
 
@@ -870,7 +870,7 @@ fn a_future_dated_equivocation_ballot_is_refused() {
             T + 10 + CLOCK_SKEW_TOLERANCE_SECS + 1,
             T + 10
         ),
-        Err(Error::NotSeated)
+        Err(Error::FutureDated)
     ));
     // ...while the same juror's honestly dated ballot is admitted.
     cast(
@@ -1158,8 +1158,8 @@ fn a_ballot_admitted_after_the_round_closed_is_refused() {
     for juror in fx.redrawn_late(CLOSE + 50) {
         let refused = fx.cast(juror, CLOSE + 100);
         assert!(
-            matches!(refused, Err(Error::NotSeated)),
-            "expected NotSeated, got {refused:?}"
+            matches!(refused, Err(Error::WindowClosed)),
+            "expected WindowClosed, got {refused:?}"
         );
     }
     assert_eq!(fx.resolution(CLOSE + 150), EquivResolution::Lapsed);
@@ -1194,8 +1194,8 @@ fn a_ballot_at_the_close_is_refused_and_one_a_second_before_counts() {
     fx.cast(late[0], CLOSE - 1).unwrap();
     let refused = fx.cast(late[1], CLOSE);
     assert!(
-        matches!(refused, Err(Error::NotSeated)),
-        "expected NotSeated, got {refused:?}"
+        matches!(refused, Err(Error::WindowClosed)),
+        "expected WindowClosed, got {refused:?}"
     );
     assert_eq!(fx.verdict_of(late[0], CLOSE), Some(true));
     assert_eq!(fx.resolution(CLOSE), EquivResolution::Lapsed);
@@ -1208,8 +1208,8 @@ fn the_round_close_is_judged_at_the_admission_instant() {
     fx.push_log_tail_to(CLOSE);
     let refused = fx.cast(juror, CLOSE - 5);
     assert!(
-        matches!(refused, Err(Error::NotSeated)),
-        "expected NotSeated, got {refused:?}"
+        matches!(refused, Err(Error::WindowClosed)),
+        "expected WindowClosed, got {refused:?}"
     );
 }
 
@@ -1231,8 +1231,8 @@ fn late_ballots_in_a_reseated_round_are_refused() {
     for juror in late {
         let refused = fx.cast(juror, CLOSE + 100);
         assert!(
-            matches!(refused, Err(Error::NotSeated)),
-            "expected NotSeated, got {refused:?}"
+            matches!(refused, Err(Error::WindowClosed)),
+            "expected WindowClosed, got {refused:?}"
         );
     }
     let status = fx.status(CLOSE + 150);

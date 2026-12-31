@@ -78,7 +78,7 @@ fn run_once() -> (i64, i64, u64) {
     // the transaction is no longer in the Proposed state.
     assert!(matches!(
         engine.submit_confirmation(signed_confirmation, 10),
-        Err(Error::NotProposed)
+        Err(Error::NoLongerOpen)
     ));
 
     // Final state is Settled, and balances reflect exactly one application.

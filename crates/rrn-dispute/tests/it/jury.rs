@@ -945,7 +945,7 @@ fn escalation_and_ballot_gates_refuse_the_illegitimate() {
         T + 5,
         &test_station().public_key(),
     );
-    assert!(matches!(err, Err(rrn_dispute::Error::BadEscalation)));
+    assert!(matches!(err, Err(rrn_dispute::Error::NotAParty)));
 }
 
 #[test]
@@ -975,7 +975,7 @@ fn escalation_ballot_gate_refuses_ineligible_double_and_out_of_window() {
         T + 10,
         &test_station().public_key(),
     );
-    assert!(matches!(err, Err(rrn_dispute::Error::NotEligible)));
+    assert!(matches!(err, Err(rrn_dispute::Error::VoterNotEstablished)));
 
     // A ballot dated into the future beyond the clock-skew tolerance is refused;
     // its signed `cast_at` is testimony, bounded only from above (ADR-0022 §3).
@@ -987,7 +987,7 @@ fn escalation_ballot_gate_refuses_ineligible_double_and_out_of_window() {
         T + 10,
         &test_station().public_key(),
     );
-    assert!(matches!(err, Err(rrn_dispute::Error::NotEligible)));
+    assert!(matches!(err, Err(rrn_dispute::Error::FutureDated)));
 
     // The lone member votes once, then a second ballot is refused.
     append_escalation_ballot(
@@ -1063,7 +1063,7 @@ fn the_escalation_window_is_clamped_to_the_main_window() {
         T + 150,
         &test_station().public_key(),
     );
-    assert!(matches!(err, Err(rrn_dispute::Error::NotEligible)));
+    assert!(matches!(err, Err(rrn_dispute::Error::WindowClosed)));
 }
 
 #[test]
@@ -1529,7 +1529,7 @@ fn a_back_dated_vouch_cannot_pack_the_escalation_electorate() {
         esc_at + 10,
         &test_station().public_key(),
     );
-    assert!(matches!(err, Err(rrn_dispute::Error::NotEligible)));
+    assert!(matches!(err, Err(rrn_dispute::Error::VoterNotEstablished)));
 }
 
 #[test]
@@ -1752,7 +1752,7 @@ fn a_late_voter_cannot_backdate_an_escalation_ballot() {
         T + 150,
         &test_station().public_key(),
     );
-    assert!(matches!(err, Err(rrn_dispute::Error::NotEligible)));
+    assert!(matches!(err, Err(rrn_dispute::Error::WindowClosed)));
 
     // A raw-appended copy is not counted either: it was admitted at T+150.
     AppendLog::new(&db)
@@ -1798,7 +1798,7 @@ fn a_future_dated_verdict_is_refused_and_an_old_one_is_admitted() {
         now,
         &test_station().public_key(),
     );
-    assert!(matches!(err, Err(rrn_dispute::Error::NotSeated)));
+    assert!(matches!(err, Err(rrn_dispute::Error::FutureDated)));
 
     // Dated a day ago — before the dispute even opened — from a juror still seated:
     // admitted, because only the admission is windowed.
