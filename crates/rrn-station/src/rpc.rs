@@ -86,14 +86,21 @@ impl Response {
     }
 }
 
-/// A structured error: a numeric `code` (see the constants above) and a
-/// human-readable `message`.
+/// A structured error: a numeric `code` (see the constants above), a
+/// human-readable `message`, and, where a member can act on it, a stable
+/// `reason` (ADR-0037 §1, `docs/spec/rpc-error-reasons.md`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RpcError {
     /// One of the `-326xx` codes.
     pub code: i32,
     /// Diagnostic text; not meant to be machine-matched.
     pub message: String,
+    /// The stable code a reader translates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The values the reason's sentence needs. Every one is an integer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 // --- Typed params / results -------------------------------------------------

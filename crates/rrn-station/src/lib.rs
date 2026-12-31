@@ -53,6 +53,7 @@ pub mod mdns;
 pub mod mobile_server;
 pub mod paired;
 pub mod pairing;
+pub mod reason;
 pub mod recovery;
 pub mod refusal;
 pub mod reputation_view;
