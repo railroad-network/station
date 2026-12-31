@@ -2086,7 +2086,13 @@ fn a_refused_escalation_names_its_cause() {
         "escalation signature is invalid or does not match the named initiator"
     );
     assert_eq!(
-        open(by_alice(EscalationReason::CannotSeat, T + 6), T + 5),
+        open(
+            by_alice(
+                EscalationReason::CannotSeat,
+                T + 6 + CLOCK_SKEW_TOLERANCE_SECS
+            ),
+            T + 5
+        ),
         FUTURE_DATED
     );
     assert_eq!(
@@ -2122,6 +2128,43 @@ fn a_refused_escalation_names_its_cause() {
         ),
         WINDOW_CLOSED
     );
+}
+
+#[test]
+fn an_appeal_from_a_slightly_fast_clock_is_accepted_up_to_the_tolerance() {
+    let db = fresh_db();
+    let members = establish_members(&db, &test_station(), 5, T);
+    let (alice, bob) = (Keypair::generate(), Keypair::generate());
+    let tx = append_disputed(&db, &alice, &bob, 300, T);
+    let p = esc_params();
+    let seq = sequence(&db, &tx, &p);
+    for juror in &seq[..2] {
+        append_verdict(
+            &db,
+            &[],
+            &p,
+            ANCHOR,
+            signed_verdict(&tx, kp_for(&members, juror), true, T + 10),
+            T + 10,
+            &test_station().public_key(),
+        )
+        .unwrap();
+    }
+    let appeal = |opened_at: i64| {
+        open_escalation(
+            &db,
+            &[],
+            &p,
+            ANCHOR,
+            signed_escalation(&tx, &alice, EscalationReason::Appeal, opened_at),
+            T + 20,
+            &test_station().public_key(),
+        )
+    };
+    let latest_allowed = T + 20 + CLOCK_SKEW_TOLERANCE_SECS;
+
+    assert_eq!(refusal(appeal(latest_allowed + 1)), FUTURE_DATED);
+    appeal(latest_allowed).unwrap();
 }
 
 #[test]
