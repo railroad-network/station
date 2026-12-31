@@ -195,17 +195,20 @@ pub fn status(data_dir: &Path) -> Result<RecoveryStatus> {
 
 /// Re-derives one holder's `rrnrecovery:` shard payload for redelivery.
 pub fn shard_for(data_dir: &Path, holder: &str) -> Result<HolderShard> {
+    let wanted: Address = holder
+        .parse()
+        .with_context(|| format!("invalid holder address {holder:?}"))?;
     let package = load_package(data_dir)?;
     let index = package
         .shards
         .iter()
-        .position(|s| s.holder.to_string() == holder)
+        .position(|s| s.holder.public_key() == wanted.public_key())
         .with_context(|| format!("{holder} is not a holder in the current recovery setup"))?;
     let payload = package
         .shard_payload(index)
         .context("build shard payload")?;
     Ok(HolderShard {
-        address: holder.to_string(),
+        address: package.shards[index].holder.to_string(),
         qr_payload: qr_payload(&payload),
     })
 }
@@ -427,6 +430,17 @@ mod tests {
             shard_for(dir.path(), &holder_addr()).is_err(),
             "unknown holder rejected"
         );
+    }
+
+    #[test]
+    fn shard_for_finds_a_holder_under_either_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_wallet(dir.path(), "pw");
+        let holders = vec![holder_addr(), holder_addr()];
+        setup(dir.path(), "pw", &holders, 2).unwrap();
+
+        let shown = shard_for(dir.path(), &holders[1].to_uppercase()).unwrap();
+        assert_eq!(shown.address, holders[1]);
     }
 
     #[test]
