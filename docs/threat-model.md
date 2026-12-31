@@ -4174,8 +4174,8 @@ pipeline enforces.
   field. The HTTP status, and an exact match of a short body against the
   client's own table, choose one of the client's own sentences. *Residual
   risk:* whoever answers still chooses among those sentences, or blocks the
-  request. *Status:* the phone app meets this (RRN-M-024 in its audit report).
-  `rrn wallet` words the not-paired, replay and clock-skew refusals of
+  request. *Status:* the phone app words each refusal itself and shows no
+  unsigned body (RRN-M-024 in its audit report). `rrn wallet` words the not-paired, replay and clock-skew refusals of
   `/rpc` itself and prints the body of every other refusal, pairing included.
   It also prints the station address of a pairing offer that does not match its
   pin, before it checks the signature.
