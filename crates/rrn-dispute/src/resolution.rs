@@ -104,13 +104,11 @@ pub fn append_verdict(
 
     let info = disputed_info(db, &proposal_id, station)?;
     let admitted_at = admission_instant(db, now)?;
-    // A verdict cannot be dated into the future (beyond clock skew), nor be
-    // admitted after the resolution window has closed (the dispute is lapsing by
-    // then). The signed `cast_at` is bounded only from above; it enters no window.
-    if cast_at > admitted_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS)
-        || admitted_at > info.opened_at.saturating_add(params.window_seconds)
-    {
-        return Err(Error::NotSeated);
+    if admitted_at > info.opened_at.saturating_add(params.window_seconds) {
+        return Err(Error::WindowClosed);
+    }
+    if cast_at > admitted_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
+        return Err(Error::FutureDated);
     }
 
     let existing = verdicts(db, &proposal_id, info.opened_seq)?;
@@ -148,13 +146,15 @@ pub fn append_verdict(
 /// electorate because the jury cannot seat a panel, or to appeal its ruling
 /// (ADR-0014 §5).
 ///
-/// Errors — without writing — on a bad signature, a signer who is not the named
-/// initiator, or an initiator who is not a party ([`Error::BadEscalation`]); a
-/// transaction that is not disputed ([`Error::NotDisputed`]); a dispute already
-/// escalated ([`Error::AlreadyEscalated`]); or a reason that does not match the
-/// dispute's state — an appeal without a live jury ruling in its appeal window, or a
-/// cannot-seat escalation when the pool can in fact seat a panel
-/// ([`Error::NotEscalatable`]).
+/// Errors — without writing — on a bad signature or a signer who is not the named
+/// initiator ([`Error::BadEscalation`]); an initiator who is not a party
+/// ([`Error::NotAParty`]); a transaction that is not disputed
+/// ([`Error::NotDisputed`]); a dispute already escalated
+/// ([`Error::AlreadyEscalated`]); an `opened_at` later than the station's clock
+/// ([`Error::FutureDated`]); an appeal past its appeal window, or any escalation
+/// past the dispute's window ([`Error::WindowClosed`]); or a reason that does not
+/// match the dispute's state — an appeal without a jury ruling, or a cannot-seat
+/// escalation when the pool can in fact seat a panel ([`Error::NotEscalatable`]).
 pub fn open_escalation(
     db: &Database,
     founders: &[Address],
@@ -172,7 +172,7 @@ pub fn open_escalation(
 
     let info = disputed_info(db, &record.proposal_id, station)?;
     if record.initiator != info.sender && record.initiator != info.receiver {
-        return Err(Error::BadEscalation);
+        return Err(Error::NotAParty);
     }
     if escalation_of(db, &record.proposal_id, info.opened_seq)?.is_some() {
         return Err(Error::AlreadyEscalated);
@@ -183,7 +183,7 @@ pub fn open_escalation(
     // but that is input hygiene, not a freshness floor (ADR-0022 drops the floor: an
     // old `opened_at` may be legitimately carried).
     if record.opened_at > now {
-        return Err(Error::NotEscalatable);
+        return Err(Error::FutureDated);
     }
     let admitted_at = admission_instant(db, now)?;
 
@@ -198,7 +198,15 @@ pub fn open_escalation(
         station,
     )?;
     if !escalation_applies(&record, admitted_at, &info, &jury, params) {
-        return Err(Error::NotEscalatable);
+        let deadline = match (record.reason, jury.ruled_at) {
+            (EscalationReason::Appeal, Some(ruled_at)) => appeal_deadline(ruled_at, &info, params),
+            _ => info.opened_at.saturating_add(params.window_seconds),
+        };
+        return Err(if admitted_at > deadline {
+            Error::WindowClosed
+        } else {
+            Error::NotEscalatable
+        });
     }
 
     AppendLog::new(db).append(escalation, now)?;
@@ -210,11 +218,12 @@ pub fn open_escalation(
 ///
 /// Errors — without writing — on a bad signature or signer/voter mismatch
 /// ([`Error::BadBallot`]); a transaction that is not disputed
-/// ([`Error::NotDisputed`]); no open escalation ([`Error::NotEscalated`]); a voter
-/// who is not in the escalation electorate, a ballot admitted outside the
-/// escalation window, or a `cast_at` dated into the future beyond the clock-skew
-/// tolerance ([`Error::NotEligible`]); or a second ballot from the same voter
-/// ([`Error::AlreadyVoted`]).
+/// ([`Error::NotDisputed`]); no open escalation ([`Error::NotEscalated`]); a ballot
+/// admitted outside the escalation window ([`Error::WindowClosed`]); a `cast_at`
+/// dated into the future beyond the clock-skew tolerance ([`Error::FutureDated`]);
+/// a voter who is a party ([`Error::PartyCannotVote`]) or otherwise not in the
+/// escalation electorate ([`Error::VoterNotEstablished`]); or a second ballot from
+/// the same voter ([`Error::AlreadyVoted`]).
 ///
 /// The window is judged at the ballot's **admission** instant, never the
 /// voter-signed `cast_at`, which is testimony (ADR-0022 §1, §3, §5).
@@ -243,12 +252,17 @@ pub fn append_escalation_ballot(
 
     let electorate = escalation_electorate(db, founders, &info, esc_admitted_at, esc_seq, station)?;
     let admitted_at = admission_instant(db, now)?;
-    if !electorate.contains(&voter)
-        || admitted_at < esc_admitted_at
-        || admitted_at > close
-        || cast_at > admitted_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS)
-    {
-        return Err(Error::NotEligible);
+    if admitted_at < esc_admitted_at || admitted_at > close {
+        return Err(Error::WindowClosed);
+    }
+    if cast_at > admitted_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
+        return Err(Error::FutureDated);
+    }
+    if voter == info.sender || voter == info.receiver {
+        return Err(Error::PartyCannotVote);
+    }
+    if !electorate.contains(&voter) {
+        return Err(Error::VoterNotEstablished);
     }
 
     if escalation_ballots(db, &proposal_id, esc_seq)?.contains_key(&voter) {
@@ -344,12 +358,8 @@ fn decide(
             // A ruling is not enacted until its appeal window closes, giving a party
             // the chance to escalate it — bounded, like everything, by the main
             // window.
-            let appeal_deadline = jury
-                .ruled_at
-                .expect("a terminal tally has a ruling time")
-                .saturating_add(params.appeal_window_seconds)
-                .min(main_close);
-            if now <= appeal_deadline {
+            let ruled_at = jury.ruled_at.expect("a terminal tally has a ruling time");
+            if now <= appeal_deadline(ruled_at, &info, params) {
                 Ok(Resolution::AwaitingAppeal)
             } else {
                 Ok(match outcome {
@@ -426,10 +436,7 @@ fn escalation_applies(
         // ruling's appeal window.
         EscalationReason::Appeal => match (jury.outcome, jury.ruled_at) {
             (Some(_), Some(ruled_at)) => {
-                let deadline = ruled_at
-                    .saturating_add(params.appeal_window_seconds)
-                    .min(main_close);
-                admitted_at >= ruled_at && admitted_at <= deadline
+                admitted_at >= ruled_at && admitted_at <= appeal_deadline(ruled_at, info, params)
             }
             _ => false,
         },
@@ -473,6 +480,12 @@ fn decide_escalation(
         Some(DisputeOutcome::Rejected) => Resolution::EscalationRejected,
         None => Resolution::EscalationLapsed,
     })
+}
+
+fn appeal_deadline(ruled_at: i64, info: &DisputedInfo, params: &DisputeParams) -> i64 {
+    ruled_at
+        .saturating_add(params.appeal_window_seconds)
+        .min(info.opened_at.saturating_add(params.window_seconds))
 }
 
 /// An escalation's effective close: its own sub-window, never past the dispute's

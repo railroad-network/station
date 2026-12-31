@@ -6227,7 +6227,7 @@ impl Core {
                 proposal.payload.effective_tier()
             }
             // A transaction past `Proposed` can never be confirmed: let the
-            // engine refuse it (`NotProposed`, carried as the final `tx-closed`)
+            // engine refuse it (carried as the final `tx-closed`)
             // rather than answer the transient `tier2-stake` for it.
             Some(_) => return Ok(None),
             // An unknown proposal falls through as Tier 1; the engine is what
@@ -8131,7 +8131,7 @@ fn map_refusal(e: &rrn_ledger::Error) -> RefusalReason {
         // The transaction exists but is past `Proposed` (confirmed by another
         // confirmation, settled, cancelled, disputed). It never returns, so the
         // refusal is final.
-        LE::NotProposed => RefusalReason::TransactionClosed,
+        LE::AlreadyConfirmed | LE::NoLongerOpen => RefusalReason::TransactionClosed,
         // Certificate-backed spend / return refusals (ADR-0021 §3–§5). Each has a
         // machine-stable slug so a courier's owner (and the evidence
         // assembly) can branch on the exact cause. `UnknownCertificate` and
@@ -8605,17 +8605,23 @@ fn dispute_err(e: rrn_dispute::Error) -> rpc::RpcError {
         NotDisputed
         | BadVerdict
         | NotSeated
+        | WindowClosed
+        | FutureDated
         | AlreadyVoted
         | BadEscalation
+        | NotAParty
         | BadBallot
         | NotEscalatable
         | AlreadyEscalated
-        | NotEligible
+        | PartyCannotVote
+        | VoterNotEstablished
         | NotEscalated
         | NoEquivocationCase
         | BadEquivocationBallot
         | BadReseat
-        | NotReseatable => invalid_params(e.to_string()),
+        | NotReseatable
+        | SubjectCannotReseat
+        | RequesterNotEstablished => invalid_params(e.to_string()),
     }
 }
 

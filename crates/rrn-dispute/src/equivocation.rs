@@ -858,10 +858,11 @@ pub fn resolve_equivocation(
 ///
 /// Errors — without writing — on a bad signature or signer/juror mismatch
 /// ([`Error::BadEquivocationBallot`]); no case for the named record
-/// ([`Error::NoEquivocationCase`]); a ballot in an unknown round, admitted outside
-/// that round's window, from a juror who does not hold a live seat then, or whose
-/// `cast_at` is dated into the future beyond the clock-skew tolerance
-/// ([`Error::NotSeated`]); or a second ballot from the same juror in that round
+/// ([`Error::NoEquivocationCase`]); a ballot in an unknown round, or from a juror
+/// who does not hold a live seat at its admission ([`Error::NotSeated`]); one
+/// admitted at or after its round's close ([`Error::WindowClosed`]); a `cast_at`
+/// dated into the future beyond the clock-skew tolerance
+/// ([`Error::FutureDated`]); or a second ballot from the same juror in that round
 /// ([`Error::AlreadyVoted`]).
 pub fn append_equivocation_ballot(
     db: &Database,
@@ -885,11 +886,6 @@ pub fn append_equivocation_ballot(
 
     let case = case_for_record(db, &equivocation_id, station)?.ok_or(Error::NoEquivocationCase)?;
     let admitted_at = admission_instant(db, now)?;
-    // The asserted `cast_at` is testimony, bounded only against future-dating
-    // (ADR-0022 §3).
-    if cast_at > admitted_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
-        return Err(Error::NotSeated);
-    }
     let records = CaseRecords::read(db)?;
     let rounds = rounds(
         db,
@@ -906,7 +902,10 @@ pub fn append_equivocation_ballot(
         .find(|(r, _)| r.index == round)
         .ok_or(Error::NotSeated)?;
     if admitted_at >= round_anchor.closes_at(params) {
-        return Err(Error::NotSeated);
+        return Err(Error::WindowClosed);
+    }
+    if cast_at > admitted_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
+        return Err(Error::FutureDated);
     }
 
     if round_ballots(&case, &records, round_anchor, params).contains_key(&juror) {
@@ -935,9 +934,10 @@ pub fn append_equivocation_ballot(
 ///
 /// Errors — without writing — on a bad signature or signer/requester mismatch
 /// ([`Error::BadReseat`]); no case for the named record
-/// ([`Error::NoEquivocationCase`]); or a request that does not open the round after
-/// a genuinely lapsed current round, or whose requester is not an established
-/// non-subject member ([`Error::NotReseatable`]).
+/// ([`Error::NoEquivocationCase`]); a request that does not open the round after
+/// a genuinely lapsed current round ([`Error::NotReseatable`]); or a requester who
+/// is the case's subject ([`Error::SubjectCannotReseat`]) or not an established
+/// member ([`Error::RequesterNotEstablished`]).
 pub fn append_equivocation_reseat(
     db: &Database,
     founders: &[Address],
@@ -985,7 +985,11 @@ pub fn append_equivocation_reseat(
         will_be_seq,
         station,
     )? {
-        return Err(Error::NotReseatable);
+        return Err(if requester == case.subject {
+            Error::SubjectCannotReseat
+        } else {
+            Error::RequesterNotEstablished
+        });
     }
 
     AppendLog::new(db).append(reseat, now)?;

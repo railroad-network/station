@@ -275,7 +275,8 @@ impl<'db> Engine<'db> {
             LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
         let proposal = match snapshot.get(&c.proposal_id) {
             Some(TransactionState::Proposed { proposal }) => proposal,
-            Some(_) => return Err(Error::NotProposed),
+            Some(TransactionState::Confirmed { .. }) => return Err(Error::AlreadyConfirmed),
+            Some(_) => return Err(Error::NoLongerOpen),
             None => return Err(Error::UnknownTransaction),
         };
         let p = &proposal.payload;
@@ -504,7 +505,8 @@ impl<'db> Engine<'db> {
             LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
         match snapshot.get(tx_id) {
             Some(TransactionState::Proposed { .. }) => {}
-            Some(_) => return Err(Error::NotProposed),
+            Some(TransactionState::Confirmed { .. }) => return Err(Error::AlreadyConfirmed),
+            Some(_) => return Err(Error::NoLongerOpen),
             None => return Err(Error::UnknownTransaction),
         }
 
@@ -1015,7 +1017,7 @@ mod tests {
         };
         assert!(matches!(
             engine.submit_confirmation(SignedConfirmation::sign(c, &bob), 200),
-            Err(Error::NotProposed)
+            Err(Error::NoLongerOpen)
         ));
     }
 

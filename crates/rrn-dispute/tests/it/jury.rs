@@ -945,7 +945,7 @@ fn escalation_and_ballot_gates_refuse_the_illegitimate() {
         T + 5,
         &test_station().public_key(),
     );
-    assert!(matches!(err, Err(rrn_dispute::Error::BadEscalation)));
+    assert!(matches!(err, Err(rrn_dispute::Error::NotAParty)));
 }
 
 #[test]
@@ -975,7 +975,7 @@ fn escalation_ballot_gate_refuses_ineligible_double_and_out_of_window() {
         T + 10,
         &test_station().public_key(),
     );
-    assert!(matches!(err, Err(rrn_dispute::Error::NotEligible)));
+    assert!(matches!(err, Err(rrn_dispute::Error::VoterNotEstablished)));
 
     // A ballot dated into the future beyond the clock-skew tolerance is refused;
     // its signed `cast_at` is testimony, bounded only from above (ADR-0022 §3).
@@ -987,7 +987,7 @@ fn escalation_ballot_gate_refuses_ineligible_double_and_out_of_window() {
         T + 10,
         &test_station().public_key(),
     );
-    assert!(matches!(err, Err(rrn_dispute::Error::NotEligible)));
+    assert!(matches!(err, Err(rrn_dispute::Error::FutureDated)));
 
     // The lone member votes once, then a second ballot is refused.
     append_escalation_ballot(
@@ -1063,7 +1063,7 @@ fn the_escalation_window_is_clamped_to_the_main_window() {
         T + 150,
         &test_station().public_key(),
     );
-    assert!(matches!(err, Err(rrn_dispute::Error::NotEligible)));
+    assert!(matches!(err, Err(rrn_dispute::Error::WindowClosed)));
 }
 
 #[test]
@@ -1529,7 +1529,7 @@ fn a_back_dated_vouch_cannot_pack_the_escalation_electorate() {
         esc_at + 10,
         &test_station().public_key(),
     );
-    assert!(matches!(err, Err(rrn_dispute::Error::NotEligible)));
+    assert!(matches!(err, Err(rrn_dispute::Error::VoterNotEstablished)));
 }
 
 #[test]
@@ -1752,7 +1752,7 @@ fn a_late_voter_cannot_backdate_an_escalation_ballot() {
         T + 150,
         &test_station().public_key(),
     );
-    assert!(matches!(err, Err(rrn_dispute::Error::NotEligible)));
+    assert!(matches!(err, Err(rrn_dispute::Error::WindowClosed)));
 
     // A raw-appended copy is not counted either: it was admitted at T+150.
     AppendLog::new(&db)
@@ -1798,7 +1798,7 @@ fn a_future_dated_verdict_is_refused_and_an_old_one_is_admitted() {
         now,
         &test_station().public_key(),
     );
-    assert!(matches!(err, Err(rrn_dispute::Error::NotSeated)));
+    assert!(matches!(err, Err(rrn_dispute::Error::FutureDated)));
 
     // Dated a day ago — before the dispute even opened — from a juror still seated:
     // admitted, because only the admission is windowed.
@@ -2007,4 +2007,164 @@ fn an_escalation_entry_before_the_dispute_does_not_count() {
         &test_station().public_key(),
     )
     .unwrap();
+}
+
+const WINDOW_CLOSED: &str = "the window for this action has closed";
+const FUTURE_DATED: &str =
+    "record is dated ahead of the station's clock; check this device's date and time";
+
+fn refusal<T: std::fmt::Debug>(result: Result<T, rrn_dispute::Error>) -> String {
+    result.unwrap_err().to_string()
+}
+
+#[test]
+fn a_refused_verdict_names_its_cause() {
+    let db = fresh_db();
+    let members = establish_members(&db, &test_station(), 5, T);
+    let (alice, bob) = (Keypair::generate(), Keypair::generate());
+    let tx = append_disputed(&db, &alice, &bob, 300, T);
+    let p = params();
+    let juror = kp_for(&members, &sequence(&db, &tx, &p)[0]);
+    let verdict = |cast_at: i64, now: i64| {
+        refusal(append_verdict(
+            &db,
+            &[],
+            &p,
+            ANCHOR,
+            signed_verdict(&tx, juror, true, cast_at),
+            now,
+            &test_station().public_key(),
+        ))
+    };
+    let ahead = CLOCK_SKEW_TOLERANCE_SECS + 1;
+
+    assert_eq!(verdict(T + 1001, T + 1001), WINDOW_CLOSED);
+    assert_eq!(verdict(T + 1001 + ahead, T + 1001), WINDOW_CLOSED);
+    assert_eq!(verdict(T + 10 + ahead, T + 10), FUTURE_DATED);
+}
+
+#[test]
+fn a_refused_escalation_names_its_cause() {
+    let db = fresh_db();
+    let members = establish_members(&db, &test_station(), 5, T);
+    let (alice, bob) = (Keypair::generate(), Keypair::generate());
+    let tx = append_disputed(&db, &alice, &bob, 300, T);
+    let p = esc_params();
+    let open = |record: SignedEscalation, now: i64| {
+        refusal(open_escalation(
+            &db,
+            &[],
+            &p,
+            ANCHOR,
+            record,
+            now,
+            &test_station().public_key(),
+        ))
+    };
+    let by_alice = |reason, opened_at| signed_escalation(&tx, &alice, reason, opened_at);
+    let not_right_now = "the dispute cannot be escalated for the stated reason right now";
+
+    let stranger = Keypair::generate();
+    assert_eq!(
+        open(
+            signed_escalation(&tx, &stranger, EscalationReason::CannotSeat, T + 5),
+            T + 5
+        ),
+        "only a party to the dispute may escalate it"
+    );
+    let signed_by_someone_else = SignedEscalation::sign(
+        EscalationRecord {
+            proposal_id: tx,
+            initiator: addr(&alice),
+            reason: EscalationReason::CannotSeat,
+            opened_at: T + 5,
+        },
+        &bob,
+    );
+    assert_eq!(
+        open(signed_by_someone_else, T + 5),
+        "escalation signature is invalid or does not match the named initiator"
+    );
+    assert_eq!(
+        open(by_alice(EscalationReason::CannotSeat, T + 6), T + 5),
+        FUTURE_DATED
+    );
+    assert_eq!(
+        open(by_alice(EscalationReason::CannotSeat, T + 5), T + 5),
+        not_right_now
+    );
+    assert_eq!(
+        open(by_alice(EscalationReason::Appeal, T + 5), T + 5),
+        not_right_now
+    );
+
+    let seq = sequence(&db, &tx, &p);
+    for juror in &seq[..2] {
+        append_verdict(
+            &db,
+            &[],
+            &p,
+            ANCHOR,
+            signed_verdict(&tx, kp_for(&members, juror), true, T + 10),
+            T + 10,
+            &test_station().public_key(),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        open(by_alice(EscalationReason::Appeal, T + 1011), T + 1011),
+        WINDOW_CLOSED
+    );
+    assert_eq!(
+        open(
+            by_alice(EscalationReason::CannotSeat, T + 100_001),
+            T + 100_001
+        ),
+        WINDOW_CLOSED
+    );
+}
+
+#[test]
+fn a_refused_escalation_ballot_names_its_cause() {
+    let db = fresh_db();
+    let (alice, _bob, lone, tx) = cannot_seat_setup(&db);
+    let p = esc_params();
+    open_escalation(
+        &db,
+        &[],
+        &p,
+        ANCHOR,
+        signed_escalation(&tx, &alice, EscalationReason::CannotSeat, T + 5),
+        T + 5,
+        &test_station().public_key(),
+    )
+    .unwrap();
+    let ballot = |voter: &Keypair, cast_at: i64, now: i64| {
+        refusal(append_escalation_ballot(
+            &db,
+            &[],
+            &p,
+            signed_ballot(&tx, voter, true, cast_at),
+            now,
+            &test_station().public_key(),
+        ))
+    };
+    let stranger = Keypair::generate();
+    let after_close = T + 5 + p.escalation_window_seconds + 1;
+
+    assert_eq!(
+        ballot(&alice, T + 10, T + 10),
+        "a party to the dispute may not vote on its escalation"
+    );
+    assert_eq!(
+        ballot(&stranger, T + 10, T + 10),
+        "voter was not an established member when the dispute was escalated"
+    );
+    assert_eq!(
+        ballot(&lone, T + 10 + CLOCK_SKEW_TOLERANCE_SECS + 1, T + 10),
+        FUTURE_DATED
+    );
+    for voter in [&lone, &alice, &stranger] {
+        assert_eq!(ballot(voter, after_close, after_close), WINDOW_CLOSED);
+    }
 }

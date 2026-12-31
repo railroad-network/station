@@ -166,38 +166,50 @@ pub enum Error {
     /// names.
     #[error("verdict signature is invalid or does not match the named juror")]
     BadVerdict,
-    /// The juror is not seated on the panel as of the verdict's admission — never
-    /// drawn, already replaced as a no-show, or past their response deadline — or
-    /// the verdict is dated into the future beyond the clock-skew tolerance, or it
-    /// is admitted after its dispute's window closed or at or after its equivocation
-    /// round's window closed.
+    /// The juror is not seated on the panel as of the verdict's or ballot's
+    /// admission — never drawn, already replaced as a no-show, or past their
+    /// response deadline — or an equivocation ballot names a round that does not
+    /// exist.
     #[error("juror does not hold a live seat on the panel")]
     NotSeated,
+    /// The record was admitted outside the window for what it does: a verdict
+    /// after its dispute's window, an escalation after the appeal or dispute
+    /// window, an escalation ballot after the vote closed, or an equivocation
+    /// ballot at or after its round closed.
+    #[error("the window for this action has closed")]
+    WindowClosed,
+    /// The record's signed time is later than the station allows.
+    #[error("record is dated ahead of the station's clock; check this device's date and time")]
+    FutureDated,
     /// The juror has already cast a verdict on this dispute; a verdict is final.
     #[error("juror has already voted on this dispute")]
     AlreadyVoted,
-    /// An escalation record's signature did not verify, its signer is not the named
-    /// initiator, or the initiator is not a party to the disputed transaction.
-    #[error("escalation signature is invalid, or the initiator is not a party")]
+    /// An escalation record's signature did not verify, or its signer is not the
+    /// named initiator.
+    #[error("escalation signature is invalid or does not match the named initiator")]
     BadEscalation,
+    /// The escalation's initiator is not a party to the disputed transaction.
+    #[error("only a party to the dispute may escalate it")]
+    NotAParty,
     /// An escalation ballot's signature did not verify, or its signer is not the
     /// named voter.
     #[error("escalation ballot signature is invalid or does not match the named voter")]
     BadBallot,
     /// The escalation's reason does not match the dispute's state — an appeal with
-    /// no jury ruling or outside the appeal window, or a cannot-seat escalation
-    /// when the pool can in fact seat a panel.
+    /// no jury ruling, or a cannot-seat escalation when the pool can in fact seat
+    /// a panel.
     #[error("the dispute cannot be escalated for the stated reason right now")]
     NotEscalatable,
     /// The dispute has already been escalated; a dispute escalates at most once.
     #[error("this dispute has already been escalated")]
     AlreadyEscalated,
-    /// The voter is not an established, non-party member of the escalation
-    /// electorate as of the escalation's admission, the ballot's admission falls
-    /// outside the escalation window, or the ballot is dated into the future beyond
-    /// the clock-skew tolerance.
-    #[error("voter is not eligible to vote in this escalation")]
-    NotEligible,
+    /// An escalation ballot's voter is a party to the disputed transaction.
+    #[error("a party to the dispute may not vote on its escalation")]
+    PartyCannotVote,
+    /// An escalation ballot's voter is not in the electorate as of the
+    /// escalation's admission.
+    #[error("voter was not an established member when the dispute was escalated")]
+    VoterNotEstablished,
     /// There is no open escalation on this dispute to vote in.
     #[error("this dispute has not been escalated")]
     NotEscalated,
@@ -215,10 +227,17 @@ pub enum Error {
     #[error("re-seat request signature is invalid or does not match the named requester")]
     BadReseat,
     /// An equivocation case cannot be re-seated for the stated round right now — the
-    /// case is not in a `Lapsed` state, the requester is not an established
-    /// non-subject member, or the round does not follow the current one.
+    /// case is not in a `Lapsed` state, or the round does not follow the current
+    /// one.
     #[error("this equivocation case cannot be re-seated right now")]
     NotReseatable,
+    /// The member asking to re-seat an equivocation case is its subject.
+    #[error("the subject of a case cannot re-seat it")]
+    SubjectCannotReseat,
+    /// The member asking to re-seat an equivocation case is not an established
+    /// member.
+    #[error("the requester is not an established member")]
+    RequesterNotEstablished,
 }
 
 /// Convenience alias for dispute results.

@@ -78,7 +78,7 @@ fn run_once() -> (i64, i64, u64) {
     // the transaction is no longer in the Proposed state.
     assert!(matches!(
         engine.submit_confirmation(signed_confirmation, 10),
-        Err(Error::NotProposed)
+        Err(Error::NoLongerOpen)
     ));
 
     // Final state is Settled, and balances reflect exactly one application.
@@ -106,4 +106,48 @@ fn replayed_operations_do_not_change_final_state() {
         assert_eq!(run_once(), first);
     }
     assert_eq!(first, (-300, 300, 4));
+}
+
+#[test]
+fn a_refused_confirmation_names_its_cause() {
+    let db = Database::open_in_memory().unwrap();
+    migrations::run(&db).unwrap();
+    let (alice, bob, station) = (
+        Keypair::generate(),
+        Keypair::generate(),
+        Keypair::generate(),
+    );
+    let mut engine = Engine::new(&db, station.clone());
+    enroll(&db, &station, &alice);
+    let proposal = TransactionProposal::new(addr(&alice), addr(&bob), 300, None, 0, 1, 1_000_000);
+    let tx_id = proposal.id;
+    engine
+        .submit_proposal(SignedProposal::sign(proposal, &alice), 1)
+        .unwrap();
+    let confirmation = SignedConfirmation::sign(
+        TransactionConfirmation {
+            proposal_id: tx_id,
+            confirmer: addr(&bob),
+            confirmed_at: 10,
+        },
+        &bob,
+    );
+    engine
+        .submit_confirmation(confirmation.clone(), 10)
+        .unwrap();
+
+    let again = engine.submit_confirmation(confirmation.clone(), 11);
+    assert_eq!(
+        again.unwrap_err().to_string(),
+        "transaction has already been confirmed"
+    );
+
+    Settler::new(&db, station, SettlementConfig::uniform(WINDOW))
+        .settle(&tx_id, 10 + WINDOW as i64)
+        .unwrap();
+    let after = engine.submit_confirmation(confirmation, 10 + WINDOW as i64);
+    assert_eq!(
+        after.unwrap_err().to_string(),
+        "transaction is no longer open: it was settled, cancelled or disputed"
+    );
 }

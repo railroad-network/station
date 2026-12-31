@@ -187,10 +187,14 @@ pub enum Error {
     /// No transaction with the given id exists in the log.
     #[error("transaction not found")]
     UnknownTransaction,
-    /// The transaction is not in `Proposed` state, so it cannot be confirmed or
+    /// The transaction is already `Confirmed`, so it cannot be confirmed again or
     /// cancelled.
-    #[error("transaction is not in the Proposed state")]
-    NotProposed,
+    #[error("transaction has already been confirmed")]
+    AlreadyConfirmed,
+    /// The transaction is `Settled`, `Cancelled` or `Disputed`, so it can no
+    /// longer be confirmed or cancelled.
+    #[error("transaction is no longer open: it was settled, cancelled or disputed")]
+    NoLongerOpen,
     /// The transaction is not in `Confirmed` state, so it cannot be settled.
     #[error("transaction is not in the Confirmed state")]
     NotConfirmed,
