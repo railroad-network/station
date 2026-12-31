@@ -179,7 +179,7 @@ pub enum Error {
     #[error("the window for this action has closed")]
     WindowClosed,
     /// The record's signed time is later than the station allows.
-    #[error("record is dated in the future; check this device's date and time")]
+    #[error("record is dated ahead of the station's clock; check this device's date and time")]
     FutureDated,
     /// The juror has already cast a verdict on this dispute; a verdict is final.
     #[error("juror has already voted on this dispute")]
@@ -236,7 +236,7 @@ pub enum Error {
     SubjectCannotReseat,
     /// The member asking to re-seat an equivocation case is not an established
     /// member.
-    #[error("only an established member may re-seat a case")]
+    #[error("the requester is not an established member")]
     RequesterNotEstablished,
 }
 

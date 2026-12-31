@@ -2010,7 +2010,8 @@ fn an_escalation_entry_before_the_dispute_does_not_count() {
 }
 
 const WINDOW_CLOSED: &str = "the window for this action has closed";
-const FUTURE_DATED: &str = "record is dated in the future; check this device's date and time";
+const FUTURE_DATED: &str =
+    "record is dated ahead of the station's clock; check this device's date and time";
 
 fn refusal<T: std::fmt::Debug>(result: Result<T, rrn_dispute::Error>) -> String {
     result.unwrap_err().to_string()

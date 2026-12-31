@@ -1258,7 +1258,7 @@ fn a_refused_equivocation_ballot_names_its_cause() {
     );
     assert_eq!(
         future_dated.unwrap_err().to_string(),
-        "record is dated in the future; check this device's date and time"
+        "record is dated ahead of the station's clock; check this device's date and time"
     );
     assert_eq!(
         fx.cast(juror, CLOSE).unwrap_err().to_string(),
@@ -1301,6 +1301,6 @@ fn a_refused_reseat_names_its_cause() {
     );
     assert_eq!(
         reseat(&kp("equiv:stranger"), T + 1000),
-        "only an established member may re-seat a case"
+        "the requester is not an established member"
     );
 }
