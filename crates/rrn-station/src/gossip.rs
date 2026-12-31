@@ -145,6 +145,8 @@ pub struct ConnectivityState {
     /// supervisor, read by the status handler; `Disabled` until the supervisor
     /// says otherwise (and forever, when `[sidecar] enabled = false`).
     pub sidecar: Mutex<crate::sidecar::SidecarState>,
+    /// The radio adapter's live posture, written by the DTN transport loop.
+    pub adapter: Mutex<crate::reticulum::AdapterState>,
 }
 
 impl ConnectivityState {
@@ -158,6 +160,7 @@ impl ConnectivityState {
             mobile_bound: AtomicBool::new(false),
             peer_health: Mutex::new(HashMap::new()),
             sidecar: Mutex::new(crate::sidecar::SidecarState::Disabled),
+            adapter: Mutex::new(crate::reticulum::AdapterState::Disabled),
         }
     }
 
@@ -169,6 +172,16 @@ impl ConnectivityState {
     /// A clone of the sidecar's current state, for the `status` RPC.
     pub fn sidecar_snapshot(&self) -> crate::sidecar::SidecarState {
         self.sidecar.lock().expect("sidecar mutex").clone()
+    }
+
+    /// Records the radio adapter's current [`AdapterState`](crate::reticulum::AdapterState).
+    pub fn set_adapter(&self, state: crate::reticulum::AdapterState) {
+        *self.adapter.lock().expect("adapter mutex") = state;
+    }
+
+    /// A clone of the radio adapter's current state, for the `status` RPC.
+    pub fn adapter_snapshot(&self) -> crate::reticulum::AdapterState {
+        self.adapter.lock().expect("adapter mutex").clone()
     }
 
     /// Records a round's outcome for `peer` and returns the reachability

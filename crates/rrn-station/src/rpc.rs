@@ -381,6 +381,10 @@ pub struct ConnectivityBlock {
     /// `disabled` on a station with no sidecar configured (or a bare test core).
     #[serde(default)]
     pub sidecar: SidecarStatus,
+    /// The radio adapter's posture. Defaults to `disabled` on a station with no
+    /// adapter configured.
+    #[serde(default)]
+    pub adapter: AdapterStatus,
 }
 
 /// Default `role` for a [`ConnectivityBlock`] deserialized from an older
@@ -410,6 +414,26 @@ impl Default for SidecarStatus {
         SidecarStatus {
             state: "disabled".to_string(),
             version: None,
+            reason: None,
+        }
+    }
+}
+
+/// The radio adapter's state in a [`ConnectivityBlock`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdapterStatus {
+    /// One of `disabled`, `waiting`, `running`, `restarting`.
+    pub state: String,
+    /// Why it was restarted and when the next attempt is; present only when
+    /// `restarting`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Default for AdapterStatus {
+    fn default() -> Self {
+        AdapterStatus {
+            state: "disabled".to_string(),
             reason: None,
         }
     }

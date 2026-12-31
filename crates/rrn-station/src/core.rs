@@ -1291,7 +1291,7 @@ impl Core {
         // Peer/mobile state comes from the shared connectivity snapshot the daemon
         // populates. A bare test core has none: report the configured surface with
         // no live reachability rather than fabricating any.
-        let (peers, mobile_listen, mobile_advertising, mobile_bound, sidecar) =
+        let (peers, mobile_listen, mobile_advertising, mobile_bound, sidecar, adapter) =
             match &self.connectivity {
                 Some(c) => {
                     let health = c.peer_health.lock().expect("peer_health mutex");
@@ -1309,6 +1309,7 @@ impl Core {
                         })
                         .collect();
                     let (state, version, reason) = c.sidecar_snapshot().describe();
+                    let (adapter_state, adapter_reason) = c.adapter_snapshot().describe();
                     (
                         peers,
                         c.mobile_listen.clone(),
@@ -1319,6 +1320,10 @@ impl Core {
                             version,
                             reason,
                         },
+                        rpc::AdapterStatus {
+                            state: adapter_state.to_string(),
+                            reason: adapter_reason,
+                        },
                     )
                 }
                 None => (
@@ -1327,6 +1332,7 @@ impl Core {
                     false,
                     false,
                     rpc::SidecarStatus::default(),
+                    rpc::AdapterStatus::default(),
                 ),
             };
 
@@ -1352,6 +1358,7 @@ impl Core {
                 pending_outbox,
                 pending_receipts,
                 sidecar,
+                adapter,
             },
         })
     }

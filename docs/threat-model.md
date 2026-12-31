@@ -4644,6 +4644,34 @@ now runs a second, unaudited runtime and process.
   traffic is external load the budget treats as bulk-class pressure); measuring
   its real cost on a live LoRa link remains a field-test item.
 
+#### Denial of service — a station that stops hearing its adapter
+
+- *Threat:* anyone who can reach the station over Reticulum, by radio or over a
+  TCP interface, needs no identity, pairing or membership to make Reticulum or
+  LXMF write a log line, for example by sending something it cannot parse. Those
+  lines go to standard output, which was also the adapter's frame stream. Once
+  the output buffer flushed, log text landed among the frames and the station
+  stopped receiving until it was restarted, while its status still showed the
+  carrier as running. Payments and receipts sent over that carrier went unheard.
+  Nothing already recorded was lost, and nothing could be forged.
+- *Mitigation:* the adapter keeps the frame stream on a descriptor of its own and
+  points standard output at its log stream before Reticulum or LXMF is imported,
+  so what they or Python print cannot reach the frames. An adapter whose output
+  ends, fails or holds something that is not a frame counts as down while its
+  process still runs: the station restarts it with a growing backoff, and `rrn
+  status` shows why. The station reads the log stream to its end whatever it
+  holds, keeps at most 512 bytes of a line and 20 lines in 10 seconds, and
+  escapes control characters.
+- *Residual:* the same sender can fill the rate limit, so the adapter's own
+  diagnostics can be among the lines not recorded. Text the Python installation
+  itself prints and flushes before the adapter's first line runs would still
+  reach the frame stream; the station then restarts the adapter and reports it.
+  A restart starts from an empty send queue, as after an adapter crash. Pushes
+  this station originated are sent again from the push table. Half-received
+  payloads and queued receipts, acks and requests are dropped without being
+  reported; a peer still owed a receipt gets one when it sends its bundle again,
+  which for a station's push is its next re-scan.
+
 #### Information disclosure — initiator anonymity and truncated-hash addressing
 
 - *Threat:* a network observer correlates traffic to deanonymize members, or

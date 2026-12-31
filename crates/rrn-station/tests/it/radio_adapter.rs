@@ -1,6 +1,3 @@
-//! The station's supervision of the radio adapter, with shell scripts standing in
-//! for `rnsd` and the adapter.
-
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
@@ -15,15 +12,13 @@ const RNSD: &str = "#!/bin/sh\n\
     if [ \"$1\" = --version ]; then echo 'rnsd 1.5.2'; exit 0; fi\n\
     exec sleep 3600\n";
 
-/// Opens a station that runs `adapter`, a shell script whose `$2` is the
-/// Reticulum config directory.
 async fn open_station(dir: &Path, adapter: &str) -> Station {
     const PASSPHRASE: &str = "adapter-passphrase";
     let rnsd = dir.join("rnsd");
     std::fs::write(&rnsd, RNSD).unwrap();
     std::fs::set_permissions(&rnsd, std::fs::Permissions::from_mode(0o755)).unwrap();
     let script = dir.join("adapter.sh");
-    std::fs::write(&script, adapter).unwrap();
+    std::fs::write(&script, format!("config_dir=$2\n{adapter}")).unwrap();
     let data = dir.join("data");
     Station::init(&data, PASSPHRASE).unwrap();
     std::fs::write(
@@ -48,7 +43,6 @@ async fn open_station(dir: &Path, adapter: &str) -> Station {
     .unwrap()
 }
 
-/// Polls `status` until the adapter block satisfies `done`, and returns it.
 async fn wait_for_adapter(
     client: &UnixClient,
     what: &str,
@@ -74,18 +68,16 @@ async fn wait_for_adapter(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_adapter_that_cannot_be_heard_is_restarted_and_sends_the_queued_push_again() {
     let dir = tempfile::tempdir().unwrap();
-    // The first run waits to be sent something, then puts a log line in the frame
-    // stream and stays running. Later runs record what they are sent.
     let station = open_station(
         dir.path(),
-        r#"echo run >> "$2/runs"
-n=$(wc -l < "$2/runs" | tr -d ' ')
+        r#"echo run >> "$config_dir/runs"
+n=$(wc -l < "$config_dir/runs" | tr -d ' ')
 if [ "$n" = 1 ]; then
   head -c 1 > /dev/null
   echo '[Notice] something happened'
   exec cat > /dev/null
 fi
-exec cat > "$2/sent-$n"
+exec cat > "$config_dir/sent-$n"
 "#,
     )
     .await;
