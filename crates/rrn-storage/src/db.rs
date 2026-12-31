@@ -58,9 +58,9 @@ impl Database {
 
     /// Borrows the underlying connection for query execution by sibling modules.
     ///
-    /// Transactions are taken via [`rusqlite::Connection::unchecked_transaction`]
-    /// (which borrows `&self`), so a shared borrow is sufficient throughout —
-    /// the single-writer model means there is never a competing transaction.
+    /// Transactions are opened from a shared borrow (rusqlite's unchecked
+    /// forms), so a shared borrow is sufficient throughout: each `Database` is
+    /// used by one thread, and never nests one transaction in another.
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
     }

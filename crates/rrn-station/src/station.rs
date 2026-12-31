@@ -63,9 +63,63 @@ pub const LISTING_INDEX_DIR: &str = "marketplace_index";
 /// checked when a backup is restored.
 pub const STARTUP_SIGNATURE_TAIL: u64 = 1024;
 
+/// The lock file in a directory a station process is using.
+pub const LOCK_FILE: &str = "station.lock";
+
+/// Exclusive use of a station directory by one process, until dropped. The
+/// operating system releases it when the process ends, however it ends, so the
+/// empty lock file is left in place and never needs cleaning up.
+#[derive(Debug)]
+pub struct DataDirLock {
+    _file: std::fs::File,
+}
+
+impl DataDirLock {
+    /// Takes the lock on `dir`. Fails, naming `dir`, when another process has
+    /// it, and when the disk cannot lock files.
+    pub fn acquire(dir: &Path) -> Result<Self> {
+        let path = dir.join(LOCK_FILE);
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            // Another user who can open the file can hold its lock.
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        let in_use = || {
+            anyhow::anyhow!(
+                "another station process is using {}; stop it first",
+                dir.display()
+            )
+        };
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(in_use()),
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "lock {}: a station directory must be on a disk that supports \
+                         file locks",
+                        path.display()
+                    )
+                })
+            }
+        }
+        // A station from a release that took no lock shows only by its socket.
+        if daemon_socket_live(dir) {
+            return Err(in_use());
+        }
+        Ok(Self { _file: file })
+    }
+}
+
 /// Whether a station daemon is serving on the socket in `boot_dir`. A socket
 /// file nothing listens on, left by a crash, does not count.
-pub fn daemon_socket_live(boot_dir: &Path) -> bool {
+fn daemon_socket_live(boot_dir: &Path) -> bool {
     let socket = boot_dir.join(SOCKET_FILE);
     #[cfg(unix)]
     {
@@ -119,6 +173,8 @@ pub struct Station {
     address: String,
     clock: Clock,
     config: StationConfig,
+    /// The data dir and, under the encrypted profile, the state dir.
+    _locks: (DataDirLock, Option<DataDirLock>),
 }
 
 impl Station {
@@ -128,6 +184,7 @@ impl Station {
     pub fn init(data_dir: &Path, passphrase: &str) -> Result<Address> {
         crate::fsutil::create_private_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
+        let _lock = DataDirLock::acquire(data_dir)?;
 
         let wallet_path = data_dir.join(WALLET_FILE);
         if wallet_path.exists() {
@@ -175,6 +232,8 @@ impl Station {
         // here so a locked node can read it.
         let config = crate::storage::admin::load_config(&data_dir).context("load config")?;
         refuse_encrypted_artifacts_without_profile(&data_dir, &config)?;
+        // Taken before anything in the directory is written.
+        let lock = DataDirLock::acquire(&data_dir)?;
         let config_path = data_dir.join(CONFIG_FILE);
         if !config_path.exists() {
             config.save(&config_path).context("write config")?;
@@ -234,6 +293,13 @@ impl Station {
                 );
             }
         }
+
+        // An encrypted station's state dir can also be named as a data dir of
+        // its own, so it is locked too, once it is known to be mounted.
+        let state_lock = layout
+            .is_encrypted()
+            .then(|| DataDirLock::acquire(layout.state_dir()))
+            .transpose()?;
 
         crate::backup::refuse_interrupted_restore(layout.state_dir())?;
 
@@ -740,6 +806,7 @@ impl Station {
             address,
             clock: params.clock,
             config,
+            _locks: (lock, state_lock),
         })
     }
 

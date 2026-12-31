@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use rrn_station::station::Station;
 
-const PASSPHRASE: &str = "data-dir-lock-test";
+pub(crate) const PASSPHRASE: &str = "data-dir-lock-test";
 const DEADLINE: Duration = Duration::from_secs(60);
 
-fn station(dir: &Path, args: &[&str]) -> Command {
+pub(crate) fn station(dir: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_station"));
     command
         .arg("--data-dir")
@@ -115,7 +115,7 @@ fn finish(mut command: Command) -> Output {
 }
 
 #[track_caller]
-fn assert_refused(command: Command, dir: &Path) {
+pub(crate) fn assert_refused(command: Command, dir: &Path) {
     let out = finish(command);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let expected = format!(

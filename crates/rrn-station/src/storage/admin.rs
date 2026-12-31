@@ -473,23 +473,15 @@ mod linux {
         threshold: u8,
         confirm_shares: &mut dyn FnMut(&ArmedVmk) -> Result<()>,
     ) -> Result<()> {
+        // A live daemon would keep appending to the plaintext DB after the
+        // snapshot, and the erase below would pull the file out from under it.
+        let _lock = crate::station::DataDirLock::acquire(data_dir)?;
         let config = load_config(data_dir)?;
         if config.storage.at_rest == AtRestProfile::Encrypted {
             bail!("this station is already running the encrypted profile");
         }
 
         crate::backup::refuse_interrupted_restore(data_dir)?;
-
-        // Refuse to migrate under a live daemon: it would keep appending to the
-        // plaintext DB after the snapshot, and those records would be lost (and the
-        // erase below would pull the file out from under it).
-        if crate::station::daemon_socket_live(data_dir) {
-            bail!(
-                "a station daemon appears to be running (its socket {} accepts connections) — \
-                 stop it before `encrypt-in-place`",
-                data_dir.join(crate::station::SOCKET_FILE).display()
-            );
-        }
 
         // Source (plaintext) and destination (encrypted) layouts. Build the encrypted
         // layout on the *canonical* (absolute) data dir so the `state_dir`/

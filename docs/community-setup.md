@@ -626,7 +626,13 @@ safe to do is keep the only copy on the station machine itself.
 Restore checks that the archive was signed by this station's key and verifies
 every ledger entry before it replaces anything; a forged or damaged archive is
 refused and the directory is left as it was. Stop the station before you
-restore: `station restore` refuses while one is running on the data directory.
+restore. Only one station process may use a data directory at a time, so
+`station restore`, `station recovery restore`, `station encrypt-in-place` and a
+second `station run` are all refused while the station runs. The operating
+system releases the lock on `station.lock` when the process ends, after a crash
+or a power cut too, so never delete the file. The directory must be on a disk
+that supports file locks. On one that does not, these commands stop with an
+error that names the lock file.
 If a restore is cut short (a power loss, say), the station refuses to start
 until you run the same restore again with `--force`.
 

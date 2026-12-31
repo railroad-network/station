@@ -387,7 +387,8 @@ of committed writes.
   the restored ledger replaces anything. The ledger reads no balance table; every balance,
   including the one the debt floor reads, is derived from the log on each
   operation, so there is no derived balance row to tamper with — the log wins. Append operations are wrapped in a single SQLite transaction
-  so an entry is never half-written.
+  so an entry is never half-written. The transaction takes the write lock before
+  it reads the tail, so two connections cannot chain onto the same entry.
 - *Residual:* `prev_hash` and `seq` are unsigned, so an attacker with write
   access can excise an entry and renumber and re-link the rest; admission times
   are outside the chain; only members' receipts or a replica detect that. A
@@ -2237,6 +2238,29 @@ core, a panic restarts the station (see the denial-of-service entry below).
   operator's socket is escaped but may span lines. A program that reads the JSON
   values must make them safe for its own display.
 
+#### Tampering — two processes on one data directory
+
+- *Threat:* a second `station run`, a restore or an `encrypt-in-place` starts on
+  a directory a station is using, by accident or from a service manager. It
+  takes over the socket, replaces files under the running daemon, or appends to
+  the same log.
+- *Mitigation:* `station run`, `init`, `restore`, `recovery restore` and
+  `encrypt-in-place` first take an exclusive operating-system lock on
+  `station.lock` in the data directory, and are refused while another process
+  holds it. Under the encrypted profile `run`, `restore` and `recovery restore`
+  lock the state directory as well as the boot directory, so naming the state
+  directory as `--data-dir` does not get round it. The operating system
+  releases the lock when the process ends, however it ends. A disk that cannot
+  lock files is refused. In the log itself, an append takes SQLite's write lock
+  before it reads the tail.
+- *Residual:* the lock binds only processes that take it. An older release takes
+  none: a new one notices an older daemon by its live socket, but an older
+  `station run` started beside a new daemon is not stopped. Deleting
+  `station.lock` under a running station lets a second process in. On a network
+  disk, whether a process on another machine is excluded depends on the
+  filesystem. `backup`, `recovery setup` and `vmk refresh` take no lock, because
+  they run beside a live station.
+
 #### Tampering — backup archives and restore
 
 - *Assets:* the ledger, wallet, pairings and config a restore installs, and the
@@ -2266,8 +2290,8 @@ core, a panic restarts the station (see the denial-of-service entry below).
   interrupted-restore marker, after the stale SQLite sidecars are removed, and
   while the marker exists the station refuses to start, to back up, or to
   migrate to the encrypted profile. Restored files are
-  owner-only. A restore is refused while a daemon serves on the data directory,
-  and a forced restore is refused over a directory whose recovery package
+  owner-only. A restore is refused while another station process holds the data
+  directory, and a forced restore is refused over a directory whose recovery package
   belongs to another station.
 - *Residual:* a genuine older archive can be substituted for a newer one
   (rollback); it verifies, and the operator sees it only as the backup time and
