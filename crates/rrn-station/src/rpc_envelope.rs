@@ -31,6 +31,11 @@
 //! bridge dCBOR values to `serde_json::Value`. The signature covers the whole
 //! canonical envelope regardless, so this costs no integrity.
 //!
+//! Canonical dCBOR holds text in Unicode NFC, so a combining mark that follows a
+//! JSON escape in `params` can arrive joined to the escape's last letter (`\n`
+//! then U+0301 arrives as `\` then U+0144). Decoding the envelope splits them
+//! again.
+//!
 //! ## Replies are bound to their request (envelope v2)
 //!
 //! A version-2 request gets a reply that names the member it is for
@@ -44,6 +49,7 @@
 //! the clients that send v1 are retired.
 
 use dcbor::prelude::*;
+use unicode_normalization::UnicodeNormalization;
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{Keypair, PublicKey, Signature};
@@ -196,13 +202,31 @@ impl TryFrom<CBOR> for RequestEnvelope {
         Ok(RequestEnvelope {
             v,
             method: map.extract::<&str, String>("method")?,
-            params: map.extract::<&str, String>("params")?,
+            params: split_composed_escapes(&map.extract::<&str, String>("params")?),
             signer: extract_pubkey(&map, "signer")?,
             recipient: extract_pubkey(&map, "recipient")?,
             nonce: map.extract::<&str, u64>("nonce")?,
             timestamp: map.extract::<&str, i64>("timestamp")?,
         })
     }
+}
+
+/// Decomposes (NFD) each character inside a JSON escape, which puts the escape
+/// letter back in front of its combining marks. Valid JSON has only ASCII inside
+/// an escape, so it comes through unchanged.
+fn split_composed_escapes(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut escape_chars_left = 0;
+    for c in json.chars() {
+        if escape_chars_left == 0 {
+            escape_chars_left = u8::from(c == '\\');
+            out.push(c);
+        } else {
+            escape_chars_left = if c == 'u' { 4 } else { escape_chars_left - 1 };
+            out.extend(std::iter::once(c).nfd());
+        }
+    }
+    out
 }
 
 /// Whether `v` is an envelope version this station answers.
@@ -534,6 +558,59 @@ mod tests {
         // The hash covers the exact payload bytes that arrived.
         let payload = request_payload_bytes(&env);
         assert_eq!(parsed.request_hash, request_hash(&payload));
+    }
+
+    fn params_as_received(params: String) -> String {
+        let mobile = Keypair::generate();
+        let station = Keypair::generate();
+        let env = RequestEnvelope {
+            params,
+            ..sample(&mobile, &station, 7, 1_000)
+        };
+        parse_signed_request(&signed_frame(&mobile, &env))
+            .expect("parses")
+            .envelope
+            .params
+    }
+
+    fn text_as_received(text: &str) -> serde_json::Value {
+        let params = params_as_received(serde_json::json!({ "text": text }).to_string());
+        serde_json::from_str::<serde_json::Value>(&params).expect("params are JSON")["text"].take()
+    }
+
+    #[test]
+    fn a_combining_mark_after_a_json_escape_keeps_params_readable() {
+        for text in [
+            "bread\n\u{301}",
+            "bread\t\u{308}",
+            "bread\r\u{301}",
+            "bread\u{8}\u{307}",
+            "bread\u{c}\u{307}",
+            "bread\u{1a}\u{301}",
+            "bread\n\u{323}\u{302}",
+        ] {
+            assert_eq!(text_as_received(text), text, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn params_outside_a_json_escape_stay_composed() {
+        assert_eq!(
+            text_as_received("cre\u{300}me\n\u{301}"),
+            "cr\u{e8}me\n\u{301}"
+        );
+        assert_eq!(text_as_received("\\\u{e9}"), "\\\u{e9}");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn params_keep_their_text_through_the_envelope(
+            text in "[a-fnrt0-9 \\\\\"/\n\r\t\u{8}\u{b}\u{c}\u{1a}\u{300}-\u{338}]{0,24}",
+        ) {
+            let received = text_as_received(&text);
+            let received = received.as_str().expect("a string");
+            proptest::prop_assert!(received.nfd().eq(text.nfd()), "{:?} -> {:?}", text, received);
+        }
     }
 
     #[test]

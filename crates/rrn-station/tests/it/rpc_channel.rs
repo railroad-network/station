@@ -1210,6 +1210,17 @@ async fn search_text_means_the_same_over_the_socket_and_the_channel() {
     assert_eq!(over_socket["result"], over_channel);
     assert_eq!(over_channel["listings"][0]["title"], "Farmer's bread");
 
+    for (nonce, text) in [(2, "bread\n\u{301}"), (3, "bread\t\u{308}")] {
+        let typed = serde_json::json!({ "text": text });
+        let over_socket = socket_rpc(&socket, "marketplace_search", typed.clone()).await;
+        let over_channel = client
+            .call(&mobile, "marketplace_search", &typed, nonce, now_secs())
+            .await
+            .unwrap();
+        assert_eq!(over_socket["result"], over_channel);
+        assert_eq!(over_channel["listings"][0]["title"], "Farmer's bread");
+    }
+
     let too_long = serde_json::json!({ "text": "bread ".repeat(1_000) });
     let over_socket = socket_rpc(&socket, "marketplace_search", too_long.clone()).await;
     assert_eq!(
@@ -1217,7 +1228,7 @@ async fn search_text_means_the_same_over_the_socket_and_the_channel() {
         "{over_socket}"
     );
     let over_channel = client
-        .call(&mobile, "marketplace_search", &too_long, 2, now_secs())
+        .call(&mobile, "marketplace_search", &too_long, 4, now_secs())
         .await;
     assert!(
         matches!(
