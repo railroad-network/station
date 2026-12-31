@@ -71,7 +71,15 @@ pub const LOCK_FILE: &str = "station.lock";
 /// empty lock file is left in place and never needs cleaning up.
 #[derive(Debug)]
 pub struct DataDirLock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        // Closing is not enough: a child that another thread is starting holds
+        // a copy of the file, and with it the lock, until it execs.
+        let _ = self.file.unlock();
+    }
 }
 
 impl DataDirLock {
@@ -112,7 +120,7 @@ impl DataDirLock {
         if pre_lock_daemon_live(dir) {
             return Err(in_use());
         }
-        Ok(Self { _file: file })
+        Ok(Self { file })
     }
 }
 
@@ -1329,5 +1337,19 @@ async fn dtn_prune_timer(
                 if *shutdown.borrow() { break; }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dropped_lock_is_free_while_a_copy_of_its_file_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = DataDirLock::acquire(dir.path()).unwrap();
+        let _held_by_a_starting_child = lock.file.try_clone().unwrap();
+        drop(lock);
+        DataDirLock::acquire(dir.path()).unwrap();
     }
 }
