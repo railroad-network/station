@@ -911,6 +911,78 @@ fn a_returned_certificate_still_reserving_headroom_counts_toward_the_issuance_li
         .unwrap();
 }
 
+/// The station half of ADR-0041 decision 3: a payment refused at the floor and
+/// its replacement at the same number are never both admitted, whichever
+/// arrives first and whenever the headroom returns.
+#[test]
+fn at_most_one_ordinary_payment_per_number_in_every_order() {
+    fn orders(left: &[(char, usize)], so_far: String, all: &mut Vec<String>) {
+        if left.iter().all(|(_, n)| *n == 0) {
+            all.push(so_far);
+            return;
+        }
+        for (i, (event, n)) in left.iter().enumerate() {
+            if *n > 0 {
+                let mut rest = left.to_vec();
+                rest[i].1 -= 1;
+                orders(&rest, format!("{so_far}{event}"), all);
+            }
+        }
+    }
+    let mut all = Vec::new();
+    orders(&[('x', 2), ('r', 2), ('t', 1)], String::new(), &mut all);
+    assert_eq!(all.len(), 30);
+
+    let mut one_admitted = 0;
+    for order in all {
+        // The 5.00 certificate reserves headroom, and a pending 14.00 holds
+        // more of it until it lapses.
+        let s = scene();
+        let mut engine = s.engine();
+        let pay = |amount: i64, nonce: u64, expires_at: i64| {
+            let p = TransactionProposal::new(
+                addr(&s.alice),
+                addr(&s.bob),
+                amount,
+                None,
+                nonce,
+                s.now,
+                expires_at,
+            );
+            SignedProposal::sign(p, &s.alice)
+        };
+        engine
+            .submit_proposal(pay(1_400, 1, s.now + 1_000), s.now)
+            .unwrap();
+        let refused = pay(300, 2, s.now + 100_000);
+        assert!(matches!(
+            engine.submit_proposal(refused.clone(), s.now),
+            Err(Error::DebtFloorExceeded { .. })
+        ));
+        let replacement = pay(300, 2, s.now + 200_000);
+
+        let mut now = s.now;
+        for event in order.chars() {
+            let _ = match event {
+                'x' => engine.submit_proposal(refused.clone(), now),
+                'r' => engine.submit_proposal(replacement.clone(), now),
+                _ => {
+                    now = s.now + 2_000;
+                    Ok(())
+                }
+            };
+        }
+        let snap = snapshot(&s.db, &s.station);
+        let admitted = [&refused, &replacement]
+            .iter()
+            .filter(|p| snap.get(&p.payload.id).is_some())
+            .count();
+        assert!(admitted <= 1, "both admitted in order {order}");
+        one_admitted += admitted;
+    }
+    assert!(one_admitted > 0);
+}
+
 // --- The ADR-0021 §6 floor invariant proptest --------------------------------
 
 /// One generated operation against the ledger. The generator proposes each; the

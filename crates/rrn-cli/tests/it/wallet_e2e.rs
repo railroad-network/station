@@ -709,26 +709,36 @@ fn station_ledger(h: &Harness) -> LedgerSnapshot {
     LedgerSnapshot::derive(&AppendLog::new(&db), &station).unwrap()
 }
 
-/// An entry's author need not be its record's signer (ADR-0020).
-async fn courier_delivers_last_record(h: &Harness, home: &Path) {
-    let out = home.join("carried");
-    wjson(home, &["export", "bundle", "--out", out.to_str().unwrap()]).await;
-    let bytes = std::fs::read(out.join("payload.bundle")).unwrap();
+/// The last pending entry of `home`'s outbox: a copy a courier could take.
+async fn last_record(home: &Path) -> OutboxEntry {
+    let out = tempfile::tempdir().unwrap();
+    let folder = out.path().join("copy");
+    wjson(
+        home,
+        &["export", "bundle", "--out", folder.to_str().unwrap()],
+    )
+    .await;
+    let bytes = std::fs::read(folder.join("payload.bundle")).unwrap();
     let bundle = Bundle::decode(&bytes).unwrap();
-    let own = bundle.entries.last().unwrap().to_signed().unwrap().payload;
+    bundle.entries.last().unwrap().to_signed().unwrap().payload
+}
+
+/// Delivers the record in `entry`, and nothing before it, in a courier's own
+/// chain: an entry's author need not be its record's signer (ADR-0020).
+async fn courier_delivers(h: &Harness, entry: &OutboxEntry) {
     let courier = Keypair::generate();
-    let entry = OutboxEntry {
+    let carried = OutboxEntry {
         author: Address::from_public_key(courier.public_key()),
         position: 0,
         prev_hash: Hash::from_bytes([0u8; 32]),
-        ..own
+        ..entry.clone()
     };
-    let signed = SignedPayload::sign(entry, &courier);
-    let carried = Bundle::new(vec![EntryEnvelope::from_signed(&signed)], now_secs()).encode();
+    let signed = SignedPayload::sign(carried, &courier);
+    let bytes = Bundle::new(vec![EntryEnvelope::from_signed(&signed)], now_secs()).encode();
     socket_call(
         &h.client(),
         "bundle_submit",
-        serde_json::json!({ "bundle_hex": hex(&carried) }),
+        serde_json::json!({ "bundle_hex": hex(&bytes) }),
     )
     .await;
 }
@@ -747,7 +757,7 @@ async fn a_cert_backed_spend_delivered_early_bounces_no_earlier_payment() {
     }
     wjson(&home, &["pay", &h.station_addr, "2.00", "--cert", &cert_id]).await;
 
-    courier_delivers_last_record(&h, &home).await;
+    courier_delivers(&h, &last_record(&home).await).await;
     assert_eq!(
         station_ledger(&h).iter().count(),
         1,
@@ -787,6 +797,234 @@ async fn a_pending_cert_backed_spend_holds_no_number_in_the_wallet() {
     wjson(&home, &["submit"]).await;
     assert_eq!(station_ledger(&h).iter().count(), 3);
     h.shutdown().await;
+}
+
+/// A paired wallet whose 18.00 payment to the station, number 1, was refused
+/// `debt-floor` because its own 5.00 certificate reserves the headroom.
+/// Returning the certificate makes the refused copy admissible.
+struct Refusal {
+    h: Harness,
+    dir: tempfile::TempDir,
+    home: PathBuf,
+    cert_id: String,
+    copy: OutboxEntry,
+}
+
+impl Refusal {
+    async fn new(expires_in: &str) -> Self {
+        let h = Harness::start(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+        pair_and_confirm(&h, &home, &member).await;
+        wjson(&home, &["sync"]).await;
+        let issued = wjson(&home, &["cert", "request", "5"]).await;
+        let cert_id = issued["cert_id"].as_str().unwrap().to_string();
+        let expires = format!("--expires-in={expires_in}");
+        wjson(&home, &["pay", &h.station_addr, "18.00", &expires]).await;
+        let copy = last_record(&home).await;
+        wjson(&home, &["submit"]).await;
+        assert_eq!(station_ledger(&h).iter().count(), 0, "refused");
+        Self {
+            h,
+            dir,
+            home,
+            cert_id,
+            copy,
+        }
+    }
+
+    /// The error `rrn wallet pay --cert` gives for a payment to the station.
+    async fn pay_the_same_receiver_by_certificate_fails(&self) -> String {
+        let station = &self.h.station_addr;
+        let args = ["pay", station, "3.00", "--cert", &self.cert_id];
+        wfail(&self.home, Some(PASS), &args).await
+    }
+
+    async fn refused_on_record(&self) -> usize {
+        refused_on_record(&self.home).await
+    }
+}
+
+async fn refused_on_record(home: &Path) -> usize {
+    wjson(home, &["status"]).await["refused_payments"]
+        .as_array()
+        .expect("status lists refused payments")
+        .len()
+}
+
+fn someone_else() -> String {
+    Address::from_public_key(Keypair::generate().public_key()).to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_payment_blocks_a_certificate_payment_to_its_receiver() {
+    let r = Refusal::new("86400").await;
+    let stderr = r.pay_the_same_receiver_by_certificate_fails().await;
+    for said in ["not signed", "18.00", "UTC", "without --cert"] {
+        assert!(stderr.contains(said), "no {said:?} in: {stderr}");
+    }
+    assert_eq!(
+        wjson(&r.home, &["show", "--pending"]).await["rows"],
+        serde_json::json!([])
+    );
+    r.h.shutdown().await;
+}
+
+/// Whichever copy lands first, the other is refused: they share a number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paying_again_without_a_certificate_takes_the_refused_number() {
+    for old_copy_first in [true, false] {
+        let h = Harness::start(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        // Never paired, so not enrolled, so refused until the operator enrolls.
+        let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+        wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+        let old = last_record(&home).await;
+        by_paper(&h, &home).await;
+
+        let again = wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+        assert_eq!(again["nonce"], 0, "{again}");
+        let new = last_record(&home).await;
+
+        socket_call(
+            &h.client(),
+            "enroll",
+            serde_json::json!({ "address": member }),
+        )
+        .await;
+        let (first, second) = if old_copy_first {
+            (&old, &new)
+        } else {
+            (&new, &old)
+        };
+        courier_delivers(&h, first).await;
+        courier_delivers(&h, second).await;
+        assert_eq!(station_ledger(&h).iter().count(), 1, "{old_copy_first}");
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_to_someone_else_is_not_blocked() {
+    let r = Refusal::new("86400").await;
+    let other = someone_else();
+    wjson(&r.home, &["pay", &other, "1.00", "--cert", &r.cert_id]).await;
+    wjson(&r.home, &["pay", &other, "1.00"]).await;
+    r.h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_block_lifts_when_the_station_shows_the_number_used() {
+    let r = Refusal::new("86400").await;
+    assert_eq!(r.refused_on_record().await, 1);
+    // Another payment takes the refused one's number and is admitted.
+    let used = wjson(&r.home, &["pay", &someone_else(), "1.00"]).await;
+    assert_eq!(used["nonce"], 1, "{used}");
+    wjson(&r.home, &["submit"]).await;
+
+    assert_eq!(r.refused_on_record().await, 0);
+    let station = &r.h.station_addr;
+    wjson(&r.home, &["pay", station, "1.00", "--cert", &r.cert_id]).await;
+    r.h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_payment_admitted_later_is_reported_and_not_paid_again() {
+    let r = Refusal::new("86400").await;
+    wjson(&r.home, &["cert", "return", &r.cert_id]).await;
+    wjson(&r.home, &["submit"]).await;
+    courier_delivers(&r.h, &r.copy).await;
+    assert_eq!(station_ledger(&r.h).iter().count(), 1, "the copy landed");
+
+    let home = r.home.clone();
+    let (ok, _, stderr) =
+        tokio::task::spawn_blocking(move || run_wallet(&home, Some(PASS), &["sync"]))
+            .await
+            .unwrap();
+    assert!(ok, "{stderr}");
+    assert!(stderr.contains("after all"), "got: {stderr}");
+    assert!(stderr.contains("Do not pay it again"), "got: {stderr}");
+    assert_eq!(r.refused_on_record().await, 0);
+    r.h.shutdown().await;
+}
+
+/// The payment may have been admitted before it expired, so an expiry the
+/// wallet sees pass lifts nothing until the station's clock is surely past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wallets_own_clock_does_not_lift_the_block() {
+    let r = Refusal::new("1").await;
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    let before = r.pay_the_same_receiver_by_certificate_fails().await;
+    assert!(before.contains("not signed"), "got: {before}");
+    wjson(&r.home, &["sync"]).await;
+    let after = r.pay_the_same_receiver_by_certificate_fails().await;
+    assert!(after.contains("not signed"), "got: {after}");
+    r.h.shutdown().await;
+}
+
+/// The refusal is stored before the outbox row is acknowledged, so a wallet
+/// stopped between the two still has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_is_stored_before_the_receipt_is_acknowledged() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    let db = rusqlite::Connection::open(home.join("wallet.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER stop BEFORE UPDATE OF acked_outcome ON outbox_entries \
+         BEGIN SELECT RAISE(ABORT, 'stopped'); END;",
+    )
+    .unwrap();
+
+    let receipt = paper_receipt(&h, &home).await;
+    let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
+    wfail(&home, Some(PASS), &apply).await;
+    assert_eq!(pending_rows(&home, &member), 1, "never acknowledged");
+    assert_eq!(refused_on_record(&home).await, 1, "already stored");
+
+    db.execute_batch("DROP TRIGGER stop;").unwrap();
+    wjson(&home, &apply).await;
+    assert_eq!(pending_rows(&home, &member), 0);
+    assert_eq!(refused_on_record(&home).await, 1, "stored once");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_carries_the_refused_payment() {
+    let r = Refusal::new("86400").await;
+    let backup = r.dir.path().join("backup");
+    wjson(&r.home, &["backup", backup.to_str().unwrap()]).await;
+    restore_home(&backup, &r.home);
+    assert_eq!(r.refused_on_record().await, 1);
+    wjson(&r.home, &["sync"]).await;
+    let stderr = r.pay_the_same_receiver_by_certificate_fails().await;
+    assert!(stderr.contains("not signed"), "got: {stderr}");
+    r.h.shutdown().await;
+}
+
+/// Exports the pending bundle, gives it to the operator socket, and returns the
+/// file holding the station's receipt.
+async fn paper_receipt(h: &Harness, home: &Path) -> PathBuf {
+    let out = home.join(format!("paper-{}", now_secs()));
+    wjson(home, &["export", "bundle", "--out", out.to_str().unwrap()]).await;
+    let bytes = std::fs::read(out.join("payload.bundle")).unwrap();
+    let reply = socket_call(
+        &h.client(),
+        "bundle_submit",
+        serde_json::json!({ "bundle_hex": hex(&bytes) }),
+    )
+    .await;
+    let receipt = out.join("receipt.txt");
+    std::fs::write(&receipt, reply["receipt_hex"].as_str().unwrap()).unwrap();
+    receipt
+}
+
+/// Delivers the pending bundle on paper and applies the receipt.
+async fn by_paper(h: &Harness, home: &Path) {
+    let receipt = paper_receipt(h, home).await;
+    let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
+    wjson(home, &apply).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
