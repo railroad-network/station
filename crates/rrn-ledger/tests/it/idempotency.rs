@@ -108,8 +108,6 @@ fn replayed_operations_do_not_change_final_state() {
     assert_eq!(first, (-300, 300, 4));
 }
 
-/// A confirmation refused because the transaction has left `Proposed` says
-/// whether it was confirmed or is closed to confirmation altogether.
 #[test]
 fn a_refused_confirmation_names_its_cause() {
     let db = Database::open_in_memory().unwrap();

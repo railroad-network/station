@@ -2009,8 +2009,6 @@ fn an_escalation_entry_before_the_dispute_does_not_count() {
     .unwrap();
 }
 
-// --- What a refusal says --------------------------------------------------------
-
 const WINDOW_CLOSED: &str = "the window for this action has closed";
 const FUTURE_DATED: &str = "record is dated in the future; check this device's date and time";
 

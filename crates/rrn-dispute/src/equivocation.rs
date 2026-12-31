@@ -904,8 +904,6 @@ pub fn append_equivocation_ballot(
     if admitted_at >= round_anchor.closes_at(params) {
         return Err(Error::WindowClosed);
     }
-    // The asserted `cast_at` is testimony, bounded only against future-dating
-    // (ADR-0022 §3).
     if cast_at > admitted_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
         return Err(Error::FutureDated);
     }

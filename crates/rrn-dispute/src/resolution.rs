@@ -104,9 +104,6 @@ pub fn append_verdict(
 
     let info = disputed_info(db, &proposal_id, station)?;
     let admitted_at = admission_instant(db, now)?;
-    // A verdict cannot be admitted after the resolution window has closed (the
-    // dispute is lapsing by then), nor be dated into the future (beyond clock
-    // skew). The signed `cast_at` is bounded only from above; it enters no window.
     if admitted_at > info.opened_at.saturating_add(params.window_seconds) {
         return Err(Error::WindowClosed);
     }
@@ -485,8 +482,6 @@ fn decide_escalation(
     })
 }
 
-/// The last instant a jury ruling formed at `ruled_at` may be appealed: its appeal
-/// window, never past the dispute's overall window.
 fn appeal_deadline(ruled_at: i64, info: &DisputedInfo, params: &DisputeParams) -> i64 {
     ruled_at
         .saturating_add(params.appeal_window_seconds)
