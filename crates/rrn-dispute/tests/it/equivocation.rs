@@ -1241,3 +1241,66 @@ fn late_ballots_in_a_reseated_round_are_refused() {
         (1, EquivResolution::Pending)
     );
 }
+
+#[test]
+fn a_refused_equivocation_ballot_names_its_cause() {
+    let fx = late_setup();
+    let juror = fx.redrawn_late(CLOSE - 5)[0];
+    let ahead = CLOSE - 5 + CLOCK_SKEW_TOLERANCE_SECS + 1;
+    let future_dated = append_equivocation_ballot(
+        &fx.db,
+        &[],
+        &short_response(),
+        ANCHOR,
+        fx.ballot(juror, ahead),
+        CLOSE - 5,
+        &fx.station.public_key(),
+    );
+    assert_eq!(
+        future_dated.unwrap_err().to_string(),
+        "record is dated in the future; check this device's date and time"
+    );
+    assert_eq!(
+        fx.cast(juror, CLOSE).unwrap_err().to_string(),
+        "the window for this action has closed"
+    );
+}
+
+#[test]
+fn a_refused_reseat_names_its_cause() {
+    let fx = setup();
+    let reseat = |who: &Keypair, now: i64| {
+        let signed = SignedPayload::sign(
+            EquivocationReseat {
+                equivocation_id: fx.id,
+                requester: addr(who),
+                round: 1,
+                requested_at: now,
+            },
+            who,
+        );
+        append_equivocation_reseat(
+            &fx.db,
+            &[],
+            &params(),
+            ANCHOR,
+            signed,
+            now,
+            &fx.station.public_key(),
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    assert_eq!(
+        reseat(&fx.members[2], T + 10),
+        "this equivocation case cannot be re-seated right now"
+    );
+    assert_eq!(
+        reseat(&fx.subject, T + 1000),
+        "the subject of a case cannot re-seat it"
+    );
+    assert_eq!(
+        reseat(&kp("equiv:stranger"), T + 1000),
+        "only an established member may re-seat a case"
+    );
+}
