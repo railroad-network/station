@@ -324,6 +324,7 @@ impl Drop for RecoverySession {
 mod tests {
     use super::*;
     use crate::recovery::flow::{reconstruct_wallet_for_address, RecoveryPackage};
+    use crate::recovery::shamir::MAX_SHARES;
 
     #[test]
     fn ceremony_reconstructs_the_original_wallet() {
@@ -709,5 +710,74 @@ mod tests {
             session.shards[0].data, [0u8; 32],
             "the session's wipe zeroes the share data"
         );
+    }
+
+    /// One holder's sealed answer for `session`.
+    fn answer(session: &RecoverySession, holder: &Keypair, payload: &[u8]) -> Vec<u8> {
+        build_response(payload, holder.secret_key(), &session.request()).unwrap()
+    }
+
+    #[test]
+    fn a_wrong_answer_does_not_block_enough_honest_ones() {
+        let wallet = WalletContents::create_new();
+        let (holders, payloads) = armed(&wallet, 3, 2);
+        // A piece at an unused number, and one that claims holder 1's number
+        // and arrives before theirs.
+        for number in [9, 1] {
+            let mut session = RecoverySession::begin(wallet.address);
+            let forged = forge_response(&session, number, [0xAB; 32]);
+            session.add_response(&forged).unwrap();
+            for i in [0usize, 1] {
+                let r = answer(&session, &holders[i], &payloads[i]);
+                session.add_response(&r).unwrap();
+            }
+            assert_eq!(session.responses(), 3, "number {number}");
+            assert_eq!(
+                session
+                    .reconstruct(0)
+                    .expect("two honest holders")
+                    .secret_key
+                    .to_bytes(),
+                wallet.secret_key.to_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn a_holders_old_piece_does_not_block_recovery() {
+        let wallet = WalletContents::create_new();
+        let (old_holders, old_payloads) = armed(&wallet, 3, 2);
+        let (holders, payloads) = armed(&wallet, 3, 2);
+        let mut session = RecoverySession::begin(wallet.address);
+        let stale = answer(&session, &old_holders[0], &old_payloads[0]);
+        session.add_response(&stale).unwrap();
+        for i in [0usize, 2] {
+            let r = answer(&session, &holders[i], &payloads[i]);
+            session.add_response(&r).unwrap();
+        }
+        assert_eq!(session.reconstruct(0).unwrap().address, wallet.address);
+    }
+
+    #[test]
+    fn a_piece_numbered_above_the_split_cap_is_refused() {
+        let mut session = RecoverySession::begin(WalletContents::create_new().address);
+        let forged = forge_response(&session, MAX_SHARES + 1, [0x11; 32]);
+        assert!(matches!(
+            session.add_response(&forged),
+            Err(RecoveryError::Corrupt(_))
+        ));
+        assert_eq!(session.responses(), 0);
+    }
+
+    #[test]
+    fn no_more_than_sixteen_answers_are_held() {
+        let mut session = RecoverySession::begin(WalletContents::create_new().address);
+        for i in 0..MAX_SHARES {
+            let forged = forge_response(&session, 1, [i; 32]);
+            session.add_response(&forged).unwrap();
+        }
+        let extra = forge_response(&session, 2, [0xEE; 32]);
+        assert!(session.add_response(&extra).is_err());
+        assert_eq!(session.responses(), usize::from(MAX_SHARES));
     }
 }

@@ -451,6 +451,24 @@ mod tests {
     }
 
     #[test]
+    fn oversized_kdf_costs_are_refused_before_derivation() {
+        let wallet = EncryptedWallet::encrypt(&sample_contents(), PASS).unwrap();
+        // Just past each limit, so a build without the limits runs the
+        // derivation (and fails on the passphrase) instead of exhausting memory.
+        for (m_cost, t_cost, p_cost) in [(256 * 1024 + 1, 1, 4), (64, 11, 4), (1024, 1, 17)] {
+            let mut hostile = wallet.clone();
+            hostile.kdf_params.m_cost = m_cost;
+            hostile.kdf_params.t_cost = t_cost;
+            hostile.kdf_params.p_cost = p_cost;
+            let err = hostile.decrypt(PASS).unwrap_err();
+            assert!(
+                matches!(err, WalletError::Kdf(_)),
+                "{m_cost}/{t_cost}/{p_cost}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn tampered_ciphertext_fails() {
         let contents = sample_contents();
         let mut wallet = EncryptedWallet::encrypt(&contents, PASS).unwrap();

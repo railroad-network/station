@@ -408,6 +408,15 @@ mod tests {
     }
 
     #[test]
+    fn setup_refuses_one_holder_in_two_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_wallet(dir.path(), "pw");
+        let holder = holder_addr();
+        let holders = vec![holder.clone(), holder.to_uppercase(), holder_addr()];
+        assert!(setup(dir.path(), "pw", &holders, 2).is_err());
+    }
+
+    #[test]
     fn rejects_bad_parameters() {
         let dir = tempfile::tempdir().unwrap();
         seed_wallet(dir.path(), "pw");

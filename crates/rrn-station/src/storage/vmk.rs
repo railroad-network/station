@@ -431,6 +431,36 @@ mod tests {
     }
 
     #[test]
+    fn a_holder_spelled_two_ways_is_one_holder() {
+        let (_kps, addrs) = holders(2);
+        let twice = [addrs[0].clone(), addrs[0].to_uppercase(), addrs[1].clone()];
+        assert!(validate_holders(&twice, 2).is_err());
+    }
+
+    #[test]
+    fn unlock_survives_bad_responses() {
+        let vmk = Vmk::generate();
+        let (kps, addrs) = holders(3);
+        let (_pkg, descriptor, shards) = arm(&vmk, &addrs, 2).unwrap();
+        // An earlier split of the same key: its holder still has the old piece.
+        let (_old_pkg, _, old_shards) = arm(&vmk, &addrs, 2).unwrap();
+        let (session, req_qr, _fp) = begin_unlock(&descriptor);
+        let (_other, other_qr, _fp) = begin_unlock(&descriptor);
+
+        let mut resp = responses_for(&req_qr, &old_shards, &[(0, &kps[0])]);
+        resp.extend(responses_for(&other_qr, &shards, &[(1, &kps[1])]));
+        resp.push("not a response".into());
+        resp.extend(responses_for(
+            &req_qr,
+            &shards,
+            &[(1, &kps[1]), (2, &kps[2])],
+        ));
+
+        let recovered = finish_unlock(&session, &resp).unwrap();
+        assert_eq!(&*recovered.key_bytes(), &*vmk.key_bytes());
+    }
+
+    #[test]
     fn descriptor_never_carries_the_holder_set() {
         // The boot-dir descriptor must disclose only the VMK address and K/N — a
         // seizer who images the card must not learn who the holders are.

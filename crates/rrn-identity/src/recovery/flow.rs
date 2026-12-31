@@ -599,4 +599,11 @@ mod tests {
         let err = reconstruct_wallet(&package_b, &decrypted_a).unwrap_err();
         assert!(matches!(err, RecoveryError::AddressMismatch), "{err:?}");
     }
+
+    #[test]
+    fn one_person_cannot_hold_two_pieces() {
+        let (wallet, holders) = wallet_and_holders(2);
+        let [a, b] = [holders[0].public_key(), holders[1].public_key()];
+        assert!(RecoveryPackage::create(&wallet, &[a, a, b], 2).is_err());
+    }
 }
