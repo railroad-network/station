@@ -52,6 +52,7 @@ use rrn_station::core::{hex, unhex};
 use rrn_station::rpc::{CertExportResult, CertRequestResult, ReceiptsFetchResult, WhoamiResult};
 use rrn_station::rpc_client::UnixClient;
 
+use crate::display;
 use crate::{emit, parse, Format};
 
 /// Pixels per QR module in generated PNGs, and the quiet-zone width in modules.
@@ -429,7 +430,7 @@ fn inspect(p: &Payload, pins: &ShowPins, now: i64) -> Inspection {
             };
             Inspection {
                 json: json!({ "kind": p.kind.label(), "missing": p.missing, "error": p.note }),
-                text: summary.clone(),
+                text: display::one_line(&summary),
                 summary,
             }
         }
@@ -500,7 +501,7 @@ fn inspect_bundle(bytes: &[u8]) -> Inspection {
             "records": records,
             "verified": all_ok,
         }),
-        text: lines.join("\n"),
+        text: display::rows(&lines),
         summary,
     }
 }
@@ -581,7 +582,7 @@ fn inspect_receipt(bytes: &[u8], pins: &ShowPins) -> Inspection {
             "signer_checked": pin.is_some(),
             "verified": verified,
         }),
-        text: lines.join("\n"),
+        text: display::rows(&lines),
         summary: format!(
             "receipt · {} outcome(s) from {}",
             r.outcomes.len(),
@@ -779,7 +780,7 @@ fn inspect_spend_voucher(bytes: &[u8], pins: &ShowPins, now: i64) -> Inspection 
     }
     Inspection {
         json,
-        text: lines.join("\n"),
+        text: display::rows(&lines),
         summary,
     }
 }
@@ -790,11 +791,11 @@ fn inspect_address(bytes: &[u8]) -> Inspection {
     let ok = addr.parse::<Address>().is_ok();
     Inspection {
         json: json!({ "kind": "address", "address": addr, "valid": ok }),
-        text: format!(
+        text: display::one_line(&format!(
             "address {} — {}",
             addr,
             if ok { "valid bech32m" } else { "INVALID" }
-        ),
+        )),
         summary: format!("address {}", short_hash(addr)),
     }
 }
@@ -802,7 +803,7 @@ fn inspect_address(bytes: &[u8]) -> Inspection {
 fn undecodable(kind: &str, why: &str) -> Inspection {
     Inspection {
         json: json!({ "kind": kind, "error": why }),
-        text: format!("{kind}: undecodable ({why})"),
+        text: display::one_line(&format!("{kind}: undecodable ({why})")),
         summary: format!("{kind} (undecodable)"),
     }
 }
@@ -922,7 +923,7 @@ fn cmd_show(
         if !p.missing.is_empty() {
             text.push_str(&format!(
                 "[{}] {} — INCOMPLETE, missing chunk(s) {:?} of {}\n",
-                p.id8,
+                display::one_line(&p.id8),
                 p.kind.label(),
                 p.missing,
                 p.count
@@ -935,14 +936,14 @@ fn cmd_show(
             }));
             continue;
         }
-        text.push_str(&format!("[{}] {}\n", p.id8, insp.text));
+        text.push_str(&format!("[{}] {}\n", display::one_line(&p.id8), insp.text));
         let mut obj = insp.json;
         obj["id8"] = json!(p.id8);
         obj["complete"] = json!(true);
         json.push(obj);
     }
     let raw = json!({ "payloads": json });
-    emit(fmt, &raw, || Ok(text.trim_end().to_string()))
+    emit(fmt, &raw, |_| Ok(text.trim_end().to_string()))
 }
 
 async fn cmd_ingest(
@@ -970,7 +971,7 @@ async fn cmd_ingest(
         if !p.missing.is_empty() {
             text.push_str(&format!(
                 "[{}] {} — INCOMPLETE, missing {:?} of {}; not ingested\n",
-                p.id8,
+                display::one_line(&p.id8),
                 p.kind.label(),
                 p.missing,
                 p.count
@@ -994,7 +995,7 @@ async fn cmd_ingest(
                     verify_and_render_receipt(&receipt_bytes, &station_addr)?;
                 text.push_str(&format!(
                     "[{}] bundle → {}\n{}\n",
-                    p.id8,
+                    display::one_line(&p.id8),
                     if verified {
                         "receipt verified"
                     } else {
@@ -1018,7 +1019,7 @@ async fn cmd_ingest(
                 // confirms delivery (ADR-0020 §3); a courier just carries.
                 text.push_str(&format!(
                     "[{}] receipt (carried, not acked — the author's device confirms): {}\n{}\n",
-                    p.id8,
+                    display::one_line(&p.id8),
                     if verified { "verified" } else { "UNVERIFIED" },
                     outcomes_text,
                 ));
@@ -1033,7 +1034,7 @@ async fn cmd_ingest(
             other => {
                 text.push_str(&format!(
                     "[{}] {} — not ingestible; use `rrn paper show`\n",
-                    p.id8,
+                    display::one_line(&p.id8),
                     other.label()
                 ));
                 results.push(json!({ "id8": p.id8, "ingested": false, "reason": "not-a-bundle" }));
@@ -1055,7 +1056,7 @@ async fn cmd_ingest(
     }
 
     let raw = json!({ "results": results });
-    emit(fmt, &raw, || Ok(text.trim_end().to_string()))
+    emit(fmt, &raw, |_| Ok(text.trim_end().to_string()))
 }
 
 /// Verifies a delivery receipt is signed by `station` and renders its outcomes.
@@ -1079,7 +1080,7 @@ fn verify_and_render_receipt(bytes: &[u8], station: &Address) -> Result<(bool, V
             "seq": seq,
         }));
     }
-    Ok((verified, json!(outcomes), lines.join("\n")))
+    Ok((verified, json!(outcomes), display::rows(&lines)))
 }
 
 async fn cmd_export_receipts(
@@ -1105,7 +1106,7 @@ async fn cmd_export_receipts(
         return emit(
             fmt,
             &json!({ "receipts": 0, "truncated": res.truncated }),
-            || Ok("no pending receipts".to_string()),
+            |_| Ok("no pending receipts".to_string()),
         );
     }
     write_lines_and_render(out, "receipts", &lines)?;
@@ -1115,7 +1116,7 @@ async fn cmd_export_receipts(
         "truncated": res.truncated,
         "out": out.display().to_string(),
     });
-    emit(fmt, &raw, || {
+    emit(fmt, &raw, |_| {
         let mut s = format!(
             "exported {} receipt(s) as {} QR chunk(s) to {}",
             res.receipts_hex.len(),
@@ -1175,7 +1176,7 @@ async fn cmd_cert(
         "expires_at": c.expires_at,
         "out": out.display().to_string(),
     });
-    emit(fmt, &raw, || {
+    emit(fmt, &raw, |_| {
         Ok(format!(
             "wrote certificate card ({}, cap {}) to {}",
             short_hash(&hex(&c.cert_id.0.to_bytes())),
@@ -1199,7 +1200,7 @@ fn cmd_credential(fmt: Format, out: &Path, address: &str, name: Option<String>) 
     write_card(out, "credential", title, &addr.to_string(), &lines)?;
     let raw =
         json!({ "address": addr.to_string(), "name": name, "out": out.display().to_string() });
-    emit(fmt, &raw, || {
+    emit(fmt, &raw, |_| {
         Ok(format!(
             "wrote credential card for {addr} to {}",
             out.display()
@@ -1221,7 +1222,7 @@ fn cmd_render(fmt: Format, input: &Path, out: &Path) -> Result<()> {
     }
     let n = render_lines(out, &lines)?;
     let raw = json!({ "chunks": n, "out": out.display().to_string() });
-    emit(fmt, &raw, || {
+    emit(fmt, &raw, |_| {
         Ok(format!(
             "rendered {n} QR(s) to {} (chunk_*.png + sheet.pdf)",
             out.display()

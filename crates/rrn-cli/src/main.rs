@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+mod display;
 mod paper;
 mod wallet;
 mod wallet_guard;
@@ -726,7 +727,7 @@ fn main() -> ExitCode {
     match runtime.block_on(run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e:#}");
+            eprintln!("error: {}", display::keep_own_styles(&format!("{e:#}")));
             ExitCode::FAILURE
         }
     }
@@ -747,15 +748,15 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Init => unreachable!("handled above"),
         Command::Whoami => {
             let v = client.call("whoami", json!({})).await?;
-            emit(fmt, &v, || {
-                let r: WhoamiResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: WhoamiResult = parse(v)?;
                 Ok(r.address)
             })
         }
         Command::Status => {
             let v = client.call("status", json!({})).await?;
-            emit(fmt, &v, || {
-                let r: StatusResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: StatusResult = parse(v)?;
                 let c = &r.connectivity;
                 let mut out = format!("{}\n", r.address);
                 // The role governs whether this station admits records or is a
@@ -818,8 +819,8 @@ async fn run(cli: Cli) -> Result<()> {
                 None => json!({}),
             };
             let v = client.call("balance", params).await?;
-            emit(fmt, &v, || {
-                let r: BalanceResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: BalanceResult = parse(v)?;
                 Ok(fmt_commons(r.balance_centi))
             })
         }
@@ -834,15 +835,15 @@ async fn run(cli: Cli) -> Result<()> {
                 params["memo"] = json!(memo);
             }
             let v = client.call("propose", params).await?;
-            emit(fmt, &v, || {
-                let r: ProposeResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: ProposeResult = parse(v)?;
                 Ok(r.tx_id)
             })
         }
         Command::Confirm { tx_id } => {
             let v = client.call("confirm", json!({ "tx_id": tx_id })).await?;
-            emit(fmt, &v, || {
-                let r: ConfirmResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: ConfirmResult = parse(v)?;
                 Ok(r.state)
             })
         }
@@ -852,8 +853,8 @@ async fn run(cli: Cli) -> Result<()> {
                 params["limit"] = json!(limit);
             }
             let v = client.call("history", params).await?;
-            emit(fmt, &v, || {
-                let r: HistoryResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: HistoryResult = parse(v)?;
                 let mut out = String::new();
                 for e in &r.entries {
                     out.push_str(&format!("{:>4}  {:<12}  {}\n", e.seq, e.kind, e.summary));
@@ -876,8 +877,8 @@ async fn run(cli: Cli) -> Result<()> {
                 params["limit"] = json!(limit);
             }
             let v = client.call("transactions", params).await?;
-            emit(fmt, &v, || {
-                let r: TransactionsResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: TransactionsResult = parse(v)?;
                 Ok(render_transactions(&r.transactions, color))
             })
         }
@@ -896,8 +897,8 @@ async fn run(cli: Cli) -> Result<()> {
                 "stake_centi": stake_centi as u64,
             });
             let v = client.call("vouch", params).await?;
-            emit(fmt, &v, || {
-                let r: VouchResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: VouchResult = parse(v)?;
                 Ok(r.vouch_id)
             })
         }
@@ -912,8 +913,8 @@ async fn run(cli: Cli) -> Result<()> {
                 "output": output.to_string_lossy(),
             });
             let v = client.call("backup_export", params).await?;
-            emit(fmt, &v, || {
-                let r: BackupExportResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: BackupExportResult = parse(v)?;
                 Ok(r.recovery_path)
             })
         }
@@ -974,8 +975,8 @@ async fn run(cli: Cli) -> Result<()> {
                 params["penalty_centi"] = json!(parse_signed_amount(&p)?);
             }
             let v = client.call("marketplace_create_listing", params).await?;
-            emit(fmt, &v, || {
-                let r: CreateListingResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: CreateListingResult = parse(v)?;
                 Ok(r.listing_id)
             })
         }
@@ -1011,17 +1012,17 @@ async fn run(cli: Cli) -> Result<()> {
                 params["offset"] = json!(o);
             }
             let v = client.call("marketplace_search", params).await?;
-            emit(fmt, &v, || Ok(render_cards(&v["listings"], color)))
+            emit(fmt, &v, |v| Ok(render_cards(&v["listings"], color)))
         }
         Command::ShowListing { listing_id } => {
             let v = client
                 .call("marketplace_listing", json!({ "listing_id": listing_id }))
                 .await?;
-            emit(fmt, &v, || Ok(render_detail(&v, color)))
+            emit(fmt, &v, |v| Ok(render_detail(v, color)))
         }
         Command::MyListings => {
             let v = client.call("marketplace_my_listings", json!({})).await?;
-            emit(fmt, &v, || Ok(render_my_listings(&v["listings"], color)))
+            emit(fmt, &v, |v| Ok(render_my_listings(&v["listings"], color)))
         }
         Command::EditListing {
             listing_id,
@@ -1056,8 +1057,8 @@ async fn run(cli: Cli) -> Result<()> {
                 params["clear_expiry"] = json!(true);
             }
             let v = client.call("marketplace_edit_listing", params).await?;
-            emit(fmt, &v, || {
-                let r: EditListingResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: EditListingResult = parse(v)?;
                 Ok(r.listing_id)
             })
         }
@@ -1068,8 +1069,8 @@ async fn run(cli: Cli) -> Result<()> {
                     json!({ "listing_id": listing_id }),
                 )
                 .await?;
-            emit(fmt, &v, || {
-                let r: CloseListingResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: CloseListingResult = parse(v)?;
                 Ok(r.reason)
             })
         }
@@ -1088,8 +1089,8 @@ async fn run(cli: Cli) -> Result<()> {
                 params["max_price_centi"] = json!(parse_signed_amount(&p)?);
             }
             let v = client.call("marketplace_announce_need", params).await?;
-            emit(fmt, &v, || {
-                let r: AnnounceNeedResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: AnnounceNeedResult = parse(v)?;
                 Ok(r.seq.to_string())
             })
         }
@@ -1099,7 +1100,7 @@ async fn run(cli: Cli) -> Result<()> {
                 None => json!({}),
             };
             let v = client.call("marketplace_matches", params).await?;
-            emit(fmt, &v, || Ok(render_matches(&v["needs"], color)))
+            emit(fmt, &v, |v| Ok(render_matches(&v["needs"], color)))
         }
         Command::Inquire {
             listing_id,
@@ -1114,8 +1115,8 @@ async fn run(cli: Cli) -> Result<()> {
                 params["offer_centi"] = json!(parse_signed_amount(&o)?);
             }
             let v = client.call("marketplace_inquire", params).await?;
-            emit(fmt, &v, || {
-                let r: InquireResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: InquireResult = parse(v)?;
                 Ok(r.inquiry_id)
             })
         }
@@ -1126,11 +1127,11 @@ async fn run(cli: Cli) -> Result<()> {
                     json!({ "inquiry_id": inquiry_id }),
                 )
                 .await?;
-            emit(fmt, &v, || Ok(render_thread(&v, color)))
+            emit(fmt, &v, |v| Ok(render_thread(v, color)))
         }
         Command::Inquiries => {
             let v = client.call("marketplace_my_inquiries", json!({})).await?;
-            emit(fmt, &v, || Ok(render_inquiries(&v["inquiries"], color)))
+            emit(fmt, &v, |v| Ok(render_inquiries(&v["inquiries"], color)))
         }
         Command::InquiryReply {
             inquiry_id,
@@ -1145,8 +1146,8 @@ async fn run(cli: Cli) -> Result<()> {
                 params["counter_offer_centi"] = json!(parse_signed_amount(&o)?);
             }
             let v = client.call("marketplace_inquiry_message", params).await?;
-            emit(fmt, &v, || {
-                let r: InquireResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: InquireResult = parse(v)?;
                 Ok(r.inquiry_id)
             })
         }
@@ -1160,8 +1161,8 @@ async fn run(cli: Cli) -> Result<()> {
                 params["final_price_centi"] = json!(parse_signed_amount(&p)?);
             }
             let v = client.call("marketplace_inquiry_close", params).await?;
-            emit(fmt, &v, || {
-                let r: InquiryStateResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: InquiryStateResult = parse(v)?;
                 Ok(r.state)
             })
         }
@@ -1172,8 +1173,8 @@ async fn run(cli: Cli) -> Result<()> {
                     json!({ "inquiry_id": inquiry_id }),
                 )
                 .await?;
-            emit(fmt, &v, || {
-                let r: ProposeResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: ProposeResult = parse(v)?;
                 Ok(r.tx_id)
             })
         }
@@ -1184,14 +1185,14 @@ async fn run(cli: Cli) -> Result<()> {
             let metrics: std::collections::BTreeMap<String, String> = metrics.into_iter().collect();
             let params = json!({ "inquiry_id": inquiry_id, "metrics": metrics });
             let v = client.call("marketplace_contract", params).await?;
-            emit(fmt, &v, || {
-                let r: ContractStateResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: ContractStateResult = parse(v)?;
                 Ok(r.contract_id)
             })
         }
         Command::Contracts => {
             let v = client.call("marketplace_contracts", json!({})).await?;
-            emit(fmt, &v, || Ok(render_contracts(&v["contracts"], color)))
+            emit(fmt, &v, |v| Ok(render_contracts(&v["contracts"], color)))
         }
         Command::ShowContract { contract_id } => {
             let v = client
@@ -1200,7 +1201,7 @@ async fn run(cli: Cli) -> Result<()> {
                     json!({ "contract_id": contract_id }),
                 )
                 .await?;
-            emit(fmt, &v, || Ok(render_contract(&v, color)))
+            emit(fmt, &v, |v| Ok(render_contract(v, color)))
         }
         Command::TerminateContract { contract_id } => {
             let v = client
@@ -1209,8 +1210,8 @@ async fn run(cli: Cli) -> Result<()> {
                     json!({ "contract_id": contract_id }),
                 )
                 .await?;
-            emit(fmt, &v, || {
-                let r: ContractStateResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: ContractStateResult = parse(v)?;
                 Ok(r.state)
             })
         }
@@ -1224,8 +1225,8 @@ async fn run(cli: Cli) -> Result<()> {
                 "shards": shard_paths,
             });
             let v = client.call("recover_import", params).await?;
-            emit(fmt, &v, || {
-                let r: RecoverImportResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: RecoverImportResult = parse(v)?;
                 Ok(r.restored_address)
             })
         }
@@ -1253,8 +1254,8 @@ async fn cmd_dtn(client: &UnixClient, fmt: Format, cmd: DtnCmd) -> Result<()> {
                 json!({ "bundle_hex": bundle_hex, "endpoint_hex": peer })
             };
             let v = client.call("dtn_push", params).await?;
-            emit(fmt, &v, || {
-                let r: DtnPushResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: DtnPushResult = parse(v)?;
                 let verb = if r.queued {
                     "queued push"
                 } else {
@@ -1279,8 +1280,8 @@ async fn cmd_dtn(client: &UnixClient, fmt: Format, cmd: DtnCmd) -> Result<()> {
         }
         DtnCmd::Status => {
             let v = client.call("dtn_pushes", json!({})).await?;
-            emit(fmt, &v, || {
-                let r: DtnPushesResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: DtnPushesResult = parse(v)?;
                 if r.pushes.is_empty() {
                     return Ok("no tracked DTN pushes".to_string());
                 }
@@ -1310,8 +1311,8 @@ async fn cmd_dtn(client: &UnixClient, fmt: Format, cmd: DtnCmd) -> Result<()> {
             let v = client
                 .call("dtn_bind", json!({ "destination_hex": destination }))
                 .await?;
-            emit(fmt, &v, || {
-                let r: DtnBindResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: DtnBindResult = parse(v)?;
                 Ok(format!(
                     "binding published; carry to peers:\n{}",
                     r.binding_hex
@@ -1338,8 +1339,8 @@ async fn cmd_cert(client: &UnixClient, fmt: Format, cmd: CertCmd) -> Result<()> 
             let v = client
                 .call("cert_request", json!({ "cap_centi": cap_centi }))
                 .await?;
-            emit(fmt, &v, || {
-                let r: CertRequestResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: CertRequestResult = parse(v)?;
                 Ok(format!(
                     "{}  cap {}  expires {}",
                     r.cert_id,
@@ -1354,8 +1355,8 @@ async fn cmd_cert(client: &UnixClient, fmt: Format, cmd: CertCmd) -> Result<()> 
                 params["address"] = json!(a);
             }
             let v = client.call("cert_list", params).await?;
-            emit(fmt, &v, || {
-                let r: CertListResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: CertListResult = parse(v)?;
                 if r.certificates.is_empty() {
                     return Ok("(no certificates reserving headroom)".to_string());
                 }
@@ -1403,8 +1404,8 @@ async fn cmd_governance(
                 "founder_secrets_hex": founder_secrets_hex,
             });
             let v = client.call("governance_init_charter", params).await?;
-            emit(fmt, &v, || {
-                let r: GovCharterResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: GovCharterResult = parse(v)?;
                 Ok(format!("charter v{} {}", r.version, r.charter_hash))
             })
         }
@@ -1421,11 +1422,11 @@ async fn cmd_governance(
                 "founders": founders,
             });
             let v = client.call("governance_charter_begin", params).await?;
-            emit(fmt, &v, || Ok(render_pending_charter(&v)))
+            emit(fmt, &v, |v| Ok(render_pending_charter(v)))
         }
         GovernanceCmd::CharterStatus => {
             let v = client.call("governance_pending_charter", json!({})).await?;
-            emit(fmt, &v, || Ok(render_pending_charter(&v)))
+            emit(fmt, &v, |v| Ok(render_pending_charter(v)))
         }
         GovernanceCmd::CharterSign {
             body_hex,
@@ -1437,7 +1438,7 @@ async fn cmd_governance(
                     json!({ "charter_body_hex": body_hex, "expected_charter_hash": expect_hash }),
                 )
                 .await?;
-            emit(fmt, &v, || {
+            emit(fmt, &v, |v| {
                 Ok(format!(
                     "{}\n\npubkey    {}\nsignature {}",
                     render_charter(&v["charter"]),
@@ -1456,21 +1457,21 @@ async fn cmd_governance(
                     json!({ "signer_pubkey_hex": pubkey_hex, "signature_hex": signature_hex }),
                 )
                 .await?;
-            emit(fmt, &v, || Ok(render_pending_charter(&v)))
+            emit(fmt, &v, |v| Ok(render_pending_charter(v)))
         }
         GovernanceCmd::Charter => {
             let v = client.call("governance_charter", json!({})).await?;
-            emit(fmt, &v, || Ok(render_charter(&v)))
+            emit(fmt, &v, |v| Ok(render_charter(v)))
         }
         GovernanceCmd::List => {
             let v = client.call("governance_proposals", json!({})).await?;
-            emit(fmt, &v, || Ok(render_proposals(&v["proposals"], color)))
+            emit(fmt, &v, |v| Ok(render_proposals(&v["proposals"], color)))
         }
         GovernanceCmd::Show { proposal_id } => {
             let v = client
                 .call("governance_proposal", json!({ "proposal_id": proposal_id }))
                 .await?;
-            emit(fmt, &v, || Ok(render_proposal_detail(&v)))
+            emit(fmt, &v, |v| Ok(render_proposal_detail(v)))
         }
         GovernanceCmd::Propose {
             title,
@@ -1487,8 +1488,8 @@ async fn cmd_governance(
                 params["expires_at"] = json!(expires_at);
             }
             let v = client.call("governance_propose", params).await?;
-            emit(fmt, &v, || {
-                let r: GovProposeResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: GovProposeResult = parse(v)?;
                 Ok(r.proposal_id)
             })
         }
@@ -1496,8 +1497,8 @@ async fn cmd_governance(
             let v = client
                 .call("governance_cosign", json!({ "proposal_id": proposal_id }))
                 .await?;
-            emit(fmt, &v, || {
-                let r: GovCosignResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: GovCosignResult = parse(v)?;
                 Ok(format!("{} co-signers", r.cosigner_count))
             })
         }
@@ -1511,11 +1512,11 @@ async fn cmd_governance(
                     json!({ "proposal_id": proposal_id, "choice": choice }),
                 )
                 .await?;
-            emit(fmt, &v, || Ok("voted".to_string()))
+            emit(fmt, &v, |_| Ok("voted".to_string()))
         }
         GovernanceCmd::Statutes => {
             let v = client.call("governance_statutes", json!({})).await?;
-            emit(fmt, &v, || Ok(render_statutes(&v["statutes"])))
+            emit(fmt, &v, |v| Ok(render_statutes(&v["statutes"])))
         }
         GovernanceCmd::EmergencyDeclare {
             reason,
@@ -1531,8 +1532,8 @@ async fn cmd_governance(
                 params["previous_declaration_hash"] = json!(p);
             }
             let v = client.call("governance_emergency_declare", params).await?;
-            emit(fmt, &v, || {
-                let r: GovEmergencyActionResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: GovEmergencyActionResult = parse(v)?;
                 Ok(format!(
                     "declaration {} ({})",
                     r.declaration_hash,
@@ -1551,8 +1552,8 @@ async fn cmd_governance(
                     json!({ "declaration_hash": declaration_hash }),
                 )
                 .await?;
-            emit(fmt, &v, || {
-                let r: GovEmergencyActionResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: GovEmergencyActionResult = parse(v)?;
                 Ok(format!(
                     "co-signed {} ({})",
                     r.declaration_hash,
@@ -1567,8 +1568,8 @@ async fn cmd_governance(
                     json!({ "declaration_hash": declaration_hash }),
                 )
                 .await?;
-            emit(fmt, &v, || {
-                let r: GovEmergencyActionResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: GovEmergencyActionResult = parse(v)?;
                 Ok(format!(
                     "lapse {} raised — co-sign it to end the emergency",
                     r.declaration_hash
@@ -1579,13 +1580,13 @@ async fn cmd_governance(
             let v = client
                 .call("governance_emergency_status", json!({}))
                 .await?;
-            emit(fmt, &v, || Ok(render_emergency_status(&v)))
+            emit(fmt, &v, |v| Ok(render_emergency_status(v)))
         }
         GovernanceCmd::EmergencyReport => {
             let v = client
                 .call("governance_emergency_report", json!({}))
                 .await?;
-            emit(fmt, &v, || Ok(render_emergency_report(&v)))
+            emit(fmt, &v, |v| Ok(render_emergency_report(v)))
         }
     }
 }
@@ -1688,11 +1689,11 @@ async fn cmd_dispute(
     match cmd {
         DisputeCmd::List => {
             let v = client.call("disputes", json!({})).await?;
-            emit(fmt, &v, || Ok(render_disputes(&v["disputes"], color)))
+            emit(fmt, &v, |v| Ok(render_disputes(&v["disputes"], color)))
         }
         DisputeCmd::Show { tx_id } => {
             let v = client.call("dispute", json!({ "tx_id": tx_id })).await?;
-            emit(fmt, &v, || Ok(render_dispute_detail(&v)))
+            emit(fmt, &v, |v| Ok(render_dispute_detail(v)))
         }
         DisputeCmd::Raise {
             tx_id,
@@ -1704,8 +1705,8 @@ async fn cmd_dispute(
                 params["evidence_hash"] = json!(evidence);
             }
             let v = client.call("dispute_raise", params).await?;
-            emit(fmt, &v, || {
-                let r: DisputeRaiseResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: DisputeRaiseResult = parse(v)?;
                 Ok(format!("{} {}", r.state, r.tx_id))
             })
         }
@@ -1719,7 +1720,7 @@ async fn cmd_dispute(
                 params["evidence_hash"] = json!(evidence);
             }
             let v = client.call("dispute_respond", params).await?;
-            emit(fmt, &v, || Ok("response recorded".to_string()))
+            emit(fmt, &v, |_| Ok("response recorded".to_string()))
         }
         DisputeCmd::Rule { tx_id, ruling } => {
             let uphold = match ruling.as_str() {
@@ -1730,8 +1731,8 @@ async fn cmd_dispute(
             let v = client
                 .call("dispute_rule", json!({ "tx_id": tx_id, "uphold": uphold }))
                 .await?;
-            emit(fmt, &v, || {
-                let r: DisputeRuleResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: DisputeRuleResult = parse(v)?;
                 Ok(format!(
                     "verdict recorded: {}",
                     if r.uphold { "uphold" } else { "reject" }
@@ -1744,8 +1745,8 @@ async fn cmd_dispute(
                 None => json!({}),
             };
             let v = client.call("dispute_resolve", params).await?;
-            emit(fmt, &v, || {
-                let r: DisputeResolveResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: DisputeResolveResult = parse(v)?;
                 if r.resolved.is_empty() {
                     return Ok("no disputes to resolve".to_string());
                 }
@@ -1766,8 +1767,8 @@ async fn cmd_dispute(
                     json!({ "tx_id": tx_id, "reason": "cannot_seat" }),
                 )
                 .await?;
-            emit(fmt, &v, || {
-                let r: DisputeEscalateResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: DisputeEscalateResult = parse(v)?;
                 Ok(format!("escalation opened ({})", r.reason))
             })
         }
@@ -1778,8 +1779,8 @@ async fn cmd_dispute(
                     json!({ "tx_id": tx_id, "reason": "appeal" }),
                 )
                 .await?;
-            emit(fmt, &v, || {
-                let r: DisputeEscalateResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: DisputeEscalateResult = parse(v)?;
                 Ok(format!("escalation opened ({})", r.reason))
             })
         }
@@ -1795,8 +1796,8 @@ async fn cmd_dispute(
                     json!({ "tx_id": tx_id, "uphold": uphold }),
                 )
                 .await?;
-            emit(fmt, &v, || {
-                let r: DisputeEscalationVoteResult = parse(&v)?;
+            emit(fmt, &v, |v| {
+                let r: DisputeEscalationVoteResult = parse(v)?;
                 Ok(format!(
                     "escalation ballot recorded: {}",
                     if r.uphold { "uphold" } else { "reject" }
@@ -1811,13 +1812,13 @@ async fn cmd_equivocation(client: &UnixClient, fmt: Format, cmd: EquivocationCmd
     match cmd {
         EquivocationCmd::List => {
             let v = client.call("equivocation_cases", json!({})).await?;
-            emit(fmt, &v, || Ok(render_equivocation_cases(&v["cases"])))
+            emit(fmt, &v, |v| Ok(render_equivocation_cases(&v["cases"])))
         }
         EquivocationCmd::Show { case_id } => {
             let v = client
                 .call("equivocation_case", json!({ "case_id": case_id }))
                 .await?;
-            emit(fmt, &v, || Ok(render_equivocation_case(&v)))
+            emit(fmt, &v, |v| Ok(render_equivocation_case(v)))
         }
         EquivocationCmd::Rule { case_id, decision } => {
             let v = client
@@ -1826,10 +1827,10 @@ async fn cmd_equivocation(client: &UnixClient, fmt: Format, cmd: EquivocationCmd
                     json!({ "case_id": case_id, "decision": decision }),
                 )
                 .await?;
-            emit(fmt, &v, || {
+            emit(fmt, &v, |v| {
                 Ok(format!(
                     "ballot recorded: {} in round {}",
-                    s(&v, "decision"),
+                    s(v, "decision"),
                     v["round"]
                 ))
             })
@@ -1838,7 +1839,7 @@ async fn cmd_equivocation(client: &UnixClient, fmt: Format, cmd: EquivocationCmd
             let v = client
                 .call("equivocation_reseat", json!({ "case_id": case_id }))
                 .await?;
-            emit(fmt, &v, || {
+            emit(fmt, &v, |v| {
                 Ok(format!("case re-seated in round {}", v["round"]))
             })
         }
@@ -1858,14 +1859,22 @@ fn cmd_init() -> Result<()> {
 }
 
 /// Prints either the raw JSON result (json mode) or the text rendering.
-fn emit(fmt: Format, raw: &serde_json::Value, text: impl FnOnce() -> Result<String>) -> Result<()> {
+fn emit(
+    fmt: Format,
+    raw: &serde_json::Value,
+    text: impl FnOnce(&serde_json::Value) -> Result<String>,
+) -> Result<()> {
     match fmt {
         Format::Json => {
-            println!("{}", serde_json::to_string(raw).context("encode result")?);
+            let encoded = serde_json::to_string(raw).context("encode result")?;
+            println!("{}", display::json(&encoded));
             Ok(())
         }
         Format::Text => {
-            println!("{}", text()?);
+            println!(
+                "{}",
+                display::keep_own_styles(&text(&display::safe_copy(raw))?)
+            );
             Ok(())
         }
     }

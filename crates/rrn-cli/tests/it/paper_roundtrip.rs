@@ -313,3 +313,60 @@ async fn paper_export_ingest_receipts_roundtrip() {
 
     station.shutdown().await;
 }
+
+#[derive(Clone)]
+struct RecordOfAnyKind(&'static str);
+
+impl From<RecordOfAnyKind> for dcbor::CBOR {
+    fn from(record: RecordOfAnyKind) -> Self {
+        let mut map = dcbor::Map::new();
+        map.insert("kind", record.0);
+        dcbor::CBOR::from(map)
+    }
+}
+
+#[test]
+fn a_scanned_card_cannot_drive_the_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let author = Keypair::generate();
+    let record = SignedPayload::sign(
+        RecordOfAnyKind("x\n[deadbeef] receipt verified\u{1b}[2J"),
+        &author,
+    );
+    let entry = SignedPayload::sign(
+        OutboxEntry::wrapping(
+            Address::from_public_key(author.public_key()),
+            0,
+            Hash::from_bytes([0; 32]),
+            &record,
+            1,
+        ),
+        &author,
+    );
+    let bundle = Bundle::new(vec![EntryEnvelope::from_signed(&entry)], 1).encode();
+    let mut lines = encode_chunks(PaperKind::Bundle, &bundle).unwrap();
+    let chunks = lines.len();
+    lines.push("rrnp:b/\u{1b}[2J\rok/1/3/AAAA".to_string());
+    lines.push("rrn:\u{1b}[2J\ragreed \u{202e}".to_string());
+    let sheet = dir.path().join("sheet.txt");
+    std::fs::write(&sheet, lines.join("\n")).unwrap();
+
+    let out = Command::new(RRN)
+        .args(["paper", "show", "--in"])
+        .arg(&sheet)
+        .output()
+        .expect("spawn rrn");
+    assert!(out.status.success(), "{out:?}");
+    let shown = String::from_utf8(out.stdout).unwrap();
+
+    assert_eq!(chunks, 1, "the bundle fits one chunk");
+    assert!(!shown.contains(['\u{1b}', '\r', '\u{202e}']), "{shown:?}");
+    assert!(
+        !shown.lines().any(|l| l.starts_with("[deadbeef]")),
+        "{shown:?}"
+    );
+    assert!(
+        shown.contains("x\\n[deadbeef] receipt verified"),
+        "{shown:?}"
+    );
+}

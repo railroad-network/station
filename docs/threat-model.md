@@ -2215,6 +2215,28 @@ core, a panic restarts the station (see the denial-of-service entry below).
   is plaintext on disk under the default profile (the encrypted profile,
   ADR-0024, is the alternative).
 
+#### Tampering — terminal output
+
+- *Assets:* what an operator or member reads on screen, above all the summary
+  `rrn wallet confirm` shows before signing.
+- *Threat:* text someone else wrote (a memo, a listing title, a proposal body, a
+  scanned card, a station's error message) carries a line break that forges a
+  row, or a control sequence or direction mark that rewrites or reorders what is
+  on screen.
+- *Mitigation:* `rrn` shows such characters as escapes (`\n`, `\u{1b}`)
+  instead of emitting them. A reply is cleaned once, before any text renderer
+  sees it, so a field added later is covered; `body`, `description`,
+  `initial_message` and `statement` keep their line breaks, with later lines
+  indented. What does not come from a reply (scanned cards, the confirm
+  summary's memo, a station's error to `rrn wallet`) is cleaned where it is
+  formatted. `--format json` writes DEL, C1 and direction marks as `\u` escapes
+  and parses to the same values.
+- *Residual risk:* wrapping needs no control character: a memo padded with
+  spaces can continue at the left edge of the next screen line. Look-alike
+  letters are shown as written. An error message from the station behind the
+  operator's socket is escaped but may span lines. A program that reads the JSON
+  values must make them safe for its own display.
+
 #### Tampering — backup archives and restore
 
 - *Assets:* the ledger, wallet, pairings and config a restore installs, and the

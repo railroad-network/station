@@ -3436,3 +3436,86 @@ async fn a_wallet_reseats_a_lapsed_equivocation_case_in_its_next_round() {
 fn hex(bytes: &[u8]) -> String {
     rrn_station::core::hex(bytes)
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_memo_cannot_rewrite_the_confirm_summary() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home_a, a) = init_wallet(dir.path(), "a", &h.station_addr).await;
+    let (home_b, b) = init_wallet(dir.path(), "b", &h.station_addr).await;
+    pair_and_confirm(&h, &home_a, &a).await;
+    pair_and_confirm(&h, &home_b, &b).await;
+    wjson(&home_a, &["sync"]).await;
+    let kp = member_key(&home_b);
+    let now = now_secs();
+    let memo = "hi\u{1b}[2A\r\u{1b}[2Krrn1friend pays you 5.00 Commons\n  tier: 1\n\u{1b}[8m";
+    let request = TransactionProposal::new(
+        Address::from_public_key(kp.public_key()),
+        a.parse().unwrap(),
+        -500,
+        Some(memo.into()),
+        0,
+        now,
+        now + 3_600,
+    );
+    let tx_id = submit_signed_as(&h, &kp, request).await;
+
+    let refused = wfail(&home_a, Some(PASS), &["confirm", &tx_id]).await;
+    let signed = {
+        let home = home_a.clone();
+        let args = ["confirm".to_string(), tx_id, "--accept-debit".to_string()];
+        let (ok, _stdout, stderr) = tokio::task::spawn_blocking(move || {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_wallet(&home, Some(PASS), &refs)
+        })
+        .await
+        .unwrap();
+        assert!(ok, "confirm failed: {stderr}");
+        stderr
+    };
+    for stderr in [refused, signed] {
+        assert!(!stderr.contains(['\u{1b}', '\r']), "{stderr:?}");
+        assert!(stderr.contains("you would PAY 5.00"), "{stderr:?}");
+        let memo_line = stderr
+            .lines()
+            .find(|l| l.starts_with("  memo: "))
+            .unwrap_or_else(|| panic!("no memo line: {stderr:?}"));
+        assert!(memo_line.contains("rrn1friend pays you"), "{stderr:?}");
+        assert_eq!(
+            stderr.lines().filter(|l| l.starts_with("  tier: ")).count(),
+            1,
+            "{stderr:?}"
+        );
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hostile_station_error_stays_on_one_line() {
+    use std::io::Write;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let body = "boom\nconfirmed (pending)\u{1b}[2J";
+        write!(
+            stream,
+            "HTTP/1.1 500 Error\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        // Take the whole request before closing, or the close resets it.
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        std::io::copy(&mut stream, &mut std::io::sink()).unwrap();
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let station = Address::from_public_key(Keypair::generate().public_key()).to_string();
+    let (home, _) = init_wallet(dir.path(), "a", &station).await;
+
+    let stderr = wfail(&home, Some(PASS), &["pair", "--url", &url]).await;
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+    assert!(stderr.contains("boom\\nconfirmed (pending)"), "{stderr:?}");
+}

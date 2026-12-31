@@ -357,3 +357,113 @@ async fn charter_sign_renders_the_charter_before_the_signature() {
     station.shutdown().await;
     result.unwrap();
 }
+
+fn active_besides_newline(out: &str) -> Vec<char> {
+    out.chars()
+        .filter(|&c| {
+            c != '\n'
+                && (c.is_control()
+                    || matches!(
+                        c,
+                        '\u{061c}'
+                            | '\u{200e}'
+                            | '\u{200f}'
+                            | '\u{2028}'
+                            | '\u{2029}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                    ))
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_from_members_cannot_drive_the_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    write_config(dir.path(), 0);
+    let station = Station::open(StationParams {
+        data_dir: dir.path().to_path_buf(),
+        passphrase: PASSPHRASE.into(),
+        clock: Clock::manual(1_000),
+    })
+    .await
+    .unwrap();
+    let socket = station.socket_path().to_path_buf();
+
+    let result = tokio::task::spawn_blocking(move || {
+        let payee = rrn_identity::address::Address::from_public_key(
+            rrn_crypto::keypair::Keypair::generate().public_key(),
+        )
+        .to_string();
+        let memo = "lunch 🥚 Zoë שלום\n0123456789ab  settled  999.00 Commons\
+                    \u{1b}[2A\u{1b}[2K\r\u{9b}2J\u{7f}\u{202e}";
+        rrn(&socket, &["pay", &payee, "1.00", "--memo", memo]);
+
+        let rows = rrn(&socket, &["transactions"]);
+        assert_eq!(rows.lines().count(), 1, "{rows:?}");
+        assert_eq!(
+            active_besides_newline(&rows),
+            Vec::<char>::new(),
+            "{rows:?}"
+        );
+        assert!(
+            rows.contains("lunch 🥚 Zoë שלום\\n0123456789ab"),
+            "{rows:?}"
+        );
+
+        let j = rrn(&socket, &["--format", "json", "transactions"]);
+        assert_eq!(active_besides_newline(&j), Vec::<char>::new(), "{j:?}");
+        let v: serde_json::Value = serde_json::from_str(&j).expect("valid json");
+        assert_eq!(v["transactions"][0]["memo"], memo);
+
+        let listing = rrn(
+            &socket,
+            &[
+                "list",
+                "goods",
+                "Eggs\u{1b}]0;owned\u{7}\n0000  free  gold",
+                "--price",
+                "1.00",
+                "--category",
+                "food",
+                "--description",
+                "Picked today.\nstate                   closed\u{1b}[8m",
+            ],
+        );
+        let browsed = rrn(&socket, &["browse"]);
+        assert_eq!(browsed.lines().count(), 1, "{browsed:?}");
+        assert_eq!(
+            active_besides_newline(&browsed),
+            Vec::<char>::new(),
+            "{browsed:?}"
+        );
+
+        let detail = rrn(&socket, &["show-listing", &listing]);
+        assert_eq!(
+            active_besides_newline(&detail),
+            Vec::<char>::new(),
+            "{detail:?}"
+        );
+        assert!(
+            detail.contains("Picked today.\n    state                   closed\\u{1b}[8m"),
+            "{detail:?}"
+        );
+
+        let painted = rrn(&socket, &["--color", "always", "browse"]);
+        let unpainted = painted
+            .replace("\u{1b}[0m", "")
+            .replace("\u{1b}[1m", "")
+            .replace("\u{1b}[2m", "");
+        assert!(painted.contains("\u{1b}[1m"), "{painted:?}");
+        assert_eq!(
+            active_besides_newline(&unpainted),
+            Vec::<char>::new(),
+            "{painted:?}"
+        );
+    })
+    .await;
+
+    station.shutdown().await;
+    result.unwrap();
+}
