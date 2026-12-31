@@ -410,6 +410,10 @@ pub fn matches(
         .collect())
 }
 
+/// How old a stored standing may be and still show on a listing card. Matches
+/// the station's default refresh interval.
+const CARD_STANDING_MAX_AGE_SECS: i64 = 3600;
+
 /// The provider's current composite from the snapshot cache, or `0.0` on a miss.
 ///
 /// Never a fresh replay: search ranks from the cache for the reason ADR-0010
@@ -418,23 +422,21 @@ pub fn matches(
 /// quietly be the one path that does. An unscored provider reads as `New`, which
 /// is what they are.
 fn provider_composite(db: &Database, provider: &Address, now: i64) -> f32 {
-    rrn_reputation::snapshot::get_cached_profile(
-        db,
-        provider,
-        crate::reputation_view::BAND_MAX_AGE_SECS,
-    )
-    .inspect_err(|e| {
-        tracing::error!(
-            member = %provider,
-            cause = %e,
-            "could not read a standing; reading it as unscored"
-        )
-    })
-    .ok()
-    .flatten()
-    .filter(|profile| now - profile.last_updated <= rrn_marketplace::search::MAX_SNAPSHOT_AGE_SECS)
-    .map(|profile| profile.composite())
-    .unwrap_or(0.0)
+    rrn_reputation::snapshot::get_cached_profile(db, provider, CARD_STANDING_MAX_AGE_SECS)
+        .inspect_err(|e| {
+            tracing::error!(
+                member = %provider,
+                cause = %e,
+                "could not read a standing; reading it as unscored"
+            )
+        })
+        .ok()
+        .flatten()
+        .filter(|profile| {
+            now - profile.last_updated <= rrn_marketplace::search::MAX_SNAPSHOT_AGE_SECS
+        })
+        .map(|profile| profile.composite())
+        .unwrap_or(0.0)
 }
 
 /// Shapes a ranked hit into a card, reusing the composite ranking already read.

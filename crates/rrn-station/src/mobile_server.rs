@@ -16,19 +16,24 @@
 //! authenticates through the core, then either returns pending events immediately
 //! or parks on the core's log-tail signal (up to `subscribe_hold`) and returns
 //! the moment a relevant event is appended. The wait lives here, never in the
-//! core loop.
+//! core loop. What a caller may hold open meanwhile is bounded by
+//! [`crate::edge`].
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Extension, Request, State};
 use axum::http::StatusCode;
-use axum::routing::post;
+use axum::middleware::{from_fn_with_state, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{post, MethodRouter};
 use axum::{Json, Router};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::core::{CoreHandle, SubscribeOutcome};
+use crate::edge::{Edge, EdgeLimits, LargePlace, SMALL_BODY_BYTES};
 use crate::pairing::{PairError, PairFinish, PairFinished, PairOffer, PairStart};
 use crate::rpc_envelope::ChannelError;
 
@@ -41,34 +46,55 @@ use crate::rpc_envelope::ChannelError;
 /// as the operator socket's request line; every other request is far smaller.
 const MOBILE_BODY_LIMIT: usize = crate::rpc_client::LOCAL_REQUEST_LINE_LIMIT;
 
-/// Router state: the core handle plus how long a `/subscribe` is held open.
+/// Router state: the core handle, how long a `/subscribe` is held open, and
+/// what callers may hold open meanwhile.
 #[derive(Clone)]
 struct AppState {
     core: CoreHandle,
     subscribe_hold: Duration,
+    edge: Arc<Edge>,
 }
 
-/// Builds the router over a core handle and the subscribe hold duration.
-fn app(core: CoreHandle, subscribe_hold: Duration) -> Router {
+/// Builds the router over a core handle, the subscribe hold duration and the
+/// bounds on callers.
+fn app(core: CoreHandle, subscribe_hold: Duration, limits: EdgeLimits) -> Router {
+    let edge = Arc::new(Edge::new(limits));
+    // `/rpc` carries `bundle_submit`, the one large body; every other route's
+    // fits a small one.
+    let read = |route: MethodRouter<AppState>, limit: usize| {
+        route
+            .route_layer(DefaultBodyLimit::max(limit))
+            .route_layer(from_fn_with_state((edge.clone(), limit), read_first))
+    };
     Router::new()
         .route("/pair", post(pair_retired))
-        .route("/pair/start", post(pair_start))
-        .route("/pair/finish", post(pair_finish))
-        // `/rpc` carries `bundle_submit`, whose sealed body can approach
-        // `MOBILE_BODY_LIMIT`; `/subscribe` shares the ceiling for symmetry.
-        // The pairing routes keep the small default (fixed-size handshakes).
-        .route(
-            "/rpc",
-            post(rpc).route_layer(DefaultBodyLimit::max(MOBILE_BODY_LIMIT)),
-        )
-        .route(
-            "/subscribe",
-            post(subscribe).route_layer(DefaultBodyLimit::max(MOBILE_BODY_LIMIT)),
-        )
+        .route("/pair/start", read(post(pair_start), SMALL_BODY_BYTES))
+        .route("/pair/finish", read(post(pair_finish), SMALL_BODY_BYTES))
+        .route("/rpc", read(post(rpc), MOBILE_BODY_LIMIT))
+        .route("/subscribe", read(post(subscribe), SMALL_BODY_BYTES))
         .with_state(AppState {
             core,
             subscribe_hold,
+            edge,
         })
+}
+
+/// Reads a request's body under the time limit and hands the handler the bytes,
+/// with the large place they hold if they needed one.
+async fn read_first(
+    State((edge, limit)): State<(Arc<Edge>, usize)>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    match edge.read(body, limit).await {
+        Ok((bytes, large)) => {
+            let mut request = Request::from_parts(parts, Body::from(bytes));
+            request.extensions_mut().insert(large);
+            next.run(request).await
+        }
+        Err(refused) => refused.into_response(),
+    }
 }
 
 /// Serves the mobile HTTP surface on `listener` until `shutdown` flips to true.
@@ -79,7 +105,7 @@ pub async fn serve(
     subscribe_hold: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let result = axum::serve(listener, app(core, subscribe_hold))
+    let result = axum::serve(listener, app(core, subscribe_hold, EdgeLimits::default()))
         .with_graceful_shutdown(async move {
             // Resolves when the station begins shutting down; ignore a dropped
             // sender (the station is going away regardless).
@@ -101,11 +127,13 @@ async fn pair_retired() -> (StatusCode, String) {
 /// signed offer.
 async fn pair_start(
     State(state): State<AppState>,
+    Extension(large): Extension<Option<LargePlace>>,
     Json(request): Json<PairStart>,
 ) -> Result<Json<PairOffer>, (StatusCode, String)> {
+    let core = state.core.clone();
     state
-        .core
-        .pair_start(request)
+        .edge
+        .call(large, async move { core.pair_start(request).await })
         .await
         .map(Json)
         .map_err(pair_refusal)
@@ -114,23 +142,25 @@ async fn pair_start(
 /// `POST /pair/finish` — a device's reveal; answers `awaiting-operator`.
 async fn pair_finish(
     State(state): State<AppState>,
+    Extension(large): Extension<Option<LargePlace>>,
     Json(request): Json<PairFinish>,
 ) -> Result<Json<PairFinished>, (StatusCode, String)> {
+    let core = state.core.clone();
     state
-        .core
-        .pair_finish(request)
+        .edge
+        .call(large, async move { core.pair_finish(request).await })
         .await
         .map(Json)
         .map_err(pair_refusal)
 }
 
 /// A refused pairing request: a short reason the device shows to the user,
-/// with `410` for the retired route, `503` when the core is shutting down, and
-/// `400` otherwise.
+/// with `410` for the retired route, `503` when the pairing table is full or the
+/// core is shutting down, and `400` otherwise.
 fn pair_refusal(e: PairError) -> (StatusCode, String) {
     let status = match e {
         PairError::Retired => StatusCode::GONE,
-        PairError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        PairError::Busy | PairError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
     };
     (status, e.as_str().to_string())
@@ -143,11 +173,17 @@ fn pair_refusal(e: PairError) -> (StatusCode, String) {
 /// inside the seal (ADR-0008). An authentication failure maps to `401` (the
 /// mobile is not, or not provably, a paired member); a malformed or
 /// wrong-recipient envelope to `400`; a shutting-down core to `503`.
-async fn rpc(State(state): State<AppState>, body: Bytes) -> Result<Vec<u8>, (StatusCode, String)> {
-    match state.core.rpc_request(body.to_vec()).await {
-        Ok(sealed_reply) => Ok(sealed_reply),
-        Err(e) => Err((channel_status(e), e.as_str().to_string())),
-    }
+async fn rpc(
+    State(state): State<AppState>,
+    Extension(large): Extension<Option<LargePlace>>,
+    body: Bytes,
+) -> Result<Vec<u8>, (StatusCode, String)> {
+    let core = state.core.clone();
+    state
+        .edge
+        .call(large, async move { core.rpc_request(body.into()).await })
+        .await
+        .map_err(channel_refusal)
 }
 
 /// `POST /subscribe` — a paired mobile's long-poll for push updates.
@@ -157,14 +193,23 @@ async fn rpc(State(state): State<AppState>, body: Bytes) -> Result<Vec<u8>, (Sta
 /// either returns pending events immediately or parks on the log-tail signal
 /// until an event is appended or `subscribe_hold` elapses (an empty heartbeat).
 /// The response is the same sealed reply shape, carrying `{last_seen_event_id,
-/// events}` as its result.
+/// events}` as its result. A request that waits holds one of the member's few
+/// waiting places, and is answered `429` if a newer one takes it.
 async fn subscribe(
     State(state): State<AppState>,
+    Extension(large): Extension<Option<LargePlace>>,
     body: Bytes,
 ) -> Result<Vec<u8>, (StatusCode, String)> {
     let core = &state.core;
-    match core.subscribe(body.to_vec()).await {
-        Err(e) => Err((channel_status(e), e.as_str().to_string())),
+    let arrived = {
+        let core = core.clone();
+        state
+            .edge
+            .call(large, async move { core.subscribe(body.into()).await })
+            .await
+    };
+    match arrived {
+        Err(e) => Err(channel_refusal(e)),
         Ok(SubscribeOutcome::Ready(sealed)) => Ok(sealed),
         Ok(SubscribeOutcome::Waiting {
             member,
@@ -172,17 +217,22 @@ async fn subscribe(
             binding,
             reported,
         }) => {
+            let Some(mut place) = state.edge.park(member) else {
+                return Err(too_many_waiting());
+            };
             let mut tail = core.log_tail_watch();
             let hold = tokio::time::sleep(state.subscribe_hold);
             tokio::pin!(hold);
             loop {
                 tokio::select! {
+                    _ = &mut place.replaced => return Err(too_many_waiting()),
                     _ = &mut hold => {
                         // Timeout: return a sealed empty heartbeat advancing the
                         // cursor. `None` here would only be a seal failure.
                         return match core
                             .poll_events(member, last_seen, binding, reported, true)
                             .await
+                            .map_err(channel_refusal)?
                         {
                             Some(sealed) => Ok(sealed),
                             None => Err((
@@ -202,6 +252,7 @@ async fn subscribe(
                         if let Some(sealed) = core
                             .poll_events(member, last_seen, binding, reported, false)
                             .await
+                            .map_err(channel_refusal)?
                         {
                             return Ok(sealed);
                         }
@@ -211,6 +262,17 @@ async fn subscribe(
             }
         }
     }
+}
+
+fn too_many_waiting() -> (StatusCode, String) {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        "too many open subscriptions".to_string(),
+    )
+}
+
+fn channel_refusal(e: ChannelError) -> (StatusCode, String) {
+    (channel_status(e), e.as_str().to_string())
 }
 
 /// Maps a [`ChannelError`] to the HTTP status the mobile sees. Authentication
@@ -228,3 +290,6 @@ fn channel_status(e: ChannelError) -> StatusCode {
         ChannelError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -26,3 +26,4 @@ CREATE INDEX listings_index_browse ON listings_index (status, surface, category,
 CREATE INDEX listings_index_expiry ON listings_index (status, expires_at)
 CREATE INDEX listings_index_provider ON listings_index (provider)
 CREATE INDEX receipt_deliveries_author_pending ON receipt_deliveries (author, confirmed_delivered, first_issued_at)
+CREATE INDEX receipt_deliveries_by_receipt ON receipt_deliveries (receipt_presentation)

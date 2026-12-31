@@ -335,8 +335,9 @@ code** (`XXXXX-XXXXX`), new for every pairing attempt.
 station pair-mobile
 ```
 
-lists the pending requests, each with its 10-character code and the phone's
-`rrn1…` address.
+lists the pending requests, newest first, each with its 10-character code and
+the phone's `rrn1…` address. It shows the newest 50; a phone that is not listed
+can still be confirmed with its address and code.
 
 **Together:** compare the code on the phone's screen with the one the station
 printed. If — and only if — they match, type the code **as the phone shows it**

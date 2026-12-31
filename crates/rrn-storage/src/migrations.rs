@@ -84,6 +84,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "outbox_transient_refusals",
         sql: include_str!("../migrations/0012_outbox_transient_refusals.sql"),
     },
+    Migration {
+        version: 13,
+        name: "receipt_deliveries_by_receipt",
+        sql: include_str!("../migrations/0013_receipt_deliveries_by_receipt.sql"),
+    },
 ];
 
 /// Applies every migration that has not yet been recorded, in order.
@@ -211,6 +216,7 @@ mod tests {
             "idx_transactions_sender",
             "idx_transactions_state",
             "receipt_deliveries_author_pending",
+            "receipt_deliveries_by_receipt",
             "listings_index_browse",
             "listings_index_expiry",
             "listings_index_provider",

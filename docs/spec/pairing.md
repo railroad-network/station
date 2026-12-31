@@ -88,8 +88,8 @@ contribution can be chosen to steer the digest.
 
 ## Routes
 
-Both routes take and return `application/json`, under the mobile server's
-small default body limit. Hex fields are lowercase or uppercase hex of the
+Both routes take and return `application/json`, with a body of at most 64 KiB
+that must arrive within 30 seconds (`413` and `408` otherwise). Hex fields are lowercase or uppercase hex of the
 exact byte length shown; any other length or a non-hex character is
 malformed.
 
@@ -211,6 +211,7 @@ no row, the client chooses its wording from the status alone.
 | `revealed nonce does not open the commitment` | 400 | finish only |
 | `pairing request already used` | 400 | start only: same commitment as a session already awaiting the operator, or a different commitment not later than the current session's `requested_at` |
 | `pairing protocol v1 is retired; update the app` | 410 | `POST /pair` |
+| `pairing is busy; try again in a few minutes` | 503 | start only: the station holds 16,384 sessions and this device has none among them |
 | `station unavailable` | 503 | the station is shutting down |
 
 ## Fixtures
