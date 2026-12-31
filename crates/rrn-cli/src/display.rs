@@ -41,7 +41,7 @@ pub(crate) fn rows(rows: &[String]) -> String {
 }
 
 fn multiline(s: &str) -> String {
-    escape(s, |c| c == '\n').replace('\n', INDENTED_BREAK)
+    escape(&s.replace("\r\n", "\n"), |c| c == '\n' || c == '\t').replace('\n', INDENTED_BREAK)
 }
 
 fn unused_key(taken: &Map<String, Value>, mut key: String) -> String {
@@ -131,14 +131,14 @@ mod tests {
     fn prose_keeps_its_breaks_but_cannot_start_a_row() {
         let reply = json!({
             "title": "x\ny",
-            "body": "one\ntwo\r",
+            "body": "one\r\n\t- two\r",
             "responses": [{ "statement": "a\n\nb" }],
         });
         assert_eq!(
             safe_copy(&reply),
             json!({
                 "title": "x\\ny",
-                "body": "one\n    two\\r",
+                "body": "one\n    \t- two\\r",
                 "responses": [{ "statement": "a\n    \n    b" }],
             })
         );

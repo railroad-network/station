@@ -2368,8 +2368,7 @@ impl Wallet {
                 &json!({ "case_id": case_id }),
             )
             .await?;
-        let case: EquivocationCaseView =
-            serde_json::from_value(v).context("decode the station's equivocation case")?;
+        let case = decode_case(v)?;
         Ok((answered_case_id(case_id, &case)?, case))
     }
 
@@ -3573,6 +3572,16 @@ fn resolve_expiry(
     expires_at
 }
 
+fn decode_case(reply: serde_json::Value) -> Result<EquivocationCaseView> {
+    serde_json::from_value(reply).map_err(|e| {
+        // An unknown-variant error quotes the station's string as sent.
+        anyhow!(
+            "decode the station's equivocation case: {}",
+            display::one_line(&e.to_string())
+        )
+    })
+}
+
 /// The id of the case the station answered with, once it is shown to be the
 /// case `requested` names. A station that answered a query for one case with
 /// another would otherwise get this member's decision signed on the wrong case.
@@ -3599,6 +3608,14 @@ fn answered_case_id(requested: &str, case: &EquivocationCaseView) -> Result<Equi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_case_that_does_not_decode_cannot_add_a_line() {
+        let reply = json!({ "basis": "x\nballot recorded: overturn\u{1b}[2J" });
+        let shown = format!("{:#}", decode_case(reply).unwrap_err());
+        assert!(!shown.contains(['\n', '\u{1b}']), "{shown:?}");
+        assert!(shown.contains("x\\nballot recorded"), "{shown:?}");
+    }
 
     #[test]
     fn an_equivocation_ruling_parses_to_its_verdict_and_nothing_else() {
