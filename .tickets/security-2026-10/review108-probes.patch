@@ -1,0 +1,229 @@
+diff --git a/crates/rrn-cli/tests/it/wallet_e2e.rs b/crates/rrn-cli/tests/it/wallet_e2e.rs
+index fdddb01..ec7efb2 100644
+--- a/crates/rrn-cli/tests/it/wallet_e2e.rs
++++ b/crates/rrn-cli/tests/it/wallet_e2e.rs
+@@ -2979,3 +2979,61 @@ fn run_paper(socket: &str, args: &[&str]) -> serde_json::Value {
+ fn hex(bytes: &[u8]) -> String {
+     rrn_station::core::hex(bytes)
+ }
++
++/// Review probe: an `rrn wallet` member returns a certificate, then (by mistake)
++/// pays against it again. Nothing in the wallet stops the second spend.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn probe_pay_after_return_convicts_the_wallet_member() {
++    let h = Harness::start(false).await;
++    let dir = tempfile::tempdir().unwrap();
++    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
++    pair_and_confirm(&h, &home, &member).await;
++    wjson(&home, &["sync"]).await;
++    let issued = wjson(&home, &["cert", "request", "5"]).await;
++    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
++    wjson(&home, &["pay", &h.station_addr, "1.00", "--cert", &cert_id]).await;
++    let returned = wjson(&home, &["cert", "return", &cert_id]).await;
++    eprintln!("PROBE return: {returned}");
++    eprintln!("PROBE cert list after return: {}", wjson(&home, &["cert", "list"]).await);
++    let paid = wjson(&home, &["pay", &h.station_addr, "1.00", "--cert", &cert_id]).await;
++    eprintln!("PROBE pay after return (wallet side): {paid}");
++    let submitted = wjson(&home, &["submit"]).await;
++    eprintln!("PROBE submit: {submitted}");
++    let db = Database::open(&h.station_data_dir().join("station.db")).unwrap();
++    let station = *h.station_addr.parse::<Address>().unwrap().public_key();
++    let snap =
++        rrn_ledger::state::LedgerSnapshot::derive(&rrn_storage::log::AppendLog::new(&db), &station)
++            .unwrap();
++    for e in snap.equivocations() {
++        eprintln!("PROBE equivocation recorded: basis={} items={}", e.payload.basis.as_str(), e.payload.evidence.len());
++    }
++    assert_eq!(snap.equivocations().count(), 1);
++    h.shutdown().await;
++}
++
++/// Review probe: the payer hands over a voucher and never delivers their outbox.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn probe_payer_withholds_the_spend() {
++    let h = Harness::start(false).await;
++    let dir = tempfile::tempdir().unwrap();
++    let (home_b, b) = init_wallet(dir.path(), "b", &h.station_addr).await;
++    let (home_c, c) = init_wallet(dir.path(), "c", &h.station_addr).await;
++    pair_and_confirm(&h, &home_b, &b).await;
++    pair_and_confirm(&h, &home_c, &c).await;
++    wjson(&home_b, &["sync"]).await;
++    wjson(&home_c, &["sync"]).await;
++    let issued = wjson(&home_b, &["cert", "request", "5"]).await;
++    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
++    let voucher = dir.path().join("voucher.txt");
++    wjson(&home_b, &["pay", &c, "2.00", "--cert", &cert_id, "--voucher-out", voucher.to_str().unwrap()]).await;
++    let confirmed = wjson(&home_c, &["confirm", "--from", voucher.to_str().unwrap()]).await;
++    eprintln!("PROBE c confirm: {confirmed}");
++    let submitted = wjson(&home_c, &["submit"]).await;
++    eprintln!("PROBE c submit: {submitted}");
++    eprintln!("PROBE c pending: {}", wjson(&home_c, &["show", "--pending"]).await);
++    let db = Database::open(&h.station_data_dir().join("station.db")).unwrap();
++    let station = *h.station_addr.parse::<Address>().unwrap().public_key();
++    let snap = rrn_ledger::state::LedgerSnapshot::derive(&rrn_storage::log::AppendLog::new(&db), &station).unwrap();
++    eprintln!("PROBE station txs={} equivocations={}", snap.iter().count(), snap.equivocations().count());
++    h.shutdown().await;
++}
+diff --git a/crates/rrn-ledger/tests/it/cert_backed_spends.rs b/crates/rrn-ledger/tests/it/cert_backed_spends.rs
+index 080e82b..a166982 100644
+--- a/crates/rrn-ledger/tests/it/cert_backed_spends.rs
++++ b/crates/rrn-ledger/tests/it/cert_backed_spends.rs
+@@ -996,7 +996,9 @@ proptest! {
+                     if !certs.is_empty() {
+                         let cert = certs[idx % certs.len()];
+                         let p = cert_backed(&snap, amount, cert, stale, ttl, now);
+-                        let _ = engine.submit_proposal(p, now);
++                        let returned = !matches!(snap.certificate(&cert).unwrap().status, rrn_ledger::escrow::CertificateStatus::Outstanding);
++                        let r = engine.submit_proposal(p, now);
++                        eprintln!("COV spend returned={returned} stale={} res={}", stale>0, match &r { Ok(_) => "ok".to_string(), Err(e) => format!("{e:?}").split(|c| c==' '||c=='{'||c=='(').next().unwrap().to_string() });
+                     }
+                 }
+                 Op::Confirm(idx) => {
+@@ -1029,6 +1031,7 @@ proptest! {
+                         let admitted = engine
+                             .submit_certificate_return(signed_return(&alice, cert, spent_centi, now), now)
+                             .is_ok();
++                        eprintln!("COV return declare={} admitted={admitted} held_before_pos={}", match declare { Declare::Absent => "absent", _ => "some" }, held_before>0);
+                         if admitted && held_before > 0 {
+                             // The return splits the old reservation exactly: the
+                             // release now plus the residual held to the boundary.
+@@ -1074,3 +1077,102 @@ proptest! {
+         assert_floor(&snap, &db, now)?;
+     }
+ }
++
++// ---------------- review probes ----------------
++#[test]
++fn probe_upgrade_legacy_return_then_reused_headroom_breaches_floor() {
++    let s = scene();
++    // What a pre-change writer's log holds: a legacy return (released the cap at
++    // once), then a plain spend that used the freed headroom to the floor.
++    let ret = signed_return(&s.alice, s.cert, None, s.now);
++    AppendLog::new(&s.db).append(ret, s.now).unwrap();
++    let far = s.now + 1_000_000;
++    let plain = TransactionProposal::new(addr(&s.alice), addr(&s.bob), 2_000, None, 1, s.now, far);
++    AppendLog::new(&s.db).append(SignedProposal::sign(plain, &s.alice), s.now).unwrap();
++    eprintln!("PROBE committed after replay of old log = {}", s.committed(s.now));
++    // Upgraded engine: the returned certificate is spendable again, no floor check.
++    let r = s.engine().submit_proposal(s.spend(500, 2, s.now, far), s.now + 1);
++    eprintln!("PROBE cert spend on legacy-returned cert after upgrade: {:?}", r.as_ref().map(|_| "ADMITTED"));
++    eprintln!("PROBE committed now = {} (floor allows 2000)", s.committed(s.now + 1));
++    assert!(r.is_ok());
++    assert!(s.committed(s.now + 1) > 2_000);
++}
++
++#[test]
++fn probe_spend_count_limit_voids_a_receiver_ok_with_no_breach() {
++    let s = scene();
++    let mut engine = s.engine();
++    let far = s.now + 1_000_000;
++    let mut history = Vec::new();
++    for n in 0..15u64 {
++        let sp = s.spend(1, 1 + n, s.now, far);
++        history.push(Some(sp.clone()));
++        engine.submit_proposal(sp, s.now).unwrap();
++    }
++    let victim = s.spend(100, 16, s.now, far);
++    let snap = snapshot(&s.db, &s.station);
++    let cert = snap.certificate(&s.cert).unwrap().certificate.clone();
++    // Receiver sees the full, honest history.
++    let verdict = rrn_ledger::offline_spend::verify_offline_spend(
++        &cert, &victim, &history, &addr(&s.bob), &s.station.public_key(), s.now,
++    );
++    eprintln!("PROBE receiver verdict with full 15-entry history: {:?}", verdict);
++    let r = engine.submit_proposal(victim, s.now);
++    eprintln!("PROBE station: {:?}", r);
++    assert!(matches!(verdict, rrn_ledger::offline_spend::OfflineSpendVerdict::Ok { .. }));
++    assert!(matches!(r, Err(Error::CertBackedSpendLimit { .. })));
++}
++
++#[test]
++fn probe_n2_huge_nonce() {
++    let s = scene();
++    let mut engine = s.engine();
++    let far = s.now + 1_000_000;
++    // Honest ordering hazard: a carried cert spend signed at nonce 5 lands first.
++    engine.submit_proposal(s.spend(10, 5, s.now, far), s.now).unwrap();
++    let queued = TransactionProposal::new(addr(&s.alice), addr(&s.bob), 10, None, 1, s.now, far);
++    eprintln!("PROBE queued ordinary at nonce 1 after cert spend at 5: {:?}",
++        engine.submit_proposal(SignedProposal::sign(queued, &s.alice), s.now));
++    engine.submit_proposal(s.spend(10, u64::MAX, s.now, far), s.now).unwrap();
++    eprintln!("PROBE next_nonce after cert spend at u64::MAX = {}", next_nonce(&s.db, &s.station, &s.alice));
++    for amt in [1, 2, 3] {
++        let p = TransactionProposal::new(addr(&s.alice), addr(&s.bob), amt, None, u64::MAX, s.now, far);
++        eprintln!("PROBE ordinary at nonce MAX amt {amt}: {:?}", engine.submit_proposal(SignedProposal::sign(p, &s.alice), s.now).map(|_| "ADMITTED"));
++    }
++}
++
++#[test]
++fn probe_return_equal_consumed_then_inflight_spend() {
++    // W2 confirm window shrink: far expires_at, confirm past boundary.
++    let s = scene();
++    let mut engine = s.engine();
++    let boundary = s.boundary();
++    let sp = s.spend(100, 1, s.now, boundary + 10_000_000);
++    let id = sp.payload.id;
++    engine.submit_proposal(sp, boundary).unwrap();
++    eprintln!("PROBE admitted at boundary; confirm 1s later: {:?}",
++        engine.submit_confirmation(confirm(&s.bob, id, boundary + 1), boundary + 1));
++}
++
++#[test]
++fn probe_returned_without_declaration_certs_stay_spendable_past_the_outstanding_limit() {
++    let db = fresh_db();
++    let (alice, bob, station) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
++    let cfg = CreditConfig::default();
++    enroll(&db, &station, &alice);
++    enroll(&db, &station, &bob);
++    let now = 1_000;
++    let mut engine = Engine::new(&db, station.clone()).with_credit_config(cfg);
++    let mut certs = Vec::new();
++    for _ in 0..20 {
++        let c = issue(&mut engine, &db, &station, &alice, 10, now);
++        engine.submit_certificate_return(signed_return(&alice, c, None, now), now).unwrap();
++        certs.push(c);
++    }
++    let mut ok = 0;
++    for c in &certs {
++        let p = cert_proposal(&db, &station, &alice, &bob, 10, *c, now);
++        if engine.submit_proposal(p, now).is_ok() { ok += 1; }
++    }
++    eprintln!("PROBE cert_max_outstanding={} spendable returned certs={}", cfg.cert_max_outstanding, ok);
++}
+diff --git a/crates/rrn-station/src/core.rs b/crates/rrn-station/src/core.rs
+index 170f071..91f8310 100644
+--- a/crates/rrn-station/src/core.rs
++++ b/crates/rrn-station/src/core.rs
+@@ -11181,6 +11181,32 @@ mod tests {
+         assert!(recs[0].payload.verify_evidence(Some(500)));
+     }
+ 
++    #[test]
++    fn probe_one_cert_two_records_and_count_limit() {
++        let mut core = test_core();
++        let week = 7 * 86_400;
++        core.clock.advance(10 * week);
++        let now = core.clock.now();
++        let alice = Keypair::generate();
++        let bob = Keypair::generate();
++        enroll(&core, &alice);
++        enroll(&core, &bob);
++        let cert = issue_cert_for(&core, &alice, 500, now);
++        let spend0 = cert_backed_proposal(&alice, &bob, 100, cert, 1, now, now + 900_000);
++        let e0 = outbox_entry(&alice, 0, zero(), &spend0, now);
++        let ret = cert_return(&alice, cert, Some(100), now);
++        let e1 = outbox_entry(&alice, 1, e0.payload.entry_hash(), &ret, now);
++        let spend1 = cert_backed_proposal(&alice, &bob, 50, cert, 2, now, now + 900_000);
++        let e2 = outbox_entry(&alice, 2, e1.payload.entry_hash(), &spend1, now);
++        let spend2 = cert_backed_proposal(&alice, &bob, 450, cert, 3, now, now + 900_000);
++        let e3 = outbox_entry(&alice, 3, e2.payload.entry_hash(), &spend2, now);
++        let receipt = submit_bundle(&mut core, &[e0, e1, e2, e3], now);
++        for o in &receipt.payload.outcomes { eprintln!("PROBE outcome {:?}", o.disposition); }
++        for r in equivocations(&core) { eprintln!("PROBE record basis={} items={}", r.payload.basis.as_str(), r.payload.evidence.len()); }
++        let cases = rrn_dispute::equivocation::equivocation_cases(&core.db, &core.station_pubkey()).unwrap();
++        eprintln!("PROBE cases={}", cases.len());
++    }
++
+     /// `member`'s return of `cert`, declaring `spent_centi`.
+     fn cert_return(
+         member: &Keypair,

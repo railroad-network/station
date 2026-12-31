@@ -1,0 +1,211 @@
+diff --git a/crates/rrn-cli/tests/it/wallet_e2e.rs b/crates/rrn-cli/tests/it/wallet_e2e.rs
+index c86a5d3..b5ca380 100644
+--- a/crates/rrn-cli/tests/it/wallet_e2e.rs
++++ b/crates/rrn-cli/tests/it/wallet_e2e.rs
+@@ -3053,3 +3053,70 @@ fn run_paper(socket: &str, args: &[&str]) -> serde_json::Value {
+ fn hex(bytes: &[u8]) -> String {
+     rrn_station::core::hex(bytes)
+ }
++
++/// Round-1 B1 adapted to the new head.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn probe2_b1_pay_after_return() {
++    let h = Harness::start(false).await;
++    let dir = tempfile::tempdir().unwrap();
++    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
++    pair_and_confirm(&h, &home, &member).await;
++    wjson(&home, &["sync"]).await;
++    let issued = wjson(&home, &["cert", "request", "5"]).await;
++    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
++    wjson(&home, &["pay", &h.station_addr, "1.00", "--cert", &cert_id]).await;
++    let returned = wjson(&home, &["cert", "return", &cert_id]).await;
++    eprintln!("PROBE2 B1 return: {returned}");
++    eprintln!("PROBE2 B1 cert list after return: {}", wjson(&home, &["cert", "list"]).await);
++    let paid = wfail(&home, Some(PASS), &["pay", &h.station_addr, "1.00", "--cert", &cert_id]).await;
++    eprintln!("PROBE2 B1 pay after return: {}", paid.trim());
++    let again = wfail(&home, Some(PASS), &["cert", "return", &cert_id]).await;
++    eprintln!("PROBE2 B1 second return: {}", again.trim());
++    // A prefix of the id must not slip past the marker.
++    let prefix = &cert_id[..12];
++    let by_prefix = wfail(&home, Some(PASS), &["pay", &h.station_addr, "1.00", "--cert", prefix]).await;
++    eprintln!("PROBE2 B1 pay by id prefix after return: {}", by_prefix.trim());
++    // Abandoning the pending return must not make the certificate spendable again.
++    let db = Database::open(&home.join("wallet.db")).unwrap();
++    drop(db);
++    let pending = wjson(&home, &["show", "--pending"]).await;
++    eprintln!("PROBE2 B1 pending: {pending}");
++    let submitted = wjson(&home, &["submit"]).await;
++    eprintln!("PROBE2 B1 submit: {submitted}");
++    let db = Database::open(&h.station_data_dir().join("station.db")).unwrap();
++    let station = *h.station_addr.parse::<Address>().unwrap().public_key();
++    let snap =
++        rrn_ledger::state::LedgerSnapshot::derive(&rrn_storage::log::AppendLog::new(&db), &station)
++            .unwrap();
++    eprintln!("PROBE2 B1 station equivocations: {}", snap.equivocations().count());
++    assert_eq!(snap.equivocations().count(), 0);
++    h.shutdown().await;
++}
++
++/// New: the pending return is abandoned locally. The certificate must stay
++/// unspendable in this wallet (the signed return may still be carried).
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn probe2_b1_abandoned_return_stays_returned() {
++    let h = Harness::start(false).await;
++    let dir = tempfile::tempdir().unwrap();
++    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
++    pair_and_confirm(&h, &home, &member).await;
++    wjson(&home, &["sync"]).await;
++    let issued = wjson(&home, &["cert", "request", "5"]).await;
++    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
++    wjson(&home, &["cert", "return", &cert_id]).await;
++    let pending = wjson(&home, &["show", "--pending"]).await;
++    eprintln!("PROBE2 abandon pending: {pending}");
++    let hash = pending.to_string();
++    let _ = hash;
++    let rows = pending["rows"].as_array().cloned().unwrap_or_default();
++    for row in rows {
++        if let Some(hh) = row["record_hash"].as_str().or(row["hash"].as_str()) {
++            eprintln!("PROBE2 abandon: {}", wjson(&home, &["abandon", hh]).await);
++        }
++    }
++    let paid = wfail(&home, Some(PASS), &["pay", &h.station_addr, "1.00", "--cert", &cert_id]).await;
++    eprintln!("PROBE2 pay after abandoned return: {}", paid.trim());
++    eprintln!("PROBE2 cert list: {}", wjson(&home, &["cert", "list"]).await);
++    h.shutdown().await;
++}
+diff --git a/crates/rrn-ledger/tests/it/cert_backed_spends.rs b/crates/rrn-ledger/tests/it/cert_backed_spends.rs
+index 469466d..71176b7 100644
+--- a/crates/rrn-ledger/tests/it/cert_backed_spends.rs
++++ b/crates/rrn-ledger/tests/it/cert_backed_spends.rs
+@@ -1127,3 +1127,131 @@ proptest! {
+         assert_floor(&snap, &db, now)?;
+     }
+ }
++
++// ---------------- review round 2 probes ----------------
++
++/// Round-1 S1 adapted: full honest history at the count limit.
++#[test]
++fn probe2_s1_count_limit_receiver_verdict() {
++    let s = scene();
++    let mut engine = s.engine();
++    let far = s.now + 1_000_000;
++    let mut history = Vec::new();
++    for n in 0..15u64 {
++        let sp = s.spend(1, 1 + n, s.now, far);
++        history.push(Some(sp.clone()));
++        engine.submit_proposal(sp, s.now).unwrap();
++    }
++    let victim = s.spend(100, 16, s.now, far);
++    let snap = snapshot(&s.db, &s.station);
++    let cert = snap.certificate(&s.cert).unwrap().certificate.clone();
++    let verdict = verify_offline_spend(&cert, &victim, &history, &addr(&s.bob), &s.station.public_key(), s.now);
++    eprintln!("PROBE2 S1 receiver verdict, full 15-entry history: {verdict:?}");
++    // cap is judged before the count, as the station does
++    let over = s.spend(490, 17, s.now, far);
++    let v2 = verify_offline_spend(&cert, &over, &history, &addr(&s.bob), &s.station.public_key(), s.now);
++    eprintln!("PROBE2 S1 over-cap at the count limit: receiver={v2:?} station={:?}", engine.submit_proposal(over, s.now));
++    // 14 in history: Ok, station admits
++    let fourteen = history[..14].to_vec();
++    let s2 = scene();
++    let _ = s2;
++    eprintln!("PROBE2 S1 station on the 16th: {:?}", engine.submit_proposal(victim, s.now));
++    assert_eq!(verdict, OfflineSpendVerdict::SpendLimitReached);
++    assert_eq!(fourteen.len(), 14);
++}
++
++/// Round-1 S2 adapted: returns without a declaration against the issuance limit.
++#[test]
++fn probe2_s2_undeclared_returns_vs_issuance_limit() {
++    let db = fresh_db();
++    let (alice, bob, station) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
++    let cfg = CreditConfig::default();
++    enroll(&db, &station, &alice);
++    enroll(&db, &station, &bob);
++    let now = 1_000;
++    let mut engine = Engine::new(&db, station.clone()).with_credit_config(cfg);
++    let mut issued = 0;
++    let mut certs = Vec::new();
++    for _ in 0..20 {
++        let nonce = next_nonce(&db, &station, &alice);
++        let req = CertificateRequest::new(addr(&alice), 10, nonce, now);
++        match engine.submit_certificate_request(SignedPayload::sign(req, &alice), now) {
++            Ok(c) => {
++                issued += 1;
++                let id = c.payload.cert_id;
++                engine.submit_certificate_return(signed_return(&alice, id, None, now), now).unwrap();
++                certs.push(id);
++            }
++            Err(e) => { eprintln!("PROBE2 S2 issuance stops: {e:?}"); break; }
++        }
++    }
++    let mut ok = 0;
++    for c in &certs {
++        let p = cert_proposal(&db, &station, &alice, &bob, 10, *c, now);
++        if engine.submit_proposal(p, now).is_ok() { ok += 1; }
++    }
++    eprintln!("PROBE2 S2 cert_max_outstanding={} issued={issued} spendable returned certs={ok}", cfg.cert_max_outstanding);
++    assert_eq!(issued as u32, cfg.cert_max_outstanding);
++}
++
++/// Round-1 B2 re-run (documentation only): confirm the documented behaviour.
++#[test]
++fn probe2_b2_legacy_return_then_reused_headroom() {
++    let s = scene();
++    AppendLog::new(&s.db).append(signed_return(&s.alice, s.cert, None, s.now), s.now).unwrap();
++    let far = s.now + 1_000_000;
++    let plain = TransactionProposal::new(addr(&s.alice), addr(&s.bob), 2_000, None, 1, s.now, far);
++    AppendLog::new(&s.db).append(SignedProposal::sign(plain, &s.alice), s.now).unwrap();
++    eprintln!("PROBE2 B2 committed after replay = {}", s.committed(s.now));
++    let r = s.engine().submit_proposal(s.spend(500, 2, s.now, far), s.now + 1);
++    eprintln!("PROBE2 B2 cert spend after upgrade: {:?}; committed = {}", r.as_ref().map(|_| "ADMITTED"), s.committed(s.now + 1));
++}
++
++/// New: the W2 analogue of B2. A pre-upgrade log holds a cert-backed spend that
++/// was still Proposed when its own `expires_at` (+skew) passed. The old engine
++/// stopped counting it and could never confirm it, so the member reused that
++/// headroom. After the upgrade the spend counts again and is confirmable until
++/// the certificate's boundary.
++#[test]
++fn probe2_upgrade_expired_unconfirmed_cert_spend_becomes_confirmable_past_the_floor() {
++    let s = scene();
++    let snap = snapshot(&s.db, &s.station);
++    let cert_expires = snap.certificate(&s.cert).unwrap().certificate.payload.expires_at;
++    // An honest wallet's spend: expires with its certificate.
++    let spend = s.spend(500, 1, s.now, cert_expires);
++    let id = spend.payload.id;
++    AppendLog::new(&s.db).append(spend, s.now).unwrap();
++    // Inside the delivery grace, past the proposal's own expiry + skew: the old
++    // rule released the 500 here (origin/main credit.rs:175-183).
++    let t1 = cert_expires + rrn_ledger::engine::CLOCK_SKEW_TOLERANCE_SECS + 1;
++    assert!(t1 < s.boundary());
++    let plain = TransactionProposal::new(addr(&s.alice), addr(&s.bob), 2_000, None, 2, t1, t1 + 1_000_000);
++    let plain_id = plain.id;
++    AppendLog::new(&s.db).append(SignedProposal::sign(plain, &s.alice), t1).unwrap();
++    eprintln!("PROBE2 W2-upgrade committed on replay at t1 = {} (floor allows 2000)", s.committed(t1));
++    let mut engine = s.engine();
++    let r = engine.submit_confirmation(confirm(&s.bob, id, t1 + 1), t1 + 1);
++    eprintln!("PROBE2 W2-upgrade confirmation of the old-expired cert spend: {r:?}");
++    let r2 = engine.submit_confirmation(confirm(&s.bob, plain_id, t1 + 1), t1 + 1);
++    eprintln!("PROBE2 W2-upgrade confirmation of the plain spend: {r2:?}");
++    let after = s.committed(s.boundary() + 1);
++    eprintln!("PROBE2 W2-upgrade confirmed debits after the boundary = {after}");
++    assert!(r.is_ok() && r2.is_ok());
++    assert!(after > 2_000);
++}
++
++/// New: a return that declares exactly what was consumed, then the same
++/// receiver's already-held spend (signed before the return, hidden from the
++/// station) arrives. Recorded, never silently void.
++#[test]
++fn probe2_return_then_carried_spend_is_admitted_or_refused_as_returned() {
++    let s = scene();
++    let mut engine = s.engine();
++    let far = s.now + 1_000_000;
++    let carried = s.spend(200, 1, s.now, far);
++    engine.submit_certificate_return(signed_return(&s.alice, s.cert, Some(0), s.now), s.now).unwrap();
++    eprintln!("PROBE2 carried spend after return(0): {:?}", engine.submit_proposal(carried, s.now));
++    // lone spend past both the cap and the declaration: which refusal?
++    let lone = s.spend(501, 2, s.now, far);
++    eprintln!("PROBE2 lone spend past cap and declaration: {:?}", engine.submit_proposal(lone, s.now));
++}

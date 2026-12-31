@@ -1,0 +1,142 @@
+diff --git a/crates/rrn-dispute/tests/it/jury.rs b/crates/rrn-dispute/tests/it/jury.rs
+index 62bc7ba..775f1f8 100644
+--- a/crates/rrn-dispute/tests/it/jury.rs
++++ b/crates/rrn-dispute/tests/it/jury.rs
+@@ -2008,3 +2008,77 @@ fn an_escalation_entry_before_the_dispute_does_not_count() {
+     )
+     .unwrap();
+ }
++
++#[test]
++fn review_nonparty_self_signed_escalation_blocks_party() {
++    let db = fresh_db();
++    let (alice, _bob, _lone, tx) = cannot_seat_setup(&db);
++    let p = esc_params();
++    let stranger = Keypair::generate();
++    AppendLog::new(&db)
++        .append(
++            signed_escalation(&tx, &stranger, EscalationReason::CannotSeat, T + 5),
++            T + 5,
++        )
++        .unwrap();
++    let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
++    let found = escalation_of(&db, &tx, info.opened_seq)
++        .unwrap()
++        .map(|(e, _, _)| e.initiator == addr(&stranger));
++    eprintln!("REVIEW-A escalation_of returns the stranger's record = {found:?}");
++    let r = open_escalation(
++        &db,
++        &[],
++        &p,
++        ANCHOR,
++        signed_escalation(&tx, &alice, EscalationReason::CannotSeat, T + 6),
++        T + 6,
++        &test_station().public_key(),
++    );
++    eprintln!("REVIEW-A alice's real open_escalation = {r:?}");
++}
++
++#[test]
++fn review_forged_dispute_anchors_opened_seq() {
++    let db = fresh_db();
++    let members = establish_members(&db, &test_station(), 3, T);
++    let [alice, bob, _lone] = <[Keypair; 3]>::try_from(members).ok().unwrap();
++    let mut log = AppendLog::new(&db);
++    let proposal = TransactionProposal::new(addr(&alice), addr(&bob), CANNOT_SEAT_TX_CENTI, None, 0, 1, i64::MAX / 2);
++    let id = proposal.id;
++    log.append(SignedPayload::sign(proposal, &alice), 0).unwrap();
++    log.append(
++        SignedPayload::sign(
++            TransactionConfirmation { proposal_id: id, confirmer: addr(&bob), confirmed_at: T },
++            &bob,
++        ),
++        0,
++    )
++    .unwrap();
++    let forged = SignedDispute::sign(
++        DisputeRecord {
++            proposal_id: id,
++            raiser: addr(&alice),
++            reason: "forged".into(),
++            evidence_hash: None,
++            opened_at: T,
++        },
++        &Keypair::generate(),
++    );
++    let forged_seq = log.append(forged, T).unwrap().seq;
++    let info = disputed_info(&db, &id, &test_station().public_key());
++    eprintln!(
++        "REVIEW-D forged dispute seq = {forged_seq}; disputed_info = {:?}",
++        info.as_ref().map(|i| (i.opened_seq, i.opened_at))
++    );
++    let r = open_escalation(
++        &db,
++        &[],
++        &esc_params(),
++        ANCHOR,
++        signed_escalation(&id, &alice, EscalationReason::CannotSeat, T + 6),
++        T + 6,
++        &test_station().public_key(),
++    );
++    eprintln!("REVIEW-D alice escalates a dispute she never raised = {r:?}");
++}
+diff --git a/crates/rrn-ledger/src/engine.rs b/crates/rrn-ledger/src/engine.rs
+index 8106360..01d6391 100644
+--- a/crates/rrn-ledger/src/engine.rs
++++ b/crates/rrn-ledger/src/engine.rs
+@@ -1799,6 +1799,55 @@ mod tests {
+         assert_eq!(responses[0].responder, addr(&bob));
+     }
+ 
++    #[test]
++    fn review_forged_dispute_on_replay() {
++        let db = fresh_db();
++        let (alice, bob, station) = (
++            Keypair::generate(),
++            Keypair::generate(),
++            Keypair::generate(),
++        );
++        let mut engine = Engine::new(&db, station.clone());
++        engine.enroll(&alice);
++        engine.enroll(&bob);
++        let cfg = SettlementConfig::uniform(10_000);
++        let id = confirmed(&mut engine, &alice, &bob, 200);
++        let forged = SignedDispute::sign(
++            crate::dispute::DisputeRecord {
++                proposal_id: id,
++                raiser: addr(&alice),
++                reason: "forged".into(),
++                evidence_hash: None,
++                opened_at: 250,
++            },
++            &Keypair::generate(),
++        );
++        AppendLog::new(&db).append(forged, 250).unwrap();
++        let state = engine.get_state(&id).unwrap().unwrap();
++        eprintln!(
++            "REVIEW-E derived state is Disputed = {}",
++            matches!(state, TransactionState::Disputed { .. })
++        );
++        eprintln!("REVIEW-E state.verify() = {:?}", state.verify());
++        eprintln!(
++            "REVIEW-E alice's real raise_dispute = {:?}",
++            engine.raise_dispute(signed_dispute(id, &alice, 260), &cfg, 260)
++        );
++        eprintln!(
++            "REVIEW-E bob responds to the forged dispute = {:?}",
++            engine.respond_to_dispute(signed_response(id, &bob, 270), 270)
++        );
++        let mut settler = crate::settlement::Settler::new(&db, station, cfg.clone());
++        eprintln!(
++            "REVIEW-E sweep long after the window settles = {:?}",
++            settler.sweep(1_000_000)
++        );
++        eprintln!(
++            "REVIEW-E explicit settle (dispute-rejected path) = {:?}",
++            settler.settle(&id, 1_000_000)
++        );
++    }
++
+     #[test]
+     fn responding_requires_a_disputed_transaction() {
+         let db = fresh_db();

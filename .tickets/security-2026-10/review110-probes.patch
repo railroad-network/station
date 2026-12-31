@@ -1,0 +1,611 @@
+Review probes for PR 110 (perf/memoize-evidence-verification), written against head f064c4a.
+Apply to a scratch checkout of that head with `git apply`; nothing here is meant to merge as is.
+
+Run:
+  cargo test -p rrn-ledger --lib probe_ -- --nocapture --test-threads=1 --skip probe_a_poisoned
+  cargo test -p rrn-ledger --lib probe_a_poisoned -- --nocapture
+  cargo test -p rrn-ledger --test it probe_
+  python3 review110-mutate-key.py      (from the checkout root, after applying)
+  python3 review110-mutate-replay.py
+
+Results at f064c4a:
+  probe_a_remembered_pass_never_answers_for_an_edited_record   pass  (138 edited records, 8 caps each, 937 true-to-false flips all answered fresh)
+  probe_framing_separates_one_long_item_from_two_items         pass
+  probe_capacity_clear_keeps_answers_right_and_shows_the_thrash pass (round-robin hit rate 1.000 at 4096 keys, 0.000 at 4097 and at 8192)
+  probe_concurrent_readers_and_clears_always_get_the_fresh_answer pass (122550 reads, 6 forced clears)
+  probe_a_poisoned_lock_still_answers_with_the_fresh_verdict   pass
+  probe_one_replay_matches_at_every_edge_bound                 pass
+  probe_one_replay_on_an_empty_log                             pass
+  probe_one_replay_fails_exactly_when_a_separate_replay_does   pass
+
+Key mutation matrix (KILLED = the test fails when that part of the key is removed):
+  mutation                      PR test   probe_edit  probe_framing
+  drop item.signature           pass      KILLED      pass
+  drop item.signer              pass      KILLED      pass
+  drop item.bytes (keep len)    KILLED    KILLED      pass
+  drop item length prefix       pass      pass        KILLED
+  drop item count               pass      pass        pass     (equivalent: fixed-width signer and signature plus the length already delimit items)
+  drop basis                    KILLED    KILLED      pass
+  drop member                   pass      KILLED      pass
+  drop cert id bytes            pass      KILLED      pass
+  drop cert option tag          pass      KILLED      KILLED
+  drop cap from key             KILLED    KILLED      pass
+  key by equivocation_id        KILLED    KILLED      pass
+
+Replay mutation matrix: the PR's own property test and hand-built-log test kill all five
+(copy one entry early, copy one entry late, recopy on every later entry, empty fallback prefix,
+fallback prefix without the station address).
+
+diff --git a/crates/rrn-ledger/src/escrow.rs b/crates/rrn-ledger/src/escrow.rs
+index 2b8e13c..ba96859 100644
+--- a/crates/rrn-ledger/src/escrow.rs
++++ b/crates/rrn-ledger/src/escrow.rs
+@@ -1776,4 +1776,446 @@ mod tests {
+         let decoded: EquivocationVerdictRecord = from_canonical_bytes(&bytes).unwrap();
+         assert_eq!(verdict, decoded);
+     }
++
++    fn probe_fork_record(member_kp: &Keypair) -> EquivocationRecord {
++        let a = signed_entry(member_kp, 4, &plain_spend(member_kp, 100, 0));
++        let b = signed_entry(member_kp, 4, &plain_spend(member_kp, 200, 1));
++        EquivocationRecord::new(
++            Address::from_public_key(member_kp.public_key()),
++            EquivocationBasis::OutboxFork,
++            None,
++            vec![EvidenceItem::from_signed(&a), EvidenceItem::from_signed(&b)],
++            7_000,
++        )
++    }
++
++    fn probe_hashed_fields_equal(a: &EquivocationRecord, b: &EquivocationRecord) -> bool {
++        a.member == b.member
++            && a.basis == b.basis
++            && a.cert_id == b.cert_id
++            && a.evidence == b.evidence
++    }
++
++    fn probe_mutants(base: &EquivocationRecord) -> Vec<(String, EquivocationRecord)> {
++        let stranger = Keypair::generate();
++        let mut out: Vec<(String, EquivocationRecord)> = Vec::new();
++        let mut push = |name: String, f: &dyn Fn(&mut EquivocationRecord)| {
++            let mut m = base.clone();
++            f(&mut m);
++            out.push((name, m));
++        };
++        push("member".into(), &|m| {
++            m.member = Address::from_public_key(stranger.public_key())
++        });
++        for basis in [
++            EquivocationBasis::CertOverspend,
++            EquivocationBasis::CertReturn,
++            EquivocationBasis::OutboxFork,
++        ] {
++            push(format!("basis={basis:?}"), &|m| m.basis = basis);
++        }
++        push("cert_id=None".into(), &|m| m.cert_id = None);
++        push("cert_id=other".into(), &|m| {
++            m.cert_id = Some(CertId(Hash::of(b"another cert")))
++        });
++        push("cert_id=zero".into(), &|m| {
++            m.cert_id = Some(CertId(Hash::from_bytes([0u8; 32])))
++        });
++        push("evidence=empty".into(), &|m| m.evidence.clear());
++        push("evidence=reversed".into(), &|m| m.evidence.reverse());
++        for i in 0..base.evidence.len() {
++            push(format!("evidence-drop[{i}]"), &|m| {
++                m.evidence.remove(i);
++            });
++            push(format!("evidence-dup[{i}]"), &|m| {
++                let item = m.evidence[i].clone();
++                m.evidence.push(item);
++            });
++            push(format!("signer[{i}]"), &|m| {
++                m.evidence[i].signer = stranger.public_key()
++            });
++            for at in [0usize, 31, 32, 63] {
++                push(format!("sig[{i}]^{at}"), &|m| {
++                    let mut s = m.evidence[i].signature.to_bytes();
++                    s[at] ^= 0x01;
++                    m.evidence[i].signature = Signature::from_bytes(s).unwrap();
++                });
++            }
++            let len = base.evidence[i].bytes.len();
++            for at in [0usize, len / 2, len - 1] {
++                push(format!("bytes[{i}]^{at}"), &|m| {
++                    m.evidence[i].bytes[at] ^= 0x01
++                });
++            }
++            push(format!("bytes[{i}]-truncate"), &|m| {
++                m.evidence[i].bytes.pop();
++            });
++            push(format!("bytes[{i}]-extend"), &|m| {
++                m.evidence[i].bytes.push(0)
++            });
++            push(format!("bytes[{i}]-empty"), &|m| {
++                m.evidence[i].bytes.clear()
++            });
++            for j in 0..base.evidence.len() {
++                if i == j {
++                    continue;
++                }
++                push(format!("sig-swap[{i},{j}]"), &|m| {
++                    let s = m.evidence[i].signature;
++                    m.evidence[i].signature = m.evidence[j].signature;
++                    m.evidence[j].signature = s;
++                });
++                push(format!("bytes-swap[{i},{j}]"), &|m| {
++                    let b = m.evidence[i].bytes.clone();
++                    m.evidence[i].bytes = m.evidence[j].bytes.clone();
++                    m.evidence[j].bytes = b;
++                });
++            }
++        }
++        out
++    }
++
++    /// A record verifies true and is remembered; every single-field edit of it
++    /// must then get the fresh verifier's answer, not the remembered one.
++    #[test]
++    fn probe_a_remembered_pass_never_answers_for_an_edited_record() {
++        let member_kp = Keypair::generate();
++        let (overspend, cap) = cert_overspend_record(&member_kp);
++        let cert = CertId(Hash::of(b"cert"));
++        let cert_return = cert_return_record(&member_kp, cert, Some(100), &[80, 80]);
++        let fork = probe_fork_record(&member_kp);
++        let caps = [
++            None,
++            Some(cap),
++            Some(cap - 1),
++            Some(599),
++            Some(600),
++            Some(0),
++            Some(i64::MIN),
++            Some(i64::MAX),
++        ];
++        let mut mutants_checked = 0usize;
++        let mut mutants_flipped_to_false = 0usize;
++        for base in [&overspend, &cert_return, &fork] {
++            let base_digest = base.evidence_digest();
++            for c in caps {
++                let fresh = base.verify_evidence_uncached(c);
++                assert_eq!(base.verify_evidence(c), fresh);
++                assert_eq!(base.verify_evidence(c), fresh);
++            }
++            assert!(
++                caps.iter().any(|c| base.verify_evidence(*c)),
++                "the base record must pass under some cap, or the probe is vacuous"
++            );
++            for (name, mutant) in probe_mutants(base) {
++                let same = probe_hashed_fields_equal(base, &mutant);
++                assert_eq!(
++                    mutant.evidence_digest() == base_digest,
++                    same,
++                    "{name}: digest equality must track hashed-field equality"
++                );
++                for c in caps {
++                    let fresh = mutant.verify_evidence_uncached(c);
++                    assert_eq!(mutant.verify_evidence(c), fresh, "{name} {c:?} (miss)");
++                    assert_eq!(mutant.verify_evidence(c), fresh, "{name} {c:?} (hit)");
++                    if !same && base.verify_evidence_uncached(c) && !fresh {
++                        mutants_flipped_to_false += 1;
++                    }
++                }
++                mutants_checked += 1;
++            }
++            // The two fields the key leaves out: the fresh verifier ignores
++            // them too, so sharing a key is sound.
++            let mut restamped = base.clone();
++            restamped.recorded_at = i64::MAX;
++            restamped.equivocation_id = EquivocationId(Hash::of(b"not this record's id"));
++            assert_eq!(restamped.evidence_digest(), base_digest);
++            for c in caps {
++                assert_eq!(
++                    restamped.verify_evidence_uncached(c),
++                    base.verify_evidence_uncached(c)
++                );
++            }
++        }
++        eprintln!(
++            "PROBE mutants_checked={mutants_checked} verdict_flips_true_to_false={mutants_flipped_to_false}"
++        );
++        assert!(mutants_flipped_to_false > 50);
++    }
++
++    /// Without the item count and the per-item length, these two records feed
++    /// the hasher the same byte stream.
++    #[test]
++    fn probe_framing_separates_one_long_item_from_two_items() {
++        let kp = Keypair::generate();
++        let member = Address::from_public_key(kp.public_key());
++        let a = EvidenceItem::from_signed(&cert_spend(&kp, CertId(Hash::of(b"c")), 10, 0));
++        let b = EvidenceItem::from_signed(&cert_spend(&kp, CertId(Hash::of(b"c")), 20, 1));
++        let two = EquivocationRecord::new(
++            member,
++            EquivocationBasis::CertOverspend,
++            Some(CertId(Hash::of(b"c"))),
++            vec![a.clone(), b.clone()],
++            1,
++        );
++        let mut glued = a.bytes.clone();
++        glued.extend_from_slice(&b.signer.to_bytes());
++        glued.extend_from_slice(&b.signature.to_bytes());
++        glued.extend_from_slice(&b.bytes);
++        let one = EquivocationRecord::new(
++            member,
++            EquivocationBasis::CertOverspend,
++            Some(CertId(Hash::of(b"c"))),
++            vec![EvidenceItem {
++                signer: a.signer,
++                signature: a.signature,
++                bytes: glued,
++            }],
++            1,
++        );
++        assert_ne!(one.evidence_digest(), two.evidence_digest());
++
++        // The same item count and the same concatenated stream, split at a
++        // different point: only the per-item length tells these apart.
++        let other = Keypair::generate();
++        let mut tail = vec![0xEEu8; 5];
++        tail.extend_from_slice(&other.public_key().to_bytes());
++        tail.extend_from_slice(&[0x11u8; 64]);
++        tail.extend_from_slice(b"rest");
++        let early = EquivocationRecord::new(
++            member,
++            EquivocationBasis::CertOverspend,
++            None,
++            vec![
++                EvidenceItem {
++                    signer: a.signer,
++                    signature: a.signature,
++                    bytes: b"head".to_vec(),
++                },
++                EvidenceItem {
++                    signer: b.signer,
++                    signature: b.signature,
++                    bytes: tail.clone(),
++                },
++            ],
++            1,
++        );
++        let mut long_head = b"head".to_vec();
++        long_head.extend_from_slice(&b.signer.to_bytes());
++        long_head.extend_from_slice(&b.signature.to_bytes());
++        long_head.extend_from_slice(&tail[..5]);
++        let late = EquivocationRecord::new(
++            member,
++            EquivocationBasis::CertOverspend,
++            None,
++            vec![
++                EvidenceItem {
++                    signer: a.signer,
++                    signature: a.signature,
++                    bytes: long_head,
++                },
++                EvidenceItem {
++                    signer: other.public_key(),
++                    signature: Signature::from_bytes([0x11u8; 64]).unwrap(),
++                    bytes: b"rest".to_vec(),
++                },
++            ],
++            1,
++        );
++        assert_ne!(early.evidence, late.evidence);
++        assert_ne!(early.evidence_digest(), late.evidence_digest());
++
++        // An absent cert id against a present one whose bytes could be read as
++        // the start of the evidence list.
++        let none = EquivocationRecord::new(member, EquivocationBasis::OutboxFork, None, vec![], 1);
++        let mut zero_then = [0u8; 32];
++        zero_then[..8].copy_from_slice(&0u64.to_le_bytes());
++        let some = EquivocationRecord::new(
++            member,
++            EquivocationBasis::OutboxFork,
++            Some(CertId(Hash::from_bytes(zero_then))),
++            vec![],
++            1,
++        );
++        assert_ne!(none.evidence_digest(), some.evidence_digest());
++    }
++
++    static PROBE_MEMBER: LazyLock<Address> =
++        LazyLock::new(|| Address::from_public_key(Keypair::generate().public_key()));
++
++    fn probe_filler(n: u64) -> EquivocationRecord {
++        // Distinct key per `n`, and cheap to refuse: a fork basis that names a
++        // certificate fails before any decode.
++        let mut id = [0u8; 32];
++        id[..8].copy_from_slice(&n.to_le_bytes());
++        id[31] = 0xA5;
++        EquivocationRecord {
++            equivocation_id: EquivocationId(Hash::from_bytes([0u8; 32])),
++            member: *PROBE_MEMBER,
++            basis: EquivocationBasis::OutboxFork,
++            cert_id: Some(CertId(Hash::from_bytes(id))),
++            evidence: Vec::new(),
++            recorded_at: 0,
++        }
++    }
++
++    /// Run alone (`--test-threads=1` and this name as the filter): it reads the
++    /// process-wide map.
++    #[test]
++    fn probe_capacity_clear_keeps_answers_right_and_shows_the_thrash() {
++        let member_kp = Keypair::generate();
++        let (overspend, cap) = cert_overspend_record(&member_kp);
++        let mut tampered = overspend.clone();
++        tampered.evidence[0].bytes[0] ^= 0x01;
++        assert!(overspend.verify_evidence(Some(cap)));
++        assert!(!tampered.verify_evidence(Some(cap)));
++
++        let mut max_len = 0usize;
++        for n in 0..(3 * EVIDENCE_MEMO_CAPACITY as u64 + 17) {
++            assert!(!probe_filler(n).verify_evidence(None));
++            max_len = max_len.max(evidence_memo().len());
++            if n % 997 == 0 {
++                assert!(overspend.verify_evidence(Some(cap)));
++                assert!(!tampered.verify_evidence(Some(cap)));
++                assert!(!overspend.verify_evidence(None));
++            }
++        }
++        assert!(max_len <= EVIDENCE_MEMO_CAPACITY, "max_len={max_len}");
++        assert!(overspend.verify_evidence(Some(cap)));
++        assert!(!tampered.verify_evidence(Some(cap)));
++
++        // A working set one larger than the capacity, read round-robin the way a
++        // sweep reads every record per case.
++        for (label, working_set) in [
++            ("capacity", EVIDENCE_MEMO_CAPACITY as u64),
++            ("capacity+1", EVIDENCE_MEMO_CAPACITY as u64 + 1),
++            ("2x capacity", 2 * EVIDENCE_MEMO_CAPACITY as u64),
++        ] {
++            evidence_memo().clear();
++            let base = 1_000_000;
++            for n in 0..working_set {
++                probe_filler(base + n).verify_evidence(None);
++            }
++            let mut hits = 0u64;
++            let passes = 4u64;
++            for _ in 0..passes {
++                for n in 0..working_set {
++                    let record = probe_filler(base + n);
++                    let key = (record.evidence_digest(), None);
++                    if evidence_memo().contains_key(&key) {
++                        hits += 1;
++                    }
++                    record.verify_evidence(None);
++                }
++            }
++            eprintln!(
++                "PROBE working_set={label} ({working_set}) hit_rate={:.3} over {passes} warm passes",
++                hits as f64 / (passes * working_set) as f64
++            );
++        }
++    }
++
++    #[test]
++    fn probe_concurrent_readers_and_clears_always_get_the_fresh_answer() {
++        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++        use std::sync::Arc;
++
++        let member_kp = Keypair::generate();
++        let (overspend, cap) = cert_overspend_record(&member_kp);
++        let fork = probe_fork_record(&member_kp);
++        let mut cases: Vec<(EquivocationRecord, Option<i64>, bool)> = Vec::new();
++        for c in [None, Some(cap), Some(599), Some(600), Some(i64::MAX)] {
++            cases.push((overspend.clone(), c, overspend.verify_evidence_uncached(c)));
++            cases.push((fork.clone(), c, fork.verify_evidence_uncached(c)));
++            for (_, mutant) in probe_mutants(&overspend).into_iter().step_by(5) {
++                let fresh = mutant.verify_evidence_uncached(c);
++                cases.push((mutant, c, fresh));
++            }
++        }
++        assert!(cases.iter().any(|c| c.2) && cases.iter().any(|c| !c.2));
++        let cases = Arc::new(cases);
++        let stop = Arc::new(AtomicBool::new(false));
++        let checked = Arc::new(AtomicU64::new(0));
++        let flood = Arc::new(AtomicU64::new(0));
++
++        let flooders: Vec<_> = (0..2u64)
++            .map(|t| {
++                let stop = stop.clone();
++                let flood = flood.clone();
++                std::thread::spawn(move || {
++                    let mut n = (t + 1) << 40;
++                    while !stop.load(Ordering::Relaxed) {
++                        probe_filler(n).verify_evidence(None);
++                        flood.fetch_add(1, Ordering::Relaxed);
++                        n += 1;
++                    }
++                    n - ((t + 1) << 40)
++                })
++            })
++            .collect();
++        let readers: Vec<_> = (0..8usize)
++            .map(|t| {
++                let cases = cases.clone();
++                let checked = checked.clone();
++                let flood = flood.clone();
++                std::thread::spawn(move || {
++                    let mut round = 0usize;
++                    while round < 40
++                        || flood.load(Ordering::Relaxed) < 6 * EVIDENCE_MEMO_CAPACITY as u64
++                    {
++                        for i in 0..cases.len() {
++                            let (record, c, fresh) = &cases[(i * (t + 1) + round) % cases.len()];
++                            assert_eq!(record.verify_evidence(*c), *fresh);
++                            checked.fetch_add(1, Ordering::Relaxed);
++                        }
++                        round += 1;
++                    }
++                })
++            })
++            .collect();
++        for r in readers {
++            r.join().expect("a reader saw a wrong answer");
++        }
++        stop.store(true, Ordering::Relaxed);
++        let flooded: u64 = flooders.into_iter().map(|f| f.join().unwrap()).sum();
++        eprintln!(
++            "PROBE concurrent checked={} flooded={} clears>={}",
++            checked.load(Ordering::Relaxed),
++            flooded,
++            flooded / EVIDENCE_MEMO_CAPACITY as u64
++        );
++        assert!(
++            flooded > 2 * EVIDENCE_MEMO_CAPACITY as u64,
++            "no clear was forced"
++        );
++    }
++
++    /// Run alone: it poisons the process-wide lock for the rest of the binary.
++    #[test]
++    fn probe_a_poisoned_lock_still_answers_with_the_fresh_verdict() {
++        let member_kp = Keypair::generate();
++        let (overspend, cap) = cert_overspend_record(&member_kp);
++        let mut tampered = overspend.clone();
++        tampered.evidence[1].bytes[3] ^= 0x01;
++        assert!(overspend.verify_evidence(Some(cap)));
++
++        let poisoner = std::thread::spawn(|| {
++            let _guard = evidence_memo();
++            panic!("poison the evidence memo");
++        });
++        assert!(poisoner.join().is_err());
++        assert!(EVIDENCE_MEMO.is_poisoned());
++
++        // Remembered before the poison, first seen after it, and re-read.
++        for _ in 0..2 {
++            assert!(overspend.verify_evidence(Some(cap)));
++            assert!(!overspend.verify_evidence(None));
++            assert!(!tampered.verify_evidence(Some(cap)));
++        }
++        let fork = probe_fork_record(&member_kp);
++        for _ in 0..2 {
++            assert!(fork.verify_evidence(None));
++        }
++        assert!(EVIDENCE_MEMO.is_poisoned());
++    }
+ }
+diff --git a/crates/rrn-ledger/tests/it/replay_dispatch_equivalence.rs b/crates/rrn-ledger/tests/it/replay_dispatch_equivalence.rs
+index 88ac7c0..f83c21f 100644
+--- a/crates/rrn-ledger/tests/it/replay_dispatch_equivalence.rs
++++ b/crates/rrn-ledger/tests/it/replay_dispatch_equivalence.rs
+@@ -780,3 +780,117 @@ fn a_deterministic_rich_log_matches_and_is_non_empty() {
+         );
+     }
+ }
++
++fn probe_bounds(tail: u64) -> Vec<u64> {
++    let mut bounds = vec![0, 1, tail / 2, tail, u64::MAX - 1, u64::MAX];
++    bounds.extend([tail.saturating_sub(1), tail + 1, tail + 1_000]);
++    bounds.sort_unstable();
++    bounds.dedup();
++    bounds
++}
++
++proptest! {
++    #![proptest_config(cases(96))]
++
++    /// Every bound around both ends of the log, including past the tail, on one
++    /// generated log (the shipped property picks one bound in `[0, tail]`).
++    #[test]
++    fn probe_one_replay_matches_at_every_edge_bound(
++        (num_members, plan) in plan_strategy(),
++    ) {
++        let db = Database::open_in_memory().unwrap();
++        migrations::run(&db).unwrap();
++        let station = Keypair::generate();
++        let members: Vec<Keypair> = (0..num_members).map(|_| Keypair::generate()).collect();
++        let tail = build_log(&db, &members, &station, &plan);
++        let station_pub = station.public_key();
++        let log = AppendLog::new(&db);
++        let whole = LedgerSnapshot::derive(&log, &station_pub).unwrap();
++        let mut bounds = probe_bounds(tail);
++        bounds.extend(0..=tail);
++        for max_seq in bounds {
++            let (prefix, one_replay_whole) =
++                LedgerSnapshot::derive_to_and_whole(&log, max_seq, &station_pub).unwrap();
++            prop_assert!(
++                prefix == LedgerSnapshot::derive_to(&log, max_seq, &station_pub).unwrap(),
++                "prefix differs at max_seq={max_seq} tail={tail}"
++            );
++            prop_assert!(one_replay_whole == whole, "whole differs at max_seq={max_seq}");
++        }
++        // A replica's view: deriving under a key that signed nothing skips every
++        // station-signed record on the pin, in both shapes alike.
++        let stranger = Keypair::generate().public_key();
++        for max_seq in probe_bounds(tail) {
++            let (prefix, one_replay_whole) =
++                LedgerSnapshot::derive_to_and_whole(&log, max_seq, &stranger).unwrap();
++            prop_assert!(
++                prefix == LedgerSnapshot::derive_to(&log, max_seq, &stranger).unwrap()
++                    && one_replay_whole == LedgerSnapshot::derive(&log, &stranger).unwrap(),
++                "stranger max_seq={max_seq}"
++            );
++        }
++    }
++}
++
++#[test]
++fn probe_one_replay_on_an_empty_log() {
++    let db = Database::open_in_memory().unwrap();
++    migrations::run(&db).unwrap();
++    let station_pub = Keypair::generate().public_key();
++    let log = AppendLog::new(&db);
++    for max_seq in [0, 1, 7, u64::MAX] {
++        let (prefix, whole) =
++            LedgerSnapshot::derive_to_and_whole(&log, max_seq, &station_pub).unwrap();
++        assert!(prefix == LedgerSnapshot::derive_to(&log, max_seq, &station_pub).unwrap());
++        assert!(whole == LedgerSnapshot::derive(&log, &station_pub).unwrap());
++        assert!(prefix == whole);
++    }
++}
++
++/// The one hard error replay has: a station-signed certificate naming a request
++/// the log never admitted. The combined replay must fail exactly when either
++/// separate replay does, and with the same message.
++#[test]
++fn probe_one_replay_fails_exactly_when_a_separate_replay_does() {
++    let db = Database::open_in_memory().unwrap();
++    migrations::run(&db).unwrap();
++    let station = Keypair::generate();
++    let station_pub = station.public_key();
++    let alice = Keypair::generate();
++    let bob = Keypair::generate();
++    append_settled(&db, &alice, &bob, &station, 0, 100);
++    let good_tail = AppendLog::new(&db).tail().unwrap().unwrap().seq;
++    let orphan = HeadroomCertificate::new(
++        addr(&alice),
++        500,
++        CertificateRequest::new(addr(&alice), 500, 9, 100).request_id,
++        100,
++        1_000_100,
++    );
++    AppendLog::new(&db)
++        .append(SignedPayload::sign(orphan, &station), 0)
++        .unwrap();
++    let bad_seq = good_tail + 1;
++    append_settled(&db, &alice, &bob, &station, 1, 200);
++    let tail = AppendLog::new(&db).tail().unwrap().unwrap().seq;
++
++    let log = AppendLog::new(&db);
++    let whole = LedgerSnapshot::derive(&log, &station_pub);
++    assert!(whole.is_err(), "the fixture must hit the hard error");
++    let mut prefixes_that_stand = 0;
++    for max_seq in probe_bounds(tail) {
++        let separate_prefix = LedgerSnapshot::derive_to(&log, max_seq, &station_pub);
++        if separate_prefix.is_ok() {
++            assert!(max_seq < bad_seq);
++            prefixes_that_stand += 1;
++        }
++        let separate = separate_prefix.and_then(|_| LedgerSnapshot::derive(&log, &station_pub));
++        let combined = LedgerSnapshot::derive_to_and_whole(&log, max_seq, &station_pub);
++        assert_eq!(
++            combined.map(|_| ()).map_err(|e| e.to_string()),
++            separate.map(|_| ()).map_err(|e| e.to_string()),
++            "max_seq={max_seq}"
++        );
++    }
++    assert!(prefixes_that_stand > 0);
++}

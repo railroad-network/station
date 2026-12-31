@@ -64,10 +64,15 @@ ADR wins and the site has a bug. Keep the three repos' status claims consistent.
 The design overview is in-repo at `docs/design/Railroad-Network-Overview.md`; locked
 decisions live in `docs/adr/`. Historical phase plans and per-task specs for Phases 0–1
 (now complete) are retained in the maintainer's local planning workspace and are not
-distributed with the code. Active development tickets, when present, live in the
-gitignored `.tickets/` directory — read its `PROCESS.md` before starting any ticket.
+distributed with the code. Active development tickets live in the
+tracked, public `.tickets/` directory — start at its `README.md`, and read
+`.tickets/phase_3/PROCESS.md` before starting any ticket. Tickets that run in the mobile
+repo live in `../mobile/.tickets/`. Never put a secret or personal detail in a ticket.
 
 **How to work from any spec or ticket:**
+- A ticket is a starting point, not a spec. Take the problem from it, then do a design pass
+  against the current code before building. The design may replace the ticket's mechanism,
+  scope, and pre-decisions. ADRs still bind.
 - Do tasks in dependency order; verify against the stated **Acceptance** criteria/commands
   before considering one done.
 - Respect **Out of scope** — don't expand a task to cover adjacent work; another task covers it.
@@ -282,13 +287,14 @@ via a pre-commit hook (`git config core.hooksPath .githooks`, set up by
   (e.g. Claude, Fable, Opus, Sonnet) or `CLAUDE.md` in source, comments, doc-comments,
   ADRs, or docs; describe the process neutrally instead ("an AI model", "AI-assisted
   review", "the maintainer delegated the review"). The "Generated with Claude Code"
-  attribution line and the `Co-Authored-By` trailer are the only allowed mentions. One
+  attribution line and the `Co-Authored-By` trailer are the only allowed mentions. The
+  work briefs in `.tickets/` are exempt: they are instructions to agents. One more
   deliberate exception: the internal audit reports (`docs/security/audit-2026-08.md`,
   `docs/security/audit-2026-10.md`) name the model on their "**Performed by:**" line as
   provenance for those security documents — leave it, and nowhere else in them.
 - **No ticket numbers in code**: never write ticket identifiers (e.g. `T2.1.4`, `T1.9.7b`)
   into source, comments, doc-comments, commit messages, or PR descriptions. Tickets are
-  ephemeral and gitignored; the code must stand on its own. Cite the durable record instead
+  ephemeral working notes in `.tickets/`; the code must stand on its own. Cite the durable record instead
   — the ADR (`ADR-00NN`) or a plain description of the behavior. (Existing pre-`T2.1.4`
   references are legacy; do not add new ones.)
 - **Time**: Unix seconds as signed `i64` throughout. **Injected clocks** — ledger/settlement

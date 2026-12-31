@@ -1,0 +1,29 @@
+Reproductions run against station 791db58 in a scratch worktree (sources: audit-repro-tests.rs in this folder).
+Each test PASSES today because it prints the vulnerable behavior; a fix ticket turns it into an assertion of the fixed behavior.
+
+audit_repro::unauthenticated_pair_request_with_multibyte_hex  (RRN-A-013)
+  whoami before: {"result":{"address":"rrn1…",…}}
+  thread 'rrn-core' panicked at crates/rrn-station/src/core.rs:7598:39: end byte index 2 is not a char boundary; it is inside 'é' (bytes 1..3 of string)
+  malformed /pair -> 503 "station unavailable"
+  whoami after: {"id":"t","error":{"code":-32603,"message":"core stopped"}}
+
+core::tests::audit_repro_contract_sweep_is_unbounded  (RRN-A-014)
+  listing.validate = Ok (Custom(1), duration_periods 4_000_000_000); self-inquiry admitted; contract started_at=0 admitted
+  one sweep at clock=1000 appended 1001 charges in 213ms (log 4 -> 1005)   [= one per second since started_at; ~1.76e9 at a real clock]
+
+core::tests::audit_repro_negative_agreed_price_charges_the_provider  (RRN-A-015)
+  open with -2000 offer: admitted; agreed at -2000: admitted; contract at -2000/period: admitted
+  charges=4 buyer_balance=8000 provider_balance=-8000 debt_floor=-2000
+
+core::tests::audit_repro_unpaired_keys_mint_credit_over_dtn  (RRN-A-016)
+  3 never-seen keys: proposal + confirmation Admitted each
+  settled=3 receiver_balance=1497 throwaway_balances=[-499, -499, -499]
+
+core::tests::audit_repro_standing_manufactured_with_self_sends  (RRN-A-017)
+  4 bundles of 10 self-sends (1 centi) + confirmations: 20/20 admitted each
+  raw composite 2.748 for each key (trade_reliability 5.0, attestation_accuracy ~5.0)
+  after one unanchored key vouches for the other three: established=3 (all throwaway keys), in_grace=false
+
+core::tests::audit_repro_receipt_cache_poisoning  (RRN-A-018)
+  forged presentation (same record bytes, zeroed outer signature) -> Refused { BadSignature }
+  genuine presentation afterwards -> Refused { BadSignature }; log tail = 0 (never admitted)

@@ -1,0 +1,2262 @@
+Second-round review probes for PR #109: the fix round e26d582..62f7195.
+Apply at 62f7195 with `git apply`; test-only (three new files under
+crates/rrn-dispute/tests/it, tests appended to two `mod tests`). The timing
+counters and the memo prototype are in review109b-perf.patch, beside this file.
+
+Results below: 2026-12-12, Apple-silicon laptop (12 cores, load average 4 to 17
+from other work), in-memory SQLite.
+
+== 1. Differential: e26d582 against 62f7195 =================================
+
+`diffrun.rs` builds 48 seeded scenarios and 2 scripted ones and writes a
+transcript of every gate answer, every case status (round, window, seats,
+eligible-pool size, resolution) at three instants per step, the sweep's
+outcomes, and every transaction dispute's pool with weights, panel and preview.
+It uses only API that exists at both commits. `diffshim.rs` is the one file that
+differs per side: at 62f7195 it also checks the one-pass list read against the
+single-case read at every instant; at e26d582 use the old shim in section 5.
+
+  old=<worktree at e26d582>  new=<worktree at 62f7195>
+  (cd $new && git apply review109b-probes.patch)
+  (cd $old && git apply --include='crates/rrn-dispute/*' review109b-probes.patch)
+  then replace $old/crates/rrn-dispute/tests/it/diffshim.rs with section 5
+  sh diffrun.sh $old $new /tmp/out          # section 3
+  sh controls.sh $new /tmp/out/old /tmp/ctl  # section 4
+
+Each worktree must build into its own target/ directory. With one shared
+CARGO_TARGET_DIR cargo judges the second worktree's library fresh (its sources
+are older than the first worktree's artifact) and both sides run the same code:
+the first two runs of this differential compared 62f7195 with itself and are
+discarded. `diffrun.sh` now refuses to report unless the old side's target holds
+no library exporting `equivocation_case_statuses` and the new side's holds only
+such libraries.
+
+Result:
+  old: e26d582, 'equivocation_case_statuses' in 0 of 2 library build(s)
+  test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 56 filtered out; finished in 548.23s
+  new: 62f7195, 'equivocation_case_statuses' in 2 of 2 library build(s)
+  test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 57 filtered out; finished in 178.89s
+  transcripts: old=50 new=50
+  lines compared: 22777
+  RESULT: all 50 transcripts identical
+Two isolated runs gave this result, and the old side's 50 transcripts were
+byte-identical between them.
+
+What the 48 seeded scenarios covered (from the old side's stats files): 2 to 8
+founders with and without a founder list, 1,530 actions; 10,383 case statuses
+(3,826 pending, 3,819 lapsed, 1,273 confirmed, 1,438 overturned; rounds 0 to 2;
+eligible pools of 0 to 8); 5,048 transaction-dispute panels (pools of 0 to 6, 25
+distinct draw weights); 132 ballots admitted and 245 refused; 39 re-seats
+admitted and 102 refused; 32 verdicts admitted; 94 ballots and re-seats and 28
+station terminal rulings appended raw; 70 terminal rulings written by the sweep;
+members joining, topping up standing, vouching and being revoked after rounds
+were anchored; multi-week waits. At 62f7195 the list read agreed with the
+single-case read in all 3,888 comparisons. The same code produces byte-identical
+seeded transcripts run to run (48 of 48).
+
+Controls (controls.sh, 20 seeded + 2 scripted transcripts each, against the old
+side's transcripts): every seeded change is reported.
+  CONTROL weight-plus-one: 21 of 22 transcripts differ from the old side
+  CONTROL no-soft-recusal: 6 of 22
+  CONTROL unbounded-prefix: 5 of 22
+  CONTROL lapse-600s-late: 22 of 22
+  CONTROL ballots-any-round: 4 of 22
+  CONTROL reseat-draw-on-round0-seed: 12 of 22
+  CONTROL reseat-judged-at-now: 1 of 22   (only the scripted late-after-reseat)
+  CONTROL terminal-ignored: 9 of 22
+
+== 2. Probes =================================================================
+
+  cargo test -p rrn-mobile-ffi --lib probe_b_ -- --nocapture
+  cargo test -p rrn-station --lib probe_b_ -- --nocapture --test-threads=1
+  cargo test -p rrn-dispute --test it probes_b -- --nocapture
+
+rrn-mobile-ffi at 62f7195: 3 pass.
+  probe_b_forged_records_are_refused_exactly_where_a_replica_refuses_them
+    38 records (14 cert-overspend, 12 cert-return, 12 outbox-fork). The opener
+    and `verify_evidence(Some(500))` agree on every one: 9 open (3 overspends
+    that cross the cap, a return declaring 100 against 200 spent, a return
+    declaring -1, and four forks), 29 are refused.
+  probe_b_a_fork_entry_can_carry_a_spend_the_subject_never_signed
+    opens; the item shows amount 10 and the receiver, and `record_signer` names
+    the other member. Only that field tells a phone the subject did not sign
+    the spend.
+  probe_b_hostile_carried_bytes_never_panic
+    7 carried payloads (empty, 60,000 nested arrays, 30,000 nested maps, a
+    non-text kind, a 2^64-1 array header, a truncated spend, 64 KiB of zeros)
+    open with record_kind=None amount=None; the same nesting as a whole
+    evidence item is refused under each basis. No panic.
+  Round one's nine failing probes (review109-probes.patch) at 62f7195: eight
+  now refuse with BadEvidence; the within-cap one still opens, as documented.
+
+rrn-station: 3 pass at 62f7195. The two step-back probes fail at e26d582: the
+read shows ("pending", round 0) where the gates judge "lapsed", and
+("pending", round 0) where they judge (round 1, "overturned").
+  probe_b_reads_and_both_reseat_doors_agree_after_a_clock_step_back
+  probe_b_the_sweep_after_a_clock_step_back_writes_nothing_then_rules
+    The sweep still reads the raw clock (core.rs do_resolve_disputes): after a
+    step back it writes nothing, and it rules once the clock passes the tail.
+  probe_b_the_operator_ballot_alone_never_rules_a_case
+    `equivocation_rule` casts one ballot; a ruling needs two of three; the case
+    stays pending and lapses.
+
+rrn-dispute: 1 FAILS at both commits (not part of the delta).
+  probe_b_a_ballot_admitted_after_the_round_window_closed_still_rules_the_case
+    window 1000 s, juror response 300 s, pool of 11: at +1050 the case reads
+    Lapsed; two jurors seated at +900 vote at +1100 and are admitted; at +1150
+    the case reads Overturned and the sweep writes the terminal ruling.
+    `append_equivocation_ballot` has no round-window check (the transaction
+    gate has one, resolution.rs:111), though its doc comment promises NotSeated.
+
+Required suites on a pristine 62f7195 tree: rrn-dispute 2 + 56 pass,
+rrn-station --lib dispute 9 pass, --lib equivocation 13 pass,
+rrn-mobile-ffi --lib 80 pass.
+
+== 3. diffrun.sh =============================================================
+#!/bin/sh
+# Runs the seeded scenario transcript at two worktrees and compares them.
+# usage: diffrun.sh <old-worktree> <new-worktree> <out-dir> [test-filter]
+# Exits 0 only if each side's target directory holds only its own commit's
+# library, both sides wrote the same non-empty set of transcripts, and every
+# transcript is byte-identical.
+#
+# Each worktree builds into its own target/ directory. Do not point both at one
+# CARGO_TARGET_DIR: cargo then treats the second worktree's library as fresh
+# and both sides run the same code.
+set -eu
+old=$1; new=$2; out=$3; filter=${4:-diffrun::}
+unset CARGO_TARGET_DIR
+marker=equivocation_case_statuses   # exported only by the new library
+libs="crates/rrn-crypto/src crates/rrn-storage/src crates/rrn-identity/src crates/rrn-ledger/src crates/rrn-reputation/src crates/rrn-dispute/src"
+for side in old new; do
+  eval wt=\$$side
+  git -C "$wt" diff --quiet HEAD -- $libs || { echo "INCONCLUSIVE: $side library sources are modified"; exit 2; }
+  (cd "$wt" && cargo test -p rrn-dispute --test it --no-run 2>&1 | grep -E "^error" -A12 || true)
+  n_rlib=$(ls "$wt"/target/debug/deps/librrn_dispute-*.rlib | wc -l | tr -d ' ')
+  with=$(grep -l "$marker" "$wt"/target/debug/deps/librrn_dispute-*.rlib | wc -l | tr -d ' ')
+  echo "$side: $(git -C "$wt" rev-parse --short HEAD), '$marker' in $with of $n_rlib library build(s)"
+  if [ "$side" = old ] && [ "$with" -ne 0 ]; then echo "INCONCLUSIVE: the old side holds a new library"; exit 2; fi
+  if [ "$side" = new ] && [ "$with" -ne "$n_rlib" ]; then echo "INCONCLUSIVE: the new side holds an old library"; exit 2; fi
+  rm -rf "$out/$side"; mkdir -p "$out/$side"
+  (cd "$wt" && DIFFRUN_OUT="$out/$side" cargo test -p rrn-dispute --test it "$filter" 2>&1 | grep -E "^test result|panicked|^error" || true)
+done
+n_old=$(ls "$out/old" | grep -c '^seed-' || true)
+n_new=$(ls "$out/new" | grep -c '^seed-' || true)
+echo "transcripts: old=$n_old new=$n_new"
+if [ "$n_old" -eq 0 ] || [ "$n_old" -ne "$n_new" ]; then echo "INCONCLUSIVE: transcript sets differ or are empty"; exit 2; fi
+if find "$out/old" "$out/new" -name 'seed-*.txt' -size -1k | grep -q .; then echo "INCONCLUSIVE: a transcript is nearly empty"; exit 2; fi
+differing=0
+for f in "$out"/old/seed-*.txt; do
+  cmp -s "$f" "$out/new/$(basename "$f")" || { differing=$((differing+1)); echo "DIFFERS: $(basename "$f")"; }
+done
+echo "lines compared: $(cat "$out"/old/seed-*.txt | wc -l | tr -d ' ')"
+if [ "$differing" -ne 0 ]; then echo "RESULT: $differing of $n_old transcripts differ"; exit 1; fi
+echo "RESULT: all $n_old transcripts identical"
+== 4. controls.sh ============================================================
+#!/bin/sh
+# Seeds one known-bad change at a time into the new worktree and confirms the
+# differential reports it against the old side's transcripts.
+# usage: controls.sh <new-worktree> <old-transcripts-dir> <out-dir>
+set -eu
+new=$1; oldout=$2; out=$3
+unset CARGO_TARGET_DIR
+eq=crates/rrn-dispute/src/equivocation.rs
+so=crates/rrn-dispute/src/sortition.rs
+run() { # name file perl-expr
+  name=$1; file=$2; expr=$3
+  (cd "$new" && git diff --quiet -- "$file") || { echo "$name: $file is already modified"; exit 2; }
+  (cd "$new" && perl -0pi -e "$expr" "$file")
+  if (cd "$new" && git diff --quiet -- "$file"); then echo "$name: MUTATION DID NOT APPLY"; exit 2; fi
+  rm -rf "$out/$name"; mkdir -p "$out/$name"
+  (cd "$new" && DIFFRUN_OUT="$out/$name" cargo test -p rrn-dispute --test it -- diffrun::seeds_0 diffrun::seeds_1 diffrun::scripted 2>&1 | grep -E "^test result|panicked|^error" | head -5 || true)
+  (cd "$new" && git checkout -- "$file")
+  n=0; d=0
+  for f in "$out/$name"/seed-*.txt; do
+    [ -e "$f" ] || continue
+    n=$((n+1)); cmp -s "$f" "$oldout/$(basename "$f")" || d=$((d+1))
+  done
+  echo "CONTROL $name: $d of $n transcripts differ from the old side"
+}
+run weight-plus-one "$so" 's/\(\*addr, stake\.max\(1\)\)/(*addr, stake.max(1) + 1)/'
+run no-soft-recusal "$so" 's/\.filter\(\|a\| !hard_excluded\.contains\(a\) && !soft_excluded\.contains\(a\)\)/.filter(|a| !hard_excluded.contains(a))/'
+run unbounded-prefix "$so" 's/ScoringContext::new\(db, station, max_seq\)/ScoringContext::new(db, station, u64::MAX)/'
+run lapse-600s-late "$eq" 's/None if now >= round_closes_at => EquivResolution::Lapsed/None if now >= round_closes_at.saturating_add(600) => EquivResolution::Lapsed/'
+run ballots-any-round "$eq" 's/if ballot\.round != round \|\| !case\.attached\.contains\(&ballot\.equivocation_id\) \{/if !case.attached.contains(&ballot.equivocation_id) {/'
+run reseat-draw-on-round0-seed "$eq" 's/sequence: draw_sequence\(&pool, case\.seed\(round\.anchor_seq, anchor\)\)/sequence: draw_sequence(&pool, case.seed(case.anchor_seq0, anchor))/'
+run reseat-judged-at-now "$eq" 's/let panel = seat\(case, records, cur, cur_draw, params, admitted\.created_at\);/let panel = seat(case, records, cur, cur_draw, params, now);/'
+run terminal-ignored "$eq" 's/match terminal_of\(snapshot, case\)\.or_else\(\|\| decision\(&panel, params\)\) \{/match decision(&panel, params) {/'
+== 5. crates/rrn-dispute/tests/it/diffshim.rs for the e26d582 side ==========
+//! Before the perf commits there is no list read to compare.
+
+use rrn_crypto::keypair::PublicKey;
+use rrn_dispute::equivocation::EquivCaseStatus;
+use rrn_dispute::DisputeParams;
+use rrn_identity::address::Address;
+use rrn_ledger::escrow::EquivocationId;
+use rrn_storage::db::Database;
+
+pub fn list(
+    _db: &Database,
+    _founders: &[Address],
+    _params: &DisputeParams,
+    _anchor: &[u8],
+    _now: i64,
+    _station: &PublicKey,
+) -> Option<Vec<(EquivocationId, EquivCaseStatus)>> {
+    None
+}
+== patch =====================================================================
+
+diff --git a/crates/rrn-dispute/tests/it/diffrun.rs b/crates/rrn-dispute/tests/it/diffrun.rs
+new file mode 100644
+index 0000000..f043c09
+--- /dev/null
++++ b/crates/rrn-dispute/tests/it/diffrun.rs
+@@ -0,0 +1,1045 @@
++//! Review differential for the jury perf commits: one seeded scenario body that
++//! uses only API present both before and after them, and writes a transcript of
++//! every gate answer, panel, pool and resolution. Run it at both commits, each
++//! in its own target directory, and diff the transcripts (`diffrun.sh`).
++//! Skipped unless `DIFFRUN_OUT` names a directory.
++
++use std::collections::{BTreeMap, HashMap};
++use std::fmt::Write as _;
++
++use rrn_crypto::hash::Hash;
++use rrn_crypto::keypair::{Keypair, SecretKey};
++use rrn_crypto::signed::SignedPayload;
++use rrn_identity::address::Address;
++use rrn_ledger::dispute::{DisputeRecord, SignedDispute};
++use rrn_ledger::enrollment::EnrollmentBasis;
++use rrn_ledger::escrow::{
++    CertId, CertificateRequest, EquivocationBasis, EquivocationId, EquivocationRecord,
++    EquivocationVerdictRecord, EvidenceItem, HeadroomCertificate, VerdictDecision,
++};
++use rrn_ledger::transaction::{TransactionConfirmation, TransactionId, TransactionProposal};
++use rrn_reputation::testutil::{enroll, establish, revoke, settle_trade, vouch, WEEK};
++use rrn_storage::db::Database;
++use rrn_storage::log::AppendLog;
++use rrn_storage::migrations;
++
++use rrn_dispute::equivocation::{
++    append_equivocation_ballot, append_equivocation_reseat, equivocation_case_status,
++    equivocation_cases, preview_equivocation, resolve_equivocation, EquivCase, EquivCaseStatus,
++    EquivResolution, EquivocationBallot, EquivocationReseat,
++};
++use rrn_dispute::panel::{resolve_panel, Panel};
++use rrn_dispute::resolution::{append_verdict, preview, resolve};
++use rrn_dispute::sortition::{disputed_info, draw_sequence, eligible_pool, sortition_seed};
++use rrn_dispute::verdict::{verdicts, JurorVerdict, SignedVerdict};
++use rrn_dispute::DisputeParams;
++
++use crate::diffshim;
++
++const ANCHOR: &[u8] = b"commons";
++const T: i64 = 10 * 30 * 86_400;
++const CAP: i64 = 500;
++const STEPS: usize = 26;
++
++struct Rng(u64);
++
++impl Rng {
++    fn next(&mut self) -> u64 {
++        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
++        let mut z = self.0;
++        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
++        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
++        z ^ (z >> 31)
++    }
++    fn below(&mut self, n: usize) -> usize {
++        (self.next() % n as u64) as usize
++    }
++    fn range(&mut self, lo: i64, hi: i64) -> i64 {
++        lo + (self.next() % (hi - lo + 1) as u64) as i64
++    }
++    fn chance(&mut self, pct: u64) -> bool {
++        self.next() % 100 < pct
++    }
++}
++
++fn kp(label: &str) -> Keypair {
++    Keypair::from_secret(SecretKey::from_bytes(Hash::of(label.as_bytes()).to_bytes()))
++}
++
++fn addr(k: &Keypair) -> Address {
++    Address::from_public_key(k.public_key())
++}
++
++struct CaseSeed {
++    subject: usize,
++    cert: CertId,
++    record: EquivocationId,
++    lean_overturn: u64,
++}
++
++struct World {
++    seed: u64,
++    db: Database,
++    station: Keypair,
++    people: Vec<Keypair>,
++    names: HashMap<Address, String>,
++    topped_up: Vec<bool>,
++    founders: Vec<Address>,
++    params: DisputeParams,
++    nonce: u64,
++    partners: u64,
++    cases: Vec<CaseSeed>,
++    txs: Vec<TransactionId>,
++    now: i64,
++    out: String,
++    stats: BTreeMap<String, u64>,
++}
++
++impl World {
++    fn new(seed: u64, rng: &mut Rng) -> Self {
++        let db = Database::open_in_memory().unwrap();
++        migrations::run(&db).unwrap();
++        let station = kp("diff:station");
++        let n_core = [2usize, 3, 4, 5, 6, 8][(seed % 6) as usize];
++        let core: Vec<Keypair> = (0..n_core)
++            .map(|i| kp(&format!("diff:{seed}:core:{i}")))
++            .collect();
++        establish(&db, &station, &core, T);
++        let founders = if (seed / 6) % 2 == 0 {
++            core.iter().map(addr).collect()
++        } else {
++            Vec::new()
++        };
++        let mut w = World {
++            seed,
++            db,
++            station,
++            people: Vec::new(),
++            names: HashMap::new(),
++            topped_up: Vec::new(),
++            founders,
++            params: DisputeParams {
++                window_seconds: 2500,
++                // The longer one leaves a redrawn seat open past the round's close.
++                juror_response_seconds: if (seed / 12) % 2 == 0 { 450 } else { 1100 },
++                panel_size: 3,
++                appeal_window_seconds: 0,
++                escalation_window_seconds: 500,
++                escalation_quorum_pct: 30,
++                escalation_approval_pct: 50,
++            },
++            nonce: 1000,
++            partners: 0,
++            cases: Vec::new(),
++            txs: Vec::new(),
++            now: T + 10,
++            out: String::new(),
++            stats: BTreeMap::new(),
++        };
++        for k in core {
++            w.add_person(k);
++        }
++        for _ in 0..rng.range(1, 5) {
++            w.join(rng, T);
++        }
++        let _ = writeln!(
++            w.out,
++            "seed={seed} core={n_core} founders={} people={}",
++            w.founders.len(),
++            w.people.len()
++        );
++        w
++    }
++
++    fn add_person(&mut self, k: Keypair) -> usize {
++        let i = self.people.len();
++        self.names.insert(addr(&k), format!("p{i}"));
++        self.people.push(k);
++        self.topped_up.push(false);
++        i
++    }
++
++    fn name(&self, a: &Address) -> String {
++        self.names.get(a).cloned().unwrap_or_else(|| format!("{a}"))
++    }
++
++    fn bump(&mut self, key: &str) {
++        *self.stats.entry(key.to_string()).or_default() += 1;
++    }
++
++    fn fresh_nonce(&mut self) -> u64 {
++        self.nonce += 1;
++        self.nonce
++    }
++
++    /// `weeks` weekly trades into `who` from a fresh partner, the first
++    /// `first_weeks_back` weeks before `T`.
++    fn earn(&mut self, who: usize, weeks: i64, first_weeks_back: i64) {
++        self.partners += 1;
++        let partner = kp(&format!("diff:{}:partner:{}", self.seed, self.partners));
++        let who_kp = self.people[who].clone();
++        for m in [&who_kp, &partner] {
++            enroll(
++                &self.db,
++                &self.station,
++                &addr(m),
++                EnrollmentBasis::Pairing,
++                T - 30 * WEEK,
++            );
++        }
++        for w in 0..weeks {
++            settle_trade(
++                &self.db,
++                &self.station,
++                &partner,
++                &who_kp,
++                w as u64,
++                T - (first_weeks_back - w) * WEEK,
++            );
++        }
++    }
++
++    /// A newcomer with some weeks of old standing, usually vouched by someone.
++    fn join(&mut self, rng: &mut Rng, vouched_at: i64) {
++        let i = self.people.len();
++        let who = self.add_person(kp(&format!("diff:{}:person:{i}", self.seed)));
++        let (weeks, back) = (rng.range(3, 10), rng.range(11, 22));
++        self.earn(who, weeks, back);
++        let mut line = format!("join p{who} weeks={weeks} back={back}");
++        if rng.chance(80) {
++            let voucher = rng.below(who);
++            vouch(
++                &self.db,
++                &self.people[voucher],
++                &addr(&self.people[who]),
++                vouched_at,
++            );
++            let _ = write!(line, " vouched-by=p{voucher}");
++        }
++        let _ = writeln!(self.out, "A {line}");
++    }
++
++    fn open_case(&mut self, rng: &mut Rng) {
++        let subject = rng.below(self.people.len());
++        let mut payee = rng.below(self.people.len());
++        if payee == subject {
++            payee = (payee + 1) % self.people.len();
++        }
++        let (s, st) = (self.people[subject].clone(), self.station.clone());
++        let mut log = AppendLog::new(&self.db);
++        let req = CertificateRequest::new(addr(&s), CAP, 100, self.now);
++        let rid = req.request_id;
++        log.append(SignedPayload::sign(req, &s), self.now).unwrap();
++        let cert = HeadroomCertificate::new(addr(&s), CAP, rid, self.now, self.now + 1_000_000);
++        let cert_id = cert.cert_id;
++        log.append(SignedPayload::sign(cert, &st), self.now)
++            .unwrap();
++        let record = self.append_overspend(subject, payee, cert_id);
++        let lean_overturn = [15, 50, 85][rng.below(3)];
++        let _ = writeln!(
++            self.out,
++            "A open-case#{} subject=p{subject} payee=p{payee}",
++            self.cases.len()
++        );
++        self.cases.push(CaseSeed {
++            subject,
++            cert: cert_id,
++            record,
++            lean_overturn,
++        });
++    }
++
++    fn append_overspend(&mut self, subject: usize, payee: usize, cert: CertId) -> EquivocationId {
++        let s = self.people[subject].clone();
++        let payee = addr(&self.people[payee]);
++        let evidence: Vec<EvidenceItem> = (0..2)
++            .map(|_| {
++                let p = TransactionProposal::new(
++                    addr(&s),
++                    payee,
++                    300,
++                    None,
++                    self.fresh_nonce(),
++                    1,
++                    i64::MAX / 2,
++                )
++                .with_certificate(cert);
++                EvidenceItem::from_signed(&SignedPayload::sign(p, &s))
++            })
++            .collect();
++        let record = EquivocationRecord::new(
++            addr(&s),
++            EquivocationBasis::CertOverspend,
++            Some(cert),
++            evidence,
++            self.now,
++        );
++        assert!(record.verify_evidence(Some(CAP)));
++        let id = record.equivocation_id;
++        AppendLog::new(&self.db)
++            .append(SignedPayload::sign(record, &self.station), self.now)
++            .unwrap();
++        id
++    }
++
++    fn open_dispute(&mut self, rng: &mut Rng) {
++        let sender = rng.below(self.people.len());
++        let mut receiver = rng.below(self.people.len());
++        if receiver == sender {
++            receiver = (receiver + 1) % self.people.len();
++        }
++        let (s, r) = (self.people[sender].clone(), self.people[receiver].clone());
++        let nonce = self.fresh_nonce();
++        let mut log = AppendLog::new(&self.db);
++        let proposal =
++            TransactionProposal::new(addr(&s), addr(&r), 300, None, nonce, 1, i64::MAX / 2);
++        let id = proposal.id;
++        log.append(SignedPayload::sign(proposal, &s), self.now)
++            .unwrap();
++        log.append(
++            SignedPayload::sign(
++                TransactionConfirmation {
++                    proposal_id: id,
++                    confirmer: addr(&r),
++                    confirmed_at: self.now,
++                },
++                &r,
++            ),
++            self.now,
++        )
++        .unwrap();
++        let dispute = DisputeRecord {
++            proposal_id: id,
++            raiser: addr(&s),
++            reason: "goods never arrived".into(),
++            evidence_hash: None,
++            opened_at: self.now,
++        };
++        log.append(SignedDispute::sign(dispute, &s), self.now)
++            .unwrap();
++        let _ = writeln!(
++            self.out,
++            "A open-dispute#{} sender=p{sender} receiver=p{receiver}",
++            self.txs.len()
++        );
++        self.txs.push(id);
++    }
++
++    fn derived_cases(&self) -> Vec<EquivCase> {
++        equivocation_cases(&self.db, &self.station.public_key()).unwrap()
++    }
++
++    fn status(&self, case: &EquivCase, at: i64) -> EquivCaseStatus {
++        equivocation_case_status(
++            &self.db,
++            &self.founders,
++            case,
++            &self.params,
++            ANCHOR,
++            at,
++            &self.station.public_key(),
++        )
++        .unwrap()
++    }
++
++    fn seats(&self, panel: &Panel) -> String {
++        panel
++            .seats
++            .iter()
++            .map(|s| format!("{}@{}:{:?}", self.name(&s.juror), s.seated_at, s.verdict))
++            .collect::<Vec<_>>()
++            .join(",")
++    }
++
++    fn status_line(&self, s: &EquivCaseStatus) -> String {
++        format!(
++            "round={} opened={} closes={} pool={} res={:?} seats=[{}]",
++            s.round,
++            s.round_opened_at,
++            s.round_closes_at,
++            s.eligible_pool_size,
++            s.resolution,
++            self.seats(&s.panel)
++        )
++    }
++
++    /// The derived case a seeded case belongs to.
++    fn case_of<'a>(&self, cases: &'a [EquivCase], seed: &CaseSeed) -> &'a EquivCase {
++        cases
++            .iter()
++            .find(|c| c.attached.contains(&seed.record))
++            .expect("every seeded record is attached to a case")
++    }
++
++    /// A juror: usually one holding an open seat, otherwise anyone.
++    fn pick_juror(&self, rng: &mut Rng, panel: &Panel) -> usize {
++        let open: Vec<usize> = panel
++            .seats
++            .iter()
++            .filter(|s| s.verdict.is_none())
++            .filter_map(|s| self.people.iter().position(|k| addr(k) == s.juror))
++            .collect();
++        if !open.is_empty() && rng.chance(70) {
++            open[rng.below(open.len())]
++        } else {
++            rng.below(self.people.len())
++        }
++    }
++
++    fn signed_ballot(
++        &self,
++        id: EquivocationId,
++        juror: usize,
++        signer: usize,
++        round: u64,
++        overturn: bool,
++    ) -> SignedPayload<EquivocationBallot> {
++        SignedPayload::sign(
++            EquivocationBallot {
++                equivocation_id: id,
++                juror: addr(&self.people[juror]),
++                round,
++                decision: if overturn {
++                    VerdictDecision::Overturn
++                } else {
++                    VerdictDecision::Confirm
++                },
++                cast_at: self.now,
++            },
++            &self.people[signer],
++        )
++    }
++
++    fn signed_reseat(
++        &self,
++        id: EquivocationId,
++        requester: usize,
++        signer: usize,
++        round: u64,
++    ) -> SignedPayload<EquivocationReseat> {
++        SignedPayload::sign(
++            EquivocationReseat {
++                equivocation_id: id,
++                requester: addr(&self.people[requester]),
++                round,
++                requested_at: self.now,
++            },
++            &self.people[signer],
++        )
++    }
++
++    fn answer<E: std::fmt::Display>(&mut self, what: &str, r: Result<(), E>) {
++        let text = match r {
++            Ok(()) => "ok".to_string(),
++            Err(e) => format!("refused: {e}"),
++        };
++        self.bump(&format!("{what} {text}"));
++        let _ = writeln!(self.out, "  -> {text}");
++    }
++
++    /// Moves a case along: a ballot while its round is open, a re-seat once it
++    /// has lapsed.
++    fn drive(&mut self, rng: &mut Rng) {
++        if self.cases.is_empty() {
++            return;
++        }
++        let cases = self.derived_cases();
++        let open: Vec<(usize, EquivResolution)> = (0..self.cases.len())
++            .map(|ci| {
++                let status = self.status(self.case_of(&cases, &self.cases[ci]), self.now);
++                (ci, status.resolution)
++            })
++            .filter(|(_, r)| matches!(r, EquivResolution::Pending | EquivResolution::Lapsed))
++            .collect();
++        if open.is_empty() {
++            let ci = rng.below(self.cases.len());
++            return self.ballot(rng, ci, false, false);
++        }
++        let (ci, resolution) = open[rng.below(open.len())];
++        if resolution == EquivResolution::Lapsed {
++            self.reseat(rng, ci, false, true);
++        } else {
++            self.ballot(rng, ci, false, true);
++        }
++    }
++
++    /// Everyone tries a ballot in the round before the current one (or the
++    /// current one in round 0): only jurors whose redrawn seat outlived that
++    /// round are admitted.
++    fn late_ballots(&mut self, rng: &mut Rng) {
++        let Some(ci) = self.any_case(rng) else {
++            return;
++        };
++        let cases = self.derived_cases();
++        let case = self.case_of(&cases, &self.cases[ci]);
++        let round = self.status(case, self.now).round.saturating_sub(1);
++        let id = case.attached[0];
++        let overturn = rng.chance(self.cases[ci].lean_overturn);
++        let mut admitted = Vec::new();
++        for juror in 0..self.people.len() {
++            let signed = self.signed_ballot(id, juror, juror, round, overturn);
++            let r = append_equivocation_ballot(
++                &self.db,
++                &self.founders,
++                &self.params,
++                ANCHOR,
++                signed,
++                self.now,
++                &self.station.public_key(),
++            );
++            if r.is_ok() {
++                admitted.push(format!("p{juror}"));
++                self.bump("everyone-ballot ok");
++            }
++        }
++        let _ = writeln!(
++            self.out,
++            "A everyone-ballots case#{ci} round={round} overturn={overturn} admitted={admitted:?}"
++        );
++    }
++
++    /// A station-signed terminal ruling straight onto the log, whatever the
++    /// jury has or has not said.
++    fn raw_terminal(&mut self, rng: &mut Rng) {
++        let Some(ci) = self.any_case(rng) else {
++            return;
++        };
++        let cases = self.derived_cases();
++        let case = self.case_of(&cases, &self.cases[ci]);
++        let id = case.attached[rng.below(case.attached.len())];
++        let decision = if rng.chance(50) {
++            VerdictDecision::Overturn
++        } else {
++            VerdictDecision::Confirm
++        };
++        let record = EquivocationVerdictRecord {
++            equivocation_id: id,
++            decision,
++            decided_at: self.now,
++        };
++        AppendLog::new(&self.db)
++            .append(SignedPayload::sign(record, &self.station), self.now)
++            .unwrap();
++        self.bump("raw-terminal appended");
++        let _ = writeln!(self.out, "A raw-terminal case#{ci} {decision:?}");
++    }
++
++    fn any_case(&self, rng: &mut Rng) -> Option<usize> {
++        (!self.cases.is_empty()).then(|| rng.below(self.cases.len()))
++    }
++
++    fn ballot(&mut self, rng: &mut Rng, ci: usize, raw: bool, exact: bool) {
++        let cases = self.derived_cases();
++        let case = self.case_of(&cases, &self.cases[ci]);
++        let status = self.status(case, self.now);
++        let juror = self.pick_juror(rng, &status.panel);
++        let round = match rng.below(10) {
++            _ if exact => status.round,
++            0 => status.round + 1,
++            1 => status.round.saturating_sub(1),
++            _ => status.round,
++        };
++        let overturn = rng.chance(self.cases[ci].lean_overturn);
++        let id = case.attached[rng.below(case.attached.len())];
++        let signer = if raw && rng.chance(25) {
++            rng.below(self.people.len())
++        } else {
++            juror
++        };
++        let signed = self.signed_ballot(id, juror, signer, round, overturn);
++        let _ = writeln!(
++            self.out,
++            "A {}ballot case#{ci} juror=p{juror} signer=p{signer} round={round} overturn={overturn}",
++            if raw { "raw-" } else { "" }
++        );
++        if raw {
++            AppendLog::new(&self.db).append(signed, self.now).unwrap();
++            self.bump("raw-ballot appended");
++        } else {
++            let r = append_equivocation_ballot(
++                &self.db,
++                &self.founders,
++                &self.params,
++                ANCHOR,
++                signed,
++                self.now,
++                &self.station.public_key(),
++            );
++            self.answer("ballot", r);
++        }
++    }
++
++    fn reseat(&mut self, rng: &mut Rng, ci: usize, raw: bool, exact: bool) {
++        let cases = self.derived_cases();
++        let case = self.case_of(&cases, &self.cases[ci]);
++        let status = self.status(case, self.now);
++        let requester = rng.below(self.people.len());
++        let round = match rng.below(8) {
++            _ if exact => status.round + 1,
++            0 => status.round,
++            1 => status.round + 2,
++            _ => status.round + 1,
++        };
++        let id = case.attached[rng.below(case.attached.len())];
++        let signer = if raw && rng.chance(25) {
++            rng.below(self.people.len())
++        } else {
++            requester
++        };
++        let signed = self.signed_reseat(id, requester, signer, round);
++        let _ = writeln!(
++            self.out,
++            "A {}reseat case#{ci} requester=p{requester} signer=p{signer} round={round}",
++            if raw { "raw-" } else { "" }
++        );
++        if raw {
++            AppendLog::new(&self.db).append(signed, self.now).unwrap();
++            self.bump("raw-reseat appended");
++        } else {
++            let r = append_equivocation_reseat(
++                &self.db,
++                &self.founders,
++                &self.params,
++                ANCHOR,
++                signed,
++                self.now,
++                &self.station.public_key(),
++            );
++            self.answer("reseat", r);
++        }
++    }
++
++    /// What the hourly sweep does: resolve every disputed transaction and
++    /// every equivocation case.
++    fn sweep(&mut self) {
++        let _ = writeln!(self.out, "A sweep");
++        for (i, tx) in self.txs.clone().iter().enumerate() {
++            let r = resolve(
++                &self.db,
++                &self.founders,
++                &self.station,
++                tx,
++                &self.params,
++                ANCHOR,
++                self.now,
++            );
++            let text = match r {
++                Ok(o) => format!("{o:?}"),
++                Err(e) => format!("refused: {e}"),
++            };
++            self.bump(&format!("resolve {text}"));
++            let _ = writeln!(self.out, "  tx#{i} -> {text}");
++        }
++        for (i, case) in self.derived_cases().iter().enumerate() {
++            let r = resolve_equivocation(
++                &self.db,
++                &self.founders,
++                &self.station,
++                case,
++                &self.params,
++                ANCHOR,
++                self.now,
++            );
++            let text = match r {
++                Ok(o) => format!("{o:?}"),
++                Err(e) => format!("refused: {e}"),
++            };
++            self.bump(&format!("resolve-equivocation {text}"));
++            let _ = writeln!(self.out, "  case[{i}] -> {text}");
++        }
++    }
++
++    fn tx_panel(
++        &self,
++        tx: &TransactionId,
++        at: i64,
++    ) -> Result<(Vec<(Address, u64)>, Panel), String> {
++        let station = self.station.public_key();
++        let info = disputed_info(&self.db, tx, &station).map_err(|e| e.to_string())?;
++        let mut pool = eligible_pool(
++            &self.db,
++            &self.founders,
++            &info,
++            info.opened_at,
++            info.opened_seq,
++            &self.params,
++            &station,
++        )
++        .map_err(|e| e.to_string())?;
++        let sequence = draw_sequence(&pool, sortition_seed(tx, ANCHOR));
++        let cast = verdicts(&self.db, tx, info.opened_seq).map_err(|e| e.to_string())?;
++        let panel = resolve_panel(&sequence, &cast, info.opened_at, &self.params, at);
++        pool.sort_by_key(|(a, _)| a.public_key().to_bytes());
++        Ok((pool, panel))
++    }
++
++    fn verdict(&mut self, rng: &mut Rng) {
++        if self.txs.is_empty() {
++            return;
++        }
++        let ti = rng.below(self.txs.len());
++        let tx = self.txs[ti];
++        let juror = match self.tx_panel(&tx, self.now) {
++            Ok((_, panel)) => self.pick_juror(rng, &panel),
++            Err(_) => rng.below(self.people.len()),
++        };
++        let uphold = rng.chance(if ti % 2 == 0 { 80 } else { 25 });
++        let signed = SignedVerdict::sign(
++            JurorVerdict {
++                proposal_id: tx,
++                juror: addr(&self.people[juror]),
++                uphold,
++                cast_at: self.now,
++            },
++            &self.people[juror],
++        );
++        let _ = writeln!(self.out, "A verdict tx#{ti} juror=p{juror} uphold={uphold}");
++        let r = append_verdict(
++            &self.db,
++            &self.founders,
++            &self.params,
++            ANCHOR,
++            signed,
++            self.now,
++            &self.station.public_key(),
++        );
++        self.answer("verdict", r);
++    }
++
++    fn step(&mut self, rng: &mut Rng) {
++        match rng.below(100) {
++            0..=29 => self.drive(rng),
++            30..=36 => self.late_ballots(rng),
++            55..=56 => self.raw_terminal(rng),
++            37..=54 => {
++                let Some(ci) = self.any_case(rng) else {
++                    return;
++                };
++                match rng.below(20) {
++                    0..=5 => self.ballot(rng, ci, false, false),
++                    6..=10 => self.ballot(rng, ci, true, false),
++                    11..=15 => self.reseat(rng, ci, false, false),
++                    _ => self.reseat(rng, ci, true, false),
++                }
++            }
++            57..=66 => self.verdict(rng),
++            67..=73 => self.sweep(),
++            74..=75 => {
++                if self.cases.len() < 4 {
++                    self.open_case(rng);
++                }
++            }
++            76..=78 => {
++                // A second proof of an offence already on the log.
++                if !self.cases.is_empty() {
++                    let ci = rng.below(self.cases.len());
++                    let (subject, cert) = (self.cases[ci].subject, self.cases[ci].cert);
++                    let payee =
++                        (subject + 1 + rng.below(self.people.len() - 1)) % self.people.len();
++                    self.append_overspend(subject, payee, cert);
++                    let _ = writeln!(self.out, "A second-proof case#{ci} payee=p{payee}");
++                }
++            }
++            79..=82 => {
++                if self.txs.len() < 3 {
++                    self.open_dispute(rng);
++                }
++            }
++            83..=87 => self.join(rng, self.now),
++            88..=92 => {
++                // Recent weeks of standing admitted now: a member crossing the band
++                // after some rounds are already anchored.
++                let who = rng.below(self.people.len());
++                if !self.topped_up[who] {
++                    self.topped_up[who] = true;
++                    let weeks = rng.range(3, 10);
++                    self.earn(who, weeks, 11);
++                    let _ = writeln!(self.out, "A top-up p{who} weeks={weeks}");
++                }
++            }
++            93..=95 => {
++                let (voucher, subject) =
++                    (rng.below(self.people.len()), rng.below(self.people.len()));
++                if voucher != subject {
++                    vouch(
++                        &self.db,
++                        &self.people[voucher],
++                        &addr(&self.people[subject]),
++                        self.now,
++                    );
++                    let _ = writeln!(self.out, "A vouch p{voucher} -> p{subject}");
++                }
++            }
++            96..=97 => {
++                let who = rng.below(self.people.len());
++                revoke(&self.db, &self.station, &addr(&self.people[who]), self.now);
++                let _ = writeln!(self.out, "A revoke p{who}");
++            }
++            _ => {
++                let weeks = rng.range(1, 9);
++                self.now += weeks * WEEK;
++                let _ = writeln!(self.out, "A wait weeks={weeks}");
++            }
++        }
++    }
++
++    fn dump(&mut self) {
++        let station = self.station.public_key();
++        let cases = self.derived_cases();
++        for at in [self.now - 350, self.now, self.now + 2600] {
++            let mut lines = Vec::new();
++            for (i, case) in cases.iter().enumerate() {
++                let status = self.status(case, at);
++                self.bump(&format!("status {:?}", status.resolution));
++                self.bump(&format!("status round {}", status.round.min(3)));
++                self.bump(&format!("status pool {}", status.eligible_pool_size));
++                let mut payees: Vec<String> = case.payees.iter().map(|a| self.name(a)).collect();
++                payees.sort();
++                let line = format!(
++                    "{} subject={} attached={} payees={payees:?} {}",
++                    case.case_id.0,
++                    self.name(&case.subject),
++                    case.attached.len(),
++                    self.status_line(&status)
++                );
++                let _ = writeln!(self.out, "S@{at} case[{i}] {line}");
++                lines.push(format!("{} {}", case.case_id.0, self.status_line(&status)));
++            }
++            if let Some(listed) =
++                diffshim::list(&self.db, &self.founders, &self.params, ANCHOR, at, &station)
++            {
++                let listed: Vec<String> = listed
++                    .iter()
++                    .map(|(id, s)| format!("{} {}", id.0, self.status_line(s)))
++                    .collect();
++                assert_eq!(listed, lines, "the list read disagrees with the case reads");
++                self.bump("list read agreed");
++            }
++        }
++        for (i, case) in cases.iter().enumerate() {
++            let p = preview_equivocation(
++                &self.db,
++                &self.founders,
++                case,
++                &self.params,
++                ANCHOR,
++                self.now,
++                &station,
++            )
++            .unwrap();
++            let _ = writeln!(self.out, "P@{} case[{i}] {p:?}", self.now);
++        }
++        for (i, tx) in self.txs.clone().iter().enumerate() {
++            for at in [self.now, self.now + 2600] {
++                let line = match self.tx_panel(tx, at) {
++                    Ok((pool, panel)) => {
++                        self.bump(&format!("tx pool {}", pool.len()));
++                        for (_, w) in &pool {
++                            self.bump(&format!("weight {w}"));
++                        }
++                        let pool: Vec<String> = pool
++                            .iter()
++                            .map(|(a, w)| format!("{}:{w}", self.name(a)))
++                            .collect();
++                        let p = preview(
++                            &self.db,
++                            &self.founders,
++                            tx,
++                            &self.params,
++                            ANCHOR,
++                            at,
++                            &station,
++                        );
++                        let p = match p {
++                            Ok(p) => format!("{p:?}"),
++                            Err(e) => format!("refused: {e}"),
++                        };
++                        self.bump(&format!("tx preview {p}"));
++                        format!("pool={pool:?} seats=[{}] preview={p}", self.seats(&panel))
++                    }
++                    Err(e) => format!("no panel: {e}"),
++                };
++                let _ = writeln!(self.out, "D@{at} tx#{i} {line}");
++            }
++        }
++    }
++}
++
++fn run(seed: u64) -> (String, BTreeMap<String, u64>) {
++    let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) ^ 0x5EED);
++    let mut w = World::new(seed, &mut rng);
++    for _ in 0..rng.range(2, 3) {
++        w.open_case(&mut rng);
++        w.now += rng.range(5, 200);
++    }
++    for _ in 0..rng.range(1, 2) {
++        w.open_dispute(&mut rng);
++        w.now += rng.range(5, 200);
++    }
++    w.dump();
++    for i in 0..STEPS {
++        w.now += rng.range(10, 220);
++        let _ = writeln!(w.out, "== step {i} now={}", w.now);
++        w.step(&mut rng);
++        w.dump();
++    }
++    (w.out, w.stats)
++}
++
++/// A fixed script for the one path the seeded runs rarely reach: a round
++/// lapses, a re-seat opens the next round, and then jurors whose redrawn seats
++/// outlived the lapsed round vote in it. The re-seat was valid when admitted
++/// and must stay valid. `reseat` false leaves the re-seat out, so the late
++/// ballots land on a lapsed case.
++fn scripted_late_ballots(reseat: bool) -> String {
++    let db = Database::open_in_memory().unwrap();
++    migrations::run(&db).unwrap();
++    let station = kp("diff:station");
++    let core: Vec<Keypair> = (0..13)
++        .map(|i| kp(&format!("diff:late:core:{i}")))
++        .collect();
++    establish(&db, &station, &core, T);
++    let mut w = World {
++        seed: 9_999,
++        db,
++        station,
++        people: Vec::new(),
++        names: HashMap::new(),
++        topped_up: Vec::new(),
++        founders: Vec::new(),
++        params: DisputeParams {
++            window_seconds: 1000,
++            juror_response_seconds: 300,
++            panel_size: 3,
++            appeal_window_seconds: 0,
++            escalation_window_seconds: 500,
++            escalation_quorum_pct: 30,
++            escalation_approval_pct: 50,
++        },
++        nonce: 1000,
++        partners: 0,
++        cases: Vec::new(),
++        txs: Vec::new(),
++        now: T + 10,
++        out: String::new(),
++        stats: BTreeMap::new(),
++    };
++    for k in core {
++        w.add_person(k);
++    }
++    let subject = w.add_person(kp("diff:late:subject"));
++    w.earn(subject, 10, 11);
++    vouch(&w.db, &w.people[0], &addr(&w.people[subject]), T);
++
++    let opened = w.now;
++    let (s, st) = (w.people[subject].clone(), w.station.clone());
++    let req = CertificateRequest::new(addr(&s), CAP, 100, opened);
++    let rid = req.request_id;
++    AppendLog::new(&w.db)
++        .append(SignedPayload::sign(req, &s), opened)
++        .unwrap();
++    let cert = HeadroomCertificate::new(addr(&s), CAP, rid, opened, opened + 1_000_000);
++    let cert_id = cert.cert_id;
++    AppendLog::new(&w.db)
++        .append(SignedPayload::sign(cert, &st), opened)
++        .unwrap();
++    let record = w.append_overspend(subject, 1, cert_id);
++    w.cases.push(CaseSeed {
++        subject,
++        cert: cert_id,
++        record,
++        lean_overturn: 100,
++    });
++
++    w.now = opened + 1050;
++    let _ = writeln!(w.out, "== the round has lapsed, now={}", w.now);
++    w.dump();
++    if reseat {
++        let signed = w.signed_reseat(record, 5, 5, 1);
++        let _ = writeln!(w.out, "A reseat requester=p5 round=1");
++        let r = append_equivocation_reseat(
++            &w.db,
++            &w.founders,
++            &w.params,
++            ANCHOR,
++            signed,
++            w.now,
++            &w.station.public_key(),
++        );
++        w.answer("reseat", r);
++        w.dump();
++    }
++    w.now = opened + 1100;
++    let _ = writeln!(w.out, "== late ballots in round 0, now={}", w.now);
++    let mut admitted = Vec::new();
++    for juror in 0..w.people.len() {
++        let signed = w.signed_ballot(record, juror, juror, 0, true);
++        let r = append_equivocation_ballot(
++            &w.db,
++            &w.founders,
++            &w.params,
++            ANCHOR,
++            signed,
++            w.now,
++            &w.station.public_key(),
++        );
++        if r.is_ok() {
++            admitted.push(format!("p{juror}"));
++        }
++    }
++    let _ = writeln!(w.out, "A everyone-ballots round=0 admitted={admitted:?}");
++    w.dump();
++    w.now = opened + 1150;
++    let _ = writeln!(w.out, "== after, now={}", w.now);
++    w.dump();
++    w.sweep();
++    w.dump();
++    w.out
++}
++
++#[test]
++fn scripted() {
++    let Ok(dir) = std::env::var("DIFFRUN_OUT") else {
++        return;
++    };
++    for (name, reseat) in [("late-after-reseat", true), ("late-no-reseat", false)] {
++        std::fs::write(
++            format!("{dir}/seed-{name}.txt"),
++            scripted_late_ballots(reseat),
++        )
++        .unwrap();
++    }
++}
++
++fn run_seeds(seeds: std::ops::Range<u64>) {
++    let Ok(dir) = std::env::var("DIFFRUN_OUT") else {
++        return;
++    };
++    for seed in seeds {
++        let (out, stats) = run(seed);
++        std::fs::write(format!("{dir}/seed-{seed:02}.txt"), out).unwrap();
++        let stats: String = stats.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect();
++        std::fs::write(format!("{dir}/stats-{seed:02}.tsv"), stats).unwrap();
++    }
++}
++
++macro_rules! seed_tests {
++    ($($name:ident: $range:expr,)*) => {
++        $(#[test] fn $name() { run_seeds($range); })*
++    };
++}
++
++seed_tests! {
++    seeds_00: 0..4,
++    seeds_04: 4..8,
++    seeds_08: 8..12,
++    seeds_12: 12..16,
++    seeds_16: 16..20,
++    seeds_20: 20..24,
++    seeds_24: 24..28,
++    seeds_28: 28..32,
++    seeds_32: 32..36,
++    seeds_36: 36..40,
++    seeds_40: 40..44,
++    seeds_44: 44..48,
++}
+diff --git a/crates/rrn-dispute/tests/it/diffshim.rs b/crates/rrn-dispute/tests/it/diffshim.rs
+new file mode 100644
+index 0000000..886a16b
+--- /dev/null
++++ b/crates/rrn-dispute/tests/it/diffshim.rs
+@@ -0,0 +1,26 @@
++//! The one-pass list read, so the differential also checks it against the
++//! single-case read at every instant.
++
++use rrn_crypto::keypair::PublicKey;
++use rrn_dispute::equivocation::{equivocation_case_statuses, EquivCaseStatus};
++use rrn_dispute::DisputeParams;
++use rrn_identity::address::Address;
++use rrn_ledger::escrow::EquivocationId;
++use rrn_storage::db::Database;
++
++pub fn list(
++    db: &Database,
++    founders: &[Address],
++    params: &DisputeParams,
++    anchor: &[u8],
++    now: i64,
++    station: &PublicKey,
++) -> Option<Vec<(EquivocationId, EquivCaseStatus)>> {
++    Some(
++        equivocation_case_statuses(db, founders, params, anchor, now, station)
++            .unwrap()
++            .into_iter()
++            .map(|(case, status)| (case.case_id, status))
++            .collect(),
++    )
++}
+diff --git a/crates/rrn-dispute/tests/it/main.rs b/crates/rrn-dispute/tests/it/main.rs
+index 710eb70..5227377 100644
+--- a/crates/rrn-dispute/tests/it/main.rs
++++ b/crates/rrn-dispute/tests/it/main.rs
+@@ -5,5 +5,8 @@
+ //! names keep a `<name>::` prefix; run one former file with
+ //! `cargo test -p rrn-dispute --test it <name>`.
+ mod cross_platform_equivocation_jury;
++mod diffrun;
++mod diffshim;
+ mod equivocation;
+ mod jury;
++mod probes_b;
+diff --git a/crates/rrn-dispute/tests/it/probes_b.rs b/crates/rrn-dispute/tests/it/probes_b.rs
+new file mode 100644
+index 0000000..43fc06b
+--- /dev/null
++++ b/crates/rrn-dispute/tests/it/probes_b.rs
+@@ -0,0 +1,148 @@
++//! Second-round review probe, outside the perf delta: found while building a
++//! control for the differential. Behaves the same before and after the delta.
++
++use rrn_crypto::hash::Hash;
++use rrn_crypto::keypair::{Keypair, SecretKey};
++use rrn_crypto::signed::SignedPayload;
++use rrn_identity::address::Address;
++use rrn_ledger::escrow::{
++    CertificateRequest, EquivocationBasis, EquivocationRecord, EvidenceItem, HeadroomCertificate,
++    VerdictDecision,
++};
++use rrn_ledger::transaction::TransactionProposal;
++use rrn_reputation::testutil::{earn_standing, establish, vouch};
++use rrn_storage::db::Database;
++use rrn_storage::log::AppendLog;
++use rrn_storage::migrations;
++
++use rrn_dispute::equivocation::{
++    append_equivocation_ballot, equivocation_case_status, equivocation_cases, resolve_equivocation,
++    EquivResolution, EquivocationBallot,
++};
++use rrn_dispute::DisputeParams;
++
++const ANCHOR: &[u8] = b"commons";
++const T: i64 = 10 * 30 * 86_400;
++
++fn kp(label: &str) -> Keypair {
++    Keypair::from_secret(SecretKey::from_bytes(Hash::of(label.as_bytes()).to_bytes()))
++}
++
++fn addr(k: &Keypair) -> Address {
++    Address::from_public_key(k.public_key())
++}
++
++/// A round's window is 1000 s and a juror has 300 s to answer, so a seat
++/// redrawn at +900 s is still "live" until +1200 s. Two such jurors vote at
++/// +1100 s, after the window closed and the case read as lapsed.
++#[test]
++fn probe_b_a_ballot_admitted_after_the_round_window_closed_still_rules_the_case() {
++    let db = Database::open_in_memory().unwrap();
++    migrations::run(&db).unwrap();
++    let station = kp("late:station");
++    let members: Vec<Keypair> = (0..13).map(|i| kp(&format!("late:member:{i}"))).collect();
++    establish(&db, &station, &members, T);
++    let subject = kp("late:subject");
++    earn_standing(&db, &station, &subject, &kp("late:partner"), T);
++    vouch(&db, &members[0], &addr(&subject), T);
++
++    let mut log = AppendLog::new(&db);
++    let req = CertificateRequest::new(addr(&subject), 500, 100, T);
++    let rid = req.request_id;
++    log.append(SignedPayload::sign(req, &subject), T).unwrap();
++    let cert = HeadroomCertificate::new(addr(&subject), 500, rid, T, T + 1_000_000);
++    let cert_id = cert.cert_id;
++    log.append(SignedPayload::sign(cert, &station), T).unwrap();
++    let evidence: Vec<EvidenceItem> = [1u64, 2]
++        .iter()
++        .map(|nonce| {
++            let p = TransactionProposal::new(
++                addr(&subject),
++                addr(&members[1]),
++                300,
++                None,
++                *nonce,
++                1,
++                i64::MAX / 2,
++            )
++            .with_certificate(cert_id);
++            EvidenceItem::from_signed(&SignedPayload::sign(p, &subject))
++        })
++        .collect();
++    let record = EquivocationRecord::new(
++        addr(&subject),
++        EquivocationBasis::CertOverspend,
++        Some(cert_id),
++        evidence,
++        T,
++    );
++    let id = record.equivocation_id;
++    log.append(SignedPayload::sign(record, &station), T)
++        .unwrap();
++
++    let params = DisputeParams {
++        window_seconds: 1000,
++        juror_response_seconds: 300,
++        panel_size: 3,
++        appeal_window_seconds: 0,
++        escalation_window_seconds: 1000,
++        escalation_quorum_pct: 30,
++        escalation_approval_pct: 50,
++    };
++    let pk = station.public_key();
++    let case = equivocation_cases(&db, &pk).unwrap().remove(0);
++    let status =
++        |now: i64| equivocation_case_status(&db, &[], &case, &params, ANCHOR, now, &pk).unwrap();
++
++    let closed = status(T + 1050);
++    println!(
++        "at +1050: {:?}, closes at +{}, pool {}, seats {:?}",
++        closed.resolution,
++        closed.round_closes_at - T,
++        closed.eligible_pool_size,
++        closed
++            .panel
++            .seats
++            .iter()
++            .map(|s| (s.seated_at - T, s.verdict))
++            .collect::<Vec<_>>()
++    );
++    assert_eq!(closed.resolution, EquivResolution::Lapsed);
++    assert!(closed.round_closes_at < T + 1050);
++
++    let late: Vec<&Keypair> = members
++        .iter()
++        .filter(|m| {
++            closed
++                .panel
++                .seat_of(&addr(m))
++                .is_some_and(|s| s.seated_at == T + 900)
++        })
++        .collect();
++    println!("{} jurors hold a seat redrawn at +900", late.len());
++    let mut admitted = 0;
++    for juror in late.iter().take(2) {
++        let ballot = SignedPayload::sign(
++            EquivocationBallot {
++                equivocation_id: id,
++                juror: addr(juror),
++                round: 0,
++                decision: VerdictDecision::Overturn,
++                cast_at: T + 1100,
++            },
++            juror,
++        );
++        let r = append_equivocation_ballot(&db, &[], &params, ANCHOR, ballot, T + 1100, &pk);
++        println!("ballot at +1100: {r:?}");
++        admitted += r.is_ok() as usize;
++    }
++    let after = status(T + 1150);
++    println!("at +1150: {:?}", after.resolution);
++    let swept = resolve_equivocation(&db, &[], &station, &case, &params, ANCHOR, T + 1150).unwrap();
++    println!("sweep at +1150: {swept:?}");
++    assert_eq!(
++        admitted, 0,
++        "ballots were admitted after the round's window closed"
++    );
++    assert_eq!(after.resolution, EquivResolution::Lapsed);
++}
+diff --git a/crates/rrn-mobile-ffi/src/record.rs b/crates/rrn-mobile-ffi/src/record.rs
+index c9ae35a..5e31250 100644
+--- a/crates/rrn-mobile-ffi/src/record.rs
++++ b/crates/rrn-mobile-ffi/src/record.rs
+@@ -960,4 +960,625 @@ mod tests {
+             Err(RecordError::BadEvidence)
+         ));
+     }
++
++    // ---- second-round review probes: forgeries per basis ------------------
++
++    /// A spend naming `sender`, signed by `signer`.
++    fn spend_as(
++        signer: &Keypair,
++        sender: &Keypair,
++        receiver: &Address,
++        amount: i64,
++        nonce: u64,
++        cert: Option<CertId>,
++    ) -> SignedPayload<TransactionProposal> {
++        let mut p = TransactionProposal::new(
++            Address::from_public_key(sender.public_key()),
++            *receiver,
++            amount,
++            None,
++            nonce,
++            1_000,
++            2_000,
++        );
++        if let Some(cert) = cert {
++            p = p.with_certificate(cert);
++        }
++        SignedPayload::sign(p, signer)
++    }
++
++    /// A certificate return naming `member`, signed by `signer`.
++    fn return_as(
++        signer: &Keypair,
++        member: &Keypair,
++        cert: CertId,
++        spent_centi: Option<i64>,
++    ) -> SignedPayload<CertificateReturn> {
++        let r = CertificateReturn {
++            member: Address::from_public_key(member.public_key()),
++            cert_id: cert,
++            returned_at: 1_500,
++            spent_centi,
++        };
++        SignedPayload::sign(r, signer)
++    }
++
++    /// An outbox entry naming `author` at `position`, signed by `signer`,
++    /// carrying exactly the given inner signer, signature and bytes.
++    fn entry_as(
++        signer: &Keypair,
++        author: &Keypair,
++        position: u64,
++        inner: (PublicKey, Signature, Vec<u8>),
++        authored_at: i64,
++    ) -> EvidenceItem {
++        let e = OutboxEntry {
++            author: Address::from_public_key(author.public_key()),
++            position,
++            prev_hash: Hash::from_bytes([0u8; 32]),
++            record_signer: inner.0,
++            record_sig: inner.1,
++            record_bytes: inner.2,
++            authored_at,
++        };
++        EvidenceItem::from_signed(&SignedPayload::sign(e, signer))
++    }
++
++    fn inner<T: Clone + Into<dcbor::CBOR>>(
++        s: &SignedPayload<T>,
++    ) -> (PublicKey, Signature, Vec<u8>) {
++        (s.signer, s.signature, to_canonical_bytes(s.payload.clone()))
++    }
++
++    fn item<T: Clone + Into<dcbor::CBOR>>(s: &SignedPayload<T>) -> EvidenceItem {
++        EvidenceItem::from_signed(s)
++    }
++
++    /// Whether the opener opened a station-signed record against `member`, and
++    /// whether a replica holding a 500 cap would count it.
++    fn judged(
++        member: &Keypair,
++        basis: EquivocationBasis,
++        cert: Option<CertId>,
++        evidence: Vec<EvidenceItem>,
++    ) -> (bool, bool) {
++        let station = Keypair::generate();
++        let record = EquivocationRecord::new(
++            Address::from_public_key(member.public_key()),
++            basis,
++            cert,
++            evidence,
++            3_000,
++        );
++        let proven = record.verify_evidence(Some(500));
++        let s = served(SignedPayload::sign(record, &station));
++        let opened = open_equivocation_parts(s, station.public_key().to_bytes().to_vec());
++        (opened.is_ok(), proven)
++    }
++
++    #[test]
++    fn probe_b_forged_records_are_refused_exactly_where_a_replica_refuses_them() {
++        use EquivocationBasis::{CertOverspend, CertReturn, OutboxFork};
++        let (alice, carol) = (Keypair::generate(), Keypair::generate());
++        let bob = Address::from_public_key(Keypair::generate().public_key());
++        let (x, y) = (CertId(Hash::of(b"cert-x")), CertId(Hash::of(b"cert-y")));
++        let a_spend = |amount, nonce| item(&spend_as(&alice, &alice, &bob, amount, nonce, Some(x)));
++        let a_entry = |position, amount, authored_at| {
++            entry_as(
++                &alice,
++                &alice,
++                position,
++                inner(&spend_as(&alice, &alice, &bob, amount, 1, None)),
++                authored_at,
++            )
++        };
++        let mut tampered = inner(&spend_as(&alice, &alice, &bob, 10, 1, None));
++        let last = tampered.2.len() - 1;
++        tampered.2[last] ^= 1;
++        let garbage = {
++            let bytes = vec![0xffu8; 40];
++            (carol.public_key(), carol.sign(&bytes), bytes)
++        };
++
++        // (label, basis, cert, evidence, a replica counts it)
++        let rows: Vec<(
++            &str,
++            EquivocationBasis,
++            Option<CertId>,
++            Vec<EvidenceItem>,
++            bool,
++        )> = vec![
++            // --- cert overspend ---
++            (
++                "overspend: control, 300 + 201",
++                CertOverspend,
++                Some(x),
++                vec![a_spend(300, 1), a_spend(201, 2)],
++                true,
++            ),
++            (
++                "overspend: same amount, different nonce",
++                CertOverspend,
++                Some(x),
++                vec![a_spend(300, 1), a_spend(300, 2)],
++                true,
++            ),
++            (
++                "overspend: amounts that saturate",
++                CertOverspend,
++                Some(x),
++                vec![a_spend(i64::MAX, 1), a_spend(i64::MAX, 2)],
++                true,
++            ),
++            (
++                "overspend: subject signs spends naming another sender",
++                CertOverspend,
++                Some(x),
++                vec![
++                    item(&spend_as(&alice, &carol, &bob, 300, 1, Some(x))),
++                    item(&spend_as(&alice, &carol, &bob, 300, 2, Some(x))),
++                ],
++                false,
++            ),
++            (
++                "overspend: one spend is another member's own",
++                CertOverspend,
++                Some(x),
++                vec![
++                    a_spend(300, 1),
++                    item(&spend_as(&carol, &carol, &bob, 300, 2, Some(x))),
++                ],
++                false,
++            ),
++            (
++                "overspend: a zero spend",
++                CertOverspend,
++                Some(x),
++                vec![a_spend(0, 1), a_spend(600, 2)],
++                false,
++            ),
++            (
++                "overspend: a negative spend",
++                CertOverspend,
++                Some(x),
++                vec![a_spend(-100, 1), a_spend(700, 2)],
++                false,
++            ),
++            (
++                "overspend: no certificate named",
++                CertOverspend,
++                None,
++                vec![a_spend(300, 1), a_spend(300, 2)],
++                false,
++            ),
++            (
++                "overspend: one spend alone over the cap",
++                CertOverspend,
++                Some(x),
++                vec![a_spend(600, 1)],
++                false,
++            ),
++            (
++                "overspend: one spend on another certificate",
++                CertOverspend,
++                Some(x),
++                vec![
++                    a_spend(300, 1),
++                    item(&spend_as(&alice, &alice, &bob, 300, 2, Some(y))),
++                ],
++                false,
++            ),
++            (
++                "overspend: one spend with no certificate",
++                CertOverspend,
++                Some(x),
++                vec![
++                    a_spend(300, 1),
++                    item(&spend_as(&alice, &alice, &bob, 300, 2, None)),
++                ],
++                false,
++            ),
++            (
++                "overspend: a return mixed in",
++                CertOverspend,
++                Some(x),
++                vec![
++                    a_spend(300, 1),
++                    a_spend(300, 2),
++                    item(&return_as(&alice, &alice, x, Some(0))),
++                ],
++                false,
++            ),
++            (
++                "overspend: spends wrapped in outbox entries",
++                CertOverspend,
++                Some(x),
++                vec![
++                    entry_as(
++                        &alice,
++                        &alice,
++                        1,
++                        inner(&spend_as(&alice, &alice, &bob, 300, 1, Some(x))),
++                        1_000,
++                    ),
++                    entry_as(
++                        &alice,
++                        &alice,
++                        2,
++                        inner(&spend_as(&alice, &alice, &bob, 300, 2, Some(x))),
++                        1_000,
++                    ),
++                ],
++                false,
++            ),
++            (
++                "overspend: eighteen spends",
++                CertOverspend,
++                Some(x),
++                (0..18).map(|n| a_spend(100, n)).collect(),
++                false,
++            ),
++            // --- cert return ---
++            (
++                "return: control, declared 100, spent 200",
++                CertReturn,
++                Some(x),
++                vec![
++                    a_spend(200, 1),
++                    item(&return_as(&alice, &alice, x, Some(100))),
++                ],
++                true,
++            ),
++            (
++                "return: right certificate, another member's return",
++                CertReturn,
++                Some(x),
++                vec![
++                    a_spend(200, 1),
++                    item(&return_as(&carol, &carol, x, Some(0))),
++                ],
++                false,
++            ),
++            (
++                "return: subject signs a return naming another member",
++                CertReturn,
++                Some(x),
++                vec![
++                    a_spend(200, 1),
++                    item(&return_as(&alice, &carol, x, Some(0))),
++                ],
++                false,
++            ),
++            (
++                "return: another member signs a return naming the subject",
++                CertReturn,
++                Some(x),
++                vec![
++                    a_spend(200, 1),
++                    item(&return_as(&carol, &alice, x, Some(0))),
++                ],
++                false,
++            ),
++            (
++                "return: two returns",
++                CertReturn,
++                Some(x),
++                vec![
++                    a_spend(200, 1),
++                    item(&return_as(&alice, &alice, x, Some(0))),
++                    item(&return_as(&alice, &alice, x, Some(50))),
++                ],
++                false,
++            ),
++            (
++                "return: declares the whole cap",
++                CertReturn,
++                Some(x),
++                vec![a_spend(200, 1), item(&return_as(&alice, &alice, x, None))],
++                false,
++            ),
++            (
++                "return: spends on another certificate",
++                CertReturn,
++                Some(x),
++                vec![
++                    item(&spend_as(&alice, &alice, &bob, 200, 1, Some(y))),
++                    item(&return_as(&alice, &alice, x, Some(0))),
++                ],
++                false,
++            ),
++            (
++                "return: a return and no spend",
++                CertReturn,
++                Some(x),
++                vec![item(&return_as(&alice, &alice, x, Some(0)))],
++                false,
++            ),
++            (
++                "return: the spend is another member's",
++                CertReturn,
++                Some(x),
++                vec![
++                    item(&spend_as(&carol, &carol, &bob, 200, 1, Some(x))),
++                    item(&return_as(&alice, &alice, x, Some(0))),
++                ],
++                false,
++            ),
++            (
++                "return: no certificate named",
++                CertReturn,
++                None,
++                vec![
++                    a_spend(200, 1),
++                    item(&return_as(&alice, &alice, x, Some(0))),
++                ],
++                false,
++            ),
++            (
++                "return: the return wrapped in an outbox entry",
++                CertReturn,
++                Some(x),
++                vec![
++                    a_spend(200, 1),
++                    entry_as(
++                        &alice,
++                        &alice,
++                        3,
++                        inner(&return_as(&alice, &alice, x, Some(0))),
++                        1_000,
++                    ),
++                ],
++                false,
++            ),
++            (
++                "return: a negative declaration (the subject signed it)",
++                CertReturn,
++                Some(x),
++                vec![a_spend(1, 1), item(&return_as(&alice, &alice, x, Some(-1)))],
++                true,
++            ),
++            // --- outbox fork ---
++            (
++                "fork: control, two entries at 4",
++                OutboxFork,
++                None,
++                vec![a_entry(4, 10, 1_000), a_entry(4, 20, 1_000)],
++                true,
++            ),
++            (
++                "fork: entries at different positions",
++                OutboxFork,
++                None,
++                vec![a_entry(4, 10, 1_000), a_entry(5, 20, 1_000)],
++                false,
++            ),
++            (
++                "fork: the second entry is another member's chain",
++                OutboxFork,
++                None,
++                vec![
++                    a_entry(4, 10, 1_000),
++                    entry_as(
++                        &carol,
++                        &carol,
++                        4,
++                        inner(&spend_as(&carol, &carol, &bob, 20, 1, None)),
++                        1_000,
++                    ),
++                ],
++                false,
++            ),
++            (
++                "fork: another member signs an entry naming the subject",
++                OutboxFork,
++                None,
++                vec![
++                    a_entry(4, 10, 1_000),
++                    entry_as(
++                        &carol,
++                        &alice,
++                        4,
++                        inner(&spend_as(&alice, &alice, &bob, 20, 1, None)),
++                        1_000,
++                    ),
++                ],
++                false,
++            ),
++            (
++                "fork: the subject signs an entry naming another author",
++                OutboxFork,
++                None,
++                vec![
++                    a_entry(4, 10, 1_000),
++                    entry_as(
++                        &alice,
++                        &carol,
++                        4,
++                        inner(&spend_as(&alice, &alice, &bob, 20, 1, None)),
++                        1_000,
++                    ),
++                ],
++                false,
++            ),
++            (
++                "fork: a certificate named",
++                OutboxFork,
++                Some(x),
++                vec![a_entry(4, 10, 1_000), a_entry(4, 20, 1_000)],
++                false,
++            ),
++            (
++                "fork: three entries",
++                OutboxFork,
++                None,
++                vec![
++                    a_entry(4, 10, 1_000),
++                    a_entry(4, 20, 1_000),
++                    a_entry(4, 30, 1_000),
++                ],
++                false,
++            ),
++            (
++                "fork: one carried record tampered after its author signed",
++                OutboxFork,
++                None,
++                vec![
++                    entry_as(&alice, &alice, 4, tampered, 1_000),
++                    a_entry(4, 20, 1_000),
++                ],
++                false,
++            ),
++            (
++                "fork: carries a spend another member signed in the subject's name",
++                OutboxFork,
++                None,
++                vec![
++                    entry_as(
++                        &alice,
++                        &alice,
++                        4,
++                        inner(&spend_as(&carol, &alice, &bob, 10, 1, None)),
++                        1_000,
++                    ),
++                    a_entry(4, 20, 1_000),
++                ],
++                true,
++            ),
++            (
++                "fork: carries bytes that are no record",
++                OutboxFork,
++                None,
++                vec![
++                    entry_as(&alice, &alice, 4, garbage, 1_000),
++                    a_entry(4, 20, 1_000),
++                ],
++                true,
++            ),
++            (
++                "fork: one record wrapped twice with different timestamps",
++                OutboxFork,
++                None,
++                vec![a_entry(4, 10, 1_000), a_entry(4, 10, 1_001)],
++                true,
++            ),
++        ];
++
++        let mut wrong = Vec::new();
++        for (label, basis, cert, evidence, counts) in rows {
++            let (opened, proven) = judged(&alice, basis, cert, evidence);
++            println!("{label}: opened={opened} replica={proven}");
++            if opened != counts || proven != counts {
++                wrong.push(format!(
++                    "{label} (opened={opened}, replica={proven}, expected={counts})"
++                ));
++            }
++        }
++        // A fork recorded against a member who authored neither entry.
++        let (opened, proven) = judged(
++            &carol,
++            OutboxFork,
++            None,
++            vec![a_entry(4, 10, 1_000), a_entry(4, 20, 1_000)],
++        );
++        println!("fork: recorded against another member: opened={opened} replica={proven}");
++        if opened || proven {
++            wrong.push("fork recorded against another member".into());
++        }
++        assert!(wrong.is_empty(), "{wrong:#?}");
++    }
++
++    /// What the phone is shown for a fork entry carrying a spend that names
++    /// the subject as sender but was signed by someone else.
++    #[test]
++    fn probe_b_a_fork_entry_can_carry_a_spend_the_subject_never_signed() {
++        let (alice, carol) = (Keypair::generate(), Keypair::generate());
++        let bob = Address::from_public_key(Keypair::generate().public_key());
++        let evidence = vec![
++            entry_as(
++                &alice,
++                &alice,
++                4,
++                inner(&spend_as(&carol, &alice, &bob, 10, 1, None)),
++                1_000,
++            ),
++            entry_as(
++                &alice,
++                &alice,
++                4,
++                inner(&spend_as(&alice, &alice, &bob, 20, 1, None)),
++                1_000,
++            ),
++        ];
++        let opened = open_record(&alice, EquivocationBasis::OutboxFork, None, evidence);
++        let Ok(VerifiedRecord::EquivocationRecord { evidence, .. }) = opened else {
++            panic!("did not open: {opened:?}");
++        };
++        println!("{:#?}", evidence[0]);
++        let carol = Address::from_public_key(carol.public_key()).to_string();
++        assert_eq!(evidence[0].record_signer.as_deref(), Some(carol.as_str()));
++        assert_eq!(evidence[0].amount_centi, Some(10));
++    }
++
++    /// Hostile carried bytes inside a subject-signed fork: every one must come
++    /// back as a value, never a panic or an abort.
++    #[test]
++    fn probe_b_hostile_carried_bytes_never_panic() {
++        let alice = Keypair::generate();
++        let bob = Address::from_public_key(Keypair::generate().public_key());
++        let honest = inner(&spend_as(&alice, &alice, &bob, 20, 1, None));
++        let deep_arrays = [vec![0x81u8; 60_000], vec![0x00]].concat();
++        let deep_maps: Vec<u8> = std::iter::repeat([0xa1u8, 0x00])
++            .take(30_000)
++            .flatten()
++            .chain([0x00])
++            .collect();
++        let kind_not_text = vec![0xa1, 0x64, b'k', b'i', b'n', b'd', 0x01];
++        let huge_len = vec![0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
++        let truncated = honest.2[..honest.2.len() / 2].to_vec();
++        let mut outcomes = Vec::new();
++        for (label, bytes) in [
++            ("empty", vec![]),
++            ("deep arrays", deep_arrays),
++            ("deep maps", deep_maps),
++            ("kind is not text", kind_not_text),
++            ("array of 2^64-1", huge_len),
++            ("truncated spend", truncated),
++            ("64 KiB of zeros", vec![0u8; 64 * 1024 - 400]),
++        ] {
++            let carried = (alice.public_key(), alice.sign(&bytes), bytes);
++            let evidence = vec![
++                entry_as(&alice, &alice, 4, carried, 1_000),
++                entry_as(&alice, &alice, 4, honest.clone(), 1_000),
++            ];
++            let opened = open_record(&alice, EquivocationBasis::OutboxFork, None, evidence);
++            outcomes.push(format!(
++                "{label}: {}",
++                match &opened {
++                    Ok(VerifiedRecord::EquivocationRecord { evidence, .. }) => format!(
++                        "opened, record_kind={:?} amount={:?}",
++                        evidence[0].record_kind, evidence[0].amount_centi
++                    ),
++                    Ok(_) => "opened as another kind".into(),
++                    Err(e) => format!("refused: {e}"),
++                }
++            ));
++        }
++        println!("{outcomes:#?}");
++        // Hostile bytes as a whole evidence item, under each basis.
++        for basis in [
++            EquivocationBasis::CertOverspend,
++            EquivocationBasis::CertReturn,
++            EquivocationBasis::OutboxFork,
++        ] {
++            let bytes = [vec![0x81u8; 60_000], vec![0x00]].concat();
++            let raw = EvidenceItem {
++                signer: alice.public_key(),
++                signature: alice.sign(&bytes),
++                bytes,
++            };
++            let cert =
++                (basis != EquivocationBasis::OutboxFork).then_some(CertId(Hash::of(b"cert-x")));
++            assert!(open_record(&alice, basis, cert, vec![raw.clone(), raw]).is_err());
++        }
++    }
+ }
+diff --git a/crates/rrn-station/src/core.rs b/crates/rrn-station/src/core.rs
+index fecfa8a..d0d16b6 100644
+--- a/crates/rrn-station/src/core.rs
++++ b/crates/rrn-station/src/core.rs
+@@ -17733,4 +17733,168 @@ mod tests {
+         let listed = call(&mut replica, "list_enrolled", serde_json::json!({}));
+         assert!(listed["members"].as_array().unwrap().is_empty());
+     }
++
++    // ---- second-round review probes ---------------------------------------
++
++    /// The hourly sweep still reads the raw clock. After a step back below a
++    /// re-seat it sees the case as it stood before the re-seat: it must write
++    /// nothing, and must rule once the clock is past the tail again.
++    #[test]
++    fn probe_b_the_sweep_after_a_clock_step_back_writes_nothing_then_rules() {
++        let mut core = test_core();
++        let (station, f2, f3) = (
++            core.station_keypair(),
++            Keypair::generate(),
++            Keypair::generate(),
++        );
++        let (_alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
++        let opened_at = core.clock.now();
++        core.clock
++            .advance(DisputeParams::default().window_seconds + 1);
++        let env = envelope(
++            &f2,
++            "submit_equivocation_reseat",
++            serde_json::json!({ "signed_reseat": signed_reseat_hex(&f2, &case_id, 1) }),
++        );
++        core.route_channel_method(&env).unwrap();
++        let reseated_at = AppendLog::new(&core.db).tail().unwrap().unwrap().created_at;
++        // Two of the three round-1 jurors overturn.
++        for juror in [&f2, &f3] {
++            let env = envelope(
++                juror,
++                "submit_equivocation_ballot",
++                serde_json::json!({ "signed_ballot": overturn_ballot_hex(juror, &case_id, 1) }),
++            );
++            core.route_channel_method(&env).unwrap();
++        }
++        let tail = |core: &Core| AppendLog::new(&core.db).tail().unwrap().unwrap().seq;
++        let before = tail(&core);
++        let view = |core: &mut Core| {
++            call(
++                core,
++                "equivocation_case",
++                serde_json::json!({ "case_id": case_id }),
++            )
++        };
++        assert_eq!(view(&mut core)["resolution"], "overturned");
++
++        // Inside round 0's window, then after it closed but before the re-seat.
++        for stepped_back in [opened_at + 10, reseated_at - 1] {
++            core.clock.set(stepped_back);
++            assert_eq!(core.do_resolve_disputes(), 0, "at {stepped_back}");
++            assert_eq!(tail(&core), before, "the sweep wrote at {stepped_back}");
++            // The read is judged at the admission instant, not the stepped clock.
++            let v = view(&mut core);
++            assert_eq!(
++                (&v["round"], &v["resolution"]),
++                (&1.into(), &"overturned".into())
++            );
++        }
++        core.clock.set(reseated_at + 5);
++        assert_eq!(core.do_resolve_disputes(), 1);
++        assert_eq!(core.do_resolve_disputes(), 0);
++        assert_eq!(view(&mut core)["resolution"], "overturned");
++    }
++
++    /// After a clock step back the read, the operator re-seat and the channel
++    /// gates all judge one instant: the read says lapsed and names round 1, and
++    /// both doors accept a re-seat into round 1 (one wins, the other is late).
++    #[test]
++    fn probe_b_reads_and_both_reseat_doors_agree_after_a_clock_step_back() {
++        let mut core = test_core();
++        let (station, f2, f3) = (
++            core.station_keypair(),
++            Keypair::generate(),
++            Keypair::generate(),
++        );
++        let (_alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
++        let opened_at = core.clock.now();
++        core.clock
++            .advance(DisputeParams::default().window_seconds + 1);
++        // Any entry at the late instant moves the tail there.
++        enroll(&core, &Keypair::generate());
++        core.clock.set(opened_at + 10);
++
++        let v = call(
++            &mut core,
++            "equivocation_case",
++            serde_json::json!({ "case_id": case_id }),
++        );
++        assert_eq!(
++            (&v["round"], &v["resolution"], &v["next_reseat_round"]),
++            (&0.into(), &"lapsed".into(), &1.into())
++        );
++        let listed = core
++            .route_channel_method(&envelope(&f3, "equivocation_cases", serde_json::json!({})))
++            .unwrap();
++        assert_eq!(listed["cases"][0]["resolution"], "lapsed");
++        // A ballot in round 0 is late at the admission instant, whatever the clock says.
++        let late = envelope(
++            &f2,
++            "submit_equivocation_ballot",
++            serde_json::json!({ "signed_ballot": overturn_ballot_hex(&f2, &case_id, 0) }),
++        );
++        let (_, msg) = core.route_channel_method(&late).unwrap_err();
++        assert_eq!(msg, rrn_dispute::Error::NotSeated.to_string());
++
++        let reseated = call(
++            &mut core,
++            "equivocation_reseat",
++            serde_json::json!({ "case_id": case_id }),
++        );
++        assert_eq!(reseated["round"], 1);
++        let v = call(
++            &mut core,
++            "equivocation_case",
++            serde_json::json!({ "case_id": case_id }),
++        );
++        assert_eq!(
++            (&v["round"], &v["resolution"]),
++            (&1.into(), &"pending".into())
++        );
++        let again = envelope(
++            &f2,
++            "submit_equivocation_reseat",
++            serde_json::json!({ "signed_reseat": signed_reseat_hex(&f2, &case_id, 1) }),
++        );
++        let (_, msg) = core.route_channel_method(&again).unwrap_err();
++        assert_eq!(msg, rrn_dispute::Error::NotReseatable.to_string());
++    }
++
++    /// What the operator CLI alone can do today: the station wallet's one
++    /// ballot. A ruling needs a majority of the panel, so the case stays
++    /// pending and then lapses.
++    #[test]
++    fn probe_b_the_operator_ballot_alone_never_rules_a_case() {
++        let mut core = test_core();
++        let (station, f2, f3) = (
++            core.station_keypair(),
++            Keypair::generate(),
++            Keypair::generate(),
++        );
++        let (_alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
++        call(
++            &mut core,
++            "equivocation_rule",
++            serde_json::json!({ "case_id": case_id, "decision": "overturn" }),
++        );
++        assert_eq!(core.do_resolve_disputes(), 0);
++        let view = |core: &mut Core| {
++            call(
++                core,
++                "equivocation_case",
++                serde_json::json!({ "case_id": case_id }),
++            )
++        };
++        let v = view(&mut core);
++        println!(
++            "after the operator's ballot: {} panel={}",
++            v["resolution"], v["panel"]
++        );
++        assert_eq!(v["resolution"], "pending");
++        core.clock
++            .advance(DisputeParams::default().window_seconds + 1);
++        assert_eq!(core.do_resolve_disputes(), 0);
++        assert_eq!(view(&mut core)["resolution"], "lapsed");
++    }
+ }
