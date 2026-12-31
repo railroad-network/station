@@ -639,6 +639,46 @@ fn station_runs_on_the_encrypted_volume_and_leaves_no_plaintext_at_rest() {
 
 #[test]
 #[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn a_running_encrypted_station_holds_its_boot_and_state_dirs() {
+    use crate::data_dir_lock::{assert_refused, station, PASSPHRASE};
+    require_dmcrypt();
+    let vmk = Vmk::generate();
+    let vol = TestVolume::provision(&vmk);
+    rrn_identity::wallet::WalletContents::create_new()
+        .save_to_file(&vol.state_dir.join("wallet.rrnwallet"), PASSPHRASE)
+        .unwrap();
+    seed_log(&vol.state_dir, 1);
+    let cfg = format!(
+        "[network]\nlisten = \"127.0.0.1:0\"\n[mobile]\nlisten = \"127.0.0.1:0\"\nadvertise = false\n\
+         [storage]\nat_rest = \"encrypted\"\n[storage.encrypted]\nstate_dir = \"{}\"\ncontainer_path = \"{}\"\n",
+        vol.state_dir.display(),
+        vol.container.display()
+    );
+    std::fs::write(vol.boot_dir.join("config.toml"), cfg).unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let running = rrn_station::Station::open(rrn_station::StationParams {
+            data_dir: vol.boot_dir.clone(),
+            passphrase: PASSPHRASE.into(),
+            clock: rrn_station::Clock::system(),
+        })
+        .await
+        .expect("station opens on the mounted encrypted volume");
+
+        assert_refused(station(&vol.boot_dir, &["run"]), &vol.boot_dir);
+        assert_refused(
+            station(&vol.boot_dir, &["restore", "no-archive", "--force"]),
+            &vol.boot_dir,
+        );
+        assert_refused(station(&vol.state_dir, &["run"]), &vol.state_dir);
+        assert!(!vol.state_dir.join("config.toml").exists());
+        running.shutdown().await;
+    });
+}
+
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
 fn strict_guard_matches_only_this_containers_mapping() {
     require_dmcrypt();
     // A live dm-crypt mount is present at the state dir. The loose guard accepts it,

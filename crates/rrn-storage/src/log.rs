@@ -26,7 +26,7 @@ use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{PublicKey, Signature};
 use rrn_crypto::serialize::to_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::db::Database;
 use crate::{Error, Result};
@@ -135,54 +135,24 @@ impl<'a> AppendLog<'a> {
         signed: SignedPayload<T>,
         now: i64,
     ) -> Result<LogEntry> {
-        signed.verify().map_err(|_| Error::InvalidSignature)?;
-
-        let bytes = to_canonical_bytes(signed.payload.clone());
-        let content_hash = Hash::of(&bytes);
-        let (prev_hash, created_at) = match self.tail()? {
-            Some(prev) => (prev.content_hash, now.max(prev.created_at)),
-            None => (zero_hash(), now),
-        };
-        let payload = StoredPayload {
-            bytes,
-            signer: signed.signer,
-            signature: signed.signature,
-        };
-
-        let conn = self.db.conn();
-        let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO log_entries (prev_hash, content_hash, payload, created_at) \
-             VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![
-                prev_hash.to_bytes().as_slice(),
-                content_hash.to_bytes().as_slice(),
-                payload.encode(),
-                created_at,
-            ],
-        )?;
-        let seq = tx.last_insert_rowid() as u64;
-        tx.commit()?;
-
-        tracing::trace!(seq, %content_hash, "appended log entry");
-        Ok(LogEntry {
-            seq,
-            prev_hash,
-            content_hash,
-            payload,
-            created_at,
-        })
+        let mut batch = self.begin_batch()?;
+        let entry = batch.append(signed, now)?;
+        batch.commit()?;
+        Ok(entry)
     }
 
     /// Begins a [`LogBatch`]: a single SQLite transaction into which several
     /// payloads can be appended and then committed atomically (ADR-0027).
     ///
+    /// The transaction takes SQLite's write lock before the tail is read, so no
+    /// other connection can append between the read and the insert.
+    ///
     /// `append` commits one transaction per call; some records must land
     /// **together or not at all** — the crossing declaration/co-sign record and
     /// its station marker, or a declaration and its admission anchor — so that a
     /// crash can never leave a markerless crossing that a later append would
-    /// revive. `rusqlite` will not nest `unchecked_transaction`, so this opens
-    /// one and hands back a guard the caller appends into.
+    /// revive. SQLite does not nest transactions, so this opens one and hands
+    /// back a guard the caller appends into.
     ///
     /// While the batch is open, reads on the **same** [`Database`] connection
     /// observe the not-yet-committed entries (SQLite always shows a connection
@@ -197,11 +167,11 @@ impl<'a> AppendLog<'a> {
     /// entry, and `created_at = now.max(prev.created_at)` clamped against the
     /// running tail (§6).
     pub fn begin_batch(&self) -> Result<LogBatch<'a>> {
+        let tx = Transaction::new_unchecked(self.db.conn(), TransactionBehavior::Immediate)?;
         let (prev_hash, prev_created_at) = match self.tail()? {
             Some(prev) => (prev.content_hash, Some(prev.created_at)),
             None => (zero_hash(), None),
         };
-        let tx = self.db.conn().unchecked_transaction()?;
         Ok(LogBatch {
             tx,
             prev_hash,
@@ -235,38 +205,13 @@ impl<'a> AppendLog<'a> {
     pub fn append_raw(&mut self, payload: StoredPayload, now: i64) -> Result<Option<LogEntry>> {
         payload.verify().map_err(|_| Error::InvalidSignature)?;
 
-        let content_hash = Hash::of(&payload.bytes);
-        if self.contains(&content_hash)? {
+        let mut batch = self.begin_batch()?;
+        if self.contains(&Hash::of(&payload.bytes))? {
             return Ok(None);
         }
-        let (prev_hash, created_at) = match self.tail()? {
-            Some(prev) => (prev.content_hash, now.max(prev.created_at)),
-            None => (zero_hash(), now),
-        };
-
-        let conn = self.db.conn();
-        let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO log_entries (prev_hash, content_hash, payload, created_at) \
-             VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![
-                prev_hash.to_bytes().as_slice(),
-                content_hash.to_bytes().as_slice(),
-                payload.encode(),
-                created_at,
-            ],
-        )?;
-        let seq = tx.last_insert_rowid() as u64;
-        tx.commit()?;
-
-        tracing::trace!(seq, %content_hash, "appended replicated log entry");
-        Ok(Some(LogEntry {
-            seq,
-            prev_hash,
-            content_hash,
-            payload,
-            created_at,
-        }))
+        let entry = batch.insert(payload.bytes, payload.signer, payload.signature, now)?;
+        batch.commit()?;
+        Ok(Some(entry))
     }
 
     /// Whether an entry with this `content_hash` is already in the log. Used by
@@ -612,7 +557,7 @@ impl LogBatch<'_> {
         let seq = self.tx.last_insert_rowid() as u64;
         self.prev_hash = content_hash;
         self.prev_created_at = Some(created_at);
-        tracing::trace!(seq, %content_hash, "appended log entry (batch)");
+        tracing::trace!(seq, %content_hash, "appended log entry");
         Ok(LogEntry {
             seq,
             prev_hash,
@@ -776,6 +721,78 @@ mod tests {
         assert_eq!(log.verify_chain().unwrap(), 0);
         assert!(log.tail().unwrap().is_none());
         assert!(log.get(1).unwrap().is_none());
+    }
+
+    /// Two connections to one database file, as two processes would hold.
+    #[test]
+    fn a_second_writer_waits_for_a_batch_and_chains_onto_it() {
+        let dir = std::env::temp_dir().join(format!("rrn-log-writers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log.db");
+        let db = Database::open(&path).unwrap();
+        crate::migrations::run(&db).unwrap();
+        let other = Database::open(&path).unwrap();
+        let kp = Keypair::generate();
+
+        let mut batch = AppendLog::new(&db).begin_batch().unwrap();
+        let (appended, on_append) = std::sync::mpsc::channel();
+        let second = std::thread::spawn({
+            let kp = Keypair::from_secret(kp.secret_key().clone());
+            move || {
+                append_note(&mut AppendLog::new(&other), &kp, 2);
+                appended.send(()).unwrap();
+            }
+        });
+        assert!(
+            on_append
+                .recv_timeout(std::time::Duration::from_millis(500))
+                .is_err(),
+            "a second writer appended while a batch held the log"
+        );
+        batch
+            .append(SignedPayload::sign(Note(1), &kp), NOW)
+            .unwrap();
+        batch.commit().unwrap();
+        second.join().unwrap();
+
+        assert_eq!(AppendLog::new(&db).verify_chain().unwrap(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn concurrent_writers_keep_one_chain() {
+        let dir = std::env::temp_dir().join(format!("rrn-log-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log.db");
+        let db = Database::open(&path).unwrap();
+        crate::migrations::run(&db).unwrap();
+
+        std::thread::scope(|scope| {
+            for writer in 0..2u64 {
+                let path = &path;
+                scope.spawn(move || {
+                    let db = Database::open(path).unwrap();
+                    let mut log = AppendLog::new(&db);
+                    let kp = Keypair::generate();
+                    for n in 0..50 {
+                        let note = SignedPayload::sign(Note(writer * 1000 + n), &kp);
+                        if writer == 0 {
+                            log.append(note, NOW).unwrap();
+                        } else {
+                            let payload = StoredPayload {
+                                bytes: to_canonical_bytes(note.payload.clone()),
+                                signer: note.signer,
+                                signature: note.signature,
+                            };
+                            log.append_raw(payload, NOW).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(AppendLog::new(&db).verify_chain().unwrap(), 100);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

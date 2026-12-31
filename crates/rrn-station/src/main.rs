@@ -21,7 +21,7 @@ use clap::{Parser, Subcommand};
 
 use rrn_station::config::StationConfig;
 use rrn_station::rpc_client::UnixClient;
-use rrn_station::station::{Station, StationParams, CONFIG_FILE, SOCKET_FILE};
+use rrn_station::station::{DataDirLock, Station, StationParams, CONFIG_FILE, SOCKET_FILE};
 use rrn_station::Clock;
 use serde_json::json;
 
@@ -597,15 +597,15 @@ fn ops_target(data_dir: &std::path::Path) -> Result<OpsTarget> {
     })
 }
 
-fn refuse_under_live_daemon(data_dir: &std::path::Path) -> Result<()> {
-    if rrn_station::station::daemon_socket_live(data_dir) {
-        anyhow::bail!(
-            "a station daemon appears to be running (its socket {} accepts connections) — \
-             stop it before restoring",
-            data_dir.join(SOCKET_FILE).display()
-        );
+fn lock_ops_target(data_dir: &std::path::Path) -> Result<(OpsTarget, Vec<DataDirLock>)> {
+    rrn_station::fsutil::create_private_dir_all(data_dir)
+        .with_context(|| format!("create data dir {}", data_dir.display()))?;
+    let mut locks = vec![DataDirLock::acquire(data_dir)?];
+    let target = ops_target(data_dir)?;
+    if target.encrypted {
+        locks.push(DataDirLock::acquire(&target.dir)?);
     }
-    Ok(())
+    Ok((target, locks))
 }
 
 fn print_restore_summary(summary: &rrn_station::backup::RestoreSummary) {
@@ -770,9 +770,8 @@ fn cmd_backup(data_dir: &std::path::Path, out: Option<PathBuf>) -> Result<()> {
 
 /// `station restore <archive> [--force]` — restore a station into the data dir.
 fn cmd_restore(data_dir: &std::path::Path, archive: &std::path::Path, force: bool) -> Result<()> {
-    refuse_under_live_daemon(data_dir)?;
+    let (target, _locks) = lock_ops_target(data_dir)?;
     let passphrase = read_run_passphrase(data_dir)?;
-    let target = ops_target(data_dir)?;
     let options = rrn_station::backup::RestoreOptions {
         force,
         adopt_config: !target.encrypted,
@@ -844,8 +843,7 @@ fn cmd_recovery_restore(
 ) -> Result<()> {
     use std::io::BufRead;
 
-    refuse_under_live_daemon(data_dir)?;
-    let dir = ops_dir(data_dir)?;
+    let (OpsTarget { dir, .. }, _locks) = lock_ops_target(data_dir)?;
     let (mut session, request_qr) = rrn_station::recovery::begin_restore(&dir, from_backup)?;
     eprintln!("Recovering station {}", session.target());
     eprintln!("\nHave each holder scan this request in their wallet's \"help recover\" flow:\n");
