@@ -3652,10 +3652,13 @@ fn blocked_message(blocker: &Refused, ordinary_would_do: bool, now: i64) -> Stri
         format!("can still be admitted until {until}")
     };
     let remedy = if ordinary_would_do {
-        "Pay without --cert to replace it, or run `rrn wallet sync`."
+        "Pay without --cert to replace it, or run `rrn wallet sync`.".to_string()
     } else {
-        "Run `rrn wallet sync`. If this stays, a payment to someone else that the station \
-         admits takes a refused number and frees it, or wait until it expires."
+        format!(
+            "Run `rrn wallet sync`. If this stays, it lifts when the station admits another \
+             payment of yours at number {}, or after the refused one expires.",
+            blocker.signed.number
+        )
     };
     format!(
         "not signed: your payment of {} to {} (number {}, refused {}) {until}, so this could \
