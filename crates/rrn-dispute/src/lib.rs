@@ -40,11 +40,11 @@
 //! time** of the record it concerns — the log entry's `created_at`, stamped by the
 //! station when it appends the record (ADR-0022 §1, §5). A juror's or voter's signed
 //! `cast_at` and a party's signed `opened_at` are testimony: kept on the record and
-//! never fed into window arithmetic. A `cast_at` is refused only when dated into the
-//! future beyond the clock-skew tolerance (ADR-0022 §3); an escalation's `opened_at`
-//! is refused when later than the station's clock. The write gates and replay
-//! read the same value, so a record a gate admits counts identically on replay, and
-//! a late juror cannot date a verdict back inside a seat that has already lapsed.
+//! never fed into window arithmetic. A `cast_at` or `opened_at` is refused only when
+//! dated into the future beyond the clock-skew tolerance (ADR-0022 §3). The write
+//! gates and replay read the same value, so a record a gate admits counts
+//! identically on replay, and a late juror cannot date a verdict back inside a seat
+//! that has already lapsed.
 
 pub mod equivocation;
 pub mod escalation;

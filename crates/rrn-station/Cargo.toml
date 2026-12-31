@@ -54,6 +54,7 @@ rpassword = "7"
 # Canonical CBOR — for decoding log payloads into history/balances and for the
 # secret-key bytes the recovery RPC moves around.
 dcbor = "0.25"
+unicode-normalization = "0.1"
 # mDNS/DNS-SD advertisement so a mobile can find this station on the local
 # network without typing an IP. Pure Rust with no async-runtime
 # dependency of its own — it runs its own thread — so it does not constrain the
@@ -80,6 +81,7 @@ zeroize = { version = "1", features = ["derive"] }
 nix = { version = "0.29", features = ["fs", "signal", "user"] }
 
 [dev-dependencies]
+proptest = "1"
 # Only for the cross-platform vouch fixture generator (tests/it/cross_platform_vouch.rs):
 # it asserts the mobile tagged-JSON path through `canonical_bytes` yields the same
 # bytes as the typed encoder before committing the vector. No dependency cycle —

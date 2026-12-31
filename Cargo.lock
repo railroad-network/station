@@ -2035,6 +2035,7 @@ dependencies = [
  "dcbor",
  "mdns-sd",
  "nix",
+ "proptest",
  "qrcode",
  "rpassword",
  "rrn-crypto",
@@ -2056,6 +2057,7 @@ dependencies = [
  "toml 1.1.2+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
  "uuid",
  "zeroize",
 ]

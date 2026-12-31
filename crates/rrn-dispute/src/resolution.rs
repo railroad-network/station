@@ -150,9 +150,10 @@ pub fn append_verdict(
 /// initiator ([`Error::BadEscalation`]); an initiator who is not a party
 /// ([`Error::NotAParty`]); a transaction that is not disputed
 /// ([`Error::NotDisputed`]); a dispute already escalated
-/// ([`Error::AlreadyEscalated`]); an `opened_at` later than the station's clock
-/// ([`Error::FutureDated`]); an appeal past its appeal window, or any escalation
-/// past the dispute's window ([`Error::WindowClosed`]); or a reason that does not
+/// ([`Error::AlreadyEscalated`]); an `opened_at` dated into the future beyond the
+/// clock-skew tolerance ([`Error::FutureDated`]); an appeal past its appeal
+/// window, or any escalation past the dispute's window
+/// ([`Error::WindowClosed`]); or a reason that does not
 /// match the dispute's state — an appeal without a jury ruling, or a cannot-seat
 /// escalation when the pool can in fact seat a panel ([`Error::NotEscalatable`]).
 pub fn open_escalation(
@@ -177,15 +178,10 @@ pub fn open_escalation(
     if escalation_of(db, &record.proposal_id, info.opened_seq)?.is_some() {
         return Err(Error::AlreadyEscalated);
     }
-    // Applicability is judged at the admission instant — the time the log will stamp
-    // this record with (ADR-0022 §5). The signed `opened_at` is testimony and enters
-    // no window arithmetic; a future-dated one is still rejected as plainly bogus,
-    // but that is input hygiene, not a freshness floor (ADR-0022 drops the floor: an
-    // old `opened_at` may be legitimately carried).
-    if record.opened_at > now {
+    let admitted_at = admission_instant(db, now)?;
+    if record.opened_at > admitted_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
         return Err(Error::FutureDated);
     }
-    let admitted_at = admission_instant(db, now)?;
 
     let jury = jury_view(
         db,
