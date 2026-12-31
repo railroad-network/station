@@ -810,6 +810,15 @@ async fn run(cli: Cli) -> Result<()> {
                     .map(|d| format!(" ({d})"))
                     .unwrap_or_default();
                 out.push_str(&format!("reticulum sidecar: {}{}", sc.state, detail));
+                if c.adapter.state != "disabled" {
+                    let detail = c
+                        .adapter
+                        .reason
+                        .as_deref()
+                        .map(|d| format!(" ({d})"))
+                        .unwrap_or_default();
+                    out.push_str(&format!("\nradio adapter: {}{}", c.adapter.state, detail));
+                }
                 Ok(out)
             })
         }

@@ -183,7 +183,8 @@ points; **replace them with your measured on-air rate after step 5.**
 Alongside the Reticulum tools, the station reports its own view:
 
 - `rrn status` — the daemon's health, including the connectivity block: whether the
-  sidecar is running and whether the station currently believes it has a path out.
+  sidecar is running, whether the station currently believes it has a path out,
+  and whether the radio adapter is running or `restarting` (with the reason).
 - `rrn dtn status` — every tracked outbound push: peer, record count, state
   (`queued` / `delivered` / `abandoned`), attempt count, and the correlated
   delivery receipt's outcome. This is where you watch a record you pushed cross the

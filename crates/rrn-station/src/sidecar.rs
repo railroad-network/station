@@ -61,7 +61,7 @@ pub const RETICULUM_CONFIG_FILE: &str = "config";
 
 /// A child that has stayed up at least this long is treated as healthy, so its
 /// eventual exit restarts at the base backoff rather than a climbed one.
-const HEALTHY_AFTER_SECS: u64 = 30;
+pub(crate) const HEALTHY_AFTER_SECS: u64 = 30;
 /// Default grace between SIGTERM and SIGKILL when stopping the child on shutdown.
 pub const SHUTDOWN_GRACE_SECS: u64 = 10;
 /// The backoff ceiling (ADR-0013 appliance framing; ticket: doubling, cap 300).
@@ -501,7 +501,7 @@ fn matches_pin(found: &str, pin: &str) -> bool {
 
 /// The backoff for the `attempt`-th consecutive failure: `base * 2^(attempt-1)`,
 /// capped at [`BACKOFF_CAP_SECS`].
-fn backoff_for(attempt: u32, base: Duration) -> Duration {
+pub(crate) fn backoff_for(attempt: u32, base: Duration) -> Duration {
     // Cap the shift below u32's 31-bit limit; `checked_mul` catches the rest and
     // the final `min` clamps to the ceiling regardless.
     let shift = attempt.saturating_sub(1).min(31);

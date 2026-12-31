@@ -13,6 +13,10 @@
 #     outbound frame dropped before LXMF took it, so the station refunds its
 #     airtime.
 #
+# Standard output carries those messages and nothing else. Reticulum prints its
+# log lines there, some of them about packets anyone in range can send, so
+# everything printed goes to standard error, the log stream.
+#
 # Wire framing (both directions), matching rrn_station::reticulum::codec:
 #   u32 body_len (BE) · u16 endpoint_len (BE) · endpoint (utf-8 hex) · frame bytes
 #
@@ -29,6 +33,16 @@ import struct
 import sys
 import threading
 import time
+
+
+def claim_stdout_for_frames():
+    frame_fd = os.dup(1)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    return frame_fd
+
+
+FRAME_FD = claim_stdout_for_frames()
 
 import RNS
 import LXMF
@@ -119,7 +133,6 @@ def main():
     source = router.register_delivery_identity(identity, display_name="rrn-station")
     router.announce(source.hash)
 
-    out_fd = sys.stdout.fileno()
     out_lock = threading.Lock()
     path_requests = PathRequestLimiter(time.monotonic)
 
@@ -127,7 +140,7 @@ def main():
         # Echo the parsed hash, never the raw input: bytes.fromhex skips
         # whitespace, and a padded endpoint would overrun the station's cap.
         with out_lock:
-            write_message(out_fd, DROPPED_PREFIX + dest_hash.hex(), frame)
+            write_message(FRAME_FD, DROPPED_PREFIX + dest_hash.hex(), frame)
 
     def on_delivery(message):
         src = message.source_hash.hex() if message.source_hash else ""
@@ -151,7 +164,7 @@ def main():
             sys.stderr.write("dropping oversize inbound frame (%d bytes)\n" % len(message.content))
             return
         with out_lock:
-            write_message(out_fd, src, message.content)
+            write_message(FRAME_FD, src, message.content)
 
     router.register_delivery_callback(on_delivery)
 
