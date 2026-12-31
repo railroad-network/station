@@ -170,6 +170,7 @@ async fn subscribe(
             member,
             last_seen,
             binding,
+            reported,
         }) => {
             let mut tail = core.log_tail_watch();
             let hold = tokio::time::sleep(state.subscribe_hold);
@@ -180,7 +181,7 @@ async fn subscribe(
                         // Timeout: return a sealed empty heartbeat advancing the
                         // cursor. `None` here would only be a seal failure.
                         return match core
-                            .poll_events(member, last_seen, binding, true)
+                            .poll_events(member, last_seen, binding, reported, true)
                             .await
                         {
                             Some(sealed) => Ok(sealed),
@@ -199,7 +200,7 @@ async fn subscribe(
                             ));
                         }
                         if let Some(sealed) = core
-                            .poll_events(member, last_seen, binding, false)
+                            .poll_events(member, last_seen, binding, reported, false)
                             .await
                         {
                             return Ok(sealed);

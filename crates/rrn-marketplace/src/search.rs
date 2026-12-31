@@ -409,9 +409,10 @@ impl SearchIndex {
             &self.index,
             vec![self.title, self.description, self.category],
         );
-        let parsed = parser
-            .parse_query(text)
-            .map_err(|e| Error::Index(format!("bad query {text:?}: {e}")))?;
+        let parsed = parser.parse_query(text).map_err(|e| Error::BadQuery {
+            text: text.to_string(),
+            reason: e.to_string(),
+        })?;
 
         // Ask for every candidate: the filters have already bounded the set, and
         // limit/offset are applied after reputation has had its say, so cutting
@@ -485,7 +486,7 @@ fn reputation_now(db: &Database, provider: &Address) -> f32 {
         Ok(Some(profile)) => profile.composite(),
         Ok(None) => 0.0,
         Err(e) => {
-            tracing::warn!(
+            tracing::error!(
                 provider = %provider,
                 error = %e,
                 "reputation snapshot unreadable; ranking as unscored"
@@ -507,7 +508,7 @@ fn reputation_at(db: &Database, provider: &Address, at_time: i64, station: &Publ
     match rrn_reputation::scoring::ReputationScorer::new(db, station).score_at(provider, at_time) {
         Ok(profile) => profile.composite(),
         Err(e) => {
-            tracing::warn!(
+            tracing::error!(
                 provider = %provider,
                 error = %e,
                 "could not score provider at listing creation"

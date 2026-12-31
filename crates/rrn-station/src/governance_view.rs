@@ -26,6 +26,8 @@ use rrn_governance::proposal::{
 use rrn_governance::tally::{charter_in_force, effective_charter, ProposalOutcome, VoteTally};
 use rrn_storage::db::Database;
 
+use crate::refusal::is_station_fault;
+
 /// The community's constitution as a reader sees it: the effective Charter
 /// (founder root plus any enacted amendment) and its governing thresholds.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -435,15 +437,20 @@ fn summarize(
     // nothing to count against, so show an empty tally rather than failing the row.
     let tally_view = match state.tally(id, now) {
         Ok(t) => tally_view(&t),
-        Err(_) => TallyView {
-            yes: 0,
-            no: 0,
-            abstain: 0,
-            eligible_voters: 0,
-            quorum_met: false,
-            approval_met: false,
-            outcome: None,
-        },
+        Err(e) => {
+            if is_station_fault(&e) {
+                tracing::error!(cause = %e, "could not tally a proposal");
+            }
+            TallyView {
+                yes: 0,
+                no: 0,
+                abstain: 0,
+                eligible_voters: 0,
+                quorum_met: false,
+                approval_met: false,
+                outcome: None,
+            }
+        }
     };
     let enacted = enacted.contains(id);
     let scope = match &proposal.kind {

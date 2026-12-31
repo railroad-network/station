@@ -20,7 +20,8 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::core::CoreHandle;
-use crate::rpc::{self, Request, Response};
+use crate::refusal::Refusal;
+use crate::rpc::{Request, Response};
 use crate::rpc_client::{read_line_bounded, LineError, LOCAL_REQUEST_LINE_LIMIT};
 
 /// Binds a Unix listener at `path`, replacing any stale socket file, and sets
@@ -91,15 +92,14 @@ async fn handle_conn(stream: UnixStream, core: CoreHandle) -> anyhow::Result<()>
             Err(LineError::TooLong { max }) => {
                 let response = Response::err(
                     "",
-                    rpc::INVALID_REQUEST,
-                    format!("request line exceeds {max} bytes"),
+                    Refusal::invalid_request(format!("request line exceeds {max} bytes")),
                 );
                 write_response(&mut write_half, &response).await?;
                 return Ok(()); // cannot resync mid-line: close
             }
             Err(LineError::NotUtf8) => {
                 let response =
-                    Response::err("", rpc::INVALID_REQUEST, "malformed request: not UTF-8");
+                    Response::err("", Refusal::invalid_request("malformed request: not UTF-8"));
                 write_response(&mut write_half, &response).await?;
                 continue;
             }
@@ -126,7 +126,10 @@ async fn handle_conn(stream: UnixStream, core: CoreHandle) -> anyhow::Result<()>
                     },
                 }
             }
-            Err(e) => Response::err("", rpc::INVALID_REQUEST, format!("malformed request: {e}")),
+            Err(e) => Response::err(
+                "",
+                Refusal::invalid_request(format!("malformed request: {e}")),
+            ),
         };
         write_response(&mut write_half, &response).await?;
     }

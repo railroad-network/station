@@ -53,6 +53,7 @@ pub mod mobile_server;
 pub mod paired;
 pub mod pairing;
 pub mod recovery;
+pub mod refusal;
 pub mod reputation_view;
 pub mod reticulum;
 pub mod rpc;
