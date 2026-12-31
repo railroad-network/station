@@ -1553,7 +1553,6 @@ mod tests {
         }
     }
 
-    /// Two connections to one database file, as two processes would hold.
     #[test]
     fn a_second_append_waits_for_the_first_and_sees_its_entry() {
         let dir = std::env::temp_dir().join(format!("rrn-outbox-writers-{}", std::process::id()));

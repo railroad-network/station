@@ -1,5 +1,3 @@
-//! The boot ceremony consoles, driven through the real `station` binary.
-
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::process::Stdio;
 
@@ -16,7 +14,6 @@ use rrn_station::storage::vmk::{self, Vmk};
 
 use crate::data_dir_lock::station;
 
-/// A 2-of-3 armed boot dir: the descriptor, the holders and their shards.
 fn armed_boot_dir() -> (tempfile::TempDir, Vec<Keypair>, Vec<HolderShard>) {
     let dir = tempfile::tempdir().unwrap();
     let holders: Vec<Keypair> = (0..3).map(|_| Keypair::generate()).collect();

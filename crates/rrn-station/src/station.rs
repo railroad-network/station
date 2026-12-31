@@ -140,6 +140,22 @@ fn pre_lock_daemon_live(boot_dir: &Path) -> bool {
     }
 }
 
+fn refuse_plaintext_dir_without_wallet(data_dir: &Path, config: &StationConfig) -> Result<()> {
+    let wallet_path = data_dir.join(WALLET_FILE);
+    if config.storage.at_rest != crate::config::AtRestProfile::Plaintext
+        || wallet_path
+            .try_exists()
+            .with_context(|| format!("look for {}", wallet_path.display()))?
+    {
+        return Ok(());
+    }
+    crate::backup::refuse_interrupted_restore(data_dir)?;
+    anyhow::bail!(
+        "no wallet at {}: run `station init` first",
+        wallet_path.display()
+    )
+}
+
 fn verify_log_at_startup(db: &Database) -> Result<()> {
     let started = std::time::Instant::now();
     let log = AppendLog::new(db);
@@ -240,21 +256,7 @@ impl Station {
         // here so a locked node can read it.
         let config = crate::storage::admin::load_config(&data_dir).context("load config")?;
         refuse_encrypted_artifacts_without_profile(&data_dir, &config)?;
-        // Before anything is written. The encrypted profile keeps its wallet
-        // inside the volume, behind the mount guard below.
-        let wallet_path = data_dir.join(WALLET_FILE);
-        if config.storage.at_rest == crate::config::AtRestProfile::Plaintext
-            && !wallet_path
-                .try_exists()
-                .with_context(|| format!("look for {}", wallet_path.display()))?
-        {
-            // An interrupted restore can leave no wallet, and has its own remedy.
-            crate::backup::refuse_interrupted_restore(&data_dir)?;
-            anyhow::bail!(
-                "no wallet at {}: run `station init` first",
-                wallet_path.display()
-            );
-        }
+        refuse_plaintext_dir_without_wallet(&data_dir, &config)?;
         let data_dir_lock = DataDirLock::acquire(&data_dir)?;
         let config_path = data_dir.join(CONFIG_FILE);
         if !config_path.exists() {

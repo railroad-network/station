@@ -371,8 +371,7 @@ fn confirm_shares_recorded(vmk_address: &str) -> Result<()> {
 }
 
 /// Reads holder `rrnrecover-resp:` response lines from stdin until a blank line.
-/// `held` is how many were already read in this ceremony.
-fn read_response_batch(held: usize) -> Result<Vec<String>> {
+fn read_response_batch(already_collected: usize) -> Result<Vec<String>> {
     use std::io::BufRead;
     let mut responses = Vec::new();
     let stdin = std::io::stdin();
@@ -384,7 +383,10 @@ fn read_response_batch(held: usize) -> Result<Vec<String>> {
         }
         if trimmed.starts_with(rrn_station::recovery::RESPONSE_PREFIX) {
             responses.push(trimmed.to_string());
-            eprintln!("  collected {} response(s)", held + responses.len());
+            eprintln!(
+                "  collected {} response(s)",
+                already_collected + responses.len()
+            );
         } else {
             eprintln!(
                 "  (ignored — not an {} line)",
@@ -395,8 +397,6 @@ fn read_response_batch(held: usize) -> Result<Vec<String>> {
     Ok(responses)
 }
 
-/// Reads responses until they rebuild the volume key. Those that fall short are
-/// kept, so only more holders are asked; an empty line with nothing new gives up.
 fn gather_ceremony_responses(session: &UnlockSession) -> Result<Vec<String>> {
     eprintln!(
         "Paste each holder's response line below as it comes in. Press Enter on an empty line \

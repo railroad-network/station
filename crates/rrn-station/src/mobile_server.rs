@@ -125,9 +125,7 @@ async fn pair_finish(
 }
 
 /// A refused pairing request: a short fixed body, which a client may match but
-/// must not show, since nothing signs it (`docs/spec/pairing.md`), with `410`
-/// for the retired route, `503` when the core is shutting down, and `400`
-/// otherwise.
+/// must not show, since nothing signs it (`docs/spec/pairing.md`).
 fn pair_refusal(e: PairError) -> (StatusCode, String) {
     let status = match e {
         PairError::Retired => StatusCode::GONE,
