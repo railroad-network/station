@@ -2595,8 +2595,8 @@ credit and never delivers.
   results from one prolific provider is one lookup rather than fifty. A cache miss
   ranks the provider as unscored rather than triggering a replay — scoring is O(N)
   in the log and anchoring made it O(V·N), so a search must never be able to
-  provoke one. Structured filters run in SQLite before text relevance is computed,
-  so relevance is only ever calculated for listings that could be returned.
+  provoke one. A hit has to pass both the structured filters, which run in SQLite,
+  and the text match.
 - *Mitigation (shipped — closes the earlier gap):* result size is no longer
   the network caller's choice. `marketplace_view::search` clamps `limit` to
   `MAX_SEARCH_LIMIT` (100) before the query reaches the index, and every caller

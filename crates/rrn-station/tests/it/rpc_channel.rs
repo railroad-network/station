@@ -25,6 +25,7 @@ use rrn_ledger::transaction::{
 };
 use rrn_station::channel_client::{ChannelClient, ChannelClientError, SentRequest};
 use rrn_station::core::hex;
+use rrn_station::rpc::INVALID_PARAMS;
 use rrn_station::rpc_envelope::{
     frame_signed_record, frame_signed_request, request_hash, request_payload_bytes,
     RequestEnvelope, ResponseEnvelope, ENVELOPE_V2,
@@ -45,6 +46,9 @@ const SUBSCRIBE_MOBILE_PORT: u16 = 7534;
 const SUBSCRIBE_PEER_PORT: u16 = 7535;
 const REFUSAL_MOBILE_PORT: u16 = 7536;
 const REFUSAL_PEER_PORT: u16 = 7537;
+/// Ports for the search-text test's own station.
+const SEARCH_MOBILE_PORT: u16 = 7538;
+const SEARCH_PEER_PORT: u16 = 7539;
 
 fn write_config(dir: &Path) {
     write_config_on(dir, MOBILE_PORT, PEER_PORT);
@@ -1168,6 +1172,63 @@ async fn subscribe_replies_carry_the_binding() {
     ));
     // And neither is an answer to anything the voucher asked, even re-sealed.
     assert!(client.verify_reply(&voucher, &ready, &req.sent).is_err());
+
+    station.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_text_means_the_same_over_the_socket_and_the_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    write_config_on(dir.path(), SEARCH_MOBILE_PORT, SEARCH_PEER_PORT);
+    let station = open_station(dir.path()).await;
+    let socket = station.socket_path().to_path_buf();
+    let station_pk = station_key(&station);
+    let mobile = Keypair::generate();
+    pair_mobile_on(SEARCH_MOBILE_PORT, &socket, &station_pk, &mobile).await;
+    let client = ChannelClient::new(format!("127.0.0.1:{SEARCH_MOBILE_PORT}"), station_pk);
+
+    let listed = socket_rpc(
+        &socket,
+        "marketplace_create_listing",
+        serde_json::json!({
+            "surface": "goods",
+            "category": "food",
+            "title": "Farmer's bread",
+            "amount_centi": 100,
+        }),
+    )
+    .await;
+    assert!(listed.get("error").is_none(), "{listed}");
+
+    let typed = serde_json::json!({ "text": "farmer's (bread" });
+    let over_socket = socket_rpc(&socket, "marketplace_search", typed.clone()).await;
+    let over_channel = client
+        .call(&mobile, "marketplace_search", &typed, 1, now_secs())
+        .await
+        .unwrap();
+    assert_eq!(over_socket["result"], over_channel);
+    assert_eq!(over_channel["listings"][0]["title"], "Farmer's bread");
+
+    let too_long = serde_json::json!({ "text": "bread ".repeat(1_000) });
+    let over_socket = socket_rpc(&socket, "marketplace_search", too_long.clone()).await;
+    assert_eq!(
+        over_socket["error"]["code"], INVALID_PARAMS,
+        "{over_socket}"
+    );
+    let over_channel = client
+        .call(&mobile, "marketplace_search", &too_long, 2, now_secs())
+        .await;
+    assert!(
+        matches!(
+            over_channel,
+            Err(ChannelClientError::Method {
+                code: INVALID_PARAMS,
+                ..
+            })
+        ),
+        "{over_channel:?}"
+    );
 
     station.shutdown().await;
 }

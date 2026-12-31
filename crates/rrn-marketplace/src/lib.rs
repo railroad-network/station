@@ -81,6 +81,14 @@ pub enum Error {
     /// The full-text index could not be opened, written, or queried.
     #[error("search index: {0}")]
     Tantivy(#[from] tantivy::TantivyError),
+    /// Search text over [`search::MAX_SEARCH_TEXT_BYTES`] or
+    /// [`search::MAX_SEARCH_TERMS`]. The caller's to shorten.
+    #[error(
+        "search text is too long: at most {} bytes and {} words",
+        search::MAX_SEARCH_TEXT_BYTES,
+        search::MAX_SEARCH_TERMS
+    )]
+    SearchTextTooLong,
     /// The derived index is unusable for a reason of our own making — a corrupt
     /// stored row, an unreadable index directory.
     /// Distinct from [`Tantivy`](Error::Tantivy), which is the library
@@ -90,16 +98,6 @@ pub enum Error {
     /// ([`search::SearchIndex::rebuild`]) is always available (ADR-0010).
     #[error("index: {0}")]
     Index(String),
-    /// A search query the full-text index would not parse. Its own variant
-    /// because the message quotes what was searched for, which a caller may
-    /// need to keep out of a log.
-    #[error("index: bad query {text:?}: {reason}")]
-    BadQuery {
-        /// The query as asked.
-        text: String,
-        /// The parser's complaint, which can repeat parts of the query.
-        reason: String,
-    },
 }
 
 /// Result specialized to this crate's [`Error`].
