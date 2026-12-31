@@ -16,6 +16,7 @@
 
 mod display;
 mod paper;
+mod refused;
 mod wallet;
 mod wallet_guard;
 

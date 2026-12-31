@@ -28,9 +28,11 @@
 //! it on the station's highest-*seen* position (ADR-0028 §7); the nonce cursor
 //! advances when an ordinary proposal or a certificate request is signed and is
 //! reset from the station only when no ordinary proposal is pending. A
-//! certificate-backed spend takes no number from it (ADR-0041).
+//! certificate-backed spend takes no number from it, and a refused payment
+//! returns it to the refused number (ADR-0041).
 //! There is no manual position/hash override — that is the self-fork footgun.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -79,6 +81,7 @@ use rrn_storage::wallet_meta::WalletMeta;
 use zeroize::Zeroizing;
 
 use crate::display;
+use crate::refused::{self, Numbering, Outcome, Refused, Signed, StationWord};
 use crate::wallet_guard::{
     overlaps, planned_canonical, ChainHead, Guard, GuardDir, KeyLock, Recorded,
 };
@@ -104,6 +107,7 @@ const K_STATION_URL: &str = "station_url";
 const K_PAIRED: &str = "paired";
 const K_TRANSPORT_NONCE: &str = "transport_nonce";
 const K_NONCE_CURSOR: &str = "nonce_cursor";
+const K_REFUSED: &str = "refused_payments";
 const K_CHAIN_STATE: &str = "chain_state";
 const K_LAST_SYNC_AT: &str = "last_sync_at";
 const K_INSTANCE_BINDING: &str = "instance_binding";
@@ -1551,7 +1555,14 @@ impl Wallet {
             }
         }
 
-        // 2. Nonce cursor: reconcile with the station's next nonce for us.
+        // 2. Receipts (fetch + apply) unless suppressed. Before the cursor, so
+        // a refusal learned here does not leave it past the station's number.
+        let mut applied = 0usize;
+        if !no_receipts {
+            applied = self.fetch_and_apply_receipts(&client, &keypair).await?;
+        }
+
+        // 3. Nonce cursor: reconcile with the station's next nonce for us.
         let nn = self
             .call(
                 &client,
@@ -1561,16 +1572,40 @@ impl Wallet {
             )
             .await?;
         let station_next = nn.get("nonce").and_then(|v| v.as_u64()).unwrap_or(0);
-        let cursor = self.meta_u64(K_NONCE_CURSOR)?;
-        let has_pending_ordinary = self.pending_ordinary_proposal_count()? > 0;
-        let new_cursor = if has_pending_ordinary {
-            station_next.max(cursor)
-        } else {
-            station_next
-        };
-        self.set_meta(K_NONCE_CURSOR, &new_cursor.to_string())?;
+        let mut numbering = self.numbering()?;
+        numbering.synced(station_next, !self.pending_ordinary_numbers()?.is_empty());
+        self.store_numbering(&numbering)?;
+        let new_cursor = numbering.cursor;
 
-        // 3. Balance.
+        // 4. Refused payments the station can now settle. Asked after the next
+        // number, as `StationWord` requires.
+        if !numbering.refused.is_empty() {
+            let asked_at = now();
+            let v = self
+                .call(
+                    &client,
+                    &keypair,
+                    "transactions",
+                    &json!({ "address": address.to_string() }),
+                )
+                .await?;
+            let rows: Vec<rrn_station::rpc::TransactionRow> =
+                serde_json::from_value(v["transactions"].clone()).context("decode transactions")?;
+            let settled = numbering.resolve(&StationWord {
+                next: station_next,
+                state: &|tx_id| {
+                    rows.iter()
+                        .find(|row| row.id == tx_id)
+                        .map(|row| row.state.clone())
+                },
+                from_writer,
+                asked_at,
+            });
+            self.store_numbering(&numbering)?;
+            report_settled(&settled);
+        }
+
+        // 5. Balance.
         let bal = self
             .call(
                 &client,
@@ -1584,11 +1619,6 @@ impl Wallet {
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
 
-        // 4. Receipts (fetch + apply) unless suppressed.
-        let mut applied = 0usize;
-        if !no_receipts {
-            applied = self.fetch_and_apply_receipts(&client, &keypair).await?;
-        }
         let still_pending_below_anchor: Vec<OutboxRow> = match reanchored_over_other_device_at {
             Some(anchor) => OutboxStore::new(&self.db)
                 .pending(&author, None)?
@@ -1773,8 +1803,9 @@ impl Wallet {
             .filter(|r| r.last_refusal_reason.is_some())
             .count();
         let certs = self.held_cert_ids()?.len();
+        let refused = self.numbering()?.refused;
 
-        let text = format!(
+        let mut text = format!(
             "address: {address}\n\
              pinned station: {pin}\n\
              url: {url}\n\
@@ -1790,6 +1821,10 @@ impl Wallet {
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "(none)".into()),
         );
+        for r in &refused {
+            text.push('\n');
+            text.push_str(&refused_line(r));
+        }
         crate::emit(
             fmt,
             &json!({
@@ -1805,6 +1840,7 @@ impl Wallet {
                 "nonce_cursor": cursor,
                 "certificates_held": certs,
                 "last_sync_at": last_sync,
+                "refused_payments": refused_json(&refused),
             }),
             |_| Ok(text),
         )
@@ -1838,9 +1874,12 @@ impl Wallet {
         };
         // A cert-backed spend takes no number from the cursor (ADR-0041). Its
         // nonce only keeps its id unique within the certificate.
+        let mut numbering = self.numbering()?;
+        let pending_numbers = self.pending_ordinary_numbers()?;
+        let next_number = numbering.next_number(&pending_numbers);
         let nonce = match &cert_state {
             Some(c) => self.cert_history(&c.payload.cert_id)?.len() as u64,
-            None => self.meta_u64(K_NONCE_CURSOR)?,
+            None => next_number,
         };
 
         let expires_at = resolve_expiry(
@@ -1907,6 +1946,22 @@ impl Wallet {
             proposal = proposal.with_certificate(c.payload.cert_id);
         }
 
+        let receiver_text = receiver_addr.to_string();
+        if let Some(blocker) = numbering.blocker(&receiver_text, cert_state.is_some(), nonce) {
+            // Whether an ordinary payment would be signed instead.
+            let ordinary_would_do = cert_state.is_some()
+                && numbering
+                    .blocker(&receiver_text, false, next_number)
+                    .is_none();
+            bail!(blocked_message(blocker, ordinary_would_do, now));
+        }
+        // Signed again within the same second, a refused payment is the same
+        // bytes, which the outbox holds once.
+        let tx_id = hex(&proposal.id.0.to_bytes());
+        if numbering.refused.iter().any(|r| r.signed.tx_id == tx_id) {
+            bail!("not signed: this is the refused payment over again; run the command again");
+        }
+
         let signed = SignedProposal::sign(proposal.clone(), &keypair);
         let prop_env = signed_record_envelope(&signed);
         let history_committed_with_spend = match &cert_state {
@@ -1919,14 +1974,14 @@ impl Wallet {
         self.append_record(&keypair, &signed, now, &history_committed_with_spend)?;
         // Only after a successful append does the cursor advance (ADR-0028 §3.4).
         if cert_state.is_none() {
-            self.set_meta(K_NONCE_CURSOR, &nonce.saturating_add(1).to_string())?;
+            numbering.signed(nonce);
+            self.store_numbering(&numbering)?;
         }
 
         if let (Some(c), Some(path)) = (&cert_state, voucher_out) {
             self.write_spend_voucher(path, &c.payload.cert_id, &prop_env)?;
         }
 
-        let tx_id = hex(&proposal.id.0.to_bytes());
         crate::emit(
             fmt,
             &json!({ "tx_id": tx_id, "state": "pending", "nonce": nonce }),
@@ -2405,7 +2460,9 @@ impl Wallet {
         let keypair = self.unlock()?;
         let cap_centi = crate::parse_amount(cap)?;
         let now = now();
-        let nonce = self.meta_u64(K_NONCE_CURSOR)?;
+        let nonce = self
+            .numbering()?
+            .next_number(&self.pending_ordinary_numbers()?);
         let request = CertificateRequest::new(
             Address::from_public_key(keypair.public_key()),
             cap_centi,
@@ -2425,7 +2482,11 @@ impl Wallet {
             .await?;
         // A cert request is a live round-trip, never an outbox record; only the
         // cursor advances.
-        self.set_meta(K_NONCE_CURSOR, &nonce.saturating_add(1).to_string())?;
+        let mut numbering = self.numbering()?;
+        numbering.signed(nonce);
+        let settled = numbering.request_admitted(nonce);
+        self.store_numbering(&numbering)?;
+        report_settled(&settled);
 
         let cert_hex = result
             .get("certificate_hex")
@@ -2774,7 +2835,13 @@ impl Wallet {
                 "last_refused_at": r.last_refused_at,
             }));
         }
-        crate::emit(fmt, &json!({ "rows": json_rows }), |_| Ok(lines.join("\n")))
+        let refused = self.numbering()?.refused;
+        lines.extend(refused.iter().map(refused_line));
+        crate::emit(
+            fmt,
+            &json!({ "rows": json_rows, "refused_payments": refused_json(&refused) }),
+            |_| Ok(lines.join("\n")),
+        )
     }
 
     async fn cmd_transactions(&self, fmt: Format, color: ColorMode) -> Result<()> {
@@ -2893,6 +2960,7 @@ impl Wallet {
                 Some((r.record_hash, size_refusal(&record)?))
             })
             .collect();
+        self.note_refused(&rows, &oversize_pending, &signed.payload.outcomes)?;
         let kind_of: std::collections::HashMap<[u8; 32], String> = rows
             .into_iter()
             .map(|r| (r.record_hash, r.record_kind))
@@ -3035,16 +3103,71 @@ impl Wallet {
 
     // --- outbox / bundle helpers -----------------------------------------
 
-    fn pending_ordinary_proposal_count(&self) -> Result<usize> {
+    /// The numbers this wallet's pending ordinary proposals hold.
+    fn pending_ordinary_numbers(&self) -> Result<BTreeSet<u64>> {
         let author = self.author()?;
         let store = OutboxStore::new(&self.db);
         Ok(store
             .pending(&author, None)?
-            .into_iter()
-            .filter(|r| {
-                r.record_kind == rrn_ledger::transaction::PROPOSAL_KIND && !is_cert_backed(r)
-            })
-            .count())
+            .iter()
+            .filter_map(ordinary_proposal)
+            .map(|p| p.nonce)
+            .collect())
+    }
+
+    fn numbering(&self) -> Result<Numbering> {
+        Numbering::load(
+            self.meta_u64(K_NONCE_CURSOR)?,
+            self.meta(K_REFUSED)?.as_deref(),
+        )
+        .context("read the stored refused payments")
+    }
+
+    /// The refused payments first: stopped between the two writes, the wallet
+    /// keeps the block.
+    fn store_numbering(&self, numbering: &Numbering) -> Result<()> {
+        self.set_meta(K_REFUSED, &serde_json::to_string(&numbering.refused)?)?;
+        self.set_meta(K_NONCE_CURSOR, &numbering.cursor.to_string())
+    }
+
+    /// Records what a receipt says about this wallet's ordinary payments. Called
+    /// before any row is acknowledged, so a wallet stopped partway still has
+    /// the refusal and reads the receipt again.
+    ///
+    /// A payment over a size limit is never admitted, so it blocks nothing and
+    /// only frees its number.
+    fn note_refused(
+        &self,
+        rows: &[OutboxRow],
+        oversize: &std::collections::HashMap<[u8; 32], String>,
+        outcomes: &[receipt::Outcome],
+    ) -> Result<()> {
+        let (never, pending): (Vec<Signed>, Vec<Signed>) = rows
+            .iter()
+            .filter(|r| r.acked_outcome.is_none())
+            .filter_map(|r| Some(signed_facts(r, &ordinary_proposal(r)?)))
+            .partition(|s| oversize.contains_key(&s.record_hash));
+        let outcomes: Vec<([u8; 32], Disposition)> = outcomes
+            .iter()
+            .map(|o| (o.record_hash.to_bytes(), o.disposition))
+            .collect();
+        let mut numbering = self.numbering()?;
+        let before = numbering.clone();
+        let settled = numbering.receipt(&pending, &outcomes);
+        for payment in never {
+            let refused = outcomes.iter().any(|(hash, disposition)| {
+                *hash == payment.record_hash && matches!(disposition, Disposition::Refused { .. })
+            });
+            if refused {
+                numbering.free(payment.number);
+            }
+        }
+        if numbering == before {
+            return Ok(());
+        }
+        self.store_numbering(&numbering)?;
+        report_settled(&settled);
+        Ok(())
     }
 
     /// Builds a bundle from the pending outbox entries, capped at
@@ -3494,17 +3617,110 @@ fn signed_record_envelope<T: Clone + Into<CBOR>>(signed: &SignedPayload<T>) -> V
     CBOR::from(m).to_cbor_data()
 }
 
-fn is_cert_backed(row: &OutboxRow) -> bool {
-    rrn_crypto::serialize::from_canonical_bytes::<EntryEnvelope>(&row.envelope)
+/// The ordinary proposal an outbox row wraps, if it wraps one. A cert-backed
+/// spend is not one: it takes no number.
+fn ordinary_proposal(row: &OutboxRow) -> Option<TransactionProposal> {
+    let envelope: EntryEnvelope =
+        rrn_crypto::serialize::from_canonical_bytes(&row.envelope).ok()?;
+    let entry = envelope.to_signed().ok()?;
+    rrn_crypto::serialize::from_canonical_bytes::<TransactionProposal>(&entry.payload.record_bytes)
         .ok()
-        .and_then(|envelope| envelope.to_signed().ok())
-        .and_then(|entry| {
-            rrn_crypto::serialize::from_canonical_bytes::<TransactionProposal>(
-                &entry.payload.record_bytes,
-            )
-            .ok()
+        .filter(|proposal| proposal.cert_id.is_none())
+}
+
+fn signed_facts(row: &OutboxRow, proposal: &TransactionProposal) -> Signed {
+    Signed {
+        tx_id: hex(&proposal.id.0.to_bytes()),
+        record_hash: row.record_hash,
+        number: proposal.nonce,
+        receiver: proposal.receiver.to_string(),
+        amount_centi: proposal.amount_centi,
+        expires_at: proposal.expires_at,
+    }
+}
+
+/// Why `pay` signs nothing to a receiver with a refused payment still live.
+fn blocked_message(blocker: &Refused, ordinary_would_do: bool, now: i64) -> String {
+    let until = refused::utc(blocker.admissible_until());
+    let until = if now > blocker.admissible_until() {
+        format!("expired {until} but may have been admitted before that")
+    } else {
+        format!("can still be admitted until {until}")
+    };
+    let remedy = if ordinary_would_do {
+        "Pay without --cert to replace it, or run `rrn wallet sync`."
+    } else {
+        "Run `rrn wallet sync`. If this stays, a payment to someone else that the station \
+         admits takes a refused number and frees it, or wait until it expires."
+    };
+    format!(
+        "not signed: your payment of {} to {} (number {}, refused {}) {until}, so this could \
+         pay them twice. {remedy}",
+        fmt_commons(blocker.signed.amount_centi),
+        blocker.signed.receiver,
+        blocker.signed.number,
+        blocker.reason,
+    )
+}
+
+/// One refused payment, as `status` and `show` list it.
+fn refused_line(r: &Refused) -> String {
+    format!(
+        "refused payment: {} to {} (number {}, {}), can still be admitted until {}",
+        fmt_commons(r.signed.amount_centi),
+        r.signed.receiver,
+        r.signed.number,
+        r.reason,
+        refused::utc(r.admissible_until()),
+    )
+}
+
+fn refused_json(refused: &[Refused]) -> Vec<serde_json::Value> {
+    refused
+        .iter()
+        .map(|r| {
+            json!({
+                "tx_id": r.signed.tx_id,
+                "record_hash": hex(&r.signed.record_hash),
+                "receiver": r.signed.receiver,
+                "amount_centi": r.signed.amount_centi,
+                "number": r.signed.number,
+                "reason": r.reason,
+                "admissible_until": r.admissible_until(),
+            })
         })
-        .is_some_and(|proposal| proposal.cert_id.is_some())
+        .collect()
+}
+
+/// Tells the member how each refused payment ended.
+fn report_settled(settled: &[(Refused, Outcome)]) {
+    for (r, outcome) in settled {
+        let what = format!(
+            "{} to {}",
+            fmt_commons(r.signed.amount_centi),
+            r.signed.receiver
+        );
+        let short = short_hex(&r.signed.record_hash);
+        match outcome {
+            Outcome::Admitted(state) => {
+                let next = match state.as_deref() {
+                    None | Some("pending") => "it needs only their confirmation".to_string(),
+                    Some(state) => format!("it is {}", display::one_line(state)),
+                };
+                eprintln!(
+                    "{short}: the station has your refused payment of {what} after all; {next}. \
+                     Do not pay it again."
+                );
+            }
+            Outcome::Cancelled => eprintln!(
+                "{short}: your refused payment of {what} was admitted and then cancelled; it \
+                 paid nothing."
+            ),
+            Outcome::Dead => {
+                eprintln!("{short}: your refused payment of {what} can no longer be admitted.")
+            }
+        }
+    }
 }
 
 /// Decodes the repo's `{signer, sig, body}` envelope (signer, sig, body bytes).

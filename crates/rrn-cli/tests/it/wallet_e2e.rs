@@ -652,6 +652,8 @@ async fn a_record_over_its_limit_is_named_and_never_signed() {
         1,
         &SignedProposal::sign(oversize, &member_key(&home)),
     );
+    // The wallet that queued it moved its cursor past it.
+    set_wallet_meta(&home, "nonce_cursor", "2");
     let submit_home = home.clone();
     let (ok, stdout, stderr) =
         tokio::task::spawn_blocking(move || run_wallet(&submit_home, Some(PASS), &["submit"]))
@@ -667,6 +669,10 @@ async fn a_record_over_its_limit_is_named_and_never_signed() {
         .find(|l| l.contains("memo is 3000 bytes"))
         .unwrap_or_else(|| panic!("no line names the oversize record: {stderr}"));
     assert!(named.contains(&record_hash[..8]), "{named}");
+    // It can never be admitted, so it blocks nothing and frees its number.
+    let status = wjson(&home, &["status"]).await;
+    assert_eq!(status["refused_payments"], serde_json::json!([]));
+    assert_eq!(status["nonce_cursor"], 1);
     h.shutdown().await;
 }
 
@@ -779,10 +785,8 @@ async fn a_pending_cert_backed_spend_holds_no_number_in_the_wallet() {
     wjson(&home, &["sync"]).await;
     let issued = wjson(&home, &["cert", "request", "5"]).await;
     let cert_id = issued["cert_id"].as_str().unwrap().to_string();
-    // A refused ordinary payment leaves the cursor one ahead of the station.
-    wjson(&home, &["pay", &h.station_addr, "1", "--expires-in=-5"]).await;
-    wjson(&home, &["submit"]).await;
-    assert_eq!(wjson(&home, &["status"]).await["nonce_cursor"], 2);
+    // A cursor ahead of the station's next number, 1.
+    set_wallet_meta(&home, "nonce_cursor", "2");
 
     let spend = ["pay", &h.station_addr, "2.00", "--cert", &cert_id];
     let first = wjson(&home, &spend).await;
@@ -882,6 +886,8 @@ async fn paying_again_without_a_certificate_takes_the_refused_number() {
         let old = last_record(&home).await;
         by_paper(&h, &home).await;
 
+        // A second later, so it is not the same bytes as the refused one.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         let again = wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
         assert_eq!(again["nonce"], 0, "{again}");
         let new = last_record(&home).await;
@@ -996,9 +1002,12 @@ async fn a_backup_carries_the_refused_payment() {
     let backup = r.dir.path().join("backup");
     wjson(&r.home, &["backup", backup.to_str().unwrap()]).await;
     restore_home(&backup, &r.home);
-    assert_eq!(r.refused_on_record().await, 1);
     wjson(&r.home, &["sync"]).await;
-    let stderr = r.pay_the_same_receiver_by_certificate_fails().await;
+    assert_eq!(r.refused_on_record().await, 1);
+    // A payment that would not carry the refused number is still not signed.
+    set_wallet_meta(&r.home, "nonce_cursor", "7");
+    let station = &r.h.station_addr;
+    let stderr = wfail(&r.home, Some(PASS), &["pay", station, "1.00"]).await;
     assert!(stderr.contains("not signed"), "got: {stderr}");
     r.h.shutdown().await;
 }
@@ -1085,8 +1094,10 @@ async fn nonce_refusal_resets_cursor() {
     let synced = wjson(&home, &["sync"]).await;
     assert_eq!(synced["nonce_cursor"], 0, "cursor reset after refusals");
 
-    // A third pay at the reset nonce now admits.
-    wjson(&home, &["pay", &h.station_addr, "1"]).await;
+    // A third pay at the reset nonce now admits. It goes to someone else: two
+    // refused payments to the station hold different numbers, so nothing new to
+    // the station can carry both.
+    wjson(&home, &["pay", &someone_else(), "1"]).await;
     let submitted = wjson(&home, &["submit"]).await;
     assert_eq!(submitted["applied"].as_u64().unwrap(), 1);
     h.shutdown().await;
