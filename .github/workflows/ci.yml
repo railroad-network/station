@@ -51,7 +51,7 @@ jobs:
         # (rrn-crypto, rrn-storage, rrn-identity, rrn-ledger) plus their
         # normal-dependency closure — rrn-ledger pulls in rrn-protocol and
         # rrn-reason. (rrn-mobile-ffi is only a dev-dep of rrn-ledger, so it is
-        # not.) A `git diff` that fails leaves `fuzz` true.
+        # not.)
         run: |
           if git diff --quiet HEAD^1 HEAD -- \
             crates/rrn-crypto crates/rrn-storage crates/rrn-identity \
@@ -174,7 +174,6 @@ jobs:
         with:
           tool: cargo-deny@0.22.3
           fallback: none
-      # `--locked`: judge the committed Cargo.lock, never a re-resolved one.
       - run: cargo deny --locked check
 
   fuzz-smoke:

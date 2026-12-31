@@ -1,6 +1,6 @@
 version: 2
 updates:
-  # Actions only. Each pull request updates actions.lock with the workflows.
+  # Each pull request updates actions.lock with the workflows.
   - package-ecosystem: github-actions
     directory: /
     schedule:
