@@ -21,6 +21,7 @@ use rrn_identity::address::Address;
 use rrn_identity::recovery::ceremony::{self, RecoveryRequest};
 use rrn_identity::recovery::flow::RecoveryPackage;
 use rrn_identity::wallet::WalletContents;
+use rrn_ledger::state::LedgerSnapshot;
 use rrn_ledger::transaction::{SignedProposal, TransactionProposal};
 use rrn_protocol::bundle::{Bundle, EntryEnvelope};
 use rrn_protocol::outbox::OutboxEntry;
@@ -29,6 +30,7 @@ use rrn_station::rpc_client::UnixClient;
 use rrn_station::station::{Station, StationParams};
 use rrn_station::Clock;
 use rrn_storage::db::Database;
+use rrn_storage::log::AppendLog;
 use rrn_storage::outbox::OutboxStore;
 use rrn_storage::wallet_meta::WalletMeta;
 
@@ -698,6 +700,92 @@ async fn cert_backed_spend_and_return() {
     // Return the certificate: a chained record.
     wjson(&home, &["cert", "return", &cert_id]).await;
     assert_eq!(pending_rows(&home, &member), 2, "spend + return pending");
+    h.shutdown().await;
+}
+
+fn station_ledger(h: &Harness) -> LedgerSnapshot {
+    let db = Database::open(&h._dir.path().join("station.db")).unwrap();
+    let station = *h.station_addr.parse::<Address>().unwrap().public_key();
+    LedgerSnapshot::derive(&AppendLog::new(&db), &station).unwrap()
+}
+
+/// An entry's author need not be its record's signer (ADR-0020).
+async fn courier_delivers_last_record(h: &Harness, home: &Path) {
+    let out = home.join("carried");
+    wjson(home, &["export", "bundle", "--out", out.to_str().unwrap()]).await;
+    let bytes = std::fs::read(out.join("payload.bundle")).unwrap();
+    let bundle = Bundle::decode(&bytes).unwrap();
+    let own = bundle.entries.last().unwrap().to_signed().unwrap().payload;
+    let courier = Keypair::generate();
+    let entry = OutboxEntry {
+        author: Address::from_public_key(courier.public_key()),
+        position: 0,
+        prev_hash: Hash::from_bytes([0u8; 32]),
+        ..own
+    };
+    let signed = SignedPayload::sign(entry, &courier);
+    let carried = Bundle::new(vec![EntryEnvelope::from_signed(&signed)], now_secs()).encode();
+    socket_call(
+        &h.client(),
+        "bundle_submit",
+        serde_json::json!({ "bundle_hex": hex(&carried) }),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cert_backed_spend_delivered_early_bounces_no_earlier_payment() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    let issued = wjson(&home, &["cert", "request", "5"]).await;
+    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
+    for amount in ["1.00", "1.10", "1.20"] {
+        wjson(&home, &["pay", &h.station_addr, amount]).await;
+    }
+    wjson(&home, &["pay", &h.station_addr, "2.00", "--cert", &cert_id]).await;
+
+    courier_delivers_last_record(&h, &home).await;
+    assert_eq!(
+        station_ledger(&h).iter().count(),
+        1,
+        "only the spend landed"
+    );
+    wjson(&home, &["submit"]).await;
+
+    assert_eq!(pending_rows(&home, &member), 0);
+    assert_eq!(station_ledger(&h).iter().count(), 4);
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_cert_backed_spend_holds_no_number_in_the_wallet() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    let issued = wjson(&home, &["cert", "request", "5"]).await;
+    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
+    // A refused ordinary payment leaves the cursor one ahead of the station.
+    wjson(&home, &["pay", &h.station_addr, "1", "--expires-in=-5"]).await;
+    wjson(&home, &["submit"]).await;
+    assert_eq!(wjson(&home, &["status"]).await["nonce_cursor"], 2);
+
+    let spend = ["pay", &h.station_addr, "2.00", "--cert", &cert_id];
+    let first = wjson(&home, &spend).await;
+    let second = wjson(&home, &spend).await;
+    assert_ne!(first["nonce"], second["nonce"], "{first} {second}");
+    assert_eq!(wjson(&home, &["status"]).await["nonce_cursor"], 2);
+
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["nonce_cursor"], 1, "{synced}");
+
+    wjson(&home, &["pay", &h.station_addr, "0.10"]).await;
+    wjson(&home, &["submit"]).await;
+    assert_eq!(station_ledger(&h).iter().count(), 3);
     h.shutdown().await;
 }
 

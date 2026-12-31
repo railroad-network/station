@@ -1,5 +1,6 @@
 //! Shared setup for the integration tests.
 
+use proptest::prelude::ProptestConfig;
 use rrn_crypto::keypair::Keypair;
 use rrn_identity::address::Address;
 use rrn_ledger::enrollment::{append_enrollment, EnrollmentAction, EnrollmentBasis};
@@ -19,4 +20,17 @@ pub fn enroll(db: &Database, station: &Keypair, member: &Keypair) {
         0,
     )
     .unwrap();
+}
+
+/// Property-test case budget: `PROPTEST_CASES` if set (the deep lane sets
+/// 1024), else `default_cases` — sized so the default run stays fast.
+pub fn cases(default_cases: u32) -> ProptestConfig {
+    let cases = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default_cases);
+    ProptestConfig {
+        cases,
+        ..ProptestConfig::default()
+    }
 }

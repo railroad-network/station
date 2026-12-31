@@ -29,7 +29,7 @@ use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 use rrn_storage::migrations;
 
-use crate::support::enroll;
+use crate::support::{cases, enroll};
 
 fn fresh_db() -> Database {
     let db = Database::open_in_memory().unwrap();
@@ -39,19 +39,6 @@ fn fresh_db() -> Database {
 
 fn addr(kp: &Keypair) -> Address {
     Address::from_public_key(kp.public_key())
-}
-
-/// Property-test case budget: `PROPTEST_CASES` if set (the deep lane sets
-/// 1024), else `default_cases` — sized so the default run stays fast.
-fn cases(default_cases: u32) -> ProptestConfig {
-    let cases = std::env::var("PROPTEST_CASES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default_cases);
-    ProptestConfig {
-        cases,
-        ..ProptestConfig::default()
-    }
 }
 
 fn snapshot(db: &Database, station: &Keypair) -> LedgerSnapshot {
@@ -83,6 +70,8 @@ fn issue(
 }
 
 /// A cert-backed proposal from `sender`, drawing `amount_centi` against `cert`.
+/// Its nonce is the certificate's consumption so far, which differs between any
+/// two admitted spends and so keeps their ids apart (ADR-0041).
 fn cert_proposal(
     db: &Database,
     station: &Keypair,
@@ -92,7 +81,9 @@ fn cert_proposal(
     cert: CertId,
     now: i64,
 ) -> SignedProposal {
-    let nonce = next_nonce(db, station, sender);
+    let nonce = snapshot(db, station)
+        .certificate(&cert)
+        .map_or(0, |c| c.consumed_centi as u64);
     let p = TransactionProposal::new(
         addr(sender),
         addr(receiver),
@@ -453,39 +444,93 @@ fn consumption_is_monotone_across_cancellation() {
 }
 
 #[test]
-fn nonces_interleave_across_request_cert_backed_and_plain() {
-    // A certificate request (nonce 0), a cert-backed proposal (nonce 1), and a
-    // plain proposal (nonce 2) all admit in order — the shared nonce sequence.
-    let db = fresh_db();
-    let (alice, bob, station) = (
-        Keypair::generate(),
-        Keypair::generate(),
-        Keypair::generate(),
-    );
-    let mut engine = Engine::new(&db, station.clone()).with_credit_config(CreditConfig::default());
-    enroll(&db, &station, &alice);
-    enroll(&db, &station, &bob);
-    let now = 1_000;
+fn a_cert_backed_spend_takes_no_number_in_the_senders_sequence() {
+    let s = scene();
+    let mut engine = s.engine();
+    let far = s.now + 1_000_000;
+    let queued = TransactionProposal::new(addr(&s.alice), addr(&s.bob), 50, None, 1, s.now, far);
+    for (amount, nonce) in [(100, 1), (110, 7), (120, u64::MAX)] {
+        engine
+            .submit_proposal(s.spend(amount, nonce, s.now, far), s.now)
+            .unwrap();
+        assert_eq!(next_nonce(&s.db, &s.station, &s.alice), 1);
+    }
 
-    let req = CertificateRequest::new(addr(&alice), 500, 0, now);
-    let cert = engine
-        .submit_certificate_request(SignedPayload::sign(req, &alice), now)
+    engine
+        .submit_proposal(SignedProposal::sign(queued, &s.alice), s.now)
+        .unwrap();
+    assert_eq!(next_nonce(&s.db, &s.station, &s.alice), 2);
+}
+
+#[test]
+fn a_replayed_cert_backed_spend_is_refused_by_its_id_in_every_state() {
+    let s = scene();
+    let mut engine = s.engine();
+    let far = s.now + 1_000_000;
+    let settled = s.spend(100, 0, s.now, far);
+    let cancelled = s.spend(100, 1, s.now, far);
+    let (settled_id, cancelled_id) = (settled.payload.id, cancelled.payload.id);
+    let replay = |engine: &mut Engine, spend: &SignedProposal| {
+        assert!(matches!(
+            engine.submit_proposal(spend.clone(), s.now),
+            Err(Error::DuplicateProposal)
+        ));
+    };
+
+    engine.submit_proposal(settled.clone(), s.now).unwrap();
+    engine.submit_proposal(cancelled.clone(), s.now).unwrap();
+    replay(&mut engine, &settled);
+
+    engine
+        .cancel_proposal(&cancelled_id, CancelReason::RejectedByReceiver, s.now)
+        .unwrap();
+    replay(&mut engine, &cancelled);
+
+    engine
+        .submit_confirmation(confirm(&s.bob, settled_id, s.now), s.now)
+        .unwrap();
+    replay(&mut engine, &settled);
+
+    Settler::new(&s.db, s.station.clone(), SettlementConfig::uniform(100))
+        .sweep(s.now + 200)
+        .unwrap();
+    replay(&mut engine, &settled);
+
+    let consumed = snapshot(&s.db, &s.station)
+        .certificate(&s.cert)
         .unwrap()
-        .payload
-        .cert_id;
+        .consumed_centi;
+    assert_eq!(consumed, 200);
+}
 
-    let backed = TransactionProposal::new(addr(&alice), addr(&bob), 100, None, 1, now, now + 1_000)
-        .with_certificate(cert);
+#[test]
+fn cert_backed_spends_sharing_a_nonce_are_still_bounded_by_the_cap() {
+    let s = scene();
+    let mut engine = s.engine();
+    let far = s.now + 1_000_000;
     engine
-        .submit_proposal(SignedProposal::sign(backed, &alice), now)
+        .submit_proposal(s.spend(300, 0, s.now, far), s.now)
         .unwrap();
+    assert!(matches!(
+        engine.submit_proposal(s.spend(201, 0, s.now, far), s.now),
+        Err(Error::CertificateOverspent { .. })
+    ));
+}
 
-    let plain = TransactionProposal::new(addr(&alice), addr(&bob), 50, None, 2, now, now + 1_000);
-    engine
-        .submit_proposal(SignedProposal::sign(plain, &alice), now)
-        .unwrap();
-
-    assert_eq!(next_nonce(&db, &station, &alice), 3);
+#[test]
+fn cert_backed_spends_sharing_a_nonce_are_still_bounded_by_the_spend_limit() {
+    let s = scene();
+    let mut engine = s.engine();
+    let far = s.now + 1_000_000;
+    for amount in 1..=MAX_CERT_BACKED_SPENDS as i64 {
+        engine
+            .submit_proposal(s.spend(amount, 0, s.now, far), s.now)
+            .unwrap();
+    }
+    assert!(matches!(
+        engine.submit_proposal(s.spend(100, 0, s.now, far), s.now),
+        Err(Error::CertBackedSpendLimit { .. })
+    ));
 }
 
 struct Scene {
@@ -878,8 +923,8 @@ enum Op {
     /// alice signs a plain positive-amount spend to bob.
     PlainSpend(i64),
     /// alice signs a cert-backed spend to bob against her `idx`-th issued cert,
-    /// at a nonce up to `stale` behind her next and expiring `ttl` seconds out —
-    /// a cert-backed spend ignores both (ADR-0040 §5–§6).
+    /// at any `nonce` and expiring `ttl` seconds out — a cert-backed spend is
+    /// held to neither (ADR-0040 §6, ADR-0041).
     CertSpend(usize, i64, u64, i64),
     /// bob confirms the `idx`-th still-open alice→bob proposal.
     Confirm(usize),
@@ -914,10 +959,10 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         (
             0usize..6,
             1i64..=1_000,
-            0u64..3,
+            prop_oneof![9 => 0u64..40, 1 => Just(u64::MAX)],
             prop_oneof![1 => 1i64..60, 3 => Just(1_000_000i64)]
         )
-            .prop_map(|(i, a, stale, ttl)| Op::CertSpend(i, a, stale, ttl)),
+            .prop_map(|(i, a, nonce, ttl)| Op::CertSpend(i, a, nonce, ttl)),
         (0usize..12).prop_map(Op::Confirm),
         (0usize..12).prop_map(Op::Cancel),
         (0usize..6, declare_strategy()).prop_map(|(i, d)| Op::ReturnCert(i, d)),
@@ -1015,8 +1060,7 @@ proptest! {
             );
             SignedProposal::sign(p, &alice)
         };
-        let cert_backed = |snap: &LedgerSnapshot, amount: i64, cert: CertId, stale: u64, ttl: i64, now: i64| {
-            let nonce = snap.next_nonce(&alice.public_key().to_bytes()).saturating_sub(stale);
+        let cert_backed = |amount: i64, cert: CertId, nonce: u64, ttl: i64, now: i64| {
             let p = TransactionProposal::new(
                 addr(&alice),
                 addr(&bob),
@@ -1048,11 +1092,13 @@ proptest! {
                     let p = plain(&snap, amount, now);
                     let _ = engine.submit_proposal(p, now);
                 }
-                Op::CertSpend(idx, amount, stale, ttl) => {
+                Op::CertSpend(idx, amount, nonce, ttl) => {
                     if !certs.is_empty() {
                         let cert = certs[idx % certs.len()];
-                        let p = cert_backed(&snap, amount, cert, stale, ttl, now);
+                        let p = cert_backed(amount, cert, nonce, ttl, now);
+                        let next = snap.next_nonce(&alice.public_key().to_bytes());
                         let _ = engine.submit_proposal(p, now);
+                        prop_assert_eq!(next_nonce(&db, &station, &alice), next);
                     }
                 }
                 Op::Confirm(idx) => {
