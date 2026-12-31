@@ -112,8 +112,10 @@ Deferred to Phase 3 (multi-community federation) and beyond:
   do not defend against a compromised OS on the user's own device.
 - The Rust compiler/toolchain and the cryptographic crates we depend on
   (`ed25519-dalek`, `blake3`, `chacha20poly1305`, `argon2`) are trusted to
-  correctly implement their published algorithms. Supply-chain risk on the
-  dependency tree is mitigated by `cargo audit` and `cargo deny`.
+  correctly implement their published algorithms. Supply-chain risk is
+  mitigated by lock files (`Cargo.lock`, `fuzz/Cargo.lock` and the workflow
+  action lock), by named versions of the tools CI installs, and by `cargo deny`,
+  which reports known advisories, including unsound and unmaintained crates.
 - The OS-provided CSPRNG (via `getrandom`) provides sufficient entropy
   for key generation and nonces.
 - Our own Shamir's Secret Sharing implementation (`rrn-identity`, per
@@ -5383,6 +5385,14 @@ is deliberate — the audit covers what is built, and these are the documented
 edges of that scope. Rewritten at the Phase 2 consolidation (2026-09-13): the
 first group records what Phase 2 closed, the rest is the standing list, every
 entry citing its ADR or the section that owns it.
+
+### Supply chain and CI
+
+- **A lock shows which code ran, not that the code is safe.** A pull request
+  also runs its own copy of the CI workflows, so review is the control on
+  changes to CI, and merge rules are repository settings, not files here. The
+  runner image, its system packages, and the Python packages of the Reticulum
+  lane (named by version, not by hash) are not locked.
 
 ### Closed by Phase 2
 

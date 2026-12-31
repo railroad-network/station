@@ -1,6 +1,6 @@
 # cargo-fuzz crate for rrn-crypto. Detached from the main workspace (the empty
 # `[workspace]` table below) so it is built only under a nightly toolchain via
-# `cargo +nightly fuzz`, never by `cargo build --workspace` on stable. The main
+# `cargo fuzz` run from this directory, never by `cargo build --workspace` on stable. The main
 # workspace also lists `fuzz` under `exclude` for the same reason.
 [package]
 name = "rrn-crypto-fuzz"

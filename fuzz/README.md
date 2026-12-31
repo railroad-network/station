@@ -38,31 +38,33 @@ surface they exercise.
 ## Prerequisites
 
 ```sh
-rustup toolchain install nightly
-cargo install cargo-fuzz
+cargo install cargo-fuzz --locked --version 0.13.2
 ```
 
-The `fuzz/rust-toolchain.toml` pins this directory to `nightly`, so the
-`cargo fuzz` invocations below pick it up automatically.
+`fuzz/rust-toolchain.toml` names a dated nightly for this directory. Run the
+commands below from `fuzz/`, and without `+nightly`, which would override it.
+CI refuses a stale `fuzz/Cargo.lock`; after changing a dependency of a crate the
+targets build, run `cargo metadata --format-version 1 > /dev/null` here and
+commit the lock.
 
 ## Running
 
 ```sh
 # Run a target until it finds a crash (or forever). Ctrl-C to stop.
-cargo +nightly fuzz run verify_signature
+cargo fuzz run verify_signature
 
 # Build all targets without running (what CI's smoke job compiles).
-cargo +nightly fuzz build
+cargo fuzz build
 
 # Time-boxed smoke run (what CI's `ci.yml` fuzz-smoke job executes — 60s each):
-cargo +nightly fuzz run verify_signature    -- -max_total_time=60
-cargo +nightly fuzz run canonical_roundtrip -- -max_total_time=60
-cargo +nightly fuzz run hash_chain          -- -max_total_time=60
-cargo +nightly fuzz run log_replay          -- -max_total_time=60
-cargo +nightly fuzz run state_machine       -- -max_total_time=60
-cargo +nightly fuzz run shamir_reconstruct  -- -max_total_time=60
-cargo +nightly fuzz run wallet_decrypt      -- -max_total_time=60
-cargo +nightly fuzz run address_parse       -- -max_total_time=60
+cargo fuzz run verify_signature    -- -max_total_time=60
+cargo fuzz run canonical_roundtrip -- -max_total_time=60
+cargo fuzz run hash_chain          -- -max_total_time=60
+cargo fuzz run log_replay          -- -max_total_time=60
+cargo fuzz run state_machine       -- -max_total_time=60
+cargo fuzz run shamir_reconstruct  -- -max_total_time=60
+cargo fuzz run wallet_decrypt      -- -max_total_time=60
+cargo fuzz run address_parse       -- -max_total_time=60
 ```
 
 The longer **audit-prep** run (≥1 hour per target) is a separate, manually
@@ -77,10 +79,10 @@ debug:
 
 ```sh
 # Re-run the single crashing input (shows the panic + backtrace).
-cargo +nightly fuzz run <target> fuzz/artifacts/<target>/crash-<hash>
+cargo fuzz run <target> artifacts/<target>/crash-<hash>
 
 # Minimize it to the smallest input that still crashes.
-cargo +nightly fuzz tmin <target> fuzz/artifacts/<target>/crash-<hash>
+cargo fuzz tmin <target> artifacts/<target>/crash-<hash>
 ```
 
 A crash here means an input reached a `panic!`/`unwrap`/overflow on a path that
@@ -108,5 +110,4 @@ not on every PR. Any crash it surfaces must be triaged and fixed before the
 codebase is handed to the auditor.
 
 Long-running, corpus-accumulating, coverage-tracked fuzzing on dedicated
-infrastructure is Phase 5 — that is also where an exact nightly should be pinned
-for reproducibility (see `rust-toolchain.toml`).
+infrastructure is Phase 5.

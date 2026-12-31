@@ -36,47 +36,40 @@ jobs:
     name: changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # paths-filter only needs to read the PR's changed files.
-    permissions:
-      contents: read
-      pull-requests: read
     outputs:
-      fuzz: ${{ steps.filter.outputs.fuzz }}
+      fuzz: ${{ steps.diff.outputs.fuzz }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 2 # the PR merge commit and its first parent, the base
       # Only meaningful on a PR (it needs a base to diff against). On every
       # other event the step is skipped, `fuzz` resolves to empty, and
       # `fuzz-smoke` runs anyway via its `!= pull_request` clause.
-      - uses: dorny/paths-filter@v3
-        id: filter
+      - id: diff
         if: github.event_name == 'pull_request'
-        with:
-          filters: |
-            # Every crate compiled into the fuzz targets: fuzz/Cargo.toml's deps
-            # (rrn-crypto, rrn-storage, rrn-identity, rrn-ledger) plus their
-            # normal-dependency closure — rrn-ledger pulls in rrn-protocol and
-            # rrn-reason.
-            # (rrn-mobile-ffi is only a dev-dep of rrn-ledger, so it is not.)
-            fuzz:
-              - 'crates/rrn-crypto/**'
-              - 'crates/rrn-storage/**'
-              - 'crates/rrn-identity/**'
-              - 'crates/rrn-ledger/**'
-              - 'crates/rrn-protocol/**'
-              - 'crates/rrn-reason/**'
-              - 'fuzz/**'
-              - 'Cargo.lock'
+        # Every crate compiled into the fuzz targets: fuzz/Cargo.toml's deps
+        # (rrn-crypto, rrn-storage, rrn-identity, rrn-ledger) plus their
+        # normal-dependency closure — rrn-ledger pulls in rrn-protocol and
+        # rrn-reason. (rrn-mobile-ffi is only a dev-dep of rrn-ledger, so it is
+        # not.) A `git diff` that fails leaves `fuzz` true.
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- \
+            crates/rrn-crypto crates/rrn-storage crates/rrn-identity \
+            crates/rrn-ledger crates/rrn-protocol crates/rrn-reason \
+            fuzz Cargo.lock
+          then fuzz=false
+          else fuzz=true
+          fi
+          echo "fuzz=$fuzz" | tee -a "$GITHUB_OUTPUT"
 
   test:
     name: test
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           # Share the compile cache with `deep` (identical build inputs), so the
@@ -85,7 +78,10 @@ jobs:
       # nextest overlaps test binaries (cargo test runs them serially) and
       # emits per-test times, a JUnit report, and slow-test warnings. Install
       # the prebuilt binary — `cargo install` here would cost 3-5 min/job.
-      - uses: taiki-e/install-action@nextest
+      - uses: taiki-e/install-action@v2.91.8
+        with:
+          tool: cargo-nextest@0.9.154
+          fallback: none
       # One shard: the warm `test` wall is ~2 min after the test-perf work
       # (nextest, optimized dependency profiles, single-replay scoring, kind
       # dispatch, proptest budgets), well under the 8-min budget, so
@@ -107,7 +103,7 @@ jobs:
           else
             echo "no JUnit report (nextest did not produce one)"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: test-junit
@@ -125,16 +121,19 @@ jobs:
     env:
       PROPTEST_CASES: "1024"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-on-failure: true
           # Reuse the `test` job's cache (same Cargo.lock, profile, features).
           shared-key: test-suite
-      - uses: taiki-e/install-action@nextest
+      - uses: taiki-e/install-action@v2.91.8
+        with:
+          tool: cargo-nextest@0.9.154
+          fallback: none
       - run: cargo nextest run --workspace --all-features --profile ci
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: deep-junit
@@ -146,11 +145,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   fmt:
@@ -158,11 +155,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo fmt --check
 
   deny:
@@ -170,26 +165,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-bin: true
-      - run: cargo install cargo-deny --locked
-      - run: cargo deny check
-
-  audit:
-    name: audit
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2.91.8
         with:
-          cache-bin: true
-      - run: cargo install cargo-audit --locked
-      - run: cargo audit
+          tool: cargo-deny@0.22.3
+          fallback: none
+      # `--locked`: judge the committed Cargo.lock, never a re-resolved one.
+      - run: cargo deny --locked check
 
   fuzz-smoke:
     name: fuzz-smoke
@@ -200,26 +186,31 @@ jobs:
     if: needs.changes.outputs.fuzz == 'true' || github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: fuzz
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: fuzz
           cache-bin: true
-      - run: cargo install cargo-fuzz --locked
+      - run: cargo install cargo-fuzz --locked --version 0.13.2
+      # cargo-fuzz rewrites a stale lock instead of failing on it.
+      - run: cargo metadata --locked --format-version 1 > /dev/null
       # Compile all targets, then run each as a 60s smoke check (not full
       # fuzzing — the ≥1h-per-target pass is the gated audit-prep workflow).
       # `-max_total_time` caps the work; a target that panics fails the job.
-      - run: cargo +nightly fuzz build
-      - run: cargo +nightly fuzz run verify_signature    -- -max_total_time=60
-      - run: cargo +nightly fuzz run canonical_roundtrip -- -max_total_time=60
-      - run: cargo +nightly fuzz run hash_chain          -- -max_total_time=60
-      - run: cargo +nightly fuzz run log_replay          -- -max_total_time=60
-      - run: cargo +nightly fuzz run state_machine       -- -max_total_time=60
-      - run: cargo +nightly fuzz run shamir_reconstruct  -- -max_total_time=60
-      - run: cargo +nightly fuzz run wallet_decrypt      -- -max_total_time=60
-      - run: cargo +nightly fuzz run address_parse       -- -max_total_time=60
+      - run: cargo fuzz build
+      - run: cargo fuzz run verify_signature    -- -max_total_time=60
+      - run: cargo fuzz run canonical_roundtrip -- -max_total_time=60
+      - run: cargo fuzz run hash_chain          -- -max_total_time=60
+      - run: cargo fuzz run log_replay          -- -max_total_time=60
+      - run: cargo fuzz run state_machine       -- -max_total_time=60
+      - run: cargo fuzz run shamir_reconstruct  -- -max_total_time=60
+      - run: cargo fuzz run wallet_decrypt      -- -max_total_time=60
+      - run: cargo fuzz run address_parse       -- -max_total_time=60
 
   reticulum-spike:
     name: reticulum-spike
@@ -232,16 +223,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: actions/setup-python@v7.1.0
         with:
-          python-version: "3.11"
+          python-version: "3.11.18"
       - name: Install the pinned Reticulum (rns 1.5.2 / lxmf 1.1.1)
         run: |
           python -m venv /tmp/rns
-          /tmp/rns/bin/pip install --upgrade pip
           /tmp/rns/bin/pip install 'rns==1.5.2' 'lxmf==1.1.1'
           /tmp/rns/bin/rnsd --version
       - name: Run the Reticulum spike
@@ -264,9 +254,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: Install cryptsetup + load dm_crypt
         run: |
           sudo apt-get update
@@ -297,16 +287,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: llvm-tools-preview
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install --no-self-update
+      - run: rustup component add llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-bin: true
           cache-on-failure: true
-      - uses: taiki-e/install-action@nextest
-      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: taiki-e/install-action@v2.91.8
+        with:
+          tool: cargo-nextest@0.9.154,cargo-llvm-cov@0.9.4
+          fallback: none
       # LLVM source-based instrumentation (same engine tarpaulin used via
       # --engine llvm, chosen because the ptrace engine times out on the
       # multi-threaded tokio e2e tests), driven by nextest so binaries run in
@@ -318,7 +309,7 @@ jobs:
       # the HTML report first.
       - run: cargo llvm-cov report --html --output-dir target/coverage
       - run: cargo llvm-cov report --lcov --output-path target/coverage/lcov.info
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: coverage-report
           path: target/coverage/
@@ -327,17 +318,20 @@ jobs:
     name: gate
     # `always()`, not `!cancelled()`: GitHub counts a skipped check as passing.
     if: always()
-    needs: [changes, test, clippy, fmt, deny, audit, fuzz-smoke, at-rest-dmcrypt]
+    needs: [changes, test, clippy, fmt, deny, fuzz-smoke, at-rest-dmcrypt]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - name: Make sure Python can read YAML
         run: python3 -c 'import yaml' || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
       - name: Test the gate and the workflow check
         run: python3 -m unittest discover -s scripts/ci -v
       - name: Check that the gate sees every pull-request job
         run: python3 scripts/ci/check-workflows.py
+      # GitHub ignores a lock file it cannot read, so check the file itself.
+      - name: Check actions.lock against the workflows and the action repositories
+        uses: github/gh-actions-lock@verify/v0.5.1
       - name: Verdict
         if: always()
         run: bash scripts/ci/gate.sh
