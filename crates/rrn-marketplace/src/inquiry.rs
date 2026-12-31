@@ -1210,6 +1210,26 @@ pub enum InquiryError {
     BuyerIsProvider,
 }
 
+rrn_reason::reasons! {
+    InquiryError = "marketplace.inquiry";
+    coded {
+        MessageTooLong { bytes, max } => "message_too_long",
+        AlreadyClosed => "already_closed",
+        AgreedNotBuyersOffer => "agreed_not_buyers_offer",
+    }
+    wraps { Requirement }
+    unassigned {
+        SignerNotBuyer, SignerDisagreesWithContent, ListingMismatch, EmptyMessage, AlreadyOpened,
+        UnknownInquiry, SenderNotParty, CloseNotPermitted, AgreedPriceNotAllowed,
+        NegativeAmountNotAllowed, BuyerIsProvider,
+    }
+}
+
+rrn_reason::reasons! {
+    RequirementUnmet = "marketplace.requirement_unmet";
+    unassigned { ReputationTooLow, NotInCommunity }
+}
+
 #[cfg(test)]
 mod tests {
     /// Fixed admission time; nothing in these tests reads `created_at` (ADR-0022).

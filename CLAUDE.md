@@ -100,6 +100,7 @@ station/
 │   └── phase-2-exit-evidence.md    # the 72h simulation + the Phase 2 exit statement
 ├── crates/
 │   ├── rrn-crypto/             # ed25519, blake3, canonical CBOR, SignedPayload — audit boundary, no rrn-* deps
+│   ├── rrn-reason/             # ADR-0037 refusal reason codes: the table macro every error enum declares — leaf, no rrn-* deps
 │   ├── rrn-storage/            # SQLite, CRDTs (PN-Counter/OR-Set/LWW-Register), hash-chained signed log, replay
 │   ├── rrn-identity/           # wallet, addresses, vouching, sealed envelopes, Shamir recovery
 │   ├── rrn-ledger/             # tx state machine, settlement, tiers, credit (debt floor), escrow certs (ADR-0021), disputes (records), contracts

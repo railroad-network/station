@@ -253,3 +253,25 @@ pub(crate) fn admission_instant(db: &Database, now: i64) -> Result<i64> {
         .tail()?
         .map_or(now, |t| now.max(t.created_at)))
 }
+
+rrn_reason::reasons! {
+    Error = "dispute";
+    coded {
+        NotDisputed => "not_disputed",
+        NotSeated => "not_seated",
+        WindowClosed => "window_closed",
+        AlreadyVoted => "already_voted",
+        NotEscalatable => "not_escalatable",
+        AlreadyEscalated => "already_escalated",
+        VoterNotEstablished => "voter_not_established",
+        NotReseatable => "not_reseatable",
+        SubjectCannotReseat => "subject_cannot_reseat",
+        RequesterNotEstablished => "requester_not_established",
+    }
+    wraps { Ledger }
+    internal { Storage, Reputation, MissingAdmission }
+    unassigned {
+        BadVerdict, FutureDated, BadEscalation, NotAParty, BadBallot, PartyCannotVote,
+        NotEscalated, NoEquivocationCase, BadEquivocationBallot, BadReseat,
+    }
+}

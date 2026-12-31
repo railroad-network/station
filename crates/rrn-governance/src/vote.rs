@@ -337,6 +337,18 @@ impl TryFrom<CBOR> for Vote {
     }
 }
 
+rrn_reason::reasons! {
+    VoteError = "governance.vote";
+    coded {
+        OutsideVotingWindow => "outside_voting_window",
+        VoterNotEstablished => "voter_not_established",
+        AlreadyVoted => "already_voted",
+    }
+    wraps { Proposal }
+    internal { Storage }
+    unassigned { SignerNotVoter, UnknownProposal, ProposalNotPublished }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

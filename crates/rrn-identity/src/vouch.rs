@@ -225,6 +225,12 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+rrn_reason::reasons! {
+    VouchAppendError = "identity.vouch_append";
+    internal { Storage }
+    unassigned { StatementTooLong, CommunityTooLong }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

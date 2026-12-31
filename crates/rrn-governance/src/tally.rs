@@ -248,6 +248,13 @@ pub enum TallyError {
     Storage(#[from] rrn_storage::Error),
 }
 
+rrn_reason::reasons! {
+    TallyError = "governance.tally";
+    wraps { Vote, Proposal, Charter, Emergency }
+    internal { Reputation, Storage }
+    unassigned { UnknownProposal, NoCharter }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

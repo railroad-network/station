@@ -1165,6 +1165,21 @@ pub enum ContractError {
     },
 }
 
+rrn_reason::reasons! {
+    ContractError = "marketplace.contract";
+    coded {
+        AmountOutOfRange { amount_centi, max } => "amount_out_of_range",
+        AlreadyContracted => "already_contracted",
+        AlreadyTerminated => "already_terminated",
+    }
+    unassigned {
+        SignerNotBuyer, ZeroDuration, ZeroPeriod, NegativePenalty, RecurringDurationTooLong,
+        RecurringPeriodTooShort, RecurringNoticeTooLong, PenaltyTooLarge, UnknownInquiry,
+        InquiryNotAgreed, PartyMismatch, ListingMismatch, ListingNotRecurring, TermsMismatch,
+        UnknownContract, TerminationNotPermitted, MetricsTooLarge,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// Fixed admission time; nothing in these tests reads `created_at` (ADR-0022).

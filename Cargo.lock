@@ -1885,6 +1885,7 @@ dependencies = [
  "rrn-identity",
  "rrn-ledger",
  "rrn-protocol",
+ "rrn-reason",
  "rrn-reputation",
  "rrn-storage",
  "serde",
@@ -1903,6 +1904,7 @@ dependencies = [
  "rrn-crypto",
  "rrn-identity",
  "rrn-ledger",
+ "rrn-reason",
  "rrn-reputation",
  "rrn-storage",
  "serde",
@@ -1926,6 +1928,7 @@ dependencies = [
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
  "rrn-crypto",
+ "rrn-reason",
  "rrn-storage",
  "serde",
  "serde_json",
@@ -1949,6 +1952,7 @@ dependencies = [
  "rrn-identity",
  "rrn-mobile-ffi",
  "rrn-protocol",
+ "rrn-reason",
  "rrn-storage",
  "serde",
  "serde_json",
@@ -1966,6 +1970,7 @@ dependencies = [
  "rrn-crypto",
  "rrn-identity",
  "rrn-ledger",
+ "rrn-reason",
  "rrn-reputation",
  "rrn-storage",
  "serde",
@@ -2009,6 +2014,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rrn-reason"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "rrn-reputation"
 version = "0.1.0"
 dependencies = [
@@ -2046,6 +2058,7 @@ dependencies = [
  "rrn-marketplace",
  "rrn-mobile-ffi",
  "rrn-protocol",
+ "rrn-reason",
  "rrn-reputation",
  "rrn-storage",
  "rusqlite",

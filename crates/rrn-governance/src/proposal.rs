@@ -1070,6 +1070,24 @@ impl TryFrom<CBOR> for ProposalCosign {
     }
 }
 
+rrn_reason::reasons! {
+    ProposalError = "governance.proposal";
+    coded {
+        WindowClosed => "window_closed",
+        CosignerNotEstablished => "cosigner_not_established",
+        AlreadyCosigned => "already_cosigned",
+    }
+    wraps { Emergency, Charter }
+    internal { Reputation, Storage }
+    unassigned {
+        EmptyTitle, TitleTooLong, EmptyBody, BodyTooLong, NonDirectVotingMechanism,
+        InvalidReplacementCharter, AmendmentDoesNotChain, AmendmentChangesFounders,
+        AmendmentChangesCommunity, SignerNotAuthor, AuthorNotEstablished, AlreadyProposed,
+        TooManyOpenProposals, CharterFrozenByEmergency, EmergencyMeasureTooLong,
+        UnknownProposal, SignerNotCosigner, AuthorCannotCosign, ScopeTooLong, CharterTooLarge,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,6 +8,7 @@ authors.workspace = true
 description = "Dispute resolution for Railroad Network: a standing-weighted sortition jury over the ledger's frozen Disputed state (ADR-0014)."
 
 [dependencies]
+rrn-reason = { path = "../rrn-reason", version = "0.1" }
 # Verdicts are signed and canonically encoded, and the sortition seed is a Blake3
 # hash — the same crypto surface the rest of the protocol uses.
 rrn-crypto = { path = "../rrn-crypto", version = "0.1" }

@@ -8,6 +8,7 @@ authors.workspace = true
 description = "Identity layer for Railroad Network: wallets, addresses, vouching, social recovery."
 
 [dependencies]
+rrn-reason = { path = "../rrn-reason", version = "0.1" }
 # Crypto primitives (keys, signatures, canonical CBOR, SignedPayload) and the
 # append-only log. Path + version so the internal dep isn't a `*` wildcard,
 # which `cargo deny` rejects for publishable crates.

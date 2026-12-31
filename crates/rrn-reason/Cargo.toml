@@ -1,0 +1,11 @@
+[package]
+name = "rrn-reason"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Stable reason codes for Railroad Network refusals (ADR-0037)."
+
+[dependencies]
+serde_json = "1"

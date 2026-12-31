@@ -1065,6 +1065,21 @@ fn signature_vec(cbor: CBOR) -> Result<Vec<Signature>, dcbor::Error> {
     }
 }
 
+rrn_reason::reasons! {
+    CharterError = "governance.charter";
+    coded {
+        NonFounderSigner => "non_founder_signer",
+        BadSignature => "bad_signature",
+        AlreadySigned => "already_signed",
+    }
+    wraps { Emergency }
+    internal { Storage }
+    unassigned {
+        NoFounders, DuplicateFounder, BadLineage, ParameterOutOfRange, Signatures,
+        BelowThreshold, FrozenByEmergency,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

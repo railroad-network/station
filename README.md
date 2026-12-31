@@ -277,6 +277,7 @@ open-source posture, all audit reports are public.
 | Path | What it is |
 | --- | --- |
 | `crates/rrn-crypto` | Ed25519, Blake3, canonical CBOR, `SignedPayload`. The audit boundary. |
+| `crates/rrn-reason` | The table macro behind the stable reason codes on refusals (ADR-0037). |
 | `crates/rrn-storage` | SQLite, CRDTs, the hash-chained signed log, replay, outbox and DTN stores. |
 | `crates/rrn-identity` | Wallets, addresses, vouches, sealed envelopes, Shamir recovery. |
 | `crates/rrn-ledger` | Transactions, settlement, tiers, the debt floor, headroom certificates, disputes as records. |

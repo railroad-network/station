@@ -325,6 +325,11 @@ pub enum NeedError {
     },
 }
 
+rrn_reason::reasons! {
+    NeedError = "marketplace.need";
+    unassigned { UnknownCategory, ZeroQuantity, SignerNotSeeker }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
