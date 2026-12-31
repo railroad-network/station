@@ -56,9 +56,11 @@ the sender's next nonce there for good.
      proposal exclude each other without giving the sender a way to void the
      spend (ADR-0040). Nor does it confirm a payment request from them, which
      pays them under their number;
-   - a refusal other than `nonce-gap` returns the nonce cursor to the refused
-     number, and the wallet passes over a number one of its pending records
-     holds, so the next ordinary record it signs takes the refused number.
+   - a refusal that can change, other than `nonce-gap`, returns the nonce cursor
+     to the refused number, and the wallet passes over a number one of its
+     pending records holds, so the next ordinary record it signs takes the
+     refused number. A refusal of the carriage leaves the cursor to `sync`: it
+     may name a record the log already holds.
 
    The wallet drops the record only on the station's word: a receipt that admits
    another of its records at that number, or a certificate issued for a request
@@ -67,9 +69,9 @@ the sender's next nonce there for good.
    expiry passed. Only the writer's answer says a proposal is absent, and its
    expiry counts as passed once it is past by both clock allowances. When the
    station shows the proposal admitted, the wallet says so, lifts the block and
-   keeps listing the payment as admitted, because the outbox row still says
-   refused; admitted and then cancelled, or left unconfirmed past its expiry, it
-   paid nothing and is dropped. The wallet's own clock never drops the record,
+   keeps listing the payment as admitted until it is confirmed, because the
+   outbox row still says refused; admitted and then cancelled, or left
+   unconfirmed past its expiry, it paid nothing and is dropped. The wallet's own clock never drops the record,
    because the proposal may have been admitted before it expired. A proposal
    over a size limit is never admitted and is not recorded.
 

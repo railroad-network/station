@@ -34,7 +34,7 @@ pub struct Refused {
     /// The refusal slug the receipt gave.
     pub reason: String,
     /// The station has since admitted it. It blocks nothing, and stays listed
-    /// because the outbox row still says refused.
+    /// until it is confirmed or can no longer be.
     pub admitted: bool,
 }
 
@@ -52,7 +52,9 @@ impl Refused {
 pub enum Outcome {
     /// The station has it, in this state where the station said.
     Admitted(Option<String>),
-    /// The station admitted it, and it can no longer be confirmed, so it paid
+    /// The station admitted and then cancelled it, so it paid nothing.
+    Cancelled,
+    /// The station admitted it and nobody confirmed it in time, so it paid
     /// nothing.
     Lapsed,
     /// It can no longer be admitted.
@@ -168,7 +170,9 @@ impl Numbering {
             });
             self.refused
                 .sort_by_key(|r| (r.signed.number, r.signed.record_hash));
-            if *reason != RefusalReason::NonceGap {
+            // A final reason here judges only the carriage, and may name a
+            // record the log already holds, so `sync` sets the cursor.
+            if !reason.is_final() && *reason != RefusalReason::NonceGap {
                 self.free(signed.number);
             }
         }
@@ -214,7 +218,7 @@ impl Numbering {
                 && word.asked_at > r.admissible_until().saturating_add(TIMESTAMP_SKEW_SECS);
             if let Some(state) = (word.state)(&r.signed.tx_id) {
                 return Some(match state.as_str() {
-                    "cancelled" => Outcome::Lapsed,
+                    "cancelled" => Outcome::Cancelled,
                     "pending" if expired => Outcome::Lapsed,
                     _ => Outcome::Admitted(Some(state)),
                 });
@@ -224,17 +228,19 @@ impl Numbering {
         })
     }
 
-    /// Applies `outcome` to each record and returns those it changes. One
-    /// already admitted changes only if it turns out to have paid nothing.
+    /// Applies `outcome` to each record and returns those it has news of. One
+    /// already admitted has none unless it turns out to have paid nothing; it
+    /// is dropped once confirmed.
     fn settle(&mut self, outcome: impl Fn(&Refused) -> Option<Outcome>) -> Vec<(Refused, Outcome)> {
         let mut settled = Vec::new();
         self.refused.retain_mut(|r| match outcome(r) {
             Some(Outcome::Admitted(state)) => {
+                let waiting = state.as_deref().is_none_or(|s| s == "pending");
                 if !r.admitted {
                     r.admitted = true;
                     settled.push((r.clone(), Outcome::Admitted(state)));
                 }
-                true
+                waiting
             }
             Some(Outcome::Dead) if r.admitted => true,
             Some(how) => {
@@ -377,14 +383,20 @@ mod tests {
     }
 
     #[test]
-    fn a_confirmed_payment_never_lapses_and_a_cancelled_one_always_does() {
-        let mut numbering = Numbering {
-            cursor: 2,
-            refused: vec![refused(2)],
+    fn a_confirmed_payment_is_dropped_and_a_cancelled_one_says_so() {
+        let waiting = || {
+            let mut numbering = Numbering {
+                cursor: 2,
+                refused: vec![refused(2)],
+            };
+            listed(&mut numbering, "pending", 0);
+            numbering
         };
-        listed(&mut numbering, "confirmed", i64::MAX);
-        assert!(numbering.refused[0].admitted);
-        assert_eq!(listed(&mut numbering, "cancelled", 0), [Outcome::Lapsed]);
+        let mut confirmed = waiting();
+        assert_eq!(listed(&mut confirmed, "confirmed", i64::MAX), []);
+        assert_eq!(confirmed.refused, []);
+        let mut cancelled = waiting();
+        assert_eq!(listed(&mut cancelled, "cancelled", 0), [Outcome::Cancelled]);
     }
 
     #[test]
@@ -424,6 +436,20 @@ mod tests {
             ],
         );
         assert_eq!(numbering.refused, []);
+    }
+
+    #[test]
+    fn a_refusal_of_the_carriage_alone_leaves_the_cursor() {
+        let signed = refused(2).signed;
+        let mut numbering = Numbering {
+            cursor: 3,
+            refused: Vec::new(),
+        };
+        let forked = Disposition::Refused {
+            reason: RefusalReason::OutboxFork,
+        };
+        numbering.receipt(std::slice::from_ref(&signed), &[([1; 32], forked)]);
+        assert_eq!((numbering.cursor, numbering.refused.len()), (3, 1));
     }
 
     #[test]

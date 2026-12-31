@@ -3691,7 +3691,7 @@ fn blocked_message(blocker: &Refused, remedy: &str, now: i64) -> String {
 fn refused_line(r: &Refused, now: i64) -> String {
     let until = refused::utc(r.admissible_until());
     let standing = if r.admitted {
-        format!("admitted after all; do not pay it again (to be confirmed by {until})")
+        format!("admitted after all, to be confirmed by {until}; do not pay it again")
     } else if now > r.admissible_until() {
         format!("could be admitted until {until}; run `rrn wallet sync`")
     } else {
@@ -3747,9 +3747,13 @@ fn report_settled(settled: &[(Refused, Outcome)]) {
                      Do not pay it again."
                 );
             }
+            Outcome::Cancelled => eprintln!(
+                "{short}: the station admitted your refused payment of {what} and then cancelled \
+                 it, so it paid nothing."
+            ),
             Outcome::Lapsed => eprintln!(
-                "{short}: the station admitted your refused payment of {what}, but it can no \
-                 longer be confirmed, so it paid nothing."
+                "{short}: the station admitted your refused payment of {what}, but it was not \
+                 confirmed in time, so it paid nothing."
             ),
             Outcome::Dead => {
                 eprintln!("{short}: your refused payment of {what} can no longer be admitted.")
