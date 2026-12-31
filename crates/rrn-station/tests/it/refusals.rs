@@ -1,8 +1,3 @@
-//! What a refusal looks like on the wire, byte for byte, on each door the
-//! station answers: the operator's Unix socket, the peer port, and the sealed
-//! member channel. A phone, the CLI, and a replica all read these, so how the
-//! station builds a refusal must not change them.
-
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +23,8 @@ use rrn_station::station::{Station, StationParams, DB_FILE};
 use rrn_station::Clock;
 
 const PASSPHRASE: &str = "refusals-test";
+const LENGTH_PREFIX: usize = 4;
+const SIGNATURE: usize = 64;
 const MOBILE_PORT: u16 = 7560;
 const PEER_PORT: u16 = 7561;
 const REPLICA_MOBILE_PORT: u16 = 7562;
@@ -62,8 +59,6 @@ fn station_key(station: &Station) -> PublicKey {
     *station.address().parse::<Address>().unwrap().public_key()
 }
 
-/// Writes one raw line to an open line-delimited connection and returns the
-/// reply line.
 async fn line_round_trip<S>(stream: S, line: &[u8]) -> String
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite,
@@ -92,7 +87,6 @@ async fn socket_call(socket: &Path, method: &str, params: serde_json::Value) -> 
     socket_line(socket, line.as_bytes()).await
 }
 
-/// A paired member speaking to one station's sealed channel.
 struct Member {
     key: Keypair,
     station: PublicKey,
@@ -121,9 +115,6 @@ impl Member {
         }
     }
 
-    /// Calls `method` and returns the `error` object of the reply exactly as the
-    /// station wrote it, after checking that the rest of the signed JSON is the
-    /// bound version-2 envelope and nothing else.
     async fn refusal(&mut self, method: &str, params: &str) -> String {
         self.nonce += 1;
         let client = ChannelClient::new(format!("127.0.0.1:{}", self.port), self.station);
@@ -133,8 +124,7 @@ impl Member {
         let body = post_rpc(self.port, &request).await;
         let sealed_reply = SealedBox::from_bytes(&body).unwrap();
         let frame = sealed::open(&sealed_reply, self.key.secret_key(), TRANSPORT_CONTEXT).unwrap();
-        // payload_len(4) ‖ payload ‖ signature(64)
-        let json = std::str::from_utf8(&frame[4..frame.len() - 64]).unwrap();
+        let json = std::str::from_utf8(&frame[LENGTH_PREFIX..frame.len() - SIGNATURE]).unwrap();
         let head = format!(
             "{{\"v\":2,\"nonce\":{},\"recipient\":\"{}\",\"request_hash\":\"{}\",\"error\":",
             sent.nonce,
@@ -168,8 +158,6 @@ async fn post_rpc(port: u16, body: &[u8]) -> Vec<u8> {
     raw.split_off(split + 4)
 }
 
-/// A `submit_proposal` params object for a proposal from `sender` to `receiver`,
-/// signed by `sender`.
 fn proposal_params(sender: &Keypair, receiver: &Address, amount_centi: i64) -> String {
     let now = now_secs();
     let proposal = TransactionProposal::new(
@@ -190,8 +178,6 @@ fn proposal_params(sender: &Keypair, receiver: &Address, amount_centi: i64) -> S
     format!("{{\"signed_proposal\":\"{}\"}}", hex(&frame))
 }
 
-/// The params object carrying `payload` as a record signed by `author` under
-/// `field`, as a phone frames every write.
 fn signed_params<T>(field: &str, payload: T, author: &Keypair) -> String
 where
     T: Clone + Into<dcbor::CBOR>,
@@ -233,7 +219,6 @@ async fn refusals_keep_their_bytes_on_every_door() {
         cast_at: now_secs(),
     };
 
-    // --- operator socket -------------------------------------------------
     assert_eq!(
         socket_line(&socket, b"not json").await,
         r#"{"id":"","error":{"code":-32600,"message":"malformed request: expected ident at line 1 column 2"}}"#,
@@ -269,7 +254,6 @@ async fn refusals_keep_their_bytes_on_every_door() {
         r#"{"id":"t","error":{"code":-32602,"message":"transaction not found"}}"#,
     );
 
-    // --- member channel --------------------------------------------------
     for (method, params, expected) in [
         (
             "frobnicate",
@@ -350,7 +334,6 @@ async fn refusals_keep_their_bytes_on_every_door() {
         assert_eq!(member.refusal(method, &params).await, expected, "{method}");
     }
 
-    // --- a station fault, on both doors -----------------------------------
     rusqlite::Connection::open(dir.path().join(DB_FILE))
         .unwrap()
         .execute_batch("DROP TABLE receipt_deliveries;")
@@ -369,7 +352,6 @@ async fn refusals_keep_their_bytes_on_every_door() {
         r#"{"code":-32603,"message":"sqlite: no such table: receipt_deliveries"}"#,
     );
 
-    // --- peer port ---------------------------------------------------------
     let peer = TcpStream::connect(("127.0.0.1", PEER_PORT)).await.unwrap();
     assert_eq!(
         line_round_trip(peer, br#"{"id":"p","method":"balance"}"#).await,

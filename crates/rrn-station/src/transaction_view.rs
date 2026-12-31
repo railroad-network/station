@@ -94,6 +94,7 @@ pub(crate) fn listing_title(
     let bytes: [u8; 32] = crate::core::unhex(listing_hex)?.try_into().ok()?;
     let listing_id = ListingId(Hash::from_bytes(bytes));
     listing_records(log, &listing_id, station)
+        .inspect_err(|e| tracing::error!(cause = %e, "could not read a transaction's listing"))
         .ok()?
         .current()
         .map(|listing| listing.title)

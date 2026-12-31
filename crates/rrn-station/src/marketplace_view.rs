@@ -298,6 +298,7 @@ pub fn detail(
     // would read as.
     let composite = provider_composite(db, &listing.provider, now);
     let vouches = crate::vouch_view::member_vouch_counts(db, &listing.provider)
+        .inspect_err(|e| tracing::error!(cause = %e, "could not count a provider's vouches"))
         .map(|counts| counts.received)
         .unwrap_or(0);
 
@@ -422,6 +423,13 @@ fn provider_composite(db: &Database, provider: &Address, now: i64) -> f32 {
         provider,
         crate::reputation_view::BAND_MAX_AGE_SECS,
     )
+    .inspect_err(|e| {
+        tracing::error!(
+            member = %provider,
+            cause = %e,
+            "could not read a standing; reading it as unscored"
+        )
+    })
     .ok()
     .flatten()
     .filter(|profile| now - profile.last_updated <= rrn_marketplace::search::MAX_SNAPSHOT_AGE_SECS)

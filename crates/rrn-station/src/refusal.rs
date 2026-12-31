@@ -1,9 +1,7 @@
 //! The one type a refusal is built as, whichever door it leaves by: the
 //! operator socket, the peer port, or the sealed member channel.
-//!
-//! The wire forms, [`rpc::RpcError`] and [`ResponseError`], are made from a
-//! [`Refusal`] and from nothing else in the station.
 
+use std::error::Error;
 use std::fmt::Display;
 
 use crate::rpc;
@@ -15,6 +13,7 @@ use crate::rpc_envelope::ResponseError;
 pub struct Refusal {
     code: i32,
     message: String,
+    fault: Option<String>,
 }
 
 impl Refusal {
@@ -22,6 +21,7 @@ impl Refusal {
         Refusal {
             code,
             message: message.into(),
+            fault: None,
         }
     }
 
@@ -42,7 +42,8 @@ impl Refusal {
 
     /// The station failed while executing the request.
     pub fn internal(cause: impl Display) -> Self {
-        Self::new(rpc::INTERNAL_ERROR, cause.to_string())
+        let message = cause.to_string();
+        Self::new(rpc::INTERNAL_ERROR, message.clone()).recorded_as(message)
     }
 
     /// A write sent to a read-replica.
@@ -54,6 +55,20 @@ impl Refusal {
     /// replica.
     pub fn peer_not_allowed() -> Self {
         Self::new(rpc::PEER_NOT_ALLOWED, rpc::PEER_NOT_ALLOWED_MESSAGE)
+    }
+
+    pub(crate) fn answered_as_invalid_params(mut self) -> Self {
+        self.code = rpc::INVALID_PARAMS;
+        self
+    }
+
+    pub(crate) fn recorded_as(mut self, cause: impl Into<String>) -> Self {
+        self.fault = Some(cause.into());
+        self
+    }
+
+    pub(crate) fn fault(&self) -> Option<&str> {
+        self.fault.as_deref()
     }
 
     /// The code the caller receives.
@@ -83,4 +98,16 @@ impl From<Refusal> for ResponseError {
             message: refusal.message,
         }
     }
+}
+
+pub(crate) fn is_station_fault(error: &(dyn Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |e| (*e).source()).any(|e| {
+        match e.downcast_ref::<rrn_storage::Error>() {
+            // The log refuses a record whose signature does not verify, which
+            // is the author's mistake.
+            Some(rrn_storage::Error::InvalidSignature) => false,
+            Some(_) => true,
+            None => e.is::<rrn_reputation::Error>(),
+        }
+    })
 }

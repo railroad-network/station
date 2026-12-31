@@ -101,28 +101,30 @@ pub struct VouchRow {
 /// The events after `after_seq` (exclusive) through `tail` (inclusive) that are
 /// relevant to `member`, oldest first. Bounds are log seqs; `after_seq` is the
 /// mobile's cursor and `tail` the current log tail the caller already observed.
+///
+/// The second value says why the read fell short, if it did. It is returned
+/// rather than logged because a parked subscriber reads again on every append:
+/// the caller logs it with the batch it actually sends.
 pub fn events_since(
     db: &Database,
     member: &Address,
     after_seq: u64,
     tail: u64,
     station: &PublicKey,
-) -> Vec<Event> {
+) -> (Vec<Event>, Option<String>) {
     let log = AppendLog::new(db);
     let snapshot = match LedgerSnapshot::derive(&log, station) {
         Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(error = %e, "events_since: could not derive snapshot");
-            return Vec::new();
-        }
+        Err(e) => return (Vec::new(), Some(format!("could not derive snapshot: {e}"))),
     };
+    let mut failure = None;
 
     let mut out = Vec::new();
     for entry in log.iter_from(after_seq.saturating_add(1)) {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                tracing::warn!(error = %e, "events_since: log read error");
+                failure = Some(format!("log read error: {e}"));
                 break;
             }
         };
@@ -158,7 +160,7 @@ pub fn events_since(
             });
         }
     }
-    out
+    (out, failure)
 }
 
 /// Classifies one stored log payload into `(kind, transaction id)` **if** it is
@@ -331,6 +333,16 @@ mod tests {
         AppendLog::new(db)
             .append(SignedPayload::sign(rec, station), 0)
             .unwrap();
+    }
+
+    fn events_since(
+        db: &Database,
+        member: &Address,
+        after_seq: u64,
+        tail: u64,
+        station: &PublicKey,
+    ) -> Vec<Event> {
+        super::events_since(db, member, after_seq, tail, station).0
     }
 
     fn kinds(events: &[Event]) -> Vec<EventKind> {

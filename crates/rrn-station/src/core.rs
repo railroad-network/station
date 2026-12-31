@@ -12,6 +12,7 @@
 //! receiving commands over a [`std::sync::mpsc`] channel and replying over Tokio
 //! oneshots — which can be fulfilled from any thread.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
@@ -114,7 +115,7 @@ use crate::paired::PairedMobiles;
 use crate::pairing::{
     self, PairError, PairFinish, PairFinished, PairOffer, PairStart, PendingPair, PendingStage,
 };
-use crate::refusal::Refusal;
+use crate::refusal::{is_station_fault, Refusal};
 use crate::reputation_view;
 use crate::rpc_client::{MAX_LOG_RANGE_ENTRIES, MAX_LOG_RANGE_PAGE_BYTES};
 use crate::rpc_envelope::{self, ChannelError, ReplyBinding, RequestEnvelope, ResponseEnvelope};
@@ -279,6 +280,8 @@ pub enum Command {
         /// What the reply must answer: the subscribe request's version, nonce,
         /// member key (the reply is sealed to it), and request hash.
         binding: ReplyBinding,
+        /// Whether this request has already logged a failed event read.
+        reported: bool,
         /// Return a sealed empty batch even with no events (the timeout path).
         force: bool,
         /// The sealed response, or `None` when there is still nothing.
@@ -350,6 +353,8 @@ pub enum SubscribeOutcome {
         /// What the eventual reply (events or a heartbeat) must answer — built
         /// when the subscribe request was authenticated.
         binding: ReplyBinding,
+        /// Whether a failed event read was already logged for this request.
+        reported: bool,
     },
 }
 
@@ -655,6 +660,7 @@ impl CoreHandle {
         member: Address,
         last_seen: u64,
         binding: ReplyBinding,
+        reported: bool,
         force: bool,
     ) -> Option<Vec<u8>> {
         let (reply, rx) = oneshot::channel();
@@ -664,6 +670,7 @@ impl CoreHandle {
                 member,
                 last_seen,
                 binding,
+                reported,
                 force,
                 reply,
             })
@@ -1073,10 +1080,12 @@ impl Core {
                 member,
                 last_seen,
                 binding,
+                reported,
                 force,
                 reply,
             } => {
-                let _ = reply.send(self.do_collect_events(member, last_seen, &binding, force));
+                let _ = reply
+                    .send(self.do_collect_events(member, last_seen, &binding, reported, force));
             }
             Command::Shutdown => {
                 tracing::info!("core shutting down");
@@ -2822,7 +2831,7 @@ impl Core {
             // record about a listing this station never saw created.
             Ok(None) => return,
             Err(e) => {
-                tracing::warn!(error = %e, "could not compute listing state for reindex");
+                tracing::error!(error = %e, "could not compute listing state for reindex");
                 return;
             }
         };
@@ -2835,7 +2844,7 @@ impl Core {
             _ => self.listings.remove(&self.db, listing_id),
         };
         if let Err(e) = result {
-            tracing::warn!(error = %e, "could not update the marketplace index");
+            tracing::error!(error = %e, "could not update the marketplace index");
         }
     }
 
@@ -4380,7 +4389,7 @@ impl Core {
             .ok_or(invalid_params("no Charter has been published"))?;
         let mut log = AppendLog::new(&self.db);
         append_proposal(&mut log, signed, &self.db, &station, &charter, now)
-            .map_err(|e| invalid_params(e.to_string()))?;
+            .map_err(governance_write_err)?;
         Ok(serde_json::json!({ "proposal_id": proposal_id }))
     }
 
@@ -4400,8 +4409,7 @@ impl Core {
         let now = self.clock.now();
         let station = self.wallet.address.public_key();
         let mut log = AppendLog::new(&self.db);
-        append_cosign(&mut log, signed, &self.db, station, now)
-            .map_err(|e| invalid_params(e.to_string()))?;
+        append_cosign(&mut log, signed, &self.db, station, now).map_err(governance_write_err)?;
         let records = rrn_governance::proposal::proposal_records(
             &AppendLog::new(&self.db),
             &id,
@@ -4447,8 +4455,7 @@ impl Core {
         let now = self.clock.now();
         let station = self.wallet.address.public_key();
         let mut log = AppendLog::new(&self.db);
-        append_vote(&mut log, signed, &self.db, station, now)
-            .map_err(|e| invalid_params(e.to_string()))?;
+        append_vote(&mut log, signed, &self.db, station, now).map_err(governance_write_err)?;
         Ok(serde_json::json!({ "ok": true }))
     }
 
@@ -5432,7 +5439,12 @@ impl Core {
             // A storage fault is an internal failure, not a refusal — abort the
             // bundle rather than issue a receipt that misrepresents it.
             Err(rrn_ledger::Error::Storage(e)) => Err(BundleIngestError::Internal(e.to_string())),
-            Err(e) => Ok(refused_disposition(map_refusal(&e))),
+            Err(e) => {
+                if matches!(e, rrn_ledger::Error::Invalid(_)) {
+                    tracing::error!(cause = %e, "the station failed a carried record");
+                }
+                Ok(refused_disposition(map_refusal(&e)))
+            }
         }
     }
 
@@ -5753,7 +5765,7 @@ impl Core {
             Err(rrn_governance::proposal::ProposalError::AlreadyProposed(_)) => {
                 self.gov_known(bytes)
             }
-            Err(_) => Ok(refused_disposition(RefusalReason::Rejected)),
+            Err(e) => Ok(unadmitted(&e)),
         }
     }
 
@@ -5785,7 +5797,7 @@ impl Core {
             Err(rrn_governance::proposal::ProposalError::AlreadyCosigned { .. }) => {
                 self.gov_known(bytes)
             }
-            Err(_) => Ok(refused_disposition(RefusalReason::Rejected)),
+            Err(e) => Ok(unadmitted(&e)),
         }
     }
 
@@ -5816,7 +5828,7 @@ impl Core {
         ) {
             Ok(entry) => Ok(Disposition::Admitted { seq: entry.seq }),
             Err(rrn_governance::vote::VoteError::AlreadyVoted { .. }) => self.gov_known(bytes),
-            Err(_) => Ok(refused_disposition(RefusalReason::Rejected)),
+            Err(e) => Ok(unadmitted(&e)),
         }
     }
 
@@ -5843,7 +5855,7 @@ impl Core {
         match emergency::append_declaration(&mut log, signed, &self.db, &station, now) {
             Ok(entry) => Ok(Disposition::Admitted { seq: entry.seq }),
             Err(emergency::EmergencyError::AlreadyPresent) => self.gov_known(bytes),
-            Err(_) => Ok(refused_disposition(RefusalReason::Rejected)),
+            Err(e) => Ok(unadmitted(&e)),
         }
     }
 
@@ -5881,7 +5893,7 @@ impl Core {
             Err(emergency::EmergencyError::AlreadyActivated { .. }) => {
                 Ok(refused_disposition(RefusalReason::AlreadyActivated))
             }
-            Err(_) => Ok(refused_disposition(RefusalReason::Rejected)),
+            Err(e) => Ok(unadmitted(&e)),
         }
     }
 
@@ -5912,7 +5924,7 @@ impl Core {
         ) {
             Ok(entry) => Ok(Disposition::Admitted { seq: entry.seq }),
             Err(emergency::EmergencyError::AlreadyPresent) => self.gov_known(bytes),
-            Err(_) => Ok(refused_disposition(RefusalReason::Rejected)),
+            Err(e) => Ok(unadmitted(&e)),
         }
     }
 
@@ -6349,14 +6361,19 @@ impl Core {
         }
         let last_seen = parse_subscribe_cursor(&envelope.params);
         let member = Address::from_public_key(envelope.signer);
-        let tail = self.tail_seq();
-        let events =
-            events::events_since(&self.db, &member, last_seen, tail, &self.station_pubkey());
+        let (tail, events, failure) = self.event_batch(&member, last_seen);
+        // Logged on arrival: the phone may hang up before a parked request is
+        // answered.
+        let reported = failure.is_some();
+        if let Some(cause) = failure {
+            log_short_batch(&cause);
+        }
         if events.is_empty() {
             Ok(SubscribeOutcome::Waiting {
                 member,
                 last_seen,
                 binding,
+                reported,
             })
         } else {
             let sealed = self
@@ -6375,15 +6392,29 @@ impl Core {
         member: Address,
         last_seen: u64,
         binding: &ReplyBinding,
+        reported: bool,
         force: bool,
     ) -> Option<Vec<u8>> {
-        let tail = self.tail_seq();
-        let events =
-            events::events_since(&self.db, &member, last_seen, tail, &self.station_pubkey());
+        let (tail, events, failure) = self.event_batch(&member, last_seen);
         if events.is_empty() && !force {
             return None;
         }
+        if let Some(cause) = failure.filter(|_| !reported) {
+            log_short_batch(&cause);
+        }
         self.seal_subscribe_reply(binding, tail, events)
+    }
+
+    /// The log tail, `member`'s events past `last_seen` up to it, and why the
+    /// read fell short of them if it did.
+    fn event_batch(&self, member: &Address, last_seen: u64) -> (u64, Vec<Event>, Option<String>) {
+        let (tail, unreadable) = match AppendLog::new(&self.db).tail() {
+            Ok(entry) => (entry.map_or(0, |e| e.seq), None),
+            Err(e) => (0, Some(format!("could not read the log tail: {e}"))),
+        };
+        let (events, failure) =
+            events::events_since(&self.db, member, last_seen, tail, &self.station_pubkey());
+        (tail, events, failure.or(unreadable))
     }
 
     /// Builds the subscribe response (`{last_seen_event_id, events}` as the
@@ -6410,7 +6441,16 @@ impl Core {
     ) -> ResponseEnvelope {
         match self.route_channel_method(envelope) {
             Ok(result) => ResponseEnvelope::ok(binding, result.to_string()),
-            Err(refusal) => ResponseEnvelope::err(binding, refusal),
+            Err(refusal) => {
+                if let Some(cause) = refusal.fault() {
+                    tracing::error!(
+                        method = %envelope.method,
+                        %cause,
+                        "the station failed a member's request"
+                    );
+                }
+                ResponseEnvelope::err(binding, refusal)
+            }
         }
     }
 
@@ -6684,7 +6724,7 @@ impl Core {
         let mut log = AppendLog::new(&self.db);
         let now = self.clock.now();
         rrn_marketplace::lifecycle::append_listing_created(&mut log, signed, now)
-            .map_err(|e| invalid_params(e.to_string()))?;
+            .map_err(marketplace_write_err)?;
         // Bring browse in step in the same call that published, as the operator
         // path does, so the listing is findable the moment the reply returns.
         self.reindex_listing(&listing_id);
@@ -6716,8 +6756,7 @@ impl Core {
         let station_pk = self.station_keypair().public_key();
         let mut log = AppendLog::new(&self.db);
         let now = self.clock.now();
-        append_listing_closed(&mut log, signed, &station_pk, now)
-            .map_err(|e| invalid_params(e.to_string()))?;
+        append_listing_closed(&mut log, signed, &station_pk, now).map_err(marketplace_write_err)?;
         self.reindex_listing(&listing_id);
         Ok(serde_json::json!({
             "listing_id": hex(&listing_id.to_bytes()),
@@ -6755,7 +6794,7 @@ impl Core {
         let mut log = AppendLog::new(&self.db);
         let now = self.clock.now();
         rrn_marketplace::lifecycle::append_listing_updated(&mut log, signed, &station_pk, now)
-            .map_err(|e| invalid_params(e.to_string()))?;
+            .map_err(marketplace_write_err)?;
         self.reindex_listing(&listing_id);
         Ok(serde_json::json!({
             "listing_id": hex(&listing_id.to_bytes()),
@@ -6819,7 +6858,7 @@ impl Core {
             in_community,
             now,
         )
-        .map_err(|e| invalid_params(e.to_string()))?;
+        .map_err(marketplace_write_err)?;
         Ok(serde_json::json!({ "inquiry_id": hex(&inquiry_id.to_bytes()) }))
     }
 
@@ -6868,7 +6907,7 @@ impl Core {
         rrn_marketplace::inquiry::append_inquiry_message(
             &mut log, signed, station_pk, &admits, now,
         )
-        .map_err(|e| invalid_params(e.to_string()))?;
+        .map_err(marketplace_write_err)?;
         Ok(serde_json::json!({ "inquiry_id": hex(&inquiry_id.to_bytes()) }))
     }
 
@@ -6895,7 +6934,7 @@ impl Core {
         let admits = self.inquiry_admits(now);
         let mut log = AppendLog::new(&self.db);
         rrn_marketplace::inquiry::append_inquiry_closed(&mut log, signed, station_pk, &admits, now)
-            .map_err(|e| invalid_params(e.to_string()))?;
+            .map_err(marketplace_write_err)?;
         Ok(serde_json::json!({ "inquiry_id": hex(&inquiry_id.to_bytes()) }))
     }
 
@@ -6960,12 +6999,12 @@ impl Core {
             return Err(invalid_params("the contract's buyer is not its signer"));
         }
         self.first_period_fits(&signed.payload, now)
-            .map_err(|e| invalid_params(e.to_string()))?;
+            .map_err(|e| ledger_err(e).answered_as_invalid_params())?;
         let mut log = AppendLog::new(&self.db);
         rrn_marketplace::contract::append_service_contract(
             &mut log, signed, station_pk, &admits, now,
         )
-        .map_err(|e| invalid_params(e.to_string()))?;
+        .map_err(marketplace_write_err)?;
         // A fresh contract has charged nothing, so it stands `active` at `now`.
         Ok(serde_json::json!({
             "contract_id": hex(&contract_id.to_bytes()),
@@ -7002,7 +7041,7 @@ impl Core {
         let admits = self.inquiry_admits(now);
         let records =
             check_contract_termination(&AppendLog::new(&self.db), &signed, station_pk, &admits)
-                .map_err(|e| invalid_params(e.to_string()))?;
+                .map_err(marketplace_write_err)?;
         if signed.payload.terminated_by == TerminatedBy::Provider {
             self.charge_before_provider_termination(&records, now)
                 .map_err(|e| internal(format!("{e:#}")))?;
@@ -7011,7 +7050,7 @@ impl Core {
         rrn_marketplace::contract::append_contract_termination(
             &mut log, signed, station_pk, &admits, now,
         )
-        .map_err(|e| invalid_params(e.to_string()))?;
+        .map_err(marketplace_write_err)?;
         Ok(serde_json::json!({ "contract_id": hex(&contract_id.to_bytes()) }))
     }
 
@@ -7191,7 +7230,7 @@ impl Core {
         };
         let now = self.clock.now();
         let listings =
-            marketplace_view::search(&self.listings, &self.db, query, now).map_err(internal)?;
+            marketplace_view::search(&self.listings, &self.db, query, now).map_err(search_err)?;
         ok(&serde_json::json!({ "listings": listings }))
     }
 
@@ -7252,8 +7291,14 @@ impl Core {
     /// belonging to this station's single community (Phase 1). Built per call so
     /// it carries the current clock; borrows `&self.db`.
     fn inquiry_admits(&self, now: i64) -> impl Fn(&Listing, &Address) -> bool + '_ {
+        // One read per buyer: a replay asks about every inquiry on the log, and
+        // a standing that cannot be read is logged each time it is read.
+        let composites = RefCell::new(BTreeMap::new());
         move |listing: &Listing, buyer: &Address| {
-            let composite = marketplace_view::capped_composite(&self.db, buyer, now);
+            let composite = *composites
+                .borrow_mut()
+                .entry(buyer.public_key().to_bytes())
+                .or_insert_with(|| marketplace_view::capped_composite(&self.db, buyer, now));
             let in_community = listing.community == VOUCH_COMMUNITY;
             rrn_marketplace::inquiry::check_requirements(
                 &listing.requirements,
@@ -7792,13 +7837,23 @@ enum BundleIngestError {
 }
 
 impl BundleIngestError {
-    /// The refusal the caller is answered with.
     fn refusal(self) -> Refusal {
         match self {
             BundleIngestError::Malformed(m) => invalid_params(format!("malformed bundle: {m}")),
             BundleIngestError::Internal(m) => internal(m),
         }
     }
+}
+
+fn unadmitted(e: &(dyn std::error::Error + 'static)) -> Disposition {
+    if is_station_fault(e) {
+        tracing::error!(cause = %e, "the station failed a carried record");
+    }
+    refused_disposition(RefusalReason::Rejected)
+}
+
+fn log_short_batch(cause: &str) {
+    tracing::error!(method = "subscribe", %cause, "the station failed a member's request");
 }
 
 /// Reads a DTN-carried record's `kind` discriminator from its canonical bytes,
@@ -8112,8 +8167,6 @@ fn internal(e: impl std::fmt::Display) -> Refusal {
     Refusal::internal(e)
 }
 
-/// The refusal a read-replica answers a write `method` with, on the operator
-/// socket and the mobile channel alike (ADR-0020 §7).
 fn read_replica_refusal(method: &str) -> Refusal {
     Refusal::read_replica(format!(
         "this station is a read-replica and does not admit records (ADR-0020 §7); \
@@ -8302,10 +8355,31 @@ fn recurring_terms_from(
 fn marketplace_err(e: rrn_marketplace::Error) -> Refusal {
     use rrn_marketplace::Error::*;
     match e {
-        Storage(_) | Tantivy(_) | Index(_) => internal(e),
+        Storage(_) | Tantivy(_) | Index(_) | BadQuery { .. } => internal(e),
         Listing(_) | Lifecycle(_) | Need(_) | Inquiry(_) | Contract(_) => {
             invalid_params(e.to_string())
         }
+    }
+}
+
+fn marketplace_write_err(e: rrn_marketplace::Error) -> Refusal {
+    marketplace_err(e).answered_as_invalid_params()
+}
+
+fn search_err(e: rrn_marketplace::Error) -> Refusal {
+    match e {
+        rrn_marketplace::Error::BadQuery { .. } => {
+            internal(e).recorded_as("the search index would not parse a member's query")
+        }
+        e => internal(e),
+    }
+}
+
+fn governance_write_err(e: impl std::error::Error + 'static) -> Refusal {
+    if is_station_fault(&e) {
+        internal(e).answered_as_invalid_params()
+    } else {
+        invalid_params(e.to_string())
     }
 }
 
@@ -9357,14 +9431,13 @@ mod tests {
         .unwrap();
     }
 
-    /// A channel envelope for `method` with `params`, signed by `signer`. The
-    /// marketplace read methods authorize on nothing but being a paired mobile,
-    /// so the envelope's other fields do not matter to them.
-    /// The code and message a refusal puts on the wire.
     fn wire(refusal: Refusal) -> (i32, String) {
         (refusal.code(), refusal.message().to_string())
     }
 
+    /// A channel envelope for `method` with `params`, signed by `signer`. The
+    /// marketplace read methods authorize on nothing but being a paired mobile,
+    /// so the envelope's other fields do not matter to them.
     fn envelope(signer: &Keypair, method: &str, params: serde_json::Value) -> RequestEnvelope {
         RequestEnvelope {
             v: rpc_envelope::ENVELOPE_V2,
@@ -17447,5 +17520,431 @@ mod tests {
         assert_eq!(e.code, rpc::READ_REPLICA);
         let listed = call(&mut replica, "list_enrolled", serde_json::json!({}));
         assert!(listed["members"].as_array().unwrap().is_empty());
+    }
+
+    fn errors_logged<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::ERROR)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let value = tracing::subscriber::with_default(subscriber, f);
+        let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        (value, text.lines().map(str::to_string).collect())
+    }
+
+    fn core_on_disk() -> (Core, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("station.db")).unwrap();
+        migrations::run(&db).unwrap();
+        (core_on(db), dir)
+    }
+
+    fn break_database(dir: &tempfile::TempDir, sql: &str) {
+        rusqlite::Connection::open(dir.path().join("station.db"))
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    }
+
+    const DISK_FULL: &str = "CREATE TRIGGER disk_full BEFORE INSERT ON log_entries \
+                             BEGIN SELECT RAISE(ABORT, 'disk is full'); END;";
+
+    fn reply_binding(env: &RequestEnvelope) -> ReplyBinding {
+        ReplyBinding {
+            v: env.v,
+            nonce: env.nonce,
+            recipient: env.signer,
+            request_hash: [0; 32],
+        }
+    }
+
+    fn dispatch(core: &mut Core, env: &RequestEnvelope) -> (ResponseEnvelope, Vec<String>) {
+        errors_logged(|| core.dispatch_channel_call(env, &reply_binding(env)))
+    }
+
+    fn channel_listing(provider: &Keypair, title: &str) -> Listing {
+        let template = test_listing(provider, title, Some(NOW + 1_000));
+        Listing::new(
+            template.provider,
+            VOUCH_COMMUNITY.into(),
+            template.surface,
+            template.category,
+            template.title,
+            template.description,
+            template.pricing,
+            template.availability,
+            template.requirements,
+            template.oracle_tier,
+            template.federation_visible,
+            template.created_at,
+            template.expires_at,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_station_failure_is_logged_once_with_its_cause() {
+        let (mut core, dir) = core_on_disk();
+        break_database(&dir, "DROP TABLE receipt_deliveries;");
+        let env = envelope(
+            &Keypair::generate(),
+            "receipts_fetch",
+            serde_json::json!({}),
+        );
+
+        let (reply, logged) = dispatch(&mut core, &env);
+
+        assert_eq!(reply.error.unwrap().code, rpc::INTERNAL_ERROR);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("receipts_fetch"), "{logged:?}");
+        assert!(logged[0].contains("no such table"), "{logged:?}");
+    }
+
+    #[test]
+    fn a_failed_write_is_logged_though_the_phone_is_told_its_request_was_bad() {
+        let (mut core, dir) = core_on_disk();
+        break_database(&dir, DISK_FULL);
+        let member = Keypair::generate();
+        let listing = channel_listing(&member, "Eggs from the north field");
+        let env = envelope(
+            &member,
+            "submit_listing",
+            serde_json::json!({ "signed_listing": record_hex(listing, &member) }),
+        );
+
+        let (reply, logged) = dispatch(&mut core, &env);
+
+        assert_eq!(reply.error.unwrap().code, rpc::INVALID_PARAMS);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("disk is full"), "{logged:?}");
+        assert!(!logged[0].contains("north field"), "{logged:?}");
+    }
+
+    #[test]
+    fn an_unreadable_log_under_a_governance_write_is_logged() {
+        let (mut core, dir) = core_on_disk();
+        break_database(&dir, "DROP TABLE log_entries;");
+        let member = Keypair::generate();
+        let vote = Vote {
+            proposal_id: ProposalId(zero()),
+            voter: Address::from_public_key(member.public_key()),
+            choice: VoteChoice::Yes,
+            cast_at: NOW,
+        };
+        let env = envelope(
+            &member,
+            "governance_submit_vote",
+            serde_json::json!({ "signed_vote": record_hex(vote, &member) }),
+        );
+
+        let (reply, logged) = dispatch(&mut core, &env);
+
+        assert_eq!(reply.error.unwrap().code, rpc::INVALID_PARAMS);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("no such table"), "{logged:?}");
+    }
+
+    #[test]
+    fn what_a_member_searched_for_stays_out_of_the_log() {
+        let mut core = test_core();
+        let member = Keypair::generate();
+        let listing = channel_listing(&member, "Eggs");
+        let publish = envelope(
+            &member,
+            "submit_listing",
+            serde_json::json!({ "signed_listing": record_hex(listing, &member) }),
+        );
+        core.route_channel_method(&publish).unwrap();
+        let env = envelope(
+            &member,
+            "marketplace_search",
+            serde_json::json!({ "text": "insulin:ration" }),
+        );
+
+        let (reply, logged) = dispatch(&mut core, &env);
+
+        let error = reply.error.unwrap();
+        assert_eq!(error.code, rpc::INTERNAL_ERROR);
+        let quoted = "index: bad query \"insulin:ration\": ";
+        assert!(error.message.starts_with(quoted), "{}", error.message);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("marketplace_search"), "{logged:?}");
+        assert!(!logged[0].contains("insulin"), "{logged:?}");
+        assert!(!logged[0].contains("ration"), "{logged:?}");
+    }
+
+    #[test]
+    fn a_callers_mistake_is_not_logged_as_a_station_failure() {
+        let mut core = test_core();
+        let member = Keypair::generate();
+        for (method, params) in [
+            ("nope", serde_json::json!({})),
+            ("submit_listing", serde_json::json!({})),
+            (
+                "marketplace_listing",
+                serde_json::json!({ "listing_id": "zz" }),
+            ),
+            (
+                "submit_listing",
+                serde_json::json!({
+                    "signed_listing":
+                        record_hex(test_listing(&member, "Elsewhere", None), &member)
+                }),
+            ),
+        ] {
+            let (reply, logged) = dispatch(&mut core, &envelope(&member, method, params));
+            assert!(reply.error.is_some(), "{method}");
+            assert!(logged.is_empty(), "{method}: {logged:?}");
+        }
+    }
+
+    #[test]
+    fn a_carried_record_the_station_could_not_write_is_logged() {
+        let (mut core, dir) = core_on_disk();
+        let founder = Keypair::generate();
+        call(
+            &mut core,
+            "governance_init_charter",
+            serde_json::json!({
+                "community_id": "commons",
+                "founder_secrets_hex": [hex(&founder.secret_key().to_bytes())],
+            }),
+        );
+        break_database(&dir, DISK_FULL);
+        let proposal = Proposal::new(
+            Address::from_public_key(founder.public_key()),
+            "Quiet hours".into(),
+            "No power tools after 9pm.".into(),
+            ProposalKind::Statute,
+            900,
+        )
+        .unwrap();
+        let signed = SignedPayload::sign(proposal, &founder);
+        let entry = outbox_entry(&founder, 0, zero(), &signed, 900);
+        let env = envelope(
+            &founder,
+            "bundle_submit",
+            serde_json::json!({ "bundle_hex": encode_bundle(&[entry], NOW) }),
+        );
+
+        let (reply, logged) = dispatch(&mut core, &env);
+
+        assert!(reply.error.is_none(), "{:?}", reply.error);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("disk is full"), "{logged:?}");
+        assert!(!logged[0].contains("Quiet hours"), "{logged:?}");
+    }
+
+    /// A `/subscribe` body from `member`, sealed to the core's station.
+    fn sealed_subscribe(core: &Core, member: &Keypair) -> Vec<u8> {
+        let station = core.station_keypair().public_key();
+        crate::channel_client::ChannelClient::new("", station)
+            .seal_request(member, "subscribe", "{}", 1, core.clock.now())
+            .unwrap()
+            .0
+    }
+
+    fn wake_twice_then_heartbeat(core: &Core, parked: SubscribeOutcome) {
+        let SubscribeOutcome::Waiting {
+            member,
+            last_seen,
+            binding,
+            reported,
+        } = parked
+        else {
+            panic!("the subscribe should have parked");
+        };
+        for force in [false, false, true] {
+            core.do_collect_events(member, last_seen, &binding, reported, force);
+        }
+    }
+
+    #[test]
+    fn events_the_station_could_not_read_are_logged_when_the_request_arrives() {
+        let (mut core, dir) = core_on_disk();
+        core.paired = PairedMobiles::load(dir.path()).unwrap();
+        let member = Keypair::generate();
+        pair(&mut core, &member);
+        break_database(&dir, "DROP TABLE log_entries;");
+        let request = sealed_subscribe(&core, &member);
+
+        // The phone may hang up while parked, so arrival has to record it.
+        let (outcome, logged) = errors_logged(|| core.do_subscribe(request).unwrap());
+
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("no such table"), "{logged:?}");
+
+        let (_, later) = errors_logged(|| wake_twice_then_heartbeat(&core, outcome));
+        assert!(later.is_empty(), "{later:?}");
+    }
+
+    #[test]
+    fn a_read_that_breaks_under_a_parked_subscribe_is_logged_by_its_heartbeat() {
+        let (mut core, dir) = core_on_disk();
+        core.paired = PairedMobiles::load(dir.path()).unwrap();
+        let member = Keypair::generate();
+        pair(&mut core, &member);
+        let request = sealed_subscribe(&core, &member);
+        let outcome = core.do_subscribe(request).unwrap();
+        break_database(&dir, "DROP TABLE log_entries;");
+
+        let (_, logged) = errors_logged(|| wake_twice_then_heartbeat(&core, outcome));
+
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("no such table"), "{logged:?}");
+    }
+
+    #[test]
+    fn a_standing_is_logged_once_however_many_inquiries_ask_for_it() {
+        let (mut core, dir) = core_on_disk();
+        let provider = Keypair::generate();
+        let buyer = Keypair::generate();
+        for title in ["Eggs", "Milk", "Flour"] {
+            let listing = channel_listing(&provider, title);
+            let publish = envelope(
+                &provider,
+                "submit_listing",
+                serde_json::json!({ "signed_listing": record_hex(listing.clone(), &provider) }),
+            );
+            core.route_channel_method(&publish).unwrap();
+            let opened = InquiryOpened::new(
+                listing.id,
+                Address::from_public_key(buyer.public_key()),
+                "Sign me up.".into(),
+                None,
+                NOW,
+            )
+            .unwrap();
+            let open = envelope(
+                &buyer,
+                "submit_inquiry",
+                serde_json::json!({ "signed_inquiry": record_hex(opened, &buyer) }),
+            );
+            core.route_channel_method(&open).unwrap();
+        }
+        break_database(&dir, "DROP TABLE reputation_snapshots;");
+
+        let env = envelope(&provider, "my_inquiries", serde_json::json!({}));
+        let (reply, logged) = dispatch(&mut core, &env);
+
+        assert!(reply.error.is_none(), "{:?}", reply.error);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        let buyer = Address::from_public_key(buyer.public_key()).to_string();
+        assert!(logged[0].contains(&buyer), "{logged:?}");
+    }
+
+    #[test]
+    fn a_bad_signature_on_a_governance_record_is_not_a_station_failure() {
+        let mut core = test_core();
+        let founder = Keypair::generate();
+        call(
+            &mut core,
+            "governance_init_charter",
+            serde_json::json!({
+                "community_id": "commons",
+                "founder_secrets_hex": [hex(&founder.secret_key().to_bytes())],
+            }),
+        );
+        let proposal = Proposal::new(
+            Address::from_public_key(founder.public_key()),
+            "Quiet hours".into(),
+            "No power tools after 9pm.".into(),
+            ProposalKind::Statute,
+            900,
+        )
+        .unwrap();
+        let forged = hex(&rpc_envelope::frame_signed_record(
+            &to_canonical_bytes(proposal),
+            &founder.public_key(),
+            &founder.sign(b"something else"),
+        ));
+        let env = envelope(
+            &founder,
+            "governance_submit_proposal",
+            serde_json::json!({ "signed_proposal": forged }),
+        );
+
+        let (reply, logged) = dispatch(&mut core, &env);
+
+        assert_eq!(reply.error.unwrap().code, rpc::INVALID_PARAMS);
+        assert!(logged.is_empty(), "{logged:?}");
+    }
+
+    #[test]
+    fn a_standing_the_station_could_not_read_is_logged() {
+        let (mut core, dir) = core_on_disk();
+        let provider = Keypair::generate();
+        let listing = channel_listing(&provider, "Eggs");
+        let publish = envelope(
+            &provider,
+            "submit_listing",
+            serde_json::json!({ "signed_listing": record_hex(listing.clone(), &provider) }),
+        );
+        core.route_channel_method(&publish).unwrap();
+        break_database(&dir, "DROP TABLE reputation_snapshots;");
+        let buyer = Keypair::generate();
+        let opened = InquiryOpened::new(
+            listing.id,
+            Address::from_public_key(buyer.public_key()),
+            "Sign me up.".into(),
+            None,
+            NOW,
+        )
+        .unwrap();
+        let env = envelope(
+            &buyer,
+            "submit_inquiry",
+            serde_json::json!({ "signed_inquiry": record_hex(opened, &buyer) }),
+        );
+
+        let (_, logged) = dispatch(&mut core, &env);
+
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("no such table"), "{logged:?}");
+
+        // Search ranks on the same cache.
+        let env = envelope(&buyer, "marketplace_search", serde_json::json!({}));
+        let (reply, logged) = dispatch(&mut core, &env);
+
+        assert!(reply.error.is_none(), "{:?}", reply.error);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("no such table"), "{logged:?}");
+    }
+
+    #[test]
+    fn a_listing_the_station_could_not_index_is_logged() {
+        let (mut core, dir) = core_on_disk();
+        break_database(&dir, "DROP TABLE listings_index;");
+        let provider = Keypair::generate();
+        let listing = channel_listing(&provider, "Eggs from the north field");
+        let env = envelope(
+            &provider,
+            "submit_listing",
+            serde_json::json!({ "signed_listing": record_hex(listing, &provider) }),
+        );
+
+        let (reply, logged) = dispatch(&mut core, &env);
+
+        assert!(reply.error.is_none(), "{:?}", reply.error);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("no such table"), "{logged:?}");
+        assert!(!logged[0].contains("north field"), "{logged:?}");
     }
 }

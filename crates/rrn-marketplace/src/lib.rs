@@ -82,7 +82,7 @@ pub enum Error {
     #[error("search index: {0}")]
     Tantivy(#[from] tantivy::TantivyError),
     /// The derived index is unusable for a reason of our own making — a corrupt
-    /// stored row, an unreadable index directory, a query that would not parse.
+    /// stored row, an unreadable index directory.
     /// Distinct from [`Tantivy`](Error::Tantivy), which is the library
     /// reporting its own trouble.
     ///
@@ -90,6 +90,16 @@ pub enum Error {
     /// ([`search::SearchIndex::rebuild`]) is always available (ADR-0010).
     #[error("index: {0}")]
     Index(String),
+    /// A search query the full-text index would not parse. Its own variant
+    /// because the message quotes what was searched for, which a caller may
+    /// need to keep out of a log.
+    #[error("index: bad query {text:?}: {reason}")]
+    BadQuery {
+        /// The query as asked.
+        text: String,
+        /// The parser's complaint, which can repeat parts of the query.
+        reason: String,
+    },
 }
 
 /// Result specialized to this crate's [`Error`].
