@@ -25,6 +25,8 @@ mod offline_lifecycle;
 mod outage_72h;
 mod pairing;
 mod peer_port;
+#[cfg(unix)]
+mod radio_adapter;
 mod reason_registry;
 mod record_sizes;
 mod refusals;

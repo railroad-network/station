@@ -556,6 +556,159 @@ runpy.run_path("__ADAPTER__", run_name="__main__")
         );
     }
 
+    /// Stand-ins for `RNS` and `LXMF` that print through every route to standard
+    /// output, while being imported and while the adapter runs.
+    const CHATTY_RNS: &str = r#"
+import os, subprocess, sys
+def chatter(when):
+    print(when, "print", flush=True)
+    sys.__stdout__.write(when + " sys.__stdout__\n")
+    sys.__stdout__.flush()
+    os.write(1, (when + " file descriptor 1\n").encode())
+    subprocess.run(["echo", when + " child process"], check=True)
+chatter("importing RNS")
+class Reticulum:
+    TRUNCATED_HASHLENGTH = 128
+    def __init__(self, *a, **k): chatter("attaching")
+class Identity:
+    def to_file(self, path): open(path, "wb").close()
+"#;
+
+    const CHATTY_LXMF: &str = r#"
+import threading, types
+from RNS import chatter
+chatter("importing LXMF")
+class LXMRouter:
+    def __init__(self, storagepath): pass
+    def register_delivery_identity(self, ident, display_name): return types.SimpleNamespace(hash=bytes(16))
+    def announce(self, h): chatter("announcing")
+    def register_delivery_callback(self, cb):
+        def deliver():
+            chatter("delivering")
+            cb(types.SimpleNamespace(source_hash=bytes.fromhex("33" * 16), content=b"validated", signature_validated=True, unverified_reason=None))
+            chatter("delivered")
+        threading.Thread(target=deliver, daemon=True).start()
+"#;
+
+    /// Polls until `done` holds or ten seconds pass.
+    fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(10) {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        done()
+    }
+
+    #[test]
+    fn the_production_adapter_keeps_printed_text_out_of_the_frames() {
+        let Some(python) = python3_on_path() else {
+            eprintln!("skipped: no python3 on PATH to run the production adapter under stubs");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/reticulum/lxmf_adapter.py")
+            .canonicalize()
+            .unwrap();
+        std::fs::write(dir.path().join("RNS.py"), CHATTY_RNS).unwrap();
+        std::fs::write(dir.path().join("LXMF.py"), CHATTY_LXMF).unwrap();
+        let runner = dir.path().join("run_adapter.py");
+        std::fs::write(
+            &runner,
+            format!(
+                "import runpy, sys\nsys.path.insert(0, {stubs:?})\n\
+                 runpy.run_path({adapter:?}, run_name=\"__main__\")\n",
+                stubs = dir.path().to_str().unwrap(),
+                adapter = adapter.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        let transport = ReticulumTransport::spawn(AdapterConfig {
+            python,
+            script: runner,
+            config_dir: dir.path().to_path_buf(),
+            identity_path: dir.path().join("identity"),
+            max_frame_bytes: 500,
+            sustained_bytes_per_sec: None,
+            env: ChildEnv::inherit(),
+        })
+        .unwrap();
+        let mut received = Vec::new();
+        wait_until(|| {
+            received.extend(transport.poll_recv().unwrap());
+            !received.is_empty() || !transport.is_alive()
+        });
+        let alive = transport.is_alive();
+        transport.shutdown();
+        assert_eq!(
+            received,
+            vec![(Endpoint::new("33".repeat(16)), b"validated".to_vec())]
+        );
+        assert!(alive, "the adapter is still heard");
+    }
+
+    /// An adapter that is a shell script.
+    #[cfg(unix)]
+    fn shell_adapter(dir: &std::path::Path, body: &str) -> ReticulumTransport {
+        let script = dir.join("adapter.sh");
+        std::fs::write(&script, body).unwrap();
+        ReticulumTransport::spawn(AdapterConfig {
+            python: "/bin/sh".into(),
+            script,
+            config_dir: dir.to_path_buf(),
+            identity_path: dir.join("identity"),
+            max_frame_bytes: 500,
+            sustained_bytes_per_sec: None,
+            env: ChildEnv::inherit(),
+        })
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_running_adapter_that_can_no_longer_be_heard_counts_as_down() {
+        for (case, output) in [
+            ("a log line", "echo '[Notice] something happened'"),
+            ("a short body", r"printf '\000\000\000\001x'"),
+            (
+                "an endpoint longer than its body",
+                r"printf '\000\000\000\002\000\011'",
+            ),
+            ("output that closes", "exec 1>&-"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            // It stays running, reading its input.
+            let transport = shell_adapter(dir.path(), &format!("{output}\nexec cat >/dev/null\n"));
+            assert!(wait_until(|| !transport.is_alive()), "{case}");
+            transport.shutdown();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_log_output_stops_the_adapter_from_being_heard() {
+        let dir = tempfile::tempdir().unwrap();
+        // A line that is not UTF-8, then far more than a pipe holds with no
+        // newline, then one frame: body 7, endpoint "ab", frame "ok!".
+        let transport = shell_adapter(
+            dir.path(),
+            "printf '\\377\\n' >&2\n\
+             head -c 4000000 /dev/zero >&2 &&\n\
+             printf '\\000\\000\\000\\007\\000\\002abok!'\n\
+             exec cat >/dev/null\n",
+        );
+        let mut received = Vec::new();
+        wait_until(|| {
+            received.extend(transport.poll_recv().unwrap());
+            !received.is_empty()
+        });
+        transport.shutdown();
+        assert_eq!(received, vec![(Endpoint::new("ab"), b"ok!".to_vec())]);
+    }
+
     #[test]
     fn codec_rejects_an_oversize_body_before_allocating() {
         // A 1 GiB length prefix must be refused against the cap, not allocated.
