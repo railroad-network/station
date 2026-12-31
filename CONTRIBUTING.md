@@ -42,6 +42,10 @@ cargo deny check && cargo audit                   # licenses, advisories, bans, 
 ./scripts/install-hooks.sh                        # once: the pre-commit formatting hook
 ```
 
+CI's `gate` check says a pull request may merge; it appears after the other jobs
+end. If ten minutes pass with no job running and no `gate`, look for a merge
+conflict, then `[skip ci]` in the last commit message, then the run's annotations.
+
 Conventions the code and docs follow:
 
 - **No `unsafe` outside `rrn-crypto`.** A workspace-wide lint enforces it.
