@@ -192,8 +192,11 @@ authenticates on `/rpc` and `/subscribe` exactly as before.
 
 ## Errors
 
-A refused request answers with an HTTP status and a short plain-text body,
-which a client may show to the user.
+A refused request answers with an HTTP status and a short plain-text body.
+Neither is signed, so whoever answers at the address can write both. A client
+must not show the body to the user. It may match the body exactly against this
+table to choose its own wording. For a body that matches
+no row, the client chooses its wording from the status alone.
 
 | Body | Status | When |
 |---|---|---|

@@ -358,3 +358,35 @@ locale end to end, in a language the maintainer chooses.
   (the error types this ADR extends)
 - `crates/rrn-mobile-ffi/src/rrn_mobile_ffi.udl` (the typed error enums)
 - mdBook `mdbook-i18n-helpers` (the docs-site pipeline)
+
+## Clarification (2026-12-31) — the reading device strips before it isolates
+
+*In force with the change that appends this section. It states what §2 requires
+of a reader, not what a reader does: at this date neither the phone app nor
+`rrn wallet` does this.*
+
+§2 asks a reader to render member-authored text in an isolating run, and asks
+the member device to strip bidirectional control characters at entry. Entry
+stripping binds only an unmodified client. A record written by any other client
+can carry U+2069 (PDI) followed by U+202E (RLO). The PDI closes the reader's
+isolate, and the override then reverses the reader's own text that follows in
+the same paragraph, digits included. So:
+
+1. **The reading device removes U+202A–U+202E and U+2066–U+2069 from
+   member-authored text wherever it draws it**, and then isolates it. It keeps
+   U+200C, U+200D, U+200E, U+200F and U+061C, which ordinary text in several
+   scripts needs.
+2. **Member text inside one of the reader's own sentences has its line and
+   paragraph breaks replaced with spaces.** An isolate ends where its paragraph
+   ends, and U+000A, U+000D, U+001C–U+001E, U+0085 and U+2029 each end a
+   paragraph.
+3. **The same rules cover other text the reader did not write**, such as a
+   station's advertised name.
+4. **Only the drawn text changes.** The station still accepts any UTF-8, and
+   nothing signed, hashed, compared or sent changes.
+5. **"Never through … a catalog string" means that no catalog holds, translates
+   or reformats an address or a fingerprint.** A catalog sentence may take an
+   address as a named placeholder and insert it unchanged. In a right-to-left
+   sentence the reader isolates the address, or a number beside it can change
+   sides. A whole address or fingerprint that a person must compare is drawn on
+   its own, outside any catalog sentence.
