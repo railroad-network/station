@@ -5489,8 +5489,6 @@ entry citing its ADR or the section that owns it.
 
 ### Cryptographic edges (standing, from Phase 0)
 
-- **Unclamped wallet KDF parameters.** A hostile `.rrnwallet` can specify a
-  very large argon2 `m_cost` (accepted: you only decrypt your own wallet).
 - **GF(256) table-lookup timing in Shamir.** Full cache-timing resistance is not
   claimed; recovery is a rare, local, interactive operation.
 - **No key revocation.** Compromise of any key is non-recoverable by

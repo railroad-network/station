@@ -320,6 +320,8 @@ pub(super) fn find_wallet(
         .map_or(1, std::num::NonZeroUsize::get)
         .min(MAX_SEARCH_THREADS);
     for size in (2..=n).rev() {
+        // A worker returns which subset worked, never the key: a thread's result
+        // waits in a heap block that is freed without being wiped.
         let found = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..threads)
                 .map(|first| {
@@ -329,15 +331,7 @@ pub(super) fn find_wallet(
                             .filter(|picks| picks.count_ones() as usize == size)
                             .skip(first)
                             .step_by(threads)
-                            .find_map(|picks| {
-                                subset.clear();
-                                subset.extend(
-                                    (0..n)
-                                        .filter(|i| picks & (1 << i) != 0)
-                                        .map(|i| shards[i].clone()),
-                                );
-                                Some((picks, key_for(&subset, expected)?))
-                            })
+                            .find(|&picks| key_for(shards, picks, &mut subset, expected).is_some())
                     })
                 })
                 .collect();
@@ -345,9 +339,11 @@ pub(super) fn find_wallet(
             workers
                 .into_iter()
                 .filter_map(|worker| worker.join().expect("subset search does not panic"))
-                .min_by_key(|(picks, _)| *picks)
+                .min()
         });
-        if let Some((picks, secret_key)) = found {
+        if let Some(picks) = found {
+            let secret_key = key_for(shards, picks, &mut Vec::with_capacity(size), expected)
+                .expect("the subset that matched matches again");
             let wallet = WalletContents {
                 secret_key,
                 address: *expected,
@@ -360,9 +356,21 @@ pub(super) fn find_wallet(
     Err(RecoveryError::AddressMismatch)
 }
 
-/// The key `shards` interpolate to, if it is the one behind `expected`.
-fn key_for(shards: &[RawShard], expected: &Address) -> Option<SecretKey> {
-    let mut secret = reconstruct_secret(shards).ok()?;
+/// The key that the shards chosen by the bits of `picks` interpolate to, if it is
+/// the one behind `expected`. `subset` is scratch space for the chosen shards.
+fn key_for(
+    shards: &[RawShard],
+    picks: u32,
+    subset: &mut Vec<RawShard>,
+    expected: &Address,
+) -> Option<SecretKey> {
+    subset.clear();
+    subset.extend(
+        (0..shards.len())
+            .filter(|i| picks & (1 << i) != 0)
+            .map(|i| shards[i].clone()),
+    );
+    let mut secret = reconstruct_secret(subset).ok()?;
     let secret_key = SecretKey::from_bytes(secret);
     secret.zeroize();
     let public = Keypair::from_secret(secret_key.clone()).public_key();
