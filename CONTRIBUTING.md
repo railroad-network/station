@@ -42,6 +42,10 @@ cargo deny check && cargo audit                   # licenses, advisories, bans, 
 ./scripts/install-hooks.sh                        # once: the pre-commit formatting hook
 ```
 
+A pull request is ready to merge when CI's `gate` check is green. If `gate` has
+not appeared in ten minutes, look for a merge conflict, then `[skip ci]` in the
+last commit message, then the run's annotations.
+
 Conventions the code and docs follow:
 
 - **No `unsafe` outside `rrn-crypto`.** A workspace-wide lint enforces it.

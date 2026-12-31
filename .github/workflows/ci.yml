@@ -320,3 +320,25 @@ jobs:
         with:
           name: coverage-report
           path: target/coverage/
+
+  gate:
+    name: gate
+    # `always()`, not `!cancelled()`: GitHub counts a skipped check as passing.
+    if: always()
+    needs: [changes, test, clippy, fmt, deny, audit, fuzz-smoke, at-rest-dmcrypt]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make sure Python can read YAML
+        run: python3 -c 'import yaml' || { sudo apt-get update && sudo apt-get install -y python3-yaml; }
+      - name: Test the gate and the workflow check
+        run: python3 -m unittest discover -s scripts/ci -v
+      - name: Check that the gate sees every pull-request job
+        run: python3 scripts/ci/check-workflows.py
+      - name: Verdict
+        if: always()
+        run: bash scripts/ci/gate.sh
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          MAY_SKIP: ${{ needs.changes.outputs.fuzz == 'false' && 'fuzz-smoke' || '' }}
