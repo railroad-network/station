@@ -638,3 +638,6 @@ describes.
 The wallet's nonce cursor advances for ordinary proposals and certificate
 requests only, and a pending certificate-backed spend does not hold the cursor
 up when `sync` reconciles it with the station.
+§4's cursor also returns to the number of a refused ordinary proposal, and the
+wallet keeps a record of such a proposal until the station shows it dead or
+admitted.

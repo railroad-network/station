@@ -1309,9 +1309,19 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   nonce ordering and records no nonce (ADR-0041), so whoever delivers it first
   cannot make the sender's earlier ordinary proposals stale. Ordinary proposals
   and certificate requests keep the rule. Uniqueness, the cap and
-  `MAX_CERT_BACKED_SPENDS` bound replay. *Residual:* at the upgrade to this rule,
-  an ordinary proposal signed above a cert-backed spend is refused `nonce-gap`
-  but stays admissible until it expires (ADR-0041, upgrade order). (3) **window** — such a spend's
+  `MAX_CERT_BACKED_SPENDS` bound replay. A cert-backed spend does not cancel a
+  refused ordinary proposal, which a courier can deliver until it expires, so
+  `rrn wallet` keeps each refused payment until the station shows it dead or
+  admitted, and meanwhile signs a new payment to that receiver only as an
+  ordinary one with the same number (ADR-0041 decision 3; an exhaustive search,
+  `refused::search`, finds no order that pays a bill twice, and finds one with
+  the guard off). *Residual:* the record is the wallet's: a lost or copied
+  wallet, a backup taken before the refusal, and a second payment signed while
+  the first still shows as pending are not covered. *Residual:* a station clock
+  far behind, or a station restored from an older backup, can admit a payment
+  the wallet was told was dead. *Residual:* upgrading to this rule can lower a
+  member's next nonce and revive refused payments that have not expired; the
+  upgrade steps in ADR-0041 prevent it. (3) **window** — such a spend's
   proposal, its confirmation and the floor's release of it while `Proposed` read
   `spend_admissible_until`, not `expires_at + skew`; a future-dated or inverted
   window is still refused, and the receiver's offline check now refuses both

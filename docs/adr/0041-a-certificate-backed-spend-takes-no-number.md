@@ -41,6 +41,32 @@ the sender's next nonce there for good.
    proposal. Signing the spend does not advance the cursor, and a pending one
    does not hold the cursor up when `sync` reconciles it with the station. This
    amends ADR-0028 §4 for these spends.
+3. **The wallet does not pay a receiver twice while a refused payment to them
+   can still be admitted.** An ordinary proposal refused for a reason that can
+   change (`nonce-gap`, `debt-floor`, `not-enrolled`, `rejected`) may still be
+   admitted until it expires, by whoever holds a copy. `rrn wallet` keeps a
+   record of each such proposal it signed. While one is on record:
+   - the wallet signs a new proposal to that receiver only when it is an
+     ordinary proposal carrying the refused proposal's number. The engine admits
+     at most one ordinary record per number, so at most one of the two is ever
+     admitted, in any order of arrival. The wallet signs no certificate-backed
+     spend to that receiver: nothing can make such a spend and the refused
+     proposal exclude each other without giving the sender a way to void the
+     spend (ADR-0040);
+   - a refusal other than `nonce-gap` returns the nonce cursor to the refused
+     number, and the wallet passes over a number one of its pending records
+     holds, so the next ordinary record it signs takes the refused number.
+
+   The wallet drops the record only on the station's word: a receipt that admits
+   another of its records at that number, or a certificate issued for a request
+   at it, or a `sync` that finds the proposal absent from the station's
+   transactions with either the station's next nonce past its number or its
+   expiry passed. Only the writer's answer says a proposal is absent, and its
+   expiry counts as passed once it is past by both clock allowances. When the
+   station shows the proposal admitted, the wallet says so and treats the bill
+   as paid; admitted and then cancelled, it paid nothing. The wallet's own clock
+   never drops the record, because the proposal may have been admitted before it
+   expired. A proposal over a size limit is never admitted and is not recorded.
 
 No wire format, signed record kind, fixture or FFI signature changes. The phone
 asks the station for its next nonce before each signature.
@@ -54,21 +80,45 @@ asks the station for its next nonce before each signature.
   answer what the next one is, so states, balances, certificates and commitments
   are unchanged. A member whose highest-numbered record is a certificate-backed
   spend gets a lower next nonce.
-- **Upgrade order: deliver every outbox, upgrade the station and the wallets
-  together, then run `rrn wallet sync` in each wallet.**
-  - An older wallet takes cursor numbers for its certificate-backed spends,
-    which an upgraded station no longer counts, so its later ordinary payments
-    are refused `nonce-gap`.
-  - An older station still counts the small numbers an upgraded wallet puts in
-    them, which can pass the wallet's cursor and refuse its ordinary payments
-    the same way.
-  - An ordinary proposal signed before the upgrade above a certificate-backed
-    spend is now ahead of the sequence and is refused `nonce-gap`. The signed
-    bytes stay admissible until they expire: if the sequence reaches their
-    number and a courier presents them again, they are admitted, even after the
-    member has paid a second time. Delivering every outbox before the upgrade
-    leaves no such record. A member who has one anyway checks
-    `rrn wallet transactions` before paying again.
+- **A certificate-backed spend does not cancel a refused payment, and the fold
+  never did so reliably.** Under ADR-0040 §5 a certificate-backed spend
+  cancelled a refused ordinary proposal only when the spend was admitted first;
+  in the other order both were admitted. An ordinary proposal at the same number
+  excludes it in every order. Decision 3 has the wallet use only that.
+- **One bill, at most one payment, for a wallet that still has its records.**
+  The second payment either carries the first one's number or is not signed.
+- **A member may have to wait to use a certificate.** After a refused ordinary
+  payment, the wallet signs no certificate-backed spend to that receiver until a
+  `sync` shows the payment's number used or its expiry passed (24 hours by
+  default, 14 days for a slow carrier), or a receipt admits another record at
+  its number. Paying without a certificate stays possible when the new payment
+  gets the refused number. With refused payments to one receiver at two numbers,
+  nothing new to that receiver is signed until one is settled; a payment to
+  someone else that is admitted at the lower number settles it.
+- *Residual:* the rule lives in the wallet's records. A wallet restored from a
+  backup taken before the refusal, a second copy of one wallet, and a member who
+  pays again while the first payment still shows as pending are not covered. A
+  member who has lost a wallet asks the receiver before paying again.
+- The phone needs no change: it signs online at the number the station gives it,
+  so a refused payment paid again carries the same number, and it signs no
+  certificate-backed spend.
+- **Upgrade precondition: no refused payment that has not expired.** A log
+  written under the old rule can hold a certificate-backed spend as a member's
+  highest-numbered record. The upgrade lowers that member's next nonce, so a
+  payment the old rule had put behind the sequence, and refused for good,
+  becomes admissible again while it has not expired. That includes the payments
+  this decision is about: the ones an early delivery bounced, even where the
+  member has since paid them with a certificate. Deliver every outbox, then sign
+  no payment until every earlier ordinary payment has expired (14 days covers
+  the wallet's defaults; a longer `--expires-in` needs longer), or start the
+  community on a fresh log. Then upgrade the station and the wallets together
+  and run `rrn wallet sync` in each wallet.
+- **Mixed versions refuse ordinary payments as `nonce-gap`.** An older wallet
+  takes cursor numbers for its certificate-backed spends, which an upgraded
+  station no longer counts. An older station counts the small numbers an
+  upgraded wallet puts in them, which can pass the wallet's cursor. Each refused
+  payment stays admissible until it expires, and an older wallet has no record
+  of it, so a station on this rule is used only with wallets on this rule.
 - A writer and a replica on different sides of the change disagree about next
   nonces until both are upgraded.
 - *Residual:* ADR-0040's other residuals are unchanged, including the payer who
@@ -82,9 +132,21 @@ asks the station for its next nonce before each signature.
 - **Sign every certificate-backed spend at one fixed nonce.** Rejected: two
   otherwise identical spends signed in the same second would share an id, and
   the second would be refused as a duplicate.
-- **Count the spend's nonce only when it is the sender's next.** Rejected: an
-  early delivery would still take a number the sender had already given to an
-  undelivered record.
+- **Count the spend's nonce only when it is the sender's next.** Rejected:
+  under each way a wallet could number such a spend, some order of delivery
+  leaves an honest payment that is never admitted.
+- **A certificate-backed spend holds its own number and no other.** Rejected: it
+  cancels a refused payment only when the spend arrives first, which is all the
+  fold did.
+- **The spend names the payment it replaces, and the station admits one of the
+  two.** Rejected: the station would refuse a certificate-backed spend because of
+  another record, the lever ADR-0040 closed. It needs a new signed field, and it
+  rests on the same wallet records as decision 3.
+- **Void the refused payment with a zero-amount record at its number, then pay
+  with the certificate.** Rejected as the rule: signed together, the refused
+  copy can arrive before the void and both payments are admitted.
+- **Warn the member and sign anyway.** Rejected: the member is charged twice
+  unless they read and follow a message printed once.
 
 ## References
 

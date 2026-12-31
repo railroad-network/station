@@ -285,6 +285,10 @@ pub enum WalletCmd {
     /// Show local wallet state — never unlocks the key.
     Status,
     /// Sign a payment: chained into the outbox, pending until submitted/carried.
+    ///
+    /// While an earlier payment the station refused can still be admitted, a new
+    /// one to the same receiver is signed only without `--cert` and at the same
+    /// number; `rrn wallet sync` asks the station whether it still can.
     Pay {
         /// The receiver's `rrn1…` address.
         receiver: String,
