@@ -4104,6 +4104,60 @@ pipeline enforces.
   per-caller scoping is separate work. The phone app does not yet consume the
   read. An outbox-fork record's evidence names, for each entry, the record it
   carries (`record_kind`, `record_signer`), whose signature the opener checks.
+- **Unsigned refusals.** *Threat:* a refusal from `/rpc`, `/subscribe` or a
+  pairing route is plain text over plain HTTP, so whoever answers at the saved
+  address writes it, and a client that shows it lends it the app's voice. The
+  same holds for any field of a reply that the client has not yet verified.
+  *Planned mitigation (a client must):* never show the body or an unverified
+  field. The HTTP status, and an exact match of a short body against the
+  client's own table, choose one of the client's own sentences. *Residual
+  risk:* whoever answers still chooses among those sentences, or blocks the
+  request. *Status:* the phone app shows the body (RRN-M-024 in its audit
+  report). `rrn wallet` words the not-paired, replay and clock-skew refusals of
+  `/rpc` itself and prints the body of every other refusal, pairing included.
+  It also prints the station address of a pairing offer that does not match its
+  pin, before it checks the signature.
+- **Redirects.** *Threat:* a host at the saved address redirects the request,
+  and the client's platform sends it on to a URL of that host's choosing.
+  *Planned mitigation (a client must):* not follow a redirect, and treat a 3xx
+  status as a refusal. It does not check the reply's URL: a sealed reply and a
+  pairing offer count because of their signatures. *Residual risk:* a platform that follows redirects
+  anyway, as the phone app's does on iOS, has made the second request before
+  the app sees a reply. A 307 or 308 sends the body again, which is sealed on
+  `/rpc` and `/subscribe` and readable JSON on the pairing routes. *Status:*
+  the phone app follows redirects (RRN-M-024); `rrn wallet` does not.
+- **Oversized replies.** *Threat:* a reply of unbounded size, compressed or
+  not, exhausts memory. *Planned mitigation (a client must):* cap the
+  decompressed bytes at the platform layer, before anything buffers the reply,
+  then accept at most 8 MiB from `/rpc` or `/subscribe` and 4 KiB from a
+  pairing route. The platform cap sits above 8 MiB, so the app can still say
+  that an honest reply was too large. *Residual risk:* a platform with no such
+  cap, iOS among them, decompresses and buffers whatever arrives before the
+  request timer ends. The station does not bound an honest reply either:
+  `/subscribe` returns a member's whole event backlog, so a backlog over the
+  client's cap is refused on every retry. *Status:* the phone app has neither
+  cap (RRN-M-024). `rrn wallet` reads at most 8 MiB of any reply, pairing
+  included, and does not decompress.
+- **Text the app did not write.** *Threat:* a memo, vouch statement, listing,
+  message, proposal title, scanned name or advertised station name is taken for
+  the app's words or a person's name, reorders or covers neighbouring text, or
+  is read off a locked phone. A look-alike address passes for the recipient
+  when only its ends are shown. *Planned mitigation (a client must):* draw such
+  text as
+  [ADR-0037](adr/0037-localization-codes-on-the-wire-readers-translate.md) §2
+  and its 2026-12-31 Clarification require, remove control characters other
+  than the line breaks of free-standing text, and keep at most eight
+  nonspacing or enclosing marks on one base character, counting across any
+  invisible format character between them. Never title a row about a person or
+  a payment with such text.
+  Keep such text and saved nicknames out of notifications. Show a nickname
+  beside an address, never in place of it, and never pre-fill one from a
+  scanned code. Show the whole address of whoever is paid before the member
+  signs a payment.
+  *Residual risk:* what the text says, and a notification still shows the
+  amount and a shortened address on a lock screen that allows content.
+  *Status:* the phone app does not meet this yet (RRN-M-027), and `rrn wallet`
+  prints a memo as it is (RRN-A-045).
 
 ### DTN bundle ingest (station, ADR-0020)
 
@@ -4885,7 +4939,9 @@ label for a person; the correctness of the community a vouch is stamped into.
   the flow is in-person and the review step shows the subject
   address (and identicon) before the single signing tap; the address QR is parsed
   by `parseAddressQr`, and any nickname carried in the `rrn:address?…&n=` form is
-  treated as a **display hint only, never trusted** (pre-filled but editable);
+  treated as a **display hint only, never trusted** (pre-filled but editable
+  today; the *Text the app did not write* rule under [Mobile–station
+  transport](#mobilestation-transport) ends the pre-fill);
   vouching for your own address is blocked against the *real* wallet address, not
   just the displayed one. *Residual risk:* a member who does not check the on-screen
   address against the person in front of them can still be socially engineered —
