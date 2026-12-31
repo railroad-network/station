@@ -56,6 +56,7 @@ use rrn_crypto::keypair::{Keypair, PublicKey, Signature};
 use rrn_crypto::serialize::{checked_from_data, from_canonical_bytes, to_canonical_bytes};
 use rrn_crypto::signed::SignedPayload;
 
+use crate::limits::MAX_MEMBER_RECORD_BYTES;
 use crate::refusal::Refusal;
 
 /// The original envelope version: its reply names neither the member nor the
@@ -472,32 +473,38 @@ pub fn frame_signed_record(payload: &[u8], signer: &PublicKey, signature: &Signa
 /// Reconstructs a `SignedPayload<T>` from [`frame_signed_record`] framing. The
 /// signature is **not** checked here — the ledger engine re-verifies it against
 /// the re-canonicalized payload; this only re-assembles the envelope, rejecting
-/// malformed framing, a non-canonical payload, or bad key/signature bytes.
-pub fn parse_signed_record<T>(bytes: &[u8]) -> Result<SignedPayload<T>, ChannelError>
+/// malformed framing, a non-canonical payload, or bad key/signature bytes. A
+/// payload over [`MAX_MEMBER_RECORD_BYTES`] is refused before it is decoded.
+/// `what` names the record in the refusal.
+pub fn parse_signed_record<T>(bytes: &[u8], what: &str) -> Result<SignedPayload<T>, Refusal>
 where
     T: TryFrom<CBOR>,
     <T as TryFrom<CBOR>>::Error: core::fmt::Display,
 {
+    let malformed = || Refusal::invalid_params(format!("malformed signed {what}"));
     if bytes.len() < LEN_PREFIX + PK_LEN + SIG_LEN {
-        return Err(ChannelError::Malformed);
+        return Err(malformed());
     }
     let payload_len = u32::from_be_bytes(bytes[..LEN_PREFIX].try_into().unwrap()) as usize;
-    let payload_end = LEN_PREFIX
-        .checked_add(payload_len)
-        .ok_or(ChannelError::Malformed)?;
+    let payload_end = LEN_PREFIX.checked_add(payload_len).ok_or_else(malformed)?;
     let frame_len = payload_end
         .checked_add(PK_LEN)
         .and_then(|n| n.checked_add(SIG_LEN))
-        .ok_or(ChannelError::Malformed)?;
+        .ok_or_else(malformed)?;
     if bytes.len() != frame_len {
-        return Err(ChannelError::Malformed);
+        return Err(malformed());
     }
-    let payload: T = from_canonical_bytes(&bytes[LEN_PREFIX..payload_end])
-        .map_err(|_| ChannelError::Malformed)?;
+    if payload_len > MAX_MEMBER_RECORD_BYTES {
+        return Err(Refusal::invalid_params(format!(
+            "the signed {what} is {payload_len} bytes; the limit is {MAX_MEMBER_RECORD_BYTES}"
+        )));
+    }
+    let payload: T =
+        from_canonical_bytes(&bytes[LEN_PREFIX..payload_end]).map_err(|_| malformed())?;
     let signer_bytes: [u8; PK_LEN] = bytes[payload_end..payload_end + PK_LEN].try_into().unwrap();
     let sig_bytes: [u8; SIG_LEN] = bytes[payload_end + PK_LEN..].try_into().unwrap();
-    let signer = PublicKey::from_bytes(signer_bytes).map_err(|_| ChannelError::BadSignature)?;
-    let signature = Signature::from_bytes(sig_bytes).map_err(|_| ChannelError::BadSignature)?;
+    let signer = PublicKey::from_bytes(signer_bytes).map_err(|_| malformed())?;
+    let signature = Signature::from_bytes(sig_bytes).map_err(|_| malformed())?;
     Ok(SignedPayload {
         payload,
         signer,
@@ -667,9 +674,9 @@ mod tests {
             ChannelError::Malformed
         );
         assert_eq!(
-            parse_signed_record::<rrn_ledger::transaction::TransactionProposal>(&frame)
+            parse_signed_record::<rrn_ledger::transaction::TransactionProposal>(&frame, "proposal")
                 .unwrap_err(),
-            ChannelError::Malformed
+            Refusal::invalid_params("malformed signed proposal")
         );
     }
 

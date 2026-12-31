@@ -169,8 +169,35 @@ pub fn create_vouch_at(
     vouch.sign(voucher)
 }
 
+/// The longest statement a vouch may be admitted with, in bytes.
+pub const MAX_VOUCH_STATEMENT_BYTES: usize = 1024;
+
+/// The longest community id a vouch may be admitted with, in bytes.
+pub const MAX_VOUCH_COMMUNITY_BYTES: usize = 64;
+
+/// Why [`append_vouch`] did not append.
+#[derive(Debug, thiserror::Error)]
+pub enum VouchAppendError {
+    /// The statement is over [`MAX_VOUCH_STATEMENT_BYTES`].
+    #[error("vouch statement is {len} bytes; the limit is {MAX_VOUCH_STATEMENT_BYTES}")]
+    StatementTooLong {
+        /// The statement's length in bytes.
+        len: usize,
+    },
+    /// The community id is over [`MAX_VOUCH_COMMUNITY_BYTES`].
+    #[error("vouch community is {len} bytes; the limit is {MAX_VOUCH_COMMUNITY_BYTES}")]
+    CommunityTooLong {
+        /// The community id's length in bytes.
+        len: usize,
+    },
+    /// The log refused or failed the write.
+    #[error(transparent)]
+    Storage(#[from] rrn_storage::Error),
+}
+
 /// Appends a signed vouch to the append-only log as the next entry.
 ///
+/// Refuses a statement or community over its limit.
 /// The signature is verified before the entry is written (by the log layer); an
 /// invalid vouch is never persisted. `now` is the admitting station's injected
 /// clock (ADR-0022); the daemon threads it from `clock.rs`.
@@ -178,8 +205,16 @@ pub fn append_vouch(
     log: &mut AppendLog,
     vouch: SignedVouch,
     now: i64,
-) -> rrn_storage::Result<LogEntry> {
-    log.append(vouch, now)
+) -> Result<LogEntry, VouchAppendError> {
+    let body = &vouch.payload.body;
+    let (statement, community) = (body.statement.len(), body.community.len());
+    if statement > MAX_VOUCH_STATEMENT_BYTES {
+        return Err(VouchAppendError::StatementTooLong { len: statement });
+    }
+    if community > MAX_VOUCH_COMMUNITY_BYTES {
+        return Err(VouchAppendError::CommunityTooLong { len: community });
+    }
+    Ok(log.append(vouch, now)?)
 }
 
 fn now_secs() -> i64 {

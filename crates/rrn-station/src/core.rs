@@ -52,7 +52,9 @@ use rrn_governance::vote::{append_vote, Vote, VoteChoice};
 use rrn_identity::address::Address;
 use rrn_identity::recovery::flow::{reconstruct_wallet, RecoveryPackage};
 use rrn_identity::recovery::shamir::{RawShard, ShardIndex};
-use rrn_identity::vouch::{append_vouch, check_issued_at, create_vouch_at, SignedVouch};
+use rrn_identity::vouch::{
+    append_vouch, check_issued_at, create_vouch_at, SignedVouch, VouchAppendError,
+};
 use rrn_identity::wallet::WalletContents;
 use rrn_ledger::contract::{ContractCharge, ContractRef};
 use rrn_ledger::dispute::{DisputeRecord, DisputeResponse, SignedDispute, SignedDisputeResponse};
@@ -110,6 +112,7 @@ use crate::gossip::WireEntry;
 use crate::governance_view;
 use crate::inquiry_view;
 use crate::ledger_view;
+use crate::limits::MAX_MEMBER_RECORD_BYTES;
 use crate::marketplace_view;
 use crate::paired::PairedMobiles;
 use crate::pairing::{
@@ -1747,6 +1750,11 @@ impl Core {
         // Canonicalize to lowercase hex before it enters a signed record peers
         // will resolve and match against a lowercase carrier-reported source.
         let destination = normalize_destination_hex(&params.destination_hex)?;
+        if !rrn_protocol::binding::is_destination_hash(&destination) {
+            return Err(invalid_params(
+                "destination must be 32 hex characters (a Reticulum destination hash)",
+            ));
+        }
         let now = self.clock.now();
         let station = self.station_keypair();
         let signed = SignedPayload::sign(
@@ -1811,7 +1819,7 @@ impl Core {
             .map_err(|_| invalid_params(VOUCH_ISSUED_AT_REFUSAL))?;
         let vouch_id = hex(&vouch.payload_hash().to_bytes());
         let mut log = AppendLog::new(&self.db);
-        append_vouch(&mut log, vouch, now).map_err(internal)?;
+        append_vouch(&mut log, vouch, now).map_err(vouch_append_err)?;
 
         ok(&rpc::VouchResult { vouch_id })
     }
@@ -4371,8 +4379,7 @@ impl Core {
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_proposal")?;
         let signed: rrn_governance::proposal::SignedProposal =
-            rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| invalid_params("malformed signed proposal"))?;
+            rpc_envelope::parse_signed_record(&bytes, "proposal")?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params(
                 "proposal author is not the authenticated mobile",
@@ -4400,8 +4407,7 @@ impl Core {
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_cosign")?;
         let signed: rrn_governance::proposal::SignedCosign =
-            rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| invalid_params("malformed signed cosign"))?;
+            rpc_envelope::parse_signed_record(&bytes, "cosign")?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("co-signer is not the authenticated mobile"));
         }
@@ -4447,8 +4453,8 @@ impl Core {
         envelope: &RequestEnvelope,
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_vote")?;
-        let signed: rrn_governance::vote::SignedVote = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| invalid_params("malformed signed vote"))?;
+        let signed: rrn_governance::vote::SignedVote =
+            rpc_envelope::parse_signed_record(&bytes, "vote")?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("voter is not the authenticated mobile"));
         }
@@ -4470,8 +4476,7 @@ impl Core {
         envelope: &RequestEnvelope,
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_dispute")?;
-        let signed: SignedDispute = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| invalid_params("malformed signed dispute"))?;
+        let signed: SignedDispute = rpc_envelope::parse_signed_record(&bytes, "dispute")?;
         // A mobile raises only its own dispute: the raiser must be the
         // authenticated signer. (The engine independently checks the raiser is a
         // party; this binds it to *this* paired mobile.)
@@ -4496,8 +4501,7 @@ impl Core {
         envelope: &RequestEnvelope,
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_response")?;
-        let signed: SignedDisputeResponse = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| invalid_params("malformed signed response"))?;
+        let signed: SignedDisputeResponse = rpc_envelope::parse_signed_record(&bytes, "response")?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("responder is not the authenticated mobile"));
         }
@@ -4517,8 +4521,7 @@ impl Core {
         envelope: &RequestEnvelope,
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_verdict")?;
-        let signed: SignedVerdict = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| invalid_params("malformed signed verdict"))?;
+        let signed: SignedVerdict = rpc_envelope::parse_signed_record(&bytes, "verdict")?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("juror is not the authenticated mobile"));
         }
@@ -4548,8 +4551,7 @@ impl Core {
         envelope: &RequestEnvelope,
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_escalation")?;
-        let signed: SignedEscalation = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| invalid_params("malformed signed escalation"))?;
+        let signed: SignedEscalation = rpc_envelope::parse_signed_record(&bytes, "escalation")?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params(
                 "escalation initiator is not the authenticated mobile",
@@ -4583,8 +4585,8 @@ impl Core {
         envelope: &RequestEnvelope,
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_ballot")?;
-        let signed: SignedEscalationBallot = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| invalid_params("malformed signed escalation ballot"))?;
+        let signed: SignedEscalationBallot =
+            rpc_envelope::parse_signed_record(&bytes, "escalation ballot")?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("voter is not the authenticated mobile"));
         }
@@ -4613,8 +4615,8 @@ impl Core {
         envelope: &RequestEnvelope,
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_ballot")?;
-        let signed: SignedEquivocationBallot = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| invalid_params("malformed signed equivocation ballot"))?;
+        let signed: SignedEquivocationBallot =
+            rpc_envelope::parse_signed_record(&bytes, "equivocation ballot")?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("juror is not the authenticated mobile"));
         }
@@ -4647,8 +4649,8 @@ impl Core {
         envelope: &RequestEnvelope,
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_reseat")?;
-        let signed: SignedEquivocationReseat = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| invalid_params("malformed signed equivocation re-seat"))?;
+        let signed: SignedEquivocationReseat =
+            rpc_envelope::parse_signed_record(&bytes, "equivocation re-seat")?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params(
                 "re-seat requester is not the authenticated mobile",
@@ -4808,6 +4810,15 @@ impl Core {
         let receipt = self
             .ingest_bundle(&bundle_bytes, now)
             .map_err(BundleIngestError::refusal)?;
+        let outcomes = receipt::decode_signed(&receipt)
+            .map_err(internal)?
+            .payload
+            .outcomes;
+        tracing::info!(
+            courier = %Address::from_public_key(envelope.signer),
+            outcomes = %summarize_outcomes(&outcomes),
+            "bundle carried by a paired member"
+        );
         Ok(serde_json::json!({ "receipt_hex": hex(&receipt) }))
     }
 
@@ -4992,8 +5003,7 @@ impl Core {
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_request")?;
         let signed: rrn_ledger::escrow::SignedCertificateRequest =
-            rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| invalid_params("malformed signed certificate request"))?;
+            rpc_envelope::parse_signed_record(&bytes, "certificate request")?;
         // A member requests only their own certificate: the requester must be the
         // authenticated signer bound to this paired member.
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
@@ -5050,8 +5060,8 @@ impl Core {
             .map_err(|e| BundleIngestError::Malformed(e.to_string()))?;
 
         // Decode each carried entry once, up front, and capture the envelope
-        // bytes (for fork evidence) and the record hash (for the presentation
-        // hash, dedup, and the receipt outcome).
+        // bytes (for the presentation hash) and the record hash (for dedup and
+        // the receipt outcome).
         struct Prepared {
             signed: rrn_protocol::outbox::SignedOutboxEntry,
             envelope_bytes: Vec<u8>,
@@ -5123,16 +5133,23 @@ impl Core {
             // below pushes exactly one outcome, at this index.
             deliveries.push((record_hash.to_bytes(), author, outcomes.len()));
             let entry_hash = entry.entry_hash().to_bytes();
+            if entry.record_bytes.len() > MAX_MEMBER_RECORD_BYTES
+                && AppendLog::new(&self.db)
+                    .admission_of(&record_hash)
+                    .map_err(|e| BundleIngestError::Internal(e.to_string()))?
+                    .is_none()
+            {
+                outcomes.push(refused(record_hash, RefusalReason::Rejected));
+                continue;
+            }
+            // Re-encoded before it is kept: the signature does not cover a key
+            // the entry's decoder ignores.
+            let kept =
+                to_canonical_bytes(rrn_protocol::bundle::EntryEnvelope::from_signed(&pe.signed));
             {
                 let mut dtn = DtnStore::new(&self.db);
                 match dtn
-                    .note_entry(
-                        &author,
-                        entry.position,
-                        &entry_hash,
-                        &pe.envelope_bytes,
-                        now,
-                    )
+                    .note_entry(&author, entry.position, &entry_hash, &kept, now)
                     .map_err(|e| BundleIngestError::Internal(e.to_string()))?
                 {
                     NoteOutcome::Fresh => {
@@ -5166,7 +5183,7 @@ impl Core {
                             &stored_entry_hash,
                             &stored_envelope,
                             &entry_hash,
-                            &pe.envelope_bytes,
+                            &kept,
                             now,
                         )
                         .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
@@ -5535,10 +5552,13 @@ impl Core {
             signer,
             signature,
         };
-        // Self-signed gate: a bad signature or a signer that is not the bound
-        // address is a refusal (the directory must map an identity to a
-        // destination *that identity itself* attested; ADR-0013).
-        if binding::validate(&signed).is_err() {
+        // A bad signature, a signer that is not the bound address, or a
+        // destination that is not a Reticulum hash is a refusal (the directory
+        // must map an identity to a destination *that identity itself*
+        // attested; ADR-0013).
+        if binding::validate(&signed).is_err()
+            || !binding::is_destination_hash(&signed.payload.destination)
+        {
             return Ok(refused_disposition(RefusalReason::Rejected));
         }
         let stored = StoredPayload {
@@ -6583,8 +6603,7 @@ impl Core {
         envelope: &RequestEnvelope,
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_proposal")?;
-        let signed: SignedProposal = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| invalid_params("malformed signed proposal"))?;
+        let signed: SignedProposal = rpc_envelope::parse_signed_record(&bytes, "proposal")?;
         // A mobile submits only its own transactions: the sender must be the
         // authenticated signer. (The engine independently checks the embedded
         // signature is by the sender; this binds it to *this* paired mobile.)
@@ -6619,8 +6638,7 @@ impl Core {
         envelope: &RequestEnvelope,
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_confirmation")?;
-        let signed: SignedConfirmation = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| invalid_params("malformed signed confirmation"))?;
+        let signed: SignedConfirmation = rpc_envelope::parse_signed_record(&bytes, "confirmation")?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("confirmer is not the authenticated mobile"));
         }
@@ -6661,12 +6679,16 @@ impl Core {
         envelope: &RequestEnvelope,
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_vouch")?;
-        let signed: SignedVouch = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| invalid_params("malformed signed vouch"))?;
+        let signed: SignedVouch = rpc_envelope::parse_signed_record(&bytes, "vouch")?;
         // A mobile submits only vouches it signed: the voucher must be the
         // authenticated signer bound to this paired mobile.
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("voucher is not the authenticated mobile"));
+        }
+        if signed.payload.body.community != VOUCH_COMMUNITY {
+            return Err(invalid_params(
+                "vouch community is not this station's community",
+            ));
         }
         // Verify the signature over the canonical payload before persisting.
         // Unlike a proposal there is no ledger engine to re-check it, so verify
@@ -6682,7 +6704,7 @@ impl Core {
             .map_err(|_| invalid_params(VOUCH_ISSUED_AT_REFUSAL))?;
         let vouch_id = hex(&signed.payload_hash().to_bytes());
         let mut log = AppendLog::new(&self.db);
-        append_vouch(&mut log, signed, now).map_err(internal)?;
+        append_vouch(&mut log, signed, now).map_err(vouch_append_err)?;
         Ok(serde_json::json!({ "vouch_id": vouch_id }))
     }
 
@@ -6700,8 +6722,7 @@ impl Core {
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_listing")?;
         let signed: rrn_marketplace::listing::SignedListing =
-            rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| invalid_params("malformed signed listing"))?;
+            rpc_envelope::parse_signed_record(&bytes, "listing")?;
         // A mobile submits only listings it signed: the provider must be the
         // authenticated signer bound to this paired mobile.
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
@@ -6744,8 +6765,7 @@ impl Core {
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_listing_close")?;
         let signed: rrn_marketplace::lifecycle::SignedListingClose =
-            rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| invalid_params("malformed signed close"))?;
+            rpc_envelope::parse_signed_record(&bytes, "close")?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("closer is not the authenticated mobile"));
         }
@@ -6779,8 +6799,7 @@ impl Core {
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_listing_update")?;
         let signed: rrn_marketplace::lifecycle::SignedListingUpdate =
-            rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| invalid_params("malformed signed update"))?;
+            rpc_envelope::parse_signed_record(&bytes, "update")?;
         // A mobile submits only updates it signed: the provider must be the
         // authenticated signer bound to this paired mobile.
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
@@ -6833,8 +6852,7 @@ impl Core {
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_inquiry")?;
         let signed: rrn_marketplace::inquiry::SignedInquiryOpened =
-            rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| invalid_params("malformed signed inquiry"))?;
+            rpc_envelope::parse_signed_record(&bytes, "inquiry")?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("buyer is not the authenticated mobile"));
         }
@@ -6890,8 +6908,7 @@ impl Core {
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_message")?;
         let signed: rrn_marketplace::inquiry::SignedInquiryMessage =
-            rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| invalid_params("malformed signed message"))?;
+            rpc_envelope::parse_signed_record(&bytes, "message")?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("sender is not the authenticated mobile"));
         }
@@ -6919,8 +6936,7 @@ impl Core {
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_close")?;
         let signed: rrn_marketplace::inquiry::SignedInquiryClosed =
-            rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| invalid_params("malformed signed close"))?;
+            rpc_envelope::parse_signed_record(&bytes, "close")?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("closer is not the authenticated mobile"));
         }
@@ -6979,8 +6995,7 @@ impl Core {
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_contract")?;
         let signed: rrn_marketplace::contract::SignedServiceContract =
-            rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| invalid_params("malformed signed contract"))?;
+            rpc_envelope::parse_signed_record(&bytes, "contract")?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("buyer is not the authenticated mobile"));
         }
@@ -7024,8 +7039,7 @@ impl Core {
     ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_termination")?;
         let signed: rrn_marketplace::contract::SignedContractTermination =
-            rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| invalid_params("malformed signed termination"))?;
+            rpc_envelope::parse_signed_record(&bytes, "termination")?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("terminator is not the authenticated mobile"));
         }
@@ -7842,6 +7856,13 @@ impl BundleIngestError {
             BundleIngestError::Malformed(m) => invalid_params(format!("malformed bundle: {m}")),
             BundleIngestError::Internal(m) => internal(m),
         }
+    }
+}
+
+fn vouch_append_err(e: VouchAppendError) -> Refusal {
+    match e {
+        VouchAppendError::Storage(e) => internal(e),
+        e => invalid_params(e.to_string()),
     }
 }
 
@@ -16756,20 +16777,26 @@ mod tests {
         let result = call(
             &mut core,
             "dtn_bind",
-            serde_json::json!({ "destination_hex": "a1b2c3d4" }),
+            serde_json::json!({ "destination_hex": "a1".repeat(16) }),
         );
         // The returned envelope decodes and validates as a self-signed binding.
         let binding_hex = result["binding_hex"].as_str().unwrap();
         let signed = binding::decode_signed(&unhex(binding_hex).unwrap()).unwrap();
         binding::validate(&signed).unwrap();
         assert_eq!(signed.payload.address, station);
-        assert_eq!(signed.payload.destination, "a1b2c3d4");
+        assert_eq!(signed.payload.destination, "a1".repeat(16));
 
         // The directory resolves the station's own address to it.
         let dir = binding_directory(&AppendLog::new(&core.db));
-        assert_eq!(dir.get(&station).map(String::as_str), Some("a1b2c3d4"));
+        assert_eq!(
+            dir.get(&station).map(String::as_str),
+            Some("a1".repeat(16).as_str())
+        );
         // And `resolve_binding` (the cached path) agrees.
-        assert_eq!(core.resolve_binding(&station).as_deref(), Some("a1b2c3d4"));
+        assert_eq!(
+            core.resolve_binding(&station).as_deref(),
+            Some("a1".repeat(16).as_str())
+        );
     }
 
     #[test]
@@ -16795,7 +16822,7 @@ mod tests {
         let _ = call(
             &mut core,
             "dtn_bind",
-            serde_json::json!({ "destination_hex": "cafebabe" }),
+            serde_json::json!({ "destination_hex": "ca".repeat(16) }),
         );
         let result = call(
             &mut core,
@@ -16805,7 +16832,7 @@ mod tests {
         assert_eq!(result["queued"], true);
         // The push row pins the expected station and points at the resolved dest.
         let status = call(&mut core, "dtn_pushes", serde_json::json!({}));
-        assert_eq!(status["pushes"][0]["peer"], "cafebabe");
+        assert_eq!(status["pushes"][0]["peer"], "ca".repeat(16));
     }
 
     /// Seeds the log with two self-signed bindings for one address where the
@@ -16825,17 +16852,30 @@ mod tests {
         // the self-signed check (an unenrolled forger is refused earlier).
         enroll(&core, &mallory);
 
+        let newdest = "bb".repeat(16);
+        let olddest = "cc".repeat(16);
+        let evildest = "ee".repeat(16);
+        let newestdest = "dd".repeat(16);
+
         // alice's chain (same-author entries must be carried in position order):
         // pos0 = newer (issued 200, "newdest"), admitted first; pos1 = older
         // (issued 100, "olddest"), admitted later. "Newest admitted wins" would
         // pick olddest; "highest issued_at wins" must pick newdest.
-        let newer = SignedPayload::sign(TransportBinding::new(alice_addr, "newdest", 200), &alice);
+        let newer = SignedPayload::sign(
+            TransportBinding::new(alice_addr, newdest.clone(), 200),
+            &alice,
+        );
         let e0 = outbox_entry(&alice, 0, zero(), &newer, 200);
-        let older = SignedPayload::sign(TransportBinding::new(alice_addr, "olddest", 100), &alice);
+        let older = SignedPayload::sign(
+            TransportBinding::new(alice_addr, olddest.clone(), 100),
+            &alice,
+        );
         let e1 = outbox_entry(&alice, 1, e0.payload.entry_hash(), &older, 100);
         // Wrong key: alice's address, but signed by mallory (mallory's own chain).
-        let forged =
-            SignedPayload::sign(TransportBinding::new(alice_addr, "evildest", 999), &mallory);
+        let forged = SignedPayload::sign(
+            TransportBinding::new(alice_addr, evildest.clone(), 999),
+            &mallory,
+        );
         let e_bad = outbox_entry(&mallory, 0, zero(), &forged, 999);
 
         // Carry order: pos0 (newer), pos1 (older), forged — position order.
@@ -16859,7 +16899,10 @@ mod tests {
 
         // Directory: highest issued_at wins (newdest), evildest never entered.
         let dir = binding_directory(&AppendLog::new(&core.db));
-        assert_eq!(dir.get(&alice_addr).map(String::as_str), Some("newdest"));
+        assert_eq!(
+            dir.get(&alice_addr).map(String::as_str),
+            Some(newdest.as_str())
+        );
         assert_eq!(
             dir.len(),
             1,
@@ -16874,15 +16917,17 @@ mod tests {
         // tail advance.
         assert_eq!(
             core.resolve_binding(&alice_addr).as_deref(),
-            Some("newdest")
+            Some(newdest.as_str())
         );
-        let newest =
-            SignedPayload::sign(TransportBinding::new(alice_addr, "newestdest", 300), &alice);
+        let newest = SignedPayload::sign(
+            TransportBinding::new(alice_addr, newestdest.clone(), 300),
+            &alice,
+        );
         let e2 = outbox_entry(&alice, 2, e1.payload.entry_hash(), &newest, 300);
         submit_bundle(&mut core, &[e2], 1100);
         assert_eq!(
             core.resolve_binding(&alice_addr).as_deref(),
-            Some("newestdest"),
+            Some(newestdest.as_str()),
             "cache re-derived after the append"
         );
     }
@@ -17180,7 +17225,8 @@ mod tests {
         let mut core = test_core();
         let member = Keypair::generate();
         let a = addr_of(&member);
-        let transport = SignedPayload::sign(TransportBinding::new(a, "dest", 100), &member);
+        let transport =
+            SignedPayload::sign(TransportBinding::new(a, "ab".repeat(16), 100), &member);
         let sms = SignedPayload::sign(
             rrn_protocol::binding::SmsBinding::new(a, "+15551234567", 100),
             &member,
@@ -17513,7 +17559,420 @@ mod tests {
         assert!(listed["members"].as_array().unwrap().is_empty());
     }
 
+    use rrn_governance::charter::Charter;
+    use rrn_governance::proposal::{
+        MAX_BODY_BYTES, MAX_CHARTER_CLAUSES, MAX_CHARTER_CLAUSE_BYTES, MAX_TITLE_BYTES,
+    };
+    use rrn_governance::window::ProposalWindow;
+
+    fn binding_entry(
+        member: &Keypair,
+        position: u64,
+        prev: Hash,
+        destination: &str,
+    ) -> SignedOutboxEntry {
+        let binding = TransportBinding::new(kaddr(member), destination, NOW);
+        let signed = SignedPayload::sign(binding, member);
+        outbox_entry(member, position, prev, &signed, NOW)
+    }
+
+    fn disposition_of(core: &mut Core, entry: &SignedOutboxEntry) -> Disposition {
+        submit_bundle(core, std::slice::from_ref(entry), NOW)
+            .payload
+            .outcomes[0]
+            .disposition
+    }
+
+    const REJECTED: Disposition = Disposition::Refused {
+        reason: RefusalReason::Rejected,
+    };
+
+    fn channel_vouch(voucher: &Keypair, community: &str, statement: &str) -> RequestEnvelope {
+        let subject = kaddr(&Keypair::generate());
+        let vouch = create_vouch_at(voucher, &subject, community, statement, 0, NOW);
+        let frame = rpc_envelope::frame_signed_record(
+            &to_canonical_bytes(vouch.payload.clone()),
+            &vouch.signer,
+            &vouch.signature,
+        );
+        envelope(
+            voucher,
+            "submit_vouch",
+            serde_json::json!({ "signed_vouch": hex(&frame) }),
+        )
+    }
+
+    fn channel_refusal(core: &mut Core, env: &RequestEnvelope) -> Option<String> {
+        dispatch(core, env).0.error.map(|e| e.message)
+    }
+
+    #[test]
+    fn an_oversize_bundle_entry_is_not_stored_and_later_entries_still_land() {
+        let mut core = test_core();
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &alice);
+        let author = alice.public_key().to_bytes();
+        let huge = binding_entry(&alice, 0, zero(), &"a".repeat(200_000));
+
+        assert_eq!(disposition_of(&mut core, &huge), REJECTED);
+        assert!(DtnStore::new(&core.db)
+            .highest_seen(&author)
+            .unwrap()
+            .is_none());
+
+        let first = member_proposal(&alice, &bob, 100, 0, NOW, NOW + 1_000_000);
+        let first = outbox_entry(&alice, 1, huge.payload.entry_hash(), &first, NOW);
+        let second = member_proposal(&alice, &bob, 100, 1, NOW, NOW + 1_000_000);
+        let second = outbox_entry(&alice, 2, first.payload.entry_hash(), &second, NOW);
+        for entry in [&first, &second] {
+            assert!(matches!(
+                disposition_of(&mut core, entry),
+                Disposition::Admitted { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn a_transport_binding_names_a_reticulum_destination() {
+        let mut core = test_core();
+        let alice = Keypair::generate();
+        enroll(&core, &alice);
+        let good = "0123456789abcdef".repeat(2);
+
+        let bad = [
+            "newdest".to_string(),
+            good[..31].to_string(),
+            format!("{good}0"),
+            good.to_ascii_uppercase(),
+        ];
+        for (position, bad) in (0..).zip(&bad) {
+            let entry = binding_entry(&alice, position, zero(), bad);
+            assert_eq!(disposition_of(&mut core, &entry), REJECTED, "{bad}");
+        }
+        let entry = binding_entry(&alice, 4, zero(), &good);
+        assert!(matches!(
+            disposition_of(&mut core, &entry),
+            Disposition::Admitted { .. }
+        ));
+    }
+
+    #[test]
+    fn dtn_bind_takes_only_a_reticulum_destination() {
+        let mut core = test_core();
+        let refused = call_err(
+            &mut core,
+            "dtn_bind",
+            serde_json::json!({ "destination_hex": "a1b2c3d4" }),
+        );
+        assert!(refused.message.contains("32 hex"), "{}", refused.message);
+        assert_eq!(core.tail_seq(), 0);
+        call(
+            &mut core,
+            "dtn_bind",
+            serde_json::json!({ "destination_hex": "0123456789ABCDEF".repeat(2) }),
+        );
+    }
+
+    #[test]
+    fn a_vouch_statement_and_community_are_bounded() {
+        let mut core = test_core();
+        let voucher = Keypair::generate();
+
+        let over = "a".repeat(1025);
+        let env = channel_vouch(&voucher, VOUCH_COMMUNITY, &over);
+        let why = channel_refusal(&mut core, &env).expect("refused");
+        assert!(why.contains("1025") && why.contains("1024"), "{why}");
+
+        let env = channel_vouch(&voucher, "somewhere-else", "I know them");
+        let why = channel_refusal(&mut core, &env).expect("refused");
+        assert!(why.contains("community"), "{why}");
+
+        let refused = call_err(
+            &mut core,
+            "vouch",
+            serde_json::json!({
+                "subject": kaddr(&Keypair::generate()).to_string(),
+                "statement": over,
+                "stake_centi": 0,
+            }),
+        );
+        assert!(refused.message.contains("1024"), "{}", refused.message);
+        assert_eq!(core.tail_seq(), 0);
+
+        let env = channel_vouch(&voucher, VOUCH_COMMUNITY, &"\u{e9}".repeat(512));
+        assert_eq!(channel_refusal(&mut core, &env), None);
+    }
+
+    #[test]
+    fn an_oversize_record_over_the_channel_is_refused_as_too_large() {
+        let mut core = test_core();
+        let env = channel_vouch(&Keypair::generate(), VOUCH_COMMUNITY, &"a".repeat(200_000));
+        let why = channel_refusal(&mut core, &env).expect("refused");
+        assert!(why.contains("the limit is 131072"), "{why}");
+        assert_eq!(core.tail_seq(), 0);
+    }
+
+    fn sole_founder_core(founder: &Keypair) -> Core {
+        let mut core = test_core();
+        call(
+            &mut core,
+            "governance_init_charter",
+            serde_json::json!({
+                "community_id": "commons",
+                "founder_secrets_hex": [hex(&founder.secret_key().to_bytes())],
+            }),
+        );
+        core
+    }
+
+    fn amendment_of(core: &mut Core, change: impl FnOnce(&mut Charter)) -> ProposalKind {
+        let station_pk = core.station_pubkey();
+        let current = effective_charter(&core.db, &station_pk).unwrap().unwrap();
+        let mut new_charter = current.clone();
+        new_charter.version += 1;
+        new_charter.previous_hash = Some(current.hash());
+        change(&mut new_charter);
+        ProposalKind::CharterAmendment { new_charter }
+    }
+
+    #[test]
+    fn governance_records_are_bounded_at_admission() {
+        let founder = Keypair::generate();
+        let mut core = sole_founder_core(&founder);
+        let mut position = 0;
+        let mut admitted = |core: &mut Core, kind: ProposalKind| {
+            let proposal = Proposal::new(
+                kaddr(&founder),
+                "t".repeat(MAX_TITLE_BYTES),
+                "b".repeat(MAX_BODY_BYTES),
+                kind,
+                NOW,
+            )
+            .unwrap();
+            let signed = SignedPayload::sign(proposal, &founder);
+            let entry = outbox_entry(&founder, position, zero(), &signed, NOW);
+            position += 1;
+            matches!(disposition_of(core, &entry), Disposition::Admitted { .. })
+        };
+        let rule = |scope: usize| ProposalKind::AdministrativeRule {
+            scope: "a".repeat(scope),
+        };
+
+        assert!(!admitted(&mut core, rule(201)));
+        let many = amendment_of(&mut core, |c| {
+            c.founding_principles = vec!["p".into(); 33];
+        });
+        assert!(!admitted(&mut core, many));
+        let long = amendment_of(&mut core, |c| c.rights_floor = vec!["r".repeat(1025)]);
+        assert!(!admitted(&mut core, long));
+
+        assert!(admitted(&mut core, rule(200)));
+        let largest = amendment_of(&mut core, |c| {
+            c.founding_principles = vec!["p".repeat(1024); 32];
+            c.rights_floor = vec!["r".repeat(1024); 32];
+        });
+        assert!(admitted(&mut core, largest));
+
+        for (position, reason, scope, ok) in [
+            (10, 1025, 1, false),
+            (11, 1, 201, false),
+            (12, 1024, 200, true),
+        ] {
+            let declaration = EmergencyDeclaration {
+                community_id: "commons".into(),
+                author: kaddr(&founder),
+                reason: "a".repeat(reason),
+                scope: "s".repeat(scope),
+                duration_secs: 86_400,
+                stated_renewal_index: 0,
+                previous_declaration_hash: None,
+                created_at: NOW,
+            };
+            let signed = SignedPayload::sign(declaration, &founder);
+            let entry = outbox_entry(&founder, position, zero(), &signed, NOW);
+            let admitted = matches!(
+                disposition_of(&mut core, &entry),
+                Disposition::Admitted { .. }
+            );
+            assert_eq!(admitted, ok, "reason {reason}, scope {scope}");
+        }
+    }
+
+    #[test]
+    fn an_amendment_may_keep_charter_text_from_before_the_limits() {
+        let founder = Keypair::generate();
+        let mut core = test_core();
+        let principles = vec!["p".to_string(); MAX_CHARTER_CLAUSES + 1];
+        let right = "r".repeat(MAX_CHARTER_CLAUSE_BYTES + 1);
+        call(
+            &mut core,
+            "governance_init_charter",
+            serde_json::json!({
+                "community_id": "commons",
+                "founding_principles": principles,
+                "rights_floor": [right],
+                "founder_secrets_hex": [hex(&founder.secret_key().to_bytes())],
+            }),
+        );
+        let mut position = 0;
+        let mut admitted = |core: &mut Core, change: fn(&mut Charter)| {
+            let kind = amendment_of(core, change);
+            let proposal =
+                Proposal::new(kaddr(&founder), "Title".into(), "Body".into(), kind, NOW).unwrap();
+            let signed = SignedPayload::sign(proposal, &founder);
+            let entry = outbox_entry(&founder, position, zero(), &signed, NOW);
+            position += 1;
+            matches!(disposition_of(core, &entry), Disposition::Admitted { .. })
+        };
+
+        assert!(admitted(&mut core, |c| {
+            c.governance_structure.statute_quorum_pct = 40;
+        }));
+        assert!(!admitted(&mut core, |c| {
+            c.founding_principles.push("one more".into());
+        }));
+        assert!(!admitted(&mut core, |c| {
+            c.rights_floor = vec!["n".repeat(MAX_CHARTER_CLAUSE_BYTES + 1)];
+        }));
+    }
+
+    #[test]
+    fn padding_in_a_carried_entry_is_not_kept() {
+        let (mut core, dir) = core_on_disk();
+        let member = Keypair::generate();
+        let entry = binding_entry(&member, 0, zero(), &"a".repeat(32));
+        let mut envelope = EntryEnvelope::from_signed(&entry);
+        // An unknown key in the body does not break the entry's signature.
+        let body = checked_from_data(&envelope.body).unwrap().into_case();
+        let dcbor::CBORCase::Map(mut body) = body else {
+            panic!("an entry body is a map");
+        };
+        body.insert("pad", dcbor::CBOR::to_byte_string(vec![0u8; 1_000_000]));
+        envelope.body = dcbor::CBOR::from(body).to_cbor_data();
+
+        let bundle = hex(&Bundle::new(vec![envelope], NOW).encode());
+        call(
+            &mut core,
+            "bundle_submit",
+            serde_json::json!({ "bundle_hex": bundle }),
+        );
+
+        let kept: i64 = rusqlite::Connection::open(dir.path().join("station.db"))
+            .unwrap()
+            .query_row(
+                "SELECT length(envelope) FROM seen_outbox_entries",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(kept < 1_000, "{kept} bytes kept");
+    }
+
+    #[test]
+    fn a_log_holding_oversize_records_reads_as_before() {
+        let founder = Keypair::generate();
+        let mut core = sole_founder_core(&founder);
+        let station = core.station_keypair();
+        let subject = kaddr(&Keypair::generate());
+        let statement = "a".repeat(200_000);
+        let vouch = create_vouch_at(&founder, &subject, VOUCH_COMMUNITY, &statement, 0, NOW);
+        let binding = SignedPayload::sign(
+            TransportBinding::new(kaddr(&founder), "z".repeat(200_000), NOW),
+            &founder,
+        );
+        let rule = Proposal::new(
+            kaddr(&founder),
+            "Title".into(),
+            "Body".into(),
+            ProposalKind::AdministrativeRule {
+                scope: "a".repeat(200_000),
+            },
+            NOW,
+        )
+        .unwrap();
+        let window = ProposalWindow {
+            proposal_id: rule.proposal_id,
+            admitted_at: NOW,
+            voting_ends_at: NOW + 7 * 86_400,
+            implementation_at: NOW + 14 * 86_400,
+            charter_hash: effective_charter(&core.db, &station.public_key())
+                .unwrap()
+                .unwrap()
+                .hash(),
+        };
+        {
+            let mut log = AppendLog::new(&core.db);
+            log.append(vouch.clone(), NOW).unwrap();
+            log.append(binding.clone(), NOW).unwrap();
+            log.append(SignedPayload::sign(rule.clone(), &founder), NOW)
+                .unwrap();
+            log.append(SignedPayload::sign(window, &station), NOW)
+                .unwrap();
+        }
+
+        let reader = envelope(&founder, "vouch_counts", serde_json::json!({}));
+        let reply = dispatch(&mut core, &reader).0.result.unwrap();
+        assert!(reply.contains("\"given\":1"), "{reply}");
+        assert_eq!(
+            core.resolve_binding(&kaddr(&founder)),
+            Some("z".repeat(200_000))
+        );
+
+        let ballot = Vote {
+            proposal_id: rule.proposal_id,
+            voter: kaddr(&founder),
+            choice: VoteChoice::Yes,
+            cast_at: NOW,
+        };
+        let entry = outbox_entry(
+            &founder,
+            0,
+            zero(),
+            &SignedPayload::sign(ballot, &founder),
+            NOW,
+        );
+        assert!(matches!(
+            disposition_of(&mut core, &entry),
+            Disposition::Admitted { .. }
+        ));
+        let listed = call(&mut core, "governance_proposals", serde_json::json!({}));
+        assert_eq!(listed["proposals"][0]["tally"]["yes"], 1);
+
+        let carried = outbox_entry(&founder, 1, entry.payload.entry_hash(), &binding, NOW);
+        assert!(matches!(
+            disposition_of(&mut core, &carried),
+            Disposition::Known { .. }
+        ));
+    }
+
+    #[test]
+    fn the_station_logs_who_carried_a_bundle() {
+        let mut core = test_core();
+        let (courier, member) = (Keypair::generate(), Keypair::generate());
+        let entry = binding_entry(&member, 0, zero(), &"a".repeat(32));
+        let env = envelope(
+            &courier,
+            "bundle_submit",
+            serde_json::json!({ "bundle_hex": encode_bundle(&[entry], NOW) }),
+        );
+
+        let (reply, logged) = logged_at(tracing::Level::INFO, || {
+            core.dispatch_channel_call(&env, &reply_binding(&env))
+        });
+
+        assert!(reply.error.is_none());
+        let line = logged
+            .iter()
+            .find(|l| l.contains(&kaddr(&courier).to_string()))
+            .unwrap_or_else(|| panic!("no line names the courier: {logged:?}"));
+        assert!(line.contains("1 refused"), "{line}");
+    }
+
     fn errors_logged<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        logged_at(tracing::Level::ERROR, f)
+    }
+
+    fn logged_at<T>(level: tracing::Level, f: impl FnOnce() -> T) -> (T, Vec<String>) {
         use std::sync::{Arc, Mutex};
 
         #[derive(Clone, Default)]
@@ -17531,7 +17990,7 @@ mod tests {
         let sink = Sink::default();
         let writer = sink.clone();
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::ERROR)
+            .with_max_level(level)
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();

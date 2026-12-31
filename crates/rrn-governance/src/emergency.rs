@@ -150,6 +150,12 @@ pub(crate) const REFUSED_KIND: &str = "rrn.gov.emergency_refused";
 /// canonical CBOR.
 pub(crate) const DECLARATION_ADMITTED_KIND: &str = "rrn.gov.emergency_declaration_admitted";
 
+/// Longest a declaration's reason may be admitted at, in bytes.
+pub const MAX_REASON_BYTES: usize = 1024;
+
+/// Longest a declaration's scope may be admitted at, in bytes.
+pub const MAX_SCOPE_BYTES: usize = 200;
+
 /// A member's signed declaration that a community is in an emergency (ADR-0023 §2).
 ///
 /// It takes force only once a co-sign supermajority of the electorate (the author's
@@ -521,6 +527,16 @@ pub enum EmergencyError {
         signer: Address,
         /// Who the record's content names.
         named: Address,
+    },
+    /// A declaration's reason or scope is over its limit.
+    #[error("declaration {field} is {len} bytes, over the {max}-byte limit")]
+    TextTooLong {
+        /// Which field.
+        field: &'static str,
+        /// Its length in bytes.
+        len: usize,
+        /// The limit.
+        max: usize,
     },
     /// The declaration's `community_id` does not match the effective Charter.
     #[error("declaration community {declared} does not match this community {expected}")]
@@ -1610,9 +1626,9 @@ fn declaration_pct_of(root: Option<&Charter>) -> u8 {
 /// already crosses the supermajority (an `N=1` grace community) and the §4 caps
 /// admit it — the station-signed [`EmergencyActivated`] attestation (ADR-0023 §2).
 ///
-/// Rejects a declaration whose signer is not its author, one for another community,
-/// one whose author is not in the electorate at its admission position, and a
-/// duplicate.
+/// Rejects a declaration whose signer is not its author, one whose reason or
+/// scope is over its limit, one for another community, one whose author is not
+/// in the electorate at its admission position, and a duplicate.
 pub fn append_declaration(
     log: &mut AppendLog,
     signed: SignedDeclaration,
@@ -1627,6 +1643,14 @@ pub fn append_declaration(
             signer,
             named: decl.author,
         });
+    }
+    for (field, len, max) in [
+        ("reason", decl.reason.len(), MAX_REASON_BYTES),
+        ("scope", decl.scope.len(), MAX_SCOPE_BYTES),
+    ] {
+        if len > max {
+            return Err(EmergencyError::TextTooLong { field, len, max });
+        }
     }
     // The community is checked against the **founder root** charter, matching
     // `emergency_timeline`'s replay resolution. Checking the amendable *effective*

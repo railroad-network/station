@@ -1477,7 +1477,7 @@ scripts/drill-seizure-recovery.sh --profile plaintext|encrypted
 rrn cert request <commons> | list [<addr>]                # headroom certificates (§6.1)
 rrn paper ingest --in <txt> --out <dir>                   # courier arrival (§6.2, Part 5)
 rrn paper export-receipts --author <addr> --out <dir>     # receipts to carry back
-rrn dtn push --peer <hex|addr> --bundle <file> | status | bind --destination <hex>
+rrn dtn push --peer <hex|addr> --bundle <file> | status | bind --destination <32-hex>
 rrn governance emergency-declare <reason> <scope> [--duration-secs N]
 rrn governance emergency-cosign <hash> | emergency-lapse <hash>
 rrn governance emergency-status | emergency-report
