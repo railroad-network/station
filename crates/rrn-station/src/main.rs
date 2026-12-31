@@ -22,6 +22,7 @@ use clap::{Parser, Subcommand};
 use rrn_station::config::StationConfig;
 use rrn_station::rpc_client::UnixClient;
 use rrn_station::station::{DataDirLock, Station, StationParams, CONFIG_FILE, SOCKET_FILE};
+use rrn_station::storage::vmk::{self, UnlockSession};
 use rrn_station::Clock;
 use serde_json::json;
 
@@ -370,12 +371,9 @@ fn confirm_shares_recorded(vmk_address: &str) -> Result<()> {
 }
 
 /// Reads holder `rrnrecover-resp:` response lines from stdin until a blank line.
-fn read_ceremony_responses() -> Result<Vec<String>> {
+/// `held` is how many were already read in this ceremony.
+fn read_response_batch(held: usize) -> Result<Vec<String>> {
     use std::io::BufRead;
-    eprintln!(
-        "Paste each holder's response line below as it comes in. Press Enter on an empty line \
-         when you have enough:"
-    );
     let mut responses = Vec::new();
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
@@ -386,7 +384,7 @@ fn read_ceremony_responses() -> Result<Vec<String>> {
         }
         if trimmed.starts_with(rrn_station::recovery::RESPONSE_PREFIX) {
             responses.push(trimmed.to_string());
-            eprintln!("  collected {} response(s)", responses.len());
+            eprintln!("  collected {} response(s)", held + responses.len());
         } else {
             eprintln!(
                 "  (ignored — not an {} line)",
@@ -394,9 +392,33 @@ fn read_ceremony_responses() -> Result<Vec<String>> {
             );
         }
     }
+    Ok(responses)
+}
+
+/// Reads responses until they rebuild the volume key. Those that fall short are
+/// kept, so only more holders are asked; an empty line with nothing new gives up.
+fn gather_ceremony_responses(session: &UnlockSession) -> Result<Vec<String>> {
+    eprintln!(
+        "Paste each holder's response line below as it comes in. Press Enter on an empty line \
+         when you have enough:"
+    );
+    let mut responses = read_response_batch(0)?;
     if responses.is_empty() {
         anyhow::bail!("no responses collected");
     }
+    while let Err(e) = vmk::finish_unlock(session, &responses) {
+        eprintln!("\n{e:#}");
+        eprintln!(
+            "The responses so far are kept. Paste more, then press Enter on an empty line (an \
+             empty line alone gives up):"
+        );
+        let more = read_response_batch(responses.len())?;
+        if more.is_empty() {
+            return Err(e);
+        }
+        responses.extend(more);
+    }
+    eprintln!("Enough responses: the volume key is rebuilt.");
     Ok(responses)
 }
 
@@ -418,13 +440,14 @@ fn cmd_unlock(data_dir: &std::path::Path) -> Result<()> {
          never send the code with the request.\n"
     );
     eprintln!(
-        "Have each of {} holders scan this request in their wallet's \"help recover\" flow:\n",
-        descriptor.threshold
+        "Have at least {} of the {} holders scan this request in their wallet's \"help recover\" \
+         flow:\n",
+        descriptor.threshold, descriptor.total
     );
     println!("{}", rrn_station::recovery::render_qr(&request_qr));
     eprintln!("(or send them this line: {request_qr})\n");
 
-    let responses = read_ceremony_responses()?;
+    let responses = gather_ceremony_responses(&session)?;
     rrn_station::storage::admin::finish_unlock_and_mount(data_dir, &session, &responses)?;
     eprintln!("Unlocked. The state volume is mounted; start the daemon with `station run`.");
     Ok(())
@@ -477,13 +500,13 @@ fn cmd_vmk_refresh(
          never send the code with the request.\n"
     );
     eprintln!(
-        "Have {} current holders scan this request:\n",
-        descriptor.threshold
+        "Have at least {} of the {} current holders scan this request:\n",
+        descriptor.threshold, descriptor.total
     );
     println!("{}", rrn_station::recovery::render_qr(&request_qr));
     eprintln!("(or send them this line: {request_qr})\n");
 
-    let responses = read_ceremony_responses()?;
+    let responses = gather_ceremony_responses(&session)?;
     let shards = rrn_station::storage::admin::finish_refresh(
         data_dir, &session, &responses, holders, threshold,
     )?;
