@@ -27,7 +27,7 @@ serde = { version = "1", features = ["derive"] }
 # Full-text relevance over title/description/category. This index
 # lives outside the log's SQLite transaction, so per ADR-0010 it is
 # authoritative over nothing: rebuilt by replay, and deletion is the repair.
-tantivy = "0.26"
+tantivy = "0.27"
 # Typed validation/lifecycle errors, and diagnostics for the expiry sweep.
 thiserror = "1"
 tracing = "0.1"
