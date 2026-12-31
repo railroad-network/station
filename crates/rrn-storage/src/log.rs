@@ -778,6 +778,78 @@ mod tests {
         assert!(log.get(1).unwrap().is_none());
     }
 
+    /// Two connections to one database file, as two processes would hold.
+    #[test]
+    fn a_second_writer_waits_for_a_batch_and_chains_onto_it() {
+        let dir = std::env::temp_dir().join(format!("rrn-log-writers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log.db");
+        let db = Database::open(&path).unwrap();
+        crate::migrations::run(&db).unwrap();
+        let other = Database::open(&path).unwrap();
+        let kp = Keypair::generate();
+
+        let mut batch = AppendLog::new(&db).begin_batch().unwrap();
+        let (appended, on_append) = std::sync::mpsc::channel();
+        let second = std::thread::spawn({
+            let kp = Keypair::from_secret(kp.secret_key().clone());
+            move || {
+                append_note(&mut AppendLog::new(&other), &kp, 2);
+                appended.send(()).unwrap();
+            }
+        });
+        assert!(
+            on_append
+                .recv_timeout(std::time::Duration::from_millis(500))
+                .is_err(),
+            "a second writer appended while a batch held the log"
+        );
+        batch
+            .append(SignedPayload::sign(Note(1), &kp), NOW)
+            .unwrap();
+        batch.commit().unwrap();
+        second.join().unwrap();
+
+        assert_eq!(AppendLog::new(&db).verify_chain().unwrap(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn concurrent_writers_keep_one_chain() {
+        let dir = std::env::temp_dir().join(format!("rrn-log-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log.db");
+        let db = Database::open(&path).unwrap();
+        crate::migrations::run(&db).unwrap();
+
+        std::thread::scope(|scope| {
+            for writer in 0..2u64 {
+                let path = &path;
+                scope.spawn(move || {
+                    let db = Database::open(path).unwrap();
+                    let mut log = AppendLog::new(&db);
+                    let kp = Keypair::generate();
+                    for n in 0..50 {
+                        let note = SignedPayload::sign(Note(writer * 1000 + n), &kp);
+                        if writer == 0 {
+                            log.append(note, NOW).unwrap();
+                        } else {
+                            let payload = StoredPayload {
+                                bytes: to_canonical_bytes(note.payload.clone()),
+                                signer: note.signer,
+                                signature: note.signature,
+                            };
+                            log.append_raw(payload, NOW).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(AppendLog::new(&db).verify_chain().unwrap(), 100);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn log_persists_across_reopen() {
         // A unique temp file so the test can close and reopen the database,
