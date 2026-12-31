@@ -122,8 +122,8 @@ const ENTRIES: &[Entry] = &[
     entry("ledger.already_responded", &[RESPOND],
         "You’ve already responded to this dispute."),
     with_params("ledger.invalid_certificate_cap", &[CERT],
-        &[("cap_centi", CENTI), ("max", CENTI)],
-        "Ask for an amount above zero and no more than {max}."),
+        &[("cap_centi", CENTI), ("max_centi", CENTI)],
+        "Ask for an amount above zero and no more than {max_centi}."),
     with_params("ledger.too_many_certificates", &[CERT],
         &[("reserving", COUNT), ("max", COUNT)],
         "You already hold {reserving} certificates and the most allowed is {max}. Return one first."),
@@ -165,8 +165,8 @@ const ENTRIES: &[Entry] = &[
     entry("marketplace.inquiry.agreed_not_buyers_offer", &[END_INQUIRY],
         "The buyer’s offer has changed. Check it and try again."),
     with_params("marketplace.contract.amount_out_of_range", &[SUBSCRIBE],
-        &[("amount_centi", CENTI), ("max", CENTI)],
-        "A recurring service can charge at most {max} each time. Agree a lower price."),
+        &[("amount_centi", CENTI), ("max_centi", CENTI)],
+        "A recurring service can charge at most {max_centi} each time. Agree a lower price."),
     entry("marketplace.contract.already_contracted", &[SUBSCRIBE],
         "This agreement already has a contract."),
     entry("marketplace.contract.already_terminated", &["submit_contract_termination"],
@@ -282,6 +282,14 @@ fn every_declared_code_has_one_entry_and_every_entry_a_code() {
             "params of {}",
             e.reason
         );
+        for (name, unit) in e.param_units {
+            assert_eq!(
+                name.ends_with("_centi"),
+                *unit == CENTI,
+                "{}: `{name}` ends in _centi exactly when it is an amount",
+                e.reason
+            );
+        }
         for placeholder in e.sentence.split('{').skip(1) {
             let name = placeholder.split('}').next().unwrap();
             assert!(names.contains(name), "{} has no param {name}", e.reason);

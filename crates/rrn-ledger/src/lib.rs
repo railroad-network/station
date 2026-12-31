@@ -226,12 +226,12 @@ pub enum Error {
     /// A certificate request's `cap_centi` is out of range: it must be strictly
     /// positive and no larger than the configured `cert_max_cap_centi`
     /// (ADR-0021 §1).
-    #[error("certificate cap {cap_centi} is invalid (must be 1..={max} centicommons)")]
+    #[error("certificate cap {cap_centi} is invalid (must be 1..={max_centi} centicommons)")]
     InvalidCertificateCap {
         /// The cap the request asked for.
         cap_centi: i64,
         /// The configured maximum ([`credit::CreditConfig::cert_max_cap_centi`]).
-        max: i64,
+        max_centi: i64,
     },
     /// The member already holds the maximum number of certificates that still
     /// reserve headroom ([`credit::CreditConfig::cert_max_outstanding`]),
@@ -371,7 +371,7 @@ rrn_reason::reasons! {
         DisputeWindowClosed => "dispute_window_closed",
         DisputeReasonTooLong => "dispute_reason_too_long",
         AlreadyResponded => "already_responded",
-        InvalidCertificateCap { cap_centi, max } => "invalid_certificate_cap",
+        InvalidCertificateCap { cap_centi, max_centi } => "invalid_certificate_cap",
         TooManyCertificates { reserving, max } => "too_many_certificates",
     }
     internal { Storage, Invalid }

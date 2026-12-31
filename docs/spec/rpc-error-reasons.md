@@ -35,7 +35,7 @@ sends.
 | `ledger.dispute_window_closed` |  | `submit_dispute` | The time to dispute this payment has passed. |
 | `ledger.dispute_reason_too_long` |  | `submit_dispute`, `submit_dispute_response` | Your text is too long. Shorten it and send it again. |
 | `ledger.already_responded` |  | `submit_dispute_response` | You’ve already responded to this dispute. |
-| `ledger.invalid_certificate_cap` | `cap_centi` (centicommons), `max` (centicommons) | `cert_request` | Ask for an amount above zero and no more than {max}. |
+| `ledger.invalid_certificate_cap` | `cap_centi` (centicommons), `max_centi` (centicommons) | `cert_request` | Ask for an amount above zero and no more than {max_centi}. |
 | `ledger.too_many_certificates` | `reserving` (count), `max` (count) | `cert_request` | You already hold {reserving} certificates and the most allowed is {max}. Return one first. |
 | `dispute.not_disputed` |  | `submit_verdict`, `submit_escalation`, `submit_escalation_ballot` | This dispute is no longer open. |
 | `dispute.not_seated` |  | `submit_verdict`, `submit_equivocation_ballot` | You don’t hold a seat on this panel. |
@@ -54,7 +54,7 @@ sends.
 | `marketplace.inquiry.message_too_long` | `bytes` (bytes), `max` (bytes) | `submit_inquiry`, `submit_inquiry_message` | Your message is too long. Shorten it. |
 | `marketplace.inquiry.already_closed` |  | `submit_inquiry_message`, `submit_inquiry_close` | This conversation is already closed. |
 | `marketplace.inquiry.agreed_not_buyers_offer` |  | `submit_inquiry_close` | The buyer’s offer has changed. Check it and try again. |
-| `marketplace.contract.amount_out_of_range` | `amount_centi` (centicommons), `max` (centicommons) | `submit_contract` | A recurring service can charge at most {max} each time. Agree a lower price. |
+| `marketplace.contract.amount_out_of_range` | `amount_centi` (centicommons), `max_centi` (centicommons) | `submit_contract` | A recurring service can charge at most {max_centi} each time. Agree a lower price. |
 | `marketplace.contract.already_contracted` |  | `submit_contract` | This agreement already has a contract. |
 | `marketplace.contract.already_terminated` |  | `submit_contract_termination` | This contract is already ending. |
 | `governance.proposal.window_closed` |  | `governance_submit_cosign` | Co-signing on this proposal has closed. |

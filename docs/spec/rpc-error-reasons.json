@@ -161,10 +161,10 @@
       ],
       "params": {
         "cap_centi": "centicommons",
-        "max": "centicommons"
+        "max_centi": "centicommons"
       },
       "reason": "ledger.invalid_certificate_cap",
-      "sentence": "Ask for an amount above zero and no more than {max}."
+      "sentence": "Ask for an amount above zero and no more than {max_centi}."
     },
     {
       "methods": [
@@ -340,10 +340,10 @@
       ],
       "params": {
         "amount_centi": "centicommons",
-        "max": "centicommons"
+        "max_centi": "centicommons"
       },
       "reason": "marketplace.contract.amount_out_of_range",
-      "sentence": "A recurring service can charge at most {max} each time. Agree a lower price."
+      "sentence": "A recurring service can charge at most {max_centi} each time. Agree a lower price."
     },
     {
       "methods": [
