@@ -251,7 +251,8 @@ CI (`.github/workflows/ci.yml`) runs once per push (a PR push runs the workflow 
 time — via `pull_request`; a push to a branch with no open PR runs nothing, so open a draft
 PR to get CI). A superseded PR run is cancelled. On every PR: `test` (nextest + doc-tests),
 `clippy`, `fmt`, `deny`, `audit`, `at-rest-dmcrypt`, and `fuzz-smoke` (only when a
-fuzz-relevant crate, `fuzz/`, or `Cargo.lock` changed). On `main` pushes: all of the above
+fuzz-relevant crate, `fuzz/`, or `Cargo.lock` changed), then `gate`, the one check that says whether
+a PR may merge. On `main` pushes: all of the above
 (`fuzz-smoke` always) plus `coverage` (cargo-llvm-cov). On the weekly schedule and manual
 `workflow_dispatch`: the standard jobs (`test`, `clippy`, `fmt`, `deny`, `audit`,
 `at-rest-dmcrypt`) plus coverage, `fuzz-smoke`, and the `deep` lane (`PROPTEST_CASES=1024`);
