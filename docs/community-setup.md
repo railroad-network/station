@@ -630,12 +630,13 @@ one station process may use a data directory at a time, so `station restore`,
 `station recovery restore`, `station encrypt-in-place` and a second `station
 run` are all refused while the station runs. The operating system releases
 the lock on `station.lock` when the process ends, after a crash or a power
-cut too, so never delete the file. If it belongs to another user, for example
-after a command run with `sudo`, give it back to the user the station runs as
-with `chown`. The directory must be on a disk that supports file locks. On
-one that does not, these commands stop with an error that names the lock
-file. If a restore is cut short (a power loss, say), the station refuses to
-start until you run the same restore again with `--force`.
+cut too, so never delete the file. A command run with `sudo` leaves files
+that the station cannot open: give the whole directory back to the user it
+runs as (`sudo chown -R <user> <data-dir>`). The directory must be on a disk
+that supports file locks. On one that does not, these commands stop with an
+error that names the lock file. If a restore is cut short (a power loss,
+say), the station refuses to start until you run the same restore again with
+`--force`.
 
 A pilot-grade routine:
 
