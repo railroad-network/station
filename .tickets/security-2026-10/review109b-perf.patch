@@ -1,0 +1,388 @@
+Second-round review of PR #109: where the equivocation list read and the hourly
+sweep spend their time at 62f7195, and a prototype of the cheapest follow-up.
+Apply at 62f7195 with `git apply`. NOT for merging: it adds call and time
+counters to five library functions (log read, ledger derivation, evidence
+verification, scoring context, voucher scans), a process-wide memo of
+`EquivocationRecord::verify_evidence` keyed by (record id, cap) that is active
+only when PROBE_MEMO is set, and one station probe.
+
+  PROBE_CASES=16,32,64,128 cargo test --release -p rrn-station --lib \
+      probe_b_where -- --nocapture
+  PROBE_MEMO=1 PROBE_CASES=16,32,64,128 cargo test --release -p rrn-station \
+      --lib probe_b_where -- --nocapture
+  PROBE_MEMO=1 cargo test -p rrn-ledger -p rrn-reputation -p rrn-dispute
+
+The scenario is round one's: one member forks their own outbox at N positions,
+which opens N cases on a log of 2N + 5 entries; any paired member then calls
+`equivocation_cases`; then the hourly sweep runs.
+
+Results, 2026-12-12, Apple-silicon laptop, release, in-memory SQLite. The
+machine was busy (load average 9 to 13), so read the ratios, not the last digit.
+
+As shipped, without this patch (round one's probe, 3 runs each):
+  64 cases: list 3.50 to 3.58 s, sweep 5.30 to 5.43 s
+  32 cases: list 0.89 to 0.90 s;  16 cases: list 0.24 s
+  one case on a 2,009-entry log: `equivocation_case` 177 ms = 7.9 whole-log
+  ledger replays of 22.5 ms
+
+Profile of one list read at 64 cases (3.53 s with the counters, so they cost
+nothing measurable). The steps nest, so the shares overlap:
+  scoring contexts:        64 calls, 3393 ms (96%)   one per case
+  ledger derivations:     129 calls, 2588 ms (73%)   two per context, one more
+  evidence verifications: 8320 calls, 2850 ms (81%)  130 per case for 64 records
+  whole-log reads:        326 calls,  184 ms (5%)
+  voucher scans:          128 calls,   95 ms (3%)
+Each bounded context verifies every record's evidence in the full ledger it
+derives only to list known addresses (N), in its prefix ledger (about N/2) and
+again in its own scan (about N/2): 2N per case, 2N^2 + 2N in all.
+The sweep at 64 cases: 12,544 verifications, 4296 ms of 5366 ms (80%).
+
+With the memo on (same binary, PROBE_MEMO=1; 4 runs at 64, 3 at 128):
+  64 cases:  list 0.66 to 0.80 s (was 3.5 to 3.6), sweep 1.06 to 1.36 s
+  128 cases: list 2.6 to 3.3 s (was 14.0, 16.7 and 23.5), sweep 4.1 to 5.1 s
+  0 verifications inside the read: each record was verified once, at admission.
+Still about 3.7 to 4.1 times slower per doubling: one scoring context per case
+remains (84% of the 64-case read).
+
+With the memo on, rrn-ledger (166 + 44), rrn-reputation (86 + 3) and
+rrn-dispute (2 + 56) pass.
+
+== patch =====================================================================
+
+diff --git a/crates/rrn-dispute/src/sortition.rs b/crates/rrn-dispute/src/sortition.rs
+index e6eaecd..e3c4f51 100644
+--- a/crates/rrn-dispute/src/sortition.rs
++++ b/crates/rrn-dispute/src/sortition.rs
+@@ -144,6 +144,23 @@ pub fn vouchers_of_until(
+     db: &Database,
+     subject: &Address,
+     until_seq: u64,
++) -> Result<HashSet<Address>> {
++    let __t = std::time::Instant::now();
++    let __r = vouchers_of_until_inner(db, subject, until_seq);
++    VOUCH_SCAN
++        .0
++        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    VOUCH_SCAN.1.fetch_add(
++        __t.elapsed().as_nanos() as u64,
++        std::sync::atomic::Ordering::Relaxed,
++    );
++    __r
++}
++
++fn vouchers_of_until_inner(
++    db: &Database,
++    subject: &Address,
++    until_seq: u64,
+ ) -> Result<HashSet<Address>> {
+     let log = AppendLog::new(db);
+     let mut vouchers = HashSet::new();
+@@ -170,6 +187,23 @@ pub fn vouchees_of_until(
+     db: &Database,
+     voucher: &Address,
+     until_seq: u64,
++) -> Result<HashSet<Address>> {
++    let __t = std::time::Instant::now();
++    let __r = vouchees_of_until_inner(db, voucher, until_seq);
++    VOUCH_SCAN
++        .0
++        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    VOUCH_SCAN.1.fetch_add(
++        __t.elapsed().as_nanos() as u64,
++        std::sync::atomic::Ordering::Relaxed,
++    );
++    __r
++}
++
++fn vouchees_of_until_inner(
++    db: &Database,
++    voucher: &Address,
++    until_seq: u64,
+ ) -> Result<HashSet<Address>> {
+     let log = AppendLog::new(db);
+     let mut vouchees = HashSet::new();
+@@ -349,6 +383,12 @@ fn draw_u64(seed: &[u8; 32], round: u64) -> u64 {
+     u64::from_le_bytes(digest[..8].try_into().expect("32-byte digest has 8 bytes"))
+ }
+ 
++/// Review instrumentation: calls and nanoseconds, summed across threads.
++pub static VOUCH_SCAN: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64) = (
++    std::sync::atomic::AtomicU64::new(0),
++    std::sync::atomic::AtomicU64::new(0),
++);
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/rrn-ledger/src/escrow.rs b/crates/rrn-ledger/src/escrow.rs
+index 2325515..55203be 100644
+--- a/crates/rrn-ledger/src/escrow.rs
++++ b/crates/rrn-ledger/src/escrow.rs
+@@ -803,6 +803,39 @@ impl EquivocationRecord {
+     /// re-enforced here too: a decoded record that exceeds them verifies as
+     /// false, never panicking.
+     pub fn verify_evidence(&self, cap_centi: Option<i64>) -> bool {
++        let __t = std::time::Instant::now();
++        // Prototype: the answer is a pure function of the record's content
++        // address and the cap, so one process need compute it once.
++        static MEMO: std::sync::Mutex<
++            Option<std::collections::HashMap<(EquivocationId, Option<i64>), bool>>,
++        > = std::sync::Mutex::new(None);
++        let key = (self.equivocation_id, cap_centi);
++        if std::env::var_os("PROBE_MEMO").is_some() {
++            if let Some(hit) = MEMO
++                .lock()
++                .unwrap()
++                .get_or_insert_with(Default::default)
++                .get(&key)
++            {
++                return *hit;
++            }
++        }
++        let __r = self.verify_evidence_inner(cap_centi);
++        MEMO.lock()
++            .unwrap()
++            .get_or_insert_with(Default::default)
++            .insert(key, __r);
++        VERIFY_EVIDENCE
++            .0
++            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        VERIFY_EVIDENCE.1.fetch_add(
++            __t.elapsed().as_nanos() as u64,
++            std::sync::atomic::Ordering::Relaxed,
++        );
++        __r
++    }
++
++    fn verify_evidence_inner(&self, cap_centi: Option<i64>) -> bool {
+         if self.evidence.len() > MAX_EVIDENCE_ITEMS {
+             return false;
+         }
+@@ -1076,6 +1109,12 @@ impl TryFrom<CBOR> for EquivocationVerdictRecord {
+ /// jury tally, in the follow-up ticket).
+ pub type SignedEquivocationVerdict = SignedPayload<EquivocationVerdictRecord>;
+ 
++/// Review instrumentation: calls and nanoseconds, summed across threads.
++pub static VERIFY_EVIDENCE: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64) = (
++    std::sync::atomic::AtomicU64::new(0),
++    std::sync::atomic::AtomicU64::new(0),
++);
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/rrn-ledger/src/state.rs b/crates/rrn-ledger/src/state.rs
+index 2598c4a..b412cb0 100644
+--- a/crates/rrn-ledger/src/state.rs
++++ b/crates/rrn-ledger/src/state.rs
+@@ -475,6 +475,17 @@ impl LedgerSnapshot {
+     /// `station` pins station-signed records to the community key; see
+     /// [`derive`](Self::derive).
+     pub fn derive_to(log: &AppendLog, max_seq: u64, station: &PublicKey) -> Result<Self> {
++        let __t = std::time::Instant::now();
++        let __r = Self::derive_to_inner(log, max_seq, station);
++        DERIVE.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        DERIVE.1.fetch_add(
++            __t.elapsed().as_nanos() as u64,
++            std::sync::atomic::Ordering::Relaxed,
++        );
++        __r
++    }
++
++    fn derive_to_inner(log: &AppendLog, max_seq: u64, station: &PublicKey) -> Result<Self> {
+         let mut snapshot = LedgerSnapshot {
+             station_address: Some(Address::from_public_key(*station)),
+             ..LedgerSnapshot::default()
+@@ -1432,6 +1443,12 @@ impl LedgerSnapshot {
+     }
+ }
+ 
++/// Review instrumentation: calls and nanoseconds, summed across threads.
++pub static DERIVE: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64) = (
++    std::sync::atomic::AtomicU64::new(0),
++    std::sync::atomic::AtomicU64::new(0),
++);
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/rrn-reputation/src/context.rs b/crates/rrn-reputation/src/context.rs
+index 72b63d0..6ac037c 100644
+--- a/crates/rrn-reputation/src/context.rs
++++ b/crates/rrn-reputation/src/context.rs
+@@ -221,6 +221,17 @@ impl ScoringContext {
+     /// Builds a context over the log prefix `[1, max_seq]`, pinning station-signed
+     /// records to `station` (ADR-0020). `max_seq == u64::MAX` covers the whole log.
+     pub fn new(db: &Database, station: &PublicKey, max_seq: u64) -> Result<Self> {
++        let __t = std::time::Instant::now();
++        let __r = Self::new_inner(db, station, max_seq);
++        CONTEXT.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        CONTEXT.1.fetch_add(
++            __t.elapsed().as_nanos() as u64,
++            std::sync::atomic::Ordering::Relaxed,
++        );
++        __r
++    }
++
++    fn new_inner(db: &Database, station: &PublicKey, max_seq: u64) -> Result<Self> {
+         let log = AppendLog::new(db);
+         let station = *station;
+ 
+@@ -822,6 +833,12 @@ impl DimensionTally {
+     }
+ }
+ 
++/// Review instrumentation: calls and nanoseconds, summed across threads.
++pub static CONTEXT: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64) = (
++    std::sync::atomic::AtomicU64::new(0),
++    std::sync::atomic::AtomicU64::new(0),
++);
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/rrn-station/src/core.rs b/crates/rrn-station/src/core.rs
+index fecfa8a..954c703 100644
+--- a/crates/rrn-station/src/core.rs
++++ b/crates/rrn-station/src/core.rs
+@@ -17733,4 +17733,106 @@ mod tests {
+         let listed = call(&mut replica, "list_enrolled", serde_json::json!({}));
+         assert!(listed["members"].as_array().unwrap().is_empty());
+     }
++
++    /// `member` forks their own outbox at positions `0..n`: one entry admits at
++    /// each position, then a different entry at the same position is refused.
++    fn fork_positions_b(core: &mut Core, member: &Keypair, payee: &Keypair, n: u64) {
++        let mut prev = zero();
++        for i in 0..n {
++            let kept = member_proposal(member, payee, 1, i, 900, 900 + 1_000_000);
++            let kept = outbox_entry(member, i, prev, &kept, 900);
++            let other = member_proposal(member, payee, 2, i, 900, 900 + 1_000_000);
++            let other = outbox_entry(member, i, prev, &other, 901);
++            prev = kept.payload.entry_hash();
++            submit_bundle(core, &[kept], 1000);
++            submit_bundle(core, &[other], 1001);
++        }
++    }
++
++    fn timed_b<T>(f: impl FnOnce() -> T) -> (T, std::time::Duration) {
++        let t = std::time::Instant::now();
++        let out = f();
++        (out, t.elapsed())
++    }
++
++    // ---- second-round review probe: where the list read spends its time ----
++
++    fn counters() -> [(&'static str, u64, u64); 5] {
++        use std::sync::atomic::Ordering::Relaxed;
++        let read = |c: &(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)| {
++            (c.0.swap(0, Relaxed), c.1.swap(0, Relaxed))
++        };
++        let (a, b, c, d, e) = (
++            read(&rrn_reputation::context::CONTEXT),
++            read(&rrn_ledger::state::DERIVE),
++            read(&rrn_ledger::escrow::VERIFY_EVIDENCE),
++            read(&rrn_storage::log::LOG_READ),
++            read(&rrn_dispute::sortition::VOUCH_SCAN),
++        );
++        [
++            ("scoring contexts", a.0, a.1),
++            ("ledger derivations", b.0, b.1),
++            ("evidence verifications", c.0, c.1),
++            ("whole-log reads", d.0, d.1),
++            ("voucher scans", e.0, e.1),
++        ]
++    }
++
++    /// Set PROBE_MEMO=1 to turn on the prototype evidence-verification memo.
++    /// Needs the review instrumentation patch. Prints, for one
++    /// `equivocation_cases` call and one sweep, how often each replay step ran
++    /// and how long it took. The steps nest (a context contains two
++    /// derivations, each contains a log read and evidence verifications), so
++    /// the shares do not add up to 100%.
++    #[test]
++    fn probe_b_where_the_list_read_spends_its_time() {
++        let sizes: Vec<u64> = std::env::var("PROBE_CASES")
++            .map(|v| v.split(',').map(|n| n.parse().unwrap()).collect())
++            .unwrap_or_else(|_| vec![8, 16]);
++        for n in sizes {
++            let mut core = test_core();
++            let (station, f2, f3) = (
++                core.station_keypair(),
++                Keypair::generate(),
++                Keypair::generate(),
++            );
++            let secrets: Vec<String> = [&station, &f2, &f3]
++                .iter()
++                .map(|k| hex(&k.secret_key().to_bytes()))
++                .collect();
++            call(
++                &mut core,
++                "governance_init_charter",
++                serde_json::json!({ "community_id": "commons", "founder_secrets_hex": secrets }),
++            );
++            let (alice, bob) = (Keypair::generate(), Keypair::generate());
++            enroll(&core, &alice);
++            enroll(&core, &bob);
++            fork_positions_b(&mut core, &alice, &bob, n);
++            let log_len = AppendLog::new(&core.db).tail().unwrap().unwrap().seq;
++            let reader = Keypair::generate();
++            let list = envelope(&reader, "equivocation_cases", serde_json::json!({}));
++
++            counters();
++            let (cases, list_time) = timed_b(|| core.route_channel_method(&list).unwrap());
++            assert_eq!(cases["cases"].as_array().unwrap().len() as u64, n);
++            println!("cases={n} log={log_len} list={list_time:?}");
++            for (what, calls, nanos) in counters() {
++                println!(
++                    "  list  {what}: {calls} calls, {:.1} ms ({:.0}% of the read)",
++                    nanos as f64 / 1e6,
++                    100.0 * nanos as f64 / list_time.as_nanos() as f64
++                );
++            }
++            let (_, sweep_time) = timed_b(|| core.do_resolve_disputes());
++            println!("cases={n} sweep={sweep_time:?}");
++            for (what, calls, nanos) in counters() {
++                println!(
++                    "  sweep {what}: {calls} calls, {:.1} ms ({:.0}% of the sweep)",
++                    nanos as f64 / 1e6,
++                    100.0 * nanos as f64 / sweep_time.as_nanos() as f64
++                );
++            }
++        }
++    }
+ }
+diff --git a/crates/rrn-storage/src/log.rs b/crates/rrn-storage/src/log.rs
+index 7f1d05f..715aa42 100644
+--- a/crates/rrn-storage/src/log.rs
++++ b/crates/rrn-storage/src/log.rs
+@@ -507,6 +507,19 @@ impl<'a> AppendLog<'a> {
+ 
+     /// Eagerly loads entries `seq >= from_seq` as `Result`s.
+     fn collect_from(&self, from_seq: u64) -> Vec<Result<LogEntry>> {
++        let __t = std::time::Instant::now();
++        let __r = self.collect_from_inner(from_seq);
++        LOG_READ
++            .0
++            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        LOG_READ.1.fetch_add(
++            __t.elapsed().as_nanos() as u64,
++            std::sync::atomic::Ordering::Relaxed,
++        );
++        __r
++    }
++
++    fn collect_from_inner(&self, from_seq: u64) -> Vec<Result<LogEntry>> {
+         // Seqs are SQLite integers (`i64`); no entry can sit past `i64::MAX`. Cast
+         // with `as`, a larger caller-supplied cursor would wrap negative and
+         // match the whole log.
+@@ -1317,3 +1330,9 @@ mod tests {
+         );
+     }
+ }
++
++/// Review instrumentation: calls and nanoseconds, summed across threads.
++pub static LOG_READ: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64) = (
++    std::sync::atomic::AtomicU64::new(0),
++    std::sync::atomic::AtomicU64::new(0),
++);

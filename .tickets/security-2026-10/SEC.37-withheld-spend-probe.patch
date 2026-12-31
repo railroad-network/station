@@ -1,0 +1,56 @@
+diff --git a/crates/rrn-cli/tests/it/wallet_e2e.rs b/crates/rrn-cli/tests/it/wallet_e2e.rs
+index d0895be..694d771 100644
+--- a/crates/rrn-cli/tests/it/wallet_e2e.rs
++++ b/crates/rrn-cli/tests/it/wallet_e2e.rs
+@@ -3231,3 +3231,51 @@ fn run_paper(socket: &str, args: &[&str]) -> serde_json::Value {
+ fn hex(bytes: &[u8]) -> String {
+     rrn_station::core::hex(bytes)
+ }
++
++/// Probe at 18b6f63: the payer signs a certificate-backed spend, hands the receiver a
++/// voucher, and never delivers its own outbox. The receiver confirms from the voucher
++/// and submits. Asserts today's outcome: the confirmation is refused `not-proposed`,
++/// the station records no payment and no equivocation. The fix inverts the last
++/// three assertions.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn probe_payer_withholds_the_spend() {
++    let h = Harness::start(false).await;
++    let dir = tempfile::tempdir().unwrap();
++    let (home_b, b) = init_wallet(dir.path(), "b", &h.station_addr).await;
++    let (home_c, c) = init_wallet(dir.path(), "c", &h.station_addr).await;
++    pair_and_confirm(&h, &home_b, &b).await;
++    pair_and_confirm(&h, &home_c, &c).await;
++    wjson(&home_b, &["sync"]).await;
++    wjson(&home_c, &["sync"]).await;
++    let issued = wjson(&home_b, &["cert", "request", "5"]).await;
++    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
++    let voucher = dir.path().join("voucher.txt");
++    let paid = wjson(
++        &home_b,
++        &["pay", &c, "2.00", "--cert", &cert_id, "--voucher-out", voucher.to_str().unwrap()],
++    )
++    .await;
++    eprintln!("PROBE b pay: {paid}");
++    let confirmed = wjson(&home_c, &["confirm", "--from", voucher.to_str().unwrap()]).await;
++    eprintln!("PROBE c confirm: {confirmed}");
++    let submitted = wjson(&home_c, &["submit"]).await;
++    eprintln!("PROBE c submit: {submitted}");
++    let pending = wjson(&home_c, &["show", "--pending"]).await;
++    eprintln!("PROBE c pending: {pending}");
++    let db = Database::open(&h.station_data_dir().join("station.db")).unwrap();
++    let station = *h.station_addr.parse::<Address>().unwrap().public_key();
++    let snap =
++        rrn_ledger::state::LedgerSnapshot::derive(&rrn_storage::log::AppendLog::new(&db), &station)
++            .unwrap();
++    let txs = snap.iter().count();
++    let equivocations = snap.equivocations().count();
++    eprintln!("PROBE station txs={txs} equivocations={equivocations}");
++    assert_eq!(submitted["applied"], 0, "{submitted}");
++    let rows = pending["rows"].as_array().unwrap();
++    assert_eq!(rows.len(), 1, "{pending}");
++    assert_eq!(rows[0]["record_kind"], "rrn.tx.confirmation", "{pending}");
++    assert_eq!(rows[0]["last_refusal_reason"], "not-proposed", "{pending}");
++    assert_eq!(txs, 0, "no payment recorded");
++    assert_eq!(equivocations, 0, "no equivocation recorded");
++    h.shutdown().await;
++}

@@ -1,0 +1,243 @@
+diff --git a/crates/rrn-protocol/src/airtime.rs b/crates/rrn-protocol/src/airtime.rs
+index 2caa23f..028fd04 100644
+--- a/crates/rrn-protocol/src/airtime.rs
++++ b/crates/rrn-protocol/src/airtime.rs
+@@ -228,10 +228,20 @@ struct Frame {
+     bytes: Vec<u8>,
+ }
+ 
++fn probe_rule() -> (char, usize) {
++    static R: std::sync::OnceLock<(char, usize)> = std::sync::OnceLock::new();
++    *R.get_or_init(|| {
++        let r = std::env::var("PROBE_RULE").ok().and_then(|v| v.chars().next()).unwrap_or('H');
++        let f = std::env::var("PROBE_FLOOR").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
++        (r, f)
++    })
++}
++
+ #[derive(Default)]
+ struct PeerRoundRobin {
+-    peers: VecDeque<(Endpoint, VecDeque<Vec<u8>>)>,
++    peers: VecDeque<(Endpoint, VecDeque<(u64, Vec<u8>)>)>,
+     len: usize,
++    seq: u64,
+ }
+ 
+ impl PeerRoundRobin {
+@@ -239,12 +249,12 @@ impl PeerRoundRobin {
+         self.peers
+             .front()
+             .and_then(|(_, q)| q.front())
+-            .map(Vec::as_slice)
++            .map(|(_, b)| b.as_slice())
+     }
+ 
+     fn pop_front(&mut self) -> Option<Frame> {
+         let (to, mut q) = self.peers.pop_front()?;
+-        let bytes = q.pop_front()?;
++        let (_, bytes) = q.pop_front()?;
+         self.len -= 1;
+         if !q.is_empty() {
+             self.peers.push_back((to.clone(), q));
+@@ -254,28 +264,26 @@ impl PeerRoundRobin {
+ 
+     fn push(&mut self, to: Endpoint, bytes: Vec<u8>, cap: usize) -> Option<Frame> {
+         let evicted = if self.len >= cap.max(2) {
+-            self.evict()
++            match self.evict(&to) {
++                Some(f) => Some(f),
++                None => return Some(Frame { to, bytes }), // arriving frame refused
++            }
+         } else {
+             None
+         };
++        self.seq += 1;
++        let seq = self.seq;
+         match self.peers.iter_mut().find(|(ep, _)| *ep == to) {
+-            Some((_, q)) => q.push_back(bytes),
+-            None => self.peers.push_back((to, VecDeque::from([bytes]))),
++            Some((_, q)) => q.push_back((seq, bytes)),
++            None => self.peers.push_back((to, VecDeque::from([(seq, bytes)]))),
+         }
+         self.len += 1;
+         evicted
+     }
+ 
+-    fn evict(&mut self) -> Option<Frame> {
+-        // `max_by_key` returns the last of equal maxima: the destination served last.
+-        let (i, _) = self
+-            .peers
+-            .iter()
+-            .enumerate()
+-            .max_by_key(|(_, (_, q))| q.len())?;
+-        let oldest_not_at_head = if i == 0 { 1 } else { 0 };
++    fn remove_at(&mut self, i: usize, j: usize) -> Option<Frame> {
+         let (to, q) = &mut self.peers[i];
+-        let bytes = q.remove(oldest_not_at_head)?;
++        let (_, bytes) = q.remove(j)?;
+         let to = to.clone();
+         if q.is_empty() {
+             self.peers.remove(i);
+@@ -283,6 +291,50 @@ impl PeerRoundRobin {
+         self.len -= 1;
+         Some(Frame { to, bytes })
+     }
++
++    fn evict(&mut self, arriving: &Endpoint) -> Option<Frame> {
++        let (rule, floor) = probe_rule();
++        let max_len = self.peers.iter().map(|(_, q)| q.len()).max()?;
++        if rule == 'H' || (rule != 'A' && max_len > floor) {
++            // `max_by_key` returns the last of equal maxima: the destination served last.
++            let (i, _) = self
++                .peers
++                .iter()
++                .enumerate()
++                .max_by_key(|(_, (_, q))| q.len())?;
++            return self.remove_at(i, if i == 0 { 1 } else { 0 });
++        }
++        match rule {
++            'A' => {
++                let (i, _) = self
++                    .peers
++                    .iter()
++                    .enumerate()
++                    .max_by_key(|(_, (ep, q))| (q.len().max(floor), ep != arriving))?;
++                self.remove_at(i, if i == 0 { 1 } else { 0 })
++            }
++            'B' => None,
++            _ => {
++                // C: the newest frame of another destination, never the head.
++                let mut best: Option<(u64, usize, usize)> = None;
++                for (i, (ep, q)) in self.peers.iter().enumerate() {
++                    if ep == arriving {
++                        continue;
++                    }
++                    for (j, (seq, _)) in q.iter().enumerate() {
++                        if i == 0 && j == 0 {
++                            continue;
++                        }
++                        if best.map_or(true, |(s, _, _)| *seq > s) {
++                            best = Some((*seq, i, j));
++                        }
++                    }
++                }
++                let (_, i, j) = best?;
++                self.remove_at(i, j)
++            }
++        }
++    }
+ }
+ 
+ /// A token-bucket, strict-priority pacer over a constrained carrier (module docs).
+diff --git a/crates/rrn-station/src/dtn_sync.rs b/crates/rrn-station/src/dtn_sync.rs
+index 4fb3aca..542da3c 100644
+--- a/crates/rrn-station/src/dtn_sync.rs
++++ b/crates/rrn-station/src/dtn_sync.rs
+@@ -358,10 +358,21 @@ impl<T: FrameTransport> DtnSyncer<T> {
+     fn enqueue_frame(&mut self, lane: Lane, to: &Endpoint, frame: Vec<u8>) -> bool {
+         let outcome = match lane {
+             Lane::Paced(priority) => self.sender.enqueue(priority, to.clone(), frame).ok(),
+-            Lane::Control => self
+-                .sender
+-                .enqueue_control(ControlClass::Transfer, to.clone(), frame)
+-                .ok(),
++            Lane::Control => {
++                let copy = frame.clone();
++                match self
++                    .sender
++                    .enqueue_control(ControlClass::Transfer, to.clone(), frame)
++                    .ok()
++                {
++                    Some(Enqueued::AcceptedDroppedOldest { to: t, bytes })
++                        if &t == to && bytes == copy =>
++                    {
++                        return false
++                    }
++                    o => o,
++                }
++            }
+         };
+         self.forget_evicted(outcome)
+     }
+@@ -411,6 +422,9 @@ impl<T: FrameTransport> DtnSyncer<T> {
+             .sender
+             .enqueue_control(ctrl.class(), to.clone(), ctrl.encode())
+             .ok();
++        if matches!(&outcome, Some(Enqueued::AcceptedDroppedOldest { to: t, bytes }) if t == to && *bytes == ctrl.encode()) {
++            return;
++        }
+         if self.forget_evicted(outcome) {
+             self.pending_control.insert(key);
+         }
+@@ -1772,4 +1786,71 @@ mod tests {
+             MAX_REQUESTS_PER_PAYLOAD + 1
+         );
+     }
++
++    // ---- sec35 base probe (scratch only) ----
++    fn probe_lora_station() -> (
++        DtnSyncer<rrn_protocol::transport::mock::LoopbackTransport>,
++        LoopbackNet,
++    ) {
++        let lora = crate::config::LoraSection::default();
++        let net = LoopbackNet::new(lora.frame_bytes);
++        let station = DtnSyncer::new(net.endpoint("station"), lora.budget(), SyncConfig::default(), 0);
++        (station, net)
++    }
++
++    fn probe_one_chunk_bundle(n: i64) -> Vec<u8> {
++        let mut tagged = vec![PayloadKind::Bundle.tag()];
++        tagged.extend_from_slice(&n.to_be_bytes().repeat(8));
++        framing::chunk(&tagged, crate::config::LoraSection::default().frame_bytes)
++            .unwrap()
++            .swap_remove(0)
++    }
++
++    fn probe_sybil_reply_flood(every: Option<i64>, receipt_len: usize, fresh: bool) -> (Option<i64>, Option<i64>) {
++        let (mut station, net) = probe_lora_station();
++        let lora = crate::config::LoraSection::default();
++        let mut honest = DtnSyncer::new(net.endpoint("honest"), lora.budget(), SyncConfig::default(), 0);
++        let to_station = Endpoint::new("station");
++        let bundle = vec![0x42; 1_200];
++        let receipt = vec![0x52; receipt_len];
++        assert!(honest.send(&to_station, PayloadKind::Bundle, &bundle, Priority::Governance, 0));
++        let (mut acked, mut got) = (None, None);
++        for now in 1..=12 * 3_600 {
++            if every.is_some_and(|e| now % e == 0) {
++                let who = if fresh { format!("sybil{now}") } else { "sybil".to_string() };
++                net.endpoint(who).send(&to_station, probe_one_chunk_bundle(now)).unwrap();
++            }
++            if got.is_none() && now % 3_600 == 0 {
++                honest.send(&to_station, PayloadKind::Bundle, &bundle, Priority::Governance, now);
++            }
++            for c in station.tick(now).unwrap() {
++                let reply = if c.bytes == bundle { receipt.clone() } else { [c.bytes.as_slice(), &[0x99; 136]].concat() };
++                station.send_reply(&c.source, PayloadKind::Receipt, &reply, now);
++            }
++            if honest.tick(now).unwrap().iter().any(|c| c.bytes == receipt) {
++                got.get_or_insert(now);
++            }
++            if honest.outbound_cached() == 0 {
++                acked.get_or_insert(now);
++            }
++            if got.is_some() && acked.is_some() {
++                break;
++            }
++        }
++        (acked, got)
++    }
++
++    #[test]
++    fn probe_sybil_reply_flood_vs_receipt_size() {
++        let fresh = std::env::var("PROBE_FRESH").map_or(true, |v| v != "0");
++        let lens: Vec<usize> = std::env::var("PROBE_LENS").ok().map_or(vec![200, 700, 1_300], |s| s.split(',').map(|x| x.parse().unwrap()).collect());
++        let everys: Vec<i64> = std::env::var("PROBE_EVERY").ok().map_or(vec![0, 1, 5, 30, 60], |s| s.split(',').map(|x| x.parse().unwrap()).collect());
++        for len in lens {
++            for &every in &everys {
++                let e = (every > 0).then_some(every);
++                println!("PROBE fresh={fresh} every={e:?} receipt={len} B: (ack_at, receipt_at) = {:?}", probe_sybil_reply_flood(e, len, fresh));
++            }
++        }
++    }
++    // ---- end sec35 probe ----
+ }

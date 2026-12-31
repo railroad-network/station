@@ -1,0 +1,672 @@
+Review probes for PR #109 at e26d582 (apply with `git apply`; test-only, append to two `mod tests`).
+
+Run:
+  cargo test -p rrn-mobile-ffi --lib probe_ -- --nocapture
+  cargo test -p rrn-station --lib probe_ -- --nocapture --test-threads=1
+  PROBE_CASES=16,32,64 cargo test --release -p rrn-station --lib probe_one_member -- --nocapture
+
+Results at e26d582 (2026-12-12, Apple-silicon laptop, in-memory SQLite):
+
+rrn-mobile-ffi: 9 of 12 probes FAIL. `signed_record_open` opens station-signed
+equivocation records that `EquivocationRecord::verify_evidence` refuses: spends on
+another certificate, one spend listed twice, no evidence at all, a cert-return
+record with no return / a return for another certificate / spends within the
+declared amount, an outbox-fork record built from plain spends or from one entry
+listed twice, and (cap unknowable to the phone) two spends within the cap. The 3
+passing probes: a real overspend opens, the station-key pin holds for a wrong,
+empty, short or long key and for a mismatched id, and evidence signed by the
+station or a payee is refused.
+Adding `if !record.verify_evidence(Some(0)) { return Err(RecordError::BadEvidence); }`
+after the signer pin in `open_equivocation` turns 8 of the 9 green and keeps the
+branch's own FFI tests green; the within-cap probe stays red (needs the certificate).
+
+rrn-station: all pass (they assert behavior that holds and print timings).
+  probe_operator_writes_take_the_round_from_the_case_not_the_caller      ok
+  probe_channel_writes_leave_seating_and_eligibility_to_the_gates        ok
+  probe_one_member_opens_a_case_per_forked_position_... (one `equivocation_cases` call):
+    debug    cases=4 149ms | 8 527ms | 16 2.04s | 32 7.92s
+    release  cases=16 1.87s | 32 7.35s | 64 29.0s   (all terminal: 1.07s | 4.18s | 16.6s)
+    same logs: `disputes` 8.6ms | 16.5ms | 30.7ms; hourly sweep 0.99s | 3.90s | 15.4s (non-terminal)
+  probe_one_case_status_costs_many_full_log_replays (debug):
+    log=9     replay 0.56ms  equivocation_case 13.4ms (23.9 replays)
+    log=509   replay 6.99ms  equivocation_case 164ms  (23.4 replays)
+    log=2009  replay 26.8ms  equivocation_case 611ms  (22.8 replays)  disputes 98.7ms
+
+diff --git a/crates/rrn-mobile-ffi/src/record.rs b/crates/rrn-mobile-ffi/src/record.rs
+index 3749e44..653acf7 100644
+--- a/crates/rrn-mobile-ffi/src/record.rs
++++ b/crates/rrn-mobile-ffi/src/record.rs
+@@ -725,4 +725,351 @@ mod tests {
+             Err(RecordError::SignerNotAuthor)
+         ));
+     }
++
++    // ---- review probes: what the equivocation opener accepts -------------
++
++    /// Opens a station-signed record built from `evidence` and reports
++    /// (opened by the FFI, proven per `verify_evidence`). `cap` is the cap a
++    /// replica would look up for a cert-overspend; 0 makes any positive sum an
++    /// overspend, so only the record's structure decides.
++    fn probe(
++        member: &Keypair,
++        basis: EquivocationBasis,
++        cert: Option<CertId>,
++        evidence: Vec<EvidenceItem>,
++    ) -> (Result<VerifiedRecord, RecordError>, bool) {
++        let station = Keypair::generate();
++        let record = EquivocationRecord::new(
++            Address::from_public_key(member.public_key()),
++            basis,
++            cert,
++            evidence,
++            3_000,
++        );
++        let proven = record.verify_evidence(Some(0));
++        let s = served(SignedPayload::sign(record, &station));
++        (
++            open_equivocation_parts(s, station.public_key().to_bytes().to_vec()),
++            proven,
++        )
++    }
++
++    fn certs() -> (CertId, CertId) {
++        (CertId(Hash::of(b"cert-x")), CertId(Hash::of(b"cert-y")))
++    }
++
++    #[test]
++    fn probe_control_a_real_overspend_opens_and_is_proven() {
++        let alice = Keypair::generate();
++        let bob = Address::from_public_key(Keypair::generate().public_key());
++        let (x, _) = certs();
++        let (opened, proven) = probe(
++            &alice,
++            EquivocationBasis::CertOverspend,
++            Some(x),
++            vec![spend(&alice, &bob, 300, x), spend(&alice, &bob, 201, x)],
++        );
++        assert!(opened.is_ok() && proven);
++    }
++
++    #[test]
++    fn probe_overspend_record_whose_spends_draw_on_another_certificate() {
++        let alice = Keypair::generate();
++        let bob = Address::from_public_key(Keypair::generate().public_key());
++        let (x, y) = certs();
++        let (opened, proven) = probe(
++            &alice,
++            EquivocationBasis::CertOverspend,
++            Some(x),
++            vec![spend(&alice, &bob, 300, y), spend(&alice, &bob, 201, y)],
++        );
++        println!("other-cert spends: opened={opened:?} proven={proven}");
++        assert!(!proven, "a replica refuses this record");
++        assert!(
++            opened.is_err(),
++            "the phone opened a record that proves nothing"
++        );
++    }
++
++    #[test]
++    fn probe_overspend_record_listing_one_spend_twice() {
++        let alice = Keypair::generate();
++        let bob = Address::from_public_key(Keypair::generate().public_key());
++        let (x, _) = certs();
++        let one = spend(&alice, &bob, 300, x);
++        let (opened, proven) = probe(
++            &alice,
++            EquivocationBasis::CertOverspend,
++            Some(x),
++            vec![one.clone(), one],
++        );
++        println!("duplicated spend: opened={opened:?} proven={proven}");
++        assert!(!proven, "a replica refuses this record");
++        assert!(
++            opened.is_err(),
++            "the phone opened a record that proves nothing"
++        );
++    }
++
++    #[test]
++    fn probe_record_with_no_evidence() {
++        let alice = Keypair::generate();
++        let (x, _) = certs();
++        for (basis, cert) in [
++            (EquivocationBasis::CertOverspend, Some(x)),
++            (EquivocationBasis::CertReturn, Some(x)),
++            (EquivocationBasis::OutboxFork, None),
++        ] {
++            let (opened, proven) = probe(&alice, basis, cert, vec![]);
++            println!("no evidence, {basis:?}: opened={opened:?} proven={proven}");
++            assert!(!proven, "a replica refuses this record");
++            assert!(
++                opened.is_err(),
++                "the phone opened a record with no evidence"
++            );
++        }
++    }
++
++    #[test]
++    fn probe_cert_return_record_with_no_return() {
++        let alice = Keypair::generate();
++        let bob = Address::from_public_key(Keypair::generate().public_key());
++        let (x, _) = certs();
++        let (opened, proven) = probe(
++            &alice,
++            EquivocationBasis::CertReturn,
++            Some(x),
++            vec![spend(&alice, &bob, 200, x), spend(&alice, &bob, 100, x)],
++        );
++        println!("return missing: opened={opened:?} proven={proven}");
++        assert!(!proven, "a replica refuses this record");
++        assert!(
++            opened.is_err(),
++            "the phone opened a cert-return record with no return"
++        );
++    }
++
++    #[test]
++    fn probe_cert_return_record_whose_return_is_for_another_certificate() {
++        let alice = Keypair::generate();
++        let bob = Address::from_public_key(Keypair::generate().public_key());
++        let (x, y) = certs();
++        let swapped = CertificateReturn {
++            member: Address::from_public_key(alice.public_key()),
++            cert_id: y,
++            returned_at: 1_500,
++            spent_centi: Some(0),
++        };
++        let (opened, proven) = probe(
++            &alice,
++            EquivocationBasis::CertReturn,
++            Some(x),
++            vec![
++                spend(&alice, &bob, 200, x),
++                EvidenceItem::from_signed(&SignedPayload::sign(swapped, &alice)),
++            ],
++        );
++        println!("return swapped: opened={opened:?} proven={proven}");
++        assert!(!proven, "a replica refuses this record");
++        assert!(
++            opened.is_err(),
++            "the phone opened a record whose return is for another certificate"
++        );
++    }
++
++    #[test]
++    fn probe_cert_return_record_whose_spends_stay_within_the_declaration() {
++        let alice = Keypair::generate();
++        let bob = Address::from_public_key(Keypair::generate().public_key());
++        let (x, _) = certs();
++        let honest = CertificateReturn {
++            member: Address::from_public_key(alice.public_key()),
++            cert_id: x,
++            returned_at: 1_500,
++            spent_centi: Some(200),
++        };
++        let (opened, proven) = probe(
++            &alice,
++            EquivocationBasis::CertReturn,
++            Some(x),
++            vec![
++                spend(&alice, &bob, 200, x),
++                EvidenceItem::from_signed(&SignedPayload::sign(honest, &alice)),
++            ],
++        );
++        println!("honest return: opened={opened:?} proven={proven}");
++        assert!(!proven, "a replica refuses this record");
++        assert!(
++            opened.is_err(),
++            "the phone opened an honest member's return as an equivocation"
++        );
++    }
++
++    #[test]
++    fn probe_outbox_fork_record_built_from_two_unrelated_spends() {
++        let alice = Keypair::generate();
++        let bob = Address::from_public_key(Keypair::generate().public_key());
++        let (x, _) = certs();
++        let (opened, proven) = probe(
++            &alice,
++            EquivocationBasis::OutboxFork,
++            None,
++            vec![spend(&alice, &bob, 10, x), spend(&alice, &bob, 20, x)],
++        );
++        println!("fork without entries: opened={opened:?} proven={proven}");
++        assert!(!proven, "a replica refuses this record");
++        assert!(
++            opened.is_err(),
++            "the phone opened a fork record with no outbox entries"
++        );
++    }
++
++    #[test]
++    fn probe_outbox_fork_record_with_one_entry_listed_twice() {
++        let alice = Keypair::generate();
++        let bob = Address::from_public_key(Keypair::generate().public_key());
++        let author = Address::from_public_key(alice.public_key());
++        let p = SignedPayload::sign(
++            TransactionProposal::new(author, bob, 10, None, 1, 1_000, 2_000),
++            &alice,
++        );
++        let entry = SignedPayload::sign(
++            OutboxEntry::wrapping(author, 4, Hash::from_bytes([0u8; 32]), &p, 1_000),
++            &alice,
++        );
++        let item = EvidenceItem::from_signed(&entry);
++        let (opened, proven) = probe(
++            &alice,
++            EquivocationBasis::OutboxFork,
++            None,
++            vec![item.clone(), item],
++        );
++        println!("one entry twice: opened={opened:?} proven={proven}");
++        assert!(!proven, "a replica refuses this record");
++        assert!(
++            opened.is_err(),
++            "the phone opened one honest entry as a fork"
++        );
++    }
++
++    #[test]
++    fn probe_station_key_pin_edge_cases() {
++        let alice = Keypair::generate();
++        let bob = Address::from_public_key(Keypair::generate().public_key());
++        let (x, _) = certs();
++        let station = Keypair::generate();
++        let evidence = || vec![spend(&alice, &bob, 300, x), spend(&alice, &bob, 201, x)];
++
++        // The subject signs a record against themselves or another member; the
++        // pin is the real station.
++        let (s, _) = equivocation(
++            EquivocationBasis::CertOverspend,
++            evidence(),
++            &alice,
++            x,
++            &alice,
++        );
++        assert!(matches!(
++            open_equivocation_parts(s, station.public_key().to_bytes().to_vec()),
++            Err(RecordError::SignerNotStation)
++        ));
++        // No pin, a short pin, a long pin with the right prefix.
++        let key = station.public_key().to_bytes().to_vec();
++        let mut long = key.clone();
++        long.push(0);
++        for pin in [vec![], key[..31].to_vec(), long] {
++            let (s, _) = equivocation(
++                EquivocationBasis::CertOverspend,
++                evidence(),
++                &alice,
++                x,
++                &station,
++            );
++            assert!(matches!(
++                open_equivocation_parts(s, pin),
++                Err(RecordError::SignerNotStation)
++            ));
++        }
++        // The id of one real record does not open another real record.
++        let (a, key) = equivocation(
++            EquivocationBasis::CertOverspend,
++            evidence(),
++            &alice,
++            x,
++            &station,
++        );
++        let (b, _) = equivocation(
++            EquivocationBasis::CertOverspend,
++            vec![spend(&alice, &bob, 400, x), spend(&alice, &bob, 201, x)],
++            &alice,
++            x,
++            &station,
++        );
++        assert!(matches!(
++            signed_record_open(EQUIVOCATION_KIND.into(), a.0, a.1, a.2, b.3, key),
++            Err(RecordError::IdMismatch)
++        ));
++    }
++
++    #[test]
++    fn probe_evidence_signed_by_the_station_or_a_payee_is_refused() {
++        let alice = Keypair::generate();
++        let bob_kp = Keypair::generate();
++        let bob = Address::from_public_key(bob_kp.public_key());
++        let (x, _) = certs();
++        let station = Keypair::generate();
++        for forger in [&station, &bob_kp] {
++            // A spend naming alice as sender, signed by someone else.
++            let p = TransactionProposal::new(
++                Address::from_public_key(alice.public_key()),
++                bob,
++                201,
++                None,
++                1,
++                1_000,
++                2_000,
++            )
++            .with_certificate(x);
++            let forged = EvidenceItem::from_signed(&SignedPayload::sign(p, forger));
++            let (s, key) = equivocation(
++                EquivocationBasis::CertOverspend,
++                vec![spend(&alice, &bob, 300, x), forged],
++                &alice,
++                x,
++                &station,
++            );
++            assert!(matches!(
++                open_equivocation_parts(s, key),
++                Err(RecordError::BadEvidence)
++            ));
++        }
++    }
++
++    /// Stays open even if the opener ran `verify_evidence`: the cap lives in
++    /// the certificate, which the opener is never given.
++    #[test]
++    fn probe_overspend_record_whose_spends_stay_within_a_500_cap() {
++        let alice = Keypair::generate();
++        let bob = Address::from_public_key(Keypair::generate().public_key());
++        let (x, _) = certs();
++        let station = Keypair::generate();
++        let record = EquivocationRecord::new(
++            Address::from_public_key(alice.public_key()),
++            EquivocationBasis::CertOverspend,
++            Some(x),
++            vec![spend(&alice, &bob, 100, x), spend(&alice, &bob, 150, x)],
++            3_000,
++        );
++        assert!(
++            !record.verify_evidence(Some(500)),
++            "a replica refuses this record"
++        );
++        let s = served(SignedPayload::sign(record, &station));
++        let opened = open_equivocation_parts(s, station.public_key().to_bytes().to_vec());
++        println!("within cap: opened={opened:?}");
++        assert!(
++            opened.is_err(),
++            "the phone opened two ordinary spends as an overspend"
++        );
++    }
+ }
+diff --git a/crates/rrn-station/src/core.rs b/crates/rrn-station/src/core.rs
+index 6099fce..e4daea1 100644
+--- a/crates/rrn-station/src/core.rs
++++ b/crates/rrn-station/src/core.rs
+@@ -17665,4 +17665,277 @@ mod tests {
+         let listed = call(&mut replica, "list_enrolled", serde_json::json!({}));
+         assert!(listed["members"].as_array().unwrap().is_empty());
+     }
++
++    // ---- review probes: cost of the equivocation reads -------------------
++
++    /// `member` forks their own outbox at positions `0..n`: one entry admits at
++    /// each position, then a different entry at the same position is refused.
++    fn fork_positions(core: &mut Core, member: &Keypair, payee: &Keypair, n: u64) {
++        let mut prev = zero();
++        for i in 0..n {
++            let kept = member_proposal(member, payee, 1, i, 900, 900 + 1_000_000);
++            let kept = outbox_entry(member, i, prev, &kept, 900);
++            let other = member_proposal(member, payee, 2, i, 900, 900 + 1_000_000);
++            let other = outbox_entry(member, i, prev, &other, 901);
++            prev = kept.payload.entry_hash();
++            submit_bundle(core, &[kept], 1000);
++            submit_bundle(core, &[other], 1001);
++        }
++    }
++
++    fn timed<T>(f: impl FnOnce() -> T) -> (T, std::time::Duration) {
++        let t = std::time::Instant::now();
++        let out = f();
++        (out, t.elapsed())
++    }
++
++    #[test]
++    fn probe_one_member_opens_a_case_per_forked_position_and_the_list_read_pays_for_each() {
++        // PROBE_CASES=16,32,64 overrides the sizes (e.g. under --release).
++        let sizes: Vec<u64> = std::env::var("PROBE_CASES")
++            .map(|v| v.split(',').map(|n| n.parse().unwrap()).collect())
++            .unwrap_or_else(|_| vec![4, 8, 16, 32]);
++        for n in sizes {
++            let mut core = test_core();
++            let (station, f2, f3) = (
++                core.station_keypair(),
++                Keypair::generate(),
++                Keypair::generate(),
++            );
++            let secrets: Vec<String> = [&station, &f2, &f3]
++                .iter()
++                .map(|k| hex(&k.secret_key().to_bytes()))
++                .collect();
++            call(
++                &mut core,
++                "governance_init_charter",
++                serde_json::json!({ "community_id": "commons", "founder_secrets_hex": secrets }),
++            );
++            let (alice, bob) = (Keypair::generate(), Keypair::generate());
++            enroll(&core, &alice);
++            enroll(&core, &bob);
++            fork_positions(&mut core, &alice, &bob, n);
++            let log_len = AppendLog::new(&core.db).tail().unwrap().unwrap().seq;
++
++            // Any paired member, not a party to any case.
++            let reader = Keypair::generate();
++            let list = envelope(&reader, "equivocation_cases", serde_json::json!({}));
++            let (cases, list_time) = timed(|| core.route_channel_method(&list).unwrap());
++            let cases = cases["cases"].as_array().unwrap().clone();
++            assert_eq!(cases.len() as u64, n, "one case per forked position");
++            let bytes = serde_json::to_vec(&cases).unwrap().len();
++
++            let one = envelope(
++                &reader,
++                "equivocation_case",
++                serde_json::json!({ "case_id": cases[0]["case_id"] }),
++            );
++            let (_, one_time) = timed(|| core.route_channel_method(&one).unwrap());
++            let disputes = envelope(&reader, "disputes", serde_json::json!({}));
++            let (_, disputes_time) = timed(|| core.route_channel_method(&disputes).unwrap());
++            let (_, sweep_time) = timed(|| core.do_resolve_disputes());
++
++            // Make every case terminal, then read the list again.
++            for case in &cases {
++                let id = case["case_id"].as_str().unwrap();
++                call(
++                    &mut core,
++                    "equivocation_rule",
++                    serde_json::json!({ "case_id": id, "decision": "confirm" }),
++                );
++                let env = envelope(
++                    &f2,
++                    "submit_equivocation_ballot",
++                    serde_json::json!({ "signed_ballot": ballot_hex(&f2, id, 0) }),
++                );
++                core.route_channel_method(&env).unwrap();
++            }
++            assert_eq!(core.do_resolve_disputes() as u64, n);
++            let terminal_len = AppendLog::new(&core.db).tail().unwrap().unwrap().seq;
++            let (after, terminal_list_time) = timed(|| core.route_channel_method(&list).unwrap());
++            assert!(after["cases"]
++                .as_array()
++                .unwrap()
++                .iter()
++                .all(|c| c["resolution"] == "confirmed"));
++            let (_, terminal_sweep_time) = timed(|| core.do_resolve_disputes());
++
++            println!(
++                "cases={n} log={log_len} list={list_time:?} ({bytes} bytes) one={one_time:?} \
++                 disputes={disputes_time:?} sweep={sweep_time:?} | all terminal: log={terminal_len} \
++                 list={terminal_list_time:?} sweep={terminal_sweep_time:?}"
++            );
++        }
++    }
++
++    fn ballot_hex(juror: &Keypair, case_id: &str, round: u64) -> String {
++        let ballot = EquivocationBallot {
++            equivocation_id: equivocation_id(case_id),
++            juror: Address::from_public_key(juror.public_key()),
++            round,
++            decision: rrn_ledger::escrow::VerdictDecision::Confirm,
++            cast_at: NOW,
++        };
++        let signed = SignedEquivocationBallot::sign(ballot, juror);
++        hex(&rpc_envelope::frame_signed_record(
++            &to_canonical_bytes(signed.payload.clone()),
++            &signed.signer,
++            &signed.signature,
++        ))
++    }
++
++    #[test]
++    fn probe_operator_writes_take_the_round_from_the_case_not_the_caller() {
++        let mut core = test_core();
++        let (station, f2, f3) = (
++            core.station_keypair(),
++            Keypair::generate(),
++            Keypair::generate(),
++        );
++        let (_alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
++
++        // Not lapsed yet: the gate refuses the re-seat.
++        let err = call_err(
++            &mut core,
++            "equivocation_reseat",
++            serde_json::json!({ "case_id": case_id }),
++        );
++        assert_eq!(err.message, rrn_dispute::Error::NotReseatable.to_string());
++
++        core.clock
++            .advance(DisputeParams::default().window_seconds + 1);
++        // A caller-supplied round is ignored.
++        let reseated = call(
++            &mut core,
++            "equivocation_reseat",
++            serde_json::json!({ "case_id": case_id, "round": 9 }),
++        );
++        assert_eq!(reseated["round"], 1);
++        let ruled = call(
++            &mut core,
++            "equivocation_rule",
++            serde_json::json!({ "case_id": case_id, "decision": "confirm", "round": 0 }),
++        );
++        assert_eq!(ruled["round"], 1);
++
++        let view = call(
++            &mut core,
++            "equivocation_case",
++            serde_json::json!({ "case_id": case_id }),
++        );
++        assert_eq!(view["round"], 1);
++        let me = Address::from_public_key(station.public_key()).to_string();
++        let seat = view["panel"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .find(|s| s["juror"] == me.as_str())
++            .expect("the station wallet is seated");
++        assert_eq!(seat["verdict"], "confirm");
++
++        let err = call_err(
++            &mut core,
++            "equivocation_rule",
++            serde_json::json!({ "case_id": case_id, "decision": "overturn" }),
++        );
++        assert_eq!(err.message, rrn_dispute::Error::AlreadyVoted.to_string());
++    }
++
++    #[test]
++    fn probe_channel_writes_leave_seating_and_eligibility_to_the_gates() {
++        let mut core = test_core();
++        let (station, f2, f3) = (
++            core.station_keypair(),
++            Keypair::generate(),
++            Keypair::generate(),
++        );
++        let (alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
++        let tail = |core: &Core| AppendLog::new(&core.db).tail().unwrap().unwrap().seq;
++        let before = tail(&core);
++        let refuse = |core: &mut Core, signer: &Keypair, method: &str, params| {
++            core.route_channel_method(&envelope(signer, method, params))
++                .unwrap_err()
++        };
++
++        // A ballot signed by f3 inside f2's envelope.
++        let foreign = serde_json::json!({ "signed_ballot": ballot_hex(&f3, &case_id, 0) });
++        let (_, msg) = refuse(&mut core, &f2, "submit_equivocation_ballot", foreign);
++        assert_eq!(msg, "juror is not the authenticated mobile");
++        // The subject, an outsider, and a wrong round: the gate refuses each.
++        let outsider = Keypair::generate();
++        for (who, round) in [(&alice, 0), (&outsider, 0), (&f2, 1)] {
++            let p = serde_json::json!({ "signed_ballot": ballot_hex(who, &case_id, round) });
++            let (code, msg) = refuse(&mut core, who, "submit_equivocation_ballot", p);
++            assert_eq!(code, rpc::INVALID_PARAMS);
++            assert_eq!(msg, rrn_dispute::Error::NotSeated.to_string());
++        }
++        // A ballot naming f3 as juror, signed and sent by f2.
++        let ballot = EquivocationBallot {
++            equivocation_id: equivocation_id(&case_id),
++            juror: Address::from_public_key(f3.public_key()),
++            round: 0,
++            decision: rrn_ledger::escrow::VerdictDecision::Overturn,
++            cast_at: NOW,
++        };
++        let signed = SignedEquivocationBallot::sign(ballot, &f2);
++        let framed = hex(&rpc_envelope::frame_signed_record(
++            &to_canonical_bytes(signed.payload.clone()),
++            &signed.signer,
++            &signed.signature,
++        ));
++        let p = serde_json::json!({ "signed_ballot": framed });
++        let (_, msg) = refuse(&mut core, &f2, "submit_equivocation_ballot", p);
++        assert_eq!(msg, rrn_dispute::Error::BadEquivocationBallot.to_string());
++
++        // Re-seats: a pending case, then (lapsed) the subject and an outsider.
++        let p = serde_json::json!({ "signed_reseat": signed_reseat_hex(&f2, &case_id, 1) });
++        let (_, msg) = refuse(&mut core, &f2, "submit_equivocation_reseat", p);
++        assert_eq!(msg, rrn_dispute::Error::NotReseatable.to_string());
++        core.clock
++            .advance(DisputeParams::default().window_seconds + 1);
++        for (who, round) in [(&alice, 1), (&outsider, 1), (&f2, 2)] {
++            let p = serde_json::json!({ "signed_reseat": signed_reseat_hex(who, &case_id, round) });
++            let (_, msg) = refuse(&mut core, who, "submit_equivocation_reseat", p);
++            assert_eq!(msg, rrn_dispute::Error::NotReseatable.to_string());
++        }
++        assert_eq!(tail(&core), before, "no refused write reached the log");
++    }
++
++    /// One case on a log padded with ordinary entries: what a single status
++    /// costs in full-log replays.
++    #[test]
++    fn probe_one_case_status_costs_many_full_log_replays() {
++        for filler in [0u64, 500, 2000] {
++            let mut core = test_core();
++            let (station, f2, f3) = (
++                core.station_keypair(),
++                Keypair::generate(),
++                Keypair::generate(),
++            );
++            let (_alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
++            for _ in 0..filler {
++                enroll(&core, &Keypair::generate());
++            }
++            let log_len = AppendLog::new(&core.db).tail().unwrap().unwrap().seq;
++            let (_, replay) = timed(|| {
++                LedgerSnapshot::derive(&AppendLog::new(&core.db), &core.station_pubkey()).unwrap()
++            });
++            let reader = Keypair::generate();
++            let one = envelope(
++                &reader,
++                "equivocation_case",
++                serde_json::json!({ "case_id": case_id }),
++            );
++            let (_, one_time) = timed(|| core.route_channel_method(&one).unwrap());
++            let list = envelope(&reader, "equivocation_cases", serde_json::json!({}));
++            let (_, list_time) = timed(|| core.route_channel_method(&list).unwrap());
++            let disputes = envelope(&reader, "disputes", serde_json::json!({}));
++            let (_, disputes_time) = timed(|| core.route_channel_method(&disputes).unwrap());
++            println!(
++                "filler={filler} log={log_len} replay={replay:?} equivocation_case={one_time:?} \
++                 ({:.1} replays) equivocation_cases={list_time:?} disputes={disputes_time:?}",
++                one_time.as_secs_f64() / replay.as_secs_f64()
++            );
++        }
++    }
+ }

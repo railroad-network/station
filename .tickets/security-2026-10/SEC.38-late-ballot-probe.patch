@@ -1,0 +1,341 @@
+Probe for SEC.38: an equivocation ballot admitted after its round's window
+closed. Apply at 62f7195 (PR #109 head) with `git apply`; test-only (one new
+module under crates/rrn-dispute/tests/it). Run:
+
+  cargo test -p rrn-dispute --test it late_ballot_probe -- --nocapture --test-threads=1
+
+Setup: window 1000 s, juror response 300 s, panel 3, pool 11 (13 established
+members minus the subject's voucher and the payee). By +900 s the cascade of
+no-show redraws has seated the last two candidates, each live until +1200 s.
+
+Results at 62f7195, 2026-12-12 (2 FAIL, 3 report):
+  gate_admits_a_ballot_after_the_round_closed        FAILS
+    before at +1050: Lapsed round 0 closes +1000 pool 11 seats [(900, None), (900, None)]
+    gate ballot at +1100: Ok(())   (twice)
+    after at +1150: Overturned ...  sweep at +1150: Overturned
+  replay_counts_a_raw_late_ballot                    FAILS
+    two late ballots appended with AppendLog::append (no gate):
+    raw late ballots, replay at +1150: Overturned
+  boundary_at_the_close                              reports
+    at +999: Pending; at +1000: Lapsed
+    ballot at close-1: Ok(()); ballot at close: Ok(())
+    after both at +1000: Overturned   (a case that read Lapsed at +1000 flips at +1000)
+  replica_reads                                      reports
+    faithful copy (created_at kept), pre-sweep, at +1150: Overturned
+    re-stamped copy (all entries at +5000), pre-sweep:     Pending, round closes +6000
+    re-stamped copy, post-sweep:                           Overturned (the station-signed terminal)
+  late_round0_ballots_after_a_reseat                 reports
+    reseat at +1050: Ok(()); round-0 ballots at +1100: Ok(()) (twice);
+    round 1 stays Pending (the late round-0 ballots are inert but admitted)
+
+A throwaway fix (refuse NotSeated when admitted_at >= round opened_at +
+window_seconds in the gate; drop ballots with created_at >= that instant in
+round_ballots) turned both failures green and gave: ballot at close-1 Ok,
+ballot at close NotSeated, late round-0 ballots NotSeated. Suites with it:
+rrn-dispute --test it 61 pass, --lib 2 pass; rrn-station --lib equivocation 13
+pass, --lib dispute 9 pass.
+
+diff --git a/crates/rrn-dispute/tests/it/late_ballot_probe.rs b/crates/rrn-dispute/tests/it/late_ballot_probe.rs
+new file mode 100644
+index 0000000..83b0fa4
+--- /dev/null
++++ b/crates/rrn-dispute/tests/it/late_ballot_probe.rs
+@@ -0,0 +1,289 @@
++//! Probe: an equivocation ballot admitted after its round's window closed.
++//!
++//! Window 1000 s, juror response 300 s, panel 3, pool 11. Seats redrawn at
++//! +900 s stay live until +1200 s, past the round's close at +1000 s.
++
++use rrn_crypto::hash::Hash;
++use rrn_crypto::keypair::{Keypair, SecretKey};
++use rrn_crypto::signed::SignedPayload;
++use rrn_identity::address::Address;
++use rrn_ledger::escrow::{
++    CertificateRequest, EquivocationBasis, EquivocationRecord, EvidenceItem, HeadroomCertificate,
++    VerdictDecision,
++};
++use rrn_ledger::transaction::TransactionProposal;
++use rrn_reputation::testutil::{earn_standing, establish, vouch};
++use rrn_storage::db::Database;
++use rrn_storage::log::AppendLog;
++use rrn_storage::migrations;
++
++use rrn_dispute::equivocation::{
++    append_equivocation_ballot, append_equivocation_reseat, equivocation_case_status,
++    equivocation_cases, resolve_equivocation, EquivResolution, EquivocationBallot,
++    EquivocationReseat,
++};
++use rrn_dispute::DisputeParams;
++use rrn_ledger::escrow::EquivocationId;
++
++const ANCHOR: &[u8] = b"commons";
++const T: i64 = 10 * 30 * 86_400;
++
++fn kp(label: &str) -> Keypair {
++    Keypair::from_secret(SecretKey::from_bytes(Hash::of(label.as_bytes()).to_bytes()))
++}
++
++fn addr(k: &Keypair) -> Address {
++    Address::from_public_key(k.public_key())
++}
++
++fn params() -> DisputeParams {
++    DisputeParams {
++        window_seconds: 1000,
++        juror_response_seconds: 300,
++        panel_size: 3,
++        appeal_window_seconds: 0,
++        escalation_window_seconds: 1000,
++        escalation_quorum_pct: 30,
++        escalation_approval_pct: 50,
++    }
++}
++
++struct World {
++    db: Database,
++    station: Keypair,
++    members: Vec<Keypair>,
++    id: EquivocationId,
++}
++
++fn world() -> World {
++    let db = Database::open_in_memory().unwrap();
++    migrations::run(&db).unwrap();
++    let station = kp("late:station");
++    let members: Vec<Keypair> = (0..13).map(|i| kp(&format!("late:member:{i}"))).collect();
++    establish(&db, &station, &members, T);
++    let subject = kp("late:subject");
++    earn_standing(&db, &station, &subject, &kp("late:partner"), T);
++    vouch(&db, &members[0], &addr(&subject), T);
++
++    let mut log = AppendLog::new(&db);
++    let req = CertificateRequest::new(addr(&subject), 500, 100, T);
++    let rid = req.request_id;
++    log.append(SignedPayload::sign(req, &subject), T).unwrap();
++    let cert = HeadroomCertificate::new(addr(&subject), 500, rid, T, T + 1_000_000);
++    let cert_id = cert.cert_id;
++    log.append(SignedPayload::sign(cert, &station), T).unwrap();
++    let evidence: Vec<EvidenceItem> = [1u64, 2]
++        .iter()
++        .map(|nonce| {
++            let p = TransactionProposal::new(
++                addr(&subject),
++                addr(&members[1]),
++                300,
++                None,
++                *nonce,
++                1,
++                i64::MAX / 2,
++            )
++            .with_certificate(cert_id);
++            EvidenceItem::from_signed(&SignedPayload::sign(p, &subject))
++        })
++        .collect();
++    let record = EquivocationRecord::new(
++        addr(&subject),
++        EquivocationBasis::CertOverspend,
++        Some(cert_id),
++        evidence,
++        T,
++    );
++    let id = record.equivocation_id;
++    log.append(SignedPayload::sign(record, &station), T).unwrap();
++    World {
++        db,
++        station,
++        members,
++        id,
++    }
++}
++
++impl World {
++    fn status(&self, now: i64) -> rrn_dispute::equivocation::EquivCaseStatus {
++        let pk = self.station.public_key();
++        let case = equivocation_cases(&self.db, &pk).unwrap().remove(0);
++        equivocation_case_status(&self.db, &[], &case, &params(), ANCHOR, now, &pk).unwrap()
++    }
++
++    fn line(&self, label: &str, now: i64) -> EquivResolution {
++        let s = self.status(now);
++        println!(
++            "{label} at +{}: {:?} round {} closes +{} pool {} seats {:?}",
++            now - T,
++            s.resolution,
++            s.round,
++            s.round_closes_at - T,
++            s.eligible_pool_size,
++            s.panel
++                .seats
++                .iter()
++                .map(|x| (x.seated_at - T, x.verdict))
++                .collect::<Vec<_>>()
++        );
++        s.resolution
++    }
++
++    /// Members holding a seat at `now` whose seat was taken at `seated`.
++    fn seated_at(&self, now: i64, seated: i64) -> Vec<Keypair> {
++        let s = self.status(now);
++        self.members
++            .iter()
++            .filter(|m| {
++                s.panel
++                    .seat_of(&addr(m))
++                    .is_some_and(|x| x.seated_at == seated && x.verdict.is_none())
++            })
++            .cloned()
++            .collect()
++    }
++
++    fn ballot(&self, juror: &Keypair, round: u64, at: i64) -> SignedPayload<EquivocationBallot> {
++        SignedPayload::sign(
++            EquivocationBallot {
++                equivocation_id: self.id,
++                juror: addr(juror),
++                round,
++                decision: VerdictDecision::Overturn,
++                cast_at: at,
++            },
++            juror,
++        )
++    }
++
++    fn gate(&self, juror: &Keypair, round: u64, at: i64) -> String {
++        let r = append_equivocation_ballot(
++            &self.db,
++            &[],
++            &params(),
++            ANCHOR,
++            self.ballot(juror, round, at),
++            at,
++            &self.station.public_key(),
++        );
++        format!("{r:?}")
++    }
++
++    fn sweep(&self, now: i64) -> EquivResolution {
++        let pk = self.station.public_key();
++        let case = equivocation_cases(&self.db, &pk).unwrap().remove(0);
++        resolve_equivocation(&self.db, &[], &self.station, &case, &params(), ANCHOR, now).unwrap()
++    }
++}
++
++/// Gate half: the case reads Lapsed at +1050, two jurors seated at +900 vote at
++/// +1100, both are admitted, and the sweep writes Overturned.
++#[test]
++fn probe_sec38_gate_admits_a_ballot_after_the_round_closed() {
++    let w = world();
++    assert_eq!(w.line("before", T + 1050), EquivResolution::Lapsed);
++    let late = w.seated_at(T + 1050, T + 900);
++    println!("{} jurors hold a seat redrawn at +900", late.len());
++    for j in late.iter().take(2) {
++        println!("gate ballot at +1100: {}", w.gate(j, 0, T + 1100));
++    }
++    let after = w.line("after", T + 1150);
++    println!("sweep at +1150: {:?}", w.sweep(T + 1150));
++    assert_eq!(after, EquivResolution::Lapsed, "late ballots ruled the case");
++}
++
++/// Boundary: what the gate does with a ballot admitted at exactly the close,
++/// one second before, and the status read at the close itself.
++#[test]
++fn probe_sec38_boundary_at_the_close() {
++    let w = world();
++    let close = T + 1000;
++    w.line("one second before close", close - 1);
++    w.line("at close", close);
++    let live = w.seated_at(close - 1, T + 900);
++    println!("{} jurors hold a +900 seat at close-1", live.len());
++    println!("ballot at close-1: {}", w.gate(&live[0], 0, close - 1));
++    println!("ballot at close:   {}", w.gate(&live[1], 0, close));
++    w.line("after both", close);
++    w.line("after both", close + 1);
++}
++
++/// Replay half: the same two late ballots put on the log without the gate (the
++/// shape a pre-fix station leaves behind). Replay counts them.
++#[test]
++fn probe_sec38_replay_counts_a_raw_late_ballot() {
++    let w = world();
++    let late = w.seated_at(T + 1050, T + 900);
++    for j in late.iter().take(2) {
++        AppendLog::new(&w.db)
++            .append(w.ballot(j, 0, T + 1100), T + 1100)
++            .unwrap();
++    }
++    let r = w.line("raw late ballots, replay", T + 1150);
++    assert_eq!(r, EquivResolution::Lapsed, "replay counted late ballots");
++}
++
++/// Replica: copy the station's log into a fresh database entry by entry, the
++/// way gossip does. Before the sweep with the admitting station's own
++/// `created_at` (a restore or faithful copy), and after the sweep re-stamped.
++#[test]
++fn probe_sec38_replica_reads() {
++    let w = world();
++    let late = w.seated_at(T + 1050, T + 900);
++    for j in late.iter().take(2) {
++        w.gate(j, 0, T + 1100);
++    }
++    let copy = |stamp: &dyn Fn(i64) -> i64| {
++        let db = Database::open_in_memory().unwrap();
++        migrations::run(&db).unwrap();
++        let mut dst = AppendLog::new(&db);
++        for e in AppendLog::new(&w.db).iter_from(1) {
++            let e = e.unwrap();
++            dst.append_raw(e.payload, stamp(e.created_at)).unwrap();
++        }
++        World {
++            db,
++            station: w.station.clone(),
++            members: w.members.clone(),
++            id: w.id,
++        }
++    };
++    copy(&|t| t).line("faithful copy, pre-sweep", T + 1150);
++    copy(&|_| T + 5000).line("re-stamped copy, pre-sweep", T + 5001);
++    w.sweep(T + 1150);
++    copy(&|_| T + 5000).line("re-stamped copy, post-sweep", T + 5001);
++}
++
++/// Re-seat interplay: a valid re-seat at +1050 opens round 1; late round-0
++/// ballots at +1100 are still admitted into the closed round.
++#[test]
++fn probe_sec38_late_round0_ballots_after_a_reseat() {
++    let w = world();
++    let late = w.seated_at(T + 1050, T + 900);
++    let requester = &w.members[5];
++    let reseat = SignedPayload::sign(
++        EquivocationReseat {
++            equivocation_id: w.id,
++            requester: addr(requester),
++            round: 1,
++            requested_at: T + 1050,
++        },
++        requester,
++    );
++    let r = append_equivocation_reseat(
++        &w.db,
++        &[],
++        &params(),
++        ANCHOR,
++        reseat,
++        T + 1050,
++        &w.station.public_key(),
++    );
++    println!("reseat at +1050: {r:?}");
++    w.line("after reseat", T + 1060);
++    for j in late.iter().take(2) {
++        println!("round-0 ballot at +1100: {}", w.gate(j, 0, T + 1100));
++    }
++    w.line("after late round-0 ballots", T + 1150);
++}
+diff --git a/crates/rrn-dispute/tests/it/main.rs b/crates/rrn-dispute/tests/it/main.rs
+index 710eb70..35fc8fd 100644
+--- a/crates/rrn-dispute/tests/it/main.rs
++++ b/crates/rrn-dispute/tests/it/main.rs
+@@ -7,3 +7,4 @@
+ mod cross_platform_equivocation_jury;
+ mod equivocation;
+ mod jury;
++mod late_ballot_probe;

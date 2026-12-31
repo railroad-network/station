@@ -1,0 +1,29 @@
+# SEC.18 todo (Bug fix playbook)
+
+- [x] 1. Reproduce it yourself on the matching surface via the driver skill (Non-negotiables), even when a debug or instrumentation protocol says to ask the user to reproduce. Ask the user only with a stated, specific reason the control surface cannot reach the target, and only after driving it as far as it goes. If it won't reproduce directly, synthesize the trigger, tighten conditions, or instrument until it fires.
+  - The surface is the governance library. The ticket's four "fails on main" tests plus review103 probe p3 are the repros; lane B and lane A each prove theirs red on main before the fix. Perf repro is the 200-proposal `pins_built`/wall-clock before figure.
+- [x] 2. Binary-search the cause. Form the candidate hypotheses, then rule them out until one survives. Seed them with `how` over the affected subsystem and the **why** skill for regression history. Each pass, take the split that cuts the most remaining problem space, get runtime evidence, eliminate. When program state is unclear, add instrumentation or logging and read it as the code runs. Don't guess. Drive a long or stubborn hunt with Claude Code's `loop` skill. Confirm the surviving *mechanism* with runtime evidence before the step-3 architect/interrogate fan-out.
+  - skip: the audit traced each mechanism to file:line, and I re-grepped the sites on main aad1f6a (`cross == crossing_record_seq` at emergency.rs:1910, `is_emergency_active_now` :1299, `check_charter_freeze` charter.rs:553, `all_proposals` proposal.rs:621). The red tests are the runtime confirmation.
+- [x] 3. Plan the fix. If it crosses a function boundary, `architect` first. Delegate implementation to a subagent using your configured bug-fix model (default in poteto-mode's Models section) with a specific scope.
+  - architect skip: the maintainer recorded the design as pre-decisions 1-9 ("implement exactly"). Two opus @high lanes in separate worktrees: A = derive.rs, oracle, wrappers, memo, sweep, ballot-after-enactment gap; B = cap, freeze, dead-end, charter-sign. Integrate B onto A.
+- [x] 4. Verify on the same surface. The original repro now passes. "Inconclusive" or wrong-surface is not a pass. Flag it. Unit tests show branch behavior, not bug absence.
+- [x] 5. Stage the commits so the failing repro lands before the fix in git history. See the **tdd** skill for the failing-test-first cadence when the bug has a cheap local test path. Skip it when the test would be expensive, integration-heavy, or unclear.
+- [x] 6. Run **Opening a PR**. -> https://github.com/railroad-network/station/pull/104 (draft)
+  - Override: PR opens as a **draft** (ticket + README decision-stop rule; repo process beats the playbook's never-draft default).
+- [x] Lane B done (7 commits; 4 red-on-main tests proven; nextest 1624 pass).
+- [x] Lane A done (8 commits; p3 red then green; oracle 256 cases green before and after switching callers; sweep 44,200 ctx/3,837 s -> 200 ctx/13.2 s, warm memo 0 ctx/96 ms; nextest 1621).
+- [x] Integrate lane B onto lane A (cherry-pick; resolved 2 import conflicts + audit paragraph; residual deduped) -> 73fb64a.
+- [x] Full gate on 763512d: nextest 1629 passed, doc/clippy/fmt/deny clean, audit 4 allowed warnings (pre-existing); grep gates clean.
+- [x] PROPTEST_CASES=256 oracle on 763512d: 2 passed, 887 s.
+- [x] ADR-0015 Clarification draft committed 763512d (proposed); clamp not implemented.
+- [x] Independent correctness review on fable at 763512d: blocked on 1 bug. (1) earlier-candidate pin seq+1 reads one entry past what the front door saw; shrink directly after a cosign still strands (proved). (2) cosigns after enactment back-date epoch, memo != fresh (proved; needs hostile station). Checks 1-7, 9 held. Nits: PR #N, ADR-0015 header, oracle lacks due_for_enactment compare, N^2 crossing scan (not fixed).
+- [x] Fix round 1 (opus @high): 3fefb66..3450668, + 6fdfd04 (restored ticket-named shrink test, asserted electorate shrinks; seq+1 mutant fails 2 of 3). nextest 1631, oracle 256 pass 941 s.
+- [x] Re-review 2 (fable) at 6fdfd04: fixes real; residuals (A) proposal record after enactment -> memo != fresh (proved, hostile station); (B) founder-root shrink strands declaration, ADR-0027 text overstates (proved); (C) due_for_enactment oracle misses implementation_at gap (mutant survives). Verdict merge-ready after ADR-0015 with A and B settled.
+- [x] Fix round 2 (opus @high): e175dd0..275cf72 (A fixed; B code fix via FounderRoot, ADR-0027 Clarification extended; C oracle gap instants; plus a 4th case: memo clears on emergency-timeline change). Agent ended with no final report; I committed its comment cuts and a doc reflow.
+- [x] Full gate at ee0b5f1: nextest 1635/1635, doc/clippy/fmt/deny clean, audit 4 allowed; oracle 256 pass 1263 s. Later commits docs only.
+- [x] Re-review 3 (fable): red-first confirmed for e175dd0, b8583ee, e7880cc, 275cf72 mutant; merge-ready pending ADR-0015. Residual (disowned activation) recorded in threat model + README open items.
+- [x] Update the status board row to `PR open (#104)`.
+- [x] STOP for ADR-0015 ratification. User: "ask Fable 5.2 about the ADR. Take its recommendation."
+- [x] Fable recommendation: option A as new ADR-0039 + "Amended by ADR-0039" on 0015; drop the unmerged draft Clarification. Saved to scratchpad adr0039-recommendation.md.
+- [x] Implement ADR-0039 (opus @high): red test three_established_members_publish_with_two_cosigners, ADR files, code, oracle reference, tests, docs; gate + 256 oracle; push.
+- [x] Review 4 (fable) of 5496be0..acecda1: code/tests/ADR verbatim OK; blocker was stale PR body (fixed). ADR-0023 Amended-by note added (17fa59c). ADR-0022 §5 citation kept (repo convention). CI green on acecda1. PR body updated, #104 marked ready, board row updated.

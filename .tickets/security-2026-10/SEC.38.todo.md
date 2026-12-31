@@ -1,0 +1,17 @@
+# SEC.38 todo (Bug fix playbook)
+
+- [x] 1. Reproduce it yourself on the matching surface via the driver skill (Non-negotiables), even when a debug or instrumentation protocol says to ask the user to reproduce. Ask the user only with a stated, specific reason the control surface cannot reach the target, and only after driving it as far as it goes. If it won't reproduce directly, synthesize the trigger, tighten conditions, or instrument until it fires.
+  done: probe patch at a9ee723 (wt/sec38): gate_admits_a_ballot_after_the_round_closed and replay_counts_a_raw_late_ballot FAIL `left: Overturned right: Lapsed`; 3 other probes pass (diagnostic). Patch reverted.
+- [x] 2. Binary-search the cause. Form the candidate hypotheses, then rule them out until one survives. Seed them with `how` over the affected subsystem and the **why** skill for regression history. Each pass, take the split that cuts the most remaining problem space, get runtime evidence, eliminate. When program state is unclear, add instrumentation or logging and read it as the code runs. Don't guess. Drive a long or stubborn hunt with Claude Code's `loop` skill. Confirm the surviving *mechanism* with runtime evidence before the step-3 architect/interrogate fan-out.
+  skip: the cause was confirmed at runtime on 2026-12-12 (probe at 62f7195, gate and replay; a 13-line throwaway prototype of the gate and replay checks turned both failures green). No `how`/`why` fan-out needed. equivocation.rs and its tests are byte-identical at a9ee723.
+- [x] 3. Plan the fix. If it crosses a function boundary, `architect` first. Delegate implementation to a subagent using your configured bug-fix model (default in poteto-mode's Models section) with a specific scope.
+  architect: skip. The ticket's nine pre-decisions fix the shape (`Round::closes_at`, gate check before AlreadyVoted, `round_ballots(&Round, &DisputeParams)` replay filter). They were derived from the ADR text and the prototype. No open shape remains. Focused-fix exception does NOT apply (security/eligibility guard), so the independent correctness reviewer is required.
+  delegate: opus @high (bug-fix role + project memory), worktree wt/sec38.
+- [x] 4. Verify on the same surface. The original repro now passes. "Inconclusive" or wrong-surface is not a pass. Flag it. Unit tests show branch behavior, not bug absence.
+  done: original probe patch on 3c7380f: 5/5 pass (was 2 FAIL on a9ee723). Gate (delegate, final tree): nextest 1791/1791, doc 1, clippy/fmt/deny ok, audit 4 pre-existing allowed warnings; acceptance grep = 1; protected-path diff empty.
+- [x] 5. Stage the commits so the failing repro lands before the fix in git history. See the **tdd** skill for the failing-test-first cadence when the bug has a cheap local test path. Skip it when the test would be expensive, integration-heavy, or unclear.
+  done: 20748af tests (6 fail on unfixed code: 4x `expected NotSeated, got Ok(())`, `left: Overturned right: Lapsed`, `left: Some(true) right: None`), 39ce53c fix, 3c7380f docs.
+- [x] 6. Run **Opening a PR**.
+- [x] Independent correctness review (different model from implementer: fable). Done: merge-ready; Low = PR #TBD (fixed), 2 nits (replica pull-timing, re-seated-round close test) not acted on.
+- [x] Board row -> PR open (#111).
+- [x] Shipping: verifier PASS+NOTES at 6387628 (patch-id 9683e519), merged guarded on head -> 086afe3, in origin/main, patch-id matches. Worktree removed.
