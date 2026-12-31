@@ -5,6 +5,11 @@ work, not what ships; the code, the [ADRs](../docs/adr/) and the
 [README](../README.md) are the record of that. Where a ticket and an ADR
 disagree, the ADR wins.
 
+A ticket is a starting point, not a spec. It names a problem and one possible fix.
+Each feature gets a design pass against the current code before anyone builds it,
+and that design replaces the ticket's plan where they differ, including any
+"pre-decisions" and any process rule that says to implement a ticket as written.
+
 | Folder | Work | State |
 |---|---|---|
 | [`security-2026-10/`](security-2026-10/README.md) | Fixes for the October 2026 security review | in progress |

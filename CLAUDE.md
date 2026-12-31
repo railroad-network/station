@@ -70,6 +70,9 @@ tracked, public `.tickets/` directory — start at its `README.md`, and read
 repo live in `../mobile/.tickets/`. Never put a secret or personal detail in a ticket.
 
 **How to work from any spec or ticket:**
+- A ticket is a starting point, not a spec. Take the problem from it, then do a design pass
+  against the current code before building. The design may replace the ticket's mechanism,
+  scope, and pre-decisions. ADRs still bind.
 - Do tasks in dependency order; verify against the stated **Acceptance** criteria/commands
   before considering one done.
 - Respect **Out of scope** — don't expand a task to cover adjacent work; another task covers it.
