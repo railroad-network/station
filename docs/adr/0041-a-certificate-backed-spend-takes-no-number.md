@@ -44,15 +44,18 @@ the sender's next nonce there for good.
 3. **The wallet does not pay a receiver twice while a refused payment to them
    can still be admitted.** An ordinary proposal refused for a reason that can
    change (`nonce-gap`, `debt-floor`, `not-enrolled`, `rejected`) may still be
-   admitted until it expires, by whoever holds a copy. `rrn wallet` keeps a
-   record of each such proposal it signed. While one is on record:
+   admitted until it expires, by whoever holds a copy. So may one refused
+   `outbox-fork` or `bad-signature`: those judge how the record was carried,
+   which whoever carries it chooses, not the record. `rrn wallet` keeps a record
+   of each such proposal it signed. While one is on record:
    - the wallet signs a new proposal to that receiver only when it is an
      ordinary proposal carrying the refused proposal's number. The engine admits
      at most one ordinary record per number, so at most one of the two is ever
      admitted, in any order of arrival. The wallet signs no certificate-backed
      spend to that receiver: nothing can make such a spend and the refused
      proposal exclude each other without giving the sender a way to void the
-     spend (ADR-0040);
+     spend (ADR-0040). Nor does it confirm a payment request from them, which
+     pays them under their number;
    - a refusal other than `nonce-gap` returns the nonce cursor to the refused
      number, and the wallet passes over a number one of its pending records
      holds, so the next ordinary record it signs takes the refused number.
@@ -63,10 +66,12 @@ the sender's next nonce there for good.
    transactions with either the station's next nonce past its number or its
    expiry passed. Only the writer's answer says a proposal is absent, and its
    expiry counts as passed once it is past by both clock allowances. When the
-   station shows the proposal admitted, the wallet says so and treats the bill
-   as paid; admitted and then cancelled, it paid nothing. The wallet's own clock
-   never drops the record, because the proposal may have been admitted before it
-   expired. A proposal over a size limit is never admitted and is not recorded.
+   station shows the proposal admitted, the wallet says so, lifts the block and
+   keeps listing the payment as admitted, because the outbox row still says
+   refused; admitted and then cancelled, or left unconfirmed past its expiry, it
+   paid nothing and is dropped. The wallet's own clock never drops the record,
+   because the proposal may have been admitted before it expired. A proposal
+   over a size limit is never admitted and is not recorded.
 
 No wire format, signed record kind, fixture or FFI signature changes. The phone
 asks the station for its next nonce before each signature.
@@ -85,8 +90,11 @@ asks the station for its next nonce before each signature.
   cancelled a refused ordinary proposal only when the spend was admitted first;
   in the other order both were admitted. An ordinary proposal at the same number
   excludes it in every order. Decision 3 has the wallet use only that.
-- **One bill, at most one payment, for a wallet that still has its records.**
-  The second payment either carries the first one's number or is not signed.
+- **While a refused ordinary payment may still be admitted, one bill has at most
+  one payment, for a wallet that still has its records.** The second payment
+  either carries the first one's number or is not signed. Once the station has
+  admitted the refused one, the wallet tells the member; it does not stop them
+  signing another payment to that receiver.
 - **A member may have to wait to use a certificate.** After a refused ordinary
   payment, the wallet signs no certificate-backed spend to that receiver until a
   `sync` shows the payment's number used or its expiry passed (24 hours by
@@ -96,9 +104,15 @@ asks the station for its next nonce before each signature.
   nothing new to that receiver is signed until one is settled; a payment to
   someone else that is admitted at the lower number settles it.
 - *Residual:* the rule lives in the wallet's records. A wallet restored from a
-  backup taken before the refusal, a second copy of one wallet, and a member who
-  pays again while the first payment still shows as pending are not covered. A
-  member who has lost a wallet asks the receiver before paying again.
+  backup taken before its latest payment to that receiver, a second copy of one
+  wallet, and a member who pays again while the first payment still shows as
+  pending are not covered. A member who has lost or restored a wallet asks the
+  receiver before paying again.
+- *Residual:* a payment request the member confirmed and the station then
+  refused is not kept. Paying that receiver again, in particular after
+  `rrn wallet abandon` of the confirmation, can pay twice.
+- *Residual:* a certificate-backed spend refused for a reason that can change is
+  not yet kept, so paying that bill again can pay it twice.
 - The phone needs no change: it signs online at the number the station gives it,
   so a refused payment paid again carries the same number, and it signs no
   certificate-backed spend.

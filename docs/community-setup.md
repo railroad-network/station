@@ -1281,13 +1281,15 @@ rrn paper export-receipts --author rrn1… --out receipts/
 A laptop member who reaches the station's Wi-Fi again submits their own outbox
 with `rrn wallet submit`; you do not need to do anything at the console.
 
-A refused payment is not always dead: unless its reason is final, a signed copy
-may still be admitted until it expires. So `rrn wallet` remembers it, and
-`rrn wallet status` lists it. Until the station shows it dead or admitted, the
-wallet pays that receiver only without `--cert` and at the same number, or not
-at all; `rrn wallet sync` asks the station. A member who has lost their wallet,
-or restored it from a backup taken before the refusal, asks the receiver before
-paying again (ADR-0041).
+A refused payment is not always dead: unless the reason is about the payment
+itself (`expired`, `tier-unsupported`), a signed copy may still be admitted
+until it expires. So `rrn wallet` remembers it, and `rrn wallet status` lists
+it. Until the station shows it dead or admitted, the wallet pays that receiver
+only without `--cert` and at the same number, or not at all, and confirms no
+payment request from them; `rrn wallet sync` asks the station. Some cases it
+cannot see, and the member asks the receiver before paying again: a lost wallet,
+one restored from a backup, a certificate payment that was refused, or a payment
+request they confirmed that was refused (ADR-0041).
 
 Rules of thumb for members: **a receipt is proof; the absence of a receipt is
 not proof of anything.** Keep re-sending until the receipt comes back. Two

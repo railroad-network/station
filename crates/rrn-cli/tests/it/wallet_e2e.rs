@@ -874,6 +874,69 @@ async fn a_refused_payment_blocks_a_certificate_payment_to_its_receiver() {
     r.h.shutdown().await;
 }
 
+/// A payment request from a receiver with a refused payment is that payment
+/// asked for again, under a number of theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_payment_blocks_confirming_its_receivers_request() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    let (seller_home, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    pair_and_confirm(&h, &seller_home, &seller).await;
+    wjson(&home, &["sync"]).await;
+    let request = submit_hand_signed(&h, &seller_home, &member, -500).await;
+    wjson(&home, &["pay", &seller, "25.00"]).await;
+    wjson(&home, &["submit"]).await;
+
+    let stderr = wfail(&home, Some(PASS), &["confirm", &request, "--accept-debit"]).await;
+    assert!(stderr.contains("not signed"), "got: {stderr}");
+    assert_eq!(pending_rows(&home, &member), 0);
+    h.shutdown().await;
+}
+
+/// `outbox-fork` judges how a record was carried, which its carrier chooses, so
+/// the payment can still be admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_of_the_carriage_alone_keeps_the_payment_on_record() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, _) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    let payment = last_record(&home).await;
+
+    // A courier's own chain already holds position 0.
+    let courier = Keypair::generate();
+    let author = Address::from_public_key(courier.public_key());
+    let carried = |entry: OutboxEntry| {
+        let signed = SignedPayload::sign(entry, &courier);
+        let bytes = Bundle::new(vec![EntryEnvelope::from_signed(&signed)], now_secs()).encode();
+        serde_json::json!({ "bundle_hex": hex(&bytes) })
+    };
+    let entry = OutboxEntry {
+        author,
+        position: 0,
+        prev_hash: Hash::from_bytes([0u8; 32]),
+        ..payment
+    };
+    let filler = OutboxEntry {
+        authored_at: entry.authored_at - 1,
+        ..entry.clone()
+    };
+    socket_call(&h.client(), "bundle_submit", carried(filler)).await;
+    let reply = socket_call(&h.client(), "bundle_submit", carried(entry)).await;
+    let receipt = home.join("receipt.txt");
+    std::fs::write(&receipt, reply["receipt_hex"].as_str().unwrap()).unwrap();
+    wjson(
+        &home,
+        &["receipts", "apply", "--in", receipt.to_str().unwrap()],
+    )
+    .await;
+
+    assert_eq!(refused_on_record(&home).await, 1);
+    h.shutdown().await;
+}
+
 /// Whichever copy lands first, the other is refused: they share a number.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paying_again_without_a_certificate_takes_the_refused_number() {
@@ -950,7 +1013,12 @@ async fn a_refused_payment_admitted_later_is_reported_and_not_paid_again() {
     assert!(ok, "{stderr}");
     assert!(stderr.contains("after all"), "got: {stderr}");
     assert!(stderr.contains("Do not pay it again"), "got: {stderr}");
-    assert_eq!(r.refused_on_record().await, 0);
+    // The row still says refused, so the listing keeps saying it was admitted,
+    // and it blocks nothing.
+    let listed = wjson(&r.home, &["show"]).await["refused_payments"].clone();
+    assert_eq!(listed[0]["admitted"], true, "{listed}");
+    let station = &r.h.station_addr;
+    wjson(&r.home, &["pay", station, "1.00"]).await;
     r.h.shutdown().await;
 }
 

@@ -370,7 +370,9 @@ impl Search {
                 };
                 let receiver = address(&self.payees[bill]).to_string();
                 if self.flaw != Flaw::NoGuard
-                    && s.wallet.blocker(&receiver, cert_backed, number).is_some()
+                    && s.wallet
+                        .blocker(&receiver, (!cert_backed).then_some(number))
+                        .is_some()
                 {
                     seen.refused_to_sign += 1;
                     continue;
@@ -423,6 +425,20 @@ impl Search {
             .map(|(p, _)| self.facts(*p))
             .collect();
         for (i, p) in s.signed.iter().enumerate() {
+            // Whoever carries a copy can carry it badly, and hand the wallet
+            // the station's refusal of the carriage. Searched in one scene,
+            // where it takes the space from thousands of states to tens of them.
+            if self.scene == Scene::Floor && !p.cert_backed && s.shown[i] == Shown::Pending {
+                let forked = Disposition::Refused {
+                    reason: RefusalReason::OutboxFork,
+                };
+                let mut n = s.clone();
+                n.shown[i] = Shown::Refused;
+                let outcome = (self.facts(*p).record_hash, forked);
+                let settled = n.wallet.receipt(&pending, &[outcome]);
+                self.mark_admitted(&mut n, &settled);
+                next.push(n);
+            }
             let Some(answer) = s.answers[i] else { continue };
             let admitted = matches!(answer, Answer::Admitted | Answer::Known);
             // A refused cert-backed spend is not kept on record yet.
@@ -456,7 +472,8 @@ impl Search {
             .synced(station_next, !Self::pending_numbers(s).is_empty());
         let settled = n.wallet.resolve(&StationWord {
             next: station_next,
-            state: &|tx_id| listed.contains(tx_id).then(|| "pending".to_string()),
+            // The receiver confirms whatever is admitted.
+            state: &|tx_id| listed.contains(tx_id).then(|| "confirmed".to_string()),
             from_writer: true,
             asked_at: PHASE_TIMES[usize::from(s.phase)],
         });
@@ -532,14 +549,14 @@ fn holds(scene: Scene, most_payments: usize) {
     assert!(seen.bill_paid_by_certificate && seen.bill_paid_by_replacement);
 }
 
-/// The deep lane (`PROPTEST_CASES`) searches one payment further.
+/// The deep lane (`PROPTEST_CASES`) searches the gap scene one payment further.
 fn deeper() -> usize {
     usize::from(std::env::var_os("PROPTEST_CASES").is_some())
 }
 
 #[test]
 fn no_bill_is_paid_twice_after_a_refusal_at_the_floor() {
-    holds(Scene::Floor, 3 + deeper());
+    holds(Scene::Floor, 3);
 }
 
 #[test]

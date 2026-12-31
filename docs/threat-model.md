@@ -1315,9 +1315,14 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   admitted, and meanwhile signs a new payment to that receiver only as an
   ordinary one with the same number (ADR-0041 decision 3; an exhaustive search,
   `refused::search`, finds no order that pays a bill twice, and finds one with
-  the guard off). *Residual:* the record is the wallet's: a lost or copied
-  wallet, a backup taken before the refusal, and a second payment signed while
-  the first still shows as pending are not covered. *Residual:* a station clock
+  the guard off). A courier that provokes `outbox-fork` or `bad-signature` by
+  wrapping the record badly does not lift the block, and a payment request from
+  that receiver is not confirmed meanwhile. *Residual:* the record is the
+  wallet's: a lost or copied wallet, a backup taken before the latest payment to
+  that receiver, and a second payment signed while the first still shows as
+  pending are not covered. *Residual:* a refused cert-backed spend, or a refused
+  confirmation of a payment request, is not yet kept, so paying that bill again
+  can pay it twice. *Residual:* a station clock
   far behind, or a station restored from an older backup, can admit a payment
   the wallet was told was dead. *Residual:* upgrading to this rule can lower a
   member's next nonce and revive refused payments that have not expired; the

@@ -288,7 +288,8 @@ pub enum WalletCmd {
     ///
     /// While an earlier payment the station refused can still be admitted, a new
     /// one to the same receiver is signed only without `--cert` and at the same
-    /// number; `rrn wallet sync` asks the station whether it still can.
+    /// number, and no payment request from them is confirmed; `rrn wallet sync`
+    /// asks the station whether it still can.
     Pay {
         /// The receiver's `rrn1…` address.
         receiver: String,
@@ -1704,6 +1705,7 @@ impl Wallet {
                 "nonce_cursor": new_cursor,
                 "balance_centi": balance_centi,
                 "receipts_applied": applied,
+                "refused_payments": refused_json(&self.numbering()?.refused),
                 "hole": hole.map(|(f, t)| json!({ "from": f, "to": t })),
                 "blocked": blocked,
                 "pending_below_anchor": still_pending_below_anchor
@@ -1827,7 +1829,7 @@ impl Wallet {
         );
         for r in &refused {
             text.push('\n');
-            text.push_str(&refused_line(r));
+            text.push_str(&refused_line(r, now()));
         }
         crate::emit(
             fmt,
@@ -1951,13 +1953,23 @@ impl Wallet {
         }
 
         let receiver_text = receiver_addr.to_string();
-        if let Some(blocker) = numbering.blocker(&receiver_text, cert_state.is_some(), nonce) {
-            // Whether an ordinary payment would be signed instead.
+        if let Some(blocker) =
+            numbering.blocker(&receiver_text, cert_state.is_none().then_some(nonce))
+        {
             let ordinary_would_do = cert_state.is_some()
                 && numbering
-                    .blocker(&receiver_text, false, next_number)
+                    .blocker(&receiver_text, Some(next_number))
                     .is_none();
-            bail!(blocked_message(blocker, ordinary_would_do, now));
+            let remedy = if ordinary_would_do {
+                "Pay without --cert to replace it, or run `rrn wallet sync`.".to_string()
+            } else {
+                format!(
+                    "Run `rrn wallet sync`. If this stays, it lifts when the station admits \
+                     another payment of yours at number {}, or after the refused one expires.",
+                    blocker.signed.number
+                )
+            };
+            bail!(blocked_message(blocker, &remedy, now));
         }
         // Signed again within the same second, a refused payment is the same
         // bytes, which the outbox holds once.
@@ -2063,6 +2075,19 @@ impl Wallet {
             );
         }
         self.require_signable()?;
+        // Confirming a payment request pays its sender under their number, so
+        // nothing makes it and a refused payment to them exclude each other.
+        if p.amount_centi < 0 {
+            let numbering = self.numbering()?;
+            if let Some(blocker) = numbering.blocker(&p.sender.to_string(), None) {
+                bail!(blocked_message(
+                    blocker,
+                    "Run `rrn wallet sync`: their request can be confirmed once the station \
+                     shows that payment admitted or dead.",
+                    now
+                ));
+            }
+        }
         eprintln!("{summary}");
         let keypair = match online_key {
             Some(k) => k,
@@ -2840,7 +2865,8 @@ impl Wallet {
             }));
         }
         let refused = self.numbering()?.refused;
-        lines.extend(refused.iter().map(refused_line));
+        let now = now();
+        lines.extend(refused.iter().map(|r| refused_line(r, now)));
         crate::emit(
             fmt,
             &json!({ "rows": json_rows, "refused_payments": refused_json(&refused) }),
@@ -3064,8 +3090,8 @@ impl Wallet {
         if nonce_gap {
             eprintln!(
                 "warning: a proposal was refused for a nonce gap. Any proposals you signed \
-                 after it without a certificate will be refused too — run `rrn wallet sync` \
-                 and re-pay them."
+                 after it without a certificate will be refused too — run `rrn wallet sync`, \
+                 then pay them again, oldest first; `pay` says if one must wait."
             );
         }
         Ok(applied)
@@ -3643,22 +3669,13 @@ fn signed_facts(row: &OutboxRow, proposal: &TransactionProposal) -> Signed {
     }
 }
 
-/// Why `pay` signs nothing to a receiver with a refused payment still live.
-fn blocked_message(blocker: &Refused, ordinary_would_do: bool, now: i64) -> String {
+/// Why nothing is signed to a receiver with a refused payment still live.
+fn blocked_message(blocker: &Refused, remedy: &str, now: i64) -> String {
     let until = refused::utc(blocker.admissible_until());
     let until = if now > blocker.admissible_until() {
         format!("expired {until} but may have been admitted before that")
     } else {
         format!("can still be admitted until {until}")
-    };
-    let remedy = if ordinary_would_do {
-        "Pay without --cert to replace it, or run `rrn wallet sync`.".to_string()
-    } else {
-        format!(
-            "Run `rrn wallet sync`. If this stays, it lifts when the station admits another \
-             payment of yours at number {}, or after the refused one expires.",
-            blocker.signed.number
-        )
     };
     format!(
         "not signed: your payment of {} to {} (number {}, refused {}) {until}, so this could \
@@ -3671,14 +3688,21 @@ fn blocked_message(blocker: &Refused, ordinary_would_do: bool, now: i64) -> Stri
 }
 
 /// One refused payment, as `status` and `show` list it.
-fn refused_line(r: &Refused) -> String {
+fn refused_line(r: &Refused, now: i64) -> String {
+    let until = refused::utc(r.admissible_until());
+    let standing = if r.admitted {
+        format!("admitted after all; do not pay it again (to be confirmed by {until})")
+    } else if now > r.admissible_until() {
+        format!("could be admitted until {until}; run `rrn wallet sync`")
+    } else {
+        format!("can still be admitted until {until}")
+    };
     format!(
-        "refused payment: {} to {} (number {}, {}), can still be admitted until {}",
+        "refused payment: {} to {} (number {}, {}), {standing}",
         fmt_commons(r.signed.amount_centi),
         r.signed.receiver,
         r.signed.number,
         r.reason,
-        refused::utc(r.admissible_until()),
     )
 }
 
@@ -3694,6 +3718,7 @@ fn refused_json(refused: &[Refused]) -> Vec<serde_json::Value> {
                 "number": r.signed.number,
                 "reason": r.reason,
                 "admissible_until": r.admissible_until(),
+                "admitted": r.admitted,
             })
         })
         .collect()
@@ -3711,7 +3736,10 @@ fn report_settled(settled: &[(Refused, Outcome)]) {
         match outcome {
             Outcome::Admitted(state) => {
                 let next = match state.as_deref() {
-                    None | Some("pending") => "it needs only their confirmation".to_string(),
+                    None | Some("pending") => format!(
+                        "it stands once they confirm it, by {}",
+                        refused::utc(r.admissible_until())
+                    ),
                     Some(state) => format!("it is {}", display::one_line(state)),
                 };
                 eprintln!(
@@ -3719,9 +3747,9 @@ fn report_settled(settled: &[(Refused, Outcome)]) {
                      Do not pay it again."
                 );
             }
-            Outcome::Cancelled => eprintln!(
-                "{short}: your refused payment of {what} was admitted and then cancelled; it \
-                 paid nothing."
+            Outcome::Lapsed => eprintln!(
+                "{short}: the station admitted your refused payment of {what}, but it can no \
+                 longer be confirmed, so it paid nothing."
             ),
             Outcome::Dead => {
                 eprintln!("{short}: your refused payment of {what} can no longer be admitted.")

@@ -27,12 +27,15 @@ pub struct Signed {
     pub expires_at: i64,
 }
 
-/// A refused proposal that may still be admitted.
+/// A proposal the station refused and the wallet has not seen die.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Refused {
     pub signed: Signed,
     /// The refusal slug the receipt gave.
     pub reason: String,
+    /// The station has since admitted it. It blocks nothing, and stays listed
+    /// because the outbox row still says refused.
+    pub admitted: bool,
 }
 
 impl Refused {
@@ -49,8 +52,9 @@ impl Refused {
 pub enum Outcome {
     /// The station has it, in this state where the station said.
     Admitted(Option<String>),
-    /// The station admitted it and then cancelled it, so it paid nothing.
-    Cancelled,
+    /// The station admitted it, and it can no longer be confirmed, so it paid
+    /// nothing.
+    Lapsed,
     /// It can no longer be admitted.
     Dead,
 }
@@ -98,13 +102,14 @@ impl Numbering {
         number
     }
 
-    /// The refused proposal that forbids signing a new one to `receiver`. A
-    /// cert-backed spend takes no number, so any refused proposal to the
-    /// receiver forbids it.
-    pub fn blocker(&self, receiver: &str, cert_backed: bool, number: u64) -> Option<&Refused> {
-        self.refused
-            .iter()
-            .find(|r| r.signed.receiver == receiver && (cert_backed || r.signed.number != number))
+    /// The refused proposal that forbids signing a new payment to `receiver`
+    /// at `number`. A payment that takes none of this wallet's numbers (a
+    /// cert-backed spend, or confirming the receiver's payment request) is
+    /// forbidden by any refused proposal to them that may still be admitted.
+    pub fn blocker(&self, receiver: &str, number: Option<u64>) -> Option<&Refused> {
+        self.refused.iter().find(|r| {
+            !r.admitted && r.signed.receiver == receiver && number != Some(r.signed.number)
+        })
     }
 
     /// Records that an ordinary record was signed at `number`.
@@ -151,7 +156,7 @@ impl Numbering {
             let Disposition::Refused { reason } = disposition else {
                 continue;
             };
-            if reason.is_final() || admitted.iter().any(|a| a.number == signed.number) {
+            if !may_still_land(*reason) || admitted.iter().any(|a| a.number == signed.number) {
                 continue;
             }
             self.refused
@@ -159,6 +164,7 @@ impl Numbering {
             self.refused.push(Refused {
                 signed: signed.clone(),
                 reason: reason.as_slug().to_string(),
+                admitted: false,
             });
             self.refused
                 .sort_by_key(|r| (r.signed.number, r.signed.record_hash));
@@ -166,7 +172,10 @@ impl Numbering {
                 self.free(signed.number);
             }
         }
-        self.drop_settled(|r| {
+        for a in &admitted {
+            self.cursor = self.cursor.max(a.number.saturating_add(1));
+        }
+        self.settle(|r| {
             if admitted
                 .iter()
                 .any(|a| a.record_hash == r.signed.record_hash)
@@ -183,7 +192,7 @@ impl Numbering {
 
     /// The station issued a certificate for a request at `number`.
     pub fn request_admitted(&mut self, number: u64) -> Vec<(Refused, Outcome)> {
-        self.drop_settled(|r| (r.signed.number == number).then_some(Outcome::Dead))
+        self.settle(|r| (r.signed.number == number).then_some(Outcome::Dead))
     }
 
     /// Reconciles the cursor with the station's next number. A pending ordinary
@@ -196,28 +205,38 @@ impl Numbering {
         };
     }
 
-    /// Drops each refused proposal the station's word settles. The wallet's own
-    /// clock settles none: one may have been admitted before it expired.
+    /// Settles each refused proposal the station's word settles. The wallet's
+    /// own clock settles none: one may have been admitted before it expired.
     pub fn resolve(&mut self, word: &StationWord) -> Vec<(Refused, Outcome)> {
-        self.drop_settled(|r| {
+        self.settle(|r| {
+            // Past the expiry at the station, whatever this clock reads.
+            let expired = word.from_writer
+                && word.asked_at > r.admissible_until().saturating_add(TIMESTAMP_SKEW_SECS);
             if let Some(state) = (word.state)(&r.signed.tx_id) {
                 return Some(match state.as_str() {
-                    "cancelled" => Outcome::Cancelled,
+                    "cancelled" => Outcome::Lapsed,
+                    "pending" if expired => Outcome::Lapsed,
                     _ => Outcome::Admitted(Some(state)),
                 });
             }
-            let number_used = word.next > r.signed.number;
-            let expired = word.asked_at > r.admissible_until().saturating_add(TIMESTAMP_SKEW_SECS);
-            (word.from_writer && (number_used || expired)).then_some(Outcome::Dead)
+            let number_used = word.from_writer && word.next > r.signed.number;
+            (!r.admitted && (number_used || expired)).then_some(Outcome::Dead)
         })
     }
 
-    fn drop_settled(
-        &mut self,
-        outcome: impl Fn(&Refused) -> Option<Outcome>,
-    ) -> Vec<(Refused, Outcome)> {
+    /// Applies `outcome` to each record and returns those it changes. One
+    /// already admitted changes only if it turns out to have paid nothing.
+    fn settle(&mut self, outcome: impl Fn(&Refused) -> Option<Outcome>) -> Vec<(Refused, Outcome)> {
         let mut settled = Vec::new();
-        self.refused.retain(|r| match outcome(r) {
+        self.refused.retain_mut(|r| match outcome(r) {
+            Some(Outcome::Admitted(state)) => {
+                if !r.admitted {
+                    r.admitted = true;
+                    settled.push((r.clone(), Outcome::Admitted(state)));
+                }
+                true
+            }
+            Some(Outcome::Dead) if r.admitted => true,
             Some(how) => {
                 settled.push((r.clone(), how));
                 false
@@ -238,6 +257,17 @@ fn admits(disposition: &Disposition) -> bool {
                 reason: RefusalReason::Duplicate
             }
     )
+}
+
+/// Whether a record refused for `reason` can still be admitted. `outbox-fork`
+/// and `bad-signature` are final for the carriage that was presented, which
+/// whoever carries the record chooses, and say nothing about the record.
+fn may_still_land(reason: RefusalReason) -> bool {
+    !reason.is_final()
+        || matches!(
+            reason,
+            RefusalReason::OutboxFork | RefusalReason::BadSignature
+        )
 }
 
 /// `YYYY-MM-DD HH:MM UTC`.
@@ -285,6 +315,7 @@ mod tests {
                 expires_at: EXPIRES,
             },
             reason: "debt-floor".into(),
+            admitted: false,
         }
     }
 
@@ -316,24 +347,60 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_listed_payment_is_settled_whoever_answers() {
-        for (state, outcome) in [
-            ("pending", Outcome::Admitted(Some("pending".into()))),
-            ("cancelled", Outcome::Cancelled),
-        ] {
-            let mut numbering = Numbering {
-                cursor: 2,
-                refused: vec![refused(2)],
-            };
-            let settled = numbering.resolve(&StationWord {
-                next: 2,
+    fn listed(numbering: &mut Numbering, state: &str, asked_at: i64) -> Vec<Outcome> {
+        numbering
+            .resolve(&StationWord {
+                next: 3,
                 state: &|_| Some(state.to_string()),
-                from_writer: false,
-                asked_at: 0,
-            });
-            assert_eq!(settled, [(refused(2), outcome)]);
-        }
+                from_writer: true,
+                asked_at,
+            })
+            .into_iter()
+            .map(|(_, outcome)| outcome)
+            .collect()
+    }
+
+    #[test]
+    fn an_admitted_payment_stays_listed_until_it_is_seen_to_pay_nothing() {
+        let late = EXPIRES + CLOCK_SKEW_TOLERANCE_SECS + TIMESTAMP_SKEW_SECS + 1;
+        let admitted = |state: &str| Outcome::Admitted(Some(state.to_string()));
+        let mut numbering = Numbering {
+            cursor: 2,
+            refused: vec![refused(2)],
+        };
+        assert_eq!(listed(&mut numbering, "pending", 0), [admitted("pending")]);
+        assert_eq!(numbering.blocker("seller", None), None);
+        assert_eq!(listed(&mut numbering, "pending", 0), [], "said once");
+        assert_eq!(numbering.refused.len(), 1);
+        assert_eq!(listed(&mut numbering, "pending", late), [Outcome::Lapsed]);
+        assert_eq!(numbering.refused, []);
+    }
+
+    #[test]
+    fn a_confirmed_payment_never_lapses_and_a_cancelled_one_always_does() {
+        let mut numbering = Numbering {
+            cursor: 2,
+            refused: vec![refused(2)],
+        };
+        listed(&mut numbering, "confirmed", i64::MAX);
+        assert!(numbering.refused[0].admitted);
+        assert_eq!(listed(&mut numbering, "cancelled", 0), [Outcome::Lapsed]);
+    }
+
+    #[test]
+    fn a_refusal_read_before_its_admission_leaves_the_number_used() {
+        let signed = refused(2).signed;
+        let mut numbering = Numbering {
+            cursor: 3,
+            refused: Vec::new(),
+        };
+        let floor = Disposition::Refused {
+            reason: RefusalReason::DebtFloor,
+        };
+        numbering.receipt(std::slice::from_ref(&signed), &[([1; 32], floor)]);
+        assert_eq!(numbering.cursor, 2);
+        numbering.receipt(&[], &[([1; 32], Disposition::Admitted { seq: 4 })]);
+        assert_eq!(numbering.cursor, 3);
     }
 
     #[test]
