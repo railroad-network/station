@@ -4328,7 +4328,9 @@ availability of the single-threaded core.
 - *Mitigation:* both member doors, the sealed channel's record framing and bundle
   ingest, refuse a record over `MAX_MEMBER_RECORD_BYTES` (128 KiB). Bundle ingest
   refuses it before the author's chain records the position, so the envelope is
-  not kept, and later entries of the chain still land. Below the ceiling, the
+  not kept, and later entries of the chain still land. An envelope that is kept
+  is re-encoded first, because padding a courier adds under an unknown key does
+  not break the entry's signature. Below the ceiling, the
   write paths bound the free fields: a vouch's statement and community, a
   contract's metrics, an administrative rule's scope, a replacement charter's
   principles and rights, an emergency declaration's reason and scope. A transport
@@ -4337,8 +4339,8 @@ availability of the single-threaded core.
 - *Residual:* these are admission rules; replay never applies them, so a record
   already on a log stays at full size. They bound each record, **not how many a
   member writes**. An entry refused for size is not recorded, so it is also not
-  evidence of an outbox fork. Bundles that arrive by radio or SMS carry no
-  authenticated courier to log.
+  evidence of an outbox fork. Bundles that arrive over the operator socket, by
+  radio or by SMS carry no authenticated courier to log.
 
 #### Denial of service — bundle spam on a single-threaded core
 

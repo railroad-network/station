@@ -5060,8 +5060,8 @@ impl Core {
             .map_err(|e| BundleIngestError::Malformed(e.to_string()))?;
 
         // Decode each carried entry once, up front, and capture the envelope
-        // bytes (for fork evidence) and the record hash (for the presentation
-        // hash, dedup, and the receipt outcome).
+        // bytes (for the presentation hash) and the record hash (for dedup and
+        // the receipt outcome).
         struct Prepared {
             signed: rrn_protocol::outbox::SignedOutboxEntry,
             envelope_bytes: Vec<u8>,
@@ -5142,16 +5142,14 @@ impl Core {
                 outcomes.push(refused(record_hash, RefusalReason::Rejected));
                 continue;
             }
+            // Re-encoded before it is kept: the signature does not cover a key
+            // the entry's decoder ignores.
+            let kept =
+                to_canonical_bytes(rrn_protocol::bundle::EntryEnvelope::from_signed(&pe.signed));
             {
                 let mut dtn = DtnStore::new(&self.db);
                 match dtn
-                    .note_entry(
-                        &author,
-                        entry.position,
-                        &entry_hash,
-                        &pe.envelope_bytes,
-                        now,
-                    )
+                    .note_entry(&author, entry.position, &entry_hash, &kept, now)
                     .map_err(|e| BundleIngestError::Internal(e.to_string()))?
                 {
                     NoteOutcome::Fresh => {
@@ -5185,7 +5183,7 @@ impl Core {
                             &stored_entry_hash,
                             &stored_envelope,
                             &entry_hash,
-                            &pe.envelope_bytes,
+                            &kept,
                             now,
                         )
                         .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
@@ -5555,8 +5553,9 @@ impl Core {
             signature,
         };
         // A bad signature, a signer that is not the bound address, or a
-        // destination that is not a Reticulum hash is a refusal (the directory must map an identity to a
-        // destination *that identity itself* attested; ADR-0013).
+        // destination that is not a Reticulum hash is a refusal (the directory
+        // must map an identity to a destination *that identity itself*
+        // attested; ADR-0013).
         if binding::validate(&signed).is_err()
             || !binding::is_destination_hash(&signed.payload.destination)
         {
@@ -17561,7 +17560,9 @@ mod tests {
     }
 
     use rrn_governance::charter::Charter;
-    use rrn_governance::proposal::{MAX_BODY_BYTES, MAX_TITLE_BYTES};
+    use rrn_governance::proposal::{
+        MAX_BODY_BYTES, MAX_CHARTER_CLAUSES, MAX_CHARTER_CLAUSE_BYTES, MAX_TITLE_BYTES,
+    };
     use rrn_governance::window::ProposalWindow;
 
     fn binding_entry(
@@ -17795,6 +17796,76 @@ mod tests {
             );
             assert_eq!(admitted, ok, "reason {reason}, scope {scope}");
         }
+    }
+
+    #[test]
+    fn an_amendment_may_keep_charter_text_from_before_the_limits() {
+        let founder = Keypair::generate();
+        let mut core = test_core();
+        let principles = vec!["p".to_string(); MAX_CHARTER_CLAUSES + 1];
+        let right = "r".repeat(MAX_CHARTER_CLAUSE_BYTES + 1);
+        call(
+            &mut core,
+            "governance_init_charter",
+            serde_json::json!({
+                "community_id": "commons",
+                "founding_principles": principles,
+                "rights_floor": [right],
+                "founder_secrets_hex": [hex(&founder.secret_key().to_bytes())],
+            }),
+        );
+        let mut position = 0;
+        let mut admitted = |core: &mut Core, change: fn(&mut Charter)| {
+            let kind = amendment_of(core, change);
+            let proposal =
+                Proposal::new(kaddr(&founder), "Title".into(), "Body".into(), kind, NOW).unwrap();
+            let signed = SignedPayload::sign(proposal, &founder);
+            let entry = outbox_entry(&founder, position, zero(), &signed, NOW);
+            position += 1;
+            matches!(disposition_of(core, &entry), Disposition::Admitted { .. })
+        };
+
+        assert!(admitted(&mut core, |c| {
+            c.governance_structure.statute_quorum_pct = 40;
+        }));
+        assert!(!admitted(&mut core, |c| {
+            c.founding_principles.push("one more".into());
+        }));
+        assert!(!admitted(&mut core, |c| {
+            c.rights_floor = vec!["n".repeat(MAX_CHARTER_CLAUSE_BYTES + 1)];
+        }));
+    }
+
+    #[test]
+    fn padding_in_a_carried_entry_is_not_kept() {
+        let (mut core, dir) = core_on_disk();
+        let member = Keypair::generate();
+        let entry = binding_entry(&member, 0, zero(), &"a".repeat(32));
+        let mut envelope = EntryEnvelope::from_signed(&entry);
+        // An unknown key in the body does not break the entry's signature.
+        let body = checked_from_data(&envelope.body).unwrap().into_case();
+        let dcbor::CBORCase::Map(mut body) = body else {
+            panic!("an entry body is a map");
+        };
+        body.insert("pad", dcbor::CBOR::to_byte_string(vec![0u8; 1_000_000]));
+        envelope.body = dcbor::CBOR::from(body).to_cbor_data();
+
+        let bundle = hex(&Bundle::new(vec![envelope], NOW).encode());
+        call(
+            &mut core,
+            "bundle_submit",
+            serde_json::json!({ "bundle_hex": bundle }),
+        );
+
+        let kept: i64 = rusqlite::Connection::open(dir.path().join("station.db"))
+            .unwrap()
+            .query_row(
+                "SELECT length(envelope) FROM seen_outbox_entries",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(kept < 1_000, "{kept} bytes kept");
     }
 
     #[test]

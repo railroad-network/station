@@ -216,8 +216,9 @@ compile until it does.
 | `rejected` | transient | a state-machine or plausibility fault with no more specific slug (machine-stable catch-all; it also carries future-dated testimony, which can become admissible) |
 
 A record whose `record_bytes` are over 128 KiB is refused `rejected` before the
-station records its chain position. It can never be admitted, and later entries
-of the same chain are admitted as usual.
+station records its chain position. It can never be admitted. Later entries of
+the same chain are processed as usual; as after any refused proposal, a payment
+signed for the nonce after a refused one answers `nonce-gap`.
 
 A reader that does not recognise a slug treats the outcome as an unknown refusal
 (the decoder rejects an unknown slug rather than guessing).

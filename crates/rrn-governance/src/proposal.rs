@@ -107,10 +107,10 @@ pub const MAX_BODY_BYTES: usize = 16 * 1024;
 pub const MAX_SCOPE_BYTES: usize = 200;
 
 /// Most founding principles, and most rights, a replacement Charter may be
-/// admitted with.
+/// admitted with, unless the governing Charter already holds more.
 pub const MAX_CHARTER_CLAUSES: usize = 32;
 
-/// Longest one founding principle or right may be admitted at, in bytes.
+/// Longest a new founding principle or right may be admitted at, in bytes.
 pub const MAX_CHARTER_CLAUSE_BYTES: usize = 1024;
 
 /// The content address of a proposal: the Blake3 hash of its canonical bytes.
@@ -279,16 +279,27 @@ impl Proposal {
         ProposalId(Hash::of(&to_canonical_bytes(self.clone())))
     }
 
-    fn check_admission_size(&self) -> Result<(), ProposalError> {
+    fn check_admission_size(&self, governing: &Charter) -> Result<(), ProposalError> {
         match &self.kind {
             ProposalKind::AdministrativeRule { scope } if scope.len() > MAX_SCOPE_BYTES => {
                 Err(ProposalError::ScopeTooLong { len: scope.len() })
             }
             ProposalKind::CharterAmendment { new_charter } => {
-                let lists = [&new_charter.founding_principles, &new_charter.rights_floor];
-                let fits = lists.iter().all(|list| {
-                    list.len() <= MAX_CHARTER_CLAUSES
-                        && list.iter().all(|c| c.len() <= MAX_CHARTER_CLAUSE_BYTES)
+                // Text the governing Charter already holds may be carried
+                // forward, or a Charter from before the limits could never be
+                // amended.
+                let lists = [
+                    (
+                        &new_charter.founding_principles,
+                        &governing.founding_principles,
+                    ),
+                    (&new_charter.rights_floor, &governing.rights_floor),
+                ];
+                let fits = lists.iter().all(|(new, held)| {
+                    new.len() <= MAX_CHARTER_CLAUSES.max(held.len())
+                        && new
+                            .iter()
+                            .all(|c| c.len() <= MAX_CHARTER_CLAUSE_BYTES || held.contains(c))
                 });
                 if fits {
                     Ok(())
@@ -575,7 +586,7 @@ pub fn append_proposal(
         });
     }
     proposal.validate()?;
-    proposal.check_admission_size()?;
+    proposal.check_admission_size(charter)?;
     if let ProposalKind::CharterAmendment { new_charter } = &proposal.kind {
         check_amendment_chains(new_charter, charter)?;
     }
@@ -800,7 +811,8 @@ pub enum ProposalError {
     /// A replacement Charter's principles or rights are over their limits.
     #[error(
         "a replacement charter is limited to {MAX_CHARTER_CLAUSES} principles and \
-         {MAX_CHARTER_CLAUSES} rights, each up to {MAX_CHARTER_CLAUSE_BYTES} bytes"
+         {MAX_CHARTER_CLAUSES} rights, and new ones to {MAX_CHARTER_CLAUSE_BYTES} bytes each, \
+         beyond what the current charter holds"
     )]
     CharterTooLarge,
     /// The body was empty (or whitespace only).
