@@ -7,6 +7,10 @@ all-features = true
 [advisories]
 # Deny dependencies pulled in by a yanked crate version.
 yanked = "deny"
+# By default an unsound or unmaintained crate is reported only when a workspace
+# crate depends on it directly.
+unsound = "all"
+unmaintained = "all"
 ignore = [
     # `paste` is unmaintained/archived (RUSTSEC-2024-0436 is an "unmaintained"
     # notice, not a vulnerability). It is a build-time proc-macro pulled in

@@ -993,10 +993,10 @@ fn default_data_dir() -> PathBuf {
 /// The default log filter: our own crates at `info`, and tantivy quieted to
 /// `warn`.
 ///
-/// tantivy narrates every commit at `info` — "Preparing commit", "save metas",
-/// "Running garbage collection" — and the marketplace index commits once per
-/// listing change, so at `info` its bookkeeping would drown out the station's own
-/// events. `RRN_LOG=tantivy=info` brings it back when the index itself is what
+/// The marketplace index commits once per listing change, and tantivy's
+/// bookkeeping for each commit — "Preparing commit", "save metas", "Running
+/// garbage collection" — would drown out the station's own events. tantivy logs
+/// it at `debug`: `RRN_LOG=tantivy=debug` shows it when the index itself is what
 /// you are debugging.
 const DEFAULT_LOG_FILTER: &str = "info,tantivy=warn";
 
