@@ -232,7 +232,7 @@ enum Command {
     },
     /// Browse what is on offer.
     Browse {
-        /// Free-text query over titles and descriptions.
+        /// Words to look for in titles, descriptions, and categories.
         #[arg(long)]
         text: Option<String>,
         /// Only this surface.

@@ -27,13 +27,18 @@
 //! score surface an irrelevant listing. A query with no text scores every
 //! candidate's relevance as `1.0`, which leaves reputation ordering the results.
 //!
+//! Search text is plain words, never query syntax. It is split on whitespace,
+//! each word goes through the index's own tokenizer, and a listing matches if it
+//! has any of the words in any text field. A word the tokenizer splits, such as
+//! `half-crate`, matches its parts side by side.
+//!
 //! Reputation is read from the reputation snapshot cache and **never** recomputed per
 //! result: scoring is O(N) in the log and anchoring made it O(V·N), so a page of
 //! fifty results must not become fifty replays on the station's single writer
 //! thread. A provider with no cached snapshot ranks as `0.0` rather than
 //! triggering one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rrn_crypto::keypair::PublicKey;
@@ -44,8 +49,8 @@ use rrn_storage::db::Database;
 use rrn_storage::listings_index as store;
 use rrn_storage::log::AppendLog;
 use tantivy::collector::TopDocs;
-use tantivy::query::QueryParser;
-use tantivy::schema::{Field, Schema, Value, STORED, STRING, TEXT};
+use tantivy::query::{BooleanQuery, Occur, PhraseQuery, Query, TermQuery};
+use tantivy::schema::{Field, IndexRecordOption, Schema, Value, STORED, STRING, TEXT};
 use tantivy::{doc, Index, IndexWriter, TantivyDocument, Term};
 
 use crate::lifecycle::{compute_all, ListingState};
@@ -79,11 +84,18 @@ fn reputation_multiplier(composite: f32) -> f32 {
 /// thing to state, not to leave at the type's zero value.
 pub const DEFAULT_LIMIT: usize = 50;
 
+/// Longest search text, in bytes after trimming. Longer text is refused.
+pub const MAX_SEARCH_TEXT_BYTES: usize = 256;
+
+/// Most terms, as the tokenizer counts them, that one search text may hold.
+pub const MAX_SEARCH_TERMS: usize = 32;
+
 /// What a caller is looking for. Every filter is optional; `None` does not
 /// narrow.
 #[derive(Clone, Debug)]
 pub struct SearchQuery {
-    /// Free text matched against title, description, and category.
+    /// Words matched against title, description, and category. Bounded by
+    /// [`MAX_SEARCH_TEXT_BYTES`] and [`MAX_SEARCH_TERMS`].
     pub text: Option<String>,
     /// Restrict to one surface.
     pub surface: Option<Surface>,
@@ -297,12 +309,18 @@ impl SearchIndex {
 
     /// Runs a query and returns hits, best first.
     ///
-    /// Structured filters run in SQLite first, so text relevance is only ever
-    /// computed for listings that could be returned. Ties are broken by listing
-    /// id — a content address — so the order is total and identical on every
-    /// station, which is what makes a rebuild comparable to incremental
+    /// A hit passes both the structured filters and the text. Ties are broken by
+    /// listing id — a content address — so the order is total and identical on
+    /// every station, which is what makes a rebuild comparable to incremental
     /// maintenance at all.
     pub fn search(&self, db: &Database, query: &SearchQuery, now: i64) -> Result<Vec<SearchHit>> {
+        let words = query
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| self.words_query(text))
+            .transpose()?;
         let candidates = store::active_matching(
             db,
             &store::IndexFilter {
@@ -316,7 +334,7 @@ impl SearchIndex {
             return Ok(Vec::new());
         }
 
-        let relevance = self.relevance(query, candidates.len())?;
+        let relevance = words.map(|words| self.relevance(&words)).transpose()?;
         let mut reputations: HashMap<Address, f32> = HashMap::new();
         let mut hits = Vec::new();
 
@@ -377,21 +395,34 @@ impl SearchIndex {
             .collect())
     }
 
-    /// Text relevance per listing, or `None` when the query has no text and
-    /// every candidate is equally relevant.
-    fn relevance(
-        &self,
-        query: &SearchQuery,
-        candidate_count: usize,
-    ) -> Result<Option<HashMap<ListingId, f32>>> {
-        let Some(text) = query
-            .text
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        else {
-            return Ok(None);
-        };
+    fn words_query(&self, text: &str) -> Result<BooleanQuery> {
+        if text.len() > MAX_SEARCH_TEXT_BYTES {
+            return Err(Error::SearchTextTooLong);
+        }
+        let mut tokenizer = self.index.tokenizer_for_field(self.title)?;
+        let mut term_count = 0;
+        let mut seen = HashSet::new();
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        for word in text.split_whitespace() {
+            let mut tokens: Vec<(usize, String)> = Vec::new();
+            tokenizer
+                .token_stream(word)
+                .process(&mut |token| tokens.push((token.position, token.text.clone())));
+            term_count += tokens.len();
+            if term_count > MAX_SEARCH_TERMS {
+                return Err(Error::SearchTextTooLong);
+            }
+            if tokens.is_empty() || !seen.insert(word) {
+                continue;
+            }
+            for field in [self.title, self.description, self.category] {
+                clauses.push((Occur::Should, word_in_field(field, &tokens)));
+            }
+        }
+        Ok(BooleanQuery::new(clauses))
+    }
+
+    fn relevance(&self, words: &BooleanQuery) -> Result<HashMap<ListingId, f32>> {
         // `Manual` plus an explicit reload, not the default `OnCommitWithDelay`:
         // that policy picks up a commit "within milliseconds", which makes a
         // search immediately after an index write a race. A caller that just
@@ -405,22 +436,8 @@ impl SearchIndex {
             .try_into()?;
         reader.reload()?;
         let searcher = reader.searcher();
-        let parser = QueryParser::for_index(
-            &self.index,
-            vec![self.title, self.description, self.category],
-        );
-        let parsed = parser.parse_query(text).map_err(|e| Error::BadQuery {
-            text: text.to_string(),
-            reason: e.to_string(),
-        })?;
-
-        // Ask for every candidate: the filters have already bounded the set, and
-        // limit/offset are applied after reputation has had its say, so cutting
-        // the list here would drop listings that ranking would have promoted.
-        let top = searcher.search(
-            &parsed,
-            &TopDocs::with_limit(candidate_count.max(1)).order_by_score(),
-        )?;
+        let every_document = searcher.num_docs().max(1) as usize;
+        let top = searcher.search(words, &TopDocs::with_limit(every_document).order_by_score())?;
 
         let mut scores = HashMap::new();
         for (score, address) in top {
@@ -434,7 +451,20 @@ impl SearchIndex {
             };
             scores.insert(id, score);
         }
-        Ok(Some(scores))
+        Ok(scores)
+    }
+}
+
+fn word_in_field(field: Field, tokens: &[(usize, String)]) -> Box<dyn Query> {
+    let term = |text: &str| Term::from_field_text(field, text);
+    match tokens {
+        [(_, only)] => Box::new(TermQuery::new(term(only), IndexRecordOption::WithFreqs)),
+        _ => Box::new(PhraseQuery::new_with_offset(
+            tokens
+                .iter()
+                .map(|(position, text)| (*position, term(text)))
+                .collect(),
+        )),
     }
 }
 
@@ -1284,6 +1314,112 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(hits.len(), 1, "blank text {text:?} should not filter");
+        }
+    }
+
+    fn bread_market() -> (Database, SearchIndex) {
+        let db = open_db();
+        let mut log = AppendLog::new(&db);
+        let station = Keypair::generate().public_key();
+        let index = SearchIndex::in_memory();
+        let provider = Keypair::generate();
+        for (category, title, description) in [
+            ("food", "Bread one", "Fresh bread daily"),
+            ("food", "Bread two", "Fresh bread daily"),
+            ("food", "Bread three", "Fresh bread daily"),
+            (
+                "tools",
+                "Kitchen knife",
+                "A long blade for the table, good for slicing a loaf of bread neatly",
+            ),
+        ] {
+            let l = listing(&provider, Surface::Goods, category, title, description, 100);
+            publish(&index, &db, &mut log, &station, &provider, &l);
+        }
+        (db, index)
+    }
+
+    fn text_query(text: &str) -> SearchQuery {
+        SearchQuery {
+            text: Some(text.into()),
+            ..SearchQuery::default()
+        }
+    }
+
+    #[test]
+    fn a_filtered_text_search_returns_every_listing_matching_both() {
+        let (db, index) = bread_market();
+        let unfiltered = index.search(&db, &text_query("bread"), NOW).unwrap();
+        assert_eq!(titles(&unfiltered).last().unwrap(), "Kitchen knife");
+        let query = SearchQuery {
+            category: Some("tools".into()),
+            ..text_query("bread")
+        };
+        let hits = index.search(&db, &query, NOW).unwrap();
+        assert_eq!(titles(&hits), vec!["Kitchen knife"]);
+    }
+
+    #[test]
+    fn punctuation_in_search_text_is_ordinary() {
+        let (db, index) = bread_market();
+        for text in [
+            "knife'",
+            "' knife *",
+            "(knife",
+            "\"knife",
+            "knife*",
+            "-knife",
+            "knife:",
+            "NOT knife",
+        ] {
+            let hits = index
+                .search(&db, &text_query(text), NOW)
+                .unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            assert_eq!(titles(&hits), vec!["Kitchen knife"], "{text:?}");
+        }
+        for text in ["*", "()", "\"\"", "- !", "category:tools"] {
+            let hits = index.search(&db, &text_query(text), NOW).unwrap();
+            assert!(hits.is_empty(), "{text:?} should match nothing");
+        }
+    }
+
+    #[test]
+    fn several_words_match_any_and_a_split_word_matches_side_by_side() {
+        let (db, index) = bread_market();
+        let found = |text: &str| {
+            let mut found = titles(&index.search(&db, &text_query(text), NOW).unwrap());
+            found.sort();
+            found
+        };
+        assert_eq!(found("knife daily").len(), 4);
+        assert_eq!(found("fresh-bread"), found("daily"));
+        assert!(found("bread-fresh").is_empty());
+        let ranked = |text: &str| index.search(&db, &text_query(text), NOW).unwrap();
+        assert_eq!(ranked("bread knife bread"), ranked("bread knife"));
+    }
+
+    #[test]
+    fn search_text_is_accepted_up_to_the_limits_and_refused_past_them() {
+        let (db, index) = bread_market();
+        let search = |text: String| index.search(&db, &text_query(&text), NOW);
+        let refused = |text: String| matches!(search(text), Err(Error::SearchTextTooLong));
+
+        assert!(search("a".repeat(MAX_SEARCH_TEXT_BYTES)).is_ok());
+        assert!(refused("a".repeat(MAX_SEARCH_TEXT_BYTES + 1)));
+        assert!(search("a ".repeat(MAX_SEARCH_TERMS)).is_ok());
+        assert!(refused("a ".repeat(MAX_SEARCH_TERMS + 1)));
+        assert!(refused("a-".repeat(MAX_SEARCH_TERMS + 1)));
+        let padding = " ".repeat(MAX_SEARCH_TEXT_BYTES);
+        assert!(search(format!("{padding}bread{padding}")).is_ok());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn any_short_search_text_is_answered(
+            text in "(?s)([ a-z()\\[\\]{}\"'`*:^~+!<>=/.,;|\\\\-]{0,60}|.{0,60})"
+        ) {
+            let (db, index) = bread_market();
+            proptest::prop_assert!(index.search(&db, &text_query(&text), NOW).is_ok());
         }
     }
 

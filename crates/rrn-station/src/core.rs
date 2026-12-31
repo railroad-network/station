@@ -7229,8 +7229,8 @@ impl Core {
             offset: params.offset.unwrap_or(default.offset),
         };
         let now = self.clock.now();
-        let listings =
-            marketplace_view::search(&self.listings, &self.db, query, now).map_err(search_err)?;
+        let listings = marketplace_view::search(&self.listings, &self.db, query, now)
+            .map_err(marketplace_err)?;
         ok(&serde_json::json!({ "listings": listings }))
     }
 
@@ -8355,8 +8355,8 @@ fn recurring_terms_from(
 fn marketplace_err(e: rrn_marketplace::Error) -> Refusal {
     use rrn_marketplace::Error::*;
     match e {
-        Storage(_) | Tantivy(_) | Index(_) | BadQuery { .. } => internal(e),
-        Listing(_) | Lifecycle(_) | Need(_) | Inquiry(_) | Contract(_) => {
+        Storage(_) | Tantivy(_) | Index(_) => internal(e),
+        Listing(_) | Lifecycle(_) | Need(_) | Inquiry(_) | Contract(_) | SearchTextTooLong => {
             invalid_params(e.to_string())
         }
     }
@@ -8364,15 +8364,6 @@ fn marketplace_err(e: rrn_marketplace::Error) -> Refusal {
 
 fn marketplace_write_err(e: rrn_marketplace::Error) -> Refusal {
     marketplace_err(e).answered_as_invalid_params()
-}
-
-fn search_err(e: rrn_marketplace::Error) -> Refusal {
-    match e {
-        rrn_marketplace::Error::BadQuery { .. } => {
-            internal(e).recorded_as("the search index would not parse a member's query")
-        }
-        e => internal(e),
-    }
 }
 
 fn governance_write_err(e: impl std::error::Error + 'static) -> Refusal {
@@ -17672,22 +17663,21 @@ mod tests {
             serde_json::json!({ "signed_listing": record_hex(listing, &member) }),
         );
         core.route_channel_method(&publish).unwrap();
-        let env = envelope(
-            &member,
-            "marketplace_search",
-            serde_json::json!({ "text": "insulin:ration" }),
-        );
 
-        let (reply, logged) = dispatch(&mut core, &env);
+        for (text, refused) in [
+            ("insulin:ration".to_string(), None),
+            ("insulin ".repeat(1_000), Some(rpc::INVALID_PARAMS)),
+        ] {
+            let params = serde_json::json!({ "text": text });
+            let env = envelope(&member, "marketplace_search", params);
 
-        let error = reply.error.unwrap();
-        assert_eq!(error.code, rpc::INTERNAL_ERROR);
-        let quoted = "index: bad query \"insulin:ration\": ";
-        assert!(error.message.starts_with(quoted), "{}", error.message);
-        assert_eq!(logged.len(), 1, "{logged:?}");
-        assert!(logged[0].contains("marketplace_search"), "{logged:?}");
-        assert!(!logged[0].contains("insulin"), "{logged:?}");
-        assert!(!logged[0].contains("ration"), "{logged:?}");
+            let (reply, logged) = dispatch(&mut core, &env);
+
+            let error = reply.error;
+            assert_eq!(error.as_ref().map(|e| e.code), refused);
+            assert!(!error.is_some_and(|e| e.message.contains("insulin")));
+            assert!(logged.is_empty(), "{logged:?}");
+        }
     }
 
     #[test]

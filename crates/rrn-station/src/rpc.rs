@@ -566,7 +566,10 @@ pub struct NextNonceParams {
 /// socket: browse is one query with one meaning, whoever asks it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SearchParams {
-    /// Free-text query over title and description.
+    /// Words to look for in title, description, and category. Punctuation is
+    /// not query syntax. Too long a text is refused as invalid params (see
+    /// [`rrn_marketplace::search::MAX_SEARCH_TEXT_BYTES`] and
+    /// [`rrn_marketplace::search::MAX_SEARCH_TERMS`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// `goods`, `services`, or `commons`. An unknown tag is an error, not an
