@@ -164,6 +164,15 @@ pub fn decode_signed(bytes: &[u8]) -> Result<SignedBinding> {
     })
 }
 
+/// Whether `destination` is a Reticulum destination hash: 16 bytes as 32
+/// lowercase hex characters.
+pub fn is_destination_hash(destination: &str) -> bool {
+    destination.len() == 32
+        && destination
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Validates a signed binding: the signature verifies, and the signer is the
 /// bound [`address`](TransportBinding::address) itself — a binding may only be
 /// issued by the identity it names (self-attested reachability).

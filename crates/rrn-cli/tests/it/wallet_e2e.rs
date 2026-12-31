@@ -567,9 +567,7 @@ async fn vouch_is_online_only() {
     h.shutdown().await;
 }
 
-/// Queues `record` at `position` as an older wallet would have, past every
-/// check the current one makes before signing.
-fn queue_behind_the_wallet(home: &Path, position: u64, record: &SignedProposal) {
+fn queue_as_an_older_wallet(home: &Path, position: u64, record: &SignedProposal) {
     let kp = member_key(home);
     let author = Address::from_public_key(kp.public_key());
     let db = Database::open(&home.join("wallet.db")).unwrap();
@@ -635,10 +633,8 @@ async fn a_record_over_its_limit_is_named_and_never_signed() {
     assert!(stderr.contains("1025 bytes"), "got: {stderr}");
     assert_eq!(pending_rows(&home, &member), 0, "nothing was queued");
 
-    // The next record takes the position and nonce the refused ones never used.
     wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
 
-    // One an older wallet queued is named when the station refuses it.
     let oversize = TransactionProposal::new(
         member.parse().unwrap(),
         h.station_addr.parse().unwrap(),
@@ -649,7 +645,7 @@ async fn a_record_over_its_limit_is_named_and_never_signed() {
         now_secs() + 86_400,
     );
     let record_hash = hex(&oversize.id.to_bytes());
-    queue_behind_the_wallet(
+    queue_as_an_older_wallet(
         &home,
         1,
         &SignedProposal::sign(oversize, &member_key(&home)),

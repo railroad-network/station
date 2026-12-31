@@ -215,6 +215,10 @@ compile until it does.
 | `already-activated` | final | a co-signature targets an emergency declaration that has already taken force (ADR-0027 D3) |
 | `rejected` | transient | a state-machine or plausibility fault with no more specific slug (machine-stable catch-all; it also carries future-dated testimony, which can become admissible) |
 
+A record whose `record_bytes` are over 128 KiB is refused `rejected` before the
+station records its chain position. It can never be admitted, and later entries
+of the same chain are admitted as usual.
+
 A reader that does not recognise a slug treats the outcome as an unknown refusal
 (the decoder rejects an unknown slug rather than guessing).
 
@@ -401,7 +405,8 @@ bindings back into a routing directory landed later**, alongside the
 station-originated outbound path (the transport work wired the inbound receive → ingest →
 receipt path; the outbound work closes the loop with originate → ingest → receipt →
 delivered). A binding is admitted through the same DTN front door as any record
-(self-signed, else a per-record `Rejected` refusal); the directory is derived by
+(self-signed, with a `destination` of exactly 32 lowercase hex characters, else a
+per-record `Rejected` refusal); the directory is derived by
 log replay, keeping per address the binding with the highest `issued_at` (log
 order breaking ties). A station publishes its own binding with `rrn dtn bind
 --destination <hex>` and pushes to a peer by `rrn1…` address (resolved through the

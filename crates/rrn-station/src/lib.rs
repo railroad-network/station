@@ -47,6 +47,7 @@ pub mod governance_view;
 pub mod history;
 pub mod inquiry_view;
 pub mod ledger_view;
+pub mod limits;
 pub mod marketplace_view;
 pub mod mdns;
 pub mod mobile_server;

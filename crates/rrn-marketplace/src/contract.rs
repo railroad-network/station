@@ -924,6 +924,29 @@ pub fn touched_contract(payload_bytes: &[u8]) -> Option<ContractId> {
     None
 }
 
+/// The most performance metrics a contract may be admitted with.
+pub const MAX_PERFORMANCE_METRICS: usize = 16;
+
+/// The longest metric key a contract may be admitted with, in bytes.
+pub const MAX_METRIC_KEY_BYTES: usize = 64;
+
+/// The longest metric value a contract may be admitted with, in bytes.
+pub const MAX_METRIC_VALUE_BYTES: usize = 256;
+
+fn check_admission_metrics_size(
+    metrics: &BTreeMap<String, String>,
+) -> std::result::Result<(), ContractError> {
+    let fits = metrics.len() <= MAX_PERFORMANCE_METRICS
+        && metrics.iter().all(|(key, value)| {
+            key.len() <= MAX_METRIC_KEY_BYTES && value.len() <= MAX_METRIC_VALUE_BYTES
+        });
+    if fits {
+        Ok(())
+    } else {
+        Err(ContractError::MetricsTooLarge)
+    }
+}
+
 /// Signs a buyer up to a recurring service: appends the buyer's signed
 /// [`ServiceContract`] after checking it is born from a matching agreed inquiry.
 ///
@@ -943,6 +966,7 @@ pub fn append_service_contract(
     let contract = &signed.payload;
     let signer = Address::from_public_key(signed.signer);
     check_contract(log, contract, &signer, station, admits)?;
+    check_admission_metrics_size(&contract.terms.performance_metrics)?;
     if inquiry_already_contracted(log, &contract.inquiry_id, station, admits)? {
         return Err(ContractError::AlreadyContracted {
             inquiry_id: contract.inquiry_id,
@@ -1024,6 +1048,12 @@ pub enum ContractError {
         /// Who was entitled to.
         buyer: Address,
     },
+    /// The performance metrics are over their admission limits.
+    #[error(
+        "performance metrics are limited to {MAX_PERFORMANCE_METRICS} entries, with keys up to \
+         {MAX_METRIC_KEY_BYTES} bytes and values up to {MAX_METRIC_VALUE_BYTES}"
+    )]
+    MetricsTooLarge,
     /// A contract that runs for zero periods.
     #[error("a contract must run for at least one period")]
     ZeroDuration,
@@ -1614,7 +1644,6 @@ mod tests {
 
         append(&mut log, with_metrics(16, 64, 256)).unwrap();
 
-        // An oversize contract already on the log is still a standing order.
         let other = Keypair::generate();
         let inquiry_id = agree_inquiry(&mut log, &other, &provider, &station, &listing);
         let mut t = terms(PRICE);

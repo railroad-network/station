@@ -103,6 +103,16 @@ pub const MAX_TITLE_BYTES: usize = 200;
 /// Longest a proposal body may be, in bytes. Generous, since the body is markdown.
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
 
+/// Longest an administrative rule's scope may be admitted at, in bytes.
+pub const MAX_SCOPE_BYTES: usize = 200;
+
+/// Most founding principles, and most rights, a replacement Charter may be
+/// admitted with.
+pub const MAX_CHARTER_CLAUSES: usize = 32;
+
+/// Longest one founding principle or right may be admitted at, in bytes.
+pub const MAX_CHARTER_CLAUSE_BYTES: usize = 1024;
+
 /// The content address of a proposal: the Blake3 hash of its canonical bytes.
 #[derive(Clone, Copy, PartialEq, Eq, std::hash::Hash, Debug)]
 pub struct ProposalId(pub Hash);
@@ -267,6 +277,27 @@ impl Proposal {
     /// which exclude `proposal_id` itself.
     pub(crate) fn compute_id(&self) -> ProposalId {
         ProposalId(Hash::of(&to_canonical_bytes(self.clone())))
+    }
+
+    fn check_admission_size(&self) -> Result<(), ProposalError> {
+        match &self.kind {
+            ProposalKind::AdministrativeRule { scope } if scope.len() > MAX_SCOPE_BYTES => {
+                Err(ProposalError::ScopeTooLong { len: scope.len() })
+            }
+            ProposalKind::CharterAmendment { new_charter } => {
+                let lists = [&new_charter.founding_principles, &new_charter.rights_floor];
+                let fits = lists.iter().all(|list| {
+                    list.len() <= MAX_CHARTER_CLAUSES
+                        && list.iter().all(|c| c.len() <= MAX_CHARTER_CLAUSE_BYTES)
+                });
+                if fits {
+                    Ok(())
+                } else {
+                    Err(ProposalError::CharterTooLarge)
+                }
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Checks the proposal's own rules — the ones that must hold no matter who
@@ -544,6 +575,7 @@ pub fn append_proposal(
         });
     }
     proposal.validate()?;
+    proposal.check_admission_size()?;
     if let ProposalKind::CharterAmendment { new_charter } = &proposal.kind {
         check_amendment_chains(new_charter, charter)?;
     }
@@ -759,6 +791,18 @@ pub enum ProposalError {
         /// The limit.
         max: usize,
     },
+    /// An administrative rule's scope was longer than [`MAX_SCOPE_BYTES`].
+    #[error("rule scope is {len} bytes, over the {MAX_SCOPE_BYTES}-byte limit")]
+    ScopeTooLong {
+        /// The scope's length in bytes.
+        len: usize,
+    },
+    /// A replacement Charter's principles or rights are over their limits.
+    #[error(
+        "a replacement charter is limited to {MAX_CHARTER_CLAUSES} principles and \
+         {MAX_CHARTER_CLAUSES} rights, each up to {MAX_CHARTER_CLAUSE_BYTES} bytes"
+    )]
+    CharterTooLarge,
     /// The body was empty (or whitespace only).
     #[error("proposal body is empty")]
     EmptyBody,

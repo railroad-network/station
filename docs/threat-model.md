@@ -4321,6 +4321,25 @@ availability of the single-threaded core.
   fresh bundle (below), no worse. `issued_receipts` rows are never pruned
   (retention of that cache is a separate follow-up).
 
+#### Denial of service — oversize records on the permanent log
+
+- *Threat:* a member writes a record with megabytes in one field, which every
+  station then stores and replays for good (RRN-A-037).
+- *Mitigation:* both member doors, the sealed channel's record framing and bundle
+  ingest, refuse a record over `MAX_MEMBER_RECORD_BYTES` (128 KiB). Bundle ingest
+  refuses it before the author's chain records the position, so the envelope is
+  not kept, and later entries of the chain still land. Below the ceiling, the
+  write paths bound the free fields: a vouch's statement and community, a
+  contract's metrics, an administrative rule's scope, a replacement charter's
+  principles and rights, an emergency declaration's reason and scope. A transport
+  binding's destination must be 32 lowercase hex characters. The station logs the
+  address of the paired member who carried each bundle.
+- *Residual:* these are admission rules; replay never applies them, so a record
+  already on a log stays at full size. They bound each record, **not how many a
+  member writes**. An entry refused for size is not recorded, so it is also not
+  evidence of an outbox fork. Bundles that arrive by radio or SMS carry no
+  authenticated courier to log.
+
 #### Denial of service — bundle spam on a single-threaded core
 
 - *Threat:* an attacker floods the station with large or numerous bundles. The
@@ -4793,8 +4812,9 @@ correctness of identity→destination routing.
   24 h, across 53 attempts. A sender that announces, as this adapter does every
   30 s, should let the station learn its path from the announce without the
   request (inferred, not measured). A follow-up tracks this. An honest payload whose
-  partial hit the request cap resumes only on its sender's next full re-send. A frame to a malformed destination (a
-  binding's destination is not yet format-checked) is dropped by the adapter
+  partial hit the request cap resumes only on its sender's next full re-send. A frame to a malformed destination (an
+  operator's raw `dtn push` peer, or a binding admitted before destinations were
+  format-checked) is dropped by the adapter
   without a notice, so its airtime is not refunded. Control-lane fairness is per
   destination, so a sender with many identities gets one turn per identity. When
   such a flood fills a class, the destination with the most queued frames loses

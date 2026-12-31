@@ -49,14 +49,15 @@ use rrn_governance::proposal::ProposalId;
 use rrn_governance::vote::{Vote, VoteChoice};
 use rrn_identity::address::Address;
 use rrn_identity::recovery::ceremony::RecoverySession;
-use rrn_identity::vouch::create_vouch;
+use rrn_identity::vouch::{create_vouch, MAX_VOUCH_STATEMENT_BYTES};
 use rrn_identity::wallet::WalletContents;
-use rrn_ledger::dispute::DisputeRecord;
+use rrn_ledger::dispute::{DisputeRecord, MAX_DISPUTE_REASON_BYTES};
 use rrn_ledger::escrow::{
     self, CertId, CertificateRequest, CertificateReturn, EquivocationId, SignedCertificateRequest,
 };
 use rrn_ledger::transaction::{
-    SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionId, TransactionProposal,
+    SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionId,
+    TransactionProposal, MAX_MEMO_BYTES,
 };
 use rrn_protocol::bundle::{Bundle, EntryEnvelope, MAX_BUNDLE_ENTRIES};
 use rrn_protocol::outbox::OutboxEntry;
@@ -67,6 +68,7 @@ use rrn_protocol::receipt::{self, Disposition};
 use rrn_station::channel_client::{ChannelClient, ChannelClientError};
 use rrn_station::dispute_view::{EquivocationCaseView, EquivocationResolutionView};
 use rrn_station::history::fmt_commons;
+use rrn_station::limits::MAX_MEMBER_RECORD_BYTES;
 use rrn_station::rpc::{EquivocationDecision, EquivocationReseatResult, EquivocationRuleResult};
 use rrn_station::station::{CONFIG_FILE, DB_FILE, SOCKET_FILE, WALLET_FILE};
 use rrn_storage::db::Database;
@@ -1306,6 +1308,9 @@ impl Wallet {
             .payload
             .record_kind()
             .ok_or_else(|| anyhow!("signed record has no kind discriminator"))?;
+        if let Some(why) = size_refusal(&signed_entry.payload.record_bytes) {
+            bail!("{why}; nothing was queued");
+        }
         let envelope = to_canonical_bytes(EntryEnvelope::from_signed(&signed_entry));
         let entry_hash = signed_entry.payload.entry_hash().to_bytes();
         let next = ChainHead {
@@ -2219,6 +2224,12 @@ impl Wallet {
             .map_err(|_| anyhow!("invalid address {address:?}"))?;
         let stake_centi = u64::try_from(crate::parse_amount(stake)?)
             .map_err(|_| anyhow!("stake must be non-negative"))?;
+        if statement.len() > MAX_VOUCH_STATEMENT_BYTES {
+            bail!(
+                "vouch statement is {} bytes; the limit is {MAX_VOUCH_STATEMENT_BYTES}",
+                statement.len()
+            );
+        }
         let keypair = self.unlock()?;
         let signed = create_vouch(&keypair, &subject, VOUCH_COMMUNITY, statement, stake_centi);
         let frame = channel_frame(&signed);
@@ -2864,6 +2875,16 @@ impl Wallet {
             .filter(|r| r.acked_outcome == Some(AckOutcome::Abandoned))
             .map(|r| r.record_hash)
             .collect();
+        let oversize_pending: std::collections::HashMap<[u8; 32], String> = rows
+            .iter()
+            .filter(|r| r.acked_outcome.is_none())
+            .filter_map(|r| {
+                let env: EntryEnvelope =
+                    rrn_crypto::serialize::from_canonical_bytes(&r.envelope).ok()?;
+                let record = env.to_signed().ok()?.payload.record_bytes;
+                Some((r.record_hash, size_refusal(&record)?))
+            })
+            .collect();
         let kind_of: std::collections::HashMap<[u8; 32], String> = rows
             .into_iter()
             .map(|r| (r.record_hash, r.record_kind))
@@ -2884,6 +2905,20 @@ impl Wallet {
                 nonce_gap = true;
             }
             let record_hash = outcome.record_hash.to_bytes();
+            let is_proposal = kind_of.get(&record_hash).map(String::as_str)
+                == Some(rrn_ledger::transaction::PROPOSAL_KIND);
+            let oversize = oversize_pending
+                .get(&record_hash)
+                .filter(|_| matches!(outcome.disposition, Disposition::Refused { .. }));
+            if let Some(why) = oversize {
+                let short = short_hex(&record_hash);
+                let next = if is_proposal {
+                    String::new()
+                } else {
+                    format!(" Run `rrn wallet abandon {short}`.")
+                };
+                eprintln!("{short}: {why}, so the station will never admit it.{next}");
+            }
             // A refusal that can change (the confirmation's proposal has not
             // landed yet, the debt floor, standing…) leaves a nonce-free record
             // pending, so the next submit carries the same bytes again and the
@@ -2891,8 +2926,6 @@ impl Wallet {
             // idempotency). A proposal is always acked: its nonce and the
             // cursor reset that follows a refusal depend on it.
             if let Disposition::Refused { reason } = &outcome.disposition {
-                let is_proposal = kind_of.get(&record_hash).map(String::as_str)
-                    == Some(rrn_ledger::transaction::PROPOSAL_KIND);
                 if !reason.is_final() && kind_of.contains_key(&record_hash) && !is_proposal {
                     // Remember why it is still pending (`show`, `status`). A row
                     // the member already abandoned is left alone, silently.
@@ -2901,7 +2934,8 @@ impl Wallet {
                         &record_hash,
                         reason.as_slug(),
                         now(),
-                    )? {
+                    )? && oversize.is_none()
+                    {
                         let short = short_hex(&record_hash);
                         eprintln!(
                             "{short}: refused for now ({}); it stays pending and is retried on \
@@ -3411,6 +3445,30 @@ fn channel_frame<T: Clone + Into<CBOR>>(signed: &SignedPayload<T>) -> Vec<u8> {
         &signed.signer,
         &signed.signature,
     )
+}
+
+fn size_refusal(record: &[u8]) -> Option<String> {
+    use rrn_crypto::serialize::from_canonical_bytes;
+    let memo = from_canonical_bytes::<TransactionProposal>(record)
+        .ok()
+        .filter(|p| !p.memo_within_bounds())
+        .and_then(|p| p.memo)
+        .map(|memo| ("memo", memo.len(), MAX_MEMO_BYTES));
+    let reason = || {
+        from_canonical_bytes::<DisputeRecord>(record)
+            .ok()
+            .filter(|d| !d.reason_within_bound())
+            .map(|d| ("reason", d.reason.len(), MAX_DISPUTE_REASON_BYTES))
+    };
+    let whole = || {
+        (record.len() > MAX_MEMBER_RECORD_BYTES).then_some((
+            "record",
+            record.len(),
+            MAX_MEMBER_RECORD_BYTES,
+        ))
+    };
+    let (what, len, max) = memo.or_else(reason).or_else(whole)?;
+    Some(format!("the {what} is {len} bytes; the limit is {max}"))
 }
 
 /// Encodes a signed record as the repo's portable `{signer, sig, body}` envelope.
