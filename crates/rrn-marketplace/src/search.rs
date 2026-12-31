@@ -1287,6 +1287,93 @@ mod tests {
         }
     }
 
+    /// One station's worth of listings: three in `food` that say "bread" often,
+    /// one in `tools` that says it once in a long description.
+    fn bread_market() -> (Database, SearchIndex) {
+        let db = open_db();
+        let mut log = AppendLog::new(&db);
+        let station = Keypair::generate().public_key();
+        let index = SearchIndex::in_memory();
+        let provider = Keypair::generate();
+        for (category, title, description) in [
+            ("food", "Bread one", "Fresh bread daily"),
+            ("food", "Bread two", "Fresh bread daily"),
+            ("food", "Bread three", "Fresh bread daily"),
+            (
+                "tools",
+                "Kitchen knife",
+                "A long blade for the table, good for slicing a loaf of bread neatly",
+            ),
+        ] {
+            let l = listing(&provider, Surface::Goods, category, title, description, 100);
+            publish(&index, &db, &mut log, &station, &provider, &l);
+        }
+        (db, index)
+    }
+
+    fn text_query(text: &str) -> SearchQuery {
+        SearchQuery {
+            text: Some(text.into()),
+            ..SearchQuery::default()
+        }
+    }
+
+    #[test]
+    fn a_filtered_text_search_returns_every_listing_matching_both() {
+        let (db, index) = bread_market();
+        let query = SearchQuery {
+            category: Some("tools".into()),
+            ..text_query("bread")
+        };
+        let hits = index.search(&db, &query, NOW).unwrap();
+        assert_eq!(titles(&hits), vec!["Kitchen knife"]);
+    }
+
+    #[test]
+    fn punctuation_in_search_text_is_ordinary() {
+        let (db, index) = bread_market();
+        for text in [
+            "knife'",
+            "' knife *",
+            "(knife",
+            "\"knife",
+            "knife*",
+            "-knife",
+            "nothing:knife",
+            "NOT knife",
+        ] {
+            let hits = index
+                .search(&db, &text_query(text), NOW)
+                .unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            assert_eq!(titles(&hits), vec!["Kitchen knife"], "{text:?}");
+        }
+        for text in ["*", "()", "\"\"", "- !"] {
+            let hits = index.search(&db, &text_query(text), NOW).unwrap();
+            assert!(hits.is_empty(), "{text:?} has no words to match");
+        }
+    }
+
+    #[test]
+    fn search_text_far_longer_than_a_search_is_refused() {
+        let (db, index) = bread_market();
+        let error = index
+            .search(&db, &text_query(&"bread ".repeat(1_000)), NOW)
+            .unwrap_err();
+        assert!(error.to_string().contains("too long"), "{error}");
+    }
+
+    proptest::proptest! {
+        /// Text short enough to be inside the limits, made of anything, is
+        /// always answered.
+        #[test]
+        fn any_short_search_text_is_answered(
+            text in "(?s)([ a-z()\\[\\]{}\"'`*:^~+!<>=/.,;|\\\\-]{0,60}|.{0,60})"
+        ) {
+            let (db, index) = bread_market();
+            proptest::prop_assert!(index.search(&db, &text_query(&text), NOW).is_ok());
+        }
+    }
+
     #[test]
     fn the_stored_row_records_standing_at_creation_not_now() {
         let db = open_db();
