@@ -4667,10 +4667,11 @@ now runs a second, unaudited runtime and process.
   itself prints and flushes before the adapter's first line runs would still
   reach the frame stream; the station then restarts the adapter and reports it.
   A restart starts from an empty send queue, as after an adapter crash. Pushes
-  this station originated are sent again from the push table. Half-received
-  payloads and queued receipts, acks and requests are dropped without being
-  reported; a peer still owed a receipt gets one when it sends its bundle again,
-  which for a station's push is its next re-scan.
+  this station originated are sent again from the push table. Frames received
+  but not yet processed, half-received payloads and queued receipts, acks and
+  requests are dropped without being reported; a peer still owed a receipt gets
+  one when it sends its bundle again, which for a station's push is its next
+  re-scan.
 
 #### Information disclosure — initiator anonymity and truncated-hash addressing
 
