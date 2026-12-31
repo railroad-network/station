@@ -35,14 +35,6 @@ The crypto-only targets keep `rrn-crypto` as their only `rrn-*` dependency; the
 rest pull in `rrn-storage` / `rrn-identity` / `rrn-ledger` because that is the
 surface they exercise.
 
-> **`wallet_decrypt` caveat — a known, documented residual risk, not a parser
-> bug.** `EncryptedWallet` carries its argon2id parameters in the file, and
-> Phase 0 does not clamp them on decode (see `docs/threat-model.md`, the
-> `rrn-identity` Denial-of-service entry). A coverage-guided run that learns to
-> emit a structurally-valid wallet with a very large `m_cost` can trigger a big
-> allocation rather than a panic. If `wallet_decrypt` reports an OOM, triage it
-> against that residual risk before filing it as a new defect.
-
 ## Prerequisites
 
 ```sh
@@ -102,9 +94,6 @@ not in this fuzz crate. The full triage loop:
    returns an error instead of panicking.
 3. Fix the handling in that crate, re-run the target, and keep the minimized
    input in the target's corpus as a seed so coverage does not regress.
-
-(See the `wallet_decrypt` caveat under "Targets": an OOM there is most likely
-the documented unclamped-`m_cost` residual risk, not a new bug.)
 
 ## Scope
 

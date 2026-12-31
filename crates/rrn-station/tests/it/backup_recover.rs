@@ -51,6 +51,19 @@ async fn backup_then_recover_round_trips() {
         .collect();
 
     let pkg_path = dir.path().join("backup.rrnrecovery");
+    client
+        .call(
+            "backup_export",
+            serde_json::json!({
+                "holders": [&holder_addrs[0], holder_addrs[0].to_uppercase(), &holder_addrs[1]],
+                "threshold": 2,
+                "output": pkg_path.to_string_lossy(),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(!pkg_path.exists(), "one holder twice writes no package");
+
     let v = client
         .call(
             "backup_export",

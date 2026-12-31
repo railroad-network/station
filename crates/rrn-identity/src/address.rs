@@ -48,6 +48,9 @@ pub enum AddressParseError {
         /// The HRP actually found in the input.
         actual: String,
     },
+    /// The unused bits after the payload are not zero.
+    #[error("address is not in its canonical spelling")]
+    NonCanonicalPadding,
     /// The payload was the wrong size to be a 32-byte public key.
     #[error("address payload is {0} bytes, expected 32")]
     WrongLength(usize),
@@ -100,6 +103,13 @@ impl FromStr for Address {
                 actual: hrp.as_str().to_string(),
             });
         }
+
+        // 32 bytes leave four unused bits in the last data character. Any value
+        // there decodes to the same key, so only zero is accepted: one key, one
+        // lowercase and one uppercase spelling.
+        checked
+            .validate_segwit_padding()
+            .map_err(|_| AddressParseError::NonCanonicalPadding)?;
 
         let payload: Vec<u8> = checked.byte_iter().collect();
         let bytes: [u8; 32] = payload
@@ -162,6 +172,7 @@ impl TryFrom<CBOR> for Address {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bech32::{ByteIterExt as _, Fe32, Fe32IterExt as _};
     use proptest::prelude::*;
     use rrn_crypto::keypair::{Keypair, SecretKey};
 
@@ -226,6 +237,31 @@ mod tests {
         let s = bech32::encode::<Bech32m>(hrp, &[1u8, 2, 3, 4]).unwrap();
         let err = s.parse::<Address>().unwrap_err();
         assert!(matches!(err, AddressParseError::WrongLength(4)), "{err:?}");
+    }
+
+    #[test]
+    fn only_zero_padding_parses() {
+        let addr = Address::from_public_key(fixed_pubkey());
+        let hrp = Hrp::parse(HRP).unwrap();
+        let data: Vec<Fe32> = fixed_pubkey()
+            .to_bytes()
+            .iter()
+            .copied()
+            .bytes_to_fes()
+            .collect();
+        for padding in 1..16u8 {
+            let mut data = data.clone();
+            let last = data.last_mut().unwrap();
+            *last = Fe32::try_from(last.to_u8() | padding).unwrap();
+            let spelled: String = data
+                .into_iter()
+                .with_checksum::<Bech32m>(&hrp)
+                .chars()
+                .collect();
+            assert_ne!(spelled, addr.to_string());
+            assert!(spelled.parse::<Address>().is_err(), "padding {padding}");
+        }
+        assert_eq!(addr.to_string().to_uppercase().parse(), Ok(addr));
     }
 
     #[test]

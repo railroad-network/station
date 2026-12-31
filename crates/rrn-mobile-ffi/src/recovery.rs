@@ -77,9 +77,13 @@ impl From<CoreRecoveryError> for RecoveryError {
     fn from(e: CoreRecoveryError) -> Self {
         match e {
             CoreRecoveryError::TooManyHolders { .. } => RecoveryError::TooManyHolders,
-            CoreRecoveryError::Split(_) => RecoveryError::InvalidParameters,
+            CoreRecoveryError::Split(_) | CoreRecoveryError::DuplicateHolder { .. } => {
+                RecoveryError::InvalidParameters
+            }
             CoreRecoveryError::ShardCrypto(_) => RecoveryError::Encryption,
-            CoreRecoveryError::Corrupt(_) => RecoveryError::Corrupt,
+            CoreRecoveryError::Corrupt(_) | CoreRecoveryError::TooManyResponses => {
+                RecoveryError::Corrupt
+            }
             CoreRecoveryError::ShardIndexOutOfRange => RecoveryError::ShardIndexOutOfRange,
             // A holder can hold a shard for the wrong identity; surface that.
             CoreRecoveryError::AddressMismatch => RecoveryError::AddressMismatch,

@@ -948,10 +948,10 @@ fn cmd_recover(
         }
     }
 
-    // Try to rebuild. Below the threshold (or with wrong shares) this reports
+    // Try to rebuild. With fewer good shares than the threshold this reports
     // NeedMoreResponses and writes nothing.
-    let mut contents = match session.reconstruct(now()) {
-        Ok(c) => c,
+    let (mut contents, unused) = match session.reconstruct_with_unused(now()) {
+        Ok(rebuilt) => rebuilt,
         Err(e) => bail!(
             "could not rebuild the key ({e}); gather responses from more holders and try again"
         ),
@@ -960,6 +960,13 @@ fn cmd_recover(
         // Defensive: reconstruct already verifies this, but never write a wallet
         // whose address is not the one we set out to recover.
         bail!("reconstructed a different identity — aborting");
+    }
+    for position in unused {
+        eprintln!(
+            "Response {} was not used: it does not match the responses the key was rebuilt \
+             from. Set up recovery again with your holders.",
+            position + 1
+        );
     }
     contents.metadata.insert(K_ROLE.into(), "member".into());
     contents.metadata.insert(K_SCHEMA.into(), SCHEMA.into());

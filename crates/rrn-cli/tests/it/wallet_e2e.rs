@@ -1397,11 +1397,13 @@ async fn wallet_recover_from_circle() {
 
     let holders: Vec<Keypair> = (0..3).map(|_| Keypair::generate()).collect();
     let holder_pubs: Vec<_> = holders.iter().map(|k| k.public_key()).collect();
+    // An earlier split of the same key, whose piece one holder still has.
+    let old_package = RecoveryPackage::create(&lost, &holder_pubs, 2).unwrap();
+    let old_payload = old_package.shard_payload(1).unwrap();
     let package = RecoveryPackage::create(&lost, &holder_pubs, 2).unwrap();
     let payloads: Vec<Vec<u8>> = (0..3).map(|i| package.shard_payload(i).unwrap()).collect();
 
-    // Two responses (K=2) rebuild the key. The responder seals to the process's
-    // own ephemeral request.
+    // The responder seals to the process's own ephemeral request.
     let holders_for = holders;
     let payloads_for = payloads.clone();
     let home = dir.path().join("recovered");
@@ -1409,24 +1411,25 @@ async fn wallet_recover_from_circle() {
     let lost_for = lost_addr.clone();
     let (ok, stdout, stderr) = tokio::task::spawn_blocking(move || {
         run_recover(&home, PASS, &station, &lost_for, false, |req| {
-            [0usize, 2]
-                .iter()
-                .map(|&i| {
-                    let resp = ceremony::build_response(
-                        &payloads_for[i],
-                        holders_for[i].secret_key(),
-                        req,
-                    )
-                    .unwrap();
-                    rrn_station::recovery::encode_response(&resp)
-                })
-                .collect()
+            [
+                (&old_payload, 1usize),
+                (&payloads_for[0], 0),
+                (&payloads_for[2], 2),
+            ]
+            .iter()
+            .map(|&(payload, i)| {
+                let resp =
+                    ceremony::build_response(payload, holders_for[i].secret_key(), req).unwrap();
+                rrn_station::recovery::encode_response(&resp)
+            })
+            .collect()
         })
     })
     .await
     .unwrap();
 
     assert!(ok, "recover failed: {stderr}");
+    assert!(stderr.contains("Response 1 was not used"), "got: {stderr}");
     let result = last_json_line(&stdout).expect("recover emits a JSON result");
     assert_eq!(result["address"].as_str().unwrap(), lost_addr);
     assert_eq!(result["chain_state"], "unknown");

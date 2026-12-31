@@ -53,6 +53,11 @@ const DEFAULT_M_COST: u32 = 64 * 1024;
 const DEFAULT_T_COST: u32 = 3;
 /// Argon2id parallelism.
 const DEFAULT_P_COST: u32 = 4;
+/// The most a wallet file may ask for. This software writes only the defaults
+/// above, but the costs are read from the file, which may come from anyone.
+const MAX_M_COST: u32 = 256 * 1024;
+const MAX_T_COST: u32 = 10;
+const MAX_P_COST: u32 = 16;
 /// Derived AEAD key length.
 const KEY_LEN: usize = 32;
 
@@ -113,6 +118,9 @@ impl Argon2idParams {
     /// The returned key is secret material; callers zeroize it after use.
     fn derive_key(&self, passphrase: &str) -> Result<[u8; KEY_LEN]> {
         use argon2::{Algorithm, Argon2, Params, Version};
+        if self.m_cost > MAX_M_COST || self.t_cost > MAX_T_COST || self.p_cost > MAX_P_COST {
+            return Err(WalletError::Kdf("cost parameters out of range".into()));
+        }
         let params = Params::new(self.m_cost, self.t_cost, self.p_cost, Some(KEY_LEN))
             .map_err(|e| WalletError::Kdf(e.to_string()))?;
         let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
@@ -448,6 +456,26 @@ mod tests {
         let wallet = EncryptedWallet::encrypt(&contents, PASS).unwrap();
         let err = wallet.decrypt("wrong passphrase").unwrap_err();
         assert!(matches!(err, WalletError::Decrypt), "{err:?}");
+    }
+
+    #[test]
+    fn oversized_kdf_costs_are_refused_before_derivation() {
+        let wallet = EncryptedWallet::encrypt(&sample_contents(), PASS).unwrap();
+        for (m_cost, t_cost, p_cost) in [
+            (MAX_M_COST + 1, 1, 4),
+            (64, MAX_T_COST + 1, 4),
+            (1024, 1, MAX_P_COST + 1),
+        ] {
+            let mut hostile = wallet.clone();
+            hostile.kdf_params.m_cost = m_cost;
+            hostile.kdf_params.t_cost = t_cost;
+            hostile.kdf_params.p_cost = p_cost;
+            let err = hostile.decrypt(PASS).unwrap_err();
+            assert!(
+                matches!(err, WalletError::Kdf(_)),
+                "{m_cost}/{t_cost}/{p_cost}: {err:?}"
+            );
+        }
     }
 
     #[test]

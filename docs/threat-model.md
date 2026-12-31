@@ -628,13 +628,14 @@ authenticity of vouches (a forged vouch is a fake social relationship).
 - *Mitigation:* all parsers return `Result` and never panic on malformed input
   (corrupt wallet → `WalletError::Corrupt`/`Decrypt`; bad address → an
   `AddressParseError` variant). Canonical CBOR decode is bounded by input length.
-  argon2id memory cost is bounded by the stored parameters; the version is
-  checked before key derivation, so an unsupported-version file is rejected
-  cheaply rather than triggering an expensive KDF.
-- *Residual risk:* the stored KDF parameters are attacker-influenceable in a
-  hostile wallet file — a forged file could specify a very large `m_cost` to
-  force a big allocation on `decrypt`. Phase 0 accepts this (you only decrypt
-  your own wallet); a future hardening is to clamp accepted parameter ranges.
+  The argon2id costs come from the file, which may be anyone's, so `decrypt`
+  refuses more than 256 MiB, 10 passes or 16 lanes before taking any memory;
+  this software writes 64 MiB, 3 and 4. The version is checked before key
+  derivation too.
+- *Residual risk:* a hostile file at those limits still costs a few seconds and
+  256 MiB.
+- *Addresses:* a key has one lowercase and one uppercase spelling (ADR-0003's
+  2026-12-31 Clarification), so a second spelling cannot pass as someone else.
 
 #### Elevation of privilege
 
@@ -698,7 +699,9 @@ or leaks the key).
 - *Residual risk:* the property holds only if the coefficients are truly random;
   a weak RNG breaks it (the caller is trusted to pass a real `CryptoRng`).
   Holder *collusion* up to `K` is by design out of scope — that is the recovery
-  trust model, not an attack.
+  trust model, not an attack. One person cannot be given two shards of a split
+  (compared by key), which would have let them count twice toward `K`. Circles
+  made before that rule are not rewritten; arm again to fix one.
 
 #### Information disclosure / Tampering — shards in distribution and at rest
 
@@ -807,38 +810,42 @@ requester's device before it is re-sealed under a new passphrase.
   it; a response from another ceremony cannot be opened and is rejected
   (`RecoveryError::Corrupt`, tested). The ephemeral secret lives only in memory
   for the life of one ceremony and is zeroized on drop, so a captured set of
-  responses without it reveals nothing. Responses are deduplicated by shard
-  index, so a replayed or double-scanned response cannot masquerade as extra
-  distinct shares.
+  responses without it reveals nothing. An exact repeat of a share is held once,
+  so a replayed or double-scanned response cannot masquerade as extra distinct
+  shares.
 
 #### Correctness — a below-threshold reconstruction
 
 - *Threat:* the recovering device does not know `K` (the recovery configuration
   died with the lost device), so it might accept an under-threshold set and hand
   back a *wrong* key, which the owner would then try to use as their identity.
-- *Mitigation:* `RecoverySession::reconstruct` interpolates over the shares on
-  hand and re-derives the address; fewer than `K` (or mixed) shares reconstruct a
-  *different* key whose address does not match the target, which is reported as
+- *Mitigation:* `RecoverySession::reconstruct` interpolates over subsets of the
+  shares on hand and re-derives the address; fewer than `K` good shares
+  reconstruct only *different* keys whose addresses do not match the target, which is reported as
   `NeedMoreResponses` — never returned as success (tested at the crate, FFI, and
   CLI layers). A recovered wallet is treated as *restored*: it refuses to sign
   until one `sync` re-anchors it, so a botched recovery cannot self-equivocate on
   first submission (ADR-0028 §7; a fork at a seen position is equivocation,
-  ADR-0021 §5 / ADR-0020 §2). A share carrying the forbidden index `0` is rejected
-  at `add_response` so it cannot make interpolation singular.
-- *Residual risk (denial of service):* the recovery public key is in the request,
-  so anyone who sees it can seal *garbage* to it and produce a response that opens
+  ADR-0021 §5 / ADR-0020 §2). A share numbered outside `1..=16` is rejected at
+  `add_response`: no split produces it, and index `0` is the secret itself.
+- *Threat (denial of service):* the recovery public key is in the request, so
+  anyone who sees it can seal *garbage* to it and produce a response that opens
   (`add_response` cannot tell forged data from a genuine share — only that it was
-  sealed to this ceremony). Such a share cannot leak the key (the address check
-  fails it closed), but it *poisons* the set: reconstruction then reports "need
-  more" until the poison is removed, and a forged share scanned at a genuine
-  holder's index shadows that holder (first response wins). The same happens
-  innocently when a member re-armed (`RecoveryPackage::refresh`) and mixes shares
-  from the old and new circle — both carry the identity's address and open, but
-  lie on different polynomials. This is a nuisance, not a compromise, and the
-  same trust surface as someone showing a bogus request QR; the remedy is to start
-  a fresh ceremony (a new ephemeral key) and re-gather from one circle. A
-  `clear`/`remove` affordance or leave-one-out reconstruction would soften it and
-  is noted as a possible future improvement.
+  sealed to this ceremony). A holder who kept a piece from before a re-arm, or
+  holds a damaged or forged one, does the same without meaning to.
+- *Mitigation:* a wrong share is left out rather than spoiling the set.
+  Reconstruction tries subsets of the shares held, two shares with one number
+  included, until the address matches (ADR-0016's 2026-12-31 Clarification), so
+  any `K` good shares among them recover the key. The work is bounded: at most 16
+  shares are held, so under 65,536 subsets. The station and `rrn` also set aside
+  a response they cannot open and name those left out.
+- *Residual risk:* someone who gets forged responses accepted until the cap is
+  full keeps later honest ones out; a fresh ceremony (a new ephemeral key) clears
+  them. The list of responses left out is not evidence against a holder: a
+  threshold of pieces from an earlier split rebuilds the same key, so the current
+  ones may be the ones left out, and forgeries built to cancel one another can
+  sit inside the subset that works. A shard payload still carries no proof of who
+  made it.
 
 ### `rrn-ledger`
 
@@ -5506,8 +5513,6 @@ entry citing its ADR or the section that owns it.
 
 ### Cryptographic edges (standing, from Phase 0)
 
-- **Unclamped wallet KDF parameters.** A hostile `.rrnwallet` can specify a
-  very large argon2 `m_cost` (accepted: you only decrypt your own wallet).
 - **GF(256) table-lookup timing in Shamir.** Full cache-timing resistance is not
   claimed; recovery is a rare, local, interactive operation.
 - **No key revocation.** Compromise of any key is non-recoverable by

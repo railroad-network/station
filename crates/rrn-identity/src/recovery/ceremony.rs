@@ -16,8 +16,8 @@
 //!    raw share — which, with `K-1` others, *is* the secret — never travels in
 //!    the clear.
 //! 3. The requester opens each response with the ephemeral secret
-//!    ([`open_response`]) and, once enough are gathered, interpolates the key
-//!    ([`super::flow::reconstruct_wallet_for_address`]).
+//!    ([`open_response`]), gathers the shares ([`Answers`]) and, once enough of
+//!    them are good, interpolates the key.
 //!
 //! The ephemeral keypair is per-ceremony and discarded afterwards; capturing a
 //! set of response payloads without it reveals nothing.
@@ -44,8 +44,8 @@ use crate::sealed::{self, SealedBox};
 use crate::wallet::WalletContents;
 
 use super::encryption::decrypt_shard;
-use super::flow::{parse_shard_payload, reconstruct_wallet_for_address_at, RecoveryError};
-use super::shamir::{RawShard, ShardIndex};
+use super::flow::{find_wallet, parse_shard_payload, RecoveryError};
+use super::shamir::{RawShard, ShardIndex, MAX_SHARES};
 
 /// blake3 domain separator for the ceremony [`fingerprint`], distinct from every
 /// other blake3 use so the code can never collide with another short hash. The
@@ -195,6 +195,63 @@ pub fn open_response(
     Ok(RawShard { index, data })
 }
 
+/// The raw shares gathered in one ceremony, some of which may be wrong: a
+/// holder's piece from an earlier split, or a forgery sealed to the public
+/// recovery key. Each share is wiped when it drops.
+pub struct Answers(Vec<RawShard>);
+
+impl Default for Answers {
+    fn default() -> Self {
+        // Pre-sized to the cap so growth never reallocates and frees an
+        // un-zeroized buffer holding a share (defence in depth).
+        Self(Vec::with_capacity(usize::from(MAX_SHARES)))
+    }
+}
+
+impl Answers {
+    /// Keeps `share` and returns the number now held.
+    ///
+    /// An exact repeat is not counted twice. Two different shares with the same
+    /// number are both kept, so a wrong one cannot shut out the holder it
+    /// imitates. A number outside `1..=MAX_SHARES` is
+    /// [`RecoveryError::Corrupt`] (no split produces it, and `0` is the secret
+    /// itself); a new share past `MAX_SHARES` held is
+    /// [`RecoveryError::TooManyResponses`].
+    pub fn add(&mut self, share: RawShard) -> Result<usize, RecoveryError> {
+        if !(1..=MAX_SHARES).contains(&share.index.0) {
+            return Err(RecoveryError::Corrupt(
+                "response piece number out of range".into(),
+            ));
+        }
+        if !self.0.contains(&share) {
+            if self.0.len() == usize::from(MAX_SHARES) {
+                return Err(RecoveryError::TooManyResponses);
+            }
+            self.0.push(share);
+        }
+        Ok(self.0.len())
+    }
+
+    /// Rebuilds the wallet for `target` from whichever shares fit, and returns
+    /// with it the positions, in the order held, of those left out.
+    ///
+    /// Returns [`RecoveryError::NeedMoreResponses`] when no subset rebuilds
+    /// `target`, so a caller never mistakes an under-threshold reconstruction
+    /// for success. `created_at` is stamped with `now`.
+    pub fn reconstruct(
+        &self,
+        target: &Address,
+        now: i64,
+    ) -> Result<(WalletContents, Vec<usize>), RecoveryError> {
+        match find_wallet(&self.0, target, now) {
+            Err(RecoveryError::AddressMismatch) | Err(RecoveryError::Reconstruct(_)) => {
+                Err(RecoveryError::NeedMoreResponses)
+            }
+            other => other,
+        }
+    }
+}
+
 /// The requester side of the reconstruction ceremony, run on the device
 /// rebuilding an identity: it owns the ephemeral recovery keypair, publishes the
 /// [`RecoveryRequest`], gathers holders' responses, and interpolates the key —
@@ -207,18 +264,18 @@ pub fn open_response(
 ///
 /// The requester does not know the original threshold `K` (the recovery
 /// configuration died with the lost device), so it takes a "try with what you
-/// have" stance: [`reconstruct`](Self::reconstruct) attempts interpolation over
-/// the responses gathered so far and reports [`RecoveryError::NeedMoreResponses`]
-/// — never a wrong key — when they do not rebuild the target address. The
-/// address check is the correctness oracle: too few or wrong shares reconstruct
-/// a *different* key, which is caught, not returned.
+/// have" stance: [`reconstruct`](Self::reconstruct) searches the responses
+/// gathered so far and reports [`RecoveryError::NeedMoreResponses`] — never a
+/// wrong key — when no set of them rebuilds the target address. The address
+/// check is the correctness oracle: too few or wrong shares reconstruct a
+/// *different* key, which is caught, not returned.
 ///
 /// The ephemeral secret and every gathered raw share are sensitive and are
 /// zeroized when the session is dropped.
 pub struct RecoverySession {
     recovery: Keypair,
     target: Address,
-    shards: Vec<RawShard>,
+    answers: Answers,
 }
 
 impl RecoverySession {
@@ -228,9 +285,7 @@ impl RecoverySession {
         Self {
             recovery: Keypair::generate(),
             target,
-            // Pre-size to the split cap so growth never reallocates and frees an
-            // un-zeroized buffer holding a share (defence in depth).
-            shards: Vec::with_capacity(super::shamir::MAX_SHARES as usize),
+            answers: Answers::default(),
         }
     }
 
@@ -255,57 +310,42 @@ impl RecoverySession {
 
     /// Opens a holder's sealed `rrnrecover-resp:` response with the ephemeral
     /// secret and adds the raw share to the set gathered so far, returning the
-    /// number now held.
+    /// number now held, as [`Answers::add`] counts it.
     ///
-    /// Responses are deduplicated by shard index: a holder who answers twice, or
-    /// a duplicate scan, does not inflate the count. A response sealed to a
-    /// *different* ceremony's key cannot be opened and is rejected as
-    /// [`RecoveryError::Corrupt`]; a share carrying the forbidden index `0` (which
-    /// is the secret itself, never a legitimate share) is likewise rejected as
-    /// `Corrupt` so it cannot make later interpolation singular.
+    /// A response sealed to a *different* ceremony's key cannot be opened and is
+    /// rejected as [`RecoveryError::Corrupt`].
     ///
-    /// It cannot, however, distinguish a *genuine* share from garbage sealed to
-    /// the (public) recovery key by someone who saw the request: such a response
-    /// opens fine and is accepted, and — because a wrong share reconstructs a
-    /// *different* key — only makes [`reconstruct`](Self::reconstruct) fail
-    /// closed, never leak a key. If a ceremony is poisoned this way (or mixes
-    /// shares from two different circles after a re-arm), the remedy is to start a
-    /// fresh ceremony (a new [`begin`](Self::begin), hence a new ephemeral key)
-    /// and re-gather. See the threat model.
+    /// It cannot tell a genuine share from garbage sealed to the (public)
+    /// recovery key by someone who saw the request: such a response opens fine
+    /// and is held, and [`reconstruct`](Self::reconstruct) leaves it out. If
+    /// forgeries fill the cap before enough holders answer, the remedy is a
+    /// fresh ceremony (a new [`begin`](Self::begin), hence a new ephemeral key).
+    /// See the threat model.
     pub fn add_response(&mut self, response: &[u8]) -> Result<usize, RecoveryError> {
-        let shard = open_response(response, self.recovery.secret_key())?;
-        if shard.index.0 == 0 {
-            return Err(RecoveryError::Corrupt("response carries index 0".into()));
-        }
-        if !self.shards.iter().any(|s| s.index == shard.index) {
-            self.shards.push(shard);
-        }
-        Ok(self.shards.len())
+        let share = open_response(response, self.recovery.secret_key())?;
+        self.answers.add(share)
     }
 
     /// How many distinct responses have been gathered so far.
     pub fn responses(&self) -> usize {
-        self.shards.len()
+        self.answers.0.len()
     }
 
     /// Attempts to reconstruct the wallet from the responses gathered so far,
-    /// stamping the recovered wallet's `created_at` with `now`.
-    ///
-    /// Returns [`RecoveryError::NeedMoreResponses`] when the shares on hand do
-    /// not interpolate to the target address — whether because there are too few
-    /// (below `K`) or because a wrong share slipped in — so a caller never
-    /// mistakes an under-threshold reconstruction for success. Any other
-    /// interpolation failure (an out-of-range or singular index set) is likewise
-    /// reported as needing more, since the honest remedy is the same: gather
-    /// another good response.
+    /// stamping the recovered wallet's `created_at` with `now`. See
+    /// [`Answers::reconstruct`].
     pub fn reconstruct(&self, now: i64) -> Result<WalletContents, RecoveryError> {
-        match reconstruct_wallet_for_address_at(&self.shards, &self.target, now) {
-            Ok(wallet) => Ok(wallet),
-            Err(RecoveryError::AddressMismatch) | Err(RecoveryError::Reconstruct(_)) => {
-                Err(RecoveryError::NeedMoreResponses)
-            }
-            Err(other) => Err(other),
-        }
+        self.reconstruct_with_unused(now)
+            .map(|(wallet, _unused)| wallet)
+    }
+
+    /// [`reconstruct`](Self::reconstruct), also returning the positions (from 0,
+    /// in the order the responses were counted) of those left out.
+    pub fn reconstruct_with_unused(
+        &self,
+        now: i64,
+    ) -> Result<(WalletContents, Vec<usize>), RecoveryError> {
+        self.answers.reconstruct(&self.target, now)
     }
 }
 
@@ -314,7 +354,7 @@ impl Drop for RecoverySession {
         // The ephemeral keypair's secret zeroizes via its own `Drop`; wipe the
         // gathered shares explicitly (they also zeroize on their own `Drop`, but
         // this makes the intent local and total).
-        for shard in &mut self.shards {
+        for shard in &mut self.answers.0 {
             shard.zeroize();
         }
     }
@@ -604,12 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn session_accepts_a_forged_response_but_never_keys_it() {
-        // A party who saw the public request can seal garbage to the recovery key;
-        // it opens, so it is accepted — but a wrong share only makes reconstruction
-        // fail closed (a different key whose address will not match), never leak a
-        // key. Two genuine shares of a 2-of-3 plus one forged share => the forged
-        // share poisons the interpolation and reconstruction reports needing more.
+    fn session_holds_a_forged_response_and_leaves_it_out() {
         let wallet = WalletContents::create_new();
         let (holders, payloads) = armed(&wallet, 3, 2);
         let mut session = RecoverySession::begin(wallet.address);
@@ -618,16 +653,11 @@ mod tests {
             let r = build_response(&payloads[i], holders[i].secret_key(), &request).unwrap();
             session.add_response(&r).unwrap();
         }
-        // A forged share at an unused, non-zero index.
         let forged = forge_response(&session, 9, [0xAB; 32]);
         assert_eq!(session.add_response(&forged).unwrap(), 3);
-        assert!(
-            matches!(
-                session.reconstruct(0),
-                Err(RecoveryError::NeedMoreResponses)
-            ),
-            "a forged share must never yield a (wrong) key"
-        );
+        let (recovered, unused) = session.reconstruct_with_unused(0).unwrap();
+        assert_eq!(recovered.address, wallet.address);
+        assert_eq!(unused, [2]);
     }
 
     #[test]
@@ -698,16 +728,103 @@ mod tests {
         let resp = build_response(&payloads[0], holders[0].secret_key(), &request).unwrap();
         session.add_response(&resp).unwrap();
         assert_ne!(
-            session.shards[0].data, [0u8; 32],
+            session.answers.0[0].data, [0u8; 32],
             "a real share is non-zero"
         );
 
-        for shard in &mut session.shards {
+        for shard in &mut session.answers.0 {
             shard.zeroize();
         }
         assert_eq!(
-            session.shards[0].data, [0u8; 32],
+            session.answers.0[0].data, [0u8; 32],
             "the session's wipe zeroes the share data"
         );
+    }
+
+    /// One holder's sealed answer for `session`.
+    fn answer(session: &RecoverySession, holder: &Keypair, payload: &[u8]) -> Vec<u8> {
+        build_response(payload, holder.secret_key(), &session.request()).unwrap()
+    }
+
+    #[test]
+    fn a_wrong_answer_does_not_block_enough_honest_ones() {
+        let wallet = WalletContents::create_new();
+        let (holders, payloads) = armed(&wallet, 3, 2);
+        for number in [9, 1] {
+            let mut session = RecoverySession::begin(wallet.address);
+            let forged = forge_response(&session, number, [0xAB; 32]);
+            session.add_response(&forged).unwrap();
+            for i in [0usize, 1] {
+                let r = answer(&session, &holders[i], &payloads[i]);
+                session.add_response(&r).unwrap();
+            }
+            assert_eq!(session.responses(), 3, "number {number}");
+            let (recovered, unused) = session
+                .reconstruct_with_unused(0)
+                .expect("two honest holders");
+            assert_eq!(
+                recovered.secret_key.to_bytes(),
+                wallet.secret_key.to_bytes()
+            );
+            assert_eq!(unused, [0], "number {number}");
+        }
+    }
+
+    #[test]
+    fn a_holders_old_piece_does_not_block_recovery() {
+        let wallet = WalletContents::create_new();
+        let (old_holders, old_payloads) = armed(&wallet, 3, 2);
+        let (holders, payloads) = armed(&wallet, 3, 2);
+        let mut session = RecoverySession::begin(wallet.address);
+        let stale = answer(&session, &old_holders[0], &old_payloads[0]);
+        session.add_response(&stale).unwrap();
+        for i in [0usize, 2] {
+            let r = answer(&session, &holders[i], &payloads[i]);
+            session.add_response(&r).unwrap();
+        }
+        assert_eq!(session.reconstruct(0).unwrap().address, wallet.address);
+    }
+
+    #[test]
+    fn two_honest_holders_are_found_among_fourteen_forgeries() {
+        let wallet = WalletContents::create_new();
+        let (holders, payloads) = armed(&wallet, 3, 2);
+        let mut session = RecoverySession::begin(wallet.address);
+        for number in 3..=MAX_SHARES {
+            // Unrelated bytes: patterned forgeries can cancel one another out.
+            let data = rrn_crypto::hash::Hash::of(&[number]).to_bytes();
+            let forged = forge_response(&session, number, data);
+            session.add_response(&forged).unwrap();
+        }
+        for i in [0usize, 1] {
+            let r = answer(&session, &holders[i], &payloads[i]);
+            session.add_response(&r).unwrap();
+        }
+        let (recovered, unused) = session.reconstruct_with_unused(0).unwrap();
+        assert_eq!(recovered.address, wallet.address);
+        assert_eq!(unused, (0..14).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_piece_numbered_above_the_split_cap_is_refused() {
+        let mut session = RecoverySession::begin(WalletContents::create_new().address);
+        let forged = forge_response(&session, MAX_SHARES + 1, [0x11; 32]);
+        assert!(matches!(
+            session.add_response(&forged),
+            Err(RecoveryError::Corrupt(_))
+        ));
+        assert_eq!(session.responses(), 0);
+    }
+
+    #[test]
+    fn no_more_than_sixteen_answers_are_held() {
+        let mut session = RecoverySession::begin(WalletContents::create_new().address);
+        for i in 0..MAX_SHARES {
+            let forged = forge_response(&session, 1, [i; 32]);
+            session.add_response(&forged).unwrap();
+        }
+        let extra = forge_response(&session, 2, [0xEE; 32]);
+        assert!(session.add_response(&extra).is_err());
+        assert_eq!(session.responses(), usize::from(MAX_SHARES));
     }
 }

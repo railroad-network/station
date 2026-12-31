@@ -10,8 +10,10 @@ description = "Cryptographic primitives for Railroad Network: Ed25519, Blake3, c
 [dependencies]
 # Signing. default-features = false then re-enable explicitly (see ADR-0001
 # audit posture). `zeroize` wipes the inner SigningKey; `rand_core` provides
-# `generate`.
+# `generate`. `fast` enables the precomputed basepoint tables: recovery derives
+# tens of thousands of public keys when pieces are wrong.
 ed25519-dalek = { version = "2", default-features = false, features = [
+    "fast",
     "std",
     "zeroize",
     "rand_core",

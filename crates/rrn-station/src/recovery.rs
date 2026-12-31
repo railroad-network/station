@@ -22,7 +22,7 @@ use base64::Engine as _;
 
 use rrn_identity::address::Address;
 use rrn_identity::recovery::ceremony::{RecoveryRequest, RecoverySession};
-use rrn_identity::recovery::flow::RecoveryPackage;
+use rrn_identity::recovery::flow::{RecoveryError, RecoveryPackage};
 use rrn_identity::wallet::WalletContents;
 
 use crate::backup::RestoreSummary;
@@ -153,12 +153,11 @@ pub fn setup(
     // Parse holder addresses to public keys, rejecting duplicates so a holder
     // cannot unknowingly get two shards (which would weaken the threshold).
     let mut pubkeys = Vec::with_capacity(holders.len());
-    let mut seen = std::collections::BTreeSet::new();
     for addr in holders {
         let parsed: Address = addr
             .parse()
             .with_context(|| format!("invalid holder address {addr:?}"))?;
-        if !seen.insert(addr.clone()) {
+        if pubkeys.contains(parsed.public_key()) {
             bail!("holder {addr} listed more than once");
         }
         pubkeys.push(*parsed.public_key());
@@ -286,22 +285,12 @@ pub fn finish_restore(
     now: i64,
     announce: impl FnOnce(&RestoreSummary),
 ) -> Result<Address> {
-    for resp in responses {
-        let body = resp
-            .trim()
-            .strip_prefix(RESPONSE_PREFIX)
-            .with_context(|| format!("a response is not an {RESPONSE_PREFIX} string"))?;
-        let bytes = b64_decode(body)?;
-        session
-            .inner
-            .add_response(&bytes)
-            .context("open a holder response (wrong ceremony, or corrupt)")?;
-    }
-
-    let wallet = session.inner.reconstruct(now).context(
+    let lines = hold_responses(responses, |bytes| session.inner.add_response(bytes));
+    let (wallet, unused) = session.inner.reconstruct_with_unused(now).context(
         "reconstruct the key — gather responses from more holders (need the threshold), \
          or a response did not belong to this recovery",
     )?;
+    report_unused(&lines, &unused);
 
     let Some(archive) = &session.from_backup else {
         // In place: the data dir (and its cleartext DB) survive; only the
@@ -329,6 +318,39 @@ pub fn finish_restore(
     staged
         .commit()
         .context("restore the ledger from the backup")
+}
+
+/// Feeds pasted response lines to `hold`, setting aside any it cannot use so
+/// that one bad line does not end a ceremony. Returns, for each answer held, the
+/// number (from 1) of the line that brought it.
+pub(crate) fn hold_responses(
+    responses: &[String],
+    mut hold: impl FnMut(&[u8]) -> Result<usize, RecoveryError>,
+) -> Vec<usize> {
+    let mut lines = Vec::new();
+    for (line, response) in (1..).zip(responses) {
+        let held = decode_response_line(response).and_then(|bytes| {
+            hold(&bytes).context("open a holder response (wrong ceremony, or corrupt)")
+        });
+        match held {
+            Ok(count) if count > lines.len() => lines.push(line),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("response {line} was set aside: {e:#}"),
+        }
+    }
+    lines
+}
+
+/// Names the responses the key was rebuilt without, by the line numbers
+/// [`hold_responses`] returned.
+pub(crate) fn report_unused(lines: &[usize], unused: &[usize]) {
+    for &position in unused {
+        tracing::warn!(
+            "response {} was not used: it does not match the responses the key was rebuilt \
+             from. Set up recovery again with your holders",
+            lines[position]
+        );
+    }
 }
 
 /// Renders `text` as a QR code drawn with Unicode half-blocks, scannable from a
@@ -405,6 +427,15 @@ mod tests {
             shard_for(dir.path(), &holder_addr()).is_err(),
             "unknown holder rejected"
         );
+    }
+
+    #[test]
+    fn setup_refuses_one_holder_in_two_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_wallet(dir.path(), "pw");
+        let holder = holder_addr();
+        let holders = vec![holder.clone(), holder.to_uppercase(), holder_addr()];
+        assert!(setup(dir.path(), "pw", &holders, 2).is_err());
     }
 
     #[test]

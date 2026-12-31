@@ -110,3 +110,12 @@ internally).
 - `docs/threat-model.md` — `rrn-identity` (Tampering: address typos / wrong-HRP)
 - Repository conventions — locked technical decisions table (address format: bech32m, HRP
   `rrn`)
+
+## Clarification (2026-12-31) — one spelling per key
+
+A 32-byte key fills 52 data characters with four bits to spare. Strict decoding
+also requires those bits to be zero; before this clarification any value was
+accepted, so each key had sixteen lowercase spellings. An address now has one
+lowercase and one uppercase spelling, and both name the same key, so compare
+addresses as parsed keys, never as strings. The encoder has always written zero
+bits, so every address this software produced still parses.
