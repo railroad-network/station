@@ -75,6 +75,7 @@ use rrn_storage::outbox::{AckOutcome, NewOutboxEntry, OutboxRow, OutboxStore};
 use rrn_storage::wallet_meta::WalletMeta;
 use zeroize::Zeroizing;
 
+use crate::display;
 use crate::wallet_guard::{
     overlaps, planned_canonical, ChainHead, Guard, GuardDir, KeyLock, Recorded,
 };
@@ -750,7 +751,7 @@ fn cmd_init(fmt: Format, home: &Path, station: &str, restore: Option<&Path>) -> 
     crate::emit(
         fmt,
         &json!({ "address": address, "chain_state": chain_state }),
-        || Ok(address.clone()),
+        |_| Ok(address.clone()),
     )
 }
 
@@ -1031,7 +1032,7 @@ fn cmd_recover(
     crate::emit(
         fmt,
         &json!({ "address": address, "chain_state": "unknown" }),
-        || Ok(address.clone()),
+        |_| Ok(address.clone()),
     )
 }
 
@@ -1356,7 +1357,7 @@ impl Wallet {
         crate::emit(
             fmt,
             &json!({ "station_address": outcome.station_address, "code": code, "member_address": my_addr, "paired": "pending" }),
-            || Ok(text),
+            |_| Ok(text),
         )
     }
 
@@ -1667,7 +1668,7 @@ impl Wallet {
                     }))
                     .collect::<Vec<_>>(),
             }),
-            || Ok(text),
+            |_| Ok(text),
         )
     }
 
@@ -1727,7 +1728,7 @@ impl Wallet {
                 "chain_state": "unknown",
                 "unknown_reason": UnknownReason::Restored.as_str(),
             }),
-            || {
+            |_| {
                 Ok(format!(
                     "wallet backed up to {}; a wallet restored from it signs nothing until `rrn \
                      wallet sync` reaches the writer",
@@ -1792,7 +1793,7 @@ impl Wallet {
                 "certificates_held": certs,
                 "last_sync_at": last_sync,
             }),
-            || Ok(text),
+            |_| Ok(text),
         )
     }
 
@@ -1909,7 +1910,7 @@ impl Wallet {
         crate::emit(
             fmt,
             &json!({ "tx_id": tx_id, "state": "pending", "nonce": nonce }),
-            || Ok(tx_id.clone()),
+            |_| Ok(tx_id.clone()),
         )
     }
 
@@ -2011,7 +2012,7 @@ impl Wallet {
                 "proposal_amount_centi": p.amount_centi,
                 "counterparty": p.sender.to_string(),
             }),
-            || Ok(format!("confirmed {tx_id} (pending)")),
+            |_| Ok(format!("confirmed {tx_id} (pending)")),
         )
     }
 
@@ -2164,7 +2165,7 @@ impl Wallet {
         crate::emit(
             fmt,
             &json!({ "proposal_id": proposal_id, "state": "pending" }),
-            || Ok(format!("voted on {proposal_id} (pending)")),
+            |_| Ok(format!("voted on {proposal_id} (pending)")),
         )
     }
 
@@ -2191,7 +2192,7 @@ impl Wallet {
         };
         let signed = SignedPayload::sign(record, &keypair);
         self.append_record(&keypair, &signed, now, &[])?;
-        crate::emit(fmt, &json!({ "tx_id": tx_id, "state": "pending" }), || {
+        crate::emit(fmt, &json!({ "tx_id": tx_id, "state": "pending" }), |_| {
             Ok(format!("dispute raised on {tx_id} (pending)"))
         })
     }
@@ -2231,8 +2232,8 @@ impl Wallet {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        crate::emit(fmt, &json!({ "vouch_id": vouch_id }), || {
-            Ok(vouch_id.clone())
+        crate::emit(fmt, &json!({ "vouch_id": vouch_id }), |v| {
+            Ok(crate::s(v, "vouch_id"))
         })
     }
 
@@ -2259,7 +2260,7 @@ impl Wallet {
                 let v = self
                     .call(&client, &keypair, "equivocation_cases", &json!({}))
                     .await?;
-                crate::emit(fmt, &v, || {
+                crate::emit(fmt, &v, |v| {
                     Ok(crate::render_equivocation_cases(&v["cases"]))
                 })
             }
@@ -2272,7 +2273,7 @@ impl Wallet {
                         &json!({ "case_id": case_id }),
                     )
                     .await?;
-                crate::emit(fmt, &v, || Ok(crate::render_equivocation_case(&v)))
+                crate::emit(fmt, &v, |v| Ok(crate::render_equivocation_case(v)))
             }
             WalletEquivocationCmd::Rule { case_id, decision } => {
                 let (equivocation_id, case) =
@@ -2324,7 +2325,7 @@ impl Wallet {
                     &json!({ "signed_ballot": hex(&channel_frame(&signed)) }),
                 )
                 .await?;
-                crate::emit(fmt, &serde_json::to_value(&recorded)?, || Ok(text))
+                crate::emit(fmt, &serde_json::to_value(&recorded)?, |_| Ok(text))
             }
             WalletEquivocationCmd::Reseat { case_id } => {
                 let (equivocation_id, case) =
@@ -2348,7 +2349,7 @@ impl Wallet {
                     &json!({ "signed_reseat": hex(&channel_frame(&signed)) }),
                 )
                 .await?;
-                crate::emit(fmt, &serde_json::to_value(&recorded)?, || Ok(text))
+                crate::emit(fmt, &serde_json::to_value(&recorded)?, |_| Ok(text))
             }
         }
     }
@@ -2411,7 +2412,7 @@ impl Wallet {
         crate::emit(
             fmt,
             &json!({ "cert_id": id, "cap_centi": cert.payload.cap_centi }),
-            || {
+            |_| {
                 Ok(format!(
                     "certificate {id} for {} issued",
                     fmt_commons(cert.payload.cap_centi)
@@ -2448,7 +2449,7 @@ impl Wallet {
         let (cert, bytes) = self.verify_cert(&cert_hex)?;
         let id = hex(&cert.payload.cert_id.0.to_bytes());
         self.store_cert(&cert, &bytes, CertState::Unknown)?;
-        crate::emit(fmt, &json!({ "cert_id": id, "history": "unknown" }), || {
+        crate::emit(fmt, &json!({ "cert_id": id, "history": "unknown" }), |_| {
             Ok(format!(
                 "imported certificate {id} (spend history unknown: return it, do not spend it)"
             ))
@@ -2495,7 +2496,7 @@ impl Wallet {
                 }));
             }
         }
-        crate::emit(fmt, &json!({ "certificates": rows }), || {
+        crate::emit(fmt, &json!({ "certificates": rows }), |_| {
             Ok(lines.join("\n"))
         })
     }
@@ -2530,7 +2531,7 @@ impl Wallet {
         crate::emit(
             fmt,
             &json!({ "cert_id": id_hex, "state": "pending", "spent_centi": spent }),
-            || {
+            |_| {
                 Ok(format!(
                     "certificate {id_hex} return signed, declaring {} spent (pending)",
                     fmt_commons(spent)
@@ -2558,7 +2559,7 @@ impl Wallet {
                 crate::emit(
                     fmt,
                     &json!({ "entries": count, "path": path.to_string_lossy() }),
-                    || {
+                    |_| {
                         Ok(format!(
                             "exported {count} entr(y/ies) to {}",
                             path.display()
@@ -2573,7 +2574,7 @@ impl Wallet {
                 crate::emit(
                     fmt,
                     &json!({ "entries": count, "chunks": lines.len(), "out": out.to_string_lossy() }),
-                    || {
+                    |_| {
                         Ok(format!(
                             "exported {count} entr(y/ies) as {} QR chunk(s) to {}",
                             lines.len(),
@@ -2627,7 +2628,7 @@ impl Wallet {
         crate::emit(
             fmt,
             &json!({ "submitted": count, "applied": applied }),
-            || {
+            |_| {
                 Ok(format!(
                     "submitted {count} entr(y/ies); {applied} receipt outcome(s) applied"
                 ))
@@ -2640,7 +2641,7 @@ impl Wallet {
         for bytes in self.read_receipt_payloads(files)? {
             applied += self.apply_receipt_bytes(&bytes)?;
         }
-        crate::emit(fmt, &json!({ "applied": applied }), || {
+        crate::emit(fmt, &json!({ "applied": applied }), |_| {
             Ok(format!("{applied} receipt outcome(s) applied"))
         })
     }
@@ -2692,7 +2693,7 @@ impl Wallet {
                 "record_kind": row.record_kind,
                 "last_refusal": row.last_refusal_reason,
             }),
-            || {
+            |_| {
                 Ok(format!(
                     "abandoned {short}: this wallet stops carrying it. It is not a revocation — \
                      a copy already handed to a courier or the station can still be admitted, \
@@ -2748,7 +2749,7 @@ impl Wallet {
                 "last_refused_at": r.last_refused_at,
             }));
         }
-        crate::emit(fmt, &json!({ "rows": json_rows }), || Ok(lines.join("\n")))
+        crate::emit(fmt, &json!({ "rows": json_rows }), |_| Ok(lines.join("\n")))
     }
 
     async fn cmd_transactions(&self, fmt: Format, color: ColorMode) -> Result<()> {
@@ -2763,7 +2764,7 @@ impl Wallet {
                 &json!({ "address": address.to_string() }),
             )
             .await?;
-        crate::emit(fmt, &v, || {
+        crate::emit(fmt, &v, |v| {
             let rows: Vec<rrn_station::rpc::TransactionRow> =
                 serde_json::from_value(v["transactions"].clone()).context("decode transactions")?;
             Ok(crate::render_transactions(&rows, color))
@@ -3390,7 +3391,7 @@ fn map_channel_error(e: ChannelClientError) -> anyhow::Error {
             "the station has not confirmed this device is paired yet — ask the operator to \
              run `station pair-mobile <your rrn1…> --code <code>`, then retry"
         ),
-        other => anyhow!(other.to_string()),
+        other => anyhow!(display::one_line(&other.to_string())),
     }
 }
 
@@ -3502,7 +3503,7 @@ fn confirm_summary(p: &TransactionProposal) -> String {
     };
     format!(
         "{head}\n  memo: {}\n  tier: {}\n  expires: {}",
-        p.memo.as_deref().unwrap_or("(none)"),
+        display::one_line(p.memo.as_deref().unwrap_or("(none)")),
         p.effective_tier(),
         p.expires_at
     )
