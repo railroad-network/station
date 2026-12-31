@@ -216,3 +216,19 @@ fn encrypt_in_place_is_refused_under_a_running_station() {
     assert!(!dir.join("state.img").exists());
     assert!(answers_whoami(&dir));
 }
+
+#[test]
+fn run_without_a_wallet_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let output = station(dir.path(), &["run"]).output().unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("station init"), "{stderr}");
+    let written: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(written.is_empty(), "{written:?}");
+}
