@@ -246,14 +246,21 @@ fn extract_pubkey(map: &dcbor::Map, key: &str) -> Result<PublicKey, dcbor::Error
     PublicKey::from_bytes(bytes).map_err(|_| dcbor::Error::WrongType)
 }
 
-/// A method-level error inside a [`ResponseEnvelope`]: a JSON-RPC-style code and
-/// a human-readable message.
+/// A method-level error inside a [`ResponseEnvelope`]: a JSON-RPC-style code, a
+/// human-readable message, and, where a member can act on it, a stable `reason`
+/// (ADR-0037 §1, `docs/spec/rpc-error-reasons.md`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResponseError {
     /// One of the `-326xx` codes ([`crate::rpc`]).
     pub code: i32,
     /// Diagnostic text; not meant to be machine-matched.
     pub message: String,
+    /// The stable code a reader translates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The values the reason's sentence needs. Every one is an integer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// The station's reply, sealed back to the mobile.

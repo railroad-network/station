@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/rrn-crypto",
+    "crates/rrn-reason",
     "crates/rrn-storage",
     "crates/rrn-identity",
     "crates/rrn-ledger",

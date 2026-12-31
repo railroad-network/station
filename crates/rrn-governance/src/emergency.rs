@@ -2091,6 +2091,17 @@ fn try_activate(
     Ok(())
 }
 
+rrn_reason::reasons! {
+    EmergencyError = "governance.emergency";
+    wraps { Proposal, Charter, Tally }
+    internal { Reputation, Storage }
+    unassigned {
+        SignerMismatch, WrongCommunity, NotEligible, UnknownTarget, AlreadyPresent,
+        AlreadyCosigned, NotActive, DeclarationDead, DeclarationExpired, AlreadyActivated,
+        TextTooLong,
+    }
+}
+
 #[cfg(test)]
 mod cbor_tests {
     use super::*;

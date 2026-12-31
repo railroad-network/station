@@ -8,6 +8,7 @@ authors.workspace = true
 description = "Governance for Railroad Network: the Charter, proposals, one-member-one-vote balloting, and tallying."
 
 [dependencies]
+rrn-reason = { path = "../rrn-reason", version = "0.1" }
 # The Charter is a multisig-signed, canonically encoded document; proposals and
 # ballots are signed and canonically encoded so a tally is verifiable.
 rrn-crypto = { path = "../rrn-crypto", version = "0.1" }

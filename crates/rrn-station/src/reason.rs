@@ -1,0 +1,25 @@
+//! The station's own refusal codes, for refusals that are not a domain error
+//! (ADR-0037 §1). Domain errors declare theirs beside the enum.
+
+/// A refusal the station words itself, or classifies itself.
+#[derive(Clone, Copy, Debug)]
+pub enum StationReason {
+    /// The station is a read-replica and the method writes (ADR-0020 §7).
+    ReadOnly,
+    /// An inquiry names a listing that is closed, expired or unknown.
+    ListingNotOnOffer,
+    /// A Tier-2 confirmation by a member below the Member band.
+    ConfirmationNeedsStanding,
+    /// A founder signature for a charter that already has enough.
+    CharterAlreadyPublished,
+}
+
+rrn_reason::reasons! {
+    StationReason = "station";
+    coded {
+        ReadOnly => "read_only",
+        ListingNotOnOffer => "listing_not_on_offer",
+        ConfirmationNeedsStanding => "confirmation_needs_standing",
+        CharterAlreadyPublished => "charter_already_published",
+    }
+}

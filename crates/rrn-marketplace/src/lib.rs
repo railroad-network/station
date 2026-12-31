@@ -102,3 +102,12 @@ pub enum Error {
 
 /// Result specialized to this crate's [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
+
+rrn_reason::reasons! {
+    Error = "marketplace";
+    coded {
+        SearchTextTooLong => "search_text_too_long",
+    }
+    wraps { Listing, Lifecycle, Need, Inquiry, Contract }
+    internal { Storage, Tantivy, Index }
+}

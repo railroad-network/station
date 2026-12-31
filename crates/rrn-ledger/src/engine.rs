@@ -365,7 +365,7 @@ impl<'db> Engine<'db> {
         if r.cap_centi <= 0 || r.cap_centi > self.credit.cert_max_cap_centi {
             return Err(Error::InvalidCertificateCap {
                 cap_centi: r.cap_centi,
-                max: self.credit.cert_max_cap_centi,
+                max_centi: self.credit.cert_max_cap_centi,
             });
         }
 
@@ -1917,7 +1917,7 @@ mod tests {
             engine.submit_certificate_request(signed_cert_request(&alice, 1_001, 0, 100), 100),
             Err(Error::InvalidCertificateCap {
                 cap_centi: 1_001,
-                max: 1_000
+                max_centi: 1_000
             })
         ));
         // Zero and negative caps.

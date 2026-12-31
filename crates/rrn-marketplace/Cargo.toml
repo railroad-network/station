@@ -8,6 +8,7 @@ authors.workspace = true
 description = "Marketplace for Railroad Network: goods/services listings, inquiries, and search."
 
 [dependencies]
+rrn-reason = { path = "../rrn-reason", version = "0.1" }
 # Signed listings and canonical CBOR for their content-addressed ids.
 rrn-crypto = { path = "../rrn-crypto", version = "0.1" }
 # Persistence and the append-only log listings/inquiries are recorded in.

@@ -54,7 +54,8 @@ jobs:
           filters: |
             # Every crate compiled into the fuzz targets: fuzz/Cargo.toml's deps
             # (rrn-crypto, rrn-storage, rrn-identity, rrn-ledger) plus their
-            # normal-dependency closure — rrn-ledger pulls in rrn-protocol.
+            # normal-dependency closure — rrn-ledger pulls in rrn-protocol and
+            # rrn-reason.
             # (rrn-mobile-ffi is only a dev-dep of rrn-ledger, so it is not.)
             fuzz:
               - 'crates/rrn-crypto/**'
@@ -62,6 +63,7 @@ jobs:
               - 'crates/rrn-identity/**'
               - 'crates/rrn-ledger/**'
               - 'crates/rrn-protocol/**'
+              - 'crates/rrn-reason/**'
               - 'fuzz/**'
               - 'Cargo.lock'
 

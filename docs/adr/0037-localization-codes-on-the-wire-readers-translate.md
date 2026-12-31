@@ -390,3 +390,42 @@ the same paragraph, digits included. So:
    sentence the reader isolates the address, or a number beside it can change
    sides. A whole address or fingerprint that a person must compare is drawn on
    its own, outside any catalog sentence.
+
+## Clarification (2026-12-31) — which refusals carry a reason, and what the pinned engine allows
+
+*Points 1 to 5 are in force with the change that appends this section. Points 6
+to 8 state what §3 and §4 require of the phone app, not what it does today.*
+
+1. **A code goes to a refusal a member can meet and act on.** These are the
+   refusals the phone app or `rrn wallet` can cause and a person can do
+   something about. Every other variant is listed as unassigned in its enum's
+   table and sends no `reason`, as does every other refusal the station words
+   itself. This replaces the rule in the Decision and in §1 that every refusal
+   has a code. A variant in no list does not compile. An unassigned
+   refusal may be given a slug later, and that slug is then as permanent as the
+   rest. A variant that covers causes a member would act on differently is
+   split before it gets one.
+2. **`params` carries the fields its variant's table names, not every field of
+   the variant.** Every value is an integer, so none is an address, a memo or
+   other text.
+3. **A reader chooses by `code` when there is no `reason` it knows:** `-32010`
+   is a read-only station, `-32603` is a station problem, anything else is a
+   refusal. Those two numbers are part of what a reader may rely on.
+4. **`station.internal` counts as having no translation.** A reader says that
+   the station had a problem and may show `message` as diagnostic detail.
+5. **The registry** is `docs/spec/rpc-error-reasons.md`, with the same content
+   for programs in `rpc-error-reasons.json`. A test fails when either is stale.
+   Where an enum's name has no `Error` suffix the whole name is the middle
+   segment (`marketplace.requirement_unmet`).
+6. **§3, runtime and lint.** i18next is used through one typed function, and the
+   React binding is optional because much of the app's text is built outside
+   components. The rule against raw text is a source check that also covers
+   props, label tables and helpers: the English in the files a change touches
+   may not rise.
+7. **§4, amounts.** The app draws the sign. Entry accepts a comma, a point or
+   the locale's decimal separator with at most two digits after it, whatever
+   the app language, because the keypad follows the phone's region. Entry does
+   not accept grouping separators: "1.234" would mean different amounts in
+   different places. This replaces "decimal separator and grouping".
+8. **§4, relative times** are catalog messages with plural forms.
+   `Intl.RelativeTimeFormat` is not used.

@@ -341,7 +341,7 @@ impl ServiceContract {
         if !(1..=MAX_CONTRACT_CHARGE_CENTI).contains(&terms.commons_per_period_centi) {
             return Err(ContractError::AmountOutOfRange {
                 amount_centi: terms.commons_per_period_centi,
-                max: MAX_CONTRACT_CHARGE_CENTI,
+                max_centi: MAX_CONTRACT_CHARGE_CENTI,
             });
         }
         if terms.early_termination_penalty_centi < 0 {
@@ -1092,12 +1092,14 @@ pub enum ContractError {
     },
     /// A per-period amount that is not positive, or is over
     /// [`MAX_CONTRACT_CHARGE_CENTI`].
-    #[error("a contract's per-period amount must be 1..={max} centicommons, not {amount_centi}")]
+    #[error(
+        "a contract's per-period amount must be 1..={max_centi} centicommons, not {amount_centi}"
+    )]
     AmountOutOfRange {
         /// The offending amount.
         amount_centi: i64,
         /// The limit.
-        max: i64,
+        max_centi: i64,
     },
     /// An early-termination penalty above [`MAX_CONTRACT_CHARGE_CENTI`].
     #[error("early-termination penalty {penalty_centi} is over the {max}-centicommon limit")]
@@ -1163,6 +1165,21 @@ pub enum ContractError {
         /// Who tried.
         signer: Address,
     },
+}
+
+rrn_reason::reasons! {
+    ContractError = "marketplace.contract";
+    coded {
+        AmountOutOfRange { amount_centi, max_centi } => "amount_out_of_range",
+        AlreadyContracted => "already_contracted",
+        AlreadyTerminated => "already_terminated",
+    }
+    unassigned {
+        SignerNotBuyer, ZeroDuration, ZeroPeriod, NegativePenalty, RecurringDurationTooLong,
+        RecurringPeriodTooShort, RecurringNoticeTooLong, PenaltyTooLarge, UnknownInquiry,
+        InquiryNotAgreed, PartyMismatch, ListingMismatch, ListingNotRecurring, TermsMismatch,
+        UnknownContract, TerminationNotPermitted, MetricsTooLarge,
+    }
 }
 
 #[cfg(test)]
@@ -1935,7 +1952,10 @@ mod tests {
         for amount_centi in [0, -1, -2_000, 5_000, i64::MAX, i64::MIN] {
             assert_eq!(
                 check(terms(amount_centi)),
-                Err(ContractError::AmountOutOfRange { amount_centi, max }),
+                Err(ContractError::AmountOutOfRange {
+                    amount_centi,
+                    max_centi: max
+                }),
                 "{amount_centi}"
             );
         }

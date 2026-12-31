@@ -29,6 +29,8 @@ const MOBILE_PORT: u16 = 7560;
 const PEER_PORT: u16 = 7561;
 const REPLICA_MOBILE_PORT: u16 = 7562;
 const REPLICA_PEER_PORT: u16 = 7563;
+const REASON_MOBILE_PORT: u16 = 7564;
+const REASON_PEER_PORT: u16 = 7565;
 
 fn now_secs() -> i64 {
     SystemTime::now()
@@ -293,7 +295,7 @@ async fn refusals_keep_their_bytes_on_every_door() {
         (
             "submit_proposal",
             proposal_params(&member.key, &stranger, 1_000_000),
-            r#"{"code":-32602,"message":"oracle tier 3 is not supported in Phase 1 (max 2); transaction too large"}"#,
+            r#"{"code":-32602,"message":"oracle tier 3 is not supported in Phase 1 (max 2); transaction too large","reason":"ledger.tier_not_supported","params":{"max":2,"tier":3}}"#,
         ),
         (
             "submit_confirmation",
@@ -303,7 +305,7 @@ async fn refusals_keep_their_bytes_on_every_door() {
         (
             "submit_verdict",
             signed_params("signed_verdict", verdict, &member.key),
-            r#"{"code":-32602,"message":"transaction is not in the Disputed state"}"#,
+            r#"{"code":-32602,"message":"transaction is not in the Disputed state","reason":"dispute.not_disputed"}"#,
         ),
         (
             "governance_submit_vote",
@@ -345,11 +347,11 @@ async fn refusals_keep_their_bytes_on_every_door() {
             serde_json::json!({ "authors": [] })
         )
         .await,
-        r#"{"id":"t","error":{"code":-32603,"message":"sqlite: no such table: receipt_deliveries"}}"#,
+        r#"{"id":"t","error":{"code":-32603,"message":"sqlite: no such table: receipt_deliveries","reason":"station.internal"}}"#,
     );
     assert_eq!(
         member.refusal("receipts_fetch", "{}").await,
-        r#"{"code":-32603,"message":"sqlite: no such table: receipt_deliveries"}"#,
+        r#"{"code":-32603,"message":"sqlite: no such table: receipt_deliveries","reason":"station.internal"}"#,
     );
 
     let peer = TcpStream::connect(("127.0.0.1", PEER_PORT)).await.unwrap();
@@ -378,7 +380,7 @@ async fn a_replica_refuses_writes_with_the_same_bytes_on_both_doors() {
         format!(
             "{{\"code\":-32010,\"message\":\"this station is a read-replica and does not admit \
              records (ADR-0020 §7); `{method}` is a write — submit it to the community's writer \
-             instead\"}}"
+             instead\",\"reason\":\"station.read_only\"}}"
         )
     };
     assert_eq!(
@@ -388,6 +390,58 @@ async fn a_replica_refuses_writes_with_the_same_bytes_on_both_doors() {
     assert_eq!(
         member.refusal("submit_proposal", "{}").await,
         refusal("submit_proposal"),
+    );
+
+    station.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_a_member_can_act_on_carries_its_reason_on_both_doors() {
+    let dir = tempfile::tempdir().unwrap();
+    let station = open_station(dir.path(), "writer", REASON_MOBILE_PORT, REASON_PEER_PORT).await;
+    let socket = station.socket_path().to_path_buf();
+    let mut member = Member::pair(&socket, station_key(&station), REASON_MOBILE_PORT).await;
+    let stranger = Address::from_public_key(Keypair::generate().public_key());
+
+    let debt_floor =
+        "{\"code\":-32602,\"message\":\"debt floor exceeded: this debit would take the \
+         projected balance to -4000 centicommons, below the floor of -2000\",\
+         \"reason\":\"ledger.debt_floor_exceeded\",\
+         \"params\":{\"floor_centi\":-2000,\"projected_centi\":-4000}}";
+    assert_eq!(
+        member
+            .refusal(
+                "submit_proposal",
+                &proposal_params(&member.key, &stranger, 4_000)
+            )
+            .await,
+        debt_floor,
+    );
+    assert_eq!(
+        socket_call(
+            &socket,
+            "propose",
+            serde_json::json!({ "receiver": stranger.to_string(), "amount_centi": 4_000 }),
+        )
+        .await,
+        format!("{{\"id\":\"t\",\"error\":{debt_floor}}}"),
+    );
+
+    let me = Address::from_public_key(member.key.public_key()).to_string();
+    let revoked = socket_call(
+        &socket,
+        "enroll_revoke",
+        serde_json::json!({ "address": me }),
+    )
+    .await;
+    assert!(revoked.contains("\"result\""), "{revoked}");
+    assert_eq!(
+        member
+            .refusal("submit_proposal", &proposal_params(&member.key, &stranger, 100))
+            .await,
+        "{\"code\":-32602,\"message\":\"not enrolled in this community: you can spend only what you \
+         hold (this would leave -100 centicommons)\",\"reason\":\"ledger.not_enrolled\",\
+         \"params\":{\"projected_centi\":-100}}",
     );
 
     station.shutdown().await;

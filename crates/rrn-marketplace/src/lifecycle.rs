@@ -1078,6 +1078,17 @@ pub enum LifecycleError {
     },
 }
 
+rrn_reason::reasons! {
+    LifecycleError = "marketplace.lifecycle";
+    coded {
+        AlreadyClosed => "already_closed",
+    }
+    unassigned {
+        SignerNotProvider, SignerDisagreesWithContent, AlreadyCreated, UnknownListing,
+        EmptyPatch, CloseNotPermitted, ConsumeNotPermitted,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// Fixed admission time; nothing in these tests reads `created_at` (ADR-0022).

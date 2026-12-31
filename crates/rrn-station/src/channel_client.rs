@@ -147,6 +147,10 @@ pub enum ChannelClientError {
         code: i32,
         /// The station's error message.
         message: String,
+        /// The stable code, if the station sent one (ADR-0037 §1).
+        reason: Option<String>,
+        /// The values that code's sentence needs.
+        params: Option<serde_json::Map<String, serde_json::Value>>,
     },
 }
 
@@ -313,6 +317,8 @@ impl ChannelClient {
             return Err(ChannelClientError::Method {
                 code: err.code,
                 message: err.message,
+                reason: err.reason,
+                params: err.params,
             });
         }
         let result = reply.result.ok_or(ChannelClientError::Malformed)?;

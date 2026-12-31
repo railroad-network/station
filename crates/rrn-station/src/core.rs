@@ -83,6 +83,7 @@ use rrn_marketplace::lifecycle::{
 };
 use rrn_marketplace::listing::{Listing, ListingId, Surface};
 use rrn_marketplace::search::{SearchIndex, SearchQuery};
+use rrn_reason::HasReason;
 use rrn_storage::db::Database;
 use rrn_storage::dtn::{DtnStore, NoteOutcome, PushStore};
 use rrn_storage::log::{AppendLog, StoredPayload};
@@ -118,6 +119,7 @@ use crate::paired::PairedMobiles;
 use crate::pairing::{
     self, PairError, PairFinish, PairFinished, PairOffer, PairStart, PendingPair, PendingStage,
 };
+use crate::reason::StationReason;
 use crate::refusal::{is_station_fault, Refusal};
 use crate::reputation_view;
 use crate::rpc_client::{MAX_LOG_RANGE_ENTRIES, MAX_LOG_RANGE_PAGE_BYTES};
@@ -1426,7 +1428,8 @@ impl Core {
                  below the Member band ({member_floor:.1}) the community now \
                  requires ({established} members are established, so the bootstrap \
                  grace has ended)"
-            )));
+            ))
+            .explained_by(&StationReason::ConfirmationNeedsStanding));
         }
 
         let confirmation = TransactionConfirmation {
@@ -1898,7 +1901,7 @@ impl Core {
             now,
             params.expires_at,
         )
-        .map_err(|e| invalid_params(e.to_string()))?;
+        .map_err(domain_refusal)?;
 
         // A recurring service carries the standing terms a later contract
         // snapshots. `with_recurring` re-derives the id but does not re-validate,
@@ -1913,9 +1916,7 @@ impl Core {
                     params.penalty_centi,
                 )?;
                 let listing = listing.with_recurring(terms);
-                listing
-                    .validate()
-                    .map_err(|e| invalid_params(e.to_string()))?;
+                listing.validate().map_err(domain_refusal)?;
                 listing
             }
             None => listing,
@@ -2090,7 +2091,7 @@ impl Core {
             params.max_price_centi,
             params.valid_until,
         )
-        .map_err(|e| invalid_params(e.to_string()))?;
+        .map_err(domain_refusal)?;
 
         let mut log = AppendLog::new(&self.db);
         let now = self.clock.now();
@@ -2167,7 +2168,7 @@ impl Core {
             params.offer_centi,
             now,
         )
-        .map_err(|e| invalid_params(e.to_string()))?;
+        .map_err(domain_refusal)?;
         let composite = marketplace_view::capped_composite(&self.db, &self.wallet.address, now);
         let in_community = listing.community == VOUCH_COMMUNITY;
         let inquiry_id = opened.inquiry_id;
@@ -2441,10 +2442,10 @@ impl Core {
             terms,
             now,
         )
-        .map_err(|e| invalid_params(e.to_string()))?;
+        .map_err(domain_refusal)?;
         let contract_id = contract.contract_id;
         self.first_period_fits(&contract, now)
-            .map_err(|e| invalid_params(e.to_string()))?;
+            .map_err(|e| ledger_err(e).answered_as_invalid_params())?;
 
         let mut log = AppendLog::new(&self.db);
         append_service_contract(
@@ -3455,14 +3456,13 @@ impl Core {
             created_at: now,
             previous_hash: None,
         };
-        let signed =
-            create_charter(charter_params, &founders).map_err(|e| invalid_params(e.to_string()))?;
+        let signed = create_charter(charter_params, &founders).map_err(domain_refusal)?;
         let charter_hash = signed.charter_hash().to_string();
         let version = signed.charter().version;
 
         self.append_charter_enrolling_founders(&signed, true, now)
             .map_err(|e| match e {
-                CharterAppendError::Refused(e) => invalid_params(e.to_string()),
+                CharterAppendError::Refused(e) => governance_write_err(e),
                 CharterAppendError::Internal(e) => internal(e),
             })?;
         ok(&rpc::GovCharterResult {
@@ -3516,12 +3516,11 @@ impl Core {
         } else {
             vec![]
         };
-        let signed = create_charter(charter_params, &self_signer)
-            .map_err(|e| invalid_params(e.to_string()))?;
+        let signed = create_charter(charter_params, &self_signer).map_err(domain_refusal)?;
 
         self.append_charter_enrolling_founders(&signed, false, now)
             .map_err(|e| match e {
-                CharterAppendError::Refused(e) => invalid_params(e.to_string()),
+                CharterAppendError::Refused(e) => governance_write_err(e),
                 CharterAppendError::Internal(e) => internal(e),
             })?;
         ok(&self.pending_charter_view(&signed))
@@ -3619,11 +3618,12 @@ impl Core {
         if signed.verify_founders().is_ok() {
             return Err(invalid_params(
                 "the charter has already published; no more signatures are needed",
-            ));
+            )
+            .explained_by(&StationReason::CharterAlreadyPublished));
         }
         signed
             .add_remote_signature(signer, signature)
-            .map_err(|e| invalid_params(e.to_string()))?;
+            .map_err(domain_refusal)?;
         let station = self.station_keypair();
         let now = self.clock.now();
         // §3b founder-charter freeze: do not advance the founding ceremony while an
@@ -3682,7 +3682,7 @@ impl Core {
             .ok_or_else(|| invalid_params("no charter published; run governance charter-init"))?;
         let kind = parse_proposal_kind(&params)?;
         let proposal = Proposal::new(self.wallet.address, params.title, params.body, kind, now)
-            .map_err(|e| invalid_params(e.to_string()))?;
+            .map_err(domain_refusal)?;
         let proposal_id = proposal.proposal_id.to_string();
 
         let mut log = AppendLog::new(&self.db);
@@ -3694,7 +3694,7 @@ impl Core {
             &charter,
             now,
         )
-        .map_err(|e| invalid_params(e.to_string()))?;
+        .map_err(governance_write_err)?;
         ok(&rpc::GovProposeResult { proposal_id })
     }
 
@@ -3717,7 +3717,7 @@ impl Core {
             &station.public_key(),
             now,
         )
-        .map_err(|e| invalid_params(e.to_string()))?;
+        .map_err(governance_write_err)?;
         let records = rrn_governance::proposal::proposal_records(
             &AppendLog::new(&self.db),
             &id,
@@ -3751,7 +3751,7 @@ impl Core {
             &station.public_key(),
             now,
         )
-        .map_err(|e| invalid_params(e.to_string()))?;
+        .map_err(governance_write_err)?;
         Ok(serde_json::json!({ "ok": true }))
     }
 
@@ -3847,7 +3847,7 @@ impl Core {
             &station,
             now,
         )
-        .map_err(|e| invalid_params(e.to_string()))?;
+        .map_err(governance_write_err)?;
         let active = self.declaration_active_now(declaration_hash, now)?;
         ok(&rpc::GovEmergencyActionResult {
             declaration_hash: declaration_hash.to_string(),
@@ -3891,7 +3891,7 @@ impl Core {
             &station,
             now,
         )
-        .map_err(|e| invalid_params(e.to_string()))?;
+        .map_err(governance_write_err)?;
         let active = self.declaration_active_now(target, now)?;
         ok(&rpc::GovEmergencyActionResult {
             declaration_hash: target.to_string(),
@@ -3924,7 +3924,7 @@ impl Core {
             &station.public_key(),
             now,
         )
-        .map_err(|e| invalid_params(e.to_string()))?;
+        .map_err(governance_write_err)?;
         let active = self.declaration_active_now(declaration_hash, now)?;
         ok(&rpc::GovEmergencyActionResult {
             declaration_hash: lapse_hash.to_string(),
@@ -6659,7 +6659,8 @@ impl Core {
                      below the Member band ({member_floor:.1}) the community now \
                      requires ({established} members are established, so the bootstrap \
                      grace has ended)"
-            )));
+            ))
+            .explained_by(&StationReason::ConfirmationNeedsStanding));
         }
 
         let mut engine =
@@ -6895,8 +6896,10 @@ impl Core {
             .map_err(internal)?;
         match state {
             Some(ListingState::Active(listing)) => Ok(listing),
-            Some(_) => Err(invalid_params("listing is not on offer")),
-            None => Err(invalid_params("no such listing on this station")),
+            Some(_) => Err(invalid_params("listing is not on offer")
+                .explained_by(&StationReason::ListingNotOnOffer)),
+            None => Err(invalid_params("no such listing on this station")
+                .explained_by(&StationReason::ListingNotOnOffer)),
         }
     }
 
@@ -7862,7 +7865,7 @@ impl BundleIngestError {
 fn vouch_append_err(e: VouchAppendError) -> Refusal {
     match e {
         VouchAppendError::Storage(e) => internal(e),
-        e => invalid_params(e.to_string()),
+        e => domain_refusal(e),
     }
 }
 
@@ -8378,7 +8381,7 @@ fn marketplace_err(e: rrn_marketplace::Error) -> Refusal {
     match e {
         Storage(_) | Tantivy(_) | Index(_) => internal(e),
         Listing(_) | Lifecycle(_) | Need(_) | Inquiry(_) | Contract(_) | SearchTextTooLong => {
-            invalid_params(e.to_string())
+            domain_refusal(e)
         }
     }
 }
@@ -8387,12 +8390,16 @@ fn marketplace_write_err(e: rrn_marketplace::Error) -> Refusal {
     marketplace_err(e).answered_as_invalid_params()
 }
 
-fn governance_write_err(e: impl std::error::Error + 'static) -> Refusal {
+fn governance_write_err(e: impl std::error::Error + HasReason + 'static) -> Refusal {
     if is_station_fault(&e) {
         internal(e).answered_as_invalid_params()
     } else {
-        invalid_params(e.to_string())
+        domain_refusal(e).not_the_stations_fault()
     }
+}
+
+fn domain_refusal<E: std::fmt::Display + HasReason>(e: E) -> Refusal {
+    invalid_params(e.to_string()).explained_by(&e)
 }
 
 /// Maps a ledger error to an RPC error, distinguishing caller mistakes
@@ -8401,7 +8408,7 @@ fn ledger_err(e: rrn_ledger::Error) -> Refusal {
     use rrn_ledger::Error::*;
     match e {
         Storage(_) | Invalid(_) => internal(e),
-        _ => invalid_params(e.to_string()),
+        _ => domain_refusal(e),
     }
 }
 
@@ -8433,7 +8440,7 @@ fn dispute_err(e: rrn_dispute::Error) -> Refusal {
         | BadReseat
         | NotReseatable
         | SubjectCannotReseat
-        | RequesterNotEstablished => invalid_params(e.to_string()),
+        | RequesterNotEstablished => domain_refusal(e),
     }
 }
 
@@ -18332,8 +18339,84 @@ mod tests {
 
         let (reply, logged) = dispatch(&mut core, &env);
 
-        assert_eq!(reply.error.unwrap().code, rpc::INVALID_PARAMS);
+        let error = reply.error.unwrap();
+        assert_eq!((error.code, error.reason), (rpc::INVALID_PARAMS, None));
         assert!(logged.is_empty(), "{logged:?}");
+    }
+
+    #[test]
+    fn a_refusal_the_station_words_itself_carries_its_code() {
+        let mut core = established_core();
+        let now = core.clock.now();
+        rrn_reputation::testutil::establish_members(&core.db, &core.station_keypair(), 3, now);
+        let refused_as = |core: &mut Core, env: &RequestEnvelope| {
+            let refusal = core.route_channel_method(env).unwrap_err();
+            refusal.reason().map(|r| r.slug())
+        };
+
+        let sender = Keypair::generate();
+        let receiver = Keypair::generate();
+        enroll(&core, &sender);
+        enroll(&core, &receiver);
+        let proposal = member_proposal(&sender, &receiver, 1000, 0, now, now + 3600);
+        let id = proposal.payload.id;
+        let env = envelope(
+            &sender,
+            "submit_proposal",
+            serde_json::json!({ "signed_proposal": record_hex(proposal.payload, &sender) }),
+        );
+        core.route_channel_method(&env).unwrap();
+        let confirmation = TransactionConfirmation {
+            proposal_id: id,
+            confirmer: addr_of(&receiver),
+            confirmed_at: now,
+        };
+        let env = envelope(
+            &receiver,
+            "submit_confirmation",
+            serde_json::json!({ "signed_confirmation": record_hex(confirmation, &receiver) }),
+        );
+        assert_eq!(
+            refused_as(&mut core, &env),
+            Some("station.confirmation_needs_standing")
+        );
+
+        let listing = channel_listing(&sender, "Eggs");
+        let opened = InquiryOpened::new(
+            listing.id,
+            addr_of(&receiver),
+            "Still there?".into(),
+            None,
+            now,
+        )
+        .unwrap();
+        let env = envelope(
+            &receiver,
+            "submit_inquiry",
+            serde_json::json!({ "signed_inquiry": record_hex(opened, &receiver) }),
+        );
+        assert_eq!(
+            refused_as(&mut core, &env),
+            Some("station.listing_not_on_offer")
+        );
+
+        call(
+            &mut core,
+            "governance_init_charter",
+            serde_json::json!({
+                "community_id": "commons",
+                "founder_secrets_hex": [hex(&sender.secret_key().to_bytes())],
+            }),
+        );
+        let env = envelope(
+            &sender,
+            "governance_submit_charter_signature",
+            serde_json::json!({ "charter_signature": hex(&sender.sign(b"late").to_bytes()) }),
+        );
+        assert_eq!(
+            refused_as(&mut core, &env),
+            Some("station.charter_already_published")
+        );
     }
 
     #[test]

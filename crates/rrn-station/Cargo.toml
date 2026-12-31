@@ -16,6 +16,7 @@ name = "station"
 path = "src/main.rs"
 
 [dependencies]
+rrn-reason = { path = "../rrn-reason", version = "0.1" }
 # All lower library crates, path + version (not a `*` wildcard, which
 # cargo-deny rejects).
 rrn-crypto = { path = "../rrn-crypto", version = "0.1" }

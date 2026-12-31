@@ -1014,6 +1014,22 @@ impl TryFrom<CBOR> for Listing {
 /// A [`Listing`] signed by its provider.
 pub type SignedListing = SignedPayload<Listing>;
 
+rrn_reason::reasons! {
+    ListingError = "marketplace.listing";
+    coded {
+        TitleTooLong { bytes, max } => "title_too_long",
+        DescriptionTooLong { bytes, max } => "description_too_long",
+    }
+    unassigned {
+        EmptyTitle, EmptyCommunity, UnknownCategory, NegativeAmount, ContradictoryPricing,
+        OracleTierOutOfRange, FederationVisibleNotYet, FederationOnlyNotYet,
+        MinReputationOutOfRange, ExpiryNotAfterCreation, RecurringNotAService,
+        RecurringZeroDuration, RecurringZeroPeriod, NegativePenalty, RecurringDurationTooLong,
+        RecurringPeriodTooShort, RecurringNoticeTooLong, PenaltyTooLarge,
+        RecurringPriceOutOfRange,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
