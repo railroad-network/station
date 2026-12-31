@@ -57,9 +57,13 @@ fn unlock_keeps_the_good_answers_and_asks_only_for_more() {
     let mut stdin = unlock.stdin.take().unwrap();
     let first = response(&request, &shards[0], &holders[0]);
     let second = response(&request, &shards[1], &holders[1]);
-    writeln!(stdin, "{first}\nrrnrecover-resp:not-base64\n").unwrap();
-    // A console that gave up has closed its end of the pipe.
-    let _ = writeln!(stdin, "{second}\n");
+    // One answer and a bad one, then a second Enter and a stray line, then the
+    // other answer.
+    write!(
+        stdin,
+        "{first}\nrrnrecover-resp:not-base64\n\n\nnot a response\n\n{second}\n\n"
+    )
+    .unwrap();
     drop(stdin);
 
     let mut rest = String::new();
@@ -69,6 +73,24 @@ fn unlock_keeps_the_good_answers_and_asks_only_for_more() {
         rest.contains("the volume key is rebuilt"),
         "the first holder's answer was not kept: {rest}"
     );
+}
+
+#[test]
+fn unlock_gives_up_when_its_input_closes() {
+    let (dir, _holders, _shards) = armed_boot_dir();
+    let mut unlock = station(dir.path(), &["unlock"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = unlock.stdin.take().unwrap();
+    stdin.write_all(b"rrnrecover-resp:not-base64\n\n").unwrap();
+    drop(stdin);
+
+    let output = unlock.wait_with_output().unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("reconstruct the volume key"), "{stderr}");
 }
 
 #[test]

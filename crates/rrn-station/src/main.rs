@@ -371,7 +371,8 @@ fn confirm_shares_recorded(vmk_address: &str) -> Result<()> {
 }
 
 /// Reads holder `rrnrecover-resp:` response lines from stdin until a blank line.
-fn read_response_batch(already_collected: usize) -> Result<Vec<String>> {
+/// `None` once stdin has closed with no response left to read.
+fn read_response_batch(already_collected: usize) -> Result<Option<Vec<String>>> {
     use std::io::BufRead;
     let mut responses = Vec::new();
     let stdin = std::io::stdin();
@@ -379,7 +380,7 @@ fn read_response_batch(already_collected: usize) -> Result<Vec<String>> {
         let line = line.context("read response")?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            break;
+            return Ok(Some(responses));
         }
         if trimmed.starts_with(rrn_station::recovery::RESPONSE_PREFIX) {
             responses.push(trimmed.to_string());
@@ -394,7 +395,7 @@ fn read_response_batch(already_collected: usize) -> Result<Vec<String>> {
             );
         }
     }
-    Ok(responses)
+    Ok((!responses.is_empty()).then_some(responses))
 }
 
 fn gather_ceremony_responses(session: &UnlockSession) -> Result<Vec<String>> {
@@ -402,20 +403,19 @@ fn gather_ceremony_responses(session: &UnlockSession) -> Result<Vec<String>> {
         "Paste each holder's response line below as it comes in. Press Enter on an empty line \
          when you have enough:"
     );
-    let mut responses = read_response_batch(0)?;
+    let mut responses = read_response_batch(0)?.unwrap_or_default();
     if responses.is_empty() {
         anyhow::bail!("no responses collected");
     }
     while let Err(e) = vmk::finish_unlock(session, &responses) {
         eprintln!("\n{e:#}");
         eprintln!(
-            "The responses so far are kept. Paste more, then press Enter on an empty line (an \
-             empty line alone gives up):"
+            "The responses so far are kept. Paste more, then press Enter on an empty line (Ctrl-D \
+             gives up):"
         );
-        let more = read_response_batch(responses.len())?;
-        if more.is_empty() {
+        let Some(more) = read_response_batch(responses.len())? else {
             return Err(e);
-        }
+        };
         responses.extend(more);
     }
     eprintln!("Enough responses: the volume key is rebuilt.");
