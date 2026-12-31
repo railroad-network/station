@@ -48,6 +48,9 @@ pub enum AddressParseError {
         /// The HRP actually found in the input.
         actual: String,
     },
+    /// The unused bits after the payload are not zero.
+    #[error("address is not in its canonical spelling")]
+    NonCanonicalPadding,
     /// The payload was the wrong size to be a 32-byte public key.
     #[error("address payload is {0} bytes, expected 32")]
     WrongLength(usize),
@@ -100,6 +103,13 @@ impl FromStr for Address {
                 actual: hrp.as_str().to_string(),
             });
         }
+
+        // 32 bytes leave four unused bits in the last data character. Any value
+        // there decodes to the same key, so only zero is accepted: one key, one
+        // lowercase and one uppercase spelling.
+        checked
+            .validate_segwit_padding()
+            .map_err(|_| AddressParseError::NonCanonicalPadding)?;
 
         let payload: Vec<u8> = checked.byte_iter().collect();
         let bytes: [u8; 32] = payload
@@ -231,8 +241,6 @@ mod tests {
 
     #[test]
     fn only_zero_padding_parses() {
-        // 32 bytes leave four unused bits in the last data character. Set each
-        // other value and recompute the checksum: same key, different text.
         let addr = Address::from_public_key(fixed_pubkey());
         let hrp = Hrp::parse(HRP).unwrap();
         let data: Vec<Fe32> = fixed_pubkey()

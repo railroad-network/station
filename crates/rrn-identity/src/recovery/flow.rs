@@ -84,6 +84,15 @@ pub enum RecoveryError {
         /// The cap ([`MAX_SHARES`]).
         max: u8,
     },
+    /// The same holder key was supplied twice.
+    #[error("holder number {position} repeats an earlier one")]
+    DuplicateHolder {
+        /// The second occurrence, counting from 1.
+        position: usize,
+    },
+    /// More answers or shards were supplied than one split can produce.
+    #[error("too many responses (max {MAX_SHARES})")]
+    TooManyResponses,
     /// The split parameters were invalid (e.g. threshold below 2 or above the
     /// holder count).
     #[error("invalid split parameters: {0}")]
@@ -137,6 +146,12 @@ impl RecoveryPackage {
             });
         }
         let total = total as u8;
+        // One person holding two shards counts twice toward the threshold.
+        for (i, holder) in holder_pubkeys.iter().enumerate() {
+            if holder_pubkeys[..i].contains(holder) {
+                return Err(RecoveryError::DuplicateHolder { position: i + 1 });
+            }
+        }
 
         // Split the secret seed, taking care to wipe the plaintext copy whether
         // or not the split succeeds.
@@ -231,43 +246,32 @@ impl RecoveryPackage {
     }
 }
 
-/// Reconstructs the wallet from `decrypted_shards` (any `threshold` of the
+/// Reconstructs the wallet from `decrypted_shards` (at least `threshold` of the
 /// holders' opened shards).
 ///
-/// Interpolates the secret key, re-derives the address, and verifies it matches
-/// the package's `original_address` — so wrong or insufficient shards are caught
-/// here (they reconstruct to a *different* key whose address won't match) rather
-/// than silently returning a bogus wallet. The recovered wallet carries the
-/// secret key and address; the original `metadata` and creation time are not in
-/// the package and are not restored (creation time is set to the package's).
+/// As [`reconstruct_wallet_for_address`], against the package's
+/// `original_address`. The recovered wallet carries the secret key and address;
+/// the original `metadata` and creation time are not in the package and are not
+/// restored (creation time is set to the package's).
 pub fn reconstruct_wallet(
     package: &RecoveryPackage,
     decrypted_shards: &[RawShard],
 ) -> Result<WalletContents, RecoveryError> {
-    let mut secret = reconstruct_secret(decrypted_shards)?;
-    let secret_key = SecretKey::from_bytes(secret);
-    secret.zeroize();
-
-    let address = Address::from_public_key(Keypair::from_secret(secret_key.clone()).public_key());
-    if address != package.recovery_metadata.original_address {
-        return Err(RecoveryError::AddressMismatch);
-    }
-
-    Ok(WalletContents {
-        secret_key,
-        address,
-        created_at: package.recovery_metadata.created_at,
-        metadata: BTreeMap::new(),
-    })
+    reconstruct_wallet_for_address_at(
+        decrypted_shards,
+        &package.recovery_metadata.original_address,
+        package.recovery_metadata.created_at,
+    )
 }
 
 /// Reconstructs the wallet from `decrypted_shards` and verifies the recovered
 /// address equals `expected` — the package-free counterpart to
-/// [`reconstruct_wallet`], used by the recovery ceremony (which learns the
-/// expected address from a backup archive or a persisted package rather than
-/// carrying the whole package). Supplying fewer than the threshold, or wrong,
-/// shards reconstructs a different key whose address will not match, and is
-/// rejected here.
+/// [`reconstruct_wallet`], for a caller that learns the expected address from a
+/// backup archive or a persisted package rather than carrying the whole package.
+///
+/// Wrong shards among enough good ones are left out: subsets are tried until one
+/// rebuilds `expected`. Too few good shards rebuild only other keys, whose
+/// addresses do not match, and are rejected.
 pub fn reconstruct_wallet_for_address(
     decrypted_shards: &[RawShard],
     expected: &Address,
@@ -276,29 +280,93 @@ pub fn reconstruct_wallet_for_address(
 }
 
 /// [`reconstruct_wallet_for_address`] with the recovered wallet's `created_at`
-/// supplied by the caller rather than read from the system clock — the
-/// injected-clock form the requester-side ceremony uses so a member device (or a
-/// test) sets the timestamp deterministically. The reconstructed identity is the
+/// supplied by the caller rather than read from the system clock, so a test
+/// sets the timestamp deterministically. The reconstructed identity is the
 /// same whatever `now` is; only the cosmetic `created_at` differs.
 pub fn reconstruct_wallet_for_address_at(
     decrypted_shards: &[RawShard],
     expected: &Address,
     now: i64,
 ) -> Result<WalletContents, RecoveryError> {
-    let mut secret = reconstruct_secret(decrypted_shards)?;
+    find_wallet(decrypted_shards, expected, now).map(|(wallet, _unused)| wallet)
+}
+
+/// The core count of the small computers a station runs on.
+const MAX_SEARCH_THREADS: usize = 4;
+
+/// Searches subsets of `shards` for one that rebuilds `expected`, and also
+/// returns the positions of the shards left out of it.
+///
+/// Larger subsets go first, so a few bad shards are found in few tries. Fewer
+/// than `2^MAX_SHARES` subsets are tried.
+///
+/// The key is always right. The positions do not say who is at fault: a
+/// threshold of shards from an earlier split rebuilds the same key, and the
+/// current ones may then be the ones left out.
+pub(super) fn find_wallet(
+    shards: &[RawShard],
+    expected: &Address,
+    now: i64,
+) -> Result<(WalletContents, Vec<usize>), RecoveryError> {
+    let n = shards.len();
+    if n > usize::from(MAX_SHARES) {
+        return Err(RecoveryError::TooManyResponses);
+    }
+    if n < 2 {
+        return Err(ReconstructError::InsufficientShards.into());
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(MAX_SEARCH_THREADS);
+    for size in (2..=n).rev() {
+        let found = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|first| {
+                    scope.spawn(move || {
+                        let mut subset = Vec::with_capacity(size);
+                        (0u32..1 << n)
+                            .filter(|picks| picks.count_ones() as usize == size)
+                            .skip(first)
+                            .step_by(threads)
+                            .find_map(|picks| {
+                                subset.clear();
+                                subset.extend(
+                                    (0..n)
+                                        .filter(|i| picks & (1 << i) != 0)
+                                        .map(|i| shards[i].clone()),
+                                );
+                                Some((picks, key_for(&subset, expected)?))
+                            })
+                    })
+                })
+                .collect();
+            // The lowest subset, so the answer does not depend on the thread count.
+            workers
+                .into_iter()
+                .filter_map(|worker| worker.join().expect("subset search does not panic"))
+                .min_by_key(|(picks, _)| *picks)
+        });
+        if let Some((picks, secret_key)) = found {
+            let wallet = WalletContents {
+                secret_key,
+                address: *expected,
+                created_at: now,
+                metadata: BTreeMap::new(),
+            };
+            return Ok((wallet, (0..n).filter(|i| picks & (1 << i) == 0).collect()));
+        }
+    }
+    Err(RecoveryError::AddressMismatch)
+}
+
+/// The key `shards` interpolate to, if it is the one behind `expected`.
+fn key_for(shards: &[RawShard], expected: &Address) -> Option<SecretKey> {
+    let mut secret = reconstruct_secret(shards).ok()?;
     let secret_key = SecretKey::from_bytes(secret);
     secret.zeroize();
-
-    let address = Address::from_public_key(Keypair::from_secret(secret_key.clone()).public_key());
-    if address != *expected {
-        return Err(RecoveryError::AddressMismatch);
-    }
-    Ok(WalletContents {
-        secret_key,
-        address,
-        created_at: now,
-        metadata: BTreeMap::new(),
-    })
+    let public = Keypair::from_secret(secret_key.clone()).public_key();
+    (public == *expected.public_key()).then_some(secret_key)
 }
 
 /// The parsed contents of a distributable shard payload
@@ -604,6 +672,10 @@ mod tests {
     fn one_person_cannot_hold_two_pieces() {
         let (wallet, holders) = wallet_and_holders(2);
         let [a, b] = [holders[0].public_key(), holders[1].public_key()];
-        assert!(RecoveryPackage::create(&wallet, &[a, a, b], 2).is_err());
+        let err = RecoveryPackage::create(&wallet, &[a, b, a], 2).unwrap_err();
+        assert!(
+            matches!(err, RecoveryError::DuplicateHolder { position: 3 }),
+            "{err:?}"
+        );
     }
 }

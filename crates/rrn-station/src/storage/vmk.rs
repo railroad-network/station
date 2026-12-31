@@ -24,9 +24,8 @@
 //! out-of-band (the fingerprint, not the unsigned request, is the
 //! authenticator), collects sealed
 //! `rrnrecover-resp:` shares, and reconstructs the VMK in memory — verified against
-//! the descriptor's address, so wrong or insufficient shards fail loudly.
+//! the descriptor's address, so too few good shards fail loudly.
 
-use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -38,12 +37,13 @@ use dcbor::prelude::*;
 use rrn_crypto::keypair::{Keypair, PublicKey, SecretKey};
 use rrn_crypto::serialize::{from_canonical_bytes, to_canonical_bytes};
 use rrn_identity::address::Address;
-use rrn_identity::recovery::ceremony::{self, RecoveryRequest};
-use rrn_identity::recovery::flow::{reconstruct_wallet_for_address, RecoveryPackage};
-use rrn_identity::recovery::shamir::RawShard;
+use rrn_identity::recovery::ceremony::{self, Answers, RecoveryRequest};
+use rrn_identity::recovery::flow::RecoveryPackage;
 use rrn_identity::wallet::WalletContents;
 
-use crate::recovery::{HolderShard, REQUEST_QR_PREFIX, RESPONSE_PREFIX, SHARD_QR_PREFIX};
+use crate::recovery::{
+    hold_responses, report_unused, HolderShard, REQUEST_QR_PREFIX, SHARD_QR_PREFIX,
+};
 
 /// A reconstructed (or freshly generated) Volume Master Key.
 ///
@@ -181,12 +181,11 @@ fn parse_holders(holders: &[String], threshold: u8) -> Result<Vec<PublicKey>> {
         );
     }
     let mut pubkeys = Vec::with_capacity(holders.len());
-    let mut seen = BTreeSet::new();
     for addr in holders {
         let parsed: Address = addr
             .parse()
             .with_context(|| format!("invalid holder address {addr:?}"))?;
-        if !seen.insert(addr.clone()) {
+        if pubkeys.contains(parsed.public_key()) {
             bail!("holder {addr} listed more than once");
         }
         pubkeys.push(*parsed.public_key());
@@ -312,33 +311,30 @@ pub fn begin_unlock(descriptor: &VmkDescriptor) -> (UnlockSession, String, Strin
 
 /// Completes a boot ceremony from a set of holders' `rrnrecover-resp:` responses:
 /// opens each with the session's ephemeral secret, reconstructs the VMK (verified
-/// against the session's VMK address, so too few or wrong responses fail loudly),
-/// and returns it. Nothing is written to disk.
+/// against the session's VMK address, so too few good responses fail loudly), and
+/// returns it. A response that cannot be opened, or does not fit, is reported and
+/// left out. Nothing is written to disk.
 pub fn finish_unlock(session: &UnlockSession, responses: &[String]) -> Result<Vmk> {
-    let mut shards: Vec<RawShard> = Vec::with_capacity(responses.len());
-    for resp in responses {
-        let body = resp
-            .trim()
-            .strip_prefix(RESPONSE_PREFIX)
-            .with_context(|| format!("a response is not an {RESPONSE_PREFIX} string"))?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(body.trim())
-            .context("a response is not valid base64")?;
-        let shard = ceremony::open_response(&bytes, session.recovery.secret_key())
-            .context("open a holder response (wrong ceremony, or corrupt)")?;
-        shards.push(shard);
-    }
+    let mut answers = Answers::default();
+    let lines = hold_responses(responses, |bytes| {
+        answers.add(ceremony::open_response(
+            bytes,
+            session.recovery.secret_key(),
+        )?)
+    });
 
-    let wallet = reconstruct_wallet_for_address(&shards, &session.vmk_address).context(
+    let (wallet, unused) = answers.reconstruct(&session.vmk_address, 0).context(
         "reconstruct the volume key — gather responses from more holders (need the threshold), \
          or a response did not belong to this ceremony",
     )?;
+    report_unused(&lines, &unused);
     Ok(Vmk(wallet.secret_key.clone()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recovery::RESPONSE_PREFIX;
 
     /// Builds `n` holder keypairs and their addresses.
     fn holders(n: usize) -> (Vec<Keypair>, Vec<String>) {
@@ -442,7 +438,6 @@ mod tests {
         let vmk = Vmk::generate();
         let (kps, addrs) = holders(3);
         let (_pkg, descriptor, shards) = arm(&vmk, &addrs, 2).unwrap();
-        // An earlier split of the same key: its holder still has the old piece.
         let (_old_pkg, _, old_shards) = arm(&vmk, &addrs, 2).unwrap();
         let (session, req_qr, _fp) = begin_unlock(&descriptor);
         let (_other, other_qr, _fp) = begin_unlock(&descriptor);

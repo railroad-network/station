@@ -709,6 +709,10 @@ request QR reached them intact.) With enough responses in, you choose a
 **new passphrase** and the station is yours again. Take a fresh backup
 immediately — the old archives still answer only to the old key wrapping.
 
+A wrong or outdated response does not stop the recovery, as long as a threshold
+of good ones are in: the station says which response it did not use, which means
+some holder's piece is out of date or wrong, so arm recovery again. So gather a holder or two more than the threshold.
+
 `--from-backup` restores the ledger and pairings; the archived `config.toml` is
 written beside as `config.toml.restored` for you to review — it is never adopted
 automatically. Archives made before this release are unsigned and the
@@ -879,7 +883,8 @@ station status          # shows "state volume: LOCKED (not mounted)"
 station unlock          # prints a request QR + a 16-character fingerprint (XXXX-XXXX-XXXX-XXXX)
 #   Read all four groups aloud. Each holder confirms it matches on their end,
 #   THEN scans the request in their wallet's "help recover" flow and reads you
-#   back a response line. Paste K responses; the volume mounts.
+#   back a response line. Paste K responses or more; the volume mounts.
+#   A wrong response is named and left out, so one spare holder helps.
 station run             # now the daemon starts normally
 ```
 

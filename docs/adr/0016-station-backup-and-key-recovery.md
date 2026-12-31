@@ -428,3 +428,25 @@ only members' receipts or a replica reveal that.
 [`rrn-identity::wallet`]: ../../crates/rrn-identity/src/wallet.rs
 [`rrn-identity::sealed`]: ../../crates/rrn-identity/src/sealed.rs
 [`rrn-identity::recovery`]: ../../crates/rrn-identity/src/recovery/mod.rs
+
+## Clarification (2026-12-31) — one wrong piece does not block a recovery
+
+A holder can answer with a wrong piece: one kept from an earlier split, a damaged
+one, or a forgery sealed to the ceremony's public key. Combining every answer let
+one such piece defeat any number of good ones. Every ceremony (a member's own
+key, the station's key, and the encrypted profile's unlock and re-split) now
+treats the answers as claims to be tested:
+
+- The requester keeps up to 16 distinct answers, two different ones with the same
+  piece number included, and refuses a number outside 1 to 16.
+- It tries subsets of them, largest first. The address check, which was already
+  the test of a correct key, picks the subset. A wrong key is never returned.
+- The station and `rrn` set aside a response they cannot open, instead of ending
+  the ceremony, and name the responses the key was rebuilt without. That list
+  does not say who is at fault: a threshold of pieces from an earlier split
+  rebuilds the same key, and the current ones may then be left out.
+- A circle lists a holder once, compared by key. A circle made earlier with a
+  repeated holder still recovers.
+
+Enough honest holders are still needed: at least the threshold. No wire format
+changes. A piece still carries no proof of who made it.
