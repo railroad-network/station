@@ -567,6 +567,111 @@ async fn vouch_is_online_only() {
     h.shutdown().await;
 }
 
+/// Queues `record` at `position` as an older wallet would have, past every
+/// check the current one makes before signing.
+fn queue_behind_the_wallet(home: &Path, position: u64, record: &SignedProposal) {
+    let kp = member_key(home);
+    let author = Address::from_public_key(kp.public_key());
+    let db = Database::open(&home.join("wallet.db")).unwrap();
+    let mut store = OutboxStore::new(&db);
+    let prev = store
+        .head(&author.public_key().to_bytes())
+        .unwrap()
+        .unwrap()
+        .entry_hash;
+    let entry = OutboxEntry::wrapping(author, position, Hash::from_bytes(prev), record, now_secs());
+    let signed = SignedPayload::sign(entry, &kp);
+    let envelope = rrn_crypto::serialize::to_canonical_bytes(EntryEnvelope::from_signed(&signed));
+    store
+        .append_with(
+            rrn_storage::outbox::NewOutboxEntry {
+                author: author.public_key().to_bytes(),
+                position,
+                entry_hash: signed.payload.entry_hash().to_bytes(),
+                prev_hash: prev,
+                record_hash: signed.payload.record_hash().to_bytes(),
+                record_kind: "rrn.tx.proposal",
+                envelope: &envelope,
+                authored_at: now_secs(),
+            },
+            || Ok(()),
+        )
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_over_its_limit_is_named_and_never_signed() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    let long = "\u{e9}".repeat(1500);
+    let tx = "00".repeat(32);
+
+    let stderr = wfail(
+        &home,
+        Some(PASS),
+        &["pay", &h.station_addr, "1.00", "--memo", &long],
+    )
+    .await;
+    assert!(stderr.contains("memo is 3000 bytes"), "got: {stderr}");
+    let stderr = wfail(&home, Some(PASS), &["dispute", &tx, "--reason", &long]).await;
+    assert!(stderr.contains("reason is 3000 bytes"), "got: {stderr}");
+    let statement = "a".repeat(1025);
+    let stderr = wfail(
+        &home,
+        Some(PASS),
+        &[
+            "vouch",
+            &h.station_addr,
+            "--statement",
+            &statement,
+            "--stake",
+            "0",
+        ],
+    )
+    .await;
+    assert!(stderr.contains("1025 bytes"), "got: {stderr}");
+    assert_eq!(pending_rows(&home, &member), 0, "nothing was queued");
+
+    // The next record takes the position and nonce the refused ones never used.
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+
+    // One an older wallet queued is named when the station refuses it.
+    let oversize = TransactionProposal::new(
+        member.parse().unwrap(),
+        h.station_addr.parse().unwrap(),
+        100,
+        Some(long),
+        1,
+        now_secs(),
+        now_secs() + 86_400,
+    );
+    let record_hash = hex(&oversize.id.to_bytes());
+    queue_behind_the_wallet(
+        &home,
+        1,
+        &SignedProposal::sign(oversize, &member_key(&home)),
+    );
+    let submit_home = home.clone();
+    let (ok, stdout, stderr) =
+        tokio::task::spawn_blocking(move || run_wallet(&submit_home, Some(PASS), &["submit"]))
+            .await
+            .unwrap();
+    assert!(ok, "{stderr}");
+    assert!(
+        stdout.contains("\"applied\": 2") || stdout.contains("\"applied\":2"),
+        "{stdout}"
+    );
+    let named = stderr
+        .lines()
+        .find(|l| l.contains("memo is 3000 bytes"))
+        .unwrap_or_else(|| panic!("no line names the oversize record: {stderr}"));
+    assert!(named.contains(&record_hash[..8]), "{named}");
+    h.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cert_backed_spend_and_return() {
     let h = Harness::start(false).await;

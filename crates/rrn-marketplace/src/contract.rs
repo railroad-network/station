@@ -1586,6 +1586,50 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn performance_metrics_are_bounded_at_admission_only() {
+        let db = open_log_db();
+        let mut log = AppendLog::new(&db);
+        let provider = Keypair::generate();
+        let buyer = Keypair::generate();
+        let station = Keypair::generate();
+        let listing = publish(&mut log, &provider);
+        let inquiry_id = agree_inquiry(&mut log, &buyer, &provider, &station, &listing);
+        let with_metrics = |count: usize, key: usize, value: usize| {
+            let mut t = terms(PRICE);
+            for i in 0..count {
+                t.performance_metrics
+                    .insert(format!("{i:0>key$}"), "v".repeat(value));
+            }
+            contract_of(&buyer, &provider, inquiry_id, &listing, t)
+        };
+        let append = |log: &mut AppendLog, signed| {
+            append_service_contract(log, signed, &station.public_key(), &admit_all(), NOW)
+        };
+
+        for (count, key, value) in [(17, 2, 1), (1, 65, 1), (1, 2, 257)] {
+            let refused = append(&mut log, with_metrics(count, key, value));
+            assert!(refused.is_err(), "{count} of {key} + {value} bytes");
+        }
+
+        append(&mut log, with_metrics(16, 64, 256)).unwrap();
+
+        // An oversize contract already on the log is still a standing order.
+        let other = Keypair::generate();
+        let inquiry_id = agree_inquiry(&mut log, &other, &provider, &station, &listing);
+        let mut t = terms(PRICE);
+        t.performance_metrics
+            .insert("k".repeat(200_000), "v".into());
+        let oversize = contract_of(&other, &provider, inquiry_id, &listing, t);
+        let contract_id = oversize.payload.contract_id;
+        log.append(oversize, NOW).unwrap();
+        assert!(
+            contract_records(&log, &contract_id, &station.public_key(), &admit_all())
+                .unwrap()
+                .is_some()
+        );
+    }
+
     // --- termination + state machine -------------------------------------
 
     #[test]
