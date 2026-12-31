@@ -46,6 +46,8 @@ def check(directory):
         jobs = workflow.get("jobs") or {}
         if path.name == "ci.yml":
             yield from check_gate(jobs)
+            if "pull_request_target" in triggers(workflow):
+                yield "ci.yml: has a pull_request_target trigger; the gate only checks the base of a pull_request run"
         elif triggers(workflow) & {"pull_request", "pull_request_target"}:
             yield f"{path.name}: has a pull_request trigger; only ci.yml may, so the gate sees every job"
         for name, job in jobs.items():
