@@ -1,0 +1,437 @@
+{
+  "reasons": [
+    {
+      "methods": [
+        "any"
+      ],
+      "params": {},
+      "reason": "station.internal",
+      "sentence": "Your station had a problem. Tell whoever runs it."
+    },
+    {
+      "methods": [
+        "any write"
+      ],
+      "params": {},
+      "reason": "station.read_only",
+      "sentence": "This station only shows records. Connect to your community’s main station to send this."
+    },
+    {
+      "methods": [
+        "submit_inquiry"
+      ],
+      "params": {},
+      "reason": "station.listing_not_on_offer",
+      "sentence": "This listing is no longer on offer."
+    },
+    {
+      "methods": [
+        "submit_confirmation"
+      ],
+      "params": {},
+      "reason": "station.confirmation_needs_standing",
+      "sentence": "Confirming a payment this large needs Member standing. Build your standing first."
+    },
+    {
+      "methods": [
+        "governance_submit_charter_signature"
+      ],
+      "params": {},
+      "reason": "station.charter_already_published",
+      "sentence": "The charter already has enough signatures."
+    },
+    {
+      "methods": [
+        "submit_proposal",
+        "cert_request"
+      ],
+      "params": {
+        "expected": "count",
+        "got": "count"
+      },
+      "reason": "ledger.bad_nonce",
+      "sentence": "This arrived out of order. Try again. If that fails, send anything still waiting, sync with your station, then try again."
+    },
+    {
+      "methods": [
+        "submit_confirmation"
+      ],
+      "params": {},
+      "reason": "ledger.expired",
+      "sentence": "This request has expired. Ask the sender to make it again."
+    },
+    {
+      "methods": [
+        "submit_proposal"
+      ],
+      "params": {
+        "max": "count",
+        "tier": "count"
+      },
+      "reason": "ledger.tier_not_supported",
+      "sentence": "This amount is too large for one payment."
+    },
+    {
+      "methods": [
+        "submit_proposal",
+        "submit_confirmation",
+        "submit_contract",
+        "cert_request"
+      ],
+      "params": {
+        "floor_centi": "centicommons",
+        "projected_centi": "centicommons"
+      },
+      "reason": "ledger.debt_floor_exceeded",
+      "sentence": "This would take your balance to {projected_centi}, below the lowest allowed, {floor_centi}."
+    },
+    {
+      "methods": [
+        "submit_proposal",
+        "submit_confirmation",
+        "submit_contract",
+        "cert_request"
+      ],
+      "params": {
+        "projected_centi": "centicommons"
+      },
+      "reason": "ledger.not_enrolled",
+      "sentence": "You’re not enrolled in this community, so you can only spend what you hold. Ask whoever runs your station."
+    },
+    {
+      "methods": [
+        "submit_confirmation"
+      ],
+      "params": {},
+      "reason": "ledger.already_confirmed",
+      "sentence": "You’ve already confirmed this."
+    },
+    {
+      "methods": [
+        "submit_confirmation"
+      ],
+      "params": {},
+      "reason": "ledger.no_longer_open",
+      "sentence": "This payment can’t be confirmed any more. It was settled, cancelled or disputed."
+    },
+    {
+      "methods": [
+        "submit_dispute"
+      ],
+      "params": {},
+      "reason": "ledger.not_confirmed",
+      "sentence": "This payment can’t be disputed now."
+    },
+    {
+      "methods": [
+        "submit_dispute_response"
+      ],
+      "params": {},
+      "reason": "ledger.not_disputed",
+      "sentence": "This dispute is no longer open."
+    },
+    {
+      "methods": [
+        "submit_dispute"
+      ],
+      "params": {},
+      "reason": "ledger.dispute_window_closed",
+      "sentence": "The time to dispute this payment has passed."
+    },
+    {
+      "methods": [
+        "submit_dispute",
+        "submit_dispute_response"
+      ],
+      "params": {},
+      "reason": "ledger.dispute_reason_too_long",
+      "sentence": "Your text is too long. Shorten it and send it again."
+    },
+    {
+      "methods": [
+        "submit_dispute_response"
+      ],
+      "params": {},
+      "reason": "ledger.already_responded",
+      "sentence": "You’ve already responded to this dispute."
+    },
+    {
+      "methods": [
+        "cert_request"
+      ],
+      "params": {
+        "cap_centi": "centicommons",
+        "max": "centicommons"
+      },
+      "reason": "ledger.invalid_certificate_cap",
+      "sentence": "Ask for an amount above zero and no more than {max}."
+    },
+    {
+      "methods": [
+        "cert_request"
+      ],
+      "params": {
+        "max": "count",
+        "reserving": "count"
+      },
+      "reason": "ledger.too_many_certificates",
+      "sentence": "You already hold {reserving} certificates and the most allowed is {max}. Return one first."
+    },
+    {
+      "methods": [
+        "submit_verdict",
+        "submit_escalation",
+        "submit_escalation_ballot"
+      ],
+      "params": {},
+      "reason": "dispute.not_disputed",
+      "sentence": "This dispute is no longer open."
+    },
+    {
+      "methods": [
+        "submit_verdict",
+        "submit_equivocation_ballot"
+      ],
+      "params": {},
+      "reason": "dispute.not_seated",
+      "sentence": "You don’t hold a seat on this panel."
+    },
+    {
+      "methods": [
+        "submit_verdict",
+        "submit_escalation",
+        "submit_escalation_ballot",
+        "submit_equivocation_ballot"
+      ],
+      "params": {},
+      "reason": "dispute.window_closed",
+      "sentence": "The time for this has passed."
+    },
+    {
+      "methods": [
+        "submit_verdict",
+        "submit_escalation_ballot",
+        "submit_equivocation_ballot"
+      ],
+      "params": {},
+      "reason": "dispute.already_voted",
+      "sentence": "You’ve already voted."
+    },
+    {
+      "methods": [
+        "submit_escalation"
+      ],
+      "params": {},
+      "reason": "dispute.not_escalatable",
+      "sentence": "This dispute can’t be escalated right now."
+    },
+    {
+      "methods": [
+        "submit_escalation"
+      ],
+      "params": {},
+      "reason": "dispute.already_escalated",
+      "sentence": "This dispute has already gone to the community."
+    },
+    {
+      "methods": [
+        "submit_escalation_ballot"
+      ],
+      "params": {},
+      "reason": "dispute.voter_not_established",
+      "sentence": "Only members who were established when this went to the community can vote."
+    },
+    {
+      "methods": [
+        "submit_equivocation_reseat"
+      ],
+      "params": {},
+      "reason": "dispute.not_reseatable",
+      "sentence": "This case can’t get a new jury right now."
+    },
+    {
+      "methods": [
+        "submit_equivocation_reseat"
+      ],
+      "params": {},
+      "reason": "dispute.subject_cannot_reseat",
+      "sentence": "You can’t ask for a new jury on your own case."
+    },
+    {
+      "methods": [
+        "submit_equivocation_reseat"
+      ],
+      "params": {},
+      "reason": "dispute.requester_not_established",
+      "sentence": "Only established members can ask for a new jury."
+    },
+    {
+      "methods": [
+        "marketplace_search"
+      ],
+      "params": {},
+      "reason": "marketplace.search_text_too_long",
+      "sentence": "Your search is too long. Use fewer words."
+    },
+    {
+      "methods": [
+        "submit_listing"
+      ],
+      "params": {
+        "bytes": "bytes",
+        "max": "bytes"
+      },
+      "reason": "marketplace.listing.title_too_long",
+      "sentence": "The title is too long. Shorten it."
+    },
+    {
+      "methods": [
+        "submit_listing",
+        "submit_listing_update"
+      ],
+      "params": {
+        "bytes": "bytes",
+        "max": "bytes"
+      },
+      "reason": "marketplace.listing.description_too_long",
+      "sentence": "The description is too long. Shorten it."
+    },
+    {
+      "methods": [
+        "submit_listing_update",
+        "submit_listing_close"
+      ],
+      "params": {},
+      "reason": "marketplace.lifecycle.already_closed",
+      "sentence": "This listing is already closed."
+    },
+    {
+      "methods": [
+        "submit_inquiry",
+        "submit_inquiry_message"
+      ],
+      "params": {
+        "bytes": "bytes",
+        "max": "bytes"
+      },
+      "reason": "marketplace.inquiry.message_too_long",
+      "sentence": "Your message is too long. Shorten it."
+    },
+    {
+      "methods": [
+        "submit_inquiry_message",
+        "submit_inquiry_close"
+      ],
+      "params": {},
+      "reason": "marketplace.inquiry.already_closed",
+      "sentence": "This conversation is already closed."
+    },
+    {
+      "methods": [
+        "submit_inquiry_close"
+      ],
+      "params": {},
+      "reason": "marketplace.inquiry.agreed_not_buyers_offer",
+      "sentence": "The buyer’s offer has changed. Check it and try again."
+    },
+    {
+      "methods": [
+        "submit_contract"
+      ],
+      "params": {
+        "amount_centi": "centicommons",
+        "max": "centicommons"
+      },
+      "reason": "marketplace.contract.amount_out_of_range",
+      "sentence": "A recurring service can charge at most {max} each time. Agree a lower price."
+    },
+    {
+      "methods": [
+        "submit_contract"
+      ],
+      "params": {},
+      "reason": "marketplace.contract.already_contracted",
+      "sentence": "This agreement already has a contract."
+    },
+    {
+      "methods": [
+        "submit_contract_termination"
+      ],
+      "params": {},
+      "reason": "marketplace.contract.already_terminated",
+      "sentence": "This contract is already ending."
+    },
+    {
+      "methods": [
+        "governance_submit_cosign"
+      ],
+      "params": {},
+      "reason": "governance.proposal.window_closed",
+      "sentence": "Co-signing on this proposal has closed."
+    },
+    {
+      "methods": [
+        "governance_submit_cosign"
+      ],
+      "params": {},
+      "reason": "governance.proposal.cosigner_not_established",
+      "sentence": "Only members who were established when this proposal opened can co-sign."
+    },
+    {
+      "methods": [
+        "governance_submit_cosign"
+      ],
+      "params": {},
+      "reason": "governance.proposal.already_cosigned",
+      "sentence": "You’ve already co-signed this proposal."
+    },
+    {
+      "methods": [
+        "governance_submit_vote"
+      ],
+      "params": {},
+      "reason": "governance.vote.outside_voting_window",
+      "sentence": "Voting on this proposal has closed."
+    },
+    {
+      "methods": [
+        "governance_submit_vote"
+      ],
+      "params": {},
+      "reason": "governance.vote.voter_not_established",
+      "sentence": "Only members who were established when the voter list for this proposal was fixed can vote."
+    },
+    {
+      "methods": [
+        "governance_submit_vote"
+      ],
+      "params": {},
+      "reason": "governance.vote.already_voted",
+      "sentence": "You’ve already voted on this proposal."
+    },
+    {
+      "methods": [
+        "governance_submit_charter_signature"
+      ],
+      "params": {},
+      "reason": "governance.charter.non_founder_signer",
+      "sentence": "Only the declared founders can sign this charter."
+    },
+    {
+      "methods": [
+        "governance_submit_charter_signature"
+      ],
+      "params": {},
+      "reason": "governance.charter.bad_signature",
+      "sentence": "The charter you signed doesn’t match the station’s. Open it again and sign."
+    },
+    {
+      "methods": [
+        "governance_submit_charter_signature"
+      ],
+      "params": {},
+      "reason": "governance.charter.already_signed",
+      "sentence": "You’ve already signed this charter."
+    }
+  ]
+}

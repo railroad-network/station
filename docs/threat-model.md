@@ -4211,6 +4211,18 @@ pipeline enforces.
   amount and a shortened address on a lock screen that allows content.
   *Status:* the phone app does not meet this yet (RRN-M-027), and `rrn wallet`
   prints a memo as it is (RRN-A-045).
+- **Reason params** (ADR-0037 §1). *Threat:* the `params` beside a refusal's
+  `reason` hand a member another member's balance or address, or text a third
+  party wrote that a reader then draws inside its own sentence. *Mitigation:*
+  `params` hold only the fields each error enum's table names, and a table can
+  name only integers (`rrn_reason::Param`), so no address, memo, path or
+  storage error fits. A balance in `params` is the signer's own: the member
+  channel refuses a record its sender did not sign before any floor is checked.
+  A station failure sends `station.internal` with no `params`. *Residual risk:*
+  an integer field added to a table is published, so each one needs a reviewer
+  to ask whose it is. A dishonest station can name any known reason, as it could
+  always refuse falsely. `message` is unchanged and still carries diagnostic
+  text, storage errors included, which a reader must not treat as its own words.
 
 ### DTN bundle ingest (station, ADR-0020)
 

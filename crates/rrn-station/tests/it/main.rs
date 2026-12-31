@@ -25,6 +25,7 @@ mod offline_lifecycle;
 mod outage_72h;
 mod pairing;
 mod peer_port;
+mod reason_registry;
 mod record_sizes;
 mod refusals;
 mod reticulum_spike;
