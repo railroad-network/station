@@ -251,7 +251,7 @@ fn extract_pubkey(map: &dcbor::Map, key: &str) -> Result<PublicKey, dcbor::Error
 /// (ADR-0037 §1, `docs/spec/rpc-error-reasons.md`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResponseError {
-    /// One of the `-326xx` codes ([`crate::rpc`]).
+    /// One of the codes [`crate::rpc`] declares.
     pub code: i32,
     /// Diagnostic text; not meant to be machine-matched.
     pub message: String,
