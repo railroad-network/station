@@ -36,6 +36,7 @@ use rrn_identity::address::Address;
 use rrn_identity::sealed::{self, SealedBox, TRANSPORT_CONTEXT};
 use rrn_station::channel_client::{ChannelClient, ChannelClientError, SentRequest};
 use rrn_station::core::{hex, unhex};
+use rrn_station::refusal::Refusal;
 use rrn_station::rpc_envelope::{
     frame_signed_request, frame_signed_response, parse_signed_request, request_hash,
     request_payload_bytes, response_signed_message, ReplyBinding, RequestEnvelope,
@@ -161,7 +162,7 @@ fn build_fixture(sealed_ok_reply: String) -> Fixture {
     let binding = ReplyBinding::for_request(&authenticated);
 
     let ok = ResponseEnvelope::ok(&binding, "{\"balance_centi\":2400}".into());
-    let err = ResponseEnvelope::err(&binding, -32601, "method not found".into());
+    let err = ResponseEnvelope::err(&binding, Refusal::method_not_found("method not found"));
     let other_request = ReplyBinding {
         request_hash: request_hash(b"a different request payload"),
         ..binding

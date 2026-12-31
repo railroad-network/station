@@ -23,6 +23,7 @@ mod offline_lifecycle;
 mod outage_72h;
 mod pairing;
 mod peer_port;
+mod refusals;
 mod reticulum_spike;
 mod rpc_channel;
 mod sms_carrier;

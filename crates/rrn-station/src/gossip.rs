@@ -38,6 +38,7 @@ use rrn_storage::log::StoredPayload;
 
 use crate::clock::Clock;
 use crate::core::{stored_from_parts, CoreHandle};
+use crate::refusal::Refusal;
 use crate::rpc::{self, Request, Response};
 use crate::rpc_client::{
     read_line_bounded, request_response, LineError, MAX_LOG_RANGE_ENTRIES, MAX_PAGES_PER_ROUND,
@@ -336,14 +337,14 @@ async fn handle_peer_conn(
             Ok(Err(LineError::TooLong { max })) => {
                 let response = Response::err(
                     "",
-                    rpc::INVALID_REQUEST,
-                    format!("request line exceeds {max} bytes"),
+                    Refusal::invalid_request(format!("request line exceeds {max} bytes")),
                 );
                 write_line(&mut write_half, &response).await?;
                 return Ok(());
             }
             Ok(Err(LineError::NotUtf8)) => {
-                let response = Response::err("", rpc::INVALID_REQUEST, "bad request: not UTF-8");
+                let response =
+                    Response::err("", Refusal::invalid_request("bad request: not UTF-8"));
                 write_line(&mut write_half, &response).await?;
                 continue;
             }
@@ -360,7 +361,7 @@ async fn handle_peer_conn(
 
         let response = match serde_json::from_str::<Request>(trimmed) {
             Ok(req) => dispatch_peer(&req, source, &core, gate).await,
-            Err(e) => Response::err("", rpc::INVALID_REQUEST, format!("bad request: {e}")),
+            Err(e) => Response::err("", Refusal::invalid_request(format!("bad request: {e}"))),
         };
         write_line(&mut write_half, &response).await?;
     }
@@ -397,11 +398,7 @@ async fn dispatch_peer(
     let method = req.method.as_str();
     if matches!(method, "peer_handshake" | "log_tail" | "log_range") && !gate.admit(source, method)
     {
-        return Response::err(
-            req.id.clone(),
-            rpc::PEER_NOT_ALLOWED,
-            rpc::PEER_NOT_ALLOWED_MESSAGE,
-        );
+        return Response::err(req.id.clone(), Refusal::peer_not_allowed());
     }
     match method {
         "peer_handshake" => {
@@ -431,14 +428,13 @@ async fn dispatch_peer(
                 ),
                 // Fail the puller's round visibly rather than serve an empty
                 // page it would read as "nothing more".
-                None => Response::err(req.id.clone(), rpc::INTERNAL_ERROR, "log read failed"),
+                None => Response::err(req.id.clone(), Refusal::internal("log read failed")),
             },
-            Err(e) => Response::err(req.id.clone(), rpc::INVALID_PARAMS, format!("{e}")),
+            Err(e) => Response::err(req.id.clone(), Refusal::invalid_params(format!("{e}"))),
         },
         other => Response::err(
             req.id.clone(),
-            rpc::METHOD_NOT_FOUND,
-            format!("unknown peer method: {other}"),
+            Refusal::method_not_found(format!("unknown peer method: {other}")),
         ),
     }
 }
@@ -446,7 +442,7 @@ async fn dispatch_peer(
 fn reply<T: Serialize>(req: &Request, value: &T) -> Response {
     match serde_json::to_value(value) {
         Ok(v) => Response::ok(req.id.clone(), v),
-        Err(e) => Response::err(req.id.clone(), rpc::INTERNAL_ERROR, format!("{e}")),
+        Err(e) => Response::err(req.id.clone(), Refusal::internal(e)),
     }
 }
 

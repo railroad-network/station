@@ -16,6 +16,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::refusal::Refusal;
+
 /// The request was not a well-formed envelope. (JSON-RPC convention.)
 pub const INVALID_REQUEST: i32 = -32600;
 /// No method with the requested name exists.
@@ -75,14 +77,11 @@ impl Response {
     }
 
     /// An error response for request `id`.
-    pub fn err(id: impl Into<String>, code: i32, message: impl Into<String>) -> Self {
+    pub fn err(id: impl Into<String>, refusal: Refusal) -> Self {
         Response {
             id: id.into(),
             result: None,
-            error: Some(RpcError {
-                code,
-                message: message.into(),
-            }),
+            error: Some(refusal.into()),
         }
     }
 }

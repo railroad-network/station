@@ -114,6 +114,7 @@ use crate::paired::PairedMobiles;
 use crate::pairing::{
     self, PairError, PairFinish, PairFinished, PairOffer, PairStart, PendingPair, PendingStage,
 };
+use crate::refusal::Refusal;
 use crate::reputation_view;
 use crate::rpc_client::{MAX_LOG_RANGE_ENTRIES, MAX_LOG_RANGE_PAGE_BYTES};
 use crate::rpc_envelope::{self, ChannelError, ReplyBinding, RequestEnvelope, ResponseEnvelope};
@@ -381,17 +382,10 @@ impl CoreHandle {
     pub async fn call(&self, request: rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
         let (reply, rx) = oneshot::channel();
         if self.tx.send(Command::Call { request, reply }).is_err() {
-            return Err(rpc::RpcError {
-                code: rpc::INTERNAL_ERROR,
-                message: "core stopped".into(),
-            });
+            return Err(Refusal::internal("core stopped").into());
         }
-        rx.await.unwrap_or_else(|_| {
-            Err(rpc::RpcError {
-                code: rpc::INTERNAL_ERROR,
-                message: "core dropped reply".into(),
-            })
-        })
+        rx.await
+            .unwrap_or_else(|_| Err(Refusal::internal("core dropped reply").into()))
     }
 
     /// Triggers a settlement sweep; returns the number settled.
@@ -915,14 +909,14 @@ impl Core {
                 // the reply names what happened instead of "core dropped reply".
                 match std::panic::catch_unwind(AssertUnwindSafe(|| self.handle_call(&request))) {
                     Ok(result) => {
-                        let _ = reply.send(result);
+                        let _ = reply.send(result.map_err(Into::into));
                     }
                     Err(payload) => {
                         tracing::error!(method = %request.method, "RPC handler panicked");
-                        let _ = reply.send(Err(rpc::RpcError {
-                            code: rpc::INTERNAL_ERROR,
-                            message: "the station hit an internal error and is restarting".into(),
-                        }));
+                        let _ = reply.send(Err(Refusal::internal(
+                            "the station hit an internal error and is restarting",
+                        )
+                        .into()));
                         std::panic::resume_unwind(payload);
                     }
                 }
@@ -1108,7 +1102,7 @@ impl Core {
 
     // --- public RPC dispatch ------------------------------------------------
 
-    fn handle_call(&mut self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn handle_call(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         // A read-replica admits nothing (ADR-0020 §7): every write method the
         // operator socket exposes is refused with a typed [`rpc::READ_REPLICA`]
         // error naming the writer as the place to submit. The check is an
@@ -1120,7 +1114,7 @@ impl Core {
         if self.role == crate::config::StationRole::Replica
             && !operator_method_is_replica_safe(&req.method)
         {
-            return Err(read_replica_rpc_error(&req.method));
+            return Err(read_replica_refusal(&req.method));
         }
         match req.method.as_str() {
             // Test-only: a handler that panics, to exercise the core loop's
@@ -1232,14 +1226,13 @@ impl Core {
             "dtn_push" => self.m_dtn_push(req),
             "dtn_bind" => self.m_dtn_bind(req),
             "dtn_pushes" => self.m_dtn_pushes(),
-            other => Err(rpc::RpcError {
-                code: rpc::METHOD_NOT_FOUND,
-                message: format!("unknown method: {other}"),
-            }),
+            other => Err(Refusal::method_not_found(format!(
+                "unknown method: {other}"
+            ))),
         }
     }
 
-    fn m_whoami(&self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_whoami(&self) -> Result<serde_json::Value, Refusal> {
         // Bootstrap-grace status (widened in ADR-0015): while fewer
         // than the threshold of members are established, the community runs under
         // grace across all three subsystems at once — any member may confirm a
@@ -1270,7 +1263,7 @@ impl Core {
     /// per-peer reachability (from the gossip loop's shared state), the mobile
     /// listener's advertised/bound state, and the pending outbox/receipt depths.
     /// Everything is recomputed here; nothing new is stored.
-    fn m_status(&self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_status(&self) -> Result<serde_json::Value, Refusal> {
         use std::sync::atomic::Ordering;
         let now = self.clock.now();
         let established = rrn_reputation::staking::established_member_count(
@@ -1349,7 +1342,7 @@ impl Core {
         })
     }
 
-    fn m_balance(&self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_balance(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::BalanceParams = parse_params(req)?;
         let who = match params.address {
             Some(s) => parse_addr(&s)?,
@@ -1360,7 +1353,7 @@ impl Core {
         ok(&rpc::BalanceResult { balance_centi })
     }
 
-    fn m_propose(&mut self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_propose(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::ProposeParams = parse_params(req)?;
         let receiver = parse_addr(&params.receiver)?;
         let now = self.clock.now();
@@ -1401,7 +1394,7 @@ impl Core {
         })
     }
 
-    fn m_confirm(&mut self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_confirm(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::ConfirmParams = parse_params(req)?;
         let tx_id = parse_tx_id(&params.tx_id)?;
         let now = self.clock.now();
@@ -1441,7 +1434,7 @@ impl Core {
         })
     }
 
-    fn m_history(&self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_history(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::HistoryParams = parse_params(req)?;
         let entries = history::history(
             &self.db,
@@ -1456,7 +1449,7 @@ impl Core {
     /// `transactions` — the member-relative, structured transaction view the
     /// mobile wallet renders. Correlates the log's events into one row
     /// per transaction from the querying member's vantage point.
-    fn m_transactions(&self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_transactions(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::TransactionsParams = parse_params(req)?;
         let member = parse_addr(&params.address)?;
         let log = AppendLog::new(&self.db);
@@ -1478,7 +1471,7 @@ impl Core {
     /// `next_nonce` — the nonce a member's next proposal must carry. The
     /// mobile reads this before it signs a proposal, since the nonce is signed
     /// and the ledger requires it to be exactly the next in sequence.
-    fn m_next_nonce(&self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_next_nonce(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::NextNonceParams = parse_params(req)?;
         let who = match params.address {
             Some(s) => parse_addr(&s)?,
@@ -1497,7 +1490,7 @@ impl Core {
     /// (ADR-0021). Signs a [`CertificateRequest`] with the station wallet
     /// (the operator's identity on this socket), issues it through the engine, and
     /// returns the certificate's terms.
-    fn m_cert_request(&mut self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_cert_request(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::CertRequestParams = parse_params(req)?;
         let now = self.clock.now();
         let station = self.station_keypair();
@@ -1536,7 +1529,7 @@ impl Core {
     /// `cert_list` — a member's certificates still reserving headroom, returned
     /// or not: the set the issuance limit counts (ADR-0040 §1). A derived read,
     /// in content-id order.
-    fn m_cert_list(&self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_cert_list(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::CertListParams = parse_params(req)?;
         let who = match params.address {
             Some(s) => parse_addr(&s)?,
@@ -1577,7 +1570,7 @@ impl Core {
     /// certificate reserved online can back an offline spend. The envelope carries
     /// the station signature, and the bytes are public (a certificate reserves the
     /// member's *own* headroom).
-    fn m_cert_export(&self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_cert_export(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::CertExportParams = parse_params(req)?;
         let id = rrn_ledger::escrow::CertId(Hash::from_bytes(parse_record_hash(&params.cert_id)?));
         let now = self.clock.now();
@@ -1615,7 +1608,7 @@ impl Core {
     /// signer to that identity). Returns an accepted/**queued** acknowledgement —
     /// not a delivery confirmation; delivery is async and confirmed later by the
     /// returned receipt (see `dtn_pushes` / `rrn dtn status`).
-    fn m_dtn_push(&mut self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_dtn_push(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::DtnPushParams = parse_params(req)?;
         let bundle_bytes =
             unhex(&params.bundle_hex).ok_or_else(|| invalid_params("bundle_hex is not hex"))?;
@@ -1740,7 +1733,7 @@ impl Core {
     /// append it via the same log arm a carried binding uses (so this station's own
     /// directory resolves it), and return the signed record's portable envelope
     /// bytes (hex) for the operator to carry to peers out of band.
-    fn m_dtn_bind(&self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_dtn_bind(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::DtnBindParams = parse_params(req)?;
         // Canonicalize to lowercase hex before it enters a signed record peers
         // will resolve and match against a lowercase carrier-reported source.
@@ -1753,7 +1746,7 @@ impl Core {
         );
         let body = to_canonical_bytes(signed.payload.clone());
         self.admit_transport_binding(&body, signed.signer, signed.signature, now)
-            .map_err(|e| e.rpc_error())?;
+            .map_err(BundleIngestError::refusal)?;
         ok(&rpc::DtnBindResult {
             binding_hex: hex(&binding::encode_signed(&signed)),
         })
@@ -1762,7 +1755,7 @@ impl Core {
     /// `dtn_pushes` (operator / Unix socket): the tracked outbound pushes for
     /// `rrn dtn status` — peer, record count, state (pending/delivered/abandoned),
     /// attempts, and a one-line summary of the correlated receipt's outcomes.
-    fn m_dtn_pushes(&self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_dtn_pushes(&self) -> Result<serde_json::Value, Refusal> {
         let rows = PushStore::new(&self.db).all().map_err(internal)?;
         let pushes = rows
             .into_iter()
@@ -1789,7 +1782,7 @@ impl Core {
         ok(&rpc::DtnPushesResult { pushes })
     }
 
-    fn m_vouch(&mut self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_vouch(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::VouchParams = parse_params(req)?;
         let subject = parse_addr(&params.subject)?;
         let station = self.station_keypair();
@@ -1805,12 +1798,8 @@ impl Core {
             params.stake_centi,
             now,
         );
-        check_issued_at(vouch.payload.issued_at, now, CLOCK_SKEW_TOLERANCE_SECS).map_err(|_| {
-            rpc::RpcError {
-                code: rpc::INVALID_PARAMS,
-                message: VOUCH_ISSUED_AT_REFUSAL.into(),
-            }
-        })?;
+        check_issued_at(vouch.payload.issued_at, now, CLOCK_SKEW_TOLERANCE_SECS)
+            .map_err(|_| invalid_params(VOUCH_ISSUED_AT_REFUSAL))?;
         let vouch_id = hex(&vouch.payload_hash().to_bytes());
         let mut log = AppendLog::new(&self.db);
         append_vouch(&mut log, vouch, now).map_err(internal)?;
@@ -1821,7 +1810,7 @@ impl Core {
     // --- operator marketplace --------------------------------------
 
     /// `marketplace_search` — browse, for the CLI. The same read the mobile gets.
-    fn m_marketplace_search(&self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_marketplace_search(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         // `null` params (an absent `params` key) is a valid "everything" browse.
         let params: rpc::SearchParams = if req.params.is_null() {
             rpc::SearchParams::default()
@@ -1832,10 +1821,7 @@ impl Core {
     }
 
     /// `marketplace_listing` — one listing in full, for the CLI.
-    fn m_marketplace_listing(
-        &self,
-        req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_marketplace_listing(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::ListingParams = parse_params(req)?;
         // The operator socket is anonymous for eligibility — whoever holds the
         // key is not a marketplace member with a standing to weigh.
@@ -1852,7 +1838,7 @@ impl Core {
     fn m_marketplace_create_listing(
         &mut self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::CreateListingParams = parse_params(req)?;
         let surface = Surface::from_tag(&params.surface).ok_or_else(|| {
             invalid_params(format!(
@@ -1944,10 +1930,9 @@ impl Core {
     fn m_marketplace_close_listing(
         &mut self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::CloseListingParams = parse_params(req)?;
-        let listing_id = parse_listing_id(&params.listing_id)
-            .map_err(|(code, message)| rpc::RpcError { code, message })?;
+        let listing_id = parse_listing_id(&params.listing_id)?;
         let now = self.clock.now();
         let station = self.station_keypair();
         let station_pk = station.public_key();
@@ -1984,12 +1969,11 @@ impl Core {
     fn m_marketplace_edit_listing(
         &mut self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         use rrn_marketplace::lifecycle::{ExpiryPatch, ListingPatch, ListingUpdated};
         use rrn_marketplace::listing::{Pricing, PricingModel};
         let params: rpc::EditListingParams = parse_params(req)?;
-        let listing_id = parse_listing_id(&params.listing_id)
-            .map_err(|(code, message)| rpc::RpcError { code, message })?;
+        let listing_id = parse_listing_id(&params.listing_id)?;
         let station = self.station_keypair();
         let station_pk = station.public_key();
 
@@ -2064,7 +2048,7 @@ impl Core {
 
     /// `marketplace_my_listings` — every listing this station has published, in
     /// whatever state, newest first.
-    fn m_marketplace_my_listings(&self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_marketplace_my_listings(&self) -> Result<serde_json::Value, Refusal> {
         let now = self.clock.now();
         let station = self.wallet.address.public_key();
         let listings = marketplace_view::my_listings(&self.db, &self.wallet.address, station, now)
@@ -2079,7 +2063,7 @@ impl Core {
     fn m_marketplace_announce_need(
         &mut self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::AnnounceNeedParams = parse_params(req)?;
         let station = self.station_keypair();
         let need = rrn_marketplace::need::Need::new(
@@ -2106,10 +2090,7 @@ impl Core {
     /// `marketplace_matches` — the listings answering this station's needs, one
     /// group per need. With no `seq`, every need it has announced; with one, just
     /// that need.
-    fn m_marketplace_matches(
-        &self,
-        req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_marketplace_matches(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::MatchesParams = if req.params.is_null() {
             rpc::MatchesParams::default()
         } else {
@@ -2156,17 +2137,11 @@ impl Core {
     /// The listing's requirements are checked against the operator's own
     /// standing, so an operator below a listing's floor is refused just as a
     /// member would be.
-    fn m_marketplace_inquire(
-        &mut self,
-        req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_marketplace_inquire(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::InquireParams = parse_params(req)?;
-        let listing_id = parse_listing_id(&params.listing_id)
-            .map_err(|(code, message)| rpc::RpcError { code, message })?;
+        let listing_id = parse_listing_id(&params.listing_id)?;
         let now = self.clock.now();
-        let listing = self
-            .active_listing_for_inquiry(&listing_id, now)
-            .map_err(|(code, message)| rpc::RpcError { code, message })?;
+        let listing = self.active_listing_for_inquiry(&listing_id, now)?;
         let station = self.station_keypair();
         let opened = rrn_marketplace::inquiry::InquiryOpened::new(
             listing_id,
@@ -2200,10 +2175,9 @@ impl Core {
     fn m_marketplace_inquiry_message(
         &mut self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::InquiryMessageParams = parse_params(req)?;
-        let inquiry_id = parse_inquiry_id(&params.inquiry_id)
-            .map_err(|(code, message)| rpc::RpcError { code, message })?;
+        let inquiry_id = parse_inquiry_id(&params.inquiry_id)?;
         let now = self.clock.now();
         let station = self.station_keypair();
         let station_pk = station.public_key();
@@ -2235,10 +2209,9 @@ impl Core {
     fn m_marketplace_inquiry_close(
         &mut self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::InquiryCloseParams = parse_params(req)?;
-        let inquiry_id = parse_inquiry_id(&params.inquiry_id)
-            .map_err(|(code, message)| rpc::RpcError { code, message })?;
+        let inquiry_id = parse_inquiry_id(&params.inquiry_id)?;
         let now = self.clock.now();
         let station = self.station_keypair();
         let station_pk = station.public_key();
@@ -2297,13 +2270,13 @@ impl Core {
     fn m_marketplace_inquiry_thread(
         &self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::InquiryThreadParams = parse_params(req)?;
         self.run_inquiry_thread(&params.inquiry_id, self.wallet.address)
     }
 
     /// `marketplace_my_inquiries` — every inquiry the station is a party to.
-    fn m_marketplace_my_inquiries(&self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_marketplace_my_inquiries(&self) -> Result<serde_json::Value, Refusal> {
         self.run_my_inquiries(self.wallet.address)
     }
 
@@ -2325,10 +2298,9 @@ impl Core {
     fn m_marketplace_settle_inquiry(
         &mut self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::SettleInquiryParams = parse_params(req)?;
-        let inquiry_id = parse_inquiry_id(&params.inquiry_id)
-            .map_err(|(code, message)| rpc::RpcError { code, message })?;
+        let inquiry_id = parse_inquiry_id(&params.inquiry_id)?;
         let now = self.clock.now();
         let station = self.station_keypair();
         let station_pk = station.public_key();
@@ -2409,13 +2381,9 @@ impl Core {
         })
     }
 
-    fn m_marketplace_contract(
-        &mut self,
-        req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_marketplace_contract(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::ContractParams = parse_params(req)?;
-        let inquiry_id = parse_inquiry_id(&params.inquiry_id)
-            .map_err(|(code, message)| rpc::RpcError { code, message })?;
+        let inquiry_id = parse_inquiry_id(&params.inquiry_id)?;
         let now = self.clock.now();
         let station = self.station_keypair();
         let station_pk = station.public_key();
@@ -2479,7 +2447,7 @@ impl Core {
     }
 
     /// `marketplace_contracts` — every contract the station is a party to.
-    fn m_marketplace_contracts(&self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_marketplace_contracts(&self) -> Result<serde_json::Value, Refusal> {
         self.run_my_contracts(self.wallet.address)
     }
 
@@ -2487,7 +2455,7 @@ impl Core {
     fn m_marketplace_contract_show(
         &self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::ContractShowParams = parse_params(req)?;
         self.run_contract_detail(&params.contract_id, self.wallet.address)
     }
@@ -2499,10 +2467,9 @@ impl Core {
     fn m_marketplace_contract_terminate(
         &mut self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::ContractTerminateParams = parse_params(req)?;
-        let contract_id = parse_contract_id(&params.contract_id)
-            .map_err(|(code, message)| rpc::RpcError { code, message })?;
+        let contract_id = parse_contract_id(&params.contract_id)?;
         let now = self.admission_instant().map_err(internal)?;
         let station = self.station_keypair();
         let station_pk = station.public_key();
@@ -2574,7 +2541,7 @@ impl Core {
         })
     }
 
-    fn m_backup_export(&self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_backup_export(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::BackupExportParams = parse_params(req)?;
         let mut holders = Vec::with_capacity(params.holders.len());
         for h in &params.holders {
@@ -2592,7 +2559,7 @@ impl Core {
         })
     }
 
-    fn m_recover_import(&self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_recover_import(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::RecoverImportParams = parse_params(req)?;
         let package = RecoveryPackage::load_from_file(std::path::Path::new(&params.recovery_path))
             .map_err(|e| invalid_params(format!("load recovery package: {e}")))?;
@@ -3367,7 +3334,7 @@ impl Core {
 
     // --- governance ----------------------------------------------
 
-    fn m_governance_charter(&self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_governance_charter(&self) -> Result<serde_json::Value, Refusal> {
         let station = self.wallet.address.public_key();
         ok(&governance_view::charter_view(&self.db, station).map_err(internal)?)
     }
@@ -3376,7 +3343,7 @@ impl Core {
         (self.role == crate::config::StationRole::Writer).then(|| self.governance_memo.borrow_mut())
     }
 
-    fn m_governance_proposals(&self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_governance_proposals(&self) -> Result<serde_json::Value, Refusal> {
         let station = self.wallet.address.public_key();
         let mut memo = self.governance_memo();
         let proposals = governance_view::proposals_view(
@@ -3389,10 +3356,7 @@ impl Core {
         Ok(serde_json::json!({ "proposals": proposals }))
     }
 
-    fn m_governance_proposal(
-        &self,
-        req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_governance_proposal(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::GovProposalParams = parse_params(req)?;
         let id = parse_proposal_id(&params.proposal_id)?;
         let station = self.wallet.address.public_key();
@@ -3414,7 +3378,7 @@ impl Core {
         }
     }
 
-    fn m_governance_statutes(&self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_governance_statutes(&self) -> Result<serde_json::Value, Refusal> {
         let station = self.wallet.address.public_key();
         let mut memo = self.governance_memo();
         let statutes = governance_view::statutes_view(
@@ -3433,7 +3397,7 @@ impl Core {
     fn m_governance_init_charter(
         &mut self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::GovInitCharterParams = parse_params(req)?;
         let station = self.station_keypair();
         let now = self.clock.now();
@@ -3502,7 +3466,7 @@ impl Core {
     fn m_governance_charter_begin(
         &mut self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::GovCharterBeginParams = parse_params(req)?;
         if latest_charter(&self.db).map_err(internal)?.is_some() {
             return Err(invalid_params(
@@ -3549,7 +3513,7 @@ impl Core {
     /// `governance_pending_charter` — the state of the founding ceremony: the
     /// Charter body being signed, which founders have signed, the threshold, and
     /// whether it has published. `None` before any `charter-begin`.
-    fn m_governance_pending_charter(&self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_governance_pending_charter(&self) -> Result<serde_json::Value, Refusal> {
         match latest_charter(&self.db).map_err(internal)? {
             Some(signed) => ok(&self.pending_charter_view(&signed)),
             None => ok(&serde_json::json!({ "exists": false })),
@@ -3563,13 +3527,11 @@ impl Core {
     fn m_governance_add_charter_signature(
         &mut self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::GovAddCharterSignatureParams = parse_params(req)?;
         let signer = parse_pubkey_hex(&params.signer_pubkey_hex)?;
         let signature = parse_signature_hex(&params.signature_hex)?;
-        let signed = self
-            .ingest_charter_signature(signer, signature)
-            .map_err(|(code, message)| rpc::RpcError { code, message })?;
+        let signed = self.ingest_charter_signature(signer, signature)?;
         ok(&self.pending_charter_view(&signed))
     }
 
@@ -3582,10 +3544,7 @@ impl Core {
     /// The station key signs only what it can show: the exact canonical encoding
     /// of a valid genesis Charter that names this station as a founder, and, when
     /// the operator supplies one, whose hash is the one they expect.
-    fn m_governance_charter_sign(
-        &self,
-        req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_governance_charter_sign(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::GovCharterSignParams = parse_params(req)?;
         let body = unhex(params.charter_body_hex.trim())
             .ok_or_else(|| invalid_params("charter_body_hex is not valid hex"))?;
@@ -3636,34 +3595,27 @@ impl Core {
         &mut self,
         signer: PublicKey,
         signature: Signature,
-    ) -> Result<SignedCharter, (i32, String)> {
-        let mut signed = latest_charter(&self.db)
-            .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?
-            .ok_or_else(|| {
-                (
-                    rpc::INVALID_PARAMS,
-                    "no founding charter in progress; run governance charter-begin".to_string(),
-                )
-            })?;
+    ) -> Result<SignedCharter, Refusal> {
+        let mut signed = latest_charter(&self.db).map_err(internal)?.ok_or_else(|| {
+            invalid_params("no founding charter in progress; run governance charter-begin")
+        })?;
         if signed.verify_founders().is_ok() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "the charter has already published; no more signatures are needed".to_string(),
+            return Err(invalid_params(
+                "the charter has already published; no more signatures are needed",
             ));
         }
         signed
             .add_remote_signature(signer, signature)
-            .map_err(|e| (rpc::INVALID_PARAMS, e.to_string()))?;
+            .map_err(|e| invalid_params(e.to_string()))?;
         let station = self.station_keypair();
         let now = self.clock.now();
         // §3b founder-charter freeze: do not advance the founding ceremony while an
         // emergency is active (ADR-0023 §3b).
         if emergency::is_emergency_active_now(&self.db, now, &station.public_key())
-            .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?
+            .map_err(internal)?
         {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "the charter is frozen while an emergency is active (ADR-0023 §3b)".to_string(),
+            return Err(invalid_params(
+                "the charter is frozen while an emergency is active (ADR-0023 §3b)",
             ));
         }
         // Threshold-clearing appends publish (verify_founders holds) and enroll
@@ -3671,8 +3623,8 @@ impl Core {
         // — both are the same append, gated on reads.
         self.append_charter_enrolling_founders(&signed, false, now)
             .map_err(|e| match e {
-                CharterAppendError::Refused(e) => (rpc::INTERNAL_ERROR, e.to_string()),
-                CharterAppendError::Internal(e) => (rpc::INTERNAL_ERROR, e),
+                CharterAppendError::Refused(e) => internal(e),
+                CharterAppendError::Internal(e) => internal(e),
             })?;
         Ok(signed)
     }
@@ -3704,10 +3656,7 @@ impl Core {
 
     /// `governance_propose` — author a proposal signed by the station wallet. The
     /// author must be an established member, as the governance guard enforces.
-    fn m_governance_propose(
-        &mut self,
-        req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_governance_propose(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::GovProposeParams = parse_params(req)?;
         let now = self.clock.now();
         let station = self.station_keypair();
@@ -3733,10 +3682,7 @@ impl Core {
     }
 
     /// `governance_cosign` — endorse a proposal, signed by the station wallet.
-    fn m_governance_cosign(
-        &mut self,
-        req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_governance_cosign(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::GovCosignParams = parse_params(req)?;
         let id = parse_proposal_id(&params.proposal_id)?;
         let now = self.clock.now();
@@ -3768,10 +3714,7 @@ impl Core {
     }
 
     /// `governance_vote` — cast a ballot, signed by the station wallet.
-    fn m_governance_vote(
-        &mut self,
-        req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_governance_vote(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::GovVoteParams = parse_params(req)?;
         let id = parse_proposal_id(&params.proposal_id)?;
         let choice = parse_vote_choice(&params.choice)?;
@@ -3819,10 +3762,7 @@ impl Core {
     /// The active emergency, if one holds now, in the banner shape (for `status`
     /// and `whoami`). Scans the derived timeline with the inclusive `is_active_at`
     /// state predicate so the banner appears from the activation instant.
-    fn active_emergency_status(
-        &self,
-        now: i64,
-    ) -> Result<Option<rpc::EmergencyStatus>, rpc::RpcError> {
+    fn active_emergency_status(&self, now: i64) -> Result<Option<rpc::EmergencyStatus>, Refusal> {
         Ok(
             emergency::emergency_timeline(&self.db, self.wallet.address.public_key())
                 .map_err(internal)?
@@ -3837,7 +3777,7 @@ impl Core {
     /// *every* door, not only the amendment-proposal path (ADR-0023 §3b). Latent in
     /// Phase 1 (the ceremony pins version 1 and refuses once a charter exists), but
     /// enforced here so the freeze is on the asset, not one of its doors.
-    fn ensure_charter_not_frozen(&self, now: i64) -> Result<(), rpc::RpcError> {
+    fn ensure_charter_not_frozen(&self, now: i64) -> Result<(), Refusal> {
         let station = self.wallet.address.public_key();
         if emergency::is_emergency_active_now(&self.db, now, station).map_err(internal)? {
             return Err(invalid_params(
@@ -3854,7 +3794,7 @@ impl Core {
     fn m_governance_emergency_declare(
         &mut self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::GovEmergencyDeclareParams = parse_params(req)?;
         let now = self.clock.now();
         let station = self.station_keypair();
@@ -3901,11 +3841,7 @@ impl Core {
     /// Whether the emergency for `declaration_hash` is in force as of `now`, using the
     /// inclusive `is_active_at` state predicate so the crossing action reports it
     /// active on its own tick (see `emergency_status`).
-    fn declaration_active_now(
-        &self,
-        declaration_hash: Hash,
-        now: i64,
-    ) -> Result<bool, rpc::RpcError> {
+    fn declaration_active_now(&self, declaration_hash: Hash, now: i64) -> Result<bool, Refusal> {
         Ok(
             emergency::emergency_timeline(&self.db, self.wallet.address.public_key())
                 .map_err(internal)?
@@ -3920,7 +3856,7 @@ impl Core {
     fn m_governance_emergency_cosign(
         &mut self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::GovEmergencyTargetParams = parse_params(req)?;
         let target =
             Hash::from_hex(&params.declaration_hash).map_err(|e| invalid_params(e.to_string()))?;
@@ -3952,7 +3888,7 @@ impl Core {
     fn m_governance_emergency_lapse(
         &mut self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::GovEmergencyTargetParams = parse_params(req)?;
         let declaration_hash =
             Hash::from_hex(&params.declaration_hash).map_err(|e| invalid_params(e.to_string()))?;
@@ -3981,7 +3917,7 @@ impl Core {
 
     /// `governance_emergency_status` — the active emergency (if any) and the full
     /// derived timeline.
-    fn m_governance_emergency_status(&self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_governance_emergency_status(&self) -> Result<serde_json::Value, Refusal> {
         let now = self.clock.now();
         let timeline = emergency::emergency_timeline(&self.db, self.wallet.address.public_key())
             .map_err(internal)?;
@@ -3998,7 +3934,7 @@ impl Core {
     /// `governance_emergency_report` — the derived post-emergency review surface
     /// (ADR-0023 §6): every activation, its co-signers, and the measures passed
     /// under it. No new record kinds — a pure replay of the log.
-    fn m_governance_emergency_report(&self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_governance_emergency_report(&self) -> Result<serde_json::Value, Refusal> {
         let now = self.clock.now();
         let station = self.wallet.address.public_key();
         let activations = emergency::emergency_report(&self.db, station)
@@ -4060,7 +3996,7 @@ impl Core {
     /// published. Threaded into every dispute call so the jury pool and escalation
     /// electorate seat founders while the community is in bootstrap grace
     /// (ADR-0015); once three members establish, the set is ignored.
-    fn dispute_founders(&self) -> Result<Vec<Address>, rpc::RpcError> {
+    fn dispute_founders(&self) -> Result<Vec<Address>, Refusal> {
         Ok(
             effective_charter(&self.db, self.wallet.address.public_key())
                 .map_err(internal)?
@@ -4069,18 +4005,7 @@ impl Core {
         )
     }
 
-    /// [`dispute_founders`] for the channel write path, whose errors are the
-    /// `(code, message)` pair the mobile handlers return.
-    fn dispute_founders_pair(&self) -> Result<Vec<Address>, (i32, String)> {
-        Ok(
-            effective_charter(&self.db, self.wallet.address.public_key())
-                .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?
-                .map(|c| c.founders)
-                .unwrap_or_default(),
-        )
-    }
-
-    fn m_disputes(&self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_disputes(&self) -> Result<serde_json::Value, Refusal> {
         let disputes = dispute_view::disputes_view(
             &self.db,
             &self.dispute_founders()?,
@@ -4093,7 +4018,7 @@ impl Core {
         Ok(serde_json::json!({ "disputes": disputes }))
     }
 
-    fn m_dispute(&self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_dispute(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::DisputeShowParams = parse_params(req)?;
         let tx_id = parse_tx_id(&params.tx_id)?;
         match dispute_view::dispute_view(
@@ -4117,7 +4042,7 @@ impl Core {
 
     /// `dispute_raise` — contest a `Confirmed` transaction, signed by the station
     /// wallet. Freezes settlement across the `Confirmed → Disputed` edge.
-    fn m_dispute_raise(&mut self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_dispute_raise(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::DisputeRaiseParams = parse_params(req)?;
         let tx_id = parse_tx_id(&params.tx_id)?;
         let evidence_hash = parse_evidence_hash(&params.evidence_hash)?;
@@ -4142,10 +4067,7 @@ impl Core {
     }
 
     /// `dispute_respond` — file the station wallet's side of a live dispute.
-    fn m_dispute_respond(
-        &mut self,
-        req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_dispute_respond(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::DisputeRespondParams = parse_params(req)?;
         let tx_id = parse_tx_id(&params.tx_id)?;
         let evidence_hash = parse_evidence_hash(&params.evidence_hash)?;
@@ -4169,7 +4091,7 @@ impl Core {
     /// `dispute_rule` — cast the station wallet's juror verdict on a dispute. The
     /// wallet must hold a live seat on the derived panel, which
     /// [`append_verdict`] enforces.
-    fn m_dispute_rule(&mut self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_dispute_rule(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::DisputeRuleParams = parse_params(req)?;
         let tx_id = parse_tx_id(&params.tx_id)?;
         let now = self.clock.now();
@@ -4200,10 +4122,7 @@ impl Core {
     /// `dispute_resolve` — enact a terminal outcome, or lapse a dispute whose
     /// window has closed. With a `tx_id`, resolves just that one; without,
     /// sweeps every disputed transaction (the same work the resolution timer does).
-    fn m_dispute_resolve(
-        &mut self,
-        req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_dispute_resolve(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::DisputeResolveParams = parse_params(req)?;
         // A targeted single-tx request surfaces its error to the caller; the
         // unfiltered sweep skips-and-warns per dispute, exactly like the background
@@ -4252,10 +4171,7 @@ impl Core {
     /// `dispute_escalate` — open an escalation to the established-member electorate,
     /// signed by the station wallet (which must be a party). Used when the jury
     /// cannot seat a panel, or to appeal its ruling (ADR-0014 §5).
-    fn m_dispute_escalate(
-        &mut self,
-        req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_dispute_escalate(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::DisputeEscalateParams = parse_params(req)?;
         let tx_id = parse_tx_id(&params.tx_id)?;
         let reason = parse_escalation_reason(&params.reason)?;
@@ -4290,7 +4206,7 @@ impl Core {
     fn m_dispute_escalation_vote(
         &mut self,
         req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::DisputeEscalationVoteParams = parse_params(req)?;
         let tx_id = parse_tx_id(&params.tx_id)?;
         let now = self.clock.now();
@@ -4322,7 +4238,7 @@ impl Core {
     /// round shown is the round a ballot signed now must name even after the
     /// clock steps back. `equivocation_case` and the operator writes read it
     /// the same way.
-    fn m_equivocation_cases(&self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_equivocation_cases(&self) -> Result<serde_json::Value, Refusal> {
         let cases = dispute_view::equivocation_cases_view(
             &self.db,
             &self.dispute_founders()?,
@@ -4335,7 +4251,7 @@ impl Core {
         Ok(serde_json::json!({ "cases": cases }))
     }
 
-    fn m_equivocation_case(&self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_equivocation_case(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::EquivocationCaseParams = parse_params(req)?;
         let id = parse_equivocation_id(&params.case_id)?;
         dispute_view::equivocation_case_view_for_record(
@@ -4355,7 +4271,7 @@ impl Core {
         &self,
         case_id: &str,
         now: i64,
-    ) -> Result<(EquivCase, EquivCaseStatus), rpc::RpcError> {
+    ) -> Result<(EquivCase, EquivCaseStatus), Refusal> {
         let id = parse_equivocation_id(case_id)?;
         let case = case_for_record(&self.db, &id, &self.station_pubkey())
             .map_err(dispute_err)?
@@ -4376,10 +4292,7 @@ impl Core {
     /// `equivocation_rule` — cast the station wallet's ballot in the case's
     /// current round. [`append_equivocation_ballot`] decides whether the wallet
     /// holds a live seat.
-    fn m_equivocation_rule(
-        &mut self,
-        req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_equivocation_rule(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::EquivocationRuleParams = parse_params(req)?;
         let now = self.admission_instant().map_err(internal)?;
         let (case, status) = self.equivocation_case_at(&params.case_id, now)?;
@@ -4410,10 +4323,7 @@ impl Core {
     /// `equivocation_reseat` — re-seat a lapsed case in the round after its
     /// current one, signed by the station wallet. [`append_equivocation_reseat`]
     /// decides whether the case is lapsed and the wallet may ask.
-    fn m_equivocation_reseat(
-        &mut self,
-        req: &rpc::Request,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_equivocation_reseat(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::EquivocationReseatParams = parse_params(req)?;
         let now = self.admission_instant().map_err(internal)?;
         let (case, status) = self.equivocation_case_at(&params.case_id, now)?;
@@ -4449,15 +4359,14 @@ impl Core {
     fn channel_governance_submit_proposal(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_proposal")?;
         let signed: rrn_governance::proposal::SignedProposal =
             rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed proposal".into()))?;
+                .map_err(|_| invalid_params("malformed signed proposal"))?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "proposal author is not the authenticated mobile".into(),
+            return Err(invalid_params(
+                "proposal author is not the authenticated mobile",
             ));
         }
         let proposal_id = signed.payload.proposal_id.to_string();
@@ -4467,11 +4376,11 @@ impl Core {
         // window to anchor, so governance is not yet operable.
         let station = self.station_keypair();
         let charter = effective_charter(&self.db, &station.public_key())
-            .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?
-            .ok_or((rpc::INVALID_PARAMS, "no Charter has been published".into()))?;
+            .map_err(internal)?
+            .ok_or(invalid_params("no Charter has been published"))?;
         let mut log = AppendLog::new(&self.db);
         append_proposal(&mut log, signed, &self.db, &station, &charter, now)
-            .map_err(|e| (rpc::INVALID_PARAMS, e.to_string()))?;
+            .map_err(|e| invalid_params(e.to_string()))?;
         Ok(serde_json::json!({ "proposal_id": proposal_id }))
     }
 
@@ -4479,30 +4388,27 @@ impl Core {
     fn channel_governance_submit_cosign(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_cosign")?;
         let signed: rrn_governance::proposal::SignedCosign =
             rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed cosign".into()))?;
+                .map_err(|_| invalid_params("malformed signed cosign"))?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "co-signer is not the authenticated mobile".into(),
-            ));
+            return Err(invalid_params("co-signer is not the authenticated mobile"));
         }
         let id = signed.payload.proposal_id;
         let now = self.clock.now();
         let station = self.wallet.address.public_key();
         let mut log = AppendLog::new(&self.db);
         append_cosign(&mut log, signed, &self.db, station, now)
-            .map_err(|e| (rpc::INVALID_PARAMS, e.to_string()))?;
+            .map_err(|e| invalid_params(e.to_string()))?;
         let records = rrn_governance::proposal::proposal_records(
             &AppendLog::new(&self.db),
             &id,
             &self.db,
             station,
         )
-        .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?;
+        .map_err(internal)?;
         Ok(serde_json::json!({ "cosigner_count": records.cosigner_count() }))
     }
 
@@ -4515,14 +4421,14 @@ impl Core {
     fn channel_governance_submit_charter_signature(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let sig_bytes = hex_param(&envelope.params, "charter_signature")?;
         let arr: [u8; 64] = sig_bytes
             .as_slice()
             .try_into()
-            .map_err(|_| (rpc::INVALID_PARAMS, "signature must be 64 bytes".into()))?;
-        let signature = Signature::from_bytes(arr)
-            .map_err(|_| (rpc::INVALID_PARAMS, "signature is malformed".into()))?;
+            .map_err(|_| invalid_params("signature must be 64 bytes"))?;
+        let signature =
+            Signature::from_bytes(arr).map_err(|_| invalid_params("signature is malformed"))?;
         let signed = self.ingest_charter_signature(envelope.signer, signature)?;
         Ok(serde_json::to_value(self.pending_charter_view(&signed)).unwrap_or_default())
     }
@@ -4531,21 +4437,18 @@ impl Core {
     fn channel_governance_submit_vote(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_vote")?;
         let signed: rrn_governance::vote::SignedVote = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed vote".into()))?;
+            .map_err(|_| invalid_params("malformed signed vote"))?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "voter is not the authenticated mobile".into(),
-            ));
+            return Err(invalid_params("voter is not the authenticated mobile"));
         }
         let now = self.clock.now();
         let station = self.wallet.address.public_key();
         let mut log = AppendLog::new(&self.db);
         append_vote(&mut log, signed, &self.db, station, now)
-            .map_err(|e| (rpc::INVALID_PARAMS, e.to_string()))?;
+            .map_err(|e| invalid_params(e.to_string()))?;
         Ok(serde_json::json!({ "ok": true }))
     }
 
@@ -4558,17 +4461,16 @@ impl Core {
     fn channel_submit_dispute(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_dispute")?;
         let signed: SignedDispute = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed dispute".into()))?;
+            .map_err(|_| invalid_params("malformed signed dispute"))?;
         // A mobile raises only its own dispute: the raiser must be the
         // authenticated signer. (The engine independently checks the raiser is a
         // party; this binds it to *this* paired mobile.)
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "dispute raiser is not the authenticated mobile".into(),
+            return Err(invalid_params(
+                "dispute raiser is not the authenticated mobile",
             ));
         }
         let tx_id = signed.payload.proposal_id.0.to_string();
@@ -4577,7 +4479,7 @@ impl Core {
         let mut engine = Engine::new(&self.db, station);
         engine
             .raise_dispute(signed, &self.settlement, now)
-            .map_err(ledger_err_pair)?;
+            .map_err(ledger_err)?;
         Ok(serde_json::json!({ "tx_id": tx_id, "state": "Disputed" }))
     }
 
@@ -4585,23 +4487,18 @@ impl Core {
     fn channel_submit_dispute_response(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_response")?;
         let signed: SignedDisputeResponse = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed response".into()))?;
+            .map_err(|_| invalid_params("malformed signed response"))?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "responder is not the authenticated mobile".into(),
-            ));
+            return Err(invalid_params("responder is not the authenticated mobile"));
         }
         let tx_id = signed.payload.proposal_id.0.to_string();
         let now = self.clock.now();
         let station = self.station_keypair();
         let mut engine = Engine::new(&self.db, station);
-        engine
-            .respond_to_dispute(signed, now)
-            .map_err(ledger_err_pair)?;
+        engine.respond_to_dispute(signed, now).map_err(ledger_err)?;
         Ok(serde_json::json!({ "tx_id": tx_id }))
     }
 
@@ -4611,15 +4508,12 @@ impl Core {
     fn channel_submit_verdict(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_verdict")?;
         let signed: SignedVerdict = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed verdict".into()))?;
+            .map_err(|_| invalid_params("malformed signed verdict"))?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "juror is not the authenticated mobile".into(),
-            ));
+            return Err(invalid_params("juror is not the authenticated mobile"));
         }
         let (tx_id, uphold) = (
             signed.payload.proposal_id.0.to_string(),
@@ -4628,14 +4522,14 @@ impl Core {
         let now = self.clock.now();
         append_verdict(
             &self.db,
-            &self.dispute_founders_pair()?,
+            &self.dispute_founders()?,
             &self.dispute_params(),
             &self.dispute_anchor(),
             signed,
             now,
             &self.station_pubkey(),
         )
-        .map_err(dispute_err_pair)?;
+        .map_err(dispute_err)?;
         Ok(serde_json::json!({ "tx_id": tx_id, "uphold": uphold }))
     }
 
@@ -4645,14 +4539,13 @@ impl Core {
     fn channel_submit_escalation(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_escalation")?;
         let signed: SignedEscalation = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed escalation".into()))?;
+            .map_err(|_| invalid_params("malformed signed escalation"))?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "escalation initiator is not the authenticated mobile".into(),
+            return Err(invalid_params(
+                "escalation initiator is not the authenticated mobile",
             ));
         }
         let tx_id = signed.payload.proposal_id.0.to_string();
@@ -4664,14 +4557,14 @@ impl Core {
         let now = self.clock.now();
         open_escalation(
             &self.db,
-            &self.dispute_founders_pair()?,
+            &self.dispute_founders()?,
             &self.dispute_params(),
             &self.dispute_anchor(),
             signed,
             now,
             &self.station_pubkey(),
         )
-        .map_err(dispute_err_pair)?;
+        .map_err(dispute_err)?;
         Ok(serde_json::json!({ "tx_id": tx_id, "reason": reason }))
     }
 
@@ -4681,20 +4574,12 @@ impl Core {
     fn channel_submit_escalation_ballot(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_ballot")?;
-        let signed: SignedEscalationBallot =
-            rpc_envelope::parse_signed_record(&bytes).map_err(|_| {
-                (
-                    rpc::INVALID_PARAMS,
-                    "malformed signed escalation ballot".into(),
-                )
-            })?;
+        let signed: SignedEscalationBallot = rpc_envelope::parse_signed_record(&bytes)
+            .map_err(|_| invalid_params("malformed signed escalation ballot"))?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "voter is not the authenticated mobile".into(),
-            ));
+            return Err(invalid_params("voter is not the authenticated mobile"));
         }
         let (tx_id, uphold) = (
             signed.payload.proposal_id.0.to_string(),
@@ -4703,13 +4588,13 @@ impl Core {
         let now = self.clock.now();
         append_escalation_ballot(
             &self.db,
-            &self.dispute_founders_pair()?,
+            &self.dispute_founders()?,
             &self.dispute_params(),
             signed,
             now,
             &self.station_pubkey(),
         )
-        .map_err(dispute_err_pair)?;
+        .map_err(dispute_err)?;
         Ok(serde_json::json!({ "tx_id": tx_id, "uphold": uphold }))
     }
 
@@ -4719,20 +4604,12 @@ impl Core {
     fn channel_submit_equivocation_ballot(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_ballot")?;
-        let signed: SignedEquivocationBallot =
-            rpc_envelope::parse_signed_record(&bytes).map_err(|_| {
-                (
-                    rpc::INVALID_PARAMS,
-                    "malformed signed equivocation ballot".into(),
-                )
-            })?;
+        let signed: SignedEquivocationBallot = rpc_envelope::parse_signed_record(&bytes)
+            .map_err(|_| invalid_params("malformed signed equivocation ballot"))?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "juror is not the authenticated mobile".into(),
-            ));
+            return Err(invalid_params("juror is not the authenticated mobile"));
         }
         let b = &signed.payload;
         let reply = serde_json::json!({
@@ -4743,14 +4620,14 @@ impl Core {
         let now = self.clock.now();
         append_equivocation_ballot(
             &self.db,
-            &self.dispute_founders_pair()?,
+            &self.dispute_founders()?,
             &self.dispute_params(),
             &self.dispute_anchor(),
             signed,
             now,
             &self.station_pubkey(),
         )
-        .map_err(dispute_err_pair)?;
+        .map_err(dispute_err)?;
         Ok(reply)
     }
 
@@ -4761,19 +4638,13 @@ impl Core {
     fn channel_submit_equivocation_reseat(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_reseat")?;
-        let signed: SignedEquivocationReseat =
-            rpc_envelope::parse_signed_record(&bytes).map_err(|_| {
-                (
-                    rpc::INVALID_PARAMS,
-                    "malformed signed equivocation re-seat".into(),
-                )
-            })?;
+        let signed: SignedEquivocationReseat = rpc_envelope::parse_signed_record(&bytes)
+            .map_err(|_| invalid_params("malformed signed equivocation re-seat"))?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "re-seat requester is not the authenticated mobile".into(),
+            return Err(invalid_params(
+                "re-seat requester is not the authenticated mobile",
             ));
         }
         let reply = serde_json::json!({
@@ -4783,14 +4654,14 @@ impl Core {
         let now = self.clock.now();
         append_equivocation_reseat(
             &self.db,
-            &self.dispute_founders_pair()?,
+            &self.dispute_founders()?,
             &self.dispute_params(),
             &self.dispute_anchor(),
             signed,
             now,
             &self.station_pubkey(),
         )
-        .map_err(dispute_err_pair)?;
+        .map_err(dispute_err)?;
         Ok(reply)
     }
 
@@ -4903,16 +4774,14 @@ impl Core {
 
     /// `bundle_submit` (operator / Unix socket): ingest a DTN bundle handed over
     /// by a courier and answer with the hex of the signed delivery receipt.
-    fn m_bundle_submit(&mut self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_bundle_submit(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::BundleSubmitParams = parse_params(req)?;
-        let bundle_bytes = unhex(&params.bundle_hex).ok_or_else(|| rpc::RpcError {
-            code: rpc::INVALID_PARAMS,
-            message: "bundle_hex is not hex".into(),
-        })?;
+        let bundle_bytes =
+            unhex(&params.bundle_hex).ok_or_else(|| invalid_params("bundle_hex is not hex"))?;
         let now = self.clock.now();
         let receipt = self
             .ingest_bundle(&bundle_bytes, now)
-            .map_err(|e| e.rpc_error())?;
+            .map_err(BundleIngestError::refusal)?;
         ok(&rpc::BundleSubmitResult {
             receipt_hex: hex(&receipt),
         })
@@ -4926,12 +4795,12 @@ impl Core {
     fn channel_bundle_submit(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bundle_bytes = hex_param(&envelope.params, "bundle_hex")?;
         let now = self.clock.now();
         let receipt = self
             .ingest_bundle(&bundle_bytes, now)
-            .map_err(|e| e.pair_error())?;
+            .map_err(BundleIngestError::refusal)?;
         Ok(serde_json::json!({ "receipt_hex": hex(&receipt) }))
     }
 
@@ -4944,7 +4813,7 @@ impl Core {
     /// [`channel_receipts_fetch`](Self::channel_receipts_fetch), and the operator's
     /// own-wallet author path via [`receipts_ack`](Self::m_receipts_ack)). An empty
     /// `authors` list fetches the whole pending queue.
-    fn m_receipts_fetch(&mut self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_receipts_fetch(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::ReceiptsFetchParams = parse_params(req)?;
         let authors = parse_author_keys(&params.authors)?;
         let now = self.clock.now();
@@ -4966,7 +4835,7 @@ impl Core {
     /// (record, presenting author), and this confirms only the rows this
     /// station's own wallet presented. Confirming an unknown or
     /// already-confirmed record hash is a no-op, not an error.
-    fn m_receipts_ack(&mut self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_receipts_ack(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::ReceiptsAckParams = parse_params(req)?;
         let own = self.station_pubkey().to_bytes();
         let rows = params
@@ -4997,7 +4866,7 @@ impl Core {
     fn channel_receipts_fetch(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let since = serde_json::from_str::<rpc::ReceiptsFetchParams>(&envelope.params)
             .ok()
             .and_then(|p| p.since);
@@ -5006,9 +4875,8 @@ impl Core {
         let mut dtn = DtnStore::new(&self.db);
         let pending = dtn
             .pending_receipts_for(&[author], since, MAX_RECEIPTS_PER_FETCH)
-            .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?;
-        dtn.mark_confirmed(&pending.rows, now)
-            .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?;
+            .map_err(internal)?;
+        dtn.mark_confirmed(&pending.rows, now).map_err(internal)?;
         Ok(serde_json::json!({
             "receipts_hex": pending.receipts.iter().map(|r| hex(r)).collect::<Vec<_>>(),
             "truncated": pending.truncated,
@@ -5032,15 +4900,11 @@ impl Core {
     fn channel_outbox_head(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let author = envelope.signer.to_bytes();
         let dtn = DtnStore::new(&self.db);
-        let highest = dtn
-            .highest_seen(&author)
-            .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?;
-        let contiguous = dtn
-            .head(&author)
-            .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?;
+        let highest = dtn.highest_seen(&author).map_err(internal)?;
+        let contiguous = dtn.head(&author).map_err(internal)?;
         Ok(serde_json::json!({
             "position": highest.map(|h| h.position),
             "entry_hash": highest.map(|h| hex(&h.entry_hash)),
@@ -5070,35 +4934,24 @@ impl Core {
     fn channel_signed_record(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         const SERVED_KINDS: [&str; 3] = [
             rrn_ledger::transaction::PROPOSAL_KIND,
             KIND_GOV_PROPOSAL,
             rrn_ledger::escrow::EQUIVOCATION_KIND,
         ];
-        let not_servable = || {
-            (
-                rpc::INVALID_PARAMS,
-                "no servable record with that id".into(),
-            )
-        };
+        let not_servable = || invalid_params("no servable record with that id");
         let bytes = hex_param(&envelope.params, "id")?;
         let id: [u8; 32] = bytes
             .as_slice()
             .try_into()
-            .map_err(|_| (rpc::INVALID_PARAMS, "id is not a 32-byte hash".into()))?;
+            .map_err(|_| invalid_params("id is not a 32-byte hash"))?;
         let log = AppendLog::new(&self.db);
-        let seq = match log
-            .admission_of(&Hash::from_bytes(id))
-            .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?
-        {
+        let seq = match log.admission_of(&Hash::from_bytes(id)).map_err(internal)? {
             Some((seq, _)) => seq,
             None => return Err(not_servable()),
         };
-        let entry = log
-            .get(seq)
-            .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?
-            .ok_or_else(not_servable)?;
+        let entry = log.get(seq).map_err(internal)?.ok_or_else(not_servable)?;
         let kind = match rrn_crypto::serialize::decode_kinded(&entry.payload.bytes) {
             Ok(k) => k.kind,
             Err(_) => None,
@@ -5129,21 +4982,16 @@ impl Core {
     fn channel_cert_request(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_request")?;
         let signed: rrn_ledger::escrow::SignedCertificateRequest =
-            rpc_envelope::parse_signed_record(&bytes).map_err(|_| {
-                (
-                    rpc::INVALID_PARAMS,
-                    "malformed signed certificate request".into(),
-                )
-            })?;
+            rpc_envelope::parse_signed_record(&bytes)
+                .map_err(|_| invalid_params("malformed signed certificate request"))?;
         // A member requests only their own certificate: the requester must be the
         // authenticated signer bound to this paired member.
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "certificate requester is not the authenticated member".into(),
+            return Err(invalid_params(
+                "certificate requester is not the authenticated member",
             ));
         }
         let now = self.clock.now();
@@ -5151,7 +4999,7 @@ impl Core {
         let mut engine = Engine::new(&self.db, station).with_credit_config(self.credit);
         let certificate = engine
             .submit_certificate_request(signed, now)
-            .map_err(ledger_err_pair)?;
+            .map_err(ledger_err)?;
         Ok(serde_json::json!({
             "certificate_hex": hex(&rrn_ledger::escrow::encode_certificate_envelope(&certificate)),
         }))
@@ -6562,7 +6410,7 @@ impl Core {
     ) -> ResponseEnvelope {
         match self.route_channel_method(envelope) {
             Ok(result) => ResponseEnvelope::ok(binding, result.to_string()),
-            Err((code, message)) => ResponseEnvelope::err(binding, code, message),
+            Err(refusal) => ResponseEnvelope::err(binding, refusal),
         }
     }
 
@@ -6576,7 +6424,7 @@ impl Core {
     fn route_channel_method(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         // A read-replica admits nothing (ADR-0020 §7): every mobile write —
         // including `bundle_submit`, where the phone is a courier — is refused
         // with a typed [`rpc::READ_REPLICA`] error. A channel-level error means
@@ -6589,8 +6437,7 @@ impl Core {
         if self.role == crate::config::StationRole::Replica
             && !channel_method_is_replica_safe(&envelope.method)
         {
-            let (code, message) = read_replica_channel_error(&envelope.method);
-            return Err((code, message));
+            return Err(read_replica_refusal(&envelope.method));
         }
         match envelope.method.as_str() {
             "submit_proposal" => self.channel_submit_proposal(envelope),
@@ -6673,18 +6520,17 @@ impl Core {
             | "equivocation_cases"
             | "equivocation_case" => {
                 let params = serde_json::from_str(&envelope.params)
-                    .map_err(|e| (rpc::INVALID_PARAMS, format!("params not valid JSON: {e}")))?;
+                    .map_err(|e| invalid_params(format!("params not valid JSON: {e}")))?;
                 let req = rpc::Request {
                     id: envelope.nonce.to_string(),
                     method: envelope.method.clone(),
                     params,
                 };
-                self.handle_call(&req).map_err(|e| (e.code, e.message))
+                self.handle_call(&req)
             }
-            other => Err((
-                rpc::METHOD_NOT_FOUND,
-                format!("method not available to mobiles: {other}"),
-            )),
+            other => Err(Refusal::method_not_found(format!(
+                "method not available to mobiles: {other}"
+            ))),
         }
     }
 
@@ -6695,17 +6541,16 @@ impl Core {
     fn channel_submit_proposal(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_proposal")?;
         let signed: SignedProposal = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed proposal".into()))?;
+            .map_err(|_| invalid_params("malformed signed proposal"))?;
         // A mobile submits only its own transactions: the sender must be the
         // authenticated signer. (The engine independently checks the embedded
         // signature is by the sender; this binds it to *this* paired mobile.)
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "proposal sender is not the authenticated mobile".into(),
+            return Err(invalid_params(
+                "proposal sender is not the authenticated mobile",
             ));
         }
         let now = self.clock.now();
@@ -6721,9 +6566,9 @@ impl Core {
         };
         if result.as_ref().is_err_and(is_cert_breach) {
             self.record_cert_equivocation(&refused_copy, now)
-                .map_err(BundleIngestError::pair_error)?;
+                .map_err(BundleIngestError::refusal)?;
         }
-        result.map_err(ledger_err_pair)?;
+        result.map_err(ledger_err)?;
         Ok(serde_json::json!({ "tx_id": hex(&tx_id.to_bytes()), "state": "Proposed" }))
     }
 
@@ -6732,15 +6577,12 @@ impl Core {
     fn channel_submit_confirmation(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_confirmation")?;
         let signed: SignedConfirmation = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed confirmation".into()))?;
+            .map_err(|_| invalid_params("malformed signed confirmation"))?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "confirmer is not the authenticated mobile".into(),
-            ));
+            return Err(invalid_params("confirmer is not the authenticated mobile"));
         }
         let now = self.clock.now();
 
@@ -6751,25 +6593,22 @@ impl Core {
         let confirmer = Address::from_public_key(signed.signer);
         if let Some((composite, established)) = self
             .tier2_confirmation_gate(&signed.payload.proposal_id, &confirmer, now)
-            .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?
+            .map_err(internal)?
         {
             let member_floor = rrn_reputation::model::BAND_MEMBER_MIN;
-            return Err((
-                rpc::INVALID_PARAMS,
-                format!(
-                    "cannot confirm a Tier-2 payment: your standing is {composite:.2}, \
+            return Err(invalid_params(format!(
+                "cannot confirm a Tier-2 payment: your standing is {composite:.2}, \
                      below the Member band ({member_floor:.1}) the community now \
                      requires ({established} members are established, so the bootstrap \
                      grace has ended)"
-                ),
-            ));
+            )));
         }
 
         let mut engine =
             Engine::new(&self.db, self.station_keypair()).with_credit_config(self.credit);
         engine
             .submit_confirmation(signed, now)
-            .map_err(ledger_err_pair)?;
+            .map_err(ledger_err)?;
         Ok(serde_json::json!({ "state": "Confirmed" }))
     }
 
@@ -6780,36 +6619,30 @@ impl Core {
     fn channel_submit_vouch(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_vouch")?;
         let signed: SignedVouch = rpc_envelope::parse_signed_record(&bytes)
-            .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed vouch".into()))?;
+            .map_err(|_| invalid_params("malformed signed vouch"))?;
         // A mobile submits only vouches it signed: the voucher must be the
         // authenticated signer bound to this paired mobile.
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "voucher is not the authenticated mobile".into(),
-            ));
+            return Err(invalid_params("voucher is not the authenticated mobile"));
         }
         // Verify the signature over the canonical payload before persisting.
         // Unlike a proposal there is no ledger engine to re-check it, so verify
         // it explicitly here.
-        signed.verify().map_err(|_| {
-            (
-                rpc::INVALID_PARAMS,
-                "vouch signature does not verify".into(),
-            )
-        })?;
+        signed
+            .verify()
+            .map_err(|_| invalid_params("vouch signature does not verify"))?;
         // A vouch is scored at its signed `issued_at`, so the door bounds it to
         // the station clock, both ways (ADR-0038 §9). A phone whose clock is off
         // by more than the tolerance cannot vouch until it is corrected.
         let now = self.clock.now();
         check_issued_at(signed.payload.issued_at, now, CLOCK_SKEW_TOLERANCE_SECS)
-            .map_err(|_| (rpc::INVALID_PARAMS, VOUCH_ISSUED_AT_REFUSAL.into()))?;
+            .map_err(|_| invalid_params(VOUCH_ISSUED_AT_REFUSAL))?;
         let vouch_id = hex(&signed.payload_hash().to_bytes());
         let mut log = AppendLog::new(&self.db);
-        append_vouch(&mut log, signed, now).map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?;
+        append_vouch(&mut log, signed, now).map_err(internal)?;
         Ok(serde_json::json!({ "vouch_id": vouch_id }))
     }
 
@@ -6824,43 +6657,34 @@ impl Core {
     fn channel_submit_listing(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_listing")?;
         let signed: rrn_marketplace::listing::SignedListing =
             rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed listing".into()))?;
+                .map_err(|_| invalid_params("malformed signed listing"))?;
         // A mobile submits only listings it signed: the provider must be the
         // authenticated signer bound to this paired mobile.
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "provider is not the authenticated mobile".into(),
-            ));
+            return Err(invalid_params("provider is not the authenticated mobile"));
         }
-        signed.verify().map_err(|_| {
-            (
-                rpc::INVALID_PARAMS,
-                "listing signature does not verify".into(),
-            )
-        })?;
+        signed
+            .verify()
+            .map_err(|_| invalid_params("listing signature does not verify"))?;
         // A member publishes into the community this station serves, not an
         // arbitrary string they happened to sign — the same reason the operator
         // path stamps the community rather than taking it from the request.
         if signed.payload.community.as_str() != VOUCH_COMMUNITY {
-            return Err((
-                rpc::INVALID_PARAMS,
-                format!(
-                    "listing community {:?} is not this station's community",
-                    signed.payload.community
-                ),
-            ));
+            return Err(invalid_params(format!(
+                "listing community {:?} is not this station's community",
+                signed.payload.community
+            )));
         }
         let listing_id = signed.payload.id;
         let oracle_tier = signed.payload.oracle_tier;
         let mut log = AppendLog::new(&self.db);
         let now = self.clock.now();
         rrn_marketplace::lifecycle::append_listing_created(&mut log, signed, now)
-            .map_err(|e| (rpc::INVALID_PARAMS, e.to_string()))?;
+            .map_err(|e| invalid_params(e.to_string()))?;
         // Bring browse in step in the same call that published, as the operator
         // path does, so the listing is findable the moment the reply returns.
         self.reindex_listing(&listing_id);
@@ -6877,29 +6701,23 @@ impl Core {
     fn channel_submit_listing_close(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_listing_close")?;
         let signed: rrn_marketplace::lifecycle::SignedListingClose =
             rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed close".into()))?;
+                .map_err(|_| invalid_params("malformed signed close"))?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "closer is not the authenticated mobile".into(),
-            ));
+            return Err(invalid_params("closer is not the authenticated mobile"));
         }
-        signed.verify().map_err(|_| {
-            (
-                rpc::INVALID_PARAMS,
-                "close signature does not verify".into(),
-            )
-        })?;
+        signed
+            .verify()
+            .map_err(|_| invalid_params("close signature does not verify"))?;
         let listing_id = signed.payload.listing_id;
         let station_pk = self.station_keypair().public_key();
         let mut log = AppendLog::new(&self.db);
         let now = self.clock.now();
         append_listing_closed(&mut log, signed, &station_pk, now)
-            .map_err(|e| (rpc::INVALID_PARAMS, e.to_string()))?;
+            .map_err(|e| invalid_params(e.to_string()))?;
         self.reindex_listing(&listing_id);
         Ok(serde_json::json!({
             "listing_id": hex(&listing_id.to_bytes()),
@@ -6919,31 +6737,25 @@ impl Core {
     fn channel_submit_listing_update(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_listing_update")?;
         let signed: rrn_marketplace::lifecycle::SignedListingUpdate =
             rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed update".into()))?;
+                .map_err(|_| invalid_params("malformed signed update"))?;
         // A mobile submits only updates it signed: the provider must be the
         // authenticated signer bound to this paired mobile.
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "editor is not the authenticated mobile".into(),
-            ));
+            return Err(invalid_params("editor is not the authenticated mobile"));
         }
-        signed.verify().map_err(|_| {
-            (
-                rpc::INVALID_PARAMS,
-                "update signature does not verify".into(),
-            )
-        })?;
+        signed
+            .verify()
+            .map_err(|_| invalid_params("update signature does not verify"))?;
         let listing_id = signed.payload.listing_id;
         let station_pk = self.station_keypair().public_key();
         let mut log = AppendLog::new(&self.db);
         let now = self.clock.now();
         rrn_marketplace::lifecycle::append_listing_updated(&mut log, signed, &station_pk, now)
-            .map_err(|e| (rpc::INVALID_PARAMS, e.to_string()))?;
+            .map_err(|e| invalid_params(e.to_string()))?;
         self.reindex_listing(&listing_id);
         Ok(serde_json::json!({
             "listing_id": hex(&listing_id.to_bytes()),
@@ -6957,12 +6769,12 @@ impl Core {
     fn channel_marketplace_my_listings(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let address = Address::from_public_key(envelope.signer);
         let now = self.clock.now();
         let station = self.wallet.address.public_key();
-        let listings = marketplace_view::my_listings(&self.db, &address, station, now)
-            .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?;
+        let listings =
+            marketplace_view::my_listings(&self.db, &address, station, now).map_err(internal)?;
         Ok(serde_json::json!({ "listings": listings }))
     }
 
@@ -6979,23 +6791,17 @@ impl Core {
     fn channel_submit_inquiry(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_inquiry")?;
         let signed: rrn_marketplace::inquiry::SignedInquiryOpened =
             rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed inquiry".into()))?;
+                .map_err(|_| invalid_params("malformed signed inquiry"))?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "buyer is not the authenticated mobile".into(),
-            ));
+            return Err(invalid_params("buyer is not the authenticated mobile"));
         }
-        signed.verify().map_err(|_| {
-            (
-                rpc::INVALID_PARAMS,
-                "inquiry signature does not verify".into(),
-            )
-        })?;
+        signed
+            .verify()
+            .map_err(|_| invalid_params("inquiry signature does not verify"))?;
 
         let now = self.clock.now();
         let listing = self.active_listing_for_inquiry(&signed.payload.listing_id, now)?;
@@ -7013,7 +6819,7 @@ impl Core {
             in_community,
             now,
         )
-        .map_err(|e| (rpc::INVALID_PARAMS, e.to_string()))?;
+        .map_err(|e| invalid_params(e.to_string()))?;
         Ok(serde_json::json!({ "inquiry_id": hex(&inquiry_id.to_bytes()) }))
     }
 
@@ -7025,18 +6831,15 @@ impl Core {
         &self,
         listing_id: &ListingId,
         now: i64,
-    ) -> Result<Listing, (i32, String)> {
+    ) -> Result<Listing, Refusal> {
         let station_pk = self.wallet.address.public_key();
         let log = AppendLog::new(&self.db);
         let state = rrn_marketplace::lifecycle::compute_state(&log, listing_id, station_pk, now)
-            .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?;
+            .map_err(internal)?;
         match state {
             Some(ListingState::Active(listing)) => Ok(listing),
-            Some(_) => Err((rpc::INVALID_PARAMS, "listing is not on offer".into())),
-            None => Err((
-                rpc::INVALID_PARAMS,
-                "no such listing on this station".into(),
-            )),
+            Some(_) => Err(invalid_params("listing is not on offer")),
+            None => Err(invalid_params("no such listing on this station")),
         }
     }
 
@@ -7045,23 +6848,17 @@ impl Core {
     fn channel_submit_inquiry_message(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_message")?;
         let signed: rrn_marketplace::inquiry::SignedInquiryMessage =
             rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed message".into()))?;
+                .map_err(|_| invalid_params("malformed signed message"))?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "sender is not the authenticated mobile".into(),
-            ));
+            return Err(invalid_params("sender is not the authenticated mobile"));
         }
-        signed.verify().map_err(|_| {
-            (
-                rpc::INVALID_PARAMS,
-                "message signature does not verify".into(),
-            )
-        })?;
+        signed
+            .verify()
+            .map_err(|_| invalid_params("message signature does not verify"))?;
 
         let now = self.clock.now();
         let station_pk = self.wallet.address.public_key();
@@ -7071,7 +6868,7 @@ impl Core {
         rrn_marketplace::inquiry::append_inquiry_message(
             &mut log, signed, station_pk, &admits, now,
         )
-        .map_err(|e| (rpc::INVALID_PARAMS, e.to_string()))?;
+        .map_err(|e| invalid_params(e.to_string()))?;
         Ok(serde_json::json!({ "inquiry_id": hex(&inquiry_id.to_bytes()) }))
     }
 
@@ -7080,23 +6877,17 @@ impl Core {
     fn channel_submit_inquiry_close(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_close")?;
         let signed: rrn_marketplace::inquiry::SignedInquiryClosed =
             rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed close".into()))?;
+                .map_err(|_| invalid_params("malformed signed close"))?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "closer is not the authenticated mobile".into(),
-            ));
+            return Err(invalid_params("closer is not the authenticated mobile"));
         }
-        signed.verify().map_err(|_| {
-            (
-                rpc::INVALID_PARAMS,
-                "close signature does not verify".into(),
-            )
-        })?;
+        signed
+            .verify()
+            .map_err(|_| invalid_params("close signature does not verify"))?;
 
         let now = self.clock.now();
         let station_pk = self.wallet.address.public_key();
@@ -7104,7 +6895,7 @@ impl Core {
         let admits = self.inquiry_admits(now);
         let mut log = AppendLog::new(&self.db);
         rrn_marketplace::inquiry::append_inquiry_closed(&mut log, signed, station_pk, &admits, now)
-            .map_err(|e| (rpc::INVALID_PARAMS, e.to_string()))?;
+            .map_err(|e| invalid_params(e.to_string()))?;
         Ok(serde_json::json!({ "inquiry_id": hex(&inquiry_id.to_bytes()) }))
     }
 
@@ -7113,16 +6904,15 @@ impl Core {
     fn channel_inquiry_thread(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         #[derive(serde::Deserialize)]
         struct Params {
             inquiry_id: String,
         }
         let params: Params = serde_json::from_str(&envelope.params)
-            .map_err(|e| (rpc::INVALID_PARAMS, format!("params not valid JSON: {e}")))?;
+            .map_err(|e| invalid_params(format!("params not valid JSON: {e}")))?;
         let viewer = Address::from_public_key(envelope.signer);
         self.run_inquiry_thread(&params.inquiry_id, viewer)
-            .map_err(|e| (e.code, e.message))
     }
 
     /// `my_inquiries` — the authenticated mobile's own inquiries (as buyer or
@@ -7130,10 +6920,9 @@ impl Core {
     fn channel_my_inquiries(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let viewer = Address::from_public_key(envelope.signer);
         self.run_my_inquiries(viewer)
-            .map_err(|e| (e.code, e.message))
     }
 
     /// `submit_contract` — a mobile-signed [`SignedServiceContract`](rrn_marketplace::contract::SignedServiceContract),
@@ -7148,23 +6937,17 @@ impl Core {
     fn channel_submit_contract(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_contract")?;
         let signed: rrn_marketplace::contract::SignedServiceContract =
             rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed contract".into()))?;
+                .map_err(|_| invalid_params("malformed signed contract"))?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "buyer is not the authenticated mobile".into(),
-            ));
+            return Err(invalid_params("buyer is not the authenticated mobile"));
         }
-        signed.verify().map_err(|_| {
-            (
-                rpc::INVALID_PARAMS,
-                "contract signature does not verify".into(),
-            )
-        })?;
+        signed
+            .verify()
+            .map_err(|_| invalid_params("contract signature does not verify"))?;
 
         let now = self.clock.now();
         let station_pk = self.wallet.address.public_key();
@@ -7174,18 +6957,15 @@ impl Core {
         // first, so the floor check below never answers for someone else's
         // committed position.
         if Address::from_public_key(signed.signer) != signed.payload.buyer {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "the contract's buyer is not its signer".into(),
-            ));
+            return Err(invalid_params("the contract's buyer is not its signer"));
         }
         self.first_period_fits(&signed.payload, now)
-            .map_err(|e| (rpc::INVALID_PARAMS, e.to_string()))?;
+            .map_err(|e| invalid_params(e.to_string()))?;
         let mut log = AppendLog::new(&self.db);
         rrn_marketplace::contract::append_service_contract(
             &mut log, signed, station_pk, &admits, now,
         )
-        .map_err(|e| (rpc::INVALID_PARAMS, e.to_string()))?;
+        .map_err(|e| invalid_params(e.to_string()))?;
         // A fresh contract has charged nothing, so it stands `active` at `now`.
         Ok(serde_json::json!({
             "contract_id": hex(&contract_id.to_bytes()),
@@ -7202,42 +6982,36 @@ impl Core {
     fn channel_submit_contract_termination(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let bytes = hex_param(&envelope.params, "signed_termination")?;
         let signed: rrn_marketplace::contract::SignedContractTermination =
             rpc_envelope::parse_signed_record(&bytes)
-                .map_err(|_| (rpc::INVALID_PARAMS, "malformed signed termination".into()))?;
+                .map_err(|_| invalid_params("malformed signed termination"))?;
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
-            return Err((
-                rpc::INVALID_PARAMS,
-                "terminator is not the authenticated mobile".into(),
-            ));
+            return Err(invalid_params("terminator is not the authenticated mobile"));
         }
-        signed.verify().map_err(|_| {
-            (
-                rpc::INVALID_PARAMS,
-                "termination signature does not verify".into(),
-            )
-        })?;
+        signed
+            .verify()
+            .map_err(|_| invalid_params("termination signature does not verify"))?;
 
         let now = self
             .admission_instant()
-            .map_err(|e| (rpc::INTERNAL_ERROR, format!("{e:#}")))?;
+            .map_err(|e| internal(format!("{e:#}")))?;
         let station_pk = self.wallet.address.public_key();
         let contract_id = signed.payload.contract_id;
         let admits = self.inquiry_admits(now);
         let records =
             check_contract_termination(&AppendLog::new(&self.db), &signed, station_pk, &admits)
-                .map_err(|e| (rpc::INVALID_PARAMS, e.to_string()))?;
+                .map_err(|e| invalid_params(e.to_string()))?;
         if signed.payload.terminated_by == TerminatedBy::Provider {
             self.charge_before_provider_termination(&records, now)
-                .map_err(|e| (rpc::INTERNAL_ERROR, format!("{e:#}")))?;
+                .map_err(|e| internal(format!("{e:#}")))?;
         }
         let mut log = AppendLog::new(&self.db);
         rrn_marketplace::contract::append_contract_termination(
             &mut log, signed, station_pk, &admits, now,
         )
-        .map_err(|e| (rpc::INVALID_PARAMS, e.to_string()))?;
+        .map_err(|e| invalid_params(e.to_string()))?;
         Ok(serde_json::json!({ "contract_id": hex(&contract_id.to_bytes()) }))
     }
 
@@ -7246,10 +7020,9 @@ impl Core {
     fn channel_marketplace_contracts(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let viewer = Address::from_public_key(envelope.signer);
         self.run_my_contracts(viewer)
-            .map_err(|e| (e.code, e.message))
     }
 
     /// `marketplace_contract_show` — one contract the authenticated mobile is a
@@ -7257,16 +7030,15 @@ impl Core {
     fn channel_marketplace_contract_show(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         #[derive(serde::Deserialize)]
         struct Params {
             contract_id: String,
         }
         let params: Params = serde_json::from_str(&envelope.params)
-            .map_err(|e| (rpc::INVALID_PARAMS, format!("params not valid JSON: {e}")))?;
+            .map_err(|e| invalid_params(format!("params not valid JSON: {e}")))?;
         let viewer = Address::from_public_key(envelope.signer);
         self.run_contract_detail(&params.contract_id, viewer)
-            .map_err(|e| (e.code, e.message))
     }
 
     /// `vouch_counts` — the authenticated mobile's own vouching tallies:
@@ -7276,10 +7048,9 @@ impl Core {
     fn channel_vouch_counts(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let member = Address::from_public_key(envelope.signer);
-        let counts = vouch_view::member_vouch_counts(&self.db, &member)
-            .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?;
+        let counts = vouch_view::member_vouch_counts(&self.db, &member).map_err(internal)?;
         Ok(serde_json::json!({ "given": counts.given, "received": counts.received }))
     }
 
@@ -7292,20 +7063,20 @@ impl Core {
     fn channel_list_vouches(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let member = Address::from_public_key(envelope.signer);
         // Params are optional: an empty body or `{}` lists everything.
         let params: serde_json::Value = if envelope.params.trim().is_empty() {
             serde_json::json!({})
         } else {
             serde_json::from_str(&envelope.params)
-                .map_err(|e| (rpc::INVALID_PARAMS, format!("params not valid JSON: {e}")))?
+                .map_err(|e| invalid_params(format!("params not valid JSON: {e}")))?
         };
         let limit = params.get("limit").and_then(|v| v.as_u64());
         let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
-        let lists = vouch_view::member_vouches(&self.db, &member, limit, offset)
-            .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?;
-        serde_json::to_value(lists).map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))
+        let lists =
+            vouch_view::member_vouches(&self.db, &member, limit, offset).map_err(internal)?;
+        serde_json::to_value(lists).map_err(internal)
     }
 
     /// `reputation` — the authenticated mobile's own standing: the five
@@ -7317,13 +7088,13 @@ impl Core {
     fn channel_reputation(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         let member = Address::from_public_key(envelope.signer);
         let now = self.clock.now();
         let view =
             reputation_view::member_reputation(&self.db, &member, now, &self.station_pubkey())
-                .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?;
-        serde_json::to_value(view).map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))
+                .map_err(internal)?;
+        serde_json::to_value(view).map_err(internal)
     }
 
     /// `reputation_band` — the band for an arbitrary `address` param, which is
@@ -7334,18 +7105,18 @@ impl Core {
     fn channel_reputation_band(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         #[derive(serde::Deserialize)]
         struct Params {
             address: String,
         }
         let params: Params = serde_json::from_str(&envelope.params)
-            .map_err(|e| (rpc::INVALID_PARAMS, format!("params not valid JSON: {e}")))?;
-        let address = parse_addr(&params.address).map_err(|e| (e.code, e.message))?;
+            .map_err(|e| invalid_params(format!("params not valid JSON: {e}")))?;
+        let address = parse_addr(&params.address)?;
         let now = self.clock.now();
         let view = reputation_view::address_band(&self.db, &address, now, &self.station_pubkey())
-            .map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))?;
-        serde_json::to_value(view).map_err(|e| (rpc::INTERNAL_ERROR, e.to_string()))
+            .map_err(internal)?;
+        serde_json::to_value(view).map_err(internal)
     }
 
     /// `marketplace_search` — the browse read. Every filter is
@@ -7360,16 +7131,15 @@ impl Core {
     fn channel_marketplace_search(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         // An empty body is a valid "show me everything" search.
         let params: rpc::SearchParams = if envelope.params.trim().is_empty() {
             serde_json::from_str("{}")
         } else {
             serde_json::from_str(&envelope.params)
         }
-        .map_err(|e| (rpc::INVALID_PARAMS, format!("params not valid JSON: {e}")))?;
+        .map_err(|e| invalid_params(format!("params not valid JSON: {e}")))?;
         self.run_marketplace_search(params)
-            .map_err(|e| (e.code, e.message))
     }
 
     /// `marketplace_listing` — one listing in full, by hex `listing_id`.
@@ -7378,18 +7148,17 @@ impl Core {
     fn channel_marketplace_listing(
         &mut self,
         envelope: &RequestEnvelope,
-    ) -> Result<serde_json::Value, (i32, String)> {
+    ) -> Result<serde_json::Value, Refusal> {
         #[derive(serde::Deserialize)]
         struct Params {
             listing_id: String,
         }
         let params: Params = serde_json::from_str(&envelope.params)
-            .map_err(|e| (rpc::INVALID_PARAMS, format!("params not valid JSON: {e}")))?;
+            .map_err(|e| invalid_params(format!("params not valid JSON: {e}")))?;
         // The authenticated mobile is the viewer, so the detail carries whether
         // *they* may inquire.
         let viewer = Address::from_public_key(envelope.signer);
         self.run_marketplace_listing(&params.listing_id, Some(viewer))
-            .map_err(|e| (e.code, e.message))
     }
 
     /// The browse read itself, shared by the mobile channel and the CLI socket.
@@ -7398,7 +7167,7 @@ impl Core {
     fn run_marketplace_search(
         &self,
         params: rpc::SearchParams,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
+    ) -> Result<serde_json::Value, Refusal> {
         // An unknown surface is refused rather than ignored: silently dropping
         // the filter would answer a question the caller did not ask.
         let surface = match params.surface.as_deref() {
@@ -7432,9 +7201,8 @@ impl Core {
         &self,
         listing_id: &str,
         viewer: Option<Address>,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
-        let listing_id = parse_listing_id(listing_id)
-            .map_err(|(code, message)| rpc::RpcError { code, message })?;
+    ) -> Result<serde_json::Value, Refusal> {
+        let listing_id = parse_listing_id(listing_id)?;
         let now = self.clock.now();
         let station = self.wallet.address.public_key();
         match marketplace_view::detail(&self.db, &listing_id, station, now).map_err(internal)? {
@@ -7505,9 +7273,8 @@ impl Core {
         &self,
         inquiry_id: &str,
         viewer: Address,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
-        let inquiry_id = parse_inquiry_id(inquiry_id)
-            .map_err(|(code, message)| rpc::RpcError { code, message })?;
+    ) -> Result<serde_json::Value, Refusal> {
+        let inquiry_id = parse_inquiry_id(inquiry_id)?;
         let now = self.clock.now();
         let station_pk = self.wallet.address.public_key();
         let admits = self.inquiry_admits(now);
@@ -7524,7 +7291,7 @@ impl Core {
 
     /// The my-inquiries read, shared by both transports. Returns the inquiries
     /// `viewer` is a party to, newest activity first.
-    fn run_my_inquiries(&self, viewer: Address) -> Result<serde_json::Value, rpc::RpcError> {
+    fn run_my_inquiries(&self, viewer: Address) -> Result<serde_json::Value, Refusal> {
         let now = self.clock.now();
         let station_pk = self.wallet.address.public_key();
         let admits = self.inquiry_admits(now);
@@ -7542,9 +7309,8 @@ impl Core {
         &self,
         contract_id: &str,
         viewer: Address,
-    ) -> Result<serde_json::Value, rpc::RpcError> {
-        let contract_id = parse_contract_id(contract_id)
-            .map_err(|(code, message)| rpc::RpcError { code, message })?;
+    ) -> Result<serde_json::Value, Refusal> {
+        let contract_id = parse_contract_id(contract_id)?;
         let now = self.clock.now();
         let station_pk = self.wallet.address.public_key();
         let admits = self.inquiry_admits(now);
@@ -7569,7 +7335,7 @@ impl Core {
     /// The my-contracts read. Returns the contracts `viewer` is a party
     /// to, newest first, each with the count of periods the ledger has charged so
     /// the state and next-due date are current.
-    fn run_my_contracts(&self, viewer: Address) -> Result<serde_json::Value, rpc::RpcError> {
+    fn run_my_contracts(&self, viewer: Address) -> Result<serde_json::Value, Refusal> {
         let now = self.clock.now();
         let station_pk = self.wallet.address.public_key();
         let admits = self.inquiry_admits(now);
@@ -7595,7 +7361,7 @@ impl Core {
     /// `pair_list_pending` — the sessions awaiting the operator, each with the
     /// confirmation code the operator compares with the device's. A session
     /// still awaiting the device's reveal has no code yet and is not listed.
-    fn m_pair_list_pending(&mut self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_pair_list_pending(&mut self) -> Result<serde_json::Value, Refusal> {
         let now = self.clock.now();
         self.prune_pending(now);
         let pending: Vec<_> = self
@@ -7617,7 +7383,7 @@ impl Core {
     /// the code the device shows. The station checks it against its own: a
     /// match moves the device from pending to the persisted paired list; a
     /// mismatch is refused and leaves the session in place.
-    fn m_pair_confirm(&mut self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_pair_confirm(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         #[derive(serde::Deserialize)]
         struct Params {
             address: String,
@@ -7670,7 +7436,7 @@ impl Core {
     }
 
     /// `list_mobiles` — the mobiles currently paired with this station.
-    fn m_list_mobiles(&self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_list_mobiles(&self) -> Result<serde_json::Value, Refusal> {
         let mobiles: Vec<_> = self
             .paired
             .list()
@@ -7687,7 +7453,7 @@ impl Core {
 
     /// `unpair` — revoke a mobile's pairing. Its next request will be rejected.
     /// Reports whether the address was actually paired.
-    fn m_unpair(&mut self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_unpair(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         #[derive(serde::Deserialize)]
         struct Params {
             address: String,
@@ -7873,7 +7639,7 @@ impl Core {
     /// `enroll { address }` — the operator enrolls a member who never pairs
     /// (paper-first, radio-only) after the same in-person check (ADR-0038 §1).
     /// Idempotent: an already-enrolled address appends nothing.
-    fn m_enroll(&mut self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_enroll(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         #[derive(serde::Deserialize)]
         struct Params {
             address: String,
@@ -7904,7 +7670,7 @@ impl Core {
     /// `enroll_revoke { address }` — the operator revokes an enrolled member
     /// (ADR-0038 §5): from here on its floor is zero. Refuses the station's own
     /// identity and an address that is not enrolled. Unpairing is separate.
-    fn m_enroll_revoke(&mut self, req: &rpc::Request) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_enroll_revoke(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         #[derive(serde::Deserialize)]
         struct Params {
             address: String,
@@ -7944,7 +7710,7 @@ impl Core {
     /// `list_enrolled` — every currently enrolled member with its basis and
     /// enrollment position, read from the log. The station's own identity is
     /// enrolled by derivation and is not listed.
-    fn m_list_enrolled(&self) -> Result<serde_json::Value, rpc::RpcError> {
+    fn m_list_enrolled(&self) -> Result<serde_json::Value, Refusal> {
         let snapshot = self.ledger_snapshot().map_err(internal)?;
         let mut members: Vec<_> = snapshot
             .enrolled()
@@ -8026,24 +7792,12 @@ enum BundleIngestError {
 }
 
 impl BundleIngestError {
-    /// Maps to the Unix-socket RPC error form.
-    fn rpc_error(self) -> rpc::RpcError {
+    /// The refusal the caller is answered with.
+    fn refusal(self) -> Refusal {
         match self {
-            BundleIngestError::Malformed(m) => rpc::RpcError {
-                code: rpc::INVALID_PARAMS,
-                message: format!("malformed bundle: {m}"),
-            },
-            BundleIngestError::Internal(m) => rpc::RpcError {
-                code: rpc::INTERNAL_ERROR,
-                message: m,
-            },
+            BundleIngestError::Malformed(m) => invalid_params(format!("malformed bundle: {m}")),
+            BundleIngestError::Internal(m) => internal(m),
         }
-    }
-
-    /// Maps to the sealed-channel `(code, message)` error form.
-    fn pair_error(self) -> (i32, String) {
-        let e = self.rpc_error();
-        (e.code, e.message)
     }
 }
 
@@ -8187,16 +7941,16 @@ fn refused_disposition(reason: RefusalReason) -> Disposition {
 
 // --- helpers ----------------------------------------------------------------
 
-fn ok<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, rpc::RpcError> {
+fn ok<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, Refusal> {
     serde_json::to_value(value).map_err(|e| internal(format!("serialize result: {e}")))
 }
 
-fn parse_params<T: serde::de::DeserializeOwned>(req: &rpc::Request) -> Result<T, rpc::RpcError> {
+fn parse_params<T: serde::de::DeserializeOwned>(req: &rpc::Request) -> Result<T, Refusal> {
     serde_json::from_value(req.params.clone())
         .map_err(|e| invalid_params(format!("invalid params: {e}")))
 }
 
-fn parse_addr(s: &str) -> Result<Address, rpc::RpcError> {
+fn parse_addr(s: &str) -> Result<Address, Refusal> {
     s.parse::<Address>()
         .map_err(|e| invalid_params(format!("invalid address {s:?}: {e}")))
 }
@@ -8211,7 +7965,7 @@ fn parse_subscribe_cursor(params: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn parse_tx_id(s: &str) -> Result<TransactionId, rpc::RpcError> {
+fn parse_tx_id(s: &str) -> Result<TransactionId, Refusal> {
     let bytes = unhex(s).ok_or_else(|| invalid_params(format!("invalid tx id {s:?}")))?;
     let arr: [u8; 32] = bytes
         .as_slice()
@@ -8220,7 +7974,7 @@ fn parse_tx_id(s: &str) -> Result<TransactionId, rpc::RpcError> {
     Ok(TransactionId(Hash::from_bytes(arr)))
 }
 
-fn parse_equivocation_id(s: &str) -> Result<EquivocationId, rpc::RpcError> {
+fn parse_equivocation_id(s: &str) -> Result<EquivocationId, Refusal> {
     let bytes = unhex(s).ok_or_else(|| invalid_params(format!("invalid case id {s:?}")))?;
     let arr: [u8; 32] = bytes
         .as_slice()
@@ -8229,13 +7983,13 @@ fn parse_equivocation_id(s: &str) -> Result<EquivocationId, rpc::RpcError> {
     Ok(EquivocationId(Hash::from_bytes(arr)))
 }
 
-fn no_equivocation_case(case_id: &str) -> rpc::RpcError {
+fn no_equivocation_case(case_id: &str) -> Refusal {
     invalid_params(format!("no equivocation case for record {case_id}"))
 }
 
 /// Parses a `rrn1…` address list into 32-byte author public keys — the `author`
 /// column of `receipt_deliveries`. Each must be a valid address.
-fn parse_author_keys(addrs: &[String]) -> Result<Vec<[u8; 32]>, rpc::RpcError> {
+fn parse_author_keys(addrs: &[String]) -> Result<Vec<[u8; 32]>, Refusal> {
     addrs
         .iter()
         .map(|s| Ok(parse_addr(s)?.public_key().to_bytes()))
@@ -8243,7 +7997,7 @@ fn parse_author_keys(addrs: &[String]) -> Result<Vec<[u8; 32]>, rpc::RpcError> {
 }
 
 /// Parses a hex record hash into 32 bytes (a `receipts_ack` argument).
-fn parse_record_hash(s: &str) -> Result<[u8; 32], rpc::RpcError> {
+fn parse_record_hash(s: &str) -> Result<[u8; 32], Refusal> {
     let bytes = unhex(s).ok_or_else(|| invalid_params(format!("invalid record hash {s:?}")))?;
     bytes
         .as_slice()
@@ -8253,14 +8007,14 @@ fn parse_record_hash(s: &str) -> Result<[u8; 32], rpc::RpcError> {
 
 /// Decodes an optional hex evidence hash from a dispute raise/response. An absent
 /// field means "no evidence attached"; a present one must be a valid 32-byte hash.
-fn parse_evidence_hash(s: &Option<String>) -> Result<Option<Hash>, rpc::RpcError> {
+fn parse_evidence_hash(s: &Option<String>) -> Result<Option<Hash>, Refusal> {
     let Some(s) = s else { return Ok(None) };
     Ok(Some(Hash::from_hex(s).map_err(|e| {
         invalid_params(format!("invalid evidence hash: {e}"))
     })?))
 }
 
-fn parse_proposal_id(s: &str) -> Result<ProposalId, rpc::RpcError> {
+fn parse_proposal_id(s: &str) -> Result<ProposalId, Refusal> {
     let bytes = unhex(s).ok_or_else(|| invalid_params(format!("invalid proposal id {s:?}")))?;
     let arr: [u8; 32] = bytes
         .as_slice()
@@ -8269,7 +8023,7 @@ fn parse_proposal_id(s: &str) -> Result<ProposalId, rpc::RpcError> {
     Ok(ProposalId(Hash::from_bytes(arr)))
 }
 
-fn parse_secret_keypair(hex_secret: &str) -> Result<Keypair, rpc::RpcError> {
+fn parse_secret_keypair(hex_secret: &str) -> Result<Keypair, Refusal> {
     let bytes = unhex(hex_secret).ok_or_else(|| invalid_params("founder key is not valid hex"))?;
     let arr: [u8; 32] = bytes
         .as_slice()
@@ -8281,7 +8035,7 @@ fn parse_secret_keypair(hex_secret: &str) -> Result<Keypair, rpc::RpcError> {
 }
 
 /// Parses a hex-encoded 32-byte public key (a founder's identity).
-fn parse_pubkey_hex(s: &str) -> Result<PublicKey, rpc::RpcError> {
+fn parse_pubkey_hex(s: &str) -> Result<PublicKey, Refusal> {
     let bytes = unhex(s.trim()).ok_or_else(|| invalid_params("signer key is not valid hex"))?;
     let arr: [u8; 32] = bytes
         .as_slice()
@@ -8291,7 +8045,7 @@ fn parse_pubkey_hex(s: &str) -> Result<PublicKey, rpc::RpcError> {
 }
 
 /// Parses a hex-encoded 64-byte Ed25519 signature.
-fn parse_signature_hex(s: &str) -> Result<Signature, rpc::RpcError> {
+fn parse_signature_hex(s: &str) -> Result<Signature, Refusal> {
     let bytes = unhex(s.trim()).ok_or_else(|| invalid_params("signature is not valid hex"))?;
     let arr: [u8; 64] = bytes
         .as_slice()
@@ -8300,7 +8054,7 @@ fn parse_signature_hex(s: &str) -> Result<Signature, rpc::RpcError> {
     Signature::from_bytes(arr).map_err(|_| invalid_params("signature is malformed"))
 }
 
-fn parse_proposal_kind(p: &rpc::GovProposeParams) -> Result<ProposalKind, rpc::RpcError> {
+fn parse_proposal_kind(p: &rpc::GovProposeParams) -> Result<ProposalKind, Refusal> {
     match p.kind.as_str() {
         "statute" => Ok(ProposalKind::Statute),
         "administrative_rule" | "admin_rule" | "admin-rule" => {
@@ -8322,7 +8076,7 @@ fn parse_proposal_kind(p: &rpc::GovProposeParams) -> Result<ProposalKind, rpc::R
     }
 }
 
-fn parse_vote_choice(s: &str) -> Result<VoteChoice, rpc::RpcError> {
+fn parse_vote_choice(s: &str) -> Result<VoteChoice, Refusal> {
     match s {
         "yes" => Ok(VoteChoice::Yes),
         "no" => Ok(VoteChoice::No),
@@ -8333,7 +8087,7 @@ fn parse_vote_choice(s: &str) -> Result<VoteChoice, rpc::RpcError> {
     }
 }
 
-fn read_raw_shard(path: &str) -> Result<RawShard, rpc::RpcError> {
+fn read_raw_shard(path: &str) -> Result<RawShard, Refusal> {
     let bytes =
         std::fs::read(path).map_err(|e| invalid_params(format!("read shard {path:?}: {e}")))?;
     if bytes.len() != 1 + SHARD_DATA_LEN {
@@ -8350,42 +8104,21 @@ fn read_raw_shard(path: &str) -> Result<RawShard, rpc::RpcError> {
     })
 }
 
-fn invalid_params(message: impl Into<String>) -> rpc::RpcError {
-    rpc::RpcError {
-        code: rpc::INVALID_PARAMS,
-        message: message.into(),
-    }
+fn invalid_params(message: impl Into<String>) -> Refusal {
+    Refusal::invalid_params(message)
 }
 
-fn internal(e: impl std::fmt::Display) -> rpc::RpcError {
-    rpc::RpcError {
-        code: rpc::INTERNAL_ERROR,
-        message: e.to_string(),
-    }
+fn internal(e: impl std::fmt::Display) -> Refusal {
+    Refusal::internal(e)
 }
 
-/// The human-readable refusal a read-replica returns for a write `method`
-/// (ADR-0020 §7). Shared by the operator-socket and mobile-channel gates so both
-/// carry the same wording.
-fn read_replica_message(method: &str) -> String {
-    format!(
+/// The refusal a read-replica answers a write `method` with, on the operator
+/// socket and the mobile channel alike (ADR-0020 §7).
+fn read_replica_refusal(method: &str) -> Refusal {
+    Refusal::read_replica(format!(
         "this station is a read-replica and does not admit records (ADR-0020 §7); \
          `{method}` is a write — submit it to the community's writer instead"
-    )
-}
-
-/// The operator-socket refusal a read-replica returns for a write method.
-fn read_replica_rpc_error(method: &str) -> rpc::RpcError {
-    rpc::RpcError {
-        code: rpc::READ_REPLICA,
-        message: read_replica_message(method),
-    }
-}
-
-/// The mobile-channel refusal a read-replica returns for a write method, as the
-/// `(code, message)` pair the channel dispatch carries.
-fn read_replica_channel_error(method: &str) -> (i32, String) {
-    (rpc::READ_REPLICA, read_replica_message(method))
+    ))
 }
 
 /// Whether an operator-socket `method` is safe to serve on a read-replica: the
@@ -8540,7 +8273,7 @@ fn recurring_terms_from(
     periods: Option<u32>,
     notice_days: Option<u32>,
     penalty_centi: Option<i64>,
-) -> Result<rrn_marketplace::listing::RecurringTerms, rpc::RpcError> {
+) -> Result<rrn_marketplace::listing::RecurringTerms, Refusal> {
     use rrn_marketplace::listing::Frequency;
     let frequency = match every {
         "daily" => Frequency::Daily,
@@ -8566,7 +8299,7 @@ fn recurring_terms_from(
 /// broke — an unknown category, a listing that is not theirs to close, one
 /// already closed — is their mistake to fix; only storage and index trouble is
 /// ours.
-fn marketplace_err(e: rrn_marketplace::Error) -> rpc::RpcError {
+fn marketplace_err(e: rrn_marketplace::Error) -> Refusal {
     use rrn_marketplace::Error::*;
     match e {
         Storage(_) | Tantivy(_) | Index(_) => internal(e),
@@ -8578,7 +8311,7 @@ fn marketplace_err(e: rrn_marketplace::Error) -> rpc::RpcError {
 
 /// Maps a ledger error to an RPC error, distinguishing caller mistakes
 /// (bad/duplicate/expired inputs → invalid params) from internal failures.
-fn ledger_err(e: rrn_ledger::Error) -> rpc::RpcError {
+fn ledger_err(e: rrn_ledger::Error) -> Refusal {
     use rrn_ledger::Error::*;
     match e {
         Storage(_) | Invalid(_) => internal(e),
@@ -8586,18 +8319,11 @@ fn ledger_err(e: rrn_ledger::Error) -> rpc::RpcError {
     }
 }
 
-/// The channel's `(code, message)` form of a ledger error — the same mapping as
-/// [`ledger_err`], for the write-path handlers that build a response envelope.
-fn ledger_err_pair(e: rrn_ledger::Error) -> (i32, String) {
-    let r = ledger_err(e);
-    (r.code, r.message)
-}
-
 /// Maps a dispute-layer error to an RPC error, distinguishing caller mistakes
 /// (an unseated juror, a duplicate verdict, a transaction that is not disputed)
 /// from internal failures (storage, reputation). A nested ledger error routes
 /// through [`ledger_err`] so its own caller-vs-infra split is preserved.
-fn dispute_err(e: rrn_dispute::Error) -> rpc::RpcError {
+fn dispute_err(e: rrn_dispute::Error) -> Refusal {
     use rrn_dispute::Error::*;
     match e {
         Storage(_) | Reputation(_) | MissingAdmission => internal(e),
@@ -8623,13 +8349,6 @@ fn dispute_err(e: rrn_dispute::Error) -> rpc::RpcError {
         | SubjectCannotReseat
         | RequesterNotEstablished => invalid_params(e.to_string()),
     }
-}
-
-/// The channel's `(code, message)` form of a dispute error, for the mobile
-/// write-path handlers that build a response envelope.
-fn dispute_err_pair(e: rrn_dispute::Error) -> (i32, String) {
-    let r = dispute_err(e);
-    (r.code, r.message)
 }
 
 /// The wire name for a resolution outcome — a stable string owned here, not a
@@ -8665,7 +8384,7 @@ fn settles(r: Resolution) -> bool {
 
 /// Parses the wire reason string for a `dispute_escalate` call into the typed
 /// [`EscalationReason`].
-fn parse_escalation_reason(s: &str) -> Result<EscalationReason, rpc::RpcError> {
+fn parse_escalation_reason(s: &str) -> Result<EscalationReason, Refusal> {
     match s {
         "appeal" => Ok(EscalationReason::Appeal),
         "cannot_seat" => Ok(EscalationReason::CannotSeat),
@@ -8677,53 +8396,39 @@ fn parse_escalation_reason(s: &str) -> Result<EscalationReason, rpc::RpcError> {
 
 /// Pulls a hex-string field out of a JSON `params` object and decodes it to
 /// bytes, for the write-path handlers that carry a canonical-dCBOR record.
-fn hex_param(params: &str, field: &str) -> Result<Vec<u8>, (i32, String)> {
+fn hex_param(params: &str, field: &str) -> Result<Vec<u8>, Refusal> {
     let value: serde_json::Value = serde_json::from_str(params)
-        .map_err(|e| (rpc::INVALID_PARAMS, format!("params not valid JSON: {e}")))?;
-    let hex_str = value.get(field).and_then(|v| v.as_str()).ok_or_else(|| {
-        (
-            rpc::INVALID_PARAMS,
-            format!("missing string field: {field}"),
-        )
-    })?;
-    unhex(hex_str).ok_or_else(|| (rpc::INVALID_PARAMS, format!("{field} is not hex")))
+        .map_err(|e| invalid_params(format!("params not valid JSON: {e}")))?;
+    let hex_str = value
+        .get(field)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| invalid_params(format!("missing string field: {field}")))?;
+    unhex(hex_str).ok_or_else(|| invalid_params(format!("{field} is not hex")))
 }
 
 /// Parses a hex [`ListingId`] as it appears in a marketplace view, in the
 /// `(code, message)` form the channel handlers build a response envelope from.
-fn parse_listing_id(s: &str) -> Result<ListingId, (i32, String)> {
-    let bytes =
-        unhex(s).ok_or_else(|| (rpc::INVALID_PARAMS, "listing_id is not hex".to_string()))?;
-    let bytes: [u8; 32] = bytes.try_into().map_err(|_| {
-        (
-            rpc::INVALID_PARAMS,
-            "listing_id is not 32 bytes".to_string(),
-        )
-    })?;
+fn parse_listing_id(s: &str) -> Result<ListingId, Refusal> {
+    let bytes = unhex(s).ok_or_else(|| invalid_params("listing_id is not hex"))?;
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| invalid_params("listing_id is not 32 bytes"))?;
     Ok(ListingId(Hash::from_bytes(bytes)))
 }
 
-fn parse_inquiry_id(s: &str) -> Result<rrn_marketplace::inquiry::InquiryId, (i32, String)> {
-    let bytes =
-        unhex(s).ok_or_else(|| (rpc::INVALID_PARAMS, "inquiry_id is not hex".to_string()))?;
-    let bytes: [u8; 32] = bytes.try_into().map_err(|_| {
-        (
-            rpc::INVALID_PARAMS,
-            "inquiry_id is not 32 bytes".to_string(),
-        )
-    })?;
+fn parse_inquiry_id(s: &str) -> Result<rrn_marketplace::inquiry::InquiryId, Refusal> {
+    let bytes = unhex(s).ok_or_else(|| invalid_params("inquiry_id is not hex"))?;
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| invalid_params("inquiry_id is not 32 bytes"))?;
     Ok(rrn_marketplace::inquiry::InquiryId(Hash::from_bytes(bytes)))
 }
 
-fn parse_contract_id(s: &str) -> Result<ContractId, (i32, String)> {
-    let bytes =
-        unhex(s).ok_or_else(|| (rpc::INVALID_PARAMS, "contract_id is not hex".to_string()))?;
-    let bytes: [u8; 32] = bytes.try_into().map_err(|_| {
-        (
-            rpc::INVALID_PARAMS,
-            "contract_id is not 32 bytes".to_string(),
-        )
-    })?;
+fn parse_contract_id(s: &str) -> Result<ContractId, Refusal> {
+    let bytes = unhex(s).ok_or_else(|| invalid_params("contract_id is not hex"))?;
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| invalid_params("contract_id is not 32 bytes"))?;
     Ok(ContractId(Hash::from_bytes(bytes)))
 }
 
@@ -8966,7 +8671,7 @@ fn push_state_str(row: &rrn_storage::dtn::PushRow) -> &'static str {
 /// here or a delivered push would never correlate. The value stays otherwise
 /// opaque to the transport (ADR-0013): no length or charset is imposed, so any
 /// `FrameTransport` endpoint (including the mock carriers) is accepted.
-fn normalize_destination_hex(s: &str) -> Result<String, rpc::RpcError> {
+fn normalize_destination_hex(s: &str) -> Result<String, Refusal> {
     let s = s.trim().to_ascii_lowercase();
     if s.is_empty() {
         return Err(invalid_params("destination hex must not be empty"));
@@ -9324,11 +9029,11 @@ mod tests {
                 params: serde_json::Value::Null,
             })
             .unwrap_err();
-        assert_eq!(err.code, rpc::READ_REPLICA);
+        assert_eq!(err.code(), rpc::READ_REPLICA);
         assert!(
-            err.message.contains("read-replica"),
+            err.message().contains("read-replica"),
             "message: {}",
-            err.message
+            err.message()
         );
 
         // A DTN bundle submit is a write too.
@@ -9339,7 +9044,7 @@ mod tests {
                 params: serde_json::Value::Null,
             })
             .unwrap_err();
-        assert_eq!(err.code, rpc::READ_REPLICA);
+        assert_eq!(err.code(), rpc::READ_REPLICA);
 
         // Reads keep working, and `status` reports the replica role.
         let status = core
@@ -9373,13 +9078,13 @@ mod tests {
         // A mobile write (`submit_proposal`) is refused with READ_REPLICA — the
         // record stays in the device outbox to be re-couriered to the writer.
         let env = envelope(&member, "submit_proposal", serde_json::json!({}));
-        let (code, msg) = core.route_channel_method(&env).unwrap_err();
+        let (code, msg) = wire(core.route_channel_method(&env).unwrap_err());
         assert_eq!(code, rpc::READ_REPLICA);
         assert!(msg.contains("read-replica"), "message: {msg}");
 
         // `bundle_submit` over the mobile courier channel is refused too.
         let env = envelope(&member, "bundle_submit", serde_json::json!({}));
-        let (code, _) = core.route_channel_method(&env).unwrap_err();
+        let (code, _) = wire(core.route_channel_method(&env).unwrap_err());
         assert_eq!(code, rpc::READ_REPLICA);
 
         // A browse read still works.
@@ -9397,7 +9102,7 @@ mod tests {
             params: serde_json::Value::Null,
         };
         let err = core.handle_call(&req).unwrap_err();
-        assert_eq!(err.code, rpc::METHOD_NOT_FOUND);
+        assert_eq!(err.code(), rpc::METHOD_NOT_FOUND);
     }
 
     #[test]
@@ -9655,6 +9360,11 @@ mod tests {
     /// A channel envelope for `method` with `params`, signed by `signer`. The
     /// marketplace read methods authorize on nothing but being a paired mobile,
     /// so the envelope's other fields do not matter to them.
+    /// The code and message a refusal puts on the wire.
+    fn wire(refusal: Refusal) -> (i32, String) {
+        (refusal.code(), refusal.message().to_string())
+    }
+
     fn envelope(signer: &Keypair, method: &str, params: serde_json::Value) -> RequestEnvelope {
         RequestEnvelope {
             v: rpc_envelope::ENVELOPE_V2,
@@ -9710,7 +9420,7 @@ mod tests {
             "marketplace_search",
             serde_json::json!({ "surface": "livestock" }),
         );
-        let (code, message) = core.route_channel_method(&env).unwrap_err();
+        let (code, message) = wire(core.route_channel_method(&env).unwrap_err());
         assert_eq!(code, rpc::INVALID_PARAMS);
         assert!(message.contains("livestock"), "{message}");
     }
@@ -9825,7 +9535,7 @@ mod tests {
             "marketplace_listing",
             serde_json::json!({ "listing_id": hex(&[0u8; 32]) }),
         );
-        let (code, _) = core.route_channel_method(&env).unwrap_err();
+        let (code, _) = wire(core.route_channel_method(&env).unwrap_err());
         assert_eq!(code, rpc::INVALID_PARAMS);
     }
 
@@ -9899,7 +9609,7 @@ mod tests {
             method: method.into(),
             params,
         };
-        core.handle_call(&req).unwrap_err()
+        core.handle_call(&req).unwrap_err().into()
     }
 
     // --- headroom certificates (ADR-0021) ---------------------------
@@ -10081,7 +9791,7 @@ mod tests {
             "cert_request",
             serde_json::json!({ "signed_request": hex(&frame) }),
         );
-        let (code, msg) = core.route_channel_method(&env).unwrap_err();
+        let (code, msg) = wire(core.route_channel_method(&env).unwrap_err());
         assert_eq!(code, rpc::INVALID_PARAMS);
         assert!(msg.contains("not the authenticated member"), "{msg}");
     }
@@ -10098,7 +9808,7 @@ mod tests {
             "cert_request",
             serde_json::json!({ "signed_request": hex(&frame) }),
         );
-        let (_, msg) = core.route_channel_method(&env).unwrap_err();
+        let (_, msg) = wire(core.route_channel_method(&env).unwrap_err());
         assert!(msg.contains("cap"), "expected a cap error, got: {msg}");
     }
 
@@ -10114,7 +9824,7 @@ mod tests {
 
         // The write is refused with the typed READ_REPLICA code, before params.
         let env = envelope(&member, "cert_request", serde_json::json!({}));
-        let (code, _) = core.route_channel_method(&env).unwrap_err();
+        let (code, _) = wire(core.route_channel_method(&env).unwrap_err());
         assert_eq!(code, rpc::READ_REPLICA);
     }
 
@@ -10213,7 +9923,7 @@ mod tests {
 
         let ask = |core: &mut Core, id: &str| {
             let env = envelope(&member, "signed_record", serde_json::json!({ "id": id }));
-            core.route_channel_method(&env).unwrap_err()
+            wire(core.route_channel_method(&env).unwrap_err())
         };
         let other_kind = ask(&mut core, &hex(&c_id.to_bytes()));
         let unknown = ask(&mut core, &hex(&[0x42u8; 32]));
@@ -10486,7 +10196,7 @@ mod tests {
             now - CLOCK_SKEW_TOLERANCE_SECS - 1,
             now + CLOCK_SKEW_TOLERANCE_SECS + 1,
         ] {
-            let (code, message) = submit(&mut core, stale).unwrap_err();
+            let (code, message) = wire(submit(&mut core, stale).unwrap_err());
             assert_eq!(code, rpc::INVALID_PARAMS);
             assert_eq!(message, VOUCH_ISSUED_AT_REFUSAL);
         }
@@ -12003,7 +11713,7 @@ mod tests {
             "submit_equivocation_ballot",
             serde_json::json!({ "signed_ballot": overturn_ballot_hex(&f3, &case_id, 0) }),
         );
-        let (code, msg) = core.route_channel_method(&env).unwrap_err();
+        let (code, msg) = wire(core.route_channel_method(&env).unwrap_err());
         assert_eq!(code, rpc::INVALID_PARAMS);
         assert_eq!(msg, "juror is not the authenticated mobile");
 
@@ -12014,7 +11724,7 @@ mod tests {
             "submit_equivocation_reseat",
             serde_json::json!({ "signed_reseat": signed_reseat_hex(&f3, &case_id, 1) }),
         );
-        let (code, msg) = core.route_channel_method(&env).unwrap_err();
+        let (code, msg) = wire(core.route_channel_method(&env).unwrap_err());
         assert_eq!(code, rpc::INVALID_PARAMS);
         assert_eq!(msg, "re-seat requester is not the authenticated mobile");
     }
@@ -12097,7 +11807,7 @@ mod tests {
         );
         for env in [ballot, reseat] {
             assert_eq!(
-                core.route_channel_method(&env).unwrap_err().0,
+                core.route_channel_method(&env).unwrap_err().code(),
                 rpc::READ_REPLICA
             );
         }
@@ -13992,7 +13702,7 @@ mod tests {
         let (_listing, inquiry_id) = seed_station_inquiry(&core, &provider, None);
 
         let err = core.handle_call(&settle_req(&inquiry_id)).unwrap_err();
-        assert!(err.message.contains("not agreed"), "{}", err.message);
+        assert!(err.message().contains("not agreed"), "{}", err.message());
     }
 
     #[test]
@@ -14003,7 +13713,7 @@ mod tests {
         let (_listing, inquiry_id) = seed_agreed_inquiry(&core, &provider, &buyer);
 
         let err = core.handle_call(&settle_req(&inquiry_id)).unwrap_err();
-        assert!(err.message.contains("buyer"), "{}", err.message);
+        assert!(err.message().contains("buyer"), "{}", err.message());
     }
 
     // --- which settled payments consume stock -----------------------------
@@ -14637,7 +14347,7 @@ mod tests {
             serde_json::json!({ "signed_contract": record_hex(contract.clone(), &buyer) }),
         );
         let before = core.tail_seq();
-        let (code, message) = core.route_channel_method(&env).unwrap_err();
+        let (code, message) = wire(core.route_channel_method(&env).unwrap_err());
         assert_eq!(code, rpc::INVALID_PARAMS);
         assert!(message.contains("debt floor exceeded"), "{message}");
         assert!(message.contains("-2100"), "{message}");
@@ -14664,7 +14374,7 @@ mod tests {
             "submit_contract",
             serde_json::json!({ "signed_contract": record_hex(contract, &stranger) }),
         );
-        let (code, message) = core.route_channel_method(&env).unwrap_err();
+        let (code, message) = wire(core.route_channel_method(&env).unwrap_err());
         assert_eq!(code, rpc::INVALID_PARAMS);
         assert!(message.contains("not enrolled"), "{message}");
 
@@ -14681,11 +14391,11 @@ mod tests {
                 params: serde_json::json!({ "inquiry_id": hex(&inquiry_id.to_bytes()) }),
             })
             .unwrap_err();
-        assert_eq!(err.code, rpc::INVALID_PARAMS);
+        assert_eq!(err.code(), rpc::INVALID_PARAMS);
         assert!(
-            err.message.contains("debt floor exceeded"),
+            err.message().contains("debt floor exceeded"),
             "{}",
-            err.message
+            err.message()
         );
     }
 
@@ -14717,7 +14427,7 @@ mod tests {
             "submit_contract",
             serde_json::json!({ "signed_contract": record_hex(contract, &mallory) }),
         );
-        let (code, message) = core.route_channel_method(&env).unwrap_err();
+        let (code, message) = wire(core.route_channel_method(&env).unwrap_err());
         assert_eq!(code, rpc::INVALID_PARAMS);
         assert!(message.contains("buyer is not its signer"), "{message}");
         assert!(!message.contains("debt floor"), "{message}");
@@ -14943,7 +14653,7 @@ mod tests {
             contract_id: ContractId,
             party: &Keypair,
             by: TerminatedBy,
-        ) -> Result<(), (i32, String)> {
+        ) -> Result<(), Refusal> {
             let cid = hex(&contract_id.to_bytes());
             match self {
                 Door::Operator => {
@@ -14958,7 +14668,6 @@ mod tests {
                         params: serde_json::json!({ "contract_id": cid }),
                     })
                     .map(drop)
-                    .map_err(|e| (e.code, e.message))
                 }
                 Door::Mobile => {
                     let termination = ContractTermination {
@@ -15009,7 +14718,7 @@ mod tests {
             contract
         }
 
-        fn terminate(&mut self, by: TerminatedBy) -> Result<(), (i32, String)> {
+        fn terminate(&mut self, by: TerminatedBy) -> Result<(), Refusal> {
             let party = match by {
                 TerminatedBy::Provider => &self.provider,
                 TerminatedBy::Buyer => &self.buyer,
@@ -15202,7 +14911,7 @@ mod tests {
             )
             .unwrap();
             let before = c.core.tail_seq();
-            let (_, message) = c.terminate(TerminatedBy::Provider).unwrap_err();
+            let (_, message) = wire(c.terminate(TerminatedBy::Provider).unwrap_err());
             assert!(
                 message.contains("already terminated"),
                 "{door:?}: {message}"
@@ -15247,7 +14956,7 @@ mod tests {
                 )
                 .unwrap();
 
-            let (code, message) = c.terminate(TerminatedBy::Provider).unwrap_err();
+            let (code, message) = wire(c.terminate(TerminatedBy::Provider).unwrap_err());
             assert_eq!(code, rpc::INTERNAL_ERROR, "{door:?}: {message}");
             assert_eq!(c.core.tail_seq(), before, "{door:?}: no termination lands");
             assert_eq!(c.termination_seq(), None, "{door:?}");
@@ -15276,7 +14985,7 @@ mod tests {
                 .unwrap();
             let before = c.core.tail_seq();
 
-            let (code, message) = c.terminate(TerminatedBy::Provider).unwrap_err();
+            let (code, message) = wire(c.terminate(TerminatedBy::Provider).unwrap_err());
             assert_eq!(code, rpc::INTERNAL_ERROR, "{door:?}: {message}");
             assert!(
                 message.contains("could not derive the ledger"),
@@ -15620,7 +15329,7 @@ mod tests {
             "submit_inquiry",
             serde_json::json!({ "signed_inquiry": record_hex(opened, &me) }),
         );
-        let (code, message) = core.route_channel_method(&env).unwrap_err();
+        let (code, message) = wire(core.route_channel_method(&env).unwrap_err());
         assert_eq!(code, rpc::INVALID_PARAMS);
         assert!(message.contains("your own listing"), "{message}");
     }
@@ -16262,7 +15971,7 @@ mod tests {
             "submit_contract",
             serde_json::json!({ "signed_contract": record_hex(contract.clone(), &buyer) }),
         );
-        let (code, message) = core.route_channel_method(&forged).unwrap_err();
+        let (code, message) = wire(core.route_channel_method(&forged).unwrap_err());
         assert_eq!(code, rpc::INVALID_PARAMS);
         assert!(message.contains("authenticated mobile"), "{message}");
 

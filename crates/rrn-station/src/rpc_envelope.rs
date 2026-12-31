@@ -50,6 +50,8 @@ use rrn_crypto::keypair::{Keypair, PublicKey, Signature};
 use rrn_crypto::serialize::{checked_from_data, from_canonical_bytes, to_canonical_bytes};
 use rrn_crypto::signed::SignedPayload;
 
+use crate::refusal::Refusal;
+
 /// The original envelope version: its reply names neither the member nor the
 /// request it answers. Still answered (with an unbound v1 reply) until the
 /// clients that send it are retired.
@@ -310,8 +312,8 @@ impl ResponseEnvelope {
     }
 
     /// An error reply answering `binding`.
-    pub fn err(binding: &ReplyBinding, code: i32, message: String) -> Self {
-        binding.reply(None, Some(ResponseError { code, message }))
+    pub fn err(binding: &ReplyBinding, refusal: Refusal) -> Self {
+        binding.reply(None, Some(refusal.into()))
     }
 }
 
@@ -638,7 +640,7 @@ mod tests {
         assert!(decoded.error.is_none());
 
         // An error reply carries the same binding.
-        let err = ResponseEnvelope::err(&binding, -32601, "method not found".into());
+        let err = ResponseEnvelope::err(&binding, Refusal::method_not_found("method not found"));
         assert_eq!(err.recipient, decoded.recipient);
         assert_eq!(err.request_hash, decoded.request_hash);
     }
@@ -662,7 +664,7 @@ mod tests {
             payload,
             br#"{"v":1,"nonce":7,"result":"{\"balance_centi\":2400}"}"#
         );
-        let err = ResponseEnvelope::err(&binding, -32601, "nope".into());
+        let err = ResponseEnvelope::err(&binding, Refusal::method_not_found("nope"));
         assert_eq!(
             serde_json::to_vec(&err).unwrap(),
             br#"{"v":1,"nonce":7,"error":{"code":-32601,"message":"nope"}}"#
