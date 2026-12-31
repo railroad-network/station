@@ -73,3 +73,30 @@ fn unlock_keeps_the_good_answers_and_asks_only_for_more() {
         "the first holder's answer was not kept: {rest}"
     );
 }
+
+#[test]
+fn vmk_refresh_checks_the_new_holders_before_the_ceremony() {
+    let (dir, _holders, _shards) = armed_boot_dir();
+    let holder = Address::from_public_key(Keypair::generate().public_key()).to_string();
+
+    let output = station(
+        dir.path(),
+        &[
+            "vmk",
+            "refresh",
+            "--holder",
+            &holder,
+            "--holder",
+            &holder,
+            "--threshold",
+            "2",
+        ],
+    )
+    .output()
+    .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("listed more than once"), "{stderr}");
+    assert!(!stderr.contains(REQUEST_QR_PREFIX), "{stderr}");
+}

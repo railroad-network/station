@@ -485,6 +485,7 @@ fn cmd_vmk_refresh(
 ) -> Result<()> {
     let threshold = threshold
         .unwrap_or_else(|| rrn_station::storage::admin::configured_vmk_threshold(data_dir));
+    vmk::validate_holders(holders, threshold)?;
     let (session, request_qr, fingerprint, descriptor) =
         rrn_station::storage::admin::begin_unlock(data_dir)?;
     eprintln!(
