@@ -651,9 +651,9 @@ impl ContractRecords {
     }
 
     /// Whether no early-termination penalty is levied: the side that would owe it
-    /// left a put-out member at once; or a put-out member's notice ran to the
-    /// contract's end and owed none before the other side left; or it is the
-    /// provider and ended a contract in arrears (ADR-0010 Clarification
+    /// left a put-out member at once; or a put-out member's notice ran until the
+    /// last period fell due, so owed none before the other side left; or it is
+    /// the provider and ended a contract in arrears (ADR-0010 Clarification
     /// 2026-12-07).
     ///
     /// In arrears means a period was due and uncharged when the termination was
@@ -662,9 +662,8 @@ impl ContractRecords {
     pub fn penalty_waived(&self, charges_before_termination: u32) -> bool {
         match (self.terminated, self.termination_admitted_at) {
             (Some(term), Some(admitted_at)) => {
-                let notice_owed_none = self
-                    .notice_ends_at()
-                    .is_some_and(|ends_at| ends_at >= self.natural_end_at());
+                let last_due = self.period_due_at(self.total_periods().saturating_sub(1));
+                let notice_owed_none = self.notice_ends_at().is_some_and(|at| at >= last_due);
                 self.left_at_once
                     .is_some_and(|left| left.by == term.terminated_by || notice_owed_none)
                     || (term.terminated_by == TerminatedBy::Provider

@@ -100,8 +100,8 @@ pub struct ContractDetailView {
     pub ended_at: Option<i64>,
     /// Whether no early-termination penalty is levied: the provider ended the
     /// contract while a period was due and uncharged (ADR-0010 Clarification
-    /// 2026-12-07), or the side that ended it left a put-out member at once
-    /// (Clarification 2027-01-01). On the writer it is fixed once the
+    /// 2026-12-07); or a party left a put-out member at once, and that member had
+    /// given no notice that owes it (Clarification 2027-01-01). On the writer it is fixed once the
     /// termination is admitted; a read replica cannot count the writer's charges
     /// and reads every provider termination as waived.
     pub penalty_waived: bool,

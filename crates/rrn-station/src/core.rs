@@ -18931,34 +18931,42 @@ mod tests {
 
     #[test]
     fn leaving_at_once_puts_no_fee_on_a_notice_that_owed_none() {
-        for giver in SIDES {
-            let mut core = test_core();
-            let (provider, buyer) = (Keypair::generate(), Keypair::generate());
-            enroll(&core, &provider);
-            enroll(&core, &buyer);
-            let listing = recurring_listing(&provider);
-            let mut notice = listing.recurring.unwrap();
-            notice.notice_period_days = 14;
-            let listing = listing.with_recurring(notice);
-            let deal = TakenUp::through_the_channel(&mut core, provider, buyer, listing);
-            // Three of the four periods are due, and a fortnight's notice from
-            // here outlasts the contract.
-            core.clock.set(NOW + 2 * WEEK_SECS + 100);
-            while core.do_charge_contracts() > 0 {}
-            leave(&mut core, &deal, giver);
-            core.clock.advance(100);
-            PutOut::Retired.apply(&mut core, giver.key(&deal));
+        // The fourth and last period falls due three weeks in, and a notice
+        // still running then owes nothing. Each is given with three periods due.
+        let two_weeks_in = NOW + 2 * WEEK_SECS;
+        for (notice_days, given_at) in [
+            (14, two_weeks_in + 100), // outlasts the contract
+            (7, two_weeks_in + 100),  // ends inside the final period
+            (7, two_weeks_in),        // ends as the last period falls due
+        ] {
+            for giver in SIDES {
+                let mut core = test_core();
+                let (provider, buyer) = (Keypair::generate(), Keypair::generate());
+                enroll(&core, &provider);
+                enroll(&core, &buyer);
+                let listing = recurring_listing(&provider);
+                let mut terms = listing.recurring.unwrap();
+                terms.notice_period_days = notice_days;
+                let listing = listing.with_recurring(terms);
+                let deal = TakenUp::through_the_channel(&mut core, provider, buyer, listing);
+                core.clock.set(given_at);
+                while core.do_charge_contracts() > 0 {}
+                leave(&mut core, &deal, giver);
+                core.clock.advance(100);
+                PutOut::Retired.apply(&mut core, giver.key(&deal));
 
-            leave(&mut core, &deal, giver.other());
+                leave(&mut core, &deal, giver.other());
 
-            charge_out(&mut core);
-            let detail = contract_detail(&core, giver.key(&deal), deal.contract_id);
-            assert_eq!(detail["penalty_waived"], true, "{giver:?}: {detail}");
-            assert_eq!(
-                deal.balances(&core),
-                (3 * CONTRACT_PRICE, -3 * CONTRACT_PRICE),
-                "{giver:?}"
-            );
+                charge_out(&mut core);
+                let case = format!("{notice_days} days from {given_at}, {giver:?}");
+                let detail = contract_detail(&core, giver.key(&deal), deal.contract_id);
+                assert_eq!(detail["penalty_waived"], true, "{case}: {detail}");
+                assert_eq!(
+                    deal.balances(&core),
+                    (3 * CONTRACT_PRICE, -3 * CONTRACT_PRICE),
+                    "{case}"
+                );
+            }
         }
     }
 

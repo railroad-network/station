@@ -522,7 +522,7 @@ belong to an honest person who comes back with a new one; the rule is the same.
    termination; no other second termination counts. The penalty belongs to
    whoever ended the contract first: waived if that was the leaver, and still
    owed if it was the put-out party. Leaving puts no fee on a notice that owed
-   none, one that ran to the contract's end.
+   none, one that ran until the last period fell due.
 5. **A termination is judged by the log up to its own position.** An ending or
    an equivocation recorded after it changes nothing, and neither does a later
    enrollment or overturn.
@@ -538,8 +538,8 @@ Only the writer's view is authoritative.
 No signed record or fixture changes. The contract detail reply gains
 `may_leave_at_once`, `membership_ended` or `equivocation`, present for a party
 who may leave now. It does not say which ending, or anything else about the
-other party. `penalty_waived` is also true where a party left at once and would
-otherwise have owed the penalty.
+other party. `penalty_waived` is also true where a party left at once, unless
+the put-out party had given a notice that still owes the penalty.
 
 A client that shows a contract with `may_leave_at_once` says that the reader may
 end it now with no notice and no fee, and why, and offers that even while a
