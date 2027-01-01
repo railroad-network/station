@@ -44,9 +44,9 @@
 //! and a replicated entry arrives through `append_raw` (gossip) without passing
 //! through them. So [`scan`] re-applies the buyer's signature, the
 //! agreed-inquiry provenance, the terms match and the termination entitlement
-//! when it derives state, through the functions the write path also calls. Two
-//! rules are the door's alone: one contract per agreement, and the time to sign
-//! up.
+//! when it derives state, through the functions the write path also calls. Three
+//! rules are the door's alone: one contract per agreement, the time to sign up,
+//! and the size of the performance metrics.
 
 use std::collections::BTreeMap;
 
@@ -963,10 +963,10 @@ pub fn append_service_contract(
 /// Rejects a contract whose signer is not its buyer, one that breaks its own
 /// rules, one whose cited inquiry is not `Agreed` for this buyer + provider +
 /// listing, one whose listing is not recurring, one whose terms do not match the
-/// listing and agreement, a second contract over an inquiry already committed,
-/// and one admitted after the time to sign up
-/// ([`SIGN_UP_WINDOW_SECS`](crate::inquiry::SIGN_UP_WINDOW_SECS)) has passed.
-/// Those last two are asked here alone, never on replay.
+/// listing and agreement, performance metrics over their size limits, a second
+/// contract over an inquiry already committed, and one admitted after the time
+/// to sign up ([`SIGN_UP_WINDOW_SECS`](crate::inquiry::SIGN_UP_WINDOW_SECS)) has
+/// passed. Those last three are asked here alone, never on replay.
 pub fn check_service_contract(
     log: &AppendLog,
     signed: &SignedServiceContract,

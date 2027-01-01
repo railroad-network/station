@@ -2361,7 +2361,7 @@ impl Core {
         }
         if inquiry.listing.recurring.is_some() {
             return Err(invalid_params(
-                "that listing is a recurring service: sign up with a contract instead",
+                "that listing is a recurring service, which is paid through its contract",
             ));
         }
         let final_price_centi = match inquiry.closed.as_ref().map(|c| c.outcome) {
@@ -7361,9 +7361,7 @@ impl Core {
         let now = self.clock.now();
         let station_pk = self.wallet.address.public_key();
         let contract_id = signed.payload.contract_id;
-        // The append refuses a contract its buyer did not sign; refuse it here
-        // first, so the floor check below never answers for someone else's
-        // committed position.
+        // The check below refuses this too; this says it in the door's own words.
         if Address::from_public_key(signed.signer) != signed.payload.buyer {
             return Err(invalid_params("the contract's buyer is not its signer"));
         }
