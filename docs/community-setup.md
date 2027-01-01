@@ -385,6 +385,12 @@ stops someone minting credit by generating fresh keys and walking away from
 them. Your in-person code comparison is the enrollment ceremony, so it is worth
 the care.
 
+If that key's enrollment was ended before (retired, or revoked), the station
+says how and when and asks before enrolling it again, in the pending list, at
+`pair-mobile` and at `station enroll`; `--yes` answers for a script. **Say no
+unless you know why it ended and that nobody else holds the key.** Enrolling it
+again lets every copy back in. A member can always start a new key instead.
+
 If the codes *don't* match, refuse: something on the network answered in the
 station's place. Find out what before pairing anyone.
 
@@ -962,7 +968,9 @@ shorter code must update the app before responding. See the member docs for the 
 **A stolen phone or laptop**, or a lost one somebody may have found. `station
 unpair <addr>` **first, at once**. The thief holds a copy of the member's key,
 and recovery rebuilds that same key. The station pairs by key, so once the
-member pairs it again, the thief's copy is accepted again too. Ask before
+member pairs it again, the thief's copy is accepted again too. (After the key
+is retired or revoked, pairing or enrolling it asks you first: say no for a key
+somebody else can open.) Ask before
 anyone recovers: **can someone else open the stolen wallet?** Treat it as yes
 if they may know or guess the passphrase, if the app or wallet was open when it
 was taken, or if you are not sure. With **Sync while the app is closed** on, a

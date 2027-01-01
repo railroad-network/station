@@ -179,3 +179,16 @@ is empty either way (§2), so it shows nobody enrolled, anchored or established.
 - [ADR-0038](0038-enrollment-and-standing-accrual.md) — enrollment and anchoring.
 - [ADR-0043](0043-a-jury-nobody-chooses-and-that-can-finish.md) — jury order.
 - Threat model — "Ending an enrollment".
+
+## Clarification (2027-01-01): enrolling again
+
+1. Pairing (`pair_confirm`) and `station enroll` of a key whose enrollment is
+   ended say how and when it ended, and need the operator's agreement: a
+   question on the command line, answered by `--yes` in a script, and
+   `enroll_again` on the operator socket. Without it the writer records nothing
+   and does not pair the phone. A replica cannot tell that a key was ended (§8),
+   and pairs it to browse. What the records do is unchanged.
+2. No two records of one key are alike. A record's `recorded_at` is the first
+   second, from the admission clock ADR-0038 §1 names, that no record of that
+   key already carries. A log that replays entries, on a replica or in a history
+   verifier, holds two alike as one.

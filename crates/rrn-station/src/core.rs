@@ -62,9 +62,7 @@ use rrn_ledger::cache::ledger;
 use rrn_ledger::contract::{ContractCharge, ContractRef, CONTRACT_CHARGE_KIND};
 use rrn_ledger::dispute::{DisputeRecord, DisputeResponse, SignedDispute, SignedDisputeResponse};
 use rrn_ledger::engine::{Engine, CLOCK_SKEW_TOLERANCE_SECS};
-use rrn_ledger::enrollment::{
-    append_enrollment, sign_enrollment, EnrollmentAction, EnrollmentBasis, ENROLLMENT_KIND,
-};
+use rrn_ledger::enrollment::{sign_enrollment, EnrollmentAction, EnrollmentBasis, ENROLLMENT_KIND};
 use rrn_ledger::escrow::{
     CertBreach, CertificateReturn, CertificateStatus, EquivocationBasis, EquivocationId,
     EquivocationRecord, EvidenceItem,
@@ -104,7 +102,7 @@ use rrn_protocol::receipt::{
 use rrn_protocol::transport::Endpoint;
 
 use crate::dtn_loop::{DtnOutbound, PushToSend};
-use crate::enrollment_view::{ending_preview, Ending};
+use crate::enrollment_view::{ended, ending_preview, Ending};
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{PublicKey, Signature};
@@ -1247,6 +1245,7 @@ impl Core {
             "unpair" => self.m_unpair(req),
             // Enrollment (ADR-0038): who may go into debt.
             "enroll" => self.m_enroll(req),
+            "enroll_ended" => self.m_enroll_ended(req),
             "enroll_revoke_fake" => self.m_end_enrollment(req, Ending::RevokeFake),
             "enroll_retire" => self.m_end_enrollment(req, Ending::Retire),
             "enroll_preview" => self.m_enroll_preview(req),
@@ -7814,18 +7813,21 @@ impl Core {
             .collect();
         let total = waiting.len();
         waiting.sort_by_key(|(p, _)| std::cmp::Reverse(p.received_at));
+        let snapshot = self.ledger().map_err(internal)?;
         let pending: Vec<_> = waiting
             .into_iter()
             .take(pairing::LISTED_PENDING_PAIRS)
             .map(|(p, code)| {
+                let member = p.mobile_address.parse::<Address>().ok();
                 serde_json::json!({
                     "address": p.mobile_address,
                     "code": code,
                     "age_secs": now.saturating_sub(p.received_at),
+                    "ended": member.and_then(|m| ended(snapshot.enrollments(), &m)),
                 })
             })
             .collect();
-        ok(&serde_json::json!({ "pending": pending, "total": total }))
+        ok(&serde_json::json!({ "pending": pending, "total": total, "now": now }))
     }
 
     /// `pair_confirm` — the operator has compared the code in person, and types
@@ -7837,6 +7839,8 @@ impl Core {
         struct Params {
             address: String,
             code: String,
+            #[serde(default)]
+            enroll_again: bool,
         }
         let params: Params = parse_params(req)?;
         let address = parse_addr(&params.address)?.to_string();
@@ -7871,6 +7875,7 @@ impl Core {
         // appends nothing.
         if self.role.admits() {
             let member = parse_addr(&pending.mobile_address)?;
+            self.refuse_unagreed_enrollment(&member, params.enroll_again)?;
             self.ensure_enrolled(member, EnrollmentBasis::Pairing, now)
                 .map_err(internal)?;
         }
@@ -7918,6 +7923,37 @@ impl Core {
 
     // --- Enrollment (ADR-0038 Part A) ---------------------------------------
 
+    /// Refuses to enroll a key whose enrollment is ended unless the operator
+    /// has agreed to it: it lets every copy of the key back in (ADR-0049).
+    fn refuse_unagreed_enrollment(&self, member: &Address, agreed: bool) -> Result<(), Refusal> {
+        let snapshot = self.ledger().map_err(internal)?;
+        match ended(snapshot.enrollments(), member) {
+            Some(ending) if !agreed => Err(invalid_params(format!(
+                "{member} is {}; enrolling it again needs enroll_again",
+                ending.how.replace('_', " as a ")
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// `enroll_ended { address }` — how and when `address`'s enrollment was
+    /// ended, if it is ended now, for the operator to read before enrolling it
+    /// again.
+    fn m_enroll_ended(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
+        #[derive(serde::Deserialize)]
+        struct Params {
+            address: String,
+        }
+        let params: Params = parse_params(req)?;
+        let member = parse_addr(&params.address)?;
+        let snapshot = self.ledger().map_err(internal)?;
+        ok(&serde_json::json!({
+            "address": member.to_string(),
+            "ended": ended(snapshot.enrollments(), &member),
+            "now": self.clock.now(),
+        }))
+    }
+
     /// Appends an `Enroll` for `member` with `basis` iff the record would take
     /// effect and the rules of ADR-0038 §1 call for it; returns whether it
     /// appended. Writer only.
@@ -7941,14 +7977,14 @@ impl Core {
         if !self.enrollment_owed(&snapshot, &member, basis) {
             return Ok(false);
         }
-        append_enrollment(
-            &mut AppendLog::new(&self.db),
+        let record = sign_enrollment(
             &self.station_keypair(),
             member,
             EnrollmentAction::Enroll,
             basis,
-            now,
+            snapshot.enrollments().next_recorded_at(&member, now),
         )?;
+        AppendLog::new(&self.db).append(record, now)?;
         tracing::info!(%member, basis = basis.as_str(), "enrolled member");
         Ok(true)
     }
@@ -8014,7 +8050,7 @@ impl Core {
                     *founder,
                     EnrollmentAction::Enroll,
                     EnrollmentBasis::Founder,
-                    now,
+                    snapshot.enrollments().next_recorded_at(founder, now),
                 )
                 .map_err(|e| internal(&e))?;
                 batch.append(record, now).map_err(|e| internal(&e))?;
@@ -8071,7 +8107,8 @@ impl Core {
         let log = AppendLog::new(&self.db);
         let mut batch = log.begin_batch()?;
         for (member, basis) in &owed {
-            let record = sign_enrollment(&station, *member, EnrollmentAction::Enroll, *basis, now)?;
+            let at = snapshot.enrollments().next_recorded_at(member, now);
+            let record = sign_enrollment(&station, *member, EnrollmentAction::Enroll, *basis, at)?;
             batch.append(record, now)?;
         }
         batch.commit()?;
@@ -8085,6 +8122,8 @@ impl Core {
         #[derive(serde::Deserialize)]
         struct Params {
             address: String,
+            #[serde(default)]
+            enroll_again: bool,
         }
         let params: Params = parse_params(req)?;
         let member = parse_addr(&params.address)?;
@@ -8093,6 +8132,7 @@ impl Core {
                 "the station's own identity is enrolled by derivation",
             ));
         }
+        self.refuse_unagreed_enrollment(&member, params.enroll_again)?;
         let now = self.clock.now();
         let appended = self
             .ensure_enrolled(member, EnrollmentBasis::Operator, now)
@@ -8145,8 +8185,10 @@ impl Core {
         let params: Params = parse_params(req)?;
         let member = self.ending_target(&params.address, ending)?;
         let now = self.clock.now();
+        let snapshot = self.ledger().map_err(internal)?;
+        let at = snapshot.enrollments().next_recorded_at(&member, now);
         let record = ending
-            .sign(&self.station_keypair(), member, now)
+            .sign(&self.station_keypair(), member, at)
             .map_err(internal)?;
         let entry = AppendLog::new(&self.db)
             .append(record, now)
@@ -8690,6 +8732,7 @@ fn operator_method_is_replica_safe(method: &str) -> bool {
             | "unpair"
             // Enrollment read (the writes are refused here).
             | "list_enrolled"
+            | "enroll_ended"
             // Certificate reads.
             | "cert_list"
             | "cert_export"
@@ -9314,6 +9357,7 @@ mod tests {
     use super::*;
     use rrn_crypto::serialize::to_canonical_bytes;
     use rrn_identity::vouch::create_vouch;
+    use rrn_ledger::enrollment::append_enrollment;
     use rrn_storage::migrations;
 
     fn balance_of(db: &Database, who: &Address, station: &PublicKey) -> rrn_ledger::Result<i64> {
@@ -20501,6 +20545,100 @@ mod tests {
         let env = envelope(&giver, "list_vouches", serde_json::json!({}));
         let copied = core.route_channel_method(&env).unwrap();
         assert!(copied["given"][0].get("effect").is_none(), "{copied}");
+    }
+
+    /// Whether `who` is enrolled in a copy of the log that holds a repeated
+    /// entry once, as a replica's and a history verifier's do.
+    fn enrolled_in_a_replayed_copy(core: &Core, who: &Keypair) -> bool {
+        let copy = Database::open_in_memory().unwrap();
+        migrations::run(&copy).unwrap();
+        let mut log = AppendLog::new(&copy);
+        for entry in AppendLog::new(&core.db).iter_from(1) {
+            let entry = entry.unwrap();
+            log.append_raw(entry.payload, entry.created_at).unwrap();
+        }
+        LedgerSnapshot::derive(&log, &core.station_pubkey())
+            .unwrap()
+            .is_enrolled(&addr_of(who))
+    }
+
+    #[test]
+    fn a_replayed_log_agrees_after_a_key_is_ended_and_enrolled_again_in_one_second() {
+        let mut core = test_core();
+        let member = Keypair::generate();
+        let address = address_of(&member);
+        let again = serde_json::json!({
+            "address": addr_of(&member).to_string(),
+            "enroll_again": true,
+        });
+        call(&mut core, "enroll", address.clone());
+        for ending in ["enroll_retire", "enroll_retire"] {
+            call(&mut core, ending, address.clone());
+            assert!(!enrolled_in_a_replayed_copy(&core, &member));
+            call(&mut core, "enroll", again.clone());
+            assert!(snapshot_of(&core).is_enrolled(&addr_of(&member)));
+            assert!(enrolled_in_a_replayed_copy(&core, &member));
+        }
+    }
+
+    #[test]
+    fn an_ended_key_is_enrolled_again_only_when_the_operator_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = pairing_core(&dir);
+        let member = Keypair::generate();
+        let address = addr_of(&member).to_string();
+        pair(&mut core, &member);
+        // Each ending's `recorded_at` is the first second the key has not used,
+        // the clock standing still.
+        for (ending, how, at) in [
+            ("enroll_retire", "retired", 1_001),
+            ("enroll_revoke_fake", "revoked_fake", 1_003),
+        ] {
+            call(&mut core, ending, address_of(&member));
+            call(&mut core, "unpair", address_of(&member));
+            let said = call(&mut core, "enroll_ended", address_of(&member));
+            assert_eq!(said["ended"]["how"], how);
+            assert_eq!(said["ended"]["at"], at);
+
+            let code = request_pairing(&mut core, &member);
+            let waiting = call(&mut core, "pair_list_pending", serde_json::json!({}));
+            assert_eq!(waiting["pending"][0]["ended"]["how"], how);
+            let e = call_err(&mut core, "enroll", address_of(&member));
+            assert_eq!(e.code, rpc::INVALID_PARAMS);
+            let confirm = serde_json::json!({ "address": address, "code": code });
+            let e = call_err(&mut core, "pair_confirm", confirm.clone());
+            assert_eq!(e.code, rpc::INVALID_PARAMS);
+            assert!(!core.paired.contains(&address));
+            assert!(!snapshot_of(&core).is_enrolled(&addr_of(&member)));
+
+            let mut agreed = confirm;
+            agreed["enroll_again"] = true.into();
+            call(&mut core, "pair_confirm", agreed);
+            assert!(core.paired.contains(&address));
+            assert!(snapshot_of(&core).is_enrolled(&addr_of(&member)));
+            let said = call(&mut core, "enroll_ended", address_of(&member));
+            assert!(said["ended"].is_null());
+        }
+    }
+
+    /// A record written while the clock was ahead does not carry the key's
+    /// later records into that future: standing is judged at `recorded_at`.
+    #[test]
+    fn a_clock_that_was_once_ahead_does_not_date_later_records() {
+        let mut core = test_core();
+        let member = Keypair::generate();
+        call(&mut core, "enroll", address_of(&member));
+        core.clock = Clock::manual(1_000_000);
+        call(&mut core, "enroll_retire", address_of(&member));
+        core.clock = Clock::manual(2_000);
+        let again = serde_json::json!({
+            "address": addr_of(&member).to_string(),
+            "enroll_again": true,
+        });
+        call(&mut core, "enroll", again);
+        let snapshot = snapshot_of(&core);
+        let recorded = snapshot.enrollment_events(&addr_of(&member));
+        assert_eq!(recorded.last().unwrap().recorded_at, 2_000);
     }
 
     #[test]

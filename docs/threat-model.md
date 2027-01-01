@@ -1200,7 +1200,7 @@ could mint credit by generating throwaway keys, each taken to the floor
 - *The record:* `rrn.member.enrollment` (`rrn-ledger::enrollment`), station-signed,
   with `member`, `action` (`enroll`/`revoke`/`retire`), `fake` (present only when
   the operator states that a revoked key is not a real, separate person), `basis` (`founder`/`pairing`/
-  `operator`) and a display-only `recorded_at`. The writer appends it at an
+  `operator`) and a `recorded_at`, which standing reads as a scoring instant (ADR-0050). The writer appends it at an
   in-person ceremony: at `pair_confirm` (before the paired list is written), at
   `station enroll <address>`, and for the root founder charter's founders in the
   same `LogBatch` as the append at which that charter first clears its threshold.
@@ -1294,6 +1294,16 @@ could mint credit by generating throwaway keys, each taken to the floor
   still vote on new proposals by a carried record. *Mitigation:* the preview
   says so. *Residual:* accepted until grace ends; removing a founding seat would
   be a lever for the operator over the founding electorate.
+- *Elevation of privilege — an ended key is let back in by a routine pairing.*
+  Pairing and `station enroll` enroll whatever key they are given, and a thief
+  holding a stolen key can ask to pair it. *Mitigation:* both say how and when
+  the key was ended and ask, and the writer refuses either without that
+  agreement (`enroll_again`). *Residual:* the operator can say yes. A replica
+  cannot tell, and pairs such a key to browse.
+- *Tampering — two records alike.* A replica and a history verifier hold
+  byte-identical entries once, so a key enrolled, ended and enrolled again
+  within one second read as still ended there. *Mitigation:* no two records of a
+  key carry the same `recorded_at`.
 - *Tampering — an older station reads the log.* It cannot decode `retire`, skips
   the record and treats the key as enrolled, with credit and a vote. It never
   reads it as another ending. *Residual:* nothing stops an older build from
