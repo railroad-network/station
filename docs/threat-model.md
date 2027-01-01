@@ -2010,6 +2010,25 @@ cursors); the wallet's trust anchor (the pinned station address).
   `wrong_station_at_pair_refused`). *Residual:* the pin is learned out of band (the
   operator, in person) — a member who pins the wrong address trusts the wrong
   station, exactly as the pairing code depends on an in-person comparison.
+- *Spoofing (moving the pin).* `rrn wallet station rrn1…` changes the pinned
+  address (ADR-0028, Clarification of 2027-01-01). *Threat:* someone talks a
+  member into naming their station, then answers as it: their receipts mark the
+  waiting records delivered, so the wallet stops carrying them. *Mitigation:*
+  only a command typed on the member's machine moves the pin, after showing both
+  addresses, what has proved the current one and the payments at stake; no
+  received record moves it (ADR-0035 §6). The pairing is forgotten and nothing is
+  signed until a pair and a `sync`. `export` from an address nothing has proved
+  prints it and says so (test:
+  `a_wrong_station_address_is_corrected_without_losing_the_outbox`). *Residual:*
+  the address is learned from a person, as at `init`; and the command asks for no
+  passphrase, since the pin is unsigned local metadata that anyone who can write
+  the home can already change.
+- *Repudiation / double payment across stations.* A payment the previous station
+  admitted may be unknown to the one now named. The wallet lists those before the
+  change, keeps refused payments blocking, and applies no receipt of the previous
+  station. *Residual:* a station with a new ledger can admit a queued record the
+  old one already admitted, and a member can still sign a second payment for a
+  bill whose first is unanswered.
 - *Tampering / self-fork.* The outbox is a single hash chain over `OutboxStore`,
   which enforces dense positions and prev-hash linkage. A restored wallet (`init
   --restore`) is marked `unknown` and refuses every signing verb until one

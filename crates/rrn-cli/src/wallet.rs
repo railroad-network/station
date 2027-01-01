@@ -93,6 +93,8 @@ use crate::wallet_guard::{
 };
 use crate::{ColorMode, Format};
 
+mod station;
+
 /// The wallet's on-disk metadata schema version.
 const SCHEMA: &str = "1";
 /// The community stamped on vouches (mirrors the station's placeholder).
@@ -138,6 +140,10 @@ enum UnknownReason {
     /// The home's outbox head is not the one this machine's guard recorded
     /// for the key.
     GuardMismatch,
+    /// `station` pointed a wallet that could sign at another station. The
+    /// home's chain and certificate histories are as good as before; only the
+    /// new station's view of the chain is missing.
+    StationChanged,
 }
 
 impl UnknownReason {
@@ -150,6 +156,7 @@ impl UnknownReason {
             UnknownReason::BehindStation => "behind-station",
             UnknownReason::Upgraded => "upgraded",
             UnknownReason::GuardMismatch => "guard-mismatch",
+            UnknownReason::StationChanged => "station-changed",
         }
     }
 }
@@ -290,6 +297,18 @@ pub enum WalletCmd {
     },
     /// Show local wallet state — never unlocks the key.
     Status,
+    /// Show the station this wallet belongs to, or change it.
+    ///
+    /// Change it when the address given to `init` was wrong, or your community
+    /// moved to a new station. It asks before changing anything. The outbox is
+    /// kept and what waits in it goes to the new station. The pairing is
+    /// forgotten: run `pair` and then `sync` before signing. `export` works at
+    /// once.
+    Station {
+        /// The new station's `rrn1…` address (learned from the operator, in
+        /// person). Without it, the current one is shown.
+        address: Option<String>,
+    },
     /// Sign a payment: chained into the outbox, pending until submitted/carried.
     ///
     /// While a payment the station refused can still be admitted, what you can
@@ -560,6 +579,7 @@ pub async fn cmd_wallet(
             start_new_chain,
         } => wallet.cmd_sync(fmt, no_receipts, start_new_chain).await,
         WalletCmd::Status => wallet.cmd_status(fmt),
+        WalletCmd::Station { address } => wallet.cmd_station(fmt, address.as_deref()),
         WalletCmd::Pay {
             receiver,
             amount,
@@ -1183,11 +1203,23 @@ impl Wallet {
         self.set_meta(K_UNKNOWN_REASON, reason.as_str())
     }
 
-    /// Sets a signable chain state. Leaving `unknown` also marks every held
-    /// certificate's spend history unknown: the history lives only in this
-    /// home, and the copy that spent against it may not be this one.
+    /// Whether this home is known to hold the latest of its chain: it can sign,
+    /// or only a change of station stops it.
+    fn head_is_trusted(&self) -> Result<bool> {
+        Ok(match self.chain_state()?.as_str() {
+            "fresh" | "anchored" => true,
+            _ => {
+                self.meta(K_UNKNOWN_REASON)?.as_deref()
+                    == Some(UnknownReason::StationChanged.as_str())
+            }
+        })
+    }
+
+    /// Sets a signable chain state. Where the head was not trusted, it also marks
+    /// every held certificate's spend history unknown: the history lives only in
+    /// this home, and the copy that spent against it may not be this one.
     fn mark_signable(&self, state: Signable) -> Result<()> {
-        if self.chain_state()? == "unknown" {
+        if !self.head_is_trusted()? {
             for id in self.held_cert_ids()? {
                 self.mark_cert_history_unknown(&id)?;
             }
@@ -1203,12 +1235,12 @@ impl Wallet {
         self.set_meta(K_INSTANCE_BINDING, &instance_binding(&self.home)?)
     }
 
-    /// Drops a signable chain to `unknown` and marks every held certificate's
-    /// history unknown. An `unknown` chain keeps the reason it already has, so
-    /// the first reason found is the one the member sees. Returns whether it
-    /// demoted.
+    /// Stops trusting a trusted head: the chain goes `unknown` and every held
+    /// certificate's history with it. An untrusted chain keeps the reason it
+    /// already has, so the first reason found is the one the member sees.
+    /// Returns whether it demoted.
     fn demote(&self, reason: UnknownReason) -> Result<bool> {
-        if !matches!(self.chain_state()?.as_str(), "fresh" | "anchored") {
+        if !self.head_is_trusted()? {
             return Ok(false);
         }
         for id in self.held_cert_ids()? {
@@ -1379,10 +1411,14 @@ impl Wallet {
         let pin = self.pin_address()?;
         let keypair = self.unlock()?;
         let client = ChannelClient::new(url.to_string(), *pin.public_key());
-        let outcome = client
-            .pair(&keypair, now())
-            .await
-            .map_err(map_channel_error)?;
+        let outcome = client.pair(&keypair, now()).await.map_err(|e| match e {
+            ChannelClientError::StationMismatch { .. } => anyhow!(
+                "{}. If this wallet names the wrong station, or your community moved, see `rrn \
+                 wallet station`.",
+                display::one_line(&e.to_string())
+            ),
+            other => map_channel_error(other),
+        })?;
         // The pair succeeded and verified against the pin; record the URL and
         // that we are awaiting the operator's confirmation.
         self.set_meta(K_STATION_URL, url)?;
@@ -1448,7 +1484,10 @@ impl Wallet {
                 g.position
             );
         }
-        let was_unknown = self.chain_state()? == "unknown";
+        // After a change of station the home's chain is trusted as it was, but
+        // only the writer's answer makes it signable.
+        let station_changed = self.chain_state()? == "unknown" && self.head_is_trusted()?;
+        let was_unknown = self.chain_state()? == "unknown" && !station_changed;
         let behind_another_device = was_unknown
             && self.meta(K_UNKNOWN_REASON)?.as_deref()
                 == Some(UnknownReason::BehindStation.as_str());
@@ -1484,7 +1523,7 @@ impl Wallet {
                      signed last."
                 ));
             }
-            _ if was_unknown && !from_writer => {
+            _ if (was_unknown || station_changed) && !from_writer => {
                 blocked = Some(
                     "this answer came from a read replica (or a station too old to say which \
                      role it has), which may not have seen your latest records; reach the \
@@ -1505,7 +1544,7 @@ impl Wallet {
             }
             // No local chain and the station has no record of this key.
             (None, None) => {
-                if start_new_chain {
+                if start_new_chain || station_changed {
                     self.mark_signable(Signable::Fresh)?;
                 } else if was_unknown {
                     blocked = Some(
@@ -1560,6 +1599,7 @@ impl Wallet {
                 }
             }
             // A local chain the station has not seen at all.
+            (Some(_), None) if station_changed => self.mark_signable(Signable::Fresh)?,
             (Some(_), None) if !was_unknown => {}
             (Some(_), None) if start_new_chain => self.mark_signable(Signable::Fresh)?,
             (Some(_), None) if !nothing_to_deliver => bail!(
@@ -1944,6 +1984,13 @@ impl Wallet {
 
         if let Some(c) = &cert_state {
             let id = hex(&c.payload.cert_id.0.to_bytes());
+            if !self.issued_by_pin(c)? {
+                bail!(
+                    "certificate {id} was issued by another station ({}), not the one this \
+                     wallet names; nothing was signed",
+                    Address::from_public_key(c.signer)
+                );
+            }
             match self.cert_state(&id)? {
                 CertState::Known => {}
                 CertState::Unknown => bail!(
@@ -2674,8 +2721,11 @@ impl Wallet {
                     CertState::Unknown => None,
                     CertState::Returned => Some(0),
                 };
+                let here = self.issued_by_pin(&cert)?;
+                let remaining = remaining.filter(|_| here);
                 let remaining_text = match (state, remaining) {
                     (CertState::Returned, _) => "none (returned)".to_string(),
+                    _ if !here => "none here (another station's)".to_string(),
                     (_, Some(r)) => fmt_commons(r),
                     (_, None) => "unknown".to_string(),
                 };
@@ -2690,6 +2740,7 @@ impl Wallet {
                     "cert_id": id,
                     "cap_centi": cert.payload.cap_centi,
                     "remaining_centi": remaining,
+                    "station": Address::from_public_key(cert.signer).to_string(),
                     "state": if state == CertState::Returned { "returned" } else { "held" },
                     "history": match state {
                         CertState::Known => Some("known"),
@@ -2756,6 +2807,14 @@ impl Wallet {
             bail!("nothing pending to export");
         }
         std::fs::create_dir_all(out).context("create export directory")?;
+        if self.station_proof()?.is_none() {
+            eprintln!(
+                "Nothing has shown that {} is your station: no pairing, and no certificate or \
+                 receipt it signed. Check the address with your operator; `rrn wallet station` \
+                 changes it.",
+                self.pin_address()?
+            );
+        }
         match format {
             ExportFormat::Bundle => {
                 let path = out.join("payload.bundle");
@@ -3064,8 +3123,12 @@ impl Wallet {
             || signed.payload.station.public_key() != &signed.signer
             || signed.verify().is_err()
         {
+            if self.read_previous_receipt(&signed)? {
+                return Ok(0);
+            }
             bail!("receipt is not signed by the pinned station");
         }
+        self.note_receipt_from_pin()?;
         let author = self.author()?;
         let mut store = OutboxStore::new(&self.db);
         // Which rows are still pending *before* this receipt, so a re-applied

@@ -21,26 +21,31 @@
 //! - `schema` — the wallet's on-disk metadata schema version.
 //! - `station_address` — the pinned station `rrn1…` address (bech32).
 //! - `station_url` — `host:port` of the paired station.
-//! - `paired` — `"pending"` | `"yes"`.
+//! - `paired` — `"no"` | `"pending"` | `"yes"`.
 //! - `transport_nonce` — the sealed-channel transport nonce (u64, decimal).
 //! - `nonce_cursor` — the nonce the next proposal/cert request will carry (u64).
 //! - `chain_state` — `"fresh"` | `"anchored"` | `"unknown"`.
 //! - `unknown_reason` — why the chain is `"unknown"`: `"restored"`,
 //!   `"recovered"`, `"moved-or-restored"`, `"stale-transport-nonce"`,
-//!   `"behind-station"` or `"upgraded"`; absent otherwise.
+//!   `"behind-station"`, `"upgraded"`, `"guard-mismatch"` or
+//!   `"station-changed"`; absent otherwise.
 //! - `instance_binding` — hex hash of the home's canonical path and the
 //!   device and inode of this database file; a copied or moved home, or a
 //!   restore that gives this file a new inode, no longer matches it, and a
 //!   restore at the same path can keep it.
 //! - `last_sync_at` — admission/edge-clock reading of the last successful sync.
+//! - `receipt_from:<station rrn1>` — set once a receipt that station signed has
+//!   been read; one of the things that proves the pinned address.
+//! - `previous_station:<station rrn1>` — set for each station the wallet named
+//!   before, whose receipts are read but not applied.
 //! - `cert:<cert_id_hex>` — a held certificate envelope, hex.
 //! - `cert_history:<cert_id_hex>` — JSON array of proposal-envelope hex spent
 //!   against that certificate, written in the transaction that appends each
 //!   spend.
 //! - `cert_history_state:<cert_id_hex>` — `"unknown"` when that history cannot
-//!   be trusted (the certificate was imported, or held when the chain left
-//!   `"unknown"`); `"returned"` once its return is signed, written in the
-//!   transaction that appends the return; absent otherwise.
+//!   be trusted (the certificate was imported, or held when a chain whose head
+//!   was not trusted became signable); `"returned"` once its return is signed,
+//!   written in the transaction that appends the return; absent otherwise.
 
 use rusqlite::OptionalExtension;
 

@@ -647,3 +647,58 @@ for one the station turns out to hold, until its outbox row goes.
 [ADR-0042](0042-a-receiver-delivers-the-certificate-backed-spend-it-confirms.md) adds one record to what §4's wallet carries without signing it: on
 `rrn wallet confirm --from`, the payer's certificate-backed proposal, ahead of
 the confirmation.
+
+## Clarification (2027-01-01) — correcting or replacing the station
+
+Point 5 takes the station pin from the address given at `init`, and nothing
+could change it afterwards. A member whose wallet named the wrong address, or
+whose community lost its station key and started another, kept a wallet that
+could not reach its station, with its queued records inside.
+
+`rrn wallet station` shows the pinned address and whether anything has proved
+that someone holds its key: a pairing, or a certificate or receipt it signed.
+`rrn wallet station rrn1…` changes it, after showing both addresses and reading
+`yes`. The pin is still the security boundary and still comes from a person: no
+record or message moves it
+([ADR-0035](0035-writer-succession-and-lineage-pinning.md) §6). Whoever holds the
+new key answers as the station, so its receipts can mark waiting records
+delivered. Until the address is proved, `export` says so and prints it.
+
+What the change does with what the wallet holds:
+
+- **Outbox.** Kept, with its positions. Pending records go to the station named
+  now, and `export` works at once because it signs nothing. A chain position is
+  never reused, since a successor holds the earlier ones.
+- **Pairing.** The URL and the pairing are forgotten. Nothing is signed until the
+  member pairs again and a `sync` with the writer has compared the chain.
+- **Chain state.** A wallet that could sign becomes `unknown`
+  (`station-changed`). Its head and its certificate histories are as complete as
+  before, so the `sync` treats the chain as a signable one: a station with no
+  record of the key is accepted without `--start-new-chain`, and certificate
+  histories stay known. A copied or restored home is still found and demoted, and
+  a wallet that was already `unknown` stays so for its first reason.
+- **Number sequence.** Numbers are counted by a station, so the cursor returns to
+  zero and `sync` takes the new station's. A queued ordinary proposal keeps its
+  number. A station that counts differently refuses it (`nonce-gap`), and it is
+  then a refused payment like any other (ADR-0041).
+- **Refused payments.** Kept, and they block as before until the station named
+  now says otherwise. Its word is about its own ledger only.
+- **Certificates.** Kept, with their histories. `pay` does not spend one the
+  pinned station did not sign. A return can still be signed. This is stricter
+  than a succession needs (ADR-0035 keeps the old writer's certificates valid),
+  because the wallet cannot check a lineage.
+- **Receipts.** Only the pinned station's are applied. One from a station named
+  before is read out, so the member learns what it admitted, and applied to
+  nothing: applying it would stop the wallet carrying records to the station
+  named now.
+- **Anchor and the second-copy guard.** Unchanged. Both record the chain, which
+  belongs to the key and not to a station.
+- **Payments the previous station may have admitted.** The wallet cannot ask it
+  any more, so it lists them before the member answers. Delivering one record to
+  a station that has it is answered `known`. A station with a new ledger can
+  admit it again on that ledger, and a second payment signed for the same bill
+  can be admitted beside the first.
+
+`sync` does not yet recognise a succession (ADR-0035 §6). A member is told to run
+this command by a person.
+
