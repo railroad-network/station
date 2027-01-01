@@ -67,6 +67,10 @@ enum Command {
     ListMobiles,
     /// Revoke a mobile's pairing by its bech32 address. The member stays
     /// enrolled; see `station enroll --retire-key` and `--revoke-fake`.
+    ///
+    /// Records the key signs are still taken from paper or radio, and pairing
+    /// the same key again lets every copy of it back in. For a stolen wallet
+    /// that someone else can open, retire the key.
     Unpair {
         /// The mobile's bech32 address.
         address: String,
@@ -92,8 +96,8 @@ enum Command {
         /// The member's bech32 address.
         address: Option<String>,
         /// End a real person's finished key: a lost phone that could not be
-        /// recovered, a departure, a death. The people they vouched for keep
-        /// their place.
+        /// recovered, a stolen one someone else can open, a departure, a death.
+        /// The people they vouched for keep their place.
         #[arg(long)]
         retire_key: bool,
         /// Revoke a key that is not a real, separate person. Its vouches are
@@ -262,7 +266,7 @@ fn main() -> Result<()> {
             if revoke {
                 anyhow::bail!(
                     "say which ending you mean:\n  \
-                     --retire-key   a real person's finished key (lost phone, departure, death); \
+                     --retire-key   a real person's finished key (lost or stolen phone, departure, death); \
                      the people they vouched for keep their place\n  \
                      --revoke-fake  not a real, separate person; the people it brought in lose \
                      their place too"
@@ -790,6 +794,10 @@ fn cmd_unpair(data_dir: &std::path::Path, address: String) -> Result<()> {
     let result = socket_call(data_dir, "unpair", json!({ "address": address }))?;
     if result["removed"].as_bool().unwrap_or(false) {
         eprintln!("Unpaired {address}.");
+        eprintln!(
+            "It is still enrolled. If its wallet was stolen and someone else can open it, do \
+             not pair that key again: station enroll {address} --retire-key"
+        );
     } else {
         eprintln!("{address} was not paired.");
     }

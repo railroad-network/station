@@ -407,7 +407,7 @@ There are two endings, and you have to say which:
 
 | | `--retire-key` | `--revoke-fake` |
 |---|---|---|
-| Use it for | A lost phone that cannot be recovered, someone who left, someone who died | A fake, or a second key for one person |
+| Use it for | A lost phone that cannot be recovered, a stolen one someone else can open (§4.3), someone who left, someone who died | A fake, or a second key for one person |
 | The key | Spends only what it holds, vouches for nobody, joins no electorate or jury pool drawn afterwards | The same |
 | The people it vouched for | **Keep their place** | Lose it, unless someone else's vouch holds them |
 
@@ -921,8 +921,8 @@ lost-passphrase path refuses them: take a fresh backup after upgrading.
 | Passphrase lost, machine fine | `station recovery restore` (re-keys in place) | 4.2 recovery |
 | Machine dies **and** passphrase lost | `station recovery restore --from-backup <archive>` | both |
 | A member loses their phone | The member rebuilds their key from their circle: **Recover an existing identity** in the app, or `rrn wallet recover` on a laptop | each member, in-app |
-| A member's phone is stolen | `station unpair <addr>` **first**, then the member recovers on a new phone and re-pairs | — |
-| A member cannot get their key back | `station unpair <addr>`, then `station enroll <addr> --retire-key`; enroll the new key | — |
+| A member's phone or laptop is stolen | `station unpair <addr>` **first**. The member recovers and re-pairs only if nobody else can open the stolen wallet; otherwise, the next row | — |
+| A member cannot get their key back, or someone else can open it | `station unpair <addr>`, then `station enroll <addr> --retire-key`; pair the new key | — |
 
 The first three rows protect the *community*. The last three protect a
 *member* — which is why nudging everyone through in-app social recovery
@@ -938,22 +938,47 @@ which prints a request QR and a 16-character **ceremony fingerprint**
 (`XXXX-XXXX-XXXX-XXXX`) for the holders to confirm, then reads their pasted
 responses. Either way the recovered wallet is
 treated as restored — it refuses to sign until one `rrn wallet sync` (or the
-app's first sync) re-anchors it. Order matters when a phone was **stolen** (the
-thief holds the same key until you act): `station unpair <addr>` first, *then* let
-the member recover and re-pair. Every holder must confirm all four groups of the
+app's first sync) re-anchors it. Every holder must confirm all four groups of the
 fingerprint before contributing — in person, or, when the request was sent as a
 message, by reading the code back over a voice call to a number they already
 had; a code sent along with the request proves nothing. A recovery request is
 exactly as trustworthy as the person showing it. A holder whose app shows a
 shorter code must update the app before responding. See the member docs for the step-by-step.
 
-**A member who cannot recover** (no circle, or not enough holders) starts again
-with a new identity. Unpair the old key, retire it with
-`station enroll <old-addr> --retire-key`, and pair (or `station enroll`) the new
-one. Use `--retire-key`, not `--revoke-fake`: the person is real, and the people
-they vouched for keep their place (section 2.3). Any debt stays on the old key —
-the debt floor bounds it — and the new key starts from zero, so an established
-member vouches for it again. A founder's new key is not a founder's.
+**A stolen phone or laptop**, or a lost one somebody may have found. `station
+unpair <addr>` **first, at once**. The thief holds a copy of the member's key,
+and recovery rebuilds that same key. The station pairs by key, so once the
+member pairs it again, the thief's copy is accepted again too. Ask before
+anyone recovers: **can someone else open the stolen wallet?** Treat it as yes
+if they may know or guess the passphrase, if the app or wallet was open when it
+was taken, or if you are not sure. On Android with **Sync while the app is
+closed** on, the phone also holds a copy of the key that needs no passphrase,
+so a thief able to break into the phone counts as yes.
+
+- **No:** the member recovers the same key and pairs again, and keeps their
+  address, balance and standing. The stolen copy stays a copy of their key: if
+  they later learn it was opened, retire the key then.
+- **Yes:** do not recover and pair that key again. Retire it and start a new
+  one, as below.
+
+**What a thief who has the key can still do.** Unpairing stops them syncing and
+vouching. It does not stop records the key signs from arriving by paper, bundle
+or radio: until the enrollment ends, they can pay down to the debt floor in the
+member's name, confirm payments, and use the member's vote. Retiring the key
+leaves them what it holds (including anything paid to it later), any certificate
+already issued to it, and the votes, juries and founder's seat listed in section
+2.3. So tell members to stop paying the old address, and the other side of any
+recurring contract with it to end the contract. Vouches made before you unpaired
+stand after a retirement; read the list the command shows.
+
+**A member who cannot recover** (no circle, or not enough holders), **or whose
+key someone else can open**, starts again with a new identity. Unpair the old
+key, retire it with `station enroll <old-addr> --retire-key`, and pair (or
+`station enroll`) the new one. Use `--retire-key`, not `--revoke-fake`: the
+person is real, and the people they vouched for keep their place (section 2.3).
+Any debt stays on the old key — the debt floor bounds it — and the new key
+starts from zero, so an established member vouches for it again. A founder's new
+key is not a founder's. The new key needs its own recovery circle.
 
 ### 4.4 Seizure resistance — the encrypted profile (optional, Linux)
 
