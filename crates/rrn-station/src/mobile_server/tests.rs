@@ -682,6 +682,63 @@ async fn a_failed_update_read_does_not_move_the_cursor() {
     assert_eq!((cursor, events.len()), (4, 2));
 }
 
+/// A station restored from an older backup: its log ends before the place the
+/// phone saved.
+async fn restored_behind(phone: &Phone, hold: Duration) -> Rig {
+    let disk = Disk::new();
+    for _ in 0..3 {
+        append_payment(&disk.db, phone.address(), None);
+    }
+    disk.serve(&[phone], hold, limits(), |_| {}).await
+}
+
+async fn pay(rig: &Rig, phone: &Phone) {
+    rig.operator(
+        "propose",
+        serde_json::json!({ "receiver": phone.address().to_string(), "amount_centi": 1 }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_cursor_past_the_end_of_the_log_comes_back_to_it() {
+    let mut phone = Phone::new();
+    let rig = restored_behind(&phone, Duration::from_secs(1)).await;
+
+    let (cursor, _, _) = rig.page(&mut phone, 500).await;
+    assert_eq!(cursor, 4);
+
+    pay(&rig, &phone).await;
+    let (cursor, events, _) = rig.page(&mut phone, cursor).await;
+    assert_eq!((cursor, events.len()), (5, 1));
+}
+
+#[tokio::test]
+async fn a_phone_ahead_of_the_log_is_sent_what_arrives_while_it_waits() {
+    let mut phone = Phone::new();
+    let rig = restored_behind(&phone, LONG_HOLD).await;
+
+    let held = rig.subscribe(&mut phone, 500).await;
+    pause().await;
+    pay(&rig, &phone).await;
+
+    let (cursor, events, _) = updates(rig.reply(&phone, held).await.expect("answered"));
+    assert_eq!((cursor, events.len()), (5, 1));
+}
+
+#[tokio::test]
+async fn an_unreadable_tail_does_not_move_a_cursor_that_is_past_it() {
+    let mut phone = Phone::new();
+    let rig = restored_behind(&phone, Duration::from_secs(1)).await;
+    // The last entry, the enrollment written at start, no longer decodes.
+    rig.sql()
+        .execute("UPDATE log_entries SET payload = x'00' WHERE seq = 4", [])
+        .unwrap();
+
+    let (cursor, events, _) = rig.page(&mut phone, 500).await;
+    assert_eq!((cursor, events.len()), (500, 0));
+}
+
 // --- pairing ----------------------------------------------------------------
 
 /// The status and body of one `/pair/start`.

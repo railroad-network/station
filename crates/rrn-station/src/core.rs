@@ -6408,7 +6408,9 @@ impl Core {
         if page.events.is_empty() {
             Ok(SubscribeOutcome::Waiting {
                 member,
-                last_seen,
+                // Not the phone's own number: one past a restored log would
+                // never be sent what arrives while it waits.
+                last_seen: page.cursor,
                 binding,
                 reported,
             })
@@ -6448,14 +6450,18 @@ impl Core {
 
     /// The next page of `member`'s events past `last_seen`, up to the log tail.
     fn event_page(&self, member: &Address, last_seen: u64) -> EventPage {
-        let (tail, unreadable) = match AppendLog::new(&self.db).tail() {
-            Ok(entry) => (entry.map_or(0, |e| e.seq), None),
-            Err(e) => (0, Some(format!("could not read the log tail: {e}"))),
-        };
-        let mut page =
-            events::events_since(&self.db, member, last_seen, tail, &self.station_pubkey());
-        page.failure = page.failure.or(unreadable);
-        page
+        match AppendLog::new(&self.db).tail() {
+            Ok(entry) => {
+                let tail = entry.map_or(0, |e| e.seq);
+                events::events_since(&self.db, member, last_seen, tail, &self.station_pubkey())
+            }
+            // No tail to compare the cursor with, so it stays where it is.
+            Err(e) => EventPage {
+                events: Vec::new(),
+                cursor: last_seen,
+                failure: Some(format!("could not read the log tail: {e}")),
+            },
+        }
     }
 
     /// Builds the subscribe response (`{last_seen_event_id, events}` as the

@@ -111,8 +111,9 @@ pub struct EventPage {
     /// The events, at most [`MAX_EVENTS_PER_REPLY`] of them.
     pub events: Vec<Event>,
     /// The log seq the member's cursor may move to: everything relevant to them
-    /// up to here is in this page or one before it. It stays at `after_seq` when
-    /// nothing could be read.
+    /// up to here is in this page or one before it. A cursor past the end of the
+    /// log, as after a station is restored from an older backup, comes back to
+    /// the end. It stays at `after_seq` when nothing could be read.
     pub cursor: u64,
     /// Why the read fell short, if it did. Returned rather than logged because a
     /// parked subscriber reads again on every append.
@@ -143,6 +144,7 @@ pub fn events_since(
             return page;
         }
     };
+    page.cursor = after_seq.min(tail);
 
     let mut bytes = 0;
     for entry in log.iter_from(after_seq.saturating_add(1)) {
