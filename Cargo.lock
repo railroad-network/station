@@ -1986,6 +1986,7 @@ name = "rrn-mobile-ffi"
 version = "0.1.0"
 dependencies = [
  "dcbor",
+ "futures-channel",
  "hex",
  "rrn-crypto",
  "rrn-governance",
