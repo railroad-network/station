@@ -1835,6 +1835,75 @@ async fn confirm_from_carried_bundle_offline() {
     h.shutdown().await;
 }
 
+fn voucher_bytes(path: &str) -> Vec<u8> {
+    let mut reassembler = paper::PaperReassembler::new();
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .find_map(|line| reassembler.accept(line).unwrap())
+        .unwrap()
+        .1
+}
+
+/// A voucher is handed to one seller, so it carries that seller's payment and
+/// nothing the payer paid anyone else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_voucher_carries_only_its_own_payment() {
+    let o = Offline::new().await;
+    let earlier = o.dir.path().join("earlier.txt");
+    wjson(
+        &o.payer,
+        &[
+            "pay",
+            &o.h.station_addr,
+            "1.50",
+            "--memo",
+            "clinic visit",
+            "--cert",
+            &o.cert_id,
+            "--voucher-out",
+            earlier.to_str().unwrap(),
+        ],
+    )
+    .await;
+    let (tx_id, voucher, _) = o.pay("2.00").await;
+
+    let bytes = voucher_bytes(&voucher);
+    let leaked = bytes.windows(12).any(|w| w == b"clinic visit");
+    assert!(!leaked, "the voucher carries an earlier payment's note");
+
+    // Confirm from the same payment in the version 1 form, which held the
+    // earlier one beside it.
+    let current = SpendVoucher::decode(&bytes).unwrap();
+    let other = SpendVoucher::decode(&voucher_bytes(earlier.to_str().unwrap())).unwrap();
+    let mut v1 = dcbor::Map::new();
+    v1.insert("v", 1u64);
+    v1.insert("proposal", CBOR::to_byte_string(current.proposal));
+    v1.insert("cert", CBOR::to_byte_string(current.cert));
+    v1.insert("history", vec![CBOR::to_byte_string(other.proposal)]);
+    let lines =
+        paper::encode_chunks(PaperKind::SpendVoucher, &CBOR::from(v1).to_cbor_data()).unwrap();
+    std::fs::write(&voucher, lines.join("\n")).unwrap();
+
+    let said = wsaid(&o.receiver, &["confirm", "--from", &voucher]).await;
+    for needed in [
+        "limit is 5.00",
+        "may have spent from it already",
+        "at most 5.00",
+        "is recorded",
+        "past the 15th",
+        "nothing is recorded",
+    ] {
+        assert!(said.contains(needed), "no {needed:?} in: {said}");
+    }
+    for absent in ["remain", "clinic visit", "1.50"] {
+        assert!(!said.contains(absent), "{absent:?} in: {said}");
+    }
+    wjson(&o.receiver, &["submit"]).await;
+    assert!(o.confirmed(&tx_id));
+    o.h.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confirm_from_voucher_runs_the_receiver_ritual() {
     // B holds a certificate and pays C offline with a voucher. A, handed the
