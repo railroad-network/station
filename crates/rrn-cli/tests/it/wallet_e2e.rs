@@ -6618,6 +6618,28 @@ fn one_request_relay(url: String) -> String {
     relay
 }
 
+/// A relay to `url` that carries `requests` requests and drops the reply to the
+/// last, which the station has by then acted on.
+fn loses_last_reply(url: String, requests: usize) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for nth in 1..=requests {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut station = std::net::TcpStream::connect(&url).unwrap();
+            let mut up = (client.try_clone().unwrap(), station.try_clone().unwrap());
+            std::thread::spawn(move || std::io::copy(&mut up.0, &mut up.1));
+            if nth < requests {
+                std::io::copy(&mut station, &mut client).ok();
+            } else {
+                std::io::copy(&mut station, &mut std::io::sink()).ok();
+            }
+            client.shutdown(std::net::Shutdown::Both).ok();
+        }
+    });
+    relay
+}
+
 /// `sync` cut off before it has the station's next number leaves the wallet as
 /// unable to sign as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6824,8 +6846,15 @@ async fn disputes_are_answered_judged_appealed_and_voted_from_wallets() {
     assert!(again.contains("already ruled"), "got: {again}");
     let party = wfail(&payee, Some(PASS), &["dispute", "rule", &firewood, "stand"]).await;
     assert!(party.contains("not been called"), "got: {party}");
+    // A ruling whose reply is lost is not reported as unsent. It reads the
+    // dispute, the payment and the cases, then sends: the fourth reply is lost.
     // The protocol's word is taken too.
-    wjson(&j2, &["dispute", "rule", &firewood, "uphold"]).await;
+    set_wallet_meta(&j2, "station_url", &loses_last_reply(h.url.clone(), 4));
+    let lost = wfail(&j2, Some(PASS), &["dispute", "rule", &firewood, "uphold"]).await;
+    assert!(lost.contains("may or may not have arrived"), "got: {lost}");
+    set_wallet_meta(&j2, "station_url", &h.url);
+    let arrived = wjson(&j2, &["dispute", "show", &firewood]).await;
+    assert_eq!(arrived["your_ruling"], "cancel", "{arrived}");
     wjson(&j1, &["dispute", "rule", &eggs, "cancel"]).await;
     wjson(&j2, &["dispute", "rule", &eggs, "cancel"]).await;
 

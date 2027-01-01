@@ -274,11 +274,11 @@ fn hex_ids(mut cases: Cases) -> Cases {
 fn by_when(card: &Card) -> String {
     match (card.your_move, card.move_by) {
         (Some(Move::Rule), Some(at)) if at < card.ends_at => format!(
-            " by {} (one more juror is called then; you can still rule)",
+            " by {} (you can still rule after that, but another juror may be called then)",
             utc(at)
         ),
         (Some(Move::Answer), Some(at)) if at < card.ends_at => format!(
-            " by {} (the jury is called then; your side is still taken while the dispute is open)",
+            " by {} (your side is still taken after that, while the dispute is open)",
             utc(at)
         ),
         (_, Some(at)) => format!(" by {}", utc(at)),
@@ -374,7 +374,9 @@ impl Shown {
         }
         out.push_str(&format!("\n  where it stands: {}", self.standing()));
         match self.rulings {
-            _ if self.votes_hidden && self.outcome.is_some() => {
+            _ if self.votes_hidden
+                && (self.outcome.is_some() || self.resolution.ends_with("lapsed")) =>
+            {
                 out.push_str("\n  jury: no two rulings agreed")
             }
             _ if self.votes_hidden && self.no_jury => {}
@@ -450,8 +452,8 @@ impl Shown {
         let enacted = "the station enacts that within the hour";
         match self.resolution.as_str() {
             "pending" if self.no_jury => format!(
-                "no jury can be called, as fewer than two members could judge it; either side may \
-                 `escalate` until {}",
+                "no jury can be called, as fewer than two members could judge it; once two members \
+                 can vote, either side may `escalate`, until {}",
                 utc(self.jury_until)
             ),
             "pending" if self.stage == Some(Stage::Answering) => format!(
@@ -460,7 +462,7 @@ impl Shown {
             ),
             "pending" => format!("with the jury, which has until {}", utc(self.jury_until)),
             "awaiting_appeal" => format!(
-                "the jury has ruled; either side can appeal until {}",
+                "the jury has ruled; the side it went against can appeal until {}",
                 until(self.appeal_closes_at)
             ),
             "escalation_pending" => {
@@ -623,8 +625,8 @@ impl Wallet {
             .map_err(|e| self.told(e))
     }
 
-    /// Sends something signed about the dispute over `tx_id`. A connection that
-    /// fails here may have failed after the station had it.
+    /// Sends something signed about the dispute over `tx_id`. Only an answer
+    /// from the station, or its refusal at the door, says it did not arrive.
     async fn submit(
         &self,
         client: &ChannelClient,
@@ -635,11 +637,17 @@ impl Wallet {
     ) -> Result<()> {
         match self.send(client, keypair, method, params).await? {
             Ok(_) => Ok(()),
-            Err(ChannelClientError::Connect { .. } | ChannelClientError::Timeout(_)) => bail!(
-                "no answer came from your station, so this may or may not have arrived. Once \
-                 you can reach it, `rrn wallet dispute show {tx_id}` says which."
+            Err(
+                e @ (ChannelClientError::Method { .. }
+                | ChannelClientError::NotPaired
+                | ChannelClientError::StaleNonce
+                | ChannelClientError::ClockSkew),
+            ) => Err(self.told(e)),
+            Err(e) => bail!(
+                "no usable answer came from your station ({}), so this may or may not have \
+                 arrived. Once you can reach it, `rrn wallet dispute show {tx_id}` says which.",
+                display::one_line(&e.to_string())
             ),
-            Err(e) => Err(self.told(e)),
         }
     }
 

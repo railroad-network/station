@@ -1884,10 +1884,13 @@ impl Wallet {
             cards
         });
         if waiting.is_none() {
-            text.push_str(
-                "\nnote: the cases that need you could not be read from your community's writer; \
-                 ask with `rrn wallet dispute list`.",
-            );
+            text.push_str(if from_writer {
+                "\nnote: the cases that need you could not be read; ask with `rrn wallet dispute \
+                 list`."
+            } else {
+                "\nnote: this answer did not come from your community's writer, which alone \
+                 knows the cases that need you."
+            });
         }
 
         crate::emit(
