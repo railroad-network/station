@@ -163,6 +163,13 @@ seat.
   recusal.
 - Threat model — "Who is called to judge a case".
 
+## Amended by ADR-0045 (Accepted, 2027-01-01)
+
+[ADR-0045](0045-an-appeal-needs-votes-against-the-jury.md) decides the first
+point under "Left open": what a failed appeal does, how many votes overturn a
+ruling, and the day-14 cut-off of the appeal and the vote. With ADR-0046 below,
+nothing in that section is left open.
+
 ## Amended by ADR-0046 (Accepted, 2027-01-01)
 
 [ADR-0046](0046-only-a-false-confirmation-costs-standing.md) decides the second

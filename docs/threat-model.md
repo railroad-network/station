@@ -1594,12 +1594,11 @@ first; that a silent juror cannot stop a ruling.
   reserve: it has no jury seat after bootstrap grace (ADR-0038 §1).
 - *Residual:* the first three rulings count, so a called juror who answers at
   once counts ahead of a slower one, and a party's friends who watch for the call
-  have that edge. A late juror can also hold a ruling until just before day 14,
-  and the appeal, still cut off there, then has no time. What an appeal should do
-  is undecided. A pool with fewer than two willing members never rules: the
-  case lapses on day 14 and the payment stands, with no community vote in its
-  place. An operator who is a party and stops the station past that day gets the
-  same.
+  have that edge. A late juror can also hold a ruling until just before day 14;
+  the appeal then still has its two days. A pool with fewer than two willing
+  members never rules: the case lapses on day 14 and the payment stands, with no
+  community vote in its place. An operator who is a party and stops the station
+  past that day gets the same.
 - *Residual:* the parties are not told who has been called ("Who sees a case"),
   but in a small community they can guess, and can lean on whoever they guess.
 
@@ -1642,6 +1641,34 @@ while the case is open; the payments inside an equivocation's evidence.
   of the scoring re-checks its signatures.
 - *Residual:* every other member takes the station's word until a jury rules,
   including a member who asks for a new jury.
+
+#### Appealing a ruling to the community (ADR-0045)
+
+Either party may put a jury's ruling to the established members, and where fewer
+than two can be called may ask them at once. **Assets:** that losing and then
+appealing wins nothing by itself; that the losing side always has time to appeal;
+that no payment moves while it can still be contested.
+
+- *Threat: the side that lost appeals and counts on silence.*
+- *Mitigation:* the ruling stands unless the votes against it outnumber those
+  for it, number at least three (two where fewer than five can vote) and make up
+  at least 30 % of those who can vote. A tie or no vote changes nothing.
+- *Threat: a vote cast for the ruling completes a quorum that overturns it.*
+- *Mitigation:* turnout is not counted, only votes against.
+- *Threat: a late ruling leaves no time to appeal or vote.*
+- *Mitigation:* two days to appeal from the ruling and five to vote from the
+  appeal, whatever the day, and nothing is enacted until they have passed.
+- *Residual:* no client lists a vote for the member who could cast it, so today
+  even a clearly wrong ruling is hard to overturn. Friends of a party who meet
+  the count overturn a ruling if the others stay away: two of four voters, three
+  of ten. A party who lost can hold the payment up to seven days from the
+  ruling, five more than if they had not appealed. Everyone with a part in the
+  dispute sees the running count of the vote. A station stopped through the
+  appeal window gives nobody the chance to appeal. The vote with no ruling behind
+  it needs two votes, so a community that could not seat a jury can usually not
+  cancel the payment either. Either party can open it at once and a dispute
+  escalates only once, so the side that wants the payment through can open it
+  while one member can vote, before others become able to.
 
 #### Equivocation jury (ADR-0025)
 

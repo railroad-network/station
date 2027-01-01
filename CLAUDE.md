@@ -148,8 +148,9 @@ Key protocol-level decisions (see the ADR for the full rule):
 - **Oracle tiers**: Phase 1 serves Tiers 1–2 only; a Tier-3+ amount (≥ 50 Commons) is
   *blocked*, never clamped; the Tier-2 stake is a derived eligibility gate (ADR-0011).
 - **Disputes**: deterministic standing-weighted sortition, three rulings from those
-  called, bounded windows, every path fails open to the confirmed status quo
-  (ADR-0014, ADR-0043).
+  called, bounded windows, a jury with no ruling fails open to the confirmed status quo,
+  and an appeal overturns a ruling only when enough members vote against it (ADR-0014,
+  ADR-0043, ADR-0045).
 - **Bootstrap grace**: founders ∪ established members govern/judge while fewer than 3
   members are established; ends automatically (ADR-0015).
 - **Debt floor**: the engine refuses a debit committing its signer below −20 Commons

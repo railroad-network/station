@@ -971,11 +971,12 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
                     &station_pk,
                 )
             ));
+            let with_ruling = step.c.is_multiple_of(2);
             for member in &cast.members[..ESTABLISHED] {
                 let ballot = EscalationBallot {
                     proposal_id: id,
                     voter: addr(member),
-                    uphold: step.flag,
+                    uphold: step.flag == with_ruling,
                     cast_at: now,
                 };
                 out.push(format!(
@@ -1657,13 +1658,17 @@ fn answers(db: &Database, cast: &Cast, script: &Script, probes: &[u64]) -> Vec<(
 
     let disputed = find_disputed(db, &station).unwrap();
     say("find_disputed".into(), format!("{disputed:?}"));
-    say(
-        "disputes".into(),
-        format!(
-            "{:?}",
-            dispute_view::disputes_view(db, &founders, &params, &[], now, &station)
-        ),
-    );
+    // Now, and once any appeal or vote that is open now has closed.
+    let all_closed = now + params.appeal_window_seconds + params.escalation_window_seconds + 1;
+    for at in [now, all_closed] {
+        say(
+            format!("disputes at {at}"),
+            format!(
+                "{:?}",
+                dispute_view::disputes_view(db, &founders, &params, &[], at, &station)
+            ),
+        );
+    }
     for id in disputed.iter().take(3) {
         let info = disputed_info(db, id, &station).unwrap();
         say(format!("info {id:?}"), format!("{info:?}"));

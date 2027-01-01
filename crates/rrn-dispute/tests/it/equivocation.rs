@@ -66,8 +66,6 @@ fn params() -> DisputeParams {
         panel_size: 3,
         appeal_window_seconds: 0,
         escalation_window_seconds: 1000,
-        escalation_quorum_pct: 30,
-        escalation_approval_pct: 50,
     }
 }
 

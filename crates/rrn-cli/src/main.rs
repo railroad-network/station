@@ -530,13 +530,21 @@ enum DisputeCmd {
         tx_id: Option<String>,
     },
     /// Escalate to the electorate because the jury cannot seat a panel
-    /// (station-signed; the wallet must be a party). ADR-0014 §5.
+    /// (station-signed; the wallet must be a party).
+    ///
+    /// The payment is cancelled only if the votes to uphold meet the count that
+    /// overturns a ruling (ADR-0045).
     Escalate {
         /// The hex id of the disputed transaction.
         tx_id: String,
     },
     /// Appeal a jury ruling to the electorate (station-signed; the wallet must be a
-    /// party), suspending the ruling's enactment. ADR-0014 §5.
+    /// party).
+    ///
+    /// Open for two days after the ruling, which is held meanwhile. The ruling
+    /// stands unless the votes against it outnumber those for it, number at least
+    /// three (two where fewer than five can vote) and are at least 30% of those
+    /// who can vote (ADR-0045).
     Appeal {
         /// The hex id of the disputed transaction.
         tx_id: String,
@@ -2175,7 +2183,7 @@ fn render_dispute_detail(v: &serde_json::Value) -> String {
     let s = &d.summary;
     let t = &s.tally;
     let mut out = format!(
-        "dispute on {}\n  status:   {}\n  raiser:   {}\n  sender:   {}\n  receiver: {}\n  window:   opened {} → closes {}\n  reason:   {}\n  jury:     {} uphold / {} reject / {} awaiting  (panel {}, pool {})",
+        "dispute on {}\n  status:   {}\n  raiser:   {}\n  sender:   {}\n  receiver: {}\n  window:   opened {} → jury until {}\n  reason:   {}\n  jury:     {} uphold / {} reject / {} awaiting  (panel {}, pool {})",
         s.tx_id,
         s.resolution,
         s.raiser,
@@ -2214,14 +2222,14 @@ fn render_dispute_detail(v: &serde_json::Value) -> String {
     }
     if let Some(e) = &d.escalation {
         out.push_str(&format!(
-            "\n  escalation: {} by {}…  {} uphold / {} reject (of {})  quorum {} / approval {}  closes {}",
+            "\n  escalation: {} by {}…  {} uphold / {} reject (of {})  least against {} / majority to uphold {}  closes {}",
             e.reason,
             e.initiator.chars().take(16).collect::<String>(),
             e.uphold,
             e.reject,
             e.eligible,
             if e.quorum_met { "met" } else { "unmet" },
-            if e.approval_met { "met" } else { "unmet" },
+            if e.approval_met { "yes" } else { "no" },
             e.closes_at,
         ));
     }

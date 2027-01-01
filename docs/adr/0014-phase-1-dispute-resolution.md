@@ -307,6 +307,14 @@ dispute: its parties, a juror from their call until it closes, and a voter while
 a community vote is open. Nobody sees another juror's ruling while the jury is
 out, and no member is told the jurors' names.
 
+## Amended by ADR-0045 (Accepted, 2027-01-01)
+
+[ADR-0045](0045-an-appeal-needs-votes-against-the-jury.md) changes §5's appeal
+and escalation. A vote overturns a ruling only when enough members vote against
+it, rather than on reaching a quorum, and a vote that falls short leaves the
+ruling standing. The appeal window and the vote run in full, past the dispute
+window if need be.
+
 ## Amended by ADR-0046 (Accepted, 2027-01-01)
 
 [ADR-0046](0046-only-a-false-confirmation-costs-standing.md) changes the §6

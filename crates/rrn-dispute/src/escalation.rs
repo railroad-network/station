@@ -1,17 +1,17 @@
-//! The optional governance escalation and appeal path (ADR-0014 §5).
+//! The optional governance escalation and appeal path (ADR-0014 §5, ADR-0045).
 //!
 //! A sortition jury is the primary adjudicator, but two contested cases have no
 //! jury answer: the eligible pool is too small to seat a panel at all
 //! ([`EscalationReason::CannotSeat`]), or a party contests the jury's ruling
 //! ([`EscalationReason::Appeal`]). For those, a party may put the question to the
 //! whole established-member electorate — the same "one member, one vote" body
-//! `rrn-governance` uses — on a **bounded sub-window that fails open**.
+//! `rrn-governance` uses — on a **bounded vote that changes nothing unless
+//! enough of them vote against what already stands**.
 //!
 //! This is a *dispute-native* vote, not a governance proposal: a single aggrieved
 //! party opens it (no co-sign gate), and it runs on the dispute's own short window
-//! (not the Charter's multi-week deliberation window), so it resolves inside the
-//! 14-day settlement freeze. It reuses governance's electorate and its
-//! integer-arithmetic quorum/approval *shape*, not its `Proposal` lifecycle.
+//! (not the Charter's multi-week deliberation window). It reuses governance's
+//! electorate and its integer arithmetic, not its `Proposal` lifecycle.
 //!
 //! Two signed records drive it, mirroring [`crate::verdict`]:
 //!
@@ -41,6 +41,10 @@ use crate::{DisputeParams, Result};
 pub(crate) const ESCALATION_KIND: &str = "rrn.dispute.escalation";
 /// Discriminant string carried in an escalation ballot's canonical CBOR.
 pub(crate) const ESCALATION_BALLOT_KIND: &str = "rrn.dispute.escalation_ballot";
+
+/// The share of the voters who must vote against what stands before a vote can
+/// overturn it, in percent, rounded up to a whole voter (ADR-0045).
+pub const OVERTURN_SHARE_PCT: u32 = 30;
 
 /// Why an escalation was opened — which decides what the vote is *for* and how it
 /// is validated.
@@ -287,22 +291,15 @@ pub struct EscalationTally {
     pub reject: u32,
     /// Established, non-party members eligible to vote.
     pub eligible: u32,
-    /// Whether turnout reached the escalation quorum.
-    pub quorum_met: bool,
-    /// Whether the uphold share of decisive votes cleared the approval bar.
-    pub approval_met: bool,
 }
 
-/// Counts an escalation's ballots against its electorate and the quorum/approval
-/// bars, in integer arithmetic (`count * 100` vs `pct * base`) so replicas cannot
-/// disagree over rounding. `ballots` is the map [`escalation_ballots`] returns, whose
-/// times are admission times; only ballots from an eligible voter admitted within
-/// `[admitted_at, close]` — `admitted_at` being the escalation's own admission
-/// time — are credited.
+/// Counts an escalation's ballots against its electorate. `ballots` is the map
+/// [`escalation_ballots`] returns, whose times are admission times; only ballots
+/// from an eligible voter admitted within `[admitted_at, close]` — `admitted_at`
+/// being the escalation's own admission time — are credited.
 pub fn count_escalation(
     ballots: &HashMap<Address, (bool, i64)>,
     electorate: &HashSet<Address>,
-    params: &DisputeParams,
     admitted_at: i64,
     close: i64,
 ) -> EscalationTally {
@@ -321,37 +318,112 @@ pub fn count_escalation(
             reject += 1;
         }
     }
-    let eligible = electorate.len() as u32;
-    let turnout = uphold + reject;
-    let decisive = uphold + reject;
-    // An escalation nobody votes in never meets quorum — it fails open (lapses),
-    // rather than vacuously "meeting" a zero-vs-zero bar. This also guards the
-    // degenerate empty-electorate case (0 eligible), which lapses to the confirmed
-    // status quo instead of reading as an affirmative rejection.
-    let quorum_met = turnout > 0
-        && (turnout as u64) * 100 >= (params.escalation_quorum_pct as u64) * eligible as u64;
-    let approval_met = decisive > 0
-        && (uphold as u64) * 100 >= (params.escalation_approval_pct as u64) * decisive as u64;
     EscalationTally {
         uphold,
         reject,
-        eligible,
-        quorum_met,
-        approval_met,
+        eligible: electorate.len() as u32,
     }
 }
 
+/// What a vote must overturn: the jury's `ruling`, or with none the payment,
+/// which stands as confirmed (ADR-0045).
+pub fn standing(ruling: Option<DisputeOutcome>) -> DisputeOutcome {
+    ruling.unwrap_or(DisputeOutcome::Rejected)
+}
+
+/// An escalation's last instant: its own full window from its admission time
+/// (ADR-0022 §5), however late in the dispute it was opened (ADR-0045).
+pub fn escalation_close(admitted_at: i64, params: &DisputeParams) -> i64 {
+    admitted_at.saturating_add(params.escalation_window_seconds)
+}
+
 impl EscalationTally {
-    /// The terminal ruling once the escalation window has closed: quorum failure
-    /// **fails open** (`None` → the transaction settles as confirmed), quorum with
-    /// approval upholds, quorum without approval rejects.
-    pub fn terminal_outcome(&self) -> Option<DisputeOutcome> {
-        if !self.quorum_met {
-            None
-        } else if self.approval_met {
-            Some(DisputeOutcome::Upheld)
-        } else {
-            Some(DisputeOutcome::Rejected)
+    /// Whether enough voted against `standing` to overturn it: at least three,
+    /// or two where fewer than five can vote, and at least
+    /// [`OVERTURN_SHARE_PCT`] of those who can.
+    pub fn enough_against(&self, standing: DisputeOutcome) -> bool {
+        let floor = if self.eligible < 5 { 2 } else { 3 };
+        let share = (u64::from(self.eligible) * u64::from(OVERTURN_SHARE_PCT)).div_ceil(100);
+        let (_, against) = self.split(standing);
+        u64::from(against) >= share.max(floor)
+    }
+
+    /// Whether the vote overturns `standing`: enough voted against it, and more
+    /// than voted for it. A tie changes nothing.
+    pub fn overturns(&self, standing: DisputeOutcome) -> bool {
+        let (agree, against) = self.split(standing);
+        against > agree && self.enough_against(standing)
+    }
+
+    /// The ballots `(for, against)` an outcome.
+    fn split(&self, outcome: DisputeOutcome) -> (u32, u32) {
+        match outcome {
+            DisputeOutcome::Upheld => (self.uphold, self.reject),
+            DisputeOutcome::Rejected => (self.reject, self.uphold),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const OUTCOMES: [DisputeOutcome; 2] = [DisputeOutcome::Upheld, DisputeOutcome::Rejected];
+
+    /// A tally of `agree` votes for `standing` and `against` votes against it.
+    fn tally(standing: DisputeOutcome, agree: u32, against: u32, eligible: u32) -> EscalationTally {
+        let (uphold, reject) = match standing {
+            DisputeOutcome::Upheld => (agree, against),
+            DisputeOutcome::Rejected => (against, agree),
+        };
+        EscalationTally {
+            uphold,
+            reject,
+            eligible,
+        }
+    }
+
+    #[test]
+    fn the_share_of_voters_rounds_up_to_a_whole_voter() {
+        // 30 % of 20 is exactly 6; of 21 it is 6.3, so 7.
+        for (eligible, least) in [(10, 3), (11, 4), (20, 6), (21, 7), (100, 30)] {
+            for standing in OUTCOMES {
+                assert!(!tally(standing, 0, least - 1, eligible).overturns(standing));
+                assert!(tally(standing, 0, least, eligible).overturns(standing));
+            }
+        }
+    }
+
+    #[test]
+    fn nobody_can_overturn_alone_or_with_nobody_to_vote() {
+        for standing in OUTCOMES {
+            assert!(!tally(standing, 0, 0, 0).overturns(standing));
+            assert!(!tally(standing, 0, 1, 1).overturns(standing));
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn another_vote_for_what_stands_never_overturns_it(
+            agree in 0u32..60,
+            against in 0u32..60,
+            absent in 0u32..60,
+            upheld in any::<bool>(),
+        ) {
+            let standing = OUTCOMES[usize::from(upheld)];
+            let eligible = agree + against + absent + 1;
+            if !tally(standing, agree, against, eligible).overturns(standing) {
+                prop_assert!(!tally(standing, agree + 1, against, eligible).overturns(standing));
+            }
+        }
+
+        #[test]
+        fn a_vote_nobody_casts_leaves_things_as_they_stand(eligible in 0u32..1000) {
+            for standing in OUTCOMES {
+                prop_assert!(!tally(standing, 0, 0, eligible).overturns(standing));
+            }
         }
     }
 }

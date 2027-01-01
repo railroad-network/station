@@ -131,8 +131,6 @@ fn params() -> DisputeParams {
         // No appeal delay: these jury-only tests enact a ruling immediately.
         appeal_window_seconds: 0,
         escalation_window_seconds: 500,
-        escalation_quorum_pct: 30,
-        escalation_approval_pct: 50,
     }
 }
 
@@ -187,8 +185,6 @@ fn esc_params() -> DisputeParams {
         panel_size: 3,
         appeal_window_seconds: 1000,
         escalation_window_seconds: 5000,
-        escalation_quorum_pct: 30,
-        escalation_approval_pct: 50,
     }
 }
 
@@ -456,8 +452,6 @@ fn a_silent_juror_stays_called_and_one_more_joins() {
         panel_size: 3,
         appeal_window_seconds: 0,
         escalation_window_seconds: 500,
-        escalation_quorum_pct: 30,
-        escalation_approval_pct: 50,
     };
     let seq = sequence(&db, &tx);
 
@@ -515,8 +509,14 @@ fn an_unresolved_dispute_lapses_and_settles() {
         resolve(&db, &[], &station, &tx, &p, ANCHOR, T + 500).unwrap(),
         Resolution::Pending
     );
-    // At the window's close: it lapses to the confirmed status quo.
-    let outcome = resolve(&db, &[], &station, &tx, &p, ANCHOR, T + 1000).unwrap();
+    // A verdict can still be admitted at the window's last instant, so it is
+    // still pending there.
+    assert_eq!(
+        resolve(&db, &[], &station, &tx, &p, ANCHOR, T + 1000).unwrap(),
+        Resolution::Pending
+    );
+    // Past it: it lapses to the confirmed status quo.
+    let outcome = resolve(&db, &[], &station, &tx, &p, ANCHOR, T + 1001).unwrap();
     assert_eq!(outcome, Resolution::Lapsed);
     let snapshot =
         LedgerSnapshot::derive(&AppendLog::new(&db), &test_station().public_key()).unwrap();
@@ -593,45 +593,72 @@ fn a_second_verdict_from_a_juror_is_refused() {
     assert!(matches!(err, Err(rrn_dispute::Error::AlreadyVoted)));
 }
 
-// --- Escalation & appeal (ADR-0014 §5) ----------------------------------------
+// --- Escalation & appeal (ADR-0014 §5, ADR-0045) ------------------------------
 
-#[test]
-fn cannot_seat_escalation_upheld_by_the_electorate_voids_the_transfer() {
-    let db = fresh_db();
-    let (alice, _bob, lone, tx) = cannot_seat_setup(&db);
+/// Opens a cannot-seat escalation as `initiator` at T+5 and casts `ballots` at
+/// T+10.
+fn cannot_seat_vote(
+    db: &Database,
+    tx: &TransactionId,
+    initiator: &Keypair,
+    ballots: &[(&Keypair, bool)],
+) {
     let p = esc_params();
-    let station = test_station();
-
-    // A party escalates because the jury cannot seat a panel, then the lone
-    // eligible member (the whole electorate here) upholds.
     open_escalation(
-        &db,
+        db,
         &[],
         &p,
         ANCHOR,
-        signed_escalation(&tx, &alice, EscalationReason::CannotSeat, T + 5),
+        signed_escalation(tx, initiator, EscalationReason::CannotSeat, T + 5),
         T + 5,
         &test_station().public_key(),
     )
     .unwrap();
-    append_escalation_ballot(
-        &db,
-        &[],
-        &p,
-        signed_ballot(&tx, &lone, true, T + 10),
-        T + 10,
-        &test_station().public_key(),
-    )
-    .unwrap();
+    for (voter, uphold) in ballots {
+        append_escalation_ballot(
+            db,
+            &[],
+            &p,
+            signed_ballot(tx, voter, *uphold, T + 10),
+            T + 10,
+            &test_station().public_key(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_lone_voter_cannot_cancel_a_payment_no_jury_could_hear() {
+    let db = fresh_db();
+    let (alice, _bob, lone, tx) = cannot_seat_setup(&db);
+    let p = esc_params();
+    let station = test_station();
+    cannot_seat_vote(&db, &tx, &alice, &[(&lone, true)]);
 
     // While the escalation window is open, it is pending.
     assert_eq!(
         resolve(&db, &[], &station, &tx, &p, ANCHOR, T + 100).unwrap(),
         Resolution::EscalationPending
     );
-    // Once the window closes, the electorate's ruling enacts.
-    let outcome = resolve(&db, &[], &station, &tx, &p, ANCHOR, T + 6000).unwrap();
-    assert_eq!(outcome, Resolution::EscalationUpheld);
+    assert_eq!(
+        resolve(&db, &[], &station, &tx, &p, ANCHOR, T + 6000).unwrap(),
+        Resolution::EscalationLapsed
+    );
+}
+
+#[test]
+fn members_established_since_can_cancel_what_no_jury_could_hear() {
+    let db = fresh_db();
+    let (alice, _bob, lone, tx) = cannot_seat_setup(&db);
+    let p = esc_params();
+    let station = test_station();
+    let since = establish_members(&db, &test_station(), 2, T);
+    cannot_seat_vote(&db, &tx, &alice, &[(&lone, true), (&since[0], true)]);
+
+    assert_eq!(
+        resolve(&db, &[], &station, &tx, &p, ANCHOR, T + 6000).unwrap(),
+        Resolution::EscalationUpheld
+    );
     let snapshot =
         LedgerSnapshot::derive(&AppendLog::new(&db), &test_station().public_key()).unwrap();
     assert!(matches!(
@@ -646,85 +673,73 @@ fn cannot_seat_escalation_upheld_by_the_electorate_voids_the_transfer() {
 #[test]
 fn escalation_opened_at_is_ignored_for_the_window_and_electorate() {
     // The initiator signs an `opened_at` far in the past (T - 4000), but the station
-    // admits the escalation at T + 5. Both the sub-window and the ballot-counting
+    // admits the appeal at T + 20. Both the vote's window and the ballot-counting
     // window must run from the admission time, never the signed lie (ADR-0022 §5).
     //
-    // The ballot is cast at T + 2000: inside the admission-anchored window
-    // [T+5, T+5+5000], but OUTSIDE the window the lie would imply
+    // The ballots are cast at T + 2000: inside the admission-anchored window
+    // [T+20, T+20+5000], but OUTSIDE the window the lie would imply
     // ([T-4000, T-4000+5000] = [T-4000, T+1000]). If the escalation still keyed on
-    // the signed `opened_at`, this ballot would fall outside the window and the
-    // escalation would lapse; anchored on admission, it is counted and upholds.
+    // the signed `opened_at`, they would fall outside the window and the ruling
+    // would stand; anchored on admission, they are counted and overturn it.
     let db = fresh_db();
-    let (alice, _bob, lone, tx) = cannot_seat_setup(&db);
+    let members = establish_members(&db, &test_station(), 5, T);
+    let (alice, bob) = (Keypair::generate(), Keypair::generate());
+    let tx = append_disputed(&db, &alice, &bob, 300, T);
     let p = esc_params();
+    let seq = sequence(&db, &tx);
     let station = test_station();
+    for who in [0, 1] {
+        append_verdict(
+            &db,
+            &[],
+            &p,
+            ANCHOR,
+            signed_verdict(&tx, kp_for(&members, &seq[who]), true, T + 10),
+            T + 10,
+            &test_station().public_key(),
+        )
+        .unwrap();
+    }
 
     open_escalation(
         &db,
         &[],
         &p,
         ANCHOR,
-        signed_escalation(&tx, &alice, EscalationReason::CannotSeat, T - 4000),
-        T + 5, // admission time
+        signed_escalation(&tx, &bob, EscalationReason::Appeal, T - 4000),
+        T + 20, // admission time
         &test_station().public_key(),
     )
     .unwrap();
-    append_escalation_ballot(
-        &db,
-        &[],
-        &p,
-        signed_ballot(&tx, &lone, true, T + 2000),
-        T + 2000,
-        &test_station().public_key(),
-    )
-    .unwrap();
+    for m in &members[0..3] {
+        append_escalation_ballot(
+            &db,
+            &[],
+            &p,
+            signed_ballot(&tx, m, false, T + 2000),
+            T + 2000,
+            &test_station().public_key(),
+        )
+        .unwrap();
+    }
 
-    let outcome = resolve(&db, &[], &station, &tx, &p, ANCHOR, T + 6000).unwrap();
     assert_eq!(
-        outcome,
-        Resolution::EscalationUpheld,
-        "the ballot must be counted against the admission-anchored window, not the signed opened_at"
+        resolve(&db, &[], &station, &tx, &p, ANCHOR, T + 6000).unwrap(),
+        Resolution::EscalationRejected,
+        "the ballots must be counted against the admission-anchored window, not the signed opened_at"
     );
-    let snapshot =
-        LedgerSnapshot::derive(&AppendLog::new(&db), &test_station().public_key()).unwrap();
-    assert!(matches!(
-        snapshot.get(&tx),
-        Some(TransactionState::Cancelled {
-            reason: CancelReason::DisputeUpheld,
-            ..
-        })
-    ));
 }
 
 #[test]
-fn cannot_seat_escalation_rejected_by_the_electorate_settles() {
+fn a_vote_against_cancelling_leaves_the_payment() {
     let db = fresh_db();
     let (alice, bob, lone, tx) = cannot_seat_setup(&db);
     let p = esc_params();
     let station = test_station();
-
-    open_escalation(
-        &db,
-        &[],
-        &p,
-        ANCHOR,
-        signed_escalation(&tx, &alice, EscalationReason::CannotSeat, T + 5),
-        T + 5,
-        &test_station().public_key(),
-    )
-    .unwrap();
-    append_escalation_ballot(
-        &db,
-        &[],
-        &p,
-        signed_ballot(&tx, &lone, false, T + 10),
-        T + 10,
-        &test_station().public_key(),
-    )
-    .unwrap();
+    cannot_seat_vote(&db, &tx, &alice, &[(&lone, false)]);
 
     let outcome = resolve(&db, &[], &station, &tx, &p, ANCHOR, T + 6000).unwrap();
-    assert_eq!(outcome, Resolution::EscalationRejected);
+    assert_eq!(outcome, Resolution::EscalationLapsed);
     let snapshot =
         LedgerSnapshot::derive(&AppendLog::new(&db), &test_station().public_key()).unwrap();
     assert!(matches!(
@@ -745,7 +760,7 @@ fn cannot_seat_escalation_rejected_by_the_electorate_settles() {
 }
 
 #[test]
-fn an_escalation_without_quorum_lapses_open_and_settles() {
+fn an_escalation_nobody_votes_in_lapses_open_and_settles() {
     let db = fresh_db();
     let (alice, _bob, _lone, tx) = cannot_seat_setup(&db);
     let p = esc_params();
@@ -1016,10 +1031,11 @@ fn escalation_ballot_gate_refuses_ineligible_double_and_out_of_window() {
 }
 
 #[test]
-fn the_escalation_window_is_clamped_to_the_main_window() {
+fn the_escalation_window_runs_in_full_past_the_disputes_window() {
     let db = fresh_db();
     let (alice, _bob, lone, tx) = cannot_seat_setup(&db);
-    // Main window closes at T+100, well before the 5000s escalation window would.
+    // The dispute's window closes at T+100; the vote opened at T+50 runs to
+    // T+5050.
     let p = DisputeParams {
         window_seconds: 100,
         escalation_window_seconds: 5000,
@@ -1037,23 +1053,23 @@ fn the_escalation_window_is_clamped_to_the_main_window() {
     )
     .unwrap();
 
-    // A ballot at T+90 (before the clamped close at T+100) is accepted...
+    // A ballot at the vote's last instant is accepted...
     append_escalation_ballot(
         &db,
         &[],
         &p,
-        signed_ballot(&tx, &lone, true, T + 90),
-        T + 90,
+        signed_ballot(&tx, &lone, true, T + 5050),
+        T + 5050,
         &test_station().public_key(),
     )
     .unwrap();
-    // ...but one at T+150 — inside the raw 5000s window, past the clamped close — is not.
+    // ...and one just after it is not.
     let err = append_escalation_ballot(
         &db,
         &[],
         &p,
-        signed_ballot(&tx, &lone, true, T + 150),
-        T + 150,
+        signed_ballot(&tx, &lone, true, T + 5051),
+        T + 5051,
         &test_station().public_key(),
     );
     assert!(matches!(err, Err(rrn_dispute::Error::WindowClosed)));
@@ -1566,8 +1582,6 @@ fn late_juror_params() -> DisputeParams {
         panel_size: 3,
         appeal_window_seconds: 0,
         escalation_window_seconds: 500,
-        escalation_quorum_pct: 30,
-        escalation_approval_pct: 50,
     }
 }
 
@@ -1697,10 +1711,10 @@ fn jurors_cannot_backdate_a_ruling_to_erase_the_appeal_window() {
 fn a_late_voter_cannot_backdate_an_escalation_ballot() {
     let db = fresh_db();
     let (alice, _bob, lone, tx) = cannot_seat_setup(&db);
-    // Main window closes at T+100; the escalation opens at T+50.
+    // The escalation opens at T+50 and its vote closes at T+100.
     let p = DisputeParams {
         window_seconds: 100,
-        escalation_window_seconds: 5000,
+        escalation_window_seconds: 50,
         ..esc_params()
     };
     open_escalation(
@@ -1714,7 +1728,7 @@ fn a_late_voter_cannot_backdate_an_escalation_ballot() {
     )
     .unwrap();
 
-    // At T+150, past the clamped close, the lone voter dates a ballot T+90.
+    // At T+150, past the close, the lone voter dates a ballot T+90.
     let err = append_escalation_ballot(
         &db,
         &[],

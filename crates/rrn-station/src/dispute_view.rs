@@ -29,7 +29,7 @@ use rrn_dispute::equivocation::{
     case_for_record, equivocation_case_status, equivocation_case_statuses, EquivCase,
     EquivCaseStatus, EquivResolution,
 };
-use rrn_dispute::escalation::{count_escalation, escalation_ballots, EscalationReason};
+use rrn_dispute::escalation::{count_escalation, escalation_ballots, standing, EscalationReason};
 use rrn_dispute::panel::CalledJuror;
 use rrn_dispute::resolution::{preview, Resolution};
 use rrn_dispute::DisputeParams;
@@ -63,8 +63,9 @@ pub struct DisputeSummary {
     pub evidence_hash: Option<String>,
     /// Unix seconds the dispute was opened — the start of its window.
     pub opened_at: i64,
-    /// Unix seconds the resolution window closes; past it, an unresolved dispute
-    /// lapses to the confirmed status quo.
+    /// Unix seconds the jury's window closes; past it, a dispute with no ruling
+    /// and no vote lapses to the confirmed status quo. An appeal and a vote can
+    /// run past it.
     pub window_ends_at: i64,
     /// The jury's counts so far.
     pub tally: DisputeTallyView,
@@ -143,8 +144,7 @@ pub struct EscalationView {
     pub initiator: String,
     /// Unix seconds it was opened — the electorate is snapshotted here.
     pub opened_at: i64,
-    /// Unix seconds its window closes (clamped to the dispute's overall window);
-    /// past it, a quorum-less escalation fails open and the transaction settles.
+    /// Unix seconds its window closes; past it, the vote is counted.
     pub closes_at: i64,
     /// Ballots to uphold the dispute from eligible voters inside the window.
     pub uphold: u32,
@@ -152,9 +152,11 @@ pub struct EscalationView {
     pub reject: u32,
     /// Established, non-party members eligible to vote.
     pub eligible: u32,
-    /// Whether turnout has reached the escalation quorum.
+    /// Whether enough have voted against what stands (the jury's ruling, or with
+    /// none the payment) to overturn it: the least number and share of voters
+    /// (ADR-0045). They must also outnumber the votes for it.
     pub quorum_met: bool,
-    /// Whether the uphold share of decisive ballots has cleared the approval bar.
+    /// Whether more have voted to uphold the dispute than to reject it.
     pub approval_met: bool,
 }
 
@@ -302,13 +304,8 @@ fn detail(
         .as_ref()
         .map(|esc| -> rrn_dispute::Result<EscalationView> {
             let ballots = escalation_ballots(db, tx_id, esc.seq)?;
-            let t = count_escalation(
-                &ballots,
-                &esc.electorate,
-                params,
-                esc.admitted_at,
-                esc.closes_at,
-            );
+            let t = count_escalation(&ballots, &esc.electorate, esc.admitted_at, esc.closes_at);
+            let standing = standing(case.jury.panel.decision.map(|ruling| ruling.outcome));
             Ok(EscalationView {
                 reason: match esc.record.reason {
                     EscalationReason::Appeal => "appeal",
@@ -321,8 +318,8 @@ fn detail(
                 uphold: t.uphold,
                 reject: t.reject,
                 eligible: t.eligible,
-                quorum_met: t.quorum_met,
-                approval_met: t.approval_met,
+                quorum_met: t.enough_against(standing),
+                approval_met: t.uphold > t.reject,
             })
         })
         .transpose()?;

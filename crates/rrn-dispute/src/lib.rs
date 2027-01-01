@@ -35,8 +35,8 @@
 //!
 //! The optional escalation/appeal path (ADR-0014 §5) layers on top: when the jury
 //! cannot seat a panel, or a party contests its ruling, [`escalation`] puts the
-//! question to the whole established-member electorate on a bounded sub-window that
-//! also fails open.
+//! question to the whole established-member electorate for a bounded vote that
+//! changes nothing unless enough vote against what stands (ADR-0045).
 //!
 //! # Time is the admission clock
 //!
@@ -76,29 +76,21 @@ pub const DEFAULT_JUROR_RESPONSE_SECONDS: i64 = 3 * 24 * 3600;
 pub const DEFAULT_ANSWER_SECONDS: i64 = 2 * 24 * 3600;
 
 /// How long a jury ruling's enactment is held so a party may appeal it to the
-/// electorate (ADR-0014 §5). A dispute nobody appeals waits this out, then enacts.
+/// electorate (ADR-0014 §5), in full whenever the ruling came (ADR-0045). A
+/// dispute nobody appeals waits this out, then enacts.
 pub const DEFAULT_APPEAL_WINDOW_SECONDS: i64 = 2 * 24 * 3600;
 
-/// How long an escalation vote runs before it fails open. A sub-window inside the
-/// overall resolution window, which remains the hard outer bound.
+/// How long an escalation vote runs, in full whenever it was opened (ADR-0045).
 pub const DEFAULT_ESCALATION_WINDOW_SECONDS: i64 = 5 * 24 * 3600;
-
-/// Default share of the electorate that must turn out for an escalation to reach
-/// quorum, mirroring the governance statute quorum.
-pub const DEFAULT_ESCALATION_QUORUM_PCT: u8 = 30;
-
-/// Default share of decisive escalation ballots that must uphold for the dispute to
-/// be upheld; below it, the dispute is rejected and the transaction settles.
-pub const DEFAULT_ESCALATION_APPROVAL_PCT: u8 = 50;
 
 /// Tunable dispute-resolution parameters. Fixed for uniform Phase-1 behavior
 /// (ADR-0014 says panel size and windows are not governance-tunable yet); a
 /// demo/test collapses the windows so a resolution fires promptly.
 #[derive(Clone, Copy, Debug)]
 pub struct DisputeParams {
-    /// The overall window a dispute freezes settlement for. Past it, an
-    /// unresolved dispute lapses and the transaction settles as confirmed. This is
-    /// the hard outer bound: every appeal and escalation deadline is clamped to it.
+    /// How long the jury has. Past it, a dispute with no ruling and no vote
+    /// open lapses and the transaction settles as confirmed. An appeal and a
+    /// vote run their own windows in full, past it if need be (ADR-0045).
     pub window_seconds: i64,
     /// How long after being called a juror has before one more is called.
     pub juror_response_seconds: i64,
@@ -110,14 +102,8 @@ pub struct DisputeParams {
     /// How long a jury ruling's enactment is held so a party may appeal it. Zero
     /// enacts a ruling immediately (the single-round test/demo behaviour).
     pub appeal_window_seconds: i64,
-    /// How long an escalation vote runs before it fails open, clamped to the
-    /// overall window.
+    /// How long an escalation vote runs.
     pub escalation_window_seconds: i64,
-    /// Share of the electorate that must turn out for an escalation quorum.
-    pub escalation_quorum_pct: u8,
-    /// Share of decisive escalation ballots that must uphold for the dispute to be
-    /// upheld.
-    pub escalation_approval_pct: u8,
 }
 
 impl Default for DisputeParams {
@@ -129,8 +115,6 @@ impl Default for DisputeParams {
             panel_size: PANEL_SIZE,
             appeal_window_seconds: DEFAULT_APPEAL_WINDOW_SECONDS,
             escalation_window_seconds: DEFAULT_ESCALATION_WINDOW_SECONDS,
-            escalation_quorum_pct: DEFAULT_ESCALATION_QUORUM_PCT,
-            escalation_approval_pct: DEFAULT_ESCALATION_APPROVAL_PCT,
         }
     }
 }
@@ -147,8 +131,6 @@ impl DisputeParams {
             panel_size: PANEL_SIZE,
             appeal_window_seconds: 0,
             escalation_window_seconds: secs,
-            escalation_quorum_pct: DEFAULT_ESCALATION_QUORUM_PCT,
-            escalation_approval_pct: DEFAULT_ESCALATION_APPROVAL_PCT,
         }
     }
 }
