@@ -341,7 +341,7 @@ pub enum WalletCmd {
         /// the voucher over is paying: the receiver can deliver the payment, and
         /// your time to dispute it starts then, even while you are offline. The
         /// voucher is not encrypted: whoever reads it sees this payment, with its
-        /// amount and note. Needs `--cert`; for a payment without one, see
+        /// amount and memo. Needs `--cert`; for a payment without one, see
         /// `note`.
         #[arg(long, requires = "cert")]
         voucher_out: Option<PathBuf>,
@@ -350,9 +350,10 @@ pub enum WalletCmd {
     /// confirm without the station.
     ///
     /// The note holds that payment and no other. No certificate backs it: the
-    /// receiver is paid only if you also deliver the payment (`submit`, or
-    /// `export` and a courier) and you have the credit. The note is not
-    /// encrypted: whoever reads it sees this payment, with its amount and memo.
+    /// receiver is paid only if the payment also reaches the station (`submit`,
+    /// or `export` and a courier) and you have the credit. It stays signed
+    /// whether or not they take the note. The note is not encrypted: whoever
+    /// reads it sees this payment, with its amount and memo, and can deliver it.
     /// Local only: no passphrase, no station.
     Note {
         /// The hex transaction id `pay` printed.
@@ -2351,7 +2352,8 @@ impl Wallet {
     ) -> Result<(SignedProposal, bool)> {
         let raw = read_carried_file(path)?;
         let mut whole_bundle = Bundle::decode(&raw).is_ok();
-        let mut found: Vec<Carried> = Vec::new();
+        // A code scanned twice is one payment.
+        let mut found: BTreeSet<Carried> = BTreeSet::new();
         let mut reass = PaperReassembler::new();
         let text = String::from_utf8_lossy(&raw);
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -2376,8 +2378,7 @@ impl Wallet {
                 )),
                 _ => None,
             };
-            // A code scanned twice is one payment.
-            found.extend(carried.filter(|c| !found.contains(c)));
+            found.extend(carried);
         }
         if found.is_empty() && whole_bundle {
             bail!(
@@ -2398,7 +2399,7 @@ impl Wallet {
     /// against the pinned station and this wallet's address.
     fn open_carried(
         &self,
-        found: Vec<Carried>,
+        found: BTreeSet<Carried>,
         expected: Option<&TransactionId>,
         own: &Address,
         now: i64,
@@ -3436,7 +3437,7 @@ impl Wallet {
                                 format!(
                                     "run `rrn wallet confirm {tx_id}`. If the station does not \
                                      have the payment, confirm with `--from` and the file you \
-                                     used. If that is refused again, ask the payer to deliver the \
+                                     used (add `--unbacked` for a payment note). If that is refused again, ask the payer to deliver the \
                                      payment first."
                                 )
                             };
@@ -3930,10 +3931,12 @@ impl Wallet {
             .map_err(|e| anyhow!("encode payment note: {e}"))?;
         write_lines(out, &lines)?;
         eprintln!(
-            "This is a payment note. No certificate backs it: the receiver is paid only if you \
-             deliver this payment (`rrn wallet submit`, or `rrn wallet export` and a courier) and \
-             you have the credit. Whoever reads the note sees this payment, with its amount and \
-             memo."
+            "This is a payment note. No certificate backs it: the receiver is paid only if this \
+             payment reaches the station (`rrn wallet submit`, or `rrn wallet export` and a \
+             courier) and you have the credit. The payment stays signed whether or not they take \
+             the note, so before you pay them again another way, or after losing this wallet, ask \
+             them, or they can be paid twice. Whoever reads the note sees this payment, with its \
+             amount and memo, and can deliver it."
         );
         crate::emit(
             fmt,
@@ -4028,7 +4031,7 @@ const UNBACKED_NOTE: &str =
 
 /// One payment found in a carried file: its proposal envelope and, from a
 /// voucher, the certificate envelope that backs it.
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Carried {
     proposal: Vec<u8>,
     cert: Option<Vec<u8>>,

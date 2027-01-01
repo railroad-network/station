@@ -1395,7 +1395,7 @@ sign either. Neither can be prevented offline: going over the limit has a price,
 and going past the 15th payment does not.
 
 **Tell members: a voucher is not encrypted.** Whoever receives, finds or
-photographs it reads its one payment: who paid whom, how much, and the note.
+photographs it reads its one payment: who paid whom, how much, and the memo.
 
 **Tell members: handing over a voucher is paying.** A receiver who confirms from
 it with `rrn wallet` delivers the payment and the confirmation together, whether
@@ -1414,12 +1414,18 @@ phone member who accepts one is paid only once the payer delivers it.
 
 **Tell members: a payment note promises nothing.** A payer without a certificate
 can hand over a payment note (`rrn wallet note`) so the receiver can confirm
-without the station. The station takes the payment only if the payer also
-delivers it and has the credit for it when it arrives. A receiver who hands over
-goods against a note is trusting the payer. `rrn wallet confirm` signs one only
-with `--unbacked`, and `rrn paper show` reports it `no-certificate`, never `ok`.
-Where a seller needs more than trust, the buyer reserves a certificate before
-going offline and pays with a voucher.
+without the station. The station takes the payment only if it also reaches it,
+which the receiver's wallet leaves to the payer, and the payer has the credit for
+it then. A receiver who hands over goods against a note is trusting the payer.
+`rrn wallet confirm` signs one only with `--unbacked`, and `rrn paper show`
+reports it `no-certificate`, never `ok`. Where a seller needs more than trust,
+the buyer reserves a certificate before going offline and pays with a voucher.
+
+Settle which before the buyer signs. A signed payment stays signed whether or not
+the note is taken, so a buyer who then pays by voucher can pay twice, if the
+seller confirms both. Whoever holds a note can deliver its payment, so a buyer
+who loses their wallet asks the seller before paying again. The phone app cannot
+read a payment note.
 
 **How a juror rules from a laptop wallet.** An equivocation case calls three
 members from the jury pool, and one more for each who has not ruled after three
@@ -1543,7 +1549,7 @@ Neither one can forge or alter a record. They differ in what others can read:
   announce itself by the name `rrn-station`. The operator of the station that
   sends a member's file can read the file.
 - **SMS.** The phone network can read the whole message, including who paid
-  whom, how much, and the note, and it sees which numbers text the station and
+  whom, how much, and the memo, and it sees which numbers text the station and
   when.
 
 A community under surveillance pressure should prefer paper (Part 5), sealed in

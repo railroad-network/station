@@ -818,8 +818,12 @@ fn inspect_payment_note(bytes: &[u8], pins: &ShowPins, now: i64) -> Inspection {
         "bad-proposal-signature"
     } else if pins.receiver.as_ref().is_some_and(|r| r != &p.receiver) {
         "wrong-receiver"
+    } else if p.cert_id.is_some() && p.amount_centi > 0 {
+        "needs-voucher"
     } else if now > p.expires_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
         "proposal-expired"
+    } else if p.amount_centi < 0 {
+        "payment-request"
     } else {
         "no-certificate"
     };
@@ -829,7 +833,7 @@ fn inspect_payment_note(bytes: &[u8], pins: &ShowPins, now: i64) -> Inspection {
         short_addr(&p.receiver),
         rrn_station::history::fmt_commons(p.amount_centi)
     );
-    let lines = [
+    let mut lines = vec![
         summary.clone(),
         format!(
             "  {}",
@@ -843,13 +847,25 @@ fn inspect_payment_note(bytes: &[u8], pins: &ShowPins, now: i64) -> Inspection {
             "no-certificate" => "  verdict: no-certificate — you are paid only if the payer \
                                  delivers this and has the credit"
                 .to_string(),
+            "payment-request" => {
+                "  verdict: payment-request — confirming it makes YOU pay".to_string()
+            }
+            "needs-voucher" => {
+                "  verdict: needs-voucher — it spends a certificate, so ask for its voucher"
+                    .to_string()
+            }
             refused => format!("  verdict: {refused} — DO NOT ACCEPT"),
         },
     ];
+    if pins.receiver.is_none() {
+        lines.push("  receiver not checked — pass --receiver rrn1… (your own address)".to_string());
+    }
     Inspection {
         json: json!({
             "kind": "payment-note",
             "proposal_verified": signed_by_sender,
+            "amount_centi": p.amount_centi,
+            "receiver_checked": pins.receiver.is_some(),
             "verdict": verdict,
             "verified": false,
         }),

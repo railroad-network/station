@@ -2084,7 +2084,10 @@ form from a voucher; `rrn wallet confirm` signs one only with `--unbacked` and
 says "You are paid only if the payer delivers this and has the credit"; `rrn
 paper show` never reports it `ok`; the wallet carries nothing of the payer's for
 it (ADR-0042 §2). *Residual:* a receiver who hands over goods against a note is
-trusting the payer.
+trusting the payer. *Residual:* a note is a member-signed proposal, so whoever
+holds it can deliver it. The payment also stays signed when the receiver declines
+the note: a payer who then pays another way, or pays again after losing the
+wallet, can pay twice if the receiver confirms both.
 
 #### CLI member wallet (`rrn wallet`, ADR-0028)
 
@@ -4830,7 +4833,8 @@ core against malformed scanned input; the invariant that the CLI remains a
   (`rrn_ledger::offline_spend::verify_offline_spend`, the one the FFI's
   `offline_spend_verify` calls), run only with both `--station` and `--receiver`.
   A payment note is checked for its sender's signature, its expiry and, with
-  `--receiver`, its receiver, and is never reported `verified`.
+  `--receiver`, its receiver. It is never reported `verified`, and one that
+  would debit its receiver or that spends a certificate says so.
   *Residual:* `show` checks a station-signed artifact against the station key
   only when given `--station`; without it the output says the signer was not
   checked and reports `verified: false`. Bundle entries are checked against their

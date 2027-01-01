@@ -272,12 +272,17 @@ single-QR budget (740 bytes) the same bytes are carried as §5 `rrnp:` chunks
 with `kind` letter `n`.
 
 A note is **not a voucher**. No certificate backs it, so the receiver is paid
-only if the payer delivers the payment and the station admits it. `rrn paper
-show` checks the sender's signature, the receiver when `--receiver` is given, and
-the expiry, and never answers `ok`: a note that passes them reads
-`no-certificate`. `rrn wallet confirm --from` signs one only with `--unbacked`,
-delivers nothing for the payer, and refuses a note whose proposal spends a
-certificate. A note is not encrypted.
+only if the station also admits the payment. `rrn paper show` checks the sender's
+signature, the receiver when `--receiver` is given, and the expiry, and never
+answers `ok`: a note that passes them reads `no-certificate`, one with a negative
+amount `payment-request` (confirming it debits the receiver), and one that spends
+a certificate `needs-voucher`. `rrn wallet confirm --from` signs a payment from a
+note only with `--unbacked` (a request with `--accept-debit` instead), delivers
+nothing for the payer, and refuses a note whose proposal spends a certificate.
+
+A note is not encrypted. It is a member-signed proposal, which the station admits
+from whoever delivers it, and it stays signed whether or not the receiver takes
+it.
 
 Rust reference: `rrn_protocol::paper` (`encode_payment_note`,
 `decode_payment_note`).

@@ -1877,6 +1877,51 @@ async fn paper_show_never_passes_a_payment_note() {
     h.shutdown().await;
 }
 
+/// A note that would make its reader pay, or that spends a certificate, is not
+/// reported as one that pays them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paper_show_says_when_a_note_does_not_pay_its_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let (other, other_addr) = init_wallet(dir.path(), "b", &someone_else()).await;
+    let reader = someone_else();
+    let now = now_secs();
+    let request = TransactionProposal::new(
+        other_addr.parse().unwrap(),
+        reader.parse().unwrap(),
+        -500,
+        None,
+        0,
+        now,
+        now + 86_400,
+    );
+    let certified = TransactionProposal::new(
+        other_addr.parse().unwrap(),
+        reader.parse().unwrap(),
+        500,
+        None,
+        0,
+        now,
+        now + 86_400,
+    )
+    .with_certificate(CertId(Hash::of(b"cert")));
+
+    for (proposal, amount, verdict) in [
+        (request, -500, "payment-request"),
+        (certified, 500, "needs-voucher"),
+    ] {
+        let note = dir.path().join("note.txt");
+        write_note(&SignedProposal::sign(proposal, &member_key(&other)), &note);
+        let note = note.to_str().unwrap();
+        let shown = run_paper("unused", &["show", "--in", note, "--receiver", &reader]);
+        let payload = &shown["payloads"][0];
+        assert_eq!(payload["verdict"], verdict, "{shown}");
+        assert_eq!(payload["amount_centi"], amount, "{shown}");
+        assert_eq!(payload["receiver_checked"], true, "{shown}");
+        let unpinned = run_paper("unused", &["show", "--in", note]);
+        assert_eq!(unpinned["payloads"][0]["receiver_checked"], false);
+    }
+}
+
 /// Each kind of payment has its own paper, written only while it is pending.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_note_and_a_voucher_are_written_only_for_their_own_kind() {
@@ -1934,6 +1979,26 @@ async fn a_certificate_payment_is_not_confirmed_from_a_note() {
     assert!(refused.contains("voucher"), "got: {refused}");
     assert_eq!(pending_rows(&receiver, &receiver_addr), 0, "nothing signed");
     h.shutdown().await;
+}
+
+/// A file under the size cap can still hold very many codes, which are read
+/// without comparing each with every other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirm_reads_a_file_of_very_many_codes_quickly() {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, _) = init_wallet(dir.path(), "a", &someone_else()).await;
+    let file = dir.path().join("many.txt");
+    let lines: Vec<String> = (0..200_000u32)
+        .map(|i| paper::encode_payment_note(&i.to_be_bytes()).unwrap()[0].clone())
+        .collect();
+    std::fs::write(&file, lines.join("\n")).unwrap();
+
+    let started = std::time::Instant::now();
+    let args = ["confirm", "--from", file.to_str().unwrap()];
+    let refused = wfail(&home, Some(PASS), &args).await;
+
+    assert!(refused.contains("undecodable"), "got: {refused}");
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
