@@ -19,12 +19,10 @@ use rrn_station::Clock;
 
 const PASSPHRASE: &str = "recovery-test";
 
-fn write_config(dir: &Path, port: u16) {
-    let text = format!(
-        "[peers]\nlist = []\n\n[network]\nlisten = \"127.0.0.1:{port}\"\n\n\
+fn write_config(dir: &Path) {
+    let text = "[peers]\nlist = []\n\n[network]\nlisten = \"127.0.0.1:0\"\n\n\
          [mobile]\nadvertise = false\nlisten = \"127.0.0.1:0\"\n\n\
-         [timers]\nsweep_interval_secs = 60\ngossip_interval_secs = 60\n"
-    );
+         [timers]\nsweep_interval_secs = 60\ngossip_interval_secs = 60\n";
     std::fs::write(dir.join("config.toml"), text).unwrap();
 }
 
@@ -32,7 +30,7 @@ fn write_config(dir: &Path, port: u16) {
 async fn backup_then_recover_round_trips() {
     let dir = tempfile::tempdir().unwrap();
     let me = Station::init(dir.path(), PASSPHRASE).unwrap().to_string();
-    write_config(dir.path(), 7459);
+    write_config(dir.path());
 
     let station = Station::open(StationParams {
         data_dir: dir.path().to_path_buf(),

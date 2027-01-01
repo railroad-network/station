@@ -100,7 +100,7 @@ fn helper_script() -> PathBuf {
 /// each needs a distinct shared-instance identity — hence the explicit
 /// `instance_name` / `shared_instance_port` (the production template in
 /// `sidecar.rs` runs one node per host and keeps the RNS defaults).
-fn write_spike_config(dir: &Path, node: &str, iface: &str, shared_port: u16) {
+fn write_spike_config(dir: &Path, node: &str, iface: &str, [shared_port, control_port]: [u16; 2]) {
     std::fs::create_dir_all(dir).unwrap();
     let cfg = format!(
         "[reticulum]\n  \
@@ -113,7 +113,7 @@ fn write_spike_config(dir: &Path, node: &str, iface: &str, shared_port: u16) {
          [logging]\n  loglevel = 4\n\n\
          [interfaces]\n\n{iface}\n",
         shared = shared_port,
-        control = shared_port + 1,
+        control = control_port,
     );
     std::fs::write(dir.join(sidecar::RETICULUM_CONFIG_FILE), cfg).unwrap();
 }
@@ -215,7 +215,7 @@ async fn signed_bundle_survives_reticulum_delivery_to_a_late_receiver() {
     // Two config dirs: A (sender) runs a TCP server; B (receiver) dials it.
     let dir_a = dir.join("node-a");
     let dir_b = dir.join("node-b");
-    let link_port = free_port();
+    let [link_port, shared_a, control_a, shared_b, control_b] = free_ports();
     write_spike_config(
         &dir_a,
         "a",
@@ -223,7 +223,7 @@ async fn signed_bundle_survives_reticulum_delivery_to_a_late_receiver() {
             "  [[Spike TCP Server]]\n    type = TCPServerInterface\n    \
              interface_enabled = True\n    listen_ip = 127.0.0.1\n    listen_port = {link_port}",
         ),
-        37428,
+        [shared_a, control_a],
     );
     write_spike_config(
         &dir_b,
@@ -232,7 +232,7 @@ async fn signed_bundle_survives_reticulum_delivery_to_a_late_receiver() {
             "  [[Spike TCP Client]]\n    type = TCPClientInterface\n    \
              interface_enabled = True\n    target_host = 127.0.0.1\n    target_port = {link_port}",
         ),
-        37430,
+        [shared_b, control_b],
     );
 
     // Boot both supervised rnsd instances and require each to actually reach
@@ -337,13 +337,12 @@ async fn signed_bundle_survives_reticulum_delivery_to_a_late_receiver() {
     assert_eq!(decoded.bundle_id(), bundle.bundle_id());
 }
 
-/// Grabs a free localhost TCP port by binding an ephemeral one and releasing it.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Picks `N` different free loopback ports for the `rnsd` config files, which
+/// have to name their ports. They are released before `rnsd` binds them, so
+/// another process can still take one in between.
+fn free_ports<const N: usize>() -> [u16; N] {
+    let held: [_; N] = std::array::from_fn(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    held.map(|listener| listener.local_addr().unwrap().port())
 }
 
 /// The production LXMF adapter the station spawns (`scripts/reticulum/lxmf_adapter.py`).
@@ -408,9 +407,7 @@ async fn originate_receipt_round_trip_over_two_real_rnsd() {
     let ret_a = data_a.join("reticulum");
     let ret_b = data_b.join("reticulum");
 
-    // A serves a TCP link; B dials it. Distinct shared-instance ports (two nodes,
-    // one host), and distinct from the other spike test's, which runs alongside.
-    let link_port = free_port();
+    let [link_port, shared_a, control_a, shared_b, control_b] = free_ports();
     write_spike_config(
         &ret_a,
         "rt-a",
@@ -418,7 +415,7 @@ async fn originate_receipt_round_trip_over_two_real_rnsd() {
             "  [[Spike TCP Server]]\n    type = TCPServerInterface\n    \
              interface_enabled = True\n    listen_ip = 127.0.0.1\n    listen_port = {link_port}",
         ),
-        37432,
+        [shared_a, control_a],
     );
     write_spike_config(
         &ret_b,
@@ -427,7 +424,7 @@ async fn originate_receipt_round_trip_over_two_real_rnsd() {
             "  [[Spike TCP Client]]\n    type = TCPClientInterface\n    \
              interface_enabled = True\n    target_host = 127.0.0.1\n    target_port = {link_port}",
         ),
-        37434,
+        [shared_b, control_b],
     );
 
     // Compute B's adapter destination offline against the identity file B's adapter

@@ -60,8 +60,8 @@ async fn rpc(socket: &Path, method: &str, params: serde_json::Value) -> String {
 async fn unauthenticated_pair_request_with_multibyte_hex() {
     let dir = tempfile::tempdir().unwrap();
     Station::init(dir.path(), PASSPHRASE).unwrap();
-    let text = "[peers]\nlist = []\n\n[network]\nlisten = \"127.0.0.1:7592\"\n\n\
-         [mobile]\nadvertise = false\nlisten = \"127.0.0.1:7591\"\n\n\
+    let text = "[peers]\nlist = []\n\n[network]\nlisten = \"127.0.0.1:0\"\n\n\
+         [mobile]\nadvertise = false\nlisten = \"127.0.0.1:0\"\n\n\
          [timers]\nsweep_interval_secs = 60\ngossip_interval_secs = 60\n";
     std::fs::write(dir.path().join("config.toml"), text).unwrap();
     let station = Station::open(StationParams {
@@ -72,6 +72,7 @@ async fn unauthenticated_pair_request_with_multibyte_hex() {
     .await
     .unwrap();
     let socket = station.socket_path().to_path_buf();
+    let mobile = station.mobile_addr().unwrap().to_string();
 
     let before = rpc(&socket, "whoami", serde_json::json!({})).await;
     assert!(before.contains("address"), "whoami before: {before}");
@@ -87,7 +88,7 @@ async fn unauthenticated_pair_request_with_multibyte_hex() {
         "signature": "00",
     })
     .to_string();
-    let (status, resp) = http_post_json("127.0.0.1:7591", "/pair/start", &body).await;
+    let (status, resp) = http_post_json(&mobile, "/pair/start", &body).await;
     assert_eq!(status, 400, "malformed /pair/start -> {status} {resp:?}");
     let finish = serde_json::json!({
         "v": 2,
@@ -97,7 +98,7 @@ async fn unauthenticated_pair_request_with_multibyte_hex() {
         "signature": "00",
     })
     .to_string();
-    let (status, resp) = http_post_json("127.0.0.1:7591", "/pair/finish", &finish).await;
+    let (status, resp) = http_post_json(&mobile, "/pair/finish", &finish).await;
     assert_eq!(status, 400, "malformed /pair/finish -> {status} {resp:?}");
 
     // The core is alive: the operator socket still answers, and a repeat of the
@@ -105,7 +106,7 @@ async fn unauthenticated_pair_request_with_multibyte_hex() {
     let after = rpc(&socket, "whoami", serde_json::json!({})).await;
     assert!(after.contains("\"result\""), "whoami after: {after}");
     assert!(after.contains("address"), "whoami after: {after}");
-    let (status2, resp2) = http_post_json("127.0.0.1:7591", "/pair/start", &body).await;
+    let (status2, resp2) = http_post_json(&mobile, "/pair/start", &body).await;
     assert_eq!(status2, 400, "second /pair/start -> {status2} {resp2:?}");
 
     station.shutdown().await;

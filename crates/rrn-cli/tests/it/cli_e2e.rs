@@ -14,12 +14,11 @@ use rrn_station::Clock;
 const PASSPHRASE: &str = "cli-e2e";
 const RRN: &str = env!("CARGO_BIN_EXE_rrn");
 
-fn write_config(dir: &Path, port: u16) {
-    let text = format!(
-        "[peers]\nlist = []\n\n[network]\nlisten = \"127.0.0.1:{port}\"\n\n\
+fn write_config(dir: &Path) {
+    let text = "[peers]\nlist = []\n\n[network]\nlisten = \"127.0.0.1:0\"\n\n\
+         [mobile]\nadvertise = false\nlisten = \"127.0.0.1:0\"\n\n\
          [settlement]\nwindow_seconds = 1\n\n\
-         [timers]\nsweep_interval_secs = 60\ngossip_interval_secs = 60\n"
-    );
+         [timers]\nsweep_interval_secs = 60\ngossip_interval_secs = 60\n";
     std::fs::write(dir.join("config.toml"), text).unwrap();
 }
 
@@ -47,7 +46,7 @@ fn rrn(socket: &Path, args: &[&str]) -> String {
 async fn cli_drives_daemon() {
     let dir = tempfile::tempdir().unwrap();
     Station::init(dir.path(), PASSPHRASE).unwrap();
-    write_config(dir.path(), 7457);
+    write_config(dir.path());
 
     let station = Station::open(StationParams {
         data_dir: dir.path().to_path_buf(),
@@ -286,7 +285,7 @@ async fn charter_sign_renders_the_charter_before_the_signature() {
 
     let dir = tempfile::tempdir().unwrap();
     Station::init(dir.path(), PASSPHRASE).unwrap();
-    write_config(dir.path(), 0);
+    write_config(dir.path());
     let station = Station::open(StationParams {
         data_dir: dir.path().to_path_buf(),
         passphrase: PASSPHRASE.into(),
@@ -381,7 +380,7 @@ fn active_besides_newline(out: &str) -> Vec<char> {
 async fn text_from_members_cannot_drive_the_terminal() {
     let dir = tempfile::tempdir().unwrap();
     Station::init(dir.path(), PASSPHRASE).unwrap();
-    write_config(dir.path(), 0);
+    write_config(dir.path());
     let station = Station::open(StationParams {
         data_dir: dir.path().to_path_buf(),
         passphrase: PASSPHRASE.into(),

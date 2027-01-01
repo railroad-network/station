@@ -36,30 +36,11 @@ use rrn_station::Clock;
 use rrn_crypto::serialize::to_canonical_bytes;
 
 const PASSPHRASE: &str = "rpc-channel-test";
-const MOBILE_PORT: u16 = 7530;
-const PEER_PORT: u16 = 7531;
-/// Ports for the re-pair replay test's own station.
-const REPAIR_MOBILE_PORT: u16 = 7532;
-const REPAIR_PEER_PORT: u16 = 7533;
-/// Ports for the subscribe-binding test's own station.
-const SUBSCRIBE_MOBILE_PORT: u16 = 7534;
-const SUBSCRIBE_PEER_PORT: u16 = 7535;
-const REFUSAL_MOBILE_PORT: u16 = 7536;
-const REFUSAL_PEER_PORT: u16 = 7537;
-/// Ports for the search-text test's own station.
-const SEARCH_MOBILE_PORT: u16 = 7538;
-const SEARCH_PEER_PORT: u16 = 7539;
 
 fn write_config(dir: &Path) {
-    write_config_on(dir, MOBILE_PORT, PEER_PORT);
-}
-
-fn write_config_on(dir: &Path, mobile_port: u16, peer_port: u16) {
-    let text = format!(
-        "[peers]\nlist = []\n\n[network]\nlisten = \"127.0.0.1:{peer_port}\"\n\n\
-         [mobile]\nadvertise = false\nlisten = \"127.0.0.1:{mobile_port}\"\nsubscribe_hold_secs = 2\n\n\
-         [timers]\nsweep_interval_secs = 60\ngossip_interval_secs = 60\n"
-    );
+    let text = "[peers]\nlist = []\n\n[network]\nlisten = \"127.0.0.1:0\"\n\n\
+         [mobile]\nadvertise = false\nlisten = \"127.0.0.1:0\"\nsubscribe_hold_secs = 2\n\n\
+         [timers]\nsweep_interval_secs = 60\ngossip_interval_secs = 60\n";
     std::fs::write(dir.join("config.toml"), text).unwrap();
 }
 
@@ -70,14 +51,6 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-/// POSTs raw bytes with `content_type` and returns `(status, body_bytes)`.
-/// `Connection: close` lets us read the (binary) response to EOF without chunk
-/// parsing.
-async fn http_post(path: &str, content_type: &str, body: &[u8]) -> (u16, Vec<u8>) {
-    http_post_on(MOBILE_PORT, path, content_type, body).await
-}
-
-/// [`http_post`] to the mobile listener on `port`.
 async fn http_post_on(port: u16, path: &str, content_type: &str, body: &[u8]) -> (u16, Vec<u8>) {
     let addr = format!("127.0.0.1:{port}");
     let mut stream = TcpStream::connect(&addr).await.unwrap();
@@ -135,11 +108,6 @@ async fn socket_rpc(socket: &Path, method: &str, params: serde_json::Value) -> s
 /// operator socket with the code the client computed. Exercising the module
 /// here proves it produces bytes the station's real pairing routes accept and
 /// that its pin/signature checks pass against a real station offer.
-async fn pair_mobile(socket: &Path, station_pk: &PublicKey, mobile: &Keypair) {
-    pair_mobile_on(MOBILE_PORT, socket, station_pk, mobile).await;
-}
-
-/// [`pair_mobile`] against the mobile listener on `port`.
 async fn pair_mobile_on(port: u16, socket: &Path, station_pk: &PublicKey, mobile: &Keypair) {
     let client = ChannelClient::new(format!("127.0.0.1:{port}"), *station_pk);
     let outcome = client
@@ -335,14 +303,15 @@ async fn authenticated_channel_happy_path_and_rejections() {
         .unwrap()
         .public_key();
 
+    let port = mobile_port(&station);
     let mobile = Keypair::generate();
-    pair_mobile(&socket, &station_pk, &mobile).await;
+    pair_mobile_on(port, &socket, &station_pk, &mobile).await;
     let mobile_addr = Address::from_public_key(mobile.public_key()).to_string();
 
     // --- happy path: balance of my own address (nonce 1), through the promoted
     //     ChannelClient — proving its request bytes are what the station accepts
     //     and its reply open/verify matches the raw path used below. ---
-    let client = ChannelClient::new(format!("127.0.0.1:{MOBILE_PORT}"), station_pk);
+    let client = ChannelClient::new(format!("127.0.0.1:{port}"), station_pk);
     let result = client
         .call(
             &mobile,
@@ -365,7 +334,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         2,
         now_secs(),
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     let reply = open_reply(&mobile, &station_pk, &body, &req.sent);
     let result: serde_json::Value = serde_json::from_str(reply.result.as_deref().unwrap()).unwrap();
@@ -381,7 +350,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         2,
         now_secs(),
     );
-    let (status, _) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, _) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 401, "replayed nonce rejected");
 
     // --- a stale timestamp is rejected (fresh nonce, so only the clock fails) ---
@@ -394,7 +363,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         3,
         now_secs() - 3600,
     );
-    let (status, _) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, _) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 401, "stale timestamp rejected");
 
     // --- a request addressed to a different station key is rejected (400) ---
@@ -408,7 +377,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         4,
         now_secs(),
     );
-    let (status, _) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, _) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 400, "wrong recipient rejected");
 
     // --- an unpaired mobile cannot authenticate ---
@@ -422,7 +391,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         1,
         now_secs(),
     );
-    let (status, _) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, _) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 401, "unpaired signer rejected");
 
     // --- an operator-only method is not reachable over the channel (sealed
@@ -436,7 +405,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         5,
         now_secs(),
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200, "authenticated, but the method is gated");
     // A method-error reply is bound to its request like a result is.
     let reply = open_reply(&mobile, &station_pk, &body, &req.sent);
@@ -447,7 +416,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
     // --- write path: the mobile submits its own signed proposal ---
     // A receiver mobile, also paired so it can later confirm over the channel.
     let receiver = Keypair::generate();
-    pair_mobile(&socket, &station_pk, &receiver).await;
+    pair_mobile_on(port, &socket, &station_pk, &receiver).await;
     let receiver_addr = Address::from_public_key(receiver.public_key());
     let now = now_secs();
 
@@ -463,7 +432,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         6,
         now,
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     let reply = open_reply(&mobile, &station_pk, &body, &req.sent);
     let ledger_nonce = serde_json::from_str::<serde_json::Value>(reply.result.as_deref().unwrap())
@@ -484,7 +453,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         7,
         now,
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200, "proposal submitted");
     let reply = open_reply(&mobile, &station_pk, &body, &req.sent);
     assert!(reply.error.is_none(), "propose error: {:?}", reply.error);
@@ -504,7 +473,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         8,
         now,
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     let reply = open_reply(&mobile, &station_pk, &body, &req.sent);
     let view: serde_json::Value = serde_json::from_str(reply.result.as_deref().unwrap()).unwrap();
@@ -526,7 +495,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         1,
         now,
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200, "confirmation submitted");
     let reply = open_reply(&receiver, &station_pk, &body, &req.sent);
     assert!(reply.error.is_none(), "confirm error: {:?}", reply.error);
@@ -542,7 +511,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         2,
         now,
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     let reply = open_reply(&receiver, &station_pk, &body, &req.sent);
     let view: serde_json::Value = serde_json::from_str(reply.result.as_deref().unwrap()).unwrap();
@@ -563,7 +532,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         9,
         now,
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200, "authenticated");
     let reply = open_reply(&mobile, &station_pk, &body, &req.sent);
     assert!(
@@ -585,7 +554,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         10,
         now_secs(),
     );
-    let (status, body) = http_post("/subscribe", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/subscribe", "application/octet-stream", &req).await;
     assert_eq!(status, 200, "subscribe with pending events returns at once");
     let reply = open_reply(&mobile, &station_pk, &body, &req.sent);
     assert!(
@@ -608,7 +577,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         3,
         now_secs(),
     );
-    let (status, body) = http_post("/subscribe", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/subscribe", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     let reply = open_reply(&receiver, &station_pk, &body, &req.sent);
     assert!(
@@ -629,7 +598,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
     );
     let parked_sent = parked_req.sent;
     let parked = tokio::spawn(async move {
-        http_post("/subscribe", "application/octet-stream", &parked_req).await
+        http_post_on(port, "/subscribe", "application/octet-stream", &parked_req).await
     });
     // Give the subscribe time to authenticate and park before the append.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -645,7 +614,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         4,
         now,
     );
-    let (_, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (_, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     let reply = open_reply(&receiver, &station_pk, &body, &req.sent);
     let r_nonce = serde_json::from_str::<serde_json::Value>(reply.result.as_deref().unwrap())
         .unwrap()["nonce"]
@@ -662,7 +631,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         5,
         now,
     );
-    let (status, _) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, _) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200, "wake proposal submitted");
 
     let (status, body) = tokio::time::timeout(Duration::from_secs(10), parked)
@@ -688,7 +657,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         12,
         now_secs(),
     );
-    let (status, body) = http_post("/subscribe", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/subscribe", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     let reply = open_reply(&mobile, &station_pk, &body, &req.sent);
     assert!(events_of(&reply).is_empty(), "heartbeat carries no events");
@@ -708,7 +677,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         20,
         now,
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200, "vouch submitted");
     let reply = open_reply(&mobile, &station_pk, &body, &req.sent);
     assert!(reply.error.is_none(), "vouch error: {:?}", reply.error);
@@ -729,7 +698,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         21,
         now,
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200, "authenticated");
     let reply = open_reply(&mobile, &station_pk, &body, &req.sent);
     assert!(reply.error.is_some(), "a relayed foreign vouch is refused");
@@ -747,7 +716,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         6,
         now_secs(),
     );
-    let (status, body) = http_post("/subscribe", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/subscribe", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     let reply = open_reply(&receiver, &station_pk, &body, &req.sent);
     assert!(has_kind(&reply, "vouch_received"), "subject told of vouch");
@@ -773,7 +742,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         22,
         now_secs(),
     );
-    let (status, body) = http_post("/subscribe", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/subscribe", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     let reply = open_reply(&mobile, &station_pk, &body, &req.sent);
     assert!(
@@ -794,7 +763,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         23,
         now_secs(),
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     let reply = open_reply(&mobile, &station_pk, &body, &req.sent);
     assert!(
@@ -815,7 +784,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         7,
         now_secs(),
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     let reply = open_reply(&receiver, &station_pk, &body, &req.sent);
     assert!(
@@ -839,7 +808,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         24,
         now_secs(),
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     let reply = open_reply(&mobile, &station_pk, &body, &req.sent);
     assert!(
@@ -873,7 +842,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         8,
         now_secs(),
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     let reply = open_reply(&receiver, &station_pk, &body, &req.sent);
     assert!(
@@ -906,7 +875,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         25,
         now_secs(),
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     let reply = open_reply(&mobile, &station_pk, &body, &req.sent);
     assert!(reply.error.is_none(), "reputation error: {:?}", reply.error);
@@ -946,7 +915,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         26,
         now_secs(),
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     let reply = open_reply(&mobile, &station_pk, &body, &req.sent);
     assert!(
@@ -976,12 +945,16 @@ async fn authenticated_channel_happy_path_and_rejections() {
         27,
         now_secs(),
     );
-    let (status, body) = http_post("/rpc", "application/octet-stream", &req).await;
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     let reply = open_reply(&mobile, &station_pk, &body, &req.sent);
     assert!(reply.error.is_some(), "malformed address rejected");
 
     station.shutdown().await;
+}
+
+fn mobile_port(station: &Station) -> u16 {
+    station.mobile_addr().unwrap().port()
 }
 
 /// The station's public key, read back from its address.
@@ -996,11 +969,11 @@ fn station_key(station: &Station) -> PublicKey {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_below_the_mark_after_re_pairing_is_a_replay() {
-    let port = REPAIR_MOBILE_PORT;
     let dir = tempfile::tempdir().unwrap();
     Station::init(dir.path(), PASSPHRASE).unwrap();
-    write_config_on(dir.path(), port, REPAIR_PEER_PORT);
+    write_config(dir.path());
     let station = open_station(dir.path()).await;
+    let port = mobile_port(&station);
     let socket = station.socket_path().to_path_buf();
     let station_pk = station_key(&station);
     let mobile = Keypair::generate();
@@ -1045,11 +1018,11 @@ async fn a_request_below_the_mark_after_re_pairing_is_a_replay() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_paired_device_refused_for_another_reason_is_not_told_to_pair() {
-    let port = REFUSAL_MOBILE_PORT;
     let dir = tempfile::tempdir().unwrap();
     Station::init(dir.path(), PASSPHRASE).unwrap();
-    write_config_on(dir.path(), port, REFUSAL_PEER_PORT);
+    write_config(dir.path());
     let station = open_station(dir.path()).await;
+    let port = mobile_port(&station);
     let socket = station.socket_path().to_path_buf();
     let station_pk = station_key(&station);
     let mobile = Keypair::generate();
@@ -1090,11 +1063,11 @@ async fn a_paired_device_refused_for_another_reason_is_not_told_to_pair() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscribe_replies_carry_the_binding() {
-    let port = SUBSCRIBE_MOBILE_PORT;
     let dir = tempfile::tempdir().unwrap();
     Station::init(dir.path(), PASSPHRASE).unwrap();
-    write_config_on(dir.path(), port, SUBSCRIBE_PEER_PORT);
+    write_config(dir.path());
     let station = open_station(dir.path()).await;
+    let port = mobile_port(&station);
     let socket = station.socket_path().to_path_buf();
     let station_pk = station_key(&station);
     let voucher = Keypair::generate();
@@ -1180,13 +1153,14 @@ async fn subscribe_replies_carry_the_binding() {
 async fn search_text_means_the_same_over_the_socket_and_the_channel() {
     let dir = tempfile::tempdir().unwrap();
     Station::init(dir.path(), PASSPHRASE).unwrap();
-    write_config_on(dir.path(), SEARCH_MOBILE_PORT, SEARCH_PEER_PORT);
+    write_config(dir.path());
     let station = open_station(dir.path()).await;
+    let port = mobile_port(&station);
     let socket = station.socket_path().to_path_buf();
     let station_pk = station_key(&station);
     let mobile = Keypair::generate();
-    pair_mobile_on(SEARCH_MOBILE_PORT, &socket, &station_pk, &mobile).await;
-    let client = ChannelClient::new(format!("127.0.0.1:{SEARCH_MOBILE_PORT}"), station_pk);
+    pair_mobile_on(port, &socket, &station_pk, &mobile).await;
+    let client = ChannelClient::new(format!("127.0.0.1:{port}"), station_pk);
 
     let listed = socket_rpc(
         &socket,

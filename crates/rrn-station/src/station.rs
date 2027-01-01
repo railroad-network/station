@@ -8,6 +8,7 @@
 //! is why `Station` hands back a [`CoreHandle`] and the injected [`Clock`] for
 //! direct, deterministic control.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -195,6 +196,8 @@ pub struct Station {
     tasks: Vec<JoinHandle<()>>,
     socket_path: PathBuf,
     address: String,
+    peer_addr: SocketAddr,
+    mobile_addr: Option<SocketAddr>,
     clock: Clock,
     config: StationConfig,
     _data_dir_lock: DataDirLock,
@@ -494,15 +497,13 @@ impl Station {
         let tcp = TcpListener::bind(&config.network.listen)
             .await
             .with_context(|| format!("bind peer listener on {}", config.network.listen))?;
+        let peer_addr = tcp.local_addr().context("peer listener address")?;
         tracing::info!(listen = %config.network.listen, "Listening for peers");
         // The chain is served only to loopback and the configured replicas
         // (ADR-0020 Clarification 2026-10-14). A non-loopback bind with no
         // replicas listed is almost certainly a missing setting.
         let replicas = config.network.replicas.clone();
-        let bound_loopback = tcp
-            .local_addr()
-            .map(|a| a.ip().to_canonical().is_loopback())
-            .unwrap_or(true);
+        let bound_loopback = peer_addr.ip().to_canonical().is_loopback();
         if !bound_loopback && replicas.is_empty() {
             tracing::warn!(
                 listen = %config.network.listen,
@@ -560,8 +561,14 @@ impl Station {
         // explains why mobiles cannot reach it. A dark station (advertise =
         // false) still serves here: `advertise` governs discoverability, not
         // reachability, since a hand-added mobile must still connect.
+        let mut mobile_addr = None;
         match TcpListener::bind(&config.mobile.listen).await {
             Ok(mobile_listener) => {
+                mobile_addr = Some(
+                    mobile_listener
+                        .local_addr()
+                        .context("mobile listener address")?,
+                );
                 tracing::info!(listen = %config.mobile.listen, "Listening for mobiles");
                 connectivity
                     .mobile_bound
@@ -826,6 +833,8 @@ impl Station {
             tasks,
             socket_path,
             address,
+            peer_addr,
+            mobile_addr,
             clock: params.clock,
             config,
             _data_dir_lock: data_dir_lock,
@@ -846,6 +855,17 @@ impl Station {
     /// This station's own `rrn1…` address.
     pub fn address(&self) -> &str {
         &self.address
+    }
+
+    /// The address the peer listener bound. It differs from `[network] listen`
+    /// when that names port 0.
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
+    }
+
+    /// The address the mobile listener bound, if it did.
+    pub fn mobile_addr(&self) -> Option<SocketAddr> {
+        self.mobile_addr
     }
 
     /// The clock this station reads (clone to advance it in tests).

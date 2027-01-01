@@ -32,6 +32,7 @@ const FIXTURES: &str = concat!(
 
 fn write_config(dir: &Path) {
     let text = "[peers]\nlist = []\n\n[network]\nlisten = \"127.0.0.1:0\"\n\n\
+                [mobile]\nadvertise = false\nlisten = \"127.0.0.1:0\"\n\n\
                 [settlement]\nwindow_seconds = 1\n\n\
                 [timers]\nsweep_interval_secs = 60\ngossip_interval_secs = 60\n";
     std::fs::write(dir.join("config.toml"), text).unwrap();

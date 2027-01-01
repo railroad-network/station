@@ -35,14 +35,6 @@ impl Drop for KillOnDrop {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn write_config(dir: &Path, peer_port: u16) {
     std::fs::write(
         dir.join("config.toml"),
@@ -128,8 +120,7 @@ pub(crate) fn assert_refused(command: Command, dir: &Path) {
 fn a_second_start_is_refused_and_the_first_station_is_unharmed() {
     let work = tempfile::tempdir().unwrap();
     let dir = work.path().join("station");
-    let port = free_port();
-    init(&dir, port);
+    init(&dir, 0);
     let _first = start(&dir);
 
     let archive = work.path().join("backup.rrnbak");
@@ -137,8 +128,9 @@ fn a_second_start_is_refused_and_the_first_station_is_unharmed() {
     let backup = run_to_exit(station(&dir, &["backup", "--out", archive]));
     assert!(backup.status.success(), "a live station can be backed up");
 
-    for ports in [port, 0] {
-        write_config(&dir, ports);
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    for port in [taken.local_addr().unwrap().port(), 0] {
+        write_config(&dir, port);
         assert_refused(station(&dir, &["run"]), &dir);
         assert!(
             answers_whoami(&dir),
@@ -198,7 +190,7 @@ fn a_station_cannot_start_under_a_recovery_restore() {
 fn encrypt_in_place_is_refused_under_a_running_station() {
     let work = tempfile::tempdir().unwrap();
     let dir = work.path().join("station");
-    init(&dir, free_port());
+    init(&dir, 0);
     let _first = start(&dir);
     assert_refused(station(&dir, &["run"]), &dir);
 

@@ -498,7 +498,7 @@ fn station_open_refuses_an_unmounted_state_dir_and_writes_nothing() {
     let state = boot.join("state");
     std::fs::create_dir_all(&state).unwrap(); // a plain directory, not a mount
     let cfg = format!(
-        "[network]\nlisten = \"127.0.0.1:7411\"\n[storage]\nat_rest = \"encrypted\"\n\
+        "[network]\nlisten = \"127.0.0.1:0\"\n[storage]\nat_rest = \"encrypted\"\n\
          [storage.encrypted]\nstate_dir = \"{}\"\nthreshold = 3\n",
         state.display()
     );
