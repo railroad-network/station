@@ -2544,8 +2544,9 @@ impl Core {
             },
             &station,
         );
-        let records = check_contract_termination(&AppendLog::new(&self.db), &signed, &station_pk)
-            .map_err(marketplace_err)?;
+        let records =
+            check_contract_termination(&AppendLog::new(&self.db), &signed, &station_pk, now)
+                .map_err(marketplace_err)?;
         if terminated_by == TerminatedBy::Provider {
             self.charge_before_provider_termination(&records, now)
                 .map_err(|e| internal(format!("{e:#}")))?;
@@ -3062,8 +3063,7 @@ impl Core {
             // makes the outcome the same however long the station was down.
             let penalty = records.contract.terms.early_termination_penalty_centi;
             let backlog_clear = records.next_due_charge(now, periods_charged).is_none();
-            let waived =
-                records.provider_penalty_waived(already.periods_before_termination(&records));
+            let waived = records.penalty_waived(already.periods_before_termination(&records));
             let penalty_due = penalty > 0 && backlog_clear && !already.penalty_charged && !waived;
             if penalty_due {
                 if let ContractState::Ended {
@@ -7418,8 +7418,9 @@ impl Core {
             .map_err(|e| internal(format!("{e:#}")))?;
         let station_pk = self.wallet.address.public_key();
         let contract_id = signed.payload.contract_id;
-        let records = check_contract_termination(&AppendLog::new(&self.db), &signed, station_pk)
-            .map_err(marketplace_write_err)?;
+        let records =
+            check_contract_termination(&AppendLog::new(&self.db), &signed, station_pk, now)
+                .map_err(marketplace_write_err)?;
         if signed.payload.terminated_by == TerminatedBy::Provider {
             self.charge_before_provider_termination(&records, now)
                 .map_err(|e| internal(format!("{e:#}")))?;
@@ -7741,7 +7742,8 @@ impl Core {
                 ok(&contract_view::detail(
                     &records,
                     charged.periods(records.total_periods()),
-                    records.provider_penalty_waived(charged.periods_before_termination(&records)),
+                    records.penalty_waived(charged.periods_before_termination(&records)),
+                    records.may_leave_at_once(viewer, now),
                     now,
                 ))
             }

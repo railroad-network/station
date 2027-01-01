@@ -2806,6 +2806,12 @@ fn render_contract(v: &serde_json::Value, color: ColorMode) -> String {
     if let Some(t) = i(v, "terminating_effective_at") {
         out.push(format!("{:<24}{}", "terminating_at", t));
     }
+    if let Some(why) = v.get("may_leave_at_once").and_then(|x| x.as_str()) {
+        out.push(format!(
+            "{:<24}{why}: terminate-contract ends it now with no fee",
+            "may_leave_at_once"
+        ));
+    }
     if let Some(r) = v.get("ended_reason").and_then(|x| x.as_str()) {
         out.push(format!("{:<24}{}", "ended_reason", r));
     }
