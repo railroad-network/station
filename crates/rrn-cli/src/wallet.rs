@@ -81,7 +81,7 @@ use rrn_storage::wallet_meta::WalletMeta;
 use zeroize::Zeroizing;
 
 use crate::display;
-use crate::refused::{self, Numbering, Outcome, Refused, Signed, StationWord};
+use crate::refused::{self, Held, Numbering, Outcome, Refused, Signed, StationWord};
 use crate::wallet_guard::{
     overlaps, planned_canonical, ChainHead, Guard, GuardDir, KeyLock, Recorded,
 };
@@ -2828,6 +2828,7 @@ impl Wallet {
         } else {
             store.all_rows(&author)?
         };
+        let refused = self.numbering()?.refused;
         let mut lines = Vec::new();
         let mut json_rows = Vec::new();
         for r in &rows {
@@ -2848,6 +2849,16 @@ impl Wallet {
                 ),
                 _ => disposition.clone(),
             };
+            // The row keeps the disposition its receipt gave; a payment the
+            // station turned out to hold is not shown as merely refused.
+            let (disposition, shown) = match refused
+                .iter()
+                .find(|x| x.signed.record_hash == r.record_hash)
+                .and_then(held_words)
+            {
+                Some(words) => (words.clone(), words),
+                None => (disposition, shown),
+            };
             lines.push(format!(
                 "{}\t{}\t{}\t{}",
                 r.position,
@@ -2864,7 +2875,6 @@ impl Wallet {
                 "last_refused_at": r.last_refused_at,
             }));
         }
-        let refused = self.numbering()?.refused;
         let now = now();
         lines.extend(refused.iter().map(|r| refused_line(r, now)));
         crate::emit(
@@ -3087,6 +3097,15 @@ impl Wallet {
         }
         // Reclaim the acked prefix, keeping the chain contiguous.
         store.prune_acked(&author)?;
+        let mut numbering = self.numbering()?;
+        numbering.forget_gone(
+            &store
+                .all_rows(&author)?
+                .iter()
+                .map(|r| r.record_hash)
+                .collect(),
+        );
+        self.store_numbering(&numbering)?;
         if nonce_gap {
             eprintln!(
                 "warning: a proposal was refused for a nonce gap. Any proposals you signed \
@@ -3687,15 +3706,30 @@ fn blocked_message(blocker: &Refused, remedy: &str, now: i64) -> String {
     )
 }
 
+/// How a refused payment the station turned out to hold stands.
+fn held_words(r: &Refused) -> Option<String> {
+    Some(match r.held? {
+        Held::Admitted => "admitted after all; do not pay it again".to_string(),
+        Held::Waiting => format!(
+            "admitted after all, waiting for confirmation by {}; do not pay it again",
+            refused::utc(r.admissible_until())
+        ),
+        Held::Confirmed => "admitted after all and confirmed; do not pay it again".to_string(),
+        Held::PaidNothing => {
+            "admitted after all, but it paid nothing; you can pay it again".to_string()
+        }
+    })
+}
+
 /// One refused payment, as `status` and `show` list it.
 fn refused_line(r: &Refused, now: i64) -> String {
     let until = refused::utc(r.admissible_until());
-    let standing = if r.admitted {
-        format!("admitted after all, to be confirmed by {until}; do not pay it again")
-    } else if now > r.admissible_until() {
-        format!("could be admitted until {until}; run `rrn wallet sync`")
-    } else {
-        format!("can still be admitted until {until}")
+    let standing = match held_words(r) {
+        Some(words) => words,
+        None if now > r.admissible_until() => {
+            format!("could be admitted until {until}; run `rrn wallet sync`")
+        }
+        None => format!("can still be admitted until {until}"),
     };
     format!(
         "refused payment: {} to {} (number {}, {}), {standing}",
@@ -3718,7 +3752,9 @@ fn refused_json(refused: &[Refused]) -> Vec<serde_json::Value> {
                 "number": r.signed.number,
                 "reason": r.reason,
                 "admissible_until": r.admissible_until(),
-                "admitted": r.admitted,
+                "admitted": r.held.is_some(),
+                "confirmed": r.held == Some(Held::Confirmed),
+                "paid_nothing": r.held == Some(Held::PaidNothing),
             })
         })
         .collect()
@@ -3736,7 +3772,8 @@ fn report_settled(settled: &[(Refused, Outcome)]) {
         match outcome {
             Outcome::Admitted(state) => {
                 let next = match state.as_deref() {
-                    None | Some("pending") => format!(
+                    None => "`rrn wallet sync` says whether they have confirmed it".to_string(),
+                    Some("pending") => format!(
                         "it stands once they confirm it, by {}",
                         refused::utc(r.admissible_until())
                     ),
@@ -3749,11 +3786,11 @@ fn report_settled(settled: &[(Refused, Outcome)]) {
             }
             Outcome::Cancelled => eprintln!(
                 "{short}: the station admitted your refused payment of {what} and then cancelled \
-                 it, so it paid nothing."
+                 it, so it paid nothing; you can pay it again."
             ),
             Outcome::Lapsed => eprintln!(
                 "{short}: the station admitted your refused payment of {what}, but it was not \
-                 confirmed in time, so it paid nothing."
+                 confirmed in time, so it paid nothing; you can pay it again."
             ),
             Outcome::Dead => {
                 eprintln!("{short}: your refused payment of {what} can no longer be admitted.")

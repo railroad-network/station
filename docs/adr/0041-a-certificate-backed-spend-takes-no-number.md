@@ -62,18 +62,23 @@ the sender's next nonce there for good.
      refused number. A refusal of the carriage leaves the cursor to `sync`: it
      may name a record the log already holds.
 
-   The wallet drops the record only on the station's word: a receipt that admits
-   another of its records at that number, or a certificate issued for a request
-   at it, or a `sync` that finds the proposal absent from the station's
-   transactions with either the station's next nonce past its number or its
-   expiry passed. Only the writer's answer says a proposal is absent, and its
-   expiry counts as passed once it is past by both clock allowances. When the
-   station shows the proposal admitted, the wallet says so, lifts the block and
-   keeps listing the payment as admitted until it is confirmed, because the
-   outbox row still says refused; admitted and then cancelled, or left
-   unconfirmed past its expiry, it paid nothing and is dropped. The wallet's own clock never drops the record,
-   because the proposal may have been admitted before it expired. A proposal
-   over a size limit is never admitted and is not recorded.
+   The block lifts only on the station's word: a receipt that admits another of
+   its records at that number, or a certificate issued for a request at it, or a
+   `sync` that finds the proposal absent from the station's transactions with
+   either the station's next nonce past its number or its expiry passed, or
+   finds it there. Only the writer's answer says a proposal is absent, and its
+   expiry counts as passed once it is past by both clock allowances. The wallet's
+   own clock never lifts the block, because the proposal may have been admitted
+   before it expired. A proposal over a size limit is never admitted and is not
+   recorded.
+
+   When the station shows it holds the proposal, the wallet says so, and from
+   then on, for as long as the outbox holds its row, `rrn wallet show` and
+   `status` say how it stands: admitted after all and waiting for confirmation,
+   or confirmed, and not to be paid again; or, if it was cancelled or not
+   confirmed in time, that it paid nothing and can be paid again. The outbox
+   row's own disposition stays as the receipt left it. The record goes with the
+   row.
 
 No wire format, signed record kind, fixture or FFI signature changes. The phone
 asks the station for its next nonce before each signature.

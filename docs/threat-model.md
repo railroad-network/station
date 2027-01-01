@@ -1314,7 +1314,8 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   `MAX_CERT_BACKED_SPENDS` bound replay. A cert-backed spend does not cancel a
   refused ordinary proposal, which a courier can deliver until it expires, so
   `rrn wallet` keeps each refused payment until the station shows it dead or
-  admitted, and meanwhile signs a new payment to that receiver only as an
+  admitted (one it turns out to hold stays listed, blocking nothing, while its
+  outbox row does), and meanwhile signs a new payment to that receiver only as an
   ordinary one with the same number (ADR-0041 decision 3; an exhaustive search,
   `refused::search`, finds no order that pays a bill twice, and finds one with
   the guard off). A courier that provokes `outbox-fork` or `bad-signature` by

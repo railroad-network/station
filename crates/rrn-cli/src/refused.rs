@@ -27,15 +27,27 @@ pub struct Signed {
     pub expires_at: i64,
 }
 
+/// The station's last word on a refused proposal it turned out to hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Held {
+    /// A receipt says the log has it.
+    Admitted,
+    /// It awaits the receiver's confirmation.
+    Waiting,
+    Confirmed,
+    /// Cancelled, or not confirmed in time.
+    PaidNothing,
+}
+
 /// A proposal the station refused and the wallet has not seen die.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Refused {
     pub signed: Signed,
     /// The refusal slug the receipt gave.
     pub reason: String,
-    /// The station has since admitted it. It blocks nothing, and stays listed
-    /// until it is confirmed or can no longer be.
-    pub admitted: bool,
+    /// Set once the station holds it. It then blocks nothing, and stays, to
+    /// say what its outbox row does not, until that row goes.
+    pub held: Option<Held>,
 }
 
 impl Refused {
@@ -110,7 +122,7 @@ impl Numbering {
     /// forbidden by any refused proposal to them that may still be admitted.
     pub fn blocker(&self, receiver: &str, number: Option<u64>) -> Option<&Refused> {
         self.refused.iter().find(|r| {
-            !r.admitted && r.signed.receiver == receiver && number != Some(r.signed.number)
+            r.held.is_none() && r.signed.receiver == receiver && number != Some(r.signed.number)
         })
     }
 
@@ -166,7 +178,7 @@ impl Numbering {
             self.refused.push(Refused {
                 signed: signed.clone(),
                 reason: reason.as_slug().to_string(),
-                admitted: false,
+                held: None,
             });
             self.refused
                 .sort_by_key(|r| (r.signed.number, r.signed.record_hash));
@@ -224,30 +236,46 @@ impl Numbering {
                 });
             }
             let number_used = word.from_writer && word.next > r.signed.number;
-            (!r.admitted && (number_used || expired)).then_some(Outcome::Dead)
+            (r.held.is_none() && (number_used || expired)).then_some(Outcome::Dead)
         })
     }
 
-    /// Applies `outcome` to each record and returns those it has news of. One
-    /// already admitted has none unless it turns out to have paid nothing; it
-    /// is dropped once confirmed.
+    /// Drops the records of held proposals whose outbox row is gone, given the
+    /// record hashes of the rows that remain.
+    pub fn forget_gone(&mut self, rows: &BTreeSet<[u8; 32]>) {
+        self.refused
+            .retain(|r| r.held.is_none() || rows.contains(&r.signed.record_hash));
+    }
+
+    /// Applies `outcome` to each record and returns those it has news of: that
+    /// the station holds it, that it paid nothing, or that it is dead.
     fn settle(&mut self, outcome: impl Fn(&Refused) -> Option<Outcome>) -> Vec<(Refused, Outcome)> {
         let mut settled = Vec::new();
-        self.refused.retain_mut(|r| match outcome(r) {
-            Some(Outcome::Admitted(state)) => {
-                let waiting = state.as_deref().is_none_or(|s| s == "pending");
-                if !r.admitted {
-                    r.admitted = true;
-                    settled.push((r.clone(), Outcome::Admitted(state)));
+        self.refused.retain_mut(|r| {
+            let Some(how) = outcome(r) else {
+                return true;
+            };
+            let held = match (&how, r.held) {
+                (Outcome::Dead, None) => {
+                    settled.push((r.clone(), how));
+                    return false;
                 }
-                waiting
-            }
-            Some(Outcome::Dead) if r.admitted => true,
-            Some(how) => {
+                (Outcome::Dead, _) | (_, Some(Held::PaidNothing)) => return true,
+                (Outcome::Cancelled, _) => Held::PaidNothing,
+                // A replica behind the writer may still list it unconfirmed.
+                (Outcome::Lapsed, Some(Held::Confirmed)) => return true,
+                (Outcome::Lapsed, _) => Held::PaidNothing,
+                (Outcome::Admitted(Some(state)), _) if state != "pending" => Held::Confirmed,
+                (Outcome::Admitted(_), Some(Held::Confirmed)) => return true,
+                (Outcome::Admitted(Some(_)), _) => Held::Waiting,
+                (Outcome::Admitted(None), was) => was.unwrap_or(Held::Admitted),
+            };
+            let news = r.held.is_none() || held == Held::PaidNothing;
+            r.held = Some(held);
+            if news {
                 settled.push((r.clone(), how));
-                false
             }
-            None => true,
+            true
         });
         settled
     }
@@ -321,7 +349,7 @@ mod tests {
                 expires_at: EXPIRES,
             },
             reason: "debt-floor".into(),
-            admitted: false,
+            held: None,
         }
     }
 
@@ -366,37 +394,53 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn an_admitted_payment_stays_listed_until_it_is_seen_to_pay_nothing() {
-        let late = EXPIRES + CLOCK_SKEW_TOLERANCE_SECS + TIMESTAMP_SKEW_SECS + 1;
-        let admitted = |state: &str| Outcome::Admitted(Some(state.to_string()));
-        let mut numbering = Numbering {
+    const LATE: i64 = EXPIRES + CLOCK_SKEW_TOLERANCE_SECS + TIMESTAMP_SKEW_SECS + 1;
+
+    fn admitted(state: &str) -> Outcome {
+        Outcome::Admitted(Some(state.to_string()))
+    }
+
+    fn one_refused() -> Numbering {
+        Numbering {
             cursor: 2,
             refused: vec![refused(2)],
-        };
-        assert_eq!(listed(&mut numbering, "pending", 0), [admitted("pending")]);
-        assert_eq!(numbering.blocker("seller", None), None);
-        assert_eq!(listed(&mut numbering, "pending", 0), [], "said once");
-        assert_eq!(numbering.refused.len(), 1);
-        assert_eq!(listed(&mut numbering, "pending", late), [Outcome::Lapsed]);
-        assert_eq!(numbering.refused, []);
+        }
     }
 
     #[test]
-    fn a_confirmed_payment_is_dropped_and_a_cancelled_one_says_so() {
-        let waiting = || {
-            let mut numbering = Numbering {
-                cursor: 2,
-                refused: vec![refused(2)],
-            };
-            listed(&mut numbering, "pending", 0);
-            numbering
-        };
-        let mut confirmed = waiting();
-        assert_eq!(listed(&mut confirmed, "confirmed", i64::MAX), []);
-        assert_eq!(confirmed.refused, []);
-        let mut cancelled = waiting();
-        assert_eq!(listed(&mut cancelled, "cancelled", 0), [Outcome::Cancelled]);
+    fn an_unconfirmed_payment_past_its_expiry_paid_nothing() {
+        let mut numbering = one_refused();
+        assert_eq!(listed(&mut numbering, "pending", 0), [admitted("pending")]);
+        assert_eq!(numbering.blocker("seller", None), None);
+        assert_eq!(listed(&mut numbering, "pending", 0), [], "said once");
+        assert_eq!(numbering.refused[0].held, Some(Held::Waiting));
+        assert_eq!(listed(&mut numbering, "pending", LATE), [Outcome::Lapsed]);
+        assert_eq!(listed(&mut numbering, "pending", LATE), [], "said once");
+        assert_eq!(numbering.refused[0].held, Some(Held::PaidNothing));
+    }
+
+    #[test]
+    fn a_confirmed_payment_stays_listed_and_can_still_be_cancelled() {
+        let mut numbering = one_refused();
+        listed(&mut numbering, "pending", 0);
+        assert_eq!(listed(&mut numbering, "settled", 0), []);
+        // A replica behind the writer, and a late clock, take nothing back.
+        assert_eq!(listed(&mut numbering, "pending", LATE), []);
+        assert_eq!(numbering.refused[0].held, Some(Held::Confirmed));
+        assert_eq!(listed(&mut numbering, "cancelled", 0), [Outcome::Cancelled]);
+        assert_eq!(numbering.refused[0].held, Some(Held::PaidNothing));
+    }
+
+    #[test]
+    fn a_held_record_goes_with_its_row_and_a_live_one_does_not() {
+        let mut numbering = one_refused();
+        numbering.forget_gone(&BTreeSet::new());
+        assert_eq!(numbering.refused.len(), 1, "it may still be admitted");
+        listed(&mut numbering, "confirmed", 0);
+        numbering.forget_gone(&BTreeSet::from([[1; 32]]));
+        assert_eq!(numbering.refused.len(), 1);
+        numbering.forget_gone(&BTreeSet::new());
+        assert_eq!(numbering.refused, []);
     }
 
     #[test]

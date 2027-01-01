@@ -1288,7 +1288,9 @@ itself (`expired`, `tier-unsupported`), a signed copy may still be admitted
 until it expires. So `rrn wallet` remembers it, and `rrn wallet status` lists
 it. Until the station shows it dead or admitted, the wallet pays that receiver
 only without `--cert` and at the same number, or not at all, and confirms no
-payment request from them; `rrn wallet sync` asks the station. Some cases it
+payment request from them; `rrn wallet sync` asks the station. One the station
+turns out to hold shows in `rrn wallet show` as admitted after all: do not pay
+it again unless it says it paid nothing. Some cases it
 cannot see, and the member asks the receiver before paying again: a lost wallet,
 one restored from a backup, a certificate payment that was refused, or a payment
 request they confirmed that was refused (ADR-0041).
