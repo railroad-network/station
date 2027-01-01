@@ -1174,6 +1174,31 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn rnsd_log_text_is_escaped_cut_and_rate_limited() {
+        let mut stream = b"\x1b[2Jforged\rline\n".to_vec();
+        stream.extend(vec![b'a'; 100_000]);
+        stream.push(b'\n');
+        for _ in 0..1000 {
+            stream.extend_from_slice(b"again\n");
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let log = crate::reticulum::tests::captured_log(|| {
+            runtime.block_on(drain(&stream[..], "stdout"))
+        });
+        assert!(
+            log.contains(r"\u{1b}[2Jforged\rline"),
+            "{:.400}",
+            log.escape_debug().to_string()
+        );
+        assert!(!log.contains(['\x1b', '\r']));
+        assert_eq!(log.lines().count(), 21, "20 lines and what was left out");
+        assert!(log.len() < 8192, "a long line is cut: {} bytes", log.len());
+        assert!(log.contains("suppressed=982"), "{log}");
+    }
+
     /// Polls `state`'s sidecar snapshot until `pred` holds or the timeout elapses.
     #[cfg(unix)]
     async fn wait_for(

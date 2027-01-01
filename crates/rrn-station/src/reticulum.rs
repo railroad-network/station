@@ -440,7 +440,7 @@ impl FrameTransport for ReticulumTransport {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const MAX: usize = 4096;
@@ -724,6 +724,108 @@ class LXMRouter:
         threading.Thread(target=deliver, daemon=True).start()
 "#;
 
+    /// Stands in for `RNS` and `LXMF` and records each announcement and each
+    /// pause between them, so the announce schedule can be read without waiting.
+    const ANNOUNCE_RNS: &str = r#"
+import sys, threading, time
+real_sleep = time.sleep
+pauses = [0]
+def record(line):
+    with open(sys.argv[2] + "/announce.log", "a") as log: log.write(line + "\n")
+def sleep(secs):
+    if threading.current_thread() is threading.main_thread(): return real_sleep(secs)
+    pauses[0] += 1
+    if pauses[0] > 40: real_sleep(3600)
+    record("pause %f" % secs)
+time.sleep = sleep
+class Reticulum:
+    TRUNCATED_HASHLENGTH = 128
+    def __init__(self, *a, **k): pass
+class Identity:
+    def to_file(self, path): open(path, "wb").close()
+"#;
+
+    const ANNOUNCE_LXMF: &str = r#"
+import types
+from RNS import record
+class LXMRouter:
+    def __init__(self, storagepath): pass
+    def register_delivery_identity(self, ident, display_name): return types.SimpleNamespace(hash=bytes(16))
+    def announce(self, h): record("announce")
+    def register_delivery_callback(self, cb): pass
+"#;
+
+    #[test]
+    fn the_production_adapter_announces_at_start_and_then_about_every_ten_minutes() {
+        let Some(python) = python3_on_path() else {
+            eprintln!("skipped: no python3 on PATH to run the production adapter under stubs");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let transport = stubbed_adapter(python, dir.path(), ANNOUNCE_RNS, ANNOUNCE_LXMF);
+        let log = dir.path().join("announce.log");
+        let read = || std::fs::read_to_string(&log).unwrap_or_default();
+        wait_until(|| read().matches("pause").count() == 40);
+        transport.shutdown();
+        let log = read();
+        let mut lines = log.lines();
+        assert_eq!(lines.next(), Some("announce"), "at start: {log}");
+        let mut pauses = Vec::new();
+        while let Some(line) = lines.next() {
+            let pause = line
+                .strip_prefix("pause ")
+                .expect("a pause, then an announce");
+            pauses.push(pause.parse::<f64>().unwrap());
+            if let Some(next) = lines.next() {
+                assert_eq!(next, "announce", "{log}");
+            }
+        }
+        assert_eq!(pauses.len(), 40, "{log}");
+        assert!(
+            pauses.iter().all(|p| (540.0..=660.0).contains(p)),
+            "about ten minutes apart: {pauses:?}"
+        );
+        assert!(
+            pauses.iter().any(|p| (p - pauses[0]).abs() > 1.0),
+            "spread, so neighbours do not stay in step: {pauses:?}"
+        );
+    }
+
+    fn stubbed_adapter(
+        python: std::path::PathBuf,
+        dir: &std::path::Path,
+        rns: &str,
+        lxmf: &str,
+    ) -> ReticulumTransport {
+        let adapter = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/reticulum/lxmf_adapter.py")
+            .canonicalize()
+            .unwrap();
+        std::fs::write(dir.join("RNS.py"), rns).unwrap();
+        std::fs::write(dir.join("LXMF.py"), lxmf).unwrap();
+        let runner = dir.join("run_adapter.py");
+        std::fs::write(
+            &runner,
+            format!(
+                "import runpy, sys\nsys.path.insert(0, {stubs:?})\n\
+                 runpy.run_path({adapter:?}, run_name=\"__main__\")\n",
+                stubs = dir.to_str().unwrap(),
+                adapter = adapter.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        ReticulumTransport::spawn(AdapterConfig {
+            python,
+            script: runner,
+            config_dir: dir.to_path_buf(),
+            identity_path: dir.join("identity"),
+            max_frame_bytes: 500,
+            sustained_bytes_per_sec: None,
+            env: ChildEnv::inherit(),
+        })
+        .unwrap()
+    }
+
     fn wait_until(mut done: impl FnMut() -> bool) -> bool {
         let start = std::time::Instant::now();
         while start.elapsed() < std::time::Duration::from_secs(10) {
@@ -742,33 +844,7 @@ class LXMRouter:
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let adapter = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../scripts/reticulum/lxmf_adapter.py")
-            .canonicalize()
-            .unwrap();
-        std::fs::write(dir.path().join("RNS.py"), CHATTY_RNS).unwrap();
-        std::fs::write(dir.path().join("LXMF.py"), CHATTY_LXMF).unwrap();
-        let runner = dir.path().join("run_adapter.py");
-        std::fs::write(
-            &runner,
-            format!(
-                "import runpy, sys\nsys.path.insert(0, {stubs:?})\n\
-                 runpy.run_path({adapter:?}, run_name=\"__main__\")\n",
-                stubs = dir.path().to_str().unwrap(),
-                adapter = adapter.to_str().unwrap(),
-            ),
-        )
-        .unwrap();
-        let transport = ReticulumTransport::spawn(AdapterConfig {
-            python,
-            script: runner,
-            config_dir: dir.path().to_path_buf(),
-            identity_path: dir.path().join("identity"),
-            max_frame_bytes: 500,
-            sustained_bytes_per_sec: None,
-            env: ChildEnv::inherit(),
-        })
-        .unwrap();
+        let transport = stubbed_adapter(python, dir.path(), CHATTY_RNS, CHATTY_LXMF);
         let mut received = Vec::new();
         wait_until(|| {
             received.extend(transport.poll_recv().unwrap());
@@ -799,7 +875,7 @@ class LXMRouter:
         .unwrap()
     }
 
-    fn captured_log(run: impl FnOnce()) -> String {
+    pub(crate) fn captured_log(run: impl FnOnce()) -> String {
         #[derive(Clone, Default)]
         struct Buf(Arc<Mutex<Vec<u8>>>);
         impl Write for Buf {
