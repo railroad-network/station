@@ -64,6 +64,7 @@ const PAY: &str = "submit_proposal";
 const CONFIRM: &str = "submit_confirmation";
 const SUBSCRIBE: &str = "submit_contract";
 const CERT: &str = "cert_request";
+const OWN_MONEY: &[&str] = &["balance", "transactions", "next_nonce"];
 const DISPUTE: &str = "submit_dispute";
 const RESPOND: &str = "submit_dispute_response";
 const VERDICT: &str = "submit_verdict";
@@ -93,6 +94,8 @@ const ENTRIES: &[Entry] = &[
         "Confirming a payment this large needs Member standing. Build your standing first."),
     entry("station.charter_already_published", &[SIGN_CHARTER],
         "The charter already has enough signatures."),
+    entry("station.own_ledger_only", OWN_MONEY,
+        "You can only see your own balance and payments."),
     with_params("ledger.bad_nonce", &[PAY, CERT],
         &[("expected", COUNT), ("got", COUNT)],
         "This arrived out of order. Try again. If that fails, send anything still waiting, sync with your station, then try again."),

@@ -44,6 +44,7 @@ use std::path::Path;
 use rrn_crypto::keypair::PublicKey;
 use rrn_crypto::serialize::{from_canonical_bytes, to_canonical_bytes};
 use rrn_identity::address::Address;
+use rrn_reputation::model::public_composite;
 use rrn_reputation::snapshot::get_cached_profile;
 use rrn_storage::db::Database;
 use rrn_storage::listings_index as store;
@@ -108,6 +109,10 @@ pub struct SearchQuery {
     /// this. Current standing, not `reputation_at_creation`, because a filter
     /// asking "who is trustworthy now" must not be answered with history.
     pub min_provider_reputation: Option<f32>,
+    /// Read each provider's standing as another member is shown it
+    /// ([`public_composite`]), so that the floor, the order and the reported
+    /// standing tell a member no more than the card does.
+    pub public_standing: bool,
     /// Maximum results to return.
     pub limit: usize,
     /// How many leading results to skip.
@@ -122,6 +127,7 @@ impl Default for SearchQuery {
             category: None,
             max_price_centi: None,
             min_provider_reputation: None,
+            public_standing: false,
             limit: DEFAULT_LIMIT,
             offset: 0,
         }
@@ -383,7 +389,12 @@ impl SearchIndex {
                 Some(&cached) => cached,
                 None => {
                     let max_age = self.standing_max_age().max(MAX_SNAPSHOT_AGE_SECS);
-                    let value = reputation_now(db, &provider, max_age);
+                    let exact = reputation_now(db, &provider, max_age);
+                    let value = if query.public_standing {
+                        public_composite(exact)
+                    } else {
+                        exact
+                    };
                     reputations.insert(provider, value);
                     value
                 }

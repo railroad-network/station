@@ -1788,8 +1788,10 @@ async fn confirm_refuses_a_proposal_not_addressed_to_you() {
     wjson(&home_a, &["submit"]).await;
 
     let stderr = wfail(&home_c, Some(PASS), &["confirm", &tx_id]).await;
-    assert!(stderr.contains("not addressed to you"), "got: {stderr}");
+    assert!(stderr.contains("no servable record"), "got: {stderr}");
     assert_eq!(pending_rows(&home_c, &c), 0);
+    let stderr = wfail(&home_a, Some(PASS), &["confirm", &tx_id]).await;
+    assert!(stderr.contains("not addressed to you"), "got: {stderr}");
 
     // An id the station does not serve is refused, not signed blind.
     let stderr = wfail(&home_c, Some(PASS), &["confirm", &"ab".repeat(32)]).await;
