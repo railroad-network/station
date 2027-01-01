@@ -4311,8 +4311,9 @@ impl Wallet {
             if replaceable && !entry_verifies(&row) {
                 // A copy sent earlier may still arrive, so where the entry still
                 // says which payment request it confirmed, that request stays
-                // guarded against being paid by hand.
-                if let Some(tx_id) = intact_confirmation(&row) {
+                // guarded against being paid by hand. A damaged id matches no
+                // request on file.
+                if let Some(tx_id) = named_by_confirmation(&row) {
                     if let Some(request) = self.request_payment(&row, tx_id)? {
                         self.guard_unanswered(request)?;
                     }
@@ -4968,16 +4969,19 @@ fn carries_a_payment_from_another(row: &OutboxRow, own: &Address) -> bool {
         && carried_proposal(row).is_none_or(|p| p.sender != *own)
 }
 
-/// The payment `row` confirmed, read from a record that is still the one stored,
-/// whatever name the damaged entry gives its signer.
-fn intact_confirmation(row: &OutboxRow) -> Option<String> {
-    let record = wrapped_entry(row)?.record_bytes;
-    if Hash::of(&record).to_bytes() != row.record_hash {
-        return None;
-    }
+/// The payment the confirmation in `row` names, whoever the entry says signed
+/// it.
+fn named_by_confirmation(row: &OutboxRow) -> Option<String> {
     let confirmation: TransactionConfirmation =
-        rrn_crypto::serialize::from_canonical_bytes(&record).ok()?;
+        rrn_crypto::serialize::from_canonical_bytes(&wrapped_entry(row)?.record_bytes).ok()?;
     Some(hex(&confirmation.proposal_id.0.to_bytes()))
+}
+
+/// [`named_by_confirmation`], only where the record is still the one stored, so
+/// that the id can be shown to the member.
+fn intact_confirmation(row: &OutboxRow) -> Option<String> {
+    let intact = Hash::of(&wrapped_entry(row)?.record_bytes).to_bytes() == row.record_hash;
+    named_by_confirmation(row).filter(|_| intact)
 }
 
 /// What a member does about a carried copy or a confirmation that was not sent.

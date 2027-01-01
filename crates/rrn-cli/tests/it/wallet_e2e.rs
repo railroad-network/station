@@ -3299,6 +3299,41 @@ async fn a_confirmation_with_a_damaged_signer_name_keeps_its_request_guarded() {
     h.shutdown().await;
 }
 
+/// Damage elsewhere in the record leaves the request it names guarded, though
+/// the record can no longer be trusted enough to print that id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmation_damaged_beside_its_request_id_keeps_that_request_guarded() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    let (seller_home, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    pair_and_confirm(&h, &seller_home, &seller).await;
+    wjson(&home, &["sync"]).await;
+    let request = submit_hand_signed(&h, &seller_home, &member, -500).await;
+    wjson(&home, &["confirm", &request, "--accept-debit"]).await;
+    let rows = wjson(&home, &["show", "--pending"]).await;
+    damage(
+        &home,
+        rows["rows"][0]["record_hash"].as_str().unwrap(),
+        |envelope| {
+            let mut entry: OutboxEntry =
+                rrn_crypto::serialize::from_canonical_bytes(&envelope.body).unwrap();
+            let mut confirmation: rrn_ledger::transaction::TransactionConfirmation =
+                rrn_crypto::serialize::from_canonical_bytes(&entry.record_bytes).unwrap();
+            confirmation.confirmed_at ^= 1;
+            entry.record_bytes = rrn_crypto::serialize::to_canonical_bytes(confirmation);
+            envelope.body = rrn_crypto::serialize::to_canonical_bytes(entry);
+        },
+    );
+    wjson(&home, &["vote", &"ab".repeat(32), "yes"]).await;
+
+    wjson(&home, &["submit"]).await;
+    let refused = wfail(&home, Some(PASS), &["pay", &seller, "5.00"]).await;
+    assert!(refused.contains("not signed"), "got: {refused}");
+    h.shutdown().await;
+}
+
 /// A confirmation too damaged to say which payment it was for gets no advice
 /// meant for the other side, and another damaged record is not taken for a
 /// payment somebody else signed.
