@@ -844,7 +844,13 @@ requester's device before it is re-sealed under a new passphrase.
   included, until the address matches (ADR-0016's 2026-12-31 Clarification), so
   any `K` good shares among them recover the key. The work is bounded: at most 16
   shares are held, so under 65,536 subsets. The station and `rrn` also set aside
-  a response they cannot open and name those left out.
+  a response they cannot open and name those left out. On a phone,
+  `reconstruct_with_unused` searches a copy of the held shares on a thread of its
+  own, so the app is not frozen while it works; every copy is wiped when it
+  drops, and an abandoned call runs to its end and then wipes the key it rebuilt.
+  One window is left: uniffi does not release a finished result that is never
+  collected, so a JavaScript runtime torn down between the two leaves that key in
+  memory until the process ends.
 - *Residual risk:* someone who gets forged responses accepted until the cap is
   full keeps later honest ones out; a fresh ceremony (a new ephemeral key) clears
   them. The list of responses left out is not evidence against a holder: a

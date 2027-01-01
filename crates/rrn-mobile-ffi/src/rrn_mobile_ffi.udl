@@ -17,6 +17,9 @@ namespace rrn_mobile_ffi {
     // checksum, HRP, length, and a valid curve point). Never throws.
     boolean is_valid_address(string address);
 
+    // The most answers one RecoverySession holds.
+    u32 max_recovery_responses();
+
     // Serializes a signed-payload value to canonical (deterministic) dCBOR bytes
     // (ADR-0002). `payload_json` is the mobile tagged-value model: each
     // node is a single-key object — {"text":…}, {"int":"<decimal>"},
@@ -310,14 +313,15 @@ interface EncryptedWallet {
 // ---------------------------------------------------------------------------
 // Social recovery. Split the wallet secret into N shards sealed to N
 // holders, any K of which reconstruct — see rrn-identity's `recovery` module.
-// This FFI exposes only the setup + holder-receive half of the ritual: build a
-// package, read out one sealed shard payload per holder to distribute, and (on
-// the holder side) read a scanned payload's routing metadata. Reconstruction is
-// not on this surface. The wallet secret never crosses the boundary.
+// This FFI exposes the whole ritual: build a package and read out one sealed
+// shard payload per holder to distribute, answer a request as a holder, and
+// rebuild a lost identity (RecoverySession). The wallet secret never crosses the
+// boundary.
 
 // Flat error surface for recovery. Coarse by design; the crate-local detail
-// stays in Rust. `Internal` covers underlying-crate variants that cannot arise
-// on this surface (it never reconstructs, re-derives an address, or does I/O).
+// stays in Rust. `Internal` covers failures that are not expected on this
+// surface. `TooManyResponses` means a RecoverySession already holds
+// `max_recovery_responses()` answers; only a new session can take more.
 [Error]
 enum RecoveryError {
     "TooManyHolders",
@@ -329,6 +333,7 @@ enum RecoveryError {
     "AddressMismatch",
     "NeedMoreResponses",
     "Internal",
+    "TooManyResponses",
 };
 
 // Non-secret description of a recovery request, for a holder's confirm screen
@@ -361,7 +366,8 @@ interface RecoverySession {
 
     // Opens a scanned holder response and adds it, returning the count gathered
     // so far. `Corrupt` if the response is not for this ceremony; a duplicate
-    // scan is ignored (the count does not advance).
+    // scan is ignored (the count does not advance). `TooManyResponses` if the
+    // session is full.
     [Throws=RecoveryError]
     u32 add_response(bytes response_payload);
 
@@ -370,9 +376,31 @@ interface RecoverySession {
 
     // Attempts reconstruction from the responses gathered so far.
     // `NeedMoreResponses` when they do not yet rebuild the target (scan another
-    // holder and retry); a wrong key is never returned.
+    // holder and retry); a wrong key is never returned. It searches on the
+    // calling thread, which can take seconds when many answers do not fit.
     [Throws=RecoveryError]
     WalletContents reconstruct();
+
+    // `reconstruct` on a thread of its own, so the caller (the JavaScript
+    // thread) stays free, also naming the answers left out. It searches the
+    // answers held when it is called; one added later takes no part. Abandoning
+    // the call does not stop the search, which runs to its end and then wipes
+    // what it made.
+    [Async, Throws=RecoveryError]
+    Reconstruction reconstruct_with_unused();
+};
+
+// A rebuilt wallet, and which answers it was rebuilt without.
+//
+// `unused_responses` holds positions counting from 0 in the order
+// `add_response` counted the answers: position i is the answer that took the
+// count to i + 1. It is empty when every answer fit. It does not say who is at
+// fault: a piece from an older circle looks the same as a false one, and enough
+// old pieces rebuild the same key, leaving the current ones out. An app must not
+// tell the member that a holder did anything wrong.
+dictionary Reconstruction {
+    WalletContents wallet;
+    sequence<u32> unused_responses;
 };
 
 // Non-secret metadata read off a distributable shard payload by the holder's

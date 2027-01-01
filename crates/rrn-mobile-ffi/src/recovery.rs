@@ -21,6 +21,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use futures_channel::oneshot;
+
 use rrn_identity::address::Address;
 use rrn_identity::recovery::ceremony::{
     self, RecoveryRequest, RecoverySession as CoreRecoverySession,
@@ -29,6 +31,7 @@ use rrn_identity::recovery::flow::{
     parse_shard_payload as core_parse_shard_payload, RecoveryError as CoreRecoveryError,
     RecoveryPackage as CoreRecoveryPackage,
 };
+use rrn_identity::recovery::shamir::MAX_SHARES;
 
 use crate::WalletContents;
 
@@ -36,9 +39,8 @@ use crate::WalletContents;
 ///
 /// Flat and coarse by design, like the other FFI error enums: the mobile UI
 /// does not branch on the crate-local detail. Several `RecoveryError` variants
-/// of the underlying crate cannot arise on this surface (it never reconstructs,
-/// re-derives an address, or touches the filesystem) and are folded into
-/// `Internal` rather than widening the enum.
+/// of the underlying crate cannot arise on this surface (it does no file I/O)
+/// and are folded into `Internal` rather than widening the enum.
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryError {
     /// More holders were supplied than the split cap (16) allows.
@@ -67,10 +69,14 @@ pub enum RecoveryError {
     /// recovering device should scan another holder's response and try again.
     #[error("not enough matching responses yet")]
     NeedMoreResponses,
-    /// An unexpected error from the recovery core (not reachable on this
-    /// surface; present so the conversion is total).
+    /// An unexpected error from the recovery core, or a search that stopped
+    /// without a result. Not expected to happen.
     #[error("internal recovery error")]
     Internal,
+    /// The session already holds [`max_recovery_responses`] answers and cannot
+    /// take another. Only a new session, with a new request, can.
+    #[error("too many responses")]
+    TooManyResponses,
 }
 
 impl From<CoreRecoveryError> for RecoveryError {
@@ -81,9 +87,8 @@ impl From<CoreRecoveryError> for RecoveryError {
                 RecoveryError::InvalidParameters
             }
             CoreRecoveryError::ShardCrypto(_) => RecoveryError::Encryption,
-            CoreRecoveryError::Corrupt(_) | CoreRecoveryError::TooManyResponses => {
-                RecoveryError::Corrupt
-            }
+            CoreRecoveryError::Corrupt(_) => RecoveryError::Corrupt,
+            CoreRecoveryError::TooManyResponses => RecoveryError::TooManyResponses,
             CoreRecoveryError::ShardIndexOutOfRange => RecoveryError::ShardIndexOutOfRange,
             // A holder can hold a shard for the wrong identity; surface that.
             CoreRecoveryError::AddressMismatch => RecoveryError::AddressMismatch,
@@ -285,6 +290,8 @@ impl RecoverySession {
     /// Opens a scanned holder response and adds it to the set, returning the
     /// count gathered so far. `Corrupt` if the response is not for this ceremony;
     /// duplicate scans are ignored (the count does not advance).
+    /// `TooManyResponses` if the session is full, as counted by
+    /// [`max_recovery_responses`].
     pub fn add_response(&self, response_payload: Vec<u8>) -> Result<u32, RecoveryError> {
         let count = self
             .inner
@@ -305,6 +312,9 @@ impl RecoverySession {
     /// Attempts to reconstruct the wallet from the responses gathered so far.
     /// `NeedMoreResponses` when the shares on hand do not rebuild the target —
     /// scan another holder and retry; a wrong key is never returned.
+    ///
+    /// It searches on the calling thread.
+    /// [`Self::reconstruct_with_unused`] does not.
     pub fn reconstruct(&self) -> Result<Arc<WalletContents>, RecoveryError> {
         let contents = self
             .inner
@@ -313,6 +323,49 @@ impl RecoverySession {
             .reconstruct(now_secs())?;
         Ok(Arc::new(WalletContents { inner: contents }))
     }
+
+    /// [`Self::reconstruct`] on a thread of its own, also naming the answers
+    /// left out.
+    ///
+    /// It searches the answers held when it is first polled; one added after that
+    /// takes no part. Dropping the future does not stop the search, which runs to
+    /// its end and then wipes the copy it searched and any key it rebuilt.
+    pub async fn reconstruct_with_unused(&self) -> Result<Reconstruction, RecoveryError> {
+        let (answers, target) = {
+            let session = self.inner.lock().expect("recovery session lock");
+            (session.answers().clone(), *session.target())
+        };
+        let (done, result) = oneshot::channel();
+        std::thread::spawn(move || {
+            // Wrapped here, so the channel holds a pointer and never the key: the
+            // channel's memory is freed without being wiped.
+            let rebuilt = answers
+                .reconstruct(&target, now_secs())
+                .map(|(contents, unused)| Reconstruction {
+                    wallet: Arc::new(WalletContents { inner: contents }),
+                    unused_responses: unused.into_iter().map(|i| i as u32).collect(),
+                });
+            let _ = done.send(rebuilt);
+        });
+        Ok(result.await.map_err(|_| RecoveryError::Internal)??)
+    }
+}
+
+/// A rebuilt wallet, and which answers it was rebuilt without.
+pub struct Reconstruction {
+    /// The recovered wallet.
+    pub wallet: Arc<WalletContents>,
+    /// The positions of the answers that took no part, counting from 0 in the
+    /// order [`RecoverySession::add_response`] counted them: position `i` is the
+    /// answer that took the count to `i + 1`. It does not say who is at fault. A
+    /// piece from an older circle looks the same as a false one, and enough old
+    /// pieces rebuild the same key, leaving the current ones out.
+    pub unused_responses: Vec<u32>,
+}
+
+/// The most answers one [`RecoverySession`] holds.
+pub fn max_recovery_responses() -> u32 {
+    u32::from(MAX_SHARES)
 }
 
 /// Wall-clock Unix seconds for the recovered wallet's cosmetic `created_at`,

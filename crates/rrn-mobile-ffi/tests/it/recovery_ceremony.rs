@@ -14,16 +14,20 @@
 //!   RRN_REGEN=1 cargo test -p rrn-mobile-ffi --test it recovery_ceremony
 //! then copy `tests/fixtures/recovery_fingerprint.json` into the mobile repo.
 
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::{pin, Pin};
 use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{Keypair, SecretKey};
 use rrn_identity::address::Address;
 use rrn_identity::recovery::ceremony::{fingerprint, RecoveryRequest};
 use rrn_mobile_ffi::{
-    parse_recovery_request, respond_to_recovery, RecoveryError, RecoveryPackage, RecoverySession,
-    WalletContents,
+    max_recovery_responses, parse_recovery_request, respond_to_recovery, RecoveryError,
+    RecoveryPackage, RecoverySession, WalletContents,
 };
 use serde::{Deserialize, Serialize};
 
@@ -249,4 +253,112 @@ fn ffi_session_rejects_a_malformed_target() {
         RecoverySession::new("not-an-address".to_string()),
         Err(RecoveryError::InvalidHolderAddress)
     ));
+}
+
+fn answers_from_different_circles(
+    owner: &Arc<WalletContents>,
+    session: &RecoverySession,
+    count: usize,
+) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|i| {
+            let seat = i % 16;
+            let (holders, payloads) = arm(owner.clone(), 16, 2);
+            respond_to_recovery(
+                holders[seat].clone(),
+                payloads[seat].clone(),
+                session.request_payload(),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn a_full_request_is_not_reported_as_a_wrong_one() {
+    let owner = Arc::new(WalletContents::create_new());
+    let session = RecoverySession::new(owner.address()).unwrap();
+    let limit = max_recovery_responses();
+    let mut answers = answers_from_different_circles(&owner, &session, limit as usize + 1);
+    let one_too_many = answers.pop().unwrap();
+    for answer in &answers {
+        session.add_response(answer.clone()).unwrap();
+    }
+
+    assert!(matches!(
+        session.add_response(one_too_many),
+        Err(RecoveryError::TooManyResponses)
+    ));
+    assert_eq!(session.add_response(answers[0].clone()).unwrap(), limit);
+    let other = RecoverySession::new(owner.address()).unwrap();
+    let foreign = answers_from_different_circles(&owner, &other, 1).remove(0);
+    assert!(matches!(
+        session.add_response(foreign),
+        Err(RecoveryError::Corrupt)
+    ));
+}
+
+#[test]
+fn reconstruction_names_the_answers_it_left_out() {
+    let owner = Arc::new(WalletContents::create_new());
+    let (old_holders, old_payloads) = arm(owner.clone(), 3, 2);
+    let (holders, payloads) = arm(owner.clone(), 3, 2);
+    let session = RecoverySession::new(owner.address()).unwrap();
+    let request = session.request_payload();
+    for (holder, payload) in [
+        (&holders[0], &payloads[0]),
+        (&old_holders[1], &old_payloads[1]),
+        (&holders[2], &payloads[2]),
+    ] {
+        let answer = respond_to_recovery(holder.clone(), payload.clone(), request.clone()).unwrap();
+        session.add_response(answer).unwrap();
+    }
+
+    let rebuilt = finish(pin!(session.reconstruct_with_unused())).unwrap();
+    assert_eq!(rebuilt.wallet.address(), owner.address());
+    assert_eq!(rebuilt.unused_responses, [1]);
+}
+
+#[test]
+fn the_search_does_not_hold_the_caller_or_the_session() {
+    let owner = Arc::new(WalletContents::create_new());
+    let session = RecoverySession::new(owner.address()).unwrap();
+    let limit = max_recovery_responses();
+    for answer in answers_from_different_circles(&owner, &session, limit as usize) {
+        session.add_response(answer).unwrap();
+    }
+
+    let mut search = pin!(session.reconstruct_with_unused());
+    assert!(poll(search.as_mut()).is_pending());
+    assert_eq!(session.responses(), limit);
+    assert!(
+        poll(search.as_mut()).is_pending(),
+        "reading the session waited for the search"
+    );
+    assert!(matches!(
+        finish(search),
+        Err(RecoveryError::NeedMoreResponses)
+    ));
+}
+
+struct Unpark(Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn poll<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    future.poll(&mut Context::from_waker(&waker))
+}
+
+fn finish<F: Future>(mut future: Pin<&mut F>) -> F::Output {
+    loop {
+        if let Poll::Ready(output) = poll(future.as_mut()) {
+            return output;
+        }
+        thread::park();
+    }
 }

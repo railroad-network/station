@@ -46,6 +46,7 @@ rrn-governance = { path = "../rrn-governance", version = "0.1" }
 # independently of that wrapper. `cli` exposes the in-crate uniffi-bindgen.
 uniffi = { version = "0.31", features = ["cli"] }
 thiserror = "1"
+futures-channel = "0.3"
 # canonical_bytes: parse the mobile tagged-JSON payload model and
 # re-emit it as canonical dCBOR. dcbor is pinned to the same 0.25 line as
 # rrn-crypto so the CBOR type is identical across the crate boundary; serde_json
