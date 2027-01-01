@@ -121,7 +121,7 @@ impl<'db> Engine<'db> {
         if p.amount_centi <= 0 {
             return Err(Error::CertificateMisuse);
         }
-        let state = certificate_for(snapshot, cert_id, &p.sender)?;
+        let state = certificate_held_by(snapshot, cert_id, &p.sender)?;
         let cert = &state.certificate.payload;
         // Validity + DTN delivery grace + skew — the single shared boundary the
         // reservation-release condition also uses (ADR-0021 §2/§4). Past it the
@@ -466,7 +466,7 @@ impl<'db> Engine<'db> {
         }
 
         let snapshot = self.snapshot()?;
-        let state = certificate_for(&snapshot, &r.cert_id, &r.member)?;
+        let state = certificate_held_by(&snapshot, &r.cert_id, &r.member)?;
         if !matches!(state.status, CertificateStatus::Outstanding) {
             return Err(Error::CertificateNotOutstanding);
         }
@@ -687,9 +687,9 @@ fn state_for<'s>(
         .ok_or(Error::UnknownTransaction)
 }
 
-/// Certificate `id` as `member` may be told of it. To anyone but its holder it
-/// does not exist, so that a refusal cannot say that someone holds it.
-fn certificate_for<'s>(
+/// To anyone but its holder a certificate does not exist, so that a refusal
+/// cannot say that someone holds it.
+fn certificate_held_by<'s>(
     snapshot: &'s LedgerSnapshot,
     id: &CertId,
     member: &Address,

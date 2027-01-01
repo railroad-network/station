@@ -13518,9 +13518,7 @@ mod tests {
         ));
     }
 
-    /// What a member is told when the station refuses the record `id` names,
-    /// with the id itself blanked out so that two answers compare.
-    fn refusal_naming(
+    fn refusal_with_id_blanked(
         core: &mut Core,
         signer: &Keypair,
         method: &str,
@@ -13556,7 +13554,7 @@ mod tests {
         let [live_theirs, live_nobodys] = [theirs, nobodys].map(|cert| {
             let record = record_hex(spend(cert, 0).payload, &mallory);
             let id = hex(&cert.0.to_bytes());
-            refusal_naming(
+            refusal_with_id_blanked(
                 &mut core,
                 &mallory,
                 "submit_proposal",
@@ -17023,8 +17021,6 @@ mod tests {
         .unwrap();
     }
 
-    /// To a member with no part in it, another pair's inquiry or contract does
-    /// not exist, whatever state it is in.
     #[test]
     fn another_pairs_inquiry_or_contract_reads_as_unknown_to_a_stranger() {
         use rrn_marketplace::inquiry::{all_inquiry_records, InquiryId, InquiryMessage};
@@ -17113,7 +17109,7 @@ mod tests {
                 ),
             ]
             .map(|(method, param, record)| {
-                refusal_naming(core, &stranger, method, param, record, &id)
+                refusal_with_id_blanked(core, &stranger, method, param, record, &id)
             })
         };
         let unknown = inquiry_doors(&mut core, InquiryId(Hash::of(b"no such inquiry")));
@@ -17126,7 +17122,7 @@ mod tests {
                 terminated_by: TerminatedBy::Buyer,
                 requested_at: NOW,
             };
-            refusal_naming(
+            refusal_with_id_blanked(
                 core,
                 &stranger,
                 "submit_contract_termination",

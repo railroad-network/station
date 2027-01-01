@@ -990,7 +990,6 @@ pub fn append_inquiry_message(
         return Ok(held);
     }
 
-    // To anyone but its two parties an inquiry does not exist.
     let Some(records) = inquiry_records(log, &message.inquiry_id, station, admits)?
         .filter(|records| records.has_party(&signer))
     else {
@@ -1148,7 +1147,7 @@ pub enum InquiryError {
     /// An inquiry with this id is already open on the log.
     #[error("inquiry {0} is already open")]
     AlreadyOpened(InquiryId),
-    /// No qualifying open for this id — nothing to message or close.
+    /// No qualifying open for this id that the signer may message or close.
     #[error("no inquiry {0} on this log")]
     UnknownInquiry(InquiryId),
     /// The inquiry is already closed; `Closed` is terminal.

@@ -778,7 +778,6 @@ fn check_contract(
     }
     contract.validate()?;
 
-    // To anyone but its two parties an inquiry does not exist.
     let inquiry = inquiry
         .filter(|inquiry| inquiry.has_party(signer))
         .ok_or(ContractError::UnknownInquiry(contract.inquiry_id))?;
@@ -1122,7 +1121,7 @@ pub enum ContractError {
         /// The limit.
         max: i64,
     },
-    /// No qualifying inquiry for the cited id — nothing to be born from.
+    /// No qualifying inquiry for the cited id that the signer has a part in.
     #[error("no inquiry {0} this contract could be born from")]
     UnknownInquiry(InquiryId),
     /// The cited inquiry is not agreed, so there is no acceptance to commit to.
@@ -1160,7 +1159,7 @@ pub enum ContractError {
         /// The inquiry already committed.
         inquiry_id: InquiryId,
     },
-    /// No contract with this id — nothing to terminate.
+    /// No contract with this id that the signer has a part in.
     #[error("no contract {0} on this log")]
     UnknownContract(ContractId),
     /// The contract is already terminating; a second request is refused.
@@ -1171,8 +1170,8 @@ pub enum ContractError {
         /// When the first termination was requested.
         requested_at: i64,
     },
-    /// A termination from someone who is neither the buyer nor the provider, or
-    /// whose claimed role disagrees with their signature.
+    /// A termination from a party whose claimed role disagrees with their
+    /// signature.
     #[error("{signer} may not terminate this contract")]
     TerminationNotPermitted {
         /// Who tried.

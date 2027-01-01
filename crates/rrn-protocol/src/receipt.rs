@@ -85,7 +85,7 @@ pub enum RefusalReason {
     /// amount is not a positive debit of the holder (ADR-0021 §3–§4).
     CertMisuse,
     /// A cert-backed proposal (or a certificate return) names a certificate the
-    /// station has not issued to that member (ADR-0021 §3).
+    /// station has not issued to its signer (ADR-0021 §3).
     CertUnknown,
     /// A cert-backed proposal (or a return) names a certificate its member has
     /// already returned (ADR-0021 §2–§3).
