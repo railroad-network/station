@@ -884,31 +884,38 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
             );
             format!("{out:?}")
         }
-        Op::AppealNewDispute => {
+        Op::AppealNewDispute | Op::UpholdNewDispute => {
+            let upholding = matches!(step.op, Op::UpholdNewDispute);
             let (from, to) = (cast.member(step.a), other);
             let id = confirmed_payment(db, script, from, to);
+            // The sender appeals its own dispute; either party's may be upheld.
+            let (raiser, answering) = if upholding && !step.flag {
+                (to, from)
+            } else {
+                (from, to)
+            };
             let record = DisputeRecord {
                 proposal_id: id,
-                raiser: addr(from),
+                raiser: addr(raiser),
                 reason: "never delivered".into(),
                 evidence_hash: None,
                 opened_at: now,
             };
             let raised = Engine::new(db, station.clone()).raise_dispute(
-                SignedPayload::sign(record, from),
+                SignedPayload::sign(record, raiser),
                 &SettlementConfig::uniform(1_000_000_000),
                 now,
             );
             // The other side answers, so the jury is called at once.
             let answer = DisputeResponse {
                 proposal_id: id,
-                responder: addr(to),
+                responder: addr(answering),
                 statement: "it was".into(),
                 evidence_hash: None,
                 responded_at: now,
             };
             let answered = Engine::new(db, station.clone())
-                .respond_to_dispute(SignedPayload::sign(answer, to), now);
+                .respond_to_dispute(SignedPayload::sign(answer, answering), now);
             let mut out = vec![format!("{raised:?} {answered:?}")];
             for seat in 0..2 {
                 let step = Step {
@@ -920,7 +927,7 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
                 let verdict = JurorVerdict {
                     proposal_id: id,
                     juror: addr(member),
-                    uphold: step.flag,
+                    uphold: upholding || step.flag,
                     cast_at: now,
                 };
                 out.push(format!(
@@ -935,6 +942,13 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
                         &station_pk,
                     )
                 ));
+            }
+            if upholding {
+                // Past the time a party has to appeal.
+                script.now += 3 * 86_400;
+                let resolved = resolve(db, &founders, station, &id, &params, &[], script.now);
+                out.push(format!("{resolved:?}"));
+                return out.join(",");
             }
             let initiator = party(&id);
             let record = EscalationRecord {
@@ -974,67 +988,6 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
                     )
                 ));
             }
-            out.join(",")
-        }
-        Op::UpholdNewDispute => {
-            let (from, to) = (cast.member(step.a), other);
-            let id = confirmed_payment(db, script, from, to);
-            // The sender or the confirmer.
-            let (raiser, answering) = if step.flag { (from, to) } else { (to, from) };
-            let record = DisputeRecord {
-                proposal_id: id,
-                raiser: addr(raiser),
-                reason: "never delivered".into(),
-                evidence_hash: None,
-                opened_at: now,
-            };
-            let raised = Engine::new(db, station.clone()).raise_dispute(
-                SignedPayload::sign(record, raiser),
-                &SettlementConfig::uniform(1_000_000_000),
-                now,
-            );
-            let answer = DisputeResponse {
-                proposal_id: id,
-                responder: addr(answering),
-                statement: "it was".into(),
-                evidence_hash: None,
-                responded_at: now,
-            };
-            let answered = Engine::new(db, station.clone())
-                .respond_to_dispute(SignedPayload::sign(answer, answering), now);
-            let mut out = vec![format!("{raised:?} {answered:?}")];
-            for seat in 0..2 {
-                let step = Step {
-                    a: seat,
-                    b: 1,
-                    ..step.clone()
-                };
-                let member = juror(db, cast, &id, now, &step);
-                let verdict = JurorVerdict {
-                    proposal_id: id,
-                    juror: addr(member),
-                    uphold: true,
-                    cast_at: now,
-                };
-                out.push(format!(
-                    "{:?}",
-                    append_verdict(
-                        db,
-                        &founders,
-                        &params,
-                        &[],
-                        SignedPayload::sign(verdict, member),
-                        now,
-                        &station_pk,
-                    )
-                ));
-            }
-            // Past the time a party has to appeal.
-            script.now += 3 * 86_400;
-            out.push(format!(
-                "{:?}",
-                resolve(db, &founders, station, &id, &params, &[], script.now)
-            ));
             out.join(",")
         }
         Op::PassRule => put_statute(db, cast, script, step),

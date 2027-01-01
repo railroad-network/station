@@ -182,6 +182,7 @@ mod tests {
     use crate::testutil::WEEK;
 
     const MONTH: i64 = 30 * 86_400;
+    const DAY: i64 = 86_400;
 
     fn fresh_db() -> Database {
         let db = Database::open_in_memory().unwrap();
@@ -800,8 +801,6 @@ mod tests {
             .unwrap();
         assert!(approx(alice_p.attestation_accuracy, 0.0));
     }
-
-    const DAY: i64 = 86_400;
 
     /// A confirmer's attestation accuracy after ten weekly confirmations that
     /// stood and a ruling against them for each `(buyer, ruled_at)`, both
