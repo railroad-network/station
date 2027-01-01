@@ -597,8 +597,8 @@ pub fn render_reticulum_config(
 
     let long = lora.duty_cycle_percent;
     let short = long.max(SHORT_AIRTIME_LIMIT_PERCENT);
-    // Half the limit at most, so that however many stations are heard their
-    // repeats cannot use up the radio's hour.
+    // Half the limit at most, as a share of the bit rate, so that however many
+    // stations are heard their repeats cannot use up the radio's hour.
     let announce_cap = (long / 2.0).min(DEFAULT_ANNOUNCE_CAP_PERCENT);
     match &lora.rnode {
         Some(r) => {

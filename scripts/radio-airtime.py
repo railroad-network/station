@@ -18,10 +18,17 @@ SPREADING_FACTORS = (7, 8, 9, 10, 12)
 DEFAULT_SF = 8
 
 ANNOUNCE_BYTES = 232
-ANNOUNCEMENTS_PER_HOUR = 6  # the adapter announces every ten minutes on average
-REPEATS_PER_HEARD_ANNOUNCEMENT = 2  # Reticulum's PATHFINDER_R retries, plus one
+# The adapter announces at start, 20 seconds later, then every nine to eleven
+# minutes.
+OWN_FIRST_HOUR = 8
+OWN_PER_HOUR = 6
+# A relaying rnsd repeats an announcement up to twice (PATHFINDER_R). It takes
+# six from a station in that station's first hour, then about one an hour
+# (announce_rate_target 3600, grace 5).
+REPEATS_FIRST_HOUR = 12
+REPEATS_PER_HOUR = 2
 # Stations whose announcements reach this one, which it then repeats.
-OTHERS = (0, 1, 3, 5, 10)
+OTHERS = (0, 1, 3, 10, 100)
 
 # What the generated config sets at a 1 % limit.
 ANNOUNCE_CAP_PERCENT = 0.5
@@ -59,12 +66,11 @@ def bit_rate(sf):
     return sf * 4 / CODING_RATE * BANDWIDTH_HZ / 2**sf
 
 
-def idle_percent(others, sf):
+def idle_percent(others, sf, own=OWN_PER_HOUR, repeats_each=REPEATS_PER_HOUR):
     seconds = packet_seconds(ANNOUNCE_BYTES, sf)
-    own = percent_of_an_hour(ANNOUNCEMENTS_PER_HOUR * seconds)
-    repeats = own * REPEATS_PER_HEARD_ANNOUNCEMENT * others
+    repeats = percent_of_an_hour(others * repeats_each * seconds)
     most = ANNOUNCE_CAP_PERCENT * seconds / (ANNOUNCE_BYTES * 8 / bit_rate(sf))
-    return own + min(repeats, most)
+    return percent_of_an_hour(own * seconds) + min(repeats, most)
 
 
 def table(header, rows):
@@ -93,14 +99,21 @@ def main():
             for sf in SPREADING_FACTORS
         ),
     )
-    print("Idle: at most this share of an hour, by how many other stations it hears\n")
-    table(
-        ("Setting", *(f"{n} other{'' if n == 1 else 's'}" for n in OTHERS)),
-        (
-            (name(sf), *(f"{idle_percent(n, sf):.2f} %" for n in OTHERS))
-            for sf in SPREADING_FACTORS
-        ),
-    )
+    for title, own, repeats_each in (
+        ("Idle, first hour after they all start", OWN_FIRST_HOUR, REPEATS_FIRST_HOUR),
+        ("Idle, from then on", OWN_PER_HOUR, REPEATS_PER_HOUR),
+    ):
+        print(f"{title}: share of an hour, by other stations heard\n")
+        table(
+            ("Setting", *(f"{n} other{'' if n == 1 else 's'}" for n in OTHERS)),
+            (
+                (
+                    name(sf),
+                    *(f"{idle_percent(n, sf, own, repeats_each):.2f} %" for n in OTHERS),
+                )
+                for sf in SPREADING_FACTORS
+            ),
+        )
     print(
         f"Busy: one neighbour, sending {FRAME_BYTES}-byte frames at the default "
         f"budget of {PAYLOAD_BYTES_PER_SEC} B/s\n"

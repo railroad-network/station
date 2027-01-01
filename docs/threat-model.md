@@ -4717,27 +4717,29 @@ now runs a second, unaudited runtime and process.
   loop cannot busy-spin. Version drift is *refused* by default (appliance
   discipline: run degraded rather than manage an unpinned carrier). The `status`
   block reports `disabled` / `starting` / `running` / `degraded` /
-  `restarting`. The adapter announces when it starts, once more 20 seconds later
-  (Reticulum 1.5.2 can drop the first announcement it sees from a destination),
-  and then every ten minutes, give or take one. The station's airtime budget
-  does not see Reticulum's own traffic; the radio's limit does (see the physical
-  radio interface below). By formula, not yet measured on a radio, an idle
-  station at SF8 and 125 kHz transmits at most 0.11 % of an hour alone, 0.33 %
-  hearing one other station and 0.67 % however many it hears
-  (`docs/lora-radio-bringup.md`). It repeats announcements that reach it, by
-  radio relay or TCP link, so a station with both a radio and TCP interfaces
-  puts the TCP side's announcements on the air. The generated config's
-  `announce_cap` holds all such repeats to half the duty cycle, so whoever sends
-  them cannot use up the radio's hour; they can delay the repeats of honest
-  stations further off. `rnsd`'s output is read the same way as the adapter's:
-  512 bytes of a line, 20 lines in 10 seconds for each stream, control
-  characters escaped.
+  `restarting`. The adapter announces when it starts, once more 20 seconds
+  later (Reticulum 1.5.2 can drop the first announcement it sees from a
+  destination), and then every ten minutes, give or take one. The station's
+  airtime budget does not see Reticulum's own traffic; the radio's limit does
+  (see the physical radio interface below). By formula, not yet measured on a
+  radio, an idle station at SF8 and 125 kHz transmits 0.15 % of an hour alone
+  in its first hour and 0.11 % after it, and at most 0.71 % however many others
+  it hears (`docs/lora-radio-bringup.md`). It repeats announcements that reach
+  it, by radio relay or TCP link, so a station with both a radio and TCP
+  interfaces puts the TCP side's announcements on the air. The generated
+  config's `announce_cap` holds those repeats, other than answers to path
+  requests, to half the duty cycle as a share of the bit rate, so they cannot
+  use up the radio's hour. `rnsd`'s output is read the same way as the
+  adapter's: 512 bytes of a line, 20 lines in 10 seconds for each stream,
+  control characters escaped.
 - *Residual:* the same sender can fill `rnsd`'s rate limit, so its own
   diagnostics, including why a radio did not come up, can be among the lines not
-  recorded. At SF12 idle announcements pass 1 % by formula even alone, and the
-  radio holds what is over. A station whose Reticulum config predates
-  `announce_cap` keeps Reticulum's default of 2 % of the bit rate, above a 1 %
-  limit.
+  recorded. Anyone sending a few dozen new identities an hour can fill the
+  repeat cap and stop honest stations further off from being repeated at all;
+  stations in radio range are still heard. At SF10 in the first hour, and at
+  SF12 always, idle announcements pass 1 % by formula, and the radio holds what
+  is over. A station whose Reticulum config predates `announce_cap` keeps
+  Reticulum's default of 2 % of the bit rate, above a 1 % limit.
 
 #### Denial of service — a station that stops hearing its adapter
 
@@ -4810,17 +4812,18 @@ now runs a second, unaudited runtime and process.
   at start. ESP32 and nRF52 boards count everything they transmit, Reticulum's
   traffic included, and stop starting transmissions at a limit.
 - *Residual — what the limit does not do (read from Reticulum 1.5.2 and RNode
-  firmware 1.86, not observed on a radio):* nothing checks that the radio applied
-  it, and older AVR boards enforce none. An existing Reticulum config is never
-  rewritten, so a station whose config predates the limit has none until the
-  operator adds it. The queue goes out in one go once the limit clears, so an
-  hour can end over by about one queue (6 kB, some 17 seconds at SF8). While
-  held, the radio keeps about one queue and discards the rest without telling the
-  station, whose pushes stay `queued`. At the default pacing budget a station
-  with a full queue of traffic asks about 1.7 % at SF8, so this is the ordinary
-  busy case, not a fault. A stranger who makes the station answer can use up its
-  hour, after which it sends nothing until the limit clears. On ESP32 boards the
-  counts start from zero when the radio is restarted.
+  firmware 1.86, not observed on a radio):* nothing checks that the radio
+  applied it, and older AVR boards enforce none. An existing Reticulum config is
+  never rewritten, so a station whose config predates the limit has none until
+  the operator adds it. The queue goes out in one go once the limit clears, so
+  an hour can end over by about one queue (6 kB, some 17 seconds at SF8). While
+  held, the radio keeps about one queue and discards the rest without telling
+  the station, whose pushes stay `queued`. At the default pacing budget a
+  station with a full queue of traffic asks about 1.5 % at SF8, so this is the
+  ordinary busy case, not a fault. A stranger who makes the station answer, with
+  messages it replies to or with path requests, can use up its hour, after which
+  it sends nothing until the limit clears. On ESP32 boards the counts start from
+  zero when the radio is restarted.
 - *Residual risk:* **spectrum compliance is the operator's responsibility per
   geography**. Frequency and power cannot be enforced in code, and the duty cycle
   is only as right as the configured figure — the runbook carries the regional

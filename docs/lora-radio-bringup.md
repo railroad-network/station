@@ -191,37 +191,52 @@ stay formula values until the field test (§5) measures them.
 A station announces itself when it starts, once more 20 seconds later, and then
 every ten minutes, give or take one. It also repeats announcements that reach
 it, each up to twice: from a neighbour in radio range, from a station further
-off through another's repeat, or over a TCP link. `announce_cap` holds those
-repeats to half the duty cycle, as a share of the radio's bit rate; the rest
-wait, so distant stations are learned more slowly. An idle station sends nothing
-else. At a 1 % limit this is at most its share of an hour, at 125 kHz, by how
-many other stations it hears announcements from:
+off through another's repeat, or over a TCP link. Reticulum takes six from each
+station in that station's first hour and then about one an hour, so repeats are
+heaviest just after stations start. `announce_cap` holds repeats to half the
+duty cycle, as a share of the radio's bit rate. The rest wait, and are dropped
+after three hours, so distant stations can be learned late or not at all. An
+idle station sends nothing else. At a 1 % limit and 125 kHz, its share of an
+hour, by how many other stations it hears announcements from:
 
-| Spreading factor | None | 1 | 3 | 5 or more |
-|---|---|---|---|---|
-| SF7 | 0.06 % | 0.19 % | 0.45 % | 0.63 % |
-| SF8 (default) | 0.11 % | 0.33 % | 0.67 % | 0.67 % |
-| SF9 | 0.20 % | 0.59 % | 0.76 % | 0.76 % |
-| SF10 | 0.36 % | 0.93 % | 0.93 % | 0.93 % |
-| SF12 | 1.45 % | 2.13 % | 2.13 % | 2.13 % |
+In the first hour after they all start:
 
-So SF12 does not fit a 1 % sub-band even alone, and SF10 leaves almost nothing
-for sending. A station with a radio and `[sidecar] tcp_peers` or `tcp_listen`
-repeats onto the radio what it hears over TCP, up to the same cap.
+| Spreading factor | None | 1 | 3 | 10 | 100 |
+|---|---|---|---|---|---|
+| SF7 | 0.09 % | 0.21 % | 0.47 % | 0.65 % | 0.65 % |
+| SF8 (default) | 0.15 % | 0.37 % | 0.71 % | 0.71 % | 0.71 % |
+| SF9 | 0.26 % | 0.66 % | 0.83 % | 0.83 % | 0.83 % |
+| SF10 | 0.48 % | 1.05 % | 1.05 % | 1.05 % | 1.05 % |
+| SF12 | 1.93 % | 2.62 % | 2.62 % | 2.62 % | 2.62 % |
+
+From then on:
+
+| Spreading factor | None | 1 | 3 | 10 | 100 |
+|---|---|---|---|---|---|
+| SF7 | 0.06 % | 0.09 % | 0.13 % | 0.28 % | 0.63 % |
+| SF8 (default) | 0.11 % | 0.15 % | 0.22 % | 0.48 % | 0.67 % |
+| SF9 | 0.20 % | 0.26 % | 0.40 % | 0.76 % | 0.76 % |
+| SF10 | 0.36 % | 0.48 % | 0.72 % | 0.93 % | 0.93 % |
+| SF12 | 1.45 % | 1.93 % | 2.13 % | 2.13 % | 2.13 % |
+
+So SF12 does not fit a 1 % sub-band even alone, and SF10 passes it in the first
+hour and then leaves little for sending. A station with a radio and
+`[sidecar] tcp_peers` or `tcp_listen` repeats onto the radio what it hears over
+TCP, up to the same cap.
 
 Sending costs far more. With one neighbour, and as much to send as the default
 budget allows:
 
 | Spreading factor | Airtime to send one 480-byte frame | Asked of the radio in an hour | Frame bytes that fit in 1 % |
 |---|---|---|---|
-| SF7 | 1.5 s | 0.99 % | 2.5 B/s |
-| SF8 (default) | 2.7 s | 1.72 % | 1.2 B/s |
-| SF9 | 4.7 s | 3.06 % | 0.4 B/s |
+| SF7 | 1.5 s | 0.88 % | 2.9 B/s |
+| SF8 (default) | 2.7 s | 1.53 % | 1.5 B/s |
+| SF9 | 4.7 s | 2.73 % | 0.7 B/s |
 
 At SF8, then, a busy station is held at 1 % by the radio's limit, not by its own
 pacing. To stay clear of the limit, set `raw_bytes_per_sec` to the frame bytes
-one second on air carries, less the share announcements take: about 180 at SF8,
-so `120` with one neighbour. The frame costs come from packet sizes measured
+one second on air carries (about 180 at SF8), less the share of the limit that
+announcements take: about `150` with one neighbour. The frame costs come from packet sizes measured
 between two `rnsd` over local TCP; a radio link may divide them differently.
 
 ### At the limit
@@ -368,16 +383,19 @@ ticket's station-side outbox export; see the scope note in §4.)
       its receipt returns (`rrn dtn status` shows it delivered).
 - [ ] Check **the radio took the limit**. With the station stopped, run
       `rnsd --config <data_dir>/reticulum -vv` and look for `Radio reporting
-      long-term airtime limit is`. Record it, then stop `rnsd`.
+      long-term airtime limit is`. Record it, then stop `rnsd`. This shows the
+      radio received the limit, not that it enforces it: older AVR boards print
+      the line too.
 - [ ] Measure **airtime per frame**. With both stations running and idle, note the
       1-hour `Airtime` in the sender's `rnstatus`, push one bundle, wait for the
       receipt and read it again. Each 1 % of difference is 36 seconds on air.
       Subtract the change over an equally long idle spell, and divide by the
-      frames the bundle took (its size over 480, rounded up). Compare with
+      frames the bundle took: its size over 404, rounded up, since a 480-byte
+      frame carries 404 bytes of the bundle. Compare with
       [the formula values](#how-much-the-radio-transmits).
-- [ ] Set `raw_bytes_per_sec` from it: frame bytes divided by seconds on air, less
-      the share announcements take. Re-run and confirm money-bearing traffic is
-      paced ahead of bulk.
+- [ ] Set `raw_bytes_per_sec` from it: 480 divided by the seconds on air for one
+      frame, less the share of the limit that announcements take. Re-run and
+      confirm money-bearing traffic is paced ahead of bulk.
 - [ ] Find out **what the radio does at its limit**. Set
       `airtime_limit_long = 0.1` in both Reticulum configs, restart, and push
       bundles until `Airtime` reaches it. Record whether the radio stops
