@@ -17,8 +17,9 @@
 //!   paper-phone-sim sign-confirmation <keyfile> <proposal-id-hex> <out.txt>
 //!       → confirm a proposal OFFLINE, wrap it in a one-entry DTN bundle, and
 //!         write the bundle as `rrnp:` QR-text lines (one per line)
-//!   paper-phone-sim read-receipt <receipts.txt>
-//!       → reassemble the station's delivery receipt(s) and print the outcomes
+//!   paper-phone-sim read-receipt <keyfile> <station-rrn1> <receipts.txt>
+//!       → reassemble the station's sealed receipt(s), open them with the
+//!         member's key and print the outcomes
 //!
 //! Limitation (fine for a one-shot demo): `sign-confirmation` always emits outbox
 //! position 0 with an all-zero `prev_hash` — it keeps no chain state. Signing a
@@ -35,9 +36,10 @@ use rrn_crypto::keypair::{Keypair, SecretKey};
 use rrn_identity::address::Address;
 use rrn_ledger::transaction::{SignedConfirmation, TransactionConfirmation, TransactionId};
 use rrn_protocol::bundle::{Bundle, EntryEnvelope};
+use rrn_protocol::delivery::SealedAnswer;
 use rrn_protocol::outbox::{OutboxEntry, SignedOutboxEntry};
 use rrn_protocol::paper::{classify, encode_chunks, PaperKind, PaperPayloadKind, PaperReassembler};
-use rrn_protocol::receipt::{self, Disposition};
+use rrn_protocol::receipt::Disposition;
 use rrn_station::core::{hex, unhex};
 
 fn main() -> ExitCode {
@@ -132,7 +134,11 @@ fn sign_confirmation(args: &[String]) -> R {
 }
 
 fn read_receipt(args: &[String]) -> R {
-    let path = args.first().ok_or("read-receipt <receipts.txt>")?;
+    let [keyfile, station, path] = args else {
+        return Err("read-receipt <keyfile> <station-rrn1> <receipts.txt>".into());
+    };
+    let kp = load_key(keyfile)?;
+    let station: Address = station.parse().map_err(|_| "bad station address")?;
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
     let mut reass = PaperReassembler::new();
     let mut receipts: Vec<Vec<u8>> = Vec::new();
@@ -153,13 +159,15 @@ fn read_receipt(args: &[String]) -> R {
     if receipts.is_empty() {
         return Err("no complete receipt found".into());
     }
-    for bytes in &receipts {
-        let signed = receipt::decode_signed(bytes).map_err(|e| format!("decode receipt: {e}"))?;
-        let ok = signed.verify().is_ok();
+    for bytes in receipts {
+        // Opening it also checks that this station signed the receipt inside.
+        let opened = SealedAnswer::parse(bytes)
+            .and_then(|a| a.open(kp.secret_key(), station.public_key()))
+            .map_err(|e| format!("open receipt: {e}"))?;
+        let signed = opened.receipt;
         println!(
-            "receipt from {} — station signature {}",
-            signed.payload.station,
-            if ok { "ok" } else { "INVALID" }
+            "receipt from {} — station signature ok",
+            signed.payload.station
         );
         for o in &signed.payload.outcomes {
             let disp = match &o.disposition {
