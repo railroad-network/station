@@ -324,7 +324,7 @@ pub fn append_escalation_ballot(
 /// transaction out of `Disputed`, so a later call finds it no longer disputed.
 ///
 /// `station` signs the settlement or void record; `anchor` is the community value
-/// mixed into the sortition seed (see [`sortition_seed`]).
+/// mixed into the sortition seed (see [`sortition_seed`](crate::sortition::sortition_seed)).
 pub fn resolve(
     db: &Database,
     founders: &[Address],

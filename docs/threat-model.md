@@ -1571,9 +1571,12 @@ first; that a silent juror cannot stop a ruling.
 - *Mitigation:* a party's own vouch does not tie a founder or a member already
   established when it was admitted. It still ties an identity the party brought
   in, which is called after every member with no tie.
-- *Residual:* a member who vouched for a party is called after the untied ones,
-  whether the vouch was deliberate or long forgotten. A party's friends with no
-  vouch between them are as likely to be called as anyone.
+- *Residual:* a party who vouches for members before they are established still
+  has them called after the others in its disputes. Vouching is free and
+  one-sided and establishment takes at least 49 days, so a party can tie every
+  newcomer but its friends in advance. A member who vouched for a party is called
+  after the untied ones, whether the vouch was deliberate or long forgotten. A
+  party's friends with no vouch between them are as likely to be called as anyone.
 - *Threat: the jury rules before the other side has spoken.*
 - *Mitigation:* nobody is called until the other side's response is admitted, or
   two days have passed.
@@ -1584,7 +1587,9 @@ first; that a silent juror cannot stop a ruling.
   the electorate are reserves, not left out.
 - *Residual:* the first three rulings count, so a called juror who answers at
   once counts ahead of a slower one, and a party's friends who watch for the call
-  have that edge. A pool with fewer than two willing members never rules: the
+  have that edge. A late juror can also hold a ruling until just before day 14,
+  and the appeal, still cut off there, then has no time. What an appeal should do
+  is undecided. A pool with fewer than two willing members never rules: the
   case lapses on day 14 and the payment stands, with no community vote in its
   place. An operator who is a party and stops the station past that day gets the
   same.

@@ -54,7 +54,8 @@ records around it.
 1. Members of the electorate with no tie to a party.
 2. Members of the electorate with a tie to a party.
 3. Founders outside the electorate, who are enrolled and against whom no proven
-   equivocation stands.
+   equivocation stands. The station's own identity is never one of them: it has
+   no jury seat after bootstrap grace (ADR-0038 §1).
 
 Each group is drawn by standing. A later group is called only when the earlier
 ones are used up. Parties are in none.
@@ -114,9 +115,18 @@ still to be decided.
 - **The penalty.** Today an upheld dispute counts against the member who
   confirmed the payment, even when that member raised the dispute.
 
+The appeal's day-14 cut-off now meets §4. A late juror keeps the right to rule,
+so a juror can hold a ruling until just before day 14 and leave the losing side
+no time to appeal. Before, a juror who waited more than three days lost the
+seat.
+
 ## Consequences
 
 - A ruling comes up to two days later than before.
+- Vouching can still move members down the order, if it is done early. Vouching
+  is free and one-sided, and nobody is established in under 49 days, so a party
+  who vouches for every newcomer but its friends has them called after those
+  friends in its later disputes.
 - A case in which jurors are slow is read by more members, and the payment stays
   frozen no longer than before.
 - A small community loses fewer juries: a tied member or a founder is a reserve

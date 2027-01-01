@@ -414,6 +414,14 @@ fn a_founder_is_a_last_reserve_once_grace_is_over() {
 }
 
 #[test]
+fn the_station_identity_is_not_a_reserve_after_grace() {
+    let mut c = Community::new(3);
+    c.founders = vec![addr(&c.station)];
+    let tx = c.dispute();
+    assert_eq!(c.view(&tx, T + 2 * DAY).eligible_pool_size, 3);
+}
+
+#[test]
 fn a_founder_who_is_revoked_or_equivocated_is_not_a_reserve() {
     let mut c = Community::new(3);
     let revoked = key("revoked founder");

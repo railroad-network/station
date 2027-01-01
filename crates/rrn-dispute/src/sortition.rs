@@ -160,7 +160,7 @@ pub struct Pool {
     /// The electorate's members with a tie to a principal.
     pub tied: Vec<(Address, u64)>,
     /// Enrolled founders outside the electorate against whom no proven
-    /// equivocation stands.
+    /// equivocation stands, other than the station's own identity.
     pub founders: Vec<(Address, u64)>,
 }
 
@@ -277,6 +277,9 @@ pub fn eligible_pool_excluding(
         (*addr, stake.max(1))
     };
 
+    // The station's own identity keeps the grace seat its charter gives it and
+    // has none afterwards (ADR-0038 §1), so it is never a reserve.
+    let station_address = Address::from_public_key(*station);
     let mut pool = Pool::default();
     for member in electorate.iter().filter(|a| !excluded.contains(a)) {
         let group = if tied.contains(member) {
@@ -289,7 +292,8 @@ pub fn eligible_pool_excluding(
     pool.founders = founders
         .iter()
         .filter(|f| {
-            !electorate.contains(f)
+            **f != station_address
+                && !electorate.contains(f)
                 && !excluded.contains(f)
                 && ctx.is_enrolled(f)
                 && !ctx.has_standing_equivocation(f, at_time)

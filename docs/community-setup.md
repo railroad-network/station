@@ -1250,7 +1250,8 @@ and the payment freezes. Then (ADR-0043):
 - **Three members are called**, in an order drawn by lot. For each one who has not
   ruled after three days, one more is called. A late juror can still rule.
 - **The first three rulings are the jury**, and two that agree decide. The losing
-  side then has two days to appeal to all established members.
+  side then has two days to appeal to all established members, or until day 14 if
+  that comes first. A ruling made near day 14 leaves little or no time.
 - **After 14 days with no two rulings that agree**, the case lapses and the
   payment stands. There is no community vote in its place.
 

@@ -486,7 +486,7 @@ enum CertCmd {
 enum DisputeCmd {
     /// List the disputes currently frozen, with their live jury tally.
     List,
-    /// Show one dispute in full: grievance, responses, and the seated jury.
+    /// Show one dispute in full: grievance, responses, and the jury.
     Show {
         /// The hex id of the disputed transaction.
         tx_id: String,
@@ -556,7 +556,7 @@ enum DisputeCmd {
 enum EquivocationCmd {
     /// List every equivocation case, terminal ones included.
     List,
-    /// Show one case: its evidence records, current round, and seated jury.
+    /// Show one case: its evidence records, current round, and jury.
     Show {
         /// The hex id of any equivocation record attached to the case.
         case_id: String,

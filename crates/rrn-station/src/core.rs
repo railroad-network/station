@@ -4712,13 +4712,14 @@ impl Core {
         let station = self.station_keypair();
         let params = self.dispute_params();
         let anchor = self.dispute_anchor();
-        // Founders seat the grace electorate; if the charter cannot be read the
-        // sweep still runs on the established set alone rather than stalling.
+        // Founders decide who is called (ADR-0043) and what this sweep enacts is
+        // permanent, so without the charter it judges nothing and tries again at
+        // the next tick.
         let founders = match effective_charter(&self.db, &station.public_key()) {
             Ok(charter) => charter.map(|c| c.founders).unwrap_or_default(),
             Err(e) => {
                 tracing::warn!(error = %e, "dispute resolution sweep: reading founders failed");
-                Vec::new()
+                return 0;
             }
         };
         let ids = match find_disputed(&self.db, &self.station_pubkey()) {
