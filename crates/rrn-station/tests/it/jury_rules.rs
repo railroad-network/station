@@ -796,6 +796,64 @@ fn a_voter_reads_the_dispute_until_a_late_vote_closes() {
     assert!(read(closes + 1).is_none());
 }
 
+/// A dispute escalates once, so the winner must not use up the loser's appeal.
+#[test]
+fn only_the_side_the_ruling_went_against_may_appeal() {
+    for uphold in [true, false] {
+        let c = Community::new(6);
+        let tx = c.dispute();
+        let now = T + 2 * DAY;
+        let jury = c.jury(&tx, now);
+        c.rule(&tx, &jury[0], uphold, now).unwrap();
+        c.rule(&tx, &jury[1], uphold, now).unwrap();
+        let (winner, loser) = if uphold {
+            (&c.buyer, &c.seller)
+        } else {
+            (&c.seller, &c.buyer)
+        };
+
+        let refused = c.escalate_by(winner, &tx, EscalationReason::Appeal, now);
+        assert!(refused.is_err(), "the winner appealed, upheld {uphold}");
+        c.escalate_by(loser, &tx, EscalationReason::Appeal, now)
+            .unwrap();
+    }
+}
+
+/// Two members are parties and one is left to vote, while two founders called
+/// as reserves can still give a ruling.
+#[test]
+fn no_appeal_is_opened_while_fewer_than_two_can_vote_on_it() {
+    let mut c = Community::new(0);
+    let other = key("other");
+    let founders = [key("founder 0"), key("founder 1")];
+    for founder in &founders {
+        enroll(
+            &c.db,
+            &c.station,
+            &addr(founder),
+            EnrollmentBasis::Founder,
+            T,
+        );
+    }
+    c.founders = founders.iter().map(addr).collect();
+    establish(
+        &c.db,
+        &c.station,
+        &[other.clone(), c.buyer.clone(), c.seller.clone()],
+        T,
+    );
+    c.members = [other, founders[0].clone(), founders[1].clone()].into();
+    let tx = c.dispute();
+    let now = T + 2 * DAY;
+    for founder in &founders {
+        c.rule(&tx, &addr(founder).to_string(), true, now).unwrap();
+    }
+
+    let refused = c.escalate_by(&c.seller, &tx, EscalationReason::Appeal, now);
+    assert!(refused.is_err(), "one vote can overturn nothing");
+    assert_eq!(c.resolve(&tx, now + 2 * DAY + 1), Resolution::Upheld);
+}
+
 #[test]
 fn an_appeal_after_two_days_is_too_late() {
     let c = Community::new(6);
