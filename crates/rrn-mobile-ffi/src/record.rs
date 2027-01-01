@@ -22,6 +22,7 @@ use rrn_crypto::keypair::{PublicKey, Signature};
 use rrn_crypto::serialize::{decode_kinded, from_canonical_bytes, from_canonical_bytes_if_kind};
 use rrn_governance::proposal::{Proposal, ProposalKind};
 use rrn_identity::address::Address;
+use rrn_ledger::dispute::{DisputeRecord, DisputeResponse, DISPUTE_KIND, DISPUTE_RESPONSE_KIND};
 use rrn_ledger::escrow::{
     CertificateReturn, EquivocationBasis, EquivocationRecord, EvidenceItem, EQUIVOCATION_KIND,
 };
@@ -169,6 +170,96 @@ pub struct EquivocationEvidence {
     /// Who signed the record an outbox entry carries (its signature is
     /// checked); `None` for any other evidence.
     pub record_signer: Option<String>,
+}
+
+/// Why [`dispute_statement_open`] refused a statement, in check order.
+#[derive(Debug, thiserror::Error)]
+pub enum StatementError {
+    /// The body is not a canonical dispute or dispute response.
+    #[error("not a dispute statement")]
+    Malformed,
+    /// The signature does not verify over the body (or the key or signature is
+    /// not well-formed).
+    #[error("the statement's signature does not verify")]
+    BadSignature,
+    /// The statement is about another payment.
+    #[error("the statement is about another payment")]
+    OtherPayment,
+    /// The statement is not signed by the member it names as its author.
+    #[error("the statement is not signed by its author")]
+    SignerNotAuthor,
+}
+
+/// One side's verified words in a dispute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisputeStatement {
+    /// The member who signed it, `rrn1…`.
+    pub author: String,
+    /// What they wrote.
+    pub text: String,
+    /// The hash of their evidence, as hex, if they named any.
+    pub evidence_hash: Option<String>,
+    /// Their clock when they signed — testimony (ADR-0022).
+    pub signed_at: i64,
+}
+
+/// Opens one of the `statements` the station's `dispute` read serves: the
+/// dispute itself or a response to it. Checks, in order: `body` is a canonical
+/// record of one of those kinds; `signature` verifies over it under `signer`; it
+/// is about the payment `tx_id`; and `signer` is the member it names as its
+/// author. Whether that author is a party to the payment is the caller's to
+/// check, against the proposal it opened.
+pub fn dispute_statement_open(
+    body: Vec<u8>,
+    signer: Vec<u8>,
+    signature: Vec<u8>,
+    tx_id: Vec<u8>,
+) -> Result<DisputeStatement, StatementError> {
+    let (about, author, text, evidence_hash, signed_at) =
+        if let Ok(Some(d)) = from_canonical_bytes_if_kind::<DisputeRecord>(&body, DISPUTE_KIND) {
+            (
+                d.proposal_id,
+                d.raiser,
+                d.reason,
+                d.evidence_hash,
+                d.opened_at,
+            )
+        } else if let Ok(Some(r)) =
+            from_canonical_bytes_if_kind::<DisputeResponse>(&body, DISPUTE_RESPONSE_KIND)
+        {
+            (
+                r.proposal_id,
+                r.responder,
+                r.statement,
+                r.evidence_hash,
+                r.responded_at,
+            )
+        } else {
+            return Err(StatementError::Malformed);
+        };
+    let signer = <[u8; 32]>::try_from(signer.as_slice())
+        .ok()
+        .and_then(|b| PublicKey::from_bytes(b).ok())
+        .ok_or(StatementError::BadSignature)?;
+    let signature = <[u8; 64]>::try_from(signature.as_slice())
+        .ok()
+        .and_then(|b| Signature::from_bytes(b).ok())
+        .ok_or(StatementError::BadSignature)?;
+    if signer.verify(&body, &signature).is_err() {
+        return Err(StatementError::BadSignature);
+    }
+    if about.0.to_bytes().as_slice() != tx_id {
+        return Err(StatementError::OtherPayment);
+    }
+    if &signer != author.public_key() {
+        return Err(StatementError::SignerNotAuthor);
+    }
+    Ok(DisputeStatement {
+        author: author.to_string(),
+        text,
+        evidence_hash: evidence_hash.map(|h| hex::encode(h.to_bytes())),
+        signed_at,
+    })
 }
 
 /// Opens a record served by the station's `signed_record` read, verifying it

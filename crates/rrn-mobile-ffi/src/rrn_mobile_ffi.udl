@@ -130,6 +130,14 @@ namespace rrn_mobile_ffi {
     [Throws=RecordError]
     VerifiedRecord signed_record_open(string kind, bytes body, bytes signer, bytes signature, bytes expected_id, bytes station_key);
 
+    // Opens one of the `statements` the station's `dispute` read serves (a
+    // dispute or a response to it) before the phone shows it: checks that
+    // `body` is one of those records, that `signature` verifies over it, that it
+    // is about the payment `tx_id`, and that `signer` is its author. The caller
+    // checks that the author is a party to the payment it opened.
+    [Throws=StatementError]
+    DisputeStatement dispute_statement_open(bytes body, bytes signer, bytes signature, bytes tx_id);
+
     // ---- Pairing (ADR-0008, docs/spec/pairing.md) ------------------------
     // The commit-then-reveal handshake's byte layouts and confirmation code,
     // built in Rust so the phone matches the station byte-for-byte. Keys,
@@ -556,6 +564,24 @@ enum RecordError {
     // basis claims (a cert overspend's cap excepted: it is in the certificate,
     // not the record).
     "BadEvidence",
+};
+
+// Why dispute_statement_open refused a statement, in check order.
+[Error]
+enum StatementError {
+    "Malformed",
+    "BadSignature",
+    "OtherPayment",
+    "SignerNotAuthor",
+};
+
+// One side's verified words in a dispute: its author (`rrn1…`), what they
+// wrote, their evidence hash if they named one, and their own clock.
+dictionary DisputeStatement {
+    string author;
+    string text;
+    string? evidence_hash;
+    i64 signed_at;
 };
 
 // One subject-signed record embedded in an equivocation record: its signer

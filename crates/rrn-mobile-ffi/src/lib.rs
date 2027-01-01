@@ -50,7 +50,10 @@ pub use cert::{
 };
 
 mod record;
-pub use record::{signed_record_open, EquivocationEvidence, RecordError, VerifiedRecord};
+pub use record::{
+    dispute_statement_open, signed_record_open, DisputeStatement, EquivocationEvidence,
+    RecordError, StatementError, VerifiedRecord,
+};
 
 mod pairing;
 pub use pairing::{
