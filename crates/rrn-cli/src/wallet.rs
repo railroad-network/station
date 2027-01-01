@@ -3721,6 +3721,11 @@ impl Wallet {
             .collect();
         let positions: std::collections::HashMap<[u8; 32], u64> =
             rows.iter().map(|r| (r.record_hash, r.position)).collect();
+        let damaged: std::collections::HashSet<[u8; 32]> = rows
+            .iter()
+            .filter(|r| r.acked_outcome.is_none() && !entry_verifies(r))
+            .map(|r| r.record_hash)
+            .collect();
         let kind_of: std::collections::HashMap<[u8; 32], String> = rows
             .into_iter()
             .map(|r| (r.record_hash, r.record_kind))
@@ -3771,6 +3776,32 @@ impl Wallet {
                 let unnumbered = payment.is_some_and(|p| p.signed.number().is_none());
                 let request =
                     payment.is_some_and(|p| matches!(p.signed.kind, Kind::Request { .. }));
+                // A station refuses an entry it cannot verify every time it is
+                // sent, so a carried copy or a confirmation of a request would
+                // be sent for ever. A courier may have altered what it carried,
+                // so one that verifies here is given up only on an answer to
+                // what this wallet itself sent.
+                if *reason == RefusalReason::BadSignature
+                    && (carried.contains_key(&record_hash) || request)
+                    && (answers == Answers::OwnSubmit || damaged.contains(&record_hash))
+                    && store.supersede(&author, &record_hash)?
+                {
+                    let next = match confirms.get(&record_hash) {
+                        Some(tx_id) => {
+                            format!("run `rrn wallet confirm {tx_id} --accept-debit` again")
+                        }
+                        None => "you have not been paid by it: confirm from the voucher again, or \
+                                 ask the payer to deliver the payment"
+                            .to_string(),
+                    };
+                    eprintln!(
+                        "{}: refused (bad-signature). The station will not take this wallet's \
+                         entry for it, so it is no longer sent; {next}.",
+                        short_hex(&record_hash)
+                    );
+                    applied += 1;
+                    continue;
+                }
                 let forked = *reason == RefusalReason::OutboxFork;
                 // A receipt names a record, not an entry. Any other one may be
                 // about another entry that holds the same record.
@@ -4910,6 +4941,14 @@ fn wrapped_entry(row: &OutboxRow) -> Option<OutboxEntry> {
     let envelope: EntryEnvelope =
         rrn_crypto::serialize::from_canonical_bytes(&row.envelope).ok()?;
     Some(envelope.to_signed().ok()?.payload)
+}
+
+/// Whether the entry `row` holds passes the check a station makes of it.
+fn entry_verifies(row: &OutboxRow) -> bool {
+    rrn_crypto::serialize::from_canonical_bytes::<EntryEnvelope>(&row.envelope)
+        .ok()
+        .and_then(|envelope| envelope.to_signed().ok())
+        .is_some_and(|signed| rrn_protocol::outbox::validate(&signed).is_ok())
 }
 
 /// The record `row` wraps, if another key signed it: the payer's proposal,
