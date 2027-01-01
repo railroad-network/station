@@ -1202,8 +1202,8 @@ fn cmd_recover(
         ),
     })?;
     sync_dir(parent)?;
-    // The home is in place from here, so nothing may report the recovery as
-    // failed. The next `sync` records the binding too.
+    // The home is in place, so a database failure here must not report the
+    // recovery as failed. The next `sync` records the binding too.
     let bound = || -> Result<()> {
         let db = Database::open(&home.join("wallet.db"))?;
         WalletMeta::new(&db).set(K_INSTANCE_BINDING, &instance_binding(home)?)?;
@@ -1656,12 +1656,23 @@ impl Wallet {
         let mut blocked: Option<String> = None;
         let mut reanchored_over_other_device_at: Option<u64> = None;
 
+        // For two copies that signed one position. Not the head alone: a record
+        // below an abandoned one can conflict too.
+        let delivery_warning = if nothing_to_deliver {
+            ""
+        } else {
+            " Do not `submit` or `export` from this wallet home: what it has queued may conflict \
+             with what the other copy signed, and delivering a record that does would be recorded \
+             as equivocation."
+        };
+
         match (local, seen_position) {
             _ if let Witness::GuardConflict(pos) = witness => {
                 blocked = Some(format!(
                     "another copy of this key on this machine signed a different record at \
-                     position {pos}. Signing now would fork; do not sign. Keep the home that \
-                     signed last."
+                     position {pos}. Signing now would fork; do not sign.{delivery_warning} Use \
+                     the home whose record the station has, or the one that signed last if it has \
+                     neither."
                 ));
             }
             _ if (was_unknown || station_changed) && !from_writer => {
@@ -1733,20 +1744,11 @@ impl Wallet {
                         self.mark_unknown(UnknownReason::BehindStation)?;
                     }
                 } else if pos == h.position && seen_hash != Some(h.entry_hash) {
-                    // Not the head alone: a record below an abandoned one can
-                    // conflict too.
-                    let warning = if nothing_to_deliver {
-                        ""
-                    } else {
-                        " Do not `submit` or `export` from this wallet home: what it has queued \
-                         may conflict with what the other copy signed, and delivering a record \
-                         that does would be recorded as equivocation."
-                    };
                     blocked = Some(format!(
                         "the station holds a different record at position {pos}, the head of \
                          your local outbox — another copy of this key signed it. Signing now \
-                         would fork; do not sign.{warning} Use the other home, whose record the \
-                         station has."
+                         would fork; do not sign.{delivery_warning} Use the other home, whose \
+                         record the station has."
                     ));
                     if !was_unknown {
                         self.mark_unknown(UnknownReason::BehindStation)?;

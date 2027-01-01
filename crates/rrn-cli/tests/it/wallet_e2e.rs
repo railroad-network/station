@@ -3009,6 +3009,35 @@ async fn a_block_over_an_abandoned_head_still_warns_of_what_is_queued() {
     h.shutdown().await;
 }
 
+/// The same warning where it is this machine's guard that holds the other
+/// record: a copy brought over with one queued at a position already signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_brought_to_a_machine_that_signed_otherwise_is_warned_off_delivering() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(&dir.path().join("a"), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    let away = dir.path().join("b").join("w");
+    copy_home(&home, &away);
+    wjson(&away, &["sync"]).await;
+    wjson(&away, &["pay", &h.station_addr, "2.00"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+
+    let brought = dir.path().join("a").join("w2");
+    copy_home(&away, &brought);
+    let synced = wjson(&brought, &["sync"]).await;
+    let blocked = synced["blocked"].as_str().unwrap_or_default();
+    assert!(
+        blocked.contains("on this machine") && blocked.contains("Do not `submit`"),
+        "{synced}"
+    );
+    h.shutdown().await;
+}
+
 /// A `sync` that cannot add the station's position to the outbox says so in the
 /// member's words, changes nothing, and works once the fault is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
