@@ -337,3 +337,10 @@ residual that network position plus a tunnel already bounds at pilot scale).
 - Design overview §12 (Phase 2 entrance criteria — the multi-writer framing
   this ADR answers and revises), §10.3 (degradation ladder)
 - `crates/rrn-storage/src/log.rs`, `crates/rrn-station/src/gossip.rs`
+
+## Amended by ADR-0042 (Accepted, 2026-12-31)
+
+[ADR-0042](0042-a-receiver-delivers-the-certificate-backed-spend-it-confirms.md) lets an outbox entry carry a record another key signed. §2's
+"one signed record the device has authored" no longer holds: a receiver carries
+the payer's certificate-backed proposal. The chain, fork and receipt rules follow
+the entry's author, as before.

@@ -1381,11 +1381,18 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   appends the return, not when it is admitted, so that home can then neither
   spend against the certificate nor return it again; the remaining cap
   releases at `spend_admissible_until`.
-- *Residual:* the payer can withhold the spend. `rrn wallet confirm --from`
-  appends only the receiver's confirmation; the payer's signed proposal reaches
-  the station only through the payer's own outbox, so a payer who never
-  delivers it leaves the confirmation pending, with no transaction and no
-  equivocation record. This is outside the three levers ADR-0040 closes.
+- *Threat: withholding the spend.* A payer hands over a voucher and never
+  delivers their own outbox.
+- *Mitigation (ADR-0042):* `rrn wallet confirm --from` puts the payer's signed
+  proposal in the receiver's outbox ahead of the confirmation, so the receiver
+  delivers both. The station judges the proposal by its signer, so an overspend
+  is recorded against the payer and never against the carrier, and someone else
+  holding the voucher gains nothing: only the named receiver can confirm.
+  *Residual:* the receiver's couriers can read the payer, amount and memo.
+  *Residual:* the payer's 24 or 48 hours to dispute run from the receiver's
+  delivery, and can end while the payer is offline (accepted for the pilot).
+  *Residual:* a receiver who uses the phone app, or a wallet from before
+  ADR-0042, carries nothing, and is paid only when the payer delivers.
 - *Threat: replenishment understating exposure.* If a cancelled cert-backed spend
   gave its allowance back, a spender could show an offline receiver a spend history
   that understates how much of the cap is truly committed elsewhere.
