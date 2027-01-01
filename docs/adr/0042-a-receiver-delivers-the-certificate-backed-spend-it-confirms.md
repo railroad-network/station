@@ -148,3 +148,13 @@ This also ends the last residual above: a restored wallet no longer has to hold
 the spend already to accept its voucher. `rrn paper show` and the phone's
 offline check still report an expired voucher as expired.
 
+## Clarification (2027-01-01) — a carried entry refused `outbox-fork`
+
+The station never admits an entry it refused `outbox-fork`. When the reply to the
+wallet's own submit says so, the wallet stops sending that entry. The record
+stays pending in the outbox. Confirming again carries it as decision 5 says: in
+a new entry above a restore anchor, and otherwise in the same entry once more.
+
+A receipt names a record and not its entry. One the wallet fetches, or a courier
+carries back, may answer an older entry or another copy's, so it stops nothing:
+a wallet used only by paper goes on sending the entry.

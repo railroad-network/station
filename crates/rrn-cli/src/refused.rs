@@ -429,7 +429,7 @@ pub fn may_still_land(reason: RefusalReason) -> bool {
 pub enum Delivery {
     /// The station has it.
     Arrived,
-    /// It may still arrive, so it is carried again.
+    /// It may still arrive, so it stays pending.
     Retry,
     /// `cert-overspent`, `cert-returned` or `cert-expired`: the receiver has
     /// not been paid.
