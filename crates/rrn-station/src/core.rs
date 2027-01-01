@@ -18954,6 +18954,41 @@ mod tests {
         );
     }
 
+    /// The station records a jury's overturn of every case on the log.
+    fn overturn_every_case(core: &Core) {
+        let now = core.clock.now();
+        for case in equivocations(core) {
+            let ruling = rrn_ledger::escrow::EquivocationVerdictRecord {
+                equivocation_id: case.payload.equivocation_id,
+                decision: rrn_ledger::escrow::VerdictDecision::Overturn,
+                decided_at: now,
+            };
+            let signed = SignedPayload::sign(ruling, &core.station_keypair());
+            AppendLog::new(&core.db).append(signed, now).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_overturn_opens_no_exit_and_one_after_the_leaving_undoes_none() {
+        let mut core = test_core();
+        let cleared = running_deal(&mut core);
+        PutOut::Equivocated.apply(&mut core, &cleared.provider);
+        overturn_every_case(&core);
+        let shown = contract_detail(&core, &cleared.buyer, cleared.contract_id);
+        assert!(shown["may_leave_at_once"].is_null(), "{shown}");
+        leave(&mut core, &cleared, Side::Buyer);
+        let detail = contract_detail(&core, &cleared.buyer, cleared.contract_id);
+        assert_eq!(detail["state"], "terminating");
+
+        let mut core = test_core();
+        let left = running_deal(&mut core);
+        PutOut::Equivocated.apply(&mut core, &left.provider);
+        leave(&mut core, &left, Side::Buyer);
+        overturn_every_case(&core);
+        charge_out(&mut core);
+        assert_left_at_once(&core, &left, Side::Buyer);
+    }
+
     #[test]
     fn unpairing_a_member_lets_nobody_leave_without_the_fee() {
         let (mut core, dir) = core_on_disk();

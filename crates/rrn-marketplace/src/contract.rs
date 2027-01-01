@@ -571,23 +571,10 @@ impl ContractRecords {
         self.period_due_at(self.total_periods())
     }
 
-    /// Why `party` may end `contract` at once with no fee, going by who is put
-    /// out in `removals`: the other party is and they are not.
-    fn ground_to_leave(
-        party: Address,
-        contract: &ServiceContract,
-        removals: &Removals,
-    ) -> Option<Removal> {
-        let other = if party == contract.buyer {
-            contract.provider
-        } else if party == contract.provider {
-            contract.buyer
-        } else {
-            return None;
-        };
-        removals
-            .of(&other)
-            .filter(|_| removals.of(&party).is_none())
+    /// Takes who is put out from `removals`, as of the position it has reached.
+    fn note_removals(&mut self, removals: &Removals) {
+        self.buyer_removal = removals.of(&self.contract.buyer);
+        self.provider_removal = removals.of(&self.contract.provider);
     }
 
     /// Why `viewer` may end the contract at once with no fee at `now`: a party
@@ -947,23 +934,19 @@ fn scan(
                 if !terminator_entitled(&term, &signer, &records.contract) {
                     continue;
                 }
-                let at_once =
-                    ContractRecords::ground_to_leave(signer, &records.contract, &removals).map(
-                        |_| LeftAtOnce {
-                            by: term.terminated_by,
-                            admitted_at: entry.created_at,
-                        },
-                    );
+                records.note_removals(&removals);
+                let at_once = records
+                    .may_leave_at_once(signer, entry.created_at)
+                    .map(|_| LeftAtOnce {
+                        by: term.terminated_by,
+                        admitted_at: entry.created_at,
+                    });
                 if records.terminated.is_none() {
                     records.terminated = Some(term);
                     records.left_at_once = at_once;
                     records.termination_admitted_at = Some(entry.created_at);
                     records.termination_seq = Some(entry.seq);
-                } else if records.left_at_once.is_none()
-                    && records
-                        .termination_effective_at()
-                        .is_some_and(|effective_at| entry.created_at < effective_at)
-                {
+                } else if at_once.is_some() {
                     // A second termination counts only to cut a notice short.
                     records.left_at_once = at_once;
                 }
@@ -973,8 +956,7 @@ fn scan(
         }
     }
     for records in found.values_mut() {
-        records.buyer_removal = removals.of(&records.contract.buyer);
-        records.provider_removal = removals.of(&records.contract.provider);
+        records.note_removals(&removals);
     }
     Ok(found)
 }

@@ -82,3 +82,40 @@ impl Removals {
             .then_some(Removal::Equivocation)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enrollment::{append_enrollment, EnrollmentBasis};
+    use rrn_crypto::keypair::Keypair;
+    use rrn_storage::{db::Database, log::AppendLog, migrations};
+
+    #[test]
+    fn a_member_is_put_out_while_their_enrollment_is_ended() {
+        let db = Database::open_in_memory().unwrap();
+        migrations::run(&db).unwrap();
+        let mut log = AppendLog::new(&db);
+        let station = Keypair::generate();
+        let address = || Address::from_public_key(Keypair::generate().public_key());
+        let (member, stranger) = (address(), address());
+        let mut record = |action, basis| {
+            append_enrollment(&mut log, &station, member, action, basis, 0).unwrap()
+        };
+        let entries = [
+            record(EnrollmentAction::Enroll, EnrollmentBasis::Pairing),
+            record(EnrollmentAction::Retire, EnrollmentBasis::Operator),
+            record(EnrollmentAction::Enroll, EnrollmentBasis::Pairing),
+            record(EnrollmentAction::Revoke, EnrollmentBasis::Operator),
+        ];
+
+        let mut removals = Removals::new(&station.public_key());
+        let after_each = entries.map(|entry| {
+            removals.fold(&entry);
+            removals.of(&member)
+        });
+
+        let ended = Some(Removal::MembershipEnded);
+        assert_eq!(after_each, [None, ended, None, ended]);
+        assert_eq!(removals.of(&stranger), None);
+    }
+}
