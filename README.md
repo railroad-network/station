@@ -171,7 +171,7 @@ cargo fmt --check
 
 Run `./scripts/install-hooks.sh` once after cloning to enable the pre-commit
 formatting check. CI runs the test suite, clippy, formatting, `cargo deny`,
-`cargo audit`, the Linux at-rest-encryption lane, and a fuzz smoke check on
+the Linux at-rest-encryption lane, and a fuzz smoke check on
 every pull request; coverage and a deep property-test lane run on `main` and
 weekly. Dependencies compile optimized in the dev and test profiles because
 the crypto every test does is 10 to 50 times slower unoptimized; workspace

@@ -173,6 +173,12 @@ class Checker(unittest.TestCase):
                     text = f"{trigger}\njobs: {{}}\n"
                     self.assert_fails(f"{name}: has a pull_request trigger", **{name: text})
 
+    def test_pull_request_target_in_the_gated_workflow(self):
+        for on in ("  pull_request:\n  pull_request_target:\n", "  pull_request_target:\n"):
+            with self.subTest(on):
+                ci = CI.replace("  pull_request:\n", on)
+                self.assert_fails("ci.yml: has a pull_request_target trigger", **{"ci.yml": ci})
+
     def test_another_workflow_without_one_passes(self):
         self.assert_passes(**{"audit.yml": "on:\n  workflow_dispatch:\njobs: {}\n"})
 

@@ -25,6 +25,9 @@ jobs:
     # Each target runs in its own job so they fuzz in parallel and none hits the
     # 6h per-job ceiling. Generous timeout = run duration + build/install slack.
     timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: fuzz
     strategy:
       fail-fast: false
       matrix:
@@ -38,23 +41,23 @@ jobs:
           - wallet_decrypt
           - address_parse
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: fuzz
           cache-bin: true
-      - run: cargo install cargo-fuzz --locked
-      - run: cargo +nightly fuzz build ${{ matrix.target }}
+      - run: cargo install cargo-fuzz --locked --version 0.13.2
+      - run: cargo fuzz build ${{ matrix.target }}
       - name: Fuzz ${{ matrix.target }}
         run: |
-          cargo +nightly fuzz run ${{ matrix.target }} \
+          cargo fuzz run ${{ matrix.target }} \
             -- -max_total_time=${{ github.event.inputs.duration_secs }}
       # Upload any crash inputs even when the run failed, so they can be
       # reproduced and minimized locally (see fuzz/README.md "Triaging a crash").
       - name: Upload crash artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: fuzz-artifacts-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}/
