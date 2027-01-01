@@ -167,8 +167,11 @@ enum VmkCmd {
 #[derive(Subcommand)]
 enum RecoveryCmd {
     /// Arm recovery: split the station key across holders and print a shard QR
-    /// for each. Prompts for the wallet passphrase. Re-running re-splits and
-    /// invalidates shards handed out before.
+    /// for each. Prompts for the wallet passphrase.
+    ///
+    /// Re-running splits the same key again. Shards handed out before stay
+    /// valid: enough of them together still rebuild the key. Ask anyone you
+    /// remove to forget theirs (Settings → Shards you hold).
     Setup {
         /// A holder's `rrn1…` address. Repeat once per holder (N total).
         #[arg(long = "holder", required = true, value_name = "ADDRESS")]

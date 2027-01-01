@@ -132,3 +132,19 @@ the station admits one payment in every order of delivery and answers the other
 - `docs/spec/dtn-bundles.md` §1 and §3
 - `docs/security/audit-2026-10.md`, finding RRN-A-019
 - `crates/rrn-cli/src/wallet.rs`, `crates/rrn-cli/src/refused.rs`
+
+## Clarification (2026-12-31) — a voucher first seen after its certificate expired
+
+Decision 5 let only a voucher the wallet had accepted before be confirmed past
+the expiries its offline check reads. The station takes the spend for the
+delivery grace past them whether or not the receiver saw the voucher earlier,
+and no wallet holds the grace. So `rrn wallet confirm --from` now confirms any
+voucher that passes its other checks, run as of the certificate's expiry, and
+when the expiries are past it warns that the station may refuse the payment and
+that the receiver is not paid until a receipt says so. A spend the station no
+longer admits is refused `cert-expired`, and decision 4 applies.
+
+This also ends the last residual above: a restored wallet no longer has to hold
+the spend already to accept its voucher. `rrn paper show` and the phone's
+offline check still report an expired voucher as expired.
+

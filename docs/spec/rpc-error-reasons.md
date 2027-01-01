@@ -50,8 +50,10 @@ sends.
 | `marketplace.search_text_too_long` |  | `marketplace_search` | Your search is too long. Use fewer words. |
 | `marketplace.listing.title_too_long` | `bytes` (bytes), `max` (bytes) | `submit_listing` | The title is too long. Shorten it. |
 | `marketplace.listing.description_too_long` | `bytes` (bytes), `max` (bytes) | `submit_listing`, `submit_listing_update` | The description is too long. Shorten it. |
+| `marketplace.lifecycle.already_created` |  | `submit_listing` | You’ve already published this listing. |
 | `marketplace.lifecycle.already_closed` |  | `submit_listing_update`, `submit_listing_close` | This listing is already closed. |
 | `marketplace.inquiry.message_too_long` | `bytes` (bytes), `max` (bytes) | `submit_inquiry`, `submit_inquiry_message` | Your message is too long. Shorten it. |
+| `marketplace.inquiry.already_opened` |  | `submit_inquiry` | You’ve already sent this inquiry. |
 | `marketplace.inquiry.already_closed` |  | `submit_inquiry_message`, `submit_inquiry_close` | This conversation is already closed. |
 | `marketplace.inquiry.agreed_not_buyers_offer` |  | `submit_inquiry_close` | The buyer’s offer has changed. Check it and try again. |
 | `marketplace.contract.amount_out_of_range` | `amount_centi` (centicommons), `max_centi` (centicommons) | `submit_contract` | A recurring service can charge at most {max_centi} each time. Agree a lower price. |

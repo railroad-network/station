@@ -729,10 +729,21 @@ leave together.
 The command prints a **QR code per holder**. Each holder scans theirs, in
 person, with the app: **Settings → Shards you hold → scan**. The phone
 stores the shard; the holder needs to do nothing else, possibly for years.
-If a holder leaves the community, **re-run `setup`** with a new roster — a
-re-run re-splits the key and quietly invalidates every previously issued
-shard. (`station recovery status` shows the current roster;
+If a holder leaves the community, **re-run `setup`** with a new roster.
+(`station recovery status` shows the current roster;
 `station recovery show-shard <addr>` re-displays one QR for redelivery.)
+
+**Re-running `setup` does not void the old shards.** It splits the same key
+again: old and new shards cannot be mixed, but a threshold of old ones still
+rebuilds the station key. So after changing the roster:
+
+- ask every former holder to forget their shard (**Settings → Shards you
+  hold**);
+- a holder who stays scans the new shard and confirms that it replaces the old
+  one;
+- if a threshold of former holders may have kept theirs and you cannot trust
+  them, treat the station key as exposed. No command changes a station's key,
+  so the only way off it is a new station with a new key and a new ledger.
 
 **Use it** the day the passphrase is gone. Gather a threshold of holders in
 one room:
@@ -1267,10 +1278,11 @@ and can run out while the buyer is still offline. The receiver has to reach the
 station, directly or by courier, within the certificate's validity plus the
 delivery grace. A receiver whose wallet says they have not been paid has not
 been. When it says to show the voucher to the operator, check the station's
-clock and what it answered for that payment. Confirming from the voucher again,
-with the same wallet, carries it again, also after the certificate expired. A
-wallet that never accepted the voucher refuses it from then on. The phone app cannot confirm from a voucher: a phone member
-who accepts one is paid only once the payer delivers it.
+clock and what it answered for that payment. Confirming from the voucher again
+carries it again. After the certificate expired `rrn wallet` still confirms from
+the voucher, even for the first time, and warns that the station may refuse it:
+the receiver is not paid until a station receipt says so. The phone app cannot confirm from a voucher: a
+phone member who accepts one is paid only once the payer delivers it.
 
 **How a juror rules from a laptop wallet.** An equivocation case seats three
 jurors from the jury pool, and two matching ballots decide it. A juror who uses

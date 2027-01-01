@@ -280,6 +280,7 @@ pub fn detail(
     listing_id: &ListingId,
     station: &rrn_crypto::keypair::PublicKey,
     now: i64,
+    standing_max_age: i64,
 ) -> rrn_marketplace::Result<Option<ListingDetailView>> {
     let log = AppendLog::new(db);
     let Some(state) = rrn_marketplace::lifecycle::compute_state(&log, listing_id, station, now)?
@@ -296,7 +297,7 @@ pub fn detail(
     // failing a detail view over: a provider with an unreadable snapshot still
     // has a listing to show. Fall back to what an unscored, unvouched provider
     // would read as.
-    let composite = provider_composite(db, &listing.provider, now);
+    let composite = provider_composite(db, &listing.provider, now, standing_max_age);
     let vouches = crate::vouch_view::member_vouch_counts(db, &listing.provider)
         .inspect_err(|e| tracing::error!(cause = %e, "could not count a provider's vouches"))
         .map(|counts| counts.received)
@@ -329,8 +330,8 @@ pub fn detail(
 /// The caller's capped (public) composite from the snapshot cache, for the
 /// requirements check a listing detail and an inquiry both run against a buyer.
 /// The same read [`detail`]'s provider band uses — never a fresh replay.
-pub fn capped_composite(db: &Database, member: &Address, now: i64) -> f32 {
-    provider_composite(db, member, now)
+pub fn capped_composite(db: &Database, member: &Address, now: i64, standing_max_age: i64) -> f32 {
+    provider_composite(db, member, now, standing_max_age)
 }
 
 /// Every listing `provider` has published on this log, newest first, in whatever
@@ -346,9 +347,10 @@ pub fn my_listings(
     provider: &Address,
     station: &rrn_crypto::keypair::PublicKey,
     now: i64,
+    standing_max_age: i64,
 ) -> rrn_marketplace::Result<Vec<MyListingRow>> {
     let log = AppendLog::new(db);
-    let composite = provider_composite(db, provider, now);
+    let composite = provider_composite(db, provider, now, standing_max_age);
     let mut rows: Vec<MyListingRow> = rrn_marketplace::lifecycle::compute_all(&log, station, now)?
         .into_values()
         .filter_map(|state| {
@@ -404,15 +406,13 @@ pub fn matches(
         .map(|listing| {
             let composite = *composites
                 .entry(listing.provider.public_key().to_bytes())
-                .or_insert_with(|| provider_composite(db, &listing.provider, now));
+                .or_insert_with(|| {
+                    provider_composite(db, &listing.provider, now, index.standing_max_age())
+                });
             card_of(listing, composite)
         })
         .collect())
 }
-
-/// How old a stored standing may be and still show on a listing card. Matches
-/// the station's default refresh interval.
-const CARD_STANDING_MAX_AGE_SECS: i64 = 3600;
 
 /// The provider's current composite from the snapshot cache, or `0.0` on a miss.
 ///
@@ -421,8 +421,8 @@ const CARD_STANDING_MAX_AGE_SECS: i64 = 3600;
 /// a page of replays on the single writer thread), and a detail view must not
 /// quietly be the one path that does. An unscored provider reads as `New`, which
 /// is what they are.
-fn provider_composite(db: &Database, provider: &Address, now: i64) -> f32 {
-    rrn_reputation::snapshot::get_cached_profile(db, provider, CARD_STANDING_MAX_AGE_SECS)
+fn provider_composite(db: &Database, provider: &Address, now: i64, max_age: i64) -> f32 {
+    rrn_reputation::snapshot::get_cached_profile(db, provider, max_age)
         .inspect_err(|e| {
             tracing::error!(
                 member = %provider,
@@ -432,9 +432,7 @@ fn provider_composite(db: &Database, provider: &Address, now: i64) -> f32 {
         })
         .ok()
         .flatten()
-        .filter(|profile| {
-            now - profile.last_updated <= rrn_marketplace::search::MAX_SNAPSHOT_AGE_SECS
-        })
+        .filter(|profile| now - profile.last_updated <= max_age)
         .map(|profile| profile.composite())
         .unwrap_or(0.0)
 }

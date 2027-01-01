@@ -1220,12 +1220,13 @@ rrn_reason::reasons! {
     InquiryError = "marketplace.inquiry";
     coded {
         MessageTooLong { bytes, max } => "message_too_long",
+        AlreadyOpened => "already_opened",
         AlreadyClosed => "already_closed",
         AgreedNotBuyersOffer => "agreed_not_buyers_offer",
     }
     wraps { Requirement }
     unassigned {
-        SignerNotBuyer, SignerDisagreesWithContent, ListingMismatch, EmptyMessage, AlreadyOpened,
+        SignerNotBuyer, SignerDisagreesWithContent, ListingMismatch, EmptyMessage,
         UnknownInquiry, SenderNotParty, CloseNotPermitted, AgreedPriceNotAllowed,
         NegativeAmountNotAllowed, BuyerIsProvider,
     }

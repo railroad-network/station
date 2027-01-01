@@ -63,7 +63,8 @@ use crate::{Error, Result};
 /// A day: the station refreshes snapshots hourly, so this tolerates a
 /// long outage of that sweep without ever falling back to a live replay. Ranking
 /// is a presentation decision, and a slightly stale score is a far smaller
-/// problem than a search that replays the log.
+/// problem than a search that replays the log. Where two refresh intervals are
+/// longer than this, ranking allows those ([`SearchIndex::standing_max_age`]).
 pub const MAX_SNAPSHOT_AGE_SECS: i64 = 86_400;
 
 /// Tantivy's writer heap. The minimum it accepts is 15 MB; Phase 1 corpora are
@@ -149,6 +150,7 @@ pub struct SearchIndex {
     title: Field,
     description: Field,
     category: Field,
+    refresh_interval_secs: u64,
 }
 
 impl SearchIndex {
@@ -190,7 +192,25 @@ impl SearchIndex {
             description: field("description"),
             category: field("category"),
             index,
+            refresh_interval_secs: 0,
         }
+    }
+
+    /// Sets how often the station refreshes its reputation snapshots, which
+    /// bounds how old a standing may be when it is read from them.
+    pub fn with_refresh_interval(mut self, secs: u64) -> Self {
+        self.refresh_interval_secs = secs;
+        self
+    }
+
+    /// How old a stored standing may be and still be read, on a listing card
+    /// or against a listing's requirements: two refresh intervals, so that one
+    /// late or slow refresh does not read every member as unscored, and never
+    /// under an hour.
+    pub fn standing_max_age(&self) -> i64 {
+        i64::try_from(self.refresh_interval_secs.saturating_mul(2))
+            .unwrap_or(i64::MAX)
+            .max(3600)
     }
 
     /// Rebuilds both halves of the index from a full replay of the log.
@@ -362,7 +382,8 @@ impl SearchIndex {
             let composite = match reputations.get(&provider) {
                 Some(&cached) => cached,
                 None => {
-                    let value = reputation_now(db, &provider);
+                    let max_age = self.standing_max_age().max(MAX_SNAPSHOT_AGE_SECS);
+                    let value = reputation_now(db, &provider, max_age);
                     reputations.insert(provider, value);
                     value
                 }
@@ -511,8 +532,8 @@ fn id_from_text(text: &str) -> Option<ListingId> {
 /// A miss reads `0.0`. Recomputing here would replay the log inside a search,
 /// which is exactly what the snapshot cache exists to prevent; an unscored
 /// provider is ranked as unscored, and the hourly sweep fixes it.
-fn reputation_now(db: &Database, provider: &Address) -> f32 {
-    match get_cached_profile(db, provider, MAX_SNAPSHOT_AGE_SECS) {
+fn reputation_now(db: &Database, provider: &Address, max_age: i64) -> f32 {
+    match get_cached_profile(db, provider, max_age) {
         Ok(Some(profile)) => profile.composite(),
         Ok(None) => 0.0,
         Err(e) => {
