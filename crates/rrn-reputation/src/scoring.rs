@@ -800,6 +800,60 @@ mod tests {
         assert!(approx(alice_p.attestation_accuracy, 0.0));
     }
 
+    const DAY: i64 = 86_400;
+
+    /// A confirmer's attestation accuracy after ten weekly confirmations that
+    /// stood and a ruling against them for each `(buyer, ruled_at)`, both
+    /// relative to the instant it is scored at.
+    fn confirmer_after_rulings(rulings: &[(usize, i64)]) -> f32 {
+        let db = fresh_db();
+        let (bob, station) = (Keypair::generate(), Keypair::generate());
+        let buyers = [Keypair::generate(), Keypair::generate()];
+        let at = 10 * MONTH;
+        for w in 0..10 {
+            let settled_at = at - (9 - w as i64) * WEEK;
+            append_settled(&db, &buyers[0], &bob, &station, w, settled_at);
+        }
+        for (nonce, &(buyer, ago)) in (10..).zip(rulings) {
+            let ruled_at = at - ago;
+            append_disputed_upheld(
+                &db,
+                &buyers[buyer],
+                &bob,
+                &station,
+                nonce,
+                ruled_at,
+                ruled_at,
+            );
+        }
+        ReputationScorer::new(&db, &station.public_key())
+            .score_raw_at(&addr(&bob), at)
+            .unwrap()
+            .attestation_accuracy
+    }
+
+    #[test]
+    fn six_upheld_disputes_from_one_buyer_in_a_week_cost_one_penalty() {
+        let six: Vec<_> = (0..6).map(|i| (0, i * DAY)).collect();
+        assert_eq!(confirmer_after_rulings(&six), 4.5);
+    }
+
+    #[test]
+    fn upheld_disputes_from_two_buyers_cost_two_penalties() {
+        assert_eq!(confirmer_after_rulings(&[(0, 0), (1, 0)]), 4.0);
+    }
+
+    #[test]
+    fn one_buyers_next_penalty_counts_a_week_after_the_last_that_did() {
+        assert_eq!(confirmer_after_rulings(&[(0, WEEK), (0, 1)]), 4.5);
+        assert_eq!(confirmer_after_rulings(&[(0, WEEK), (0, 0)]), 4.0);
+        // The one in between cost nothing, so it does not hold the third off.
+        assert_eq!(
+            confirmer_after_rulings(&[(0, 12 * DAY), (0, 6 * DAY), (0, 0)]),
+            4.0
+        );
+    }
+
     #[test]
     fn the_attestation_dent_applies_only_from_the_ruling_onward() {
         let db = fresh_db();
