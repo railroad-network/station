@@ -2172,14 +2172,8 @@ impl Wallet {
         // wallet unlocks before the fetch; the confirmation is still signed only
         // after the checks below.
         let mut online_key = None;
-        let mut from_note = false;
-        let proposal = match from {
-            Some(path) => {
-                let (proposal, note) =
-                    self.read_carried_proposal(path, expected.as_ref(), &own, now)?;
-                from_note = note;
-                proposal
-            }
+        let (proposal, from_note) = match from {
+            Some(path) => self.read_carried_proposal(path, expected.as_ref(), &own, now)?,
             None => {
                 let id = expected.ok_or_else(|| {
                     anyhow!("give a transaction id, or --from a carried voucher or payment note")
@@ -2203,7 +2197,7 @@ impl Wallet {
                     )
                     .await?;
                 online_key = Some(keypair);
-                open_served_proposal(&served, &id)?
+                (open_served_proposal(&served, &id)?, false)
             }
         };
         let p = &proposal.payload;
@@ -2220,14 +2214,14 @@ impl Wallet {
             bail!("this proposal has expired");
         }
         let summary = confirm_summary(p);
-        if p.amount_centi < 0 && !accept_debit {
+        let debits_confirmer = p.amount_centi < 0;
+        if debits_confirmer && !accept_debit {
             bail!(
                 "{summary}\nThis is a payment request — confirming it debits YOU. \
                  Re-run with --accept-debit to sign it."
             );
         }
-        // A request pays out, so there is nothing for the confirmer to be unpaid.
-        let unbacked_note = from_note && p.amount_centi >= 0;
+        let unbacked_note = from_note && !debits_confirmer;
         if unbacked_note && !unbacked {
             bail!(
                 "{summary}\n{UNBACKED_NOTE}\nThis is a payment note. Re-run with --unbacked to \
@@ -2382,7 +2376,7 @@ impl Wallet {
                 )),
                 _ => None,
             };
-            // A scanner app often records one code twice.
+            // A code scanned twice is one payment.
             found.extend(carried.filter(|c| !found.contains(c)));
         }
         if found.is_empty() && whole_bundle {
@@ -4082,7 +4076,6 @@ fn write_lines(path: &Path, lines: &[String]) -> Result<()> {
         .with_context(|| format!("write {}", path.display()))
 }
 
-/// Whether `p` spends a certificate: a positive amount naming one.
 fn is_cert_backed_spend(p: &TransactionProposal) -> bool {
     p.cert_id.is_some() && p.amount_centi > 0
 }

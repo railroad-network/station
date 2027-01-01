@@ -100,9 +100,8 @@ pub const MAX_CHUNKS: usize = 64;
 pub const CHUNK_PAYLOAD_BYTES: usize = 720;
 
 /// Largest raw payload a single-QR form (`rrncert:` / `rrnspend:` / `rrnnote:`)
-/// may carry, so
-/// its emitted string stays within [`MAX_QR_TEXT_CHARS`]: 740 bytes → 987
-/// base64url characters, plus the ≤ 9-character prefix → ≤ 996 characters.
+/// may carry, so its emitted string stays within [`MAX_QR_TEXT_CHARS`]: 740
+/// bytes → 987 base64url characters, plus the ≤ 9-character prefix → ≤ 996 characters.
 pub const SINGLE_QR_MAX_BYTES: usize = 740;
 
 /// The base64url (no-pad) character length of `n` raw bytes: `ceil(n·4/3)`. Used
@@ -120,8 +119,8 @@ const fn b64u_len(n: usize) -> usize {
 pub const MAX_CHUNK_DATA_CHARS: usize = b64u_len(CHUNK_PAYLOAD_BYTES);
 
 /// Largest single-QR body (`rrncert:` / `rrnspend:` / `rrnnote:`) in base64url
-/// characters — the encoding of [`SINGLE_QR_MAX_BYTES`]. A longer string is refused before it is
-/// decoded.
+/// characters — the encoding of [`SINGLE_QR_MAX_BYTES`]. A longer string is
+/// refused before it is decoded.
 pub const MAX_SINGLE_QR_DATA_CHARS: usize = b64u_len(SINGLE_QR_MAX_BYTES);
 
 /// The normative per-QR text budget in characters. A version-40 QR at EC level M

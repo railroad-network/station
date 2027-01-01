@@ -4914,8 +4914,8 @@ async fn confirming_again_puts_abandoned_rows_back() {
     o.h.shutdown().await;
 }
 
-/// A bundle is carried unchecked, so its spend may name no real certificate.
-/// That refusal is final and says nothing of the three that end a payment.
+/// A station can refuse a certificate the voucher check passes, one it never
+/// logged. That refusal is final and says nothing of the three that end a payment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_final_refusal_keeps_the_confirmation_pending() {
     let o = Offline::new().await;
