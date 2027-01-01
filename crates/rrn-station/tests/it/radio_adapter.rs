@@ -156,10 +156,10 @@ async fn open_radio_station(dir: &Path, lora: &str) -> anyhow::Result<Station> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_generated_radio_carries_the_airtime_limit_of_the_configured_region() {
-    for (lora, long) in [
-        ("", "1"),
-        ("duty_cycle_percent = 10.0", "10"),
-        ("duty_cycle_percent = 0.1", "0.1"),
+    for (lora, long, announce_cap) in [
+        ("", "1", "0.5"),
+        ("duty_cycle_percent = 10.0", "10", "2"),
+        ("duty_cycle_percent = 0.1", "0.1", "0.05"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let station = open_radio_station(dir.path(), lora).await.unwrap();
@@ -186,6 +186,11 @@ async fn the_generated_radio_carries_the_airtime_limit_of_the_configured_region(
         assert_eq!(
             line("airtime_limit_short"),
             Some("33"),
+            "{lora:?}: {config}"
+        );
+        assert_eq!(
+            line("announce_cap"),
+            Some(announce_cap),
             "{lora:?}: {config}"
         );
     }

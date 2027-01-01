@@ -806,6 +806,7 @@ pub(crate) mod tests {
         let cfg = render_reticulum_config(None, &[], &lora);
         assert!(cfg.contains("#    airtime_limit_long = 10\n"), "{cfg}");
         assert!(cfg.contains("#    airtime_limit_short = 33\n"), "{cfg}");
+        assert!(cfg.contains("#    announce_cap = 2\n"), "{cfg}");
     }
 
     #[test]
