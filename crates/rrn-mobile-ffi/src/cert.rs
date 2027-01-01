@@ -208,7 +208,8 @@ pub enum OfflineSpendVerdict {
     WrongReceiver,
     /// The spend amount is not a positive debit of the sender.
     NotADebit,
-    /// The certificate had expired by the receiver's clock (`now`).
+    /// The certificate had expired by the receiver's clock (`now`), past the
+    /// station's clock-skew tolerance.
     CertExpired,
     /// The proposal's `proposed_at` is past the receiver's clock plus the
     /// station's clock-skew tolerance. The station admits it later, by a clock
@@ -219,8 +220,8 @@ pub enum OfflineSpendVerdict {
     /// signs a cert-backed spend to expire no earlier than its certificate
     /// (ADR-0021 §4).
     ProposalExpiresBeforeCertificate,
-    /// The proposal itself has expired by the receiver's clock (`now >
-    /// proposal.expires_at`). The station judges a cert-backed spend by its
+    /// The proposal itself has expired by the receiver's clock, past the
+    /// station's clock-skew tolerance. The station judges a cert-backed spend by its
     /// certificate's window (ADR-0040 §6), but a proposal that expires no
     /// earlier than its certificate is past the certificate's expiry too.
     ProposalExpired,
@@ -261,7 +262,8 @@ pub enum OfflineSpendVerdict {
 /// reason the station judges before the certificate carve-out (window, memo,
 /// tier); that the proposal is not dated past `now` plus the station's skew
 /// tolerance; that the proposal does not expire before the certificate; that the
-/// proposal and the certificate are both unexpired at `now`; that
+/// proposal and the certificate are both unexpired at `now`, allowing the
+/// station's clock-skew tolerance; that
 /// every history entry verifies, is the member's, and references this
 /// certificate; that the amount fits the allowance left (`cap − Σ history`); and
 /// that the history leaves room for one more spend under the station's
@@ -727,7 +729,7 @@ mod tests {
             vec![],
             s.receiver.to_string(),
             s.station_pk(),
-            5_001,
+            5_301,
         );
         assert!(matches!(verdict, OfflineSpendVerdict::CertExpired));
     }
@@ -735,8 +737,8 @@ mod tests {
     #[test]
     fn a_proposal_past_its_own_expiry_is_refused() {
         let s = scene();
-        // The default `spend` helper sets expires_at = 9000; at now = 9001 the
-        // proposal itself has elapsed even though the certificate is still valid,
+        // The default `spend` helper sets expires_at = 9000; at now = 9301, past
+        // the clock-skew tolerance, the proposal itself has elapsed even though the certificate is still valid,
         // so the station would refuse it — reported distinctly from CertExpired.
         let proposal = spend(&s.member, &s.receiver, &s.cert.cert_id, 200, 0);
         let verdict = offline_spend_verify(
@@ -745,7 +747,7 @@ mod tests {
             vec![],
             s.receiver.to_string(),
             s.station_pk(),
-            9_001,
+            9_301,
         );
         assert!(matches!(verdict, OfflineSpendVerdict::ProposalExpired));
     }

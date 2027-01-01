@@ -14,10 +14,11 @@
 //!
 //! # The clock is testimony (ADR-0022)
 //!
-//! Offline, the receiver's own clock is the best `now` available. A receiver
-//! whose clock is behind may accept a certificate that has just expired (the
-//! station applies a delivery grace beyond `expires_at`), and one whose clock is
-//! ahead may decline one still valid at the station. The certificate's expiry
+//! Offline, the receiver's own clock is the best `now` available, so an expiry
+//! is given the station's skew tolerance. A receiver whose clock is behind may
+//! accept a certificate that has just expired (the station applies a delivery
+//! grace beyond `expires_at`), and one whose clock is further ahead than that
+//! tolerance may decline one still valid at the station. The certificate's expiry
 //! and cap bound the exposure either way (ADR-0021 §3, §6).
 //!
 //! # Hidden history is bounded, not prevented (ADR-0021 §3)
@@ -64,7 +65,8 @@ pub enum OfflineSpendVerdict {
     WrongReceiver,
     /// The spend amount is not a positive debit of the sender.
     NotADebit,
-    /// The certificate had expired by the receiver's clock.
+    /// The certificate had expired by the receiver's clock, past the engine's
+    /// skew tolerance.
     CertExpired,
     /// The proposal is dated past the receiver's clock plus the engine's skew
     /// tolerance. The station's clock at admission can only be later than the
@@ -73,7 +75,8 @@ pub enum OfflineSpendVerdict {
     /// The proposal expires before its certificate does, which no honest wallet
     /// signs (ADR-0021 §4).
     ProposalExpiresBeforeCertificate,
-    /// The proposal itself had expired by the receiver's clock. The station
+    /// The proposal itself had expired by the receiver's clock, past the skew
+    /// tolerance. The station
     /// judges a cert-backed spend by its certificate's window (ADR-0040 §6),
     /// but a proposal that expires no earlier than its certificate (checked
     /// above) is past the certificate's expiry too.
@@ -139,7 +142,7 @@ pub fn certificate_signed_by(cert: &SignedHeadroomCertificate, station: &PublicK
 /// the station judges before the certificate carve-out (window, memo, tier); the
 /// proposal is not dated past `now` plus the engine's skew tolerance; the
 /// proposal does not expire before the certificate; the proposal and then the
-/// certificate are unexpired at `now`; every history entry
+/// certificate are unexpired at `now`, with the same skew tolerance; every history entry
 /// decoded (`Some`), is signed by the member, references this certificate and is
 /// a positive debit; the amount fits the allowance left (`cap − Σ` distinct
 /// history); and the distinct history holds fewer than
@@ -196,10 +199,16 @@ pub fn verify_offline_spend(
     if p.expires_at < c.expires_at {
         return ProposalExpiresBeforeCertificate;
     }
-    if now > p.expires_at {
+    if now
+        > p.expires_at
+            .saturating_add(crate::engine::CLOCK_SKEW_TOLERANCE_SECS)
+    {
         return ProposalExpired;
     }
-    if now > c.expires_at {
+    if now
+        > c.expires_at
+            .saturating_add(crate::engine::CLOCK_SKEW_TOLERANCE_SECS)
+    {
         return CertExpired;
     }
 

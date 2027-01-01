@@ -38,6 +38,7 @@ use rrn_crypto::keypair::{PublicKey, Signature};
 use rrn_crypto::serialize::{checked_from_data, from_canonical_bytes};
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
+use rrn_ledger::engine::CLOCK_SKEW_TOLERANCE_SECS;
 use rrn_ledger::escrow::{self, HeadroomCertificate};
 use rrn_ledger::offline_spend::{verify_offline_spend, OfflineSpendVerdict};
 use rrn_ledger::transaction::{SignedProposal, TransactionProposal};
@@ -696,11 +697,14 @@ fn inspect_spend_voucher(bytes: &[u8], pins: &ShowPins, now: i64) -> Inspection 
         Some(c) => {
             let signature_valid = c.verify().is_ok();
             let signer = Address::from_public_key(c.signer);
-            // As for a standalone certificate: signed by the pin and unexpired.
+            // Signed by the pin and unexpired, as the verdict below judges it.
             cert_ok = Some(
                 signature_valid
                     && pins.station.as_ref() == Some(&signer)
-                    && now <= c.payload.expires_at,
+                    && now
+                        <= c.payload
+                            .expires_at
+                            .saturating_add(CLOCK_SKEW_TOLERANCE_SECS),
             );
             sender_binds = proposal
                 .as_ref()
