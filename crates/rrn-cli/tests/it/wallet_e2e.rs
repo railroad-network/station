@@ -1218,7 +1218,10 @@ async fn a_second_confirmation_refused_as_closed_is_not_paid_by_hand() {
     wjson(&home, &["submit"]).await;
 
     let stderr = wfail(&home, Some(PASS), &["pay", &seller, "5.00"]).await;
-    assert!(stderr.contains("not signed"), "got: {stderr}");
+    assert!(
+        stderr.contains("may already have been paid"),
+        "got: {stderr}"
+    );
     let said = wsaid(&home, &["sync"]).await;
     assert!(said.contains("Do not pay it again"), "got: {said}");
     h.shutdown().await;

@@ -68,7 +68,7 @@ use rrn_protocol::outbox::OutboxEntry;
 use rrn_protocol::paper::{
     self, classify, PaperKind, PaperPayloadKind, PaperReassembler, SpendVoucher,
 };
-use rrn_protocol::receipt::{self, Disposition};
+use rrn_protocol::receipt::{self, Disposition, RefusalReason};
 use rrn_station::channel_client::{ChannelClient, ChannelClientError};
 use rrn_station::dispute_view::{EquivocationCaseView, EquivocationResolutionView};
 use rrn_station::history::fmt_commons;
@@ -3809,6 +3809,7 @@ fn lifts_when(blocker: &Refused) -> String {
 /// Why nothing is signed to a receiver with a refused payment still live.
 fn blocked_message(blocker: &Refused, remedy: &str, now: i64) -> String {
     let until = match blocker.admissible_until() {
+        _ if closed(blocker) => "may already have been paid".to_string(),
         Some(until) if now > until => format!(
             "expired {} but may have been admitted before that",
             refused::utc(until)
@@ -3834,6 +3835,12 @@ fn which(r: &Refused) -> String {
     }
 }
 
+/// Refused because the request was no longer open, which leaves only whether
+/// another confirmation paid it.
+fn closed(r: &Refused) -> bool {
+    r.reason == RefusalReason::TransactionClosed.as_slug()
+}
+
 /// How a refused payment the station turned out to hold stands.
 fn held_words(r: &Refused) -> Option<String> {
     Some(match r.held? {
@@ -3856,6 +3863,7 @@ fn held_words(r: &Refused) -> Option<String> {
 fn refused_line(r: &Refused, now: i64) -> String {
     let standing = match (held_words(r), r.admissible_until()) {
         (Some(words), _) => words,
+        (None, _) if closed(r) => "may already have been paid; run `rrn wallet sync`".to_string(),
         (None, Some(until)) if now > until => format!(
             "could be admitted until {}; run `rrn wallet sync`",
             refused::utc(until)

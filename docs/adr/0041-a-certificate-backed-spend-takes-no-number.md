@@ -236,6 +236,8 @@ Consequences:
   certificate's validity plus the delivery grace (21 days by default).
 - A wallet whose chain really did fork at that spend's position is answered
   `outbox-fork` every time, so the block on that receiver stays.
+- A wallet that never pairs cannot `sync`, so a record that only `sync` settles
+  stays, and its block with it, until the member pairs.
 
 What the wallet still cannot see, replacing the three *Residual* entries of the
 Consequences above about a second payment:
