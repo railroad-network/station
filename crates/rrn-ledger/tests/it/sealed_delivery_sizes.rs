@@ -1,5 +1,7 @@
 //! How large one real payment is once sealed (ADR-0047). A paper code carries
 //! 720 bytes, so the memo decides whether a sealed payment is one code or two.
+//! The limits here are a member's first payments: the numbers in the proposal
+//! and the entry grow, and take a few bytes of memo with them.
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::Keypair;

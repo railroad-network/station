@@ -49,11 +49,12 @@ beside a sealed one.
    sealed already; the station's operator socket, which is local; and
    federation's direct TCP method (ADR-0029 §6, item 1), whose bytes can be read
    on the wire as that section says.
-6. **A sealed answer holds one member's records only.** Where a bundle of
-   several authors reaches the station over one of the unchanged paths, what is
-   sealed to a member is a receipt of that member's records, signed by the
-   station. A receipt that holds another member's outcomes is never sealed to
-   them.
+6. **A sealed answer holds the outcomes of one author's entries only**,
+   including a record of another member that the author carried (ADR-0042).
+   Where a bundle of several authors reaches the station over one of the
+   unchanged paths, what is sealed to an author is a receipt, signed by the
+   station, of their entries. A receipt with outcomes of another author's entries
+   is never sealed to them.
 7. **What a payer hands a receiver stays readable:** a voucher (ADR-0021) and a
    payment note. Certificate cards and recovery pieces are unchanged.
 
@@ -83,13 +84,13 @@ These hold once the carriers seal.
 - One outcome still fits one radio frame. Three long refusal reasons take a
   longer answer.
 - A sealed delivery is 74 bytes more than its bundle, rounded up to 240, so it
-  takes a second paper code sooner: an ordinary payment with a memo over 50
-  bytes, or a certificate payment with one over 9.
-- ADR-0020 §3's "entries from one or more devices" holds only on the station's
-  own socket and channel. ADR-0029 §6's Reticulum and conductor carriers (items
-  2 to 4) carry sealed forms, and §7's conductor can delay what it carries and no
-  longer read a bundle or a receipt; profiles stay readable. ADR-0042's
-  receiver's couriers can no longer read the payment.
+  takes a second paper code sooner: an ordinary payment with a memo over about 45
+  bytes, or a certificate payment with more than a few.
+- ADR-0020 §3's "entries from one or more devices" holds only on the three
+  unchanged paths of decision 5. ADR-0029 §6's Reticulum and conductor carriers
+  (items 2 to 4) carry sealed forms, and §7's conductor can delay what it carries
+  and no longer read a bundle or a receipt; profiles and the other sheets stay
+  readable. ADR-0042's receiver's couriers can no longer read the payment.
 
 ## Alternatives Considered
 

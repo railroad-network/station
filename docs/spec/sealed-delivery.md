@@ -79,7 +79,8 @@ Entry signatures are checked at ingest, as for an unsealed bundle.
 A producer for paper must keep the **sealed** delivery within the 46,080 bytes a
 multi-part payload carries, which leaves 46,006 bytes for the bundle. The
 largest delivery is also over the 4 MiB a frame reassembler allows by default, so
-a carrier that reassembles deliveries allows 4,194,480.
+a carrier that reassembles deliveries allows 4,194,480 plus its payload-kind tag
+(one byte, [`dtn-bundles.md`](dtn-bundles.md#71-payload-kind-tag) §7.1).
 
 ## 4. Answer
 
@@ -117,13 +118,14 @@ A receipt for a full bundle can be over paper's 46,080 bytes, sealed or not.
 
 | | bytes | paper codes | radio frames |
 |---|---|---|---|
-| delivery of one payment, memo up to 50 bytes (9 with a certificate) | 720 | 1 | 2 |
+| delivery of one payment, memo up to about 45 bytes (about 5 with a certificate) | 720 | 1 | 2 |
 | delivery of one payment with a longer memo | 960 or more | 2 or more | 3 or more |
 | answer with one outcome | 403 | 1 | 1 |
 | answer with two outcomes | 499 | 1 | 2 |
 
 A delivery is 74 bytes more than its bundle, rounded up to 240, so a bundle of
-up to 646 bytes stays one paper code.
+up to 646 bytes stays one paper code. The memo that leaves room for shrinks by a
+few bytes as a member's payment numbers and outbox positions grow.
 
 Three refusal reasons are long enough that a one-outcome answer takes the next
 step (499 bytes): `cert-wrong-member`, `declaration-expired` and

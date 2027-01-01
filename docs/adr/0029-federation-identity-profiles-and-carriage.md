@@ -707,5 +707,6 @@ a new `rrn-federation` heading, plus additions to `rrn-station`):
 [ADR-0047](0047-a-delivery-and-its-answer-open-only-to-their-reader.md) seals
 bundles and receipts carried by §6 items 2 to 4 (Reticulum, propagation nodes,
 paper and USB) to their reader, so §7's conductor can delay what it carries and
-no longer read it. Direct TCP (§6 item 1) is unchanged. The carriers do not seal
+no longer read a bundle or a receipt. Profiles and the other sheets stay
+readable, and direct TCP (§6 item 1) is unchanged. The carriers do not seal
 yet.
