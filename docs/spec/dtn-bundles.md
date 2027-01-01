@@ -318,9 +318,9 @@ the round-trip test surfaced): (a) the sender **dedups** in-flight data chunks a
 outstanding `RequestMissing` frames, so a receiver re-requesting faster than the
 carrier can drain cannot pile duplicate frames into the pacer (queued acks are
 deduped the same way); (b) the sender
-**pokes** the first chunk of any un-acked payload once the same wait passes after
-it last handed the carrier a chunk of it, which rescues a payload whose
-only/first chunk was lost — the receiver never saw it, so it cannot
+**pokes** the first chunk of any un-acked payload once it has waited since it
+last handed the carrier a chunk of it (as long as the first request wait below),
+which rescues a payload whose only/first chunk was lost — the receiver never saw it, so it cannot
 request it. `Ack` lets the sender free its retransmit cache promptly.
 
 Three bounds keep a forger from turning these frames into an airtime sink:
@@ -331,7 +331,7 @@ Three bounds keep a forger from turning these frames into an airtime sink:
   since a chunk queued behind a busy or slow carrier is late, not lost. It
   doubles the wait after each
   request that brought no new chunk, up to 30 minutes
-  (`MAX_REQUEST_BACKOFF_SECS`). After eight requests with no progress
+  (`MAX_REQUEST_BACKOFF_SECS`, which also caps the first wait). After eight requests with no progress
   (`MAX_REQUESTS_PER_PAYLOAD`) it stops asking but keeps tracking the partial, so
   a duplicate chunk cannot re-arm it; a new chunk resets the count. A request
   that never went on air does not count: one the control queue dropped is always

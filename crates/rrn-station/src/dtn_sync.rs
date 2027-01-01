@@ -228,8 +228,8 @@ pub struct SyncConfig {
     /// The least base wait (seconds) before the receiver asks for a payload's
     /// still-missing chunks, counted from the last new one, and before the sender
     /// pokes an un-acked payload. [`DtnSyncer::new`] raises it to the time the
-    /// pace takes to send two full frames; each unanswered retry doubles it, up
-    /// to [`MAX_REQUEST_BACKOFF_SECS`].
+    /// pace takes to send two full frames. Each unanswered retry doubles it, and
+    /// no wait goes past [`MAX_REQUEST_BACKOFF_SECS`].
     pub resend_interval_secs: i64,
     /// How long (seconds) the sender keeps a paced payload's chunks for
     /// retransmit before giving up, if never acked. Replies use

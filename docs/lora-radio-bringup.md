@@ -133,8 +133,8 @@ config directly; the station leaves an operator's edits alone.)
 > `<data_dir>/reticulum/config` (the station rewrites it on the next start) or add
 > the `[[RNode LoRa Interface]]` stanza to it by hand. A setup made with an
 > earlier version may also still limit the radio: remove any `airtime_limit_*`
-> and `announce_cap` lines from that file, and `raw_bytes_per_sec = 250` from
-> `config.toml`.
+> and `announce_cap` lines from that file, and `raw_bytes_per_sec` and
+> `duty_cycle_percent` from `config.toml`, unless you mean to keep a limit.
 
 ### Frequency and power
 
