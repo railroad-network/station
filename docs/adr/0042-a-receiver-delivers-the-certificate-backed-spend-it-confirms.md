@@ -158,3 +158,14 @@ a new entry above a restore anchor, and otherwise in the same entry once more.
 A receipt names a record and not its entry. One the wallet fetches, or a courier
 carries back, may answer an older entry or another copy's, so it stops nothing:
 a wallet used only by paper goes on sending the entry.
+
+## Clarification (2027-01-01) — no bundle at the receiver
+
+`rrn wallet confirm --from` no longer reads a bundle, which holds every pending
+payment of its author and so shows them to the receiver. A certificate-backed
+spend is confirmed from its voucher, and decisions 1 to 6 are otherwise
+unchanged; `rrn wallet voucher` writes that voucher again while the spend is
+pending. A payment without a certificate is handed over as a payment note
+(`rrnnote:`, `docs/spec/qr-payloads.md` §8), which holds the signed proposal and
+nothing else. The wallet signs one only with `--unbacked`, refuses a note whose
+proposal spends a certificate, and, as decision 2 says, carries nothing for it.

@@ -33,7 +33,7 @@ RRN_REGEN=1 cargo test -p rrn-protocol --test it cross_platform_dtn
 ## `paper/*.txt` — paper/QR text-encoding vectors
 
 Exact emitted QR strings (one per line) for the paper-fallback forms of
-`docs/spec/qr-payloads.md` §§5–7, so the mobile repo's paper parser can verify
+`docs/spec/qr-payloads.md` §§5–8, so the mobile repo's paper parser can verify
 byte-identical output. A paper payload is opaque bytes to the encoding layer, so
 these are built from fully-specified deterministic input bytes — no signing
 needed — documented in `tests/it/paper_qr.rs`:
@@ -47,6 +47,10 @@ needed — documented in `tests/it/paper_qr.rs`:
 - `voucher_multipart.txt` — a larger `SpendVoucher` (300-byte proposal, 285-byte
   cert, six 300-byte history entries) that overflows the single-QR budget and so
   rides as `rrnp:s/<id8>/<i>/<n>/<base64url>` chunks — the kind-`s` route.
+- `payment_note.txt` — a 300-byte proposal envelope (`b[i] = (i·11 + 5) mod
+  256`) as one `rrnnote:<base64url>` string.
+- `payment_note_multipart.txt` — the same pattern over 1500 bytes, as
+  `rrnp:n/<id8>/<i>/3/<base64url>` chunks — the kind-`n` route.
 
 Generated and verified by [`tests/it/paper_qr.rs`](../it/paper_qr.rs), which also
 reassembles/decodes each vector back to its input. Regenerate:

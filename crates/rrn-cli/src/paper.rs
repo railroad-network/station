@@ -45,8 +45,8 @@ use rrn_ledger::transaction::{SignedProposal, TransactionProposal};
 use rrn_protocol::bundle::Bundle;
 use rrn_protocol::outbox;
 use rrn_protocol::paper::{
-    self, classify, decode_certificate, decode_spend_voucher, encode_certificate, encode_chunks,
-    PaperKind, PaperPayloadKind, PaperReassembler, SpendVoucher,
+    self, classify, decode_certificate, decode_payment_note, decode_spend_voucher,
+    encode_certificate, encode_chunks, PaperKind, PaperPayloadKind, PaperReassembler, SpendVoucher,
 };
 use rrn_protocol::receipt::{self, Disposition};
 use rrn_station::core::{hex, unhex};
@@ -81,7 +81,8 @@ pub enum PaperCmd {
         /// against it.
         #[arg(long)]
         station: Option<String>,
-        /// Your own `rrn1…` address, as the receiver of a spend voucher.
+        /// Your own `rrn1…` address, as the receiver of a spend voucher or a
+        /// payment note.
         #[arg(long)]
         receiver: Option<String>,
     },
@@ -206,6 +207,7 @@ enum PayloadKind {
     Receipt,
     Certificate,
     SpendVoucher,
+    PaymentNote,
     Address,
     /// A recovery shard (`rrnrecovery:`) — outside the paper tools (use
     /// `rrn recover`); reported, never acted on.
@@ -220,6 +222,7 @@ impl PayloadKind {
             PayloadKind::Receipt => "receipt",
             PayloadKind::Certificate => "certificate",
             PayloadKind::SpendVoucher => "spend-voucher",
+            PayloadKind::PaymentNote => "payment-note",
             PayloadKind::Address => "address",
             PayloadKind::RecoveryShard => "recovery-shard",
             PayloadKind::Unknown => "unknown",
@@ -328,6 +331,7 @@ fn kind_of(k: PaperKind) -> PayloadKind {
         PaperKind::Bundle => PayloadKind::Bundle,
         PaperKind::Receipt => PayloadKind::Receipt,
         PaperKind::SpendVoucher => PayloadKind::SpendVoucher,
+        PaperKind::PaymentNote => PayloadKind::PaymentNote,
     }
 }
 
@@ -344,6 +348,10 @@ fn single_payload(line: &str, kind: PaperPayloadKind) -> Payload {
         PaperPayloadKind::SpendVoucher => match decode_spend_voucher(line) {
             Ok(v) => (PayloadKind::SpendVoucher, Some(v.encode())),
             Err(e) => return error_payload(id8, &format!("bad spend voucher QR: {e}")),
+        },
+        PaperPayloadKind::PaymentNote => match decode_payment_note(line) {
+            Ok(bytes) => (PayloadKind::PaymentNote, Some(bytes)),
+            Err(e) => return error_payload(id8, &format!("bad payment note QR: {e}")),
         },
         PaperPayloadKind::Address | PaperPayloadKind::AddressUri => {
             (PayloadKind::Address, Some(line.as_bytes().to_vec()))
@@ -388,7 +396,8 @@ struct Inspection {
 }
 
 /// The addresses `show` checks against: the station that must have signed a
-/// certificate or receipt, and the receiver a spend voucher must name.
+/// certificate or receipt, and the receiver a spend voucher or payment note must
+/// name.
 #[derive(Default)]
 struct ShowPins {
     station: Option<Address>,
@@ -410,6 +419,7 @@ fn inspect(p: &Payload, pins: &ShowPins, now: i64) -> Inspection {
         (PayloadKind::Receipt, Some(b)) => inspect_receipt(b, pins),
         (PayloadKind::Certificate, Some(b)) => inspect_certificate(b, pins, now),
         (PayloadKind::SpendVoucher, Some(b)) => inspect_spend_voucher(b, pins, now),
+        (PayloadKind::PaymentNote, Some(b)) => inspect_payment_note(b, pins, now),
         (PayloadKind::Address, Some(b)) => inspect_address(b),
         (PayloadKind::RecoveryShard, _) => Inspection {
             json: json!({ "kind": "recovery-shard" }),
@@ -791,6 +801,74 @@ fn inspect_spend_voucher(bytes: &[u8], pins: &ShowPins, now: i64) -> Inspection 
     }
     Inspection {
         json,
+        text: display::rows(&lines),
+        summary,
+    }
+}
+
+/// A payment note is the payer's signature and nothing else, so its verdict is
+/// never `ok`.
+fn inspect_payment_note(bytes: &[u8], pins: &ShowPins, now: i64) -> Inspection {
+    let Some(signed) = decode_proposal_envelope(bytes) else {
+        return undecodable("payment-note", "not a signed payment");
+    };
+    let p = &signed.payload;
+    let signed_by_sender = signed.verify().is_ok() && &signed.signer == p.sender.public_key();
+    let verdict = if !signed_by_sender {
+        "bad-proposal-signature"
+    } else if pins.receiver.as_ref().is_some_and(|r| r != &p.receiver) {
+        "wrong-receiver"
+    } else if p.cert_id.is_some() && p.amount_centi > 0 {
+        "needs-voucher"
+    } else if now > p.expires_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
+        "proposal-expired"
+    } else if p.amount_centi < 0 {
+        "payment-request"
+    } else {
+        "no-certificate"
+    };
+    let summary = format!(
+        "payment note · {} → {} amount {}",
+        short_addr(&p.sender),
+        short_addr(&p.receiver),
+        rrn_station::history::fmt_commons(p.amount_centi)
+    );
+    let mut lines = vec![
+        summary.clone(),
+        format!(
+            "  {}",
+            if signed_by_sender {
+                "signed by its sender"
+            } else {
+                "SIGNATURE INVALID"
+            }
+        ),
+        match verdict {
+            "no-certificate" => "  verdict: no-certificate — you are paid only if the payer \
+                                 delivers this and has the credit"
+                .to_string(),
+            "payment-request" => {
+                "  verdict: payment-request — confirming it makes YOU pay".to_string()
+            }
+            "needs-voucher" => {
+                "  verdict: needs-voucher — it spends a certificate, so ask for its voucher"
+                    .to_string()
+            }
+            refused => format!("  verdict: {refused} — DO NOT ACCEPT"),
+        },
+    ];
+    if pins.receiver.is_none() {
+        lines.push("  receiver not checked — pass --receiver rrn1… (your own address)".to_string());
+    }
+    Inspection {
+        json: json!({
+            "kind": "payment-note",
+            "proposal_verified": signed_by_sender,
+            "amount_centi": p.amount_centi,
+            "receiver_checked": pins.receiver.is_some(),
+            "verdict": verdict,
+            "verified": false,
+        }),
         text: display::rows(&lines),
         summary,
     }

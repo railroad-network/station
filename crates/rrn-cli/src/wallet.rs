@@ -32,7 +32,8 @@
 //! returns it to the refused number (ADR-0041).
 //! There is no manual position/hash override — that is the self-fork footgun.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -65,7 +66,7 @@ use rrn_ledger::transaction::{
     SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionId,
     TransactionProposal, MAX_MEMO_BYTES,
 };
-use rrn_protocol::bundle::{Bundle, EntryEnvelope, MAX_BUNDLE_ENTRIES};
+use rrn_protocol::bundle::{Bundle, EntryEnvelope, MAX_BUNDLE_BYTES, MAX_BUNDLE_ENTRIES};
 use rrn_protocol::outbox::OutboxEntry;
 use rrn_protocol::paper::{
     self, classify, PaperKind, PaperPayloadKind, PaperReassembler, SpendVoucher,
@@ -340,31 +341,60 @@ pub enum WalletCmd {
         /// the voucher over is paying: the receiver can deliver the payment, and
         /// your time to dispute it starts then, even while you are offline. The
         /// voucher is not encrypted: whoever reads it sees this payment, with its
-        /// amount and note. Needs `--cert`.
+        /// amount and memo. Needs `--cert`; for a payment without one, see
+        /// `note`.
         #[arg(long, requires = "cert")]
         voucher_out: Option<PathBuf>,
+    },
+    /// Write the payment note of a pending ordinary payment, for its receiver to
+    /// confirm without the station.
+    ///
+    /// The note holds that payment and no other. No certificate backs it: the
+    /// receiver is paid only if the payment also reaches the station (`submit`,
+    /// or `export` and a courier) and you have the credit. It stays signed
+    /// whether or not they take the note. The note is not encrypted: whoever
+    /// reads it sees this payment, with its amount and memo, and can deliver it.
+    /// Local only: no passphrase, no station.
+    Note {
+        /// The hex transaction id `pay` printed.
+        tx_id: String,
+        /// The file to write.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Write again the voucher of a pending certificate payment, as `pay
+    /// --voucher-out` does. Local only: no passphrase, no station.
+    Voucher {
+        /// The hex transaction id `pay` printed.
+        tx_id: String,
+        /// The file to write.
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Confirm a proposed payment addressed to you.
     ///
     /// The wallet signs only a proposal it has checked: fetched from the station
-    /// by id (online), or read from a carried `rrnspend:` voucher or exported
-    /// bundle (`--from`). It shows who pays whom first; a payment *request* — you
-    /// pay — needs `--accept-debit`.
+    /// by id (online), or read from a carried voucher or payment note
+    /// (`--from`). It shows who pays whom first; a payment *request* — you pay —
+    /// needs `--accept-debit`. A payment note needs `--unbacked`.
     ///
     /// For a certificate-backed payment read with `--from`, the payer's signed
     /// proposal joins your outbox ahead of your confirmation, so it reaches the
     /// station even if the payer never delivers it. Confirming again carries
     /// again what you abandoned or the station refused.
     Confirm {
-        /// The hex transaction id (required with a bundle; optional with a
-        /// voucher, where it must match the voucher's proposal).
+        /// The hex transaction id. Optional with `--from` when the file carries
+        /// one payment; if given, it must match.
         #[arg(required_unless_present = "from")]
         tx_id: Option<String>,
         /// Read the proposal from a carried voucher (`rrnspend:` / `rrnp:` lines)
-        /// or bundle (`rrnp:` lines or a raw `payload.bundle`) instead of the
-        /// station.
+        /// or payment note (`rrnnote:` / `rrnp:` lines) instead of the station.
         #[arg(long)]
         from: Option<PathBuf>,
+        /// Sign a payment read from a payment note. No certificate backs it: you
+        /// are paid only if the payer delivers it and has the credit.
+        #[arg(long, requires = "from")]
+        unbacked: bool,
         /// Sign even though the proposal debits you (a payment request).
         #[arg(long)]
         accept_debit: bool,
@@ -604,13 +634,22 @@ pub async fn cmd_wallet(
             carrier,
             voucher_out.as_deref(),
         ),
+        WalletCmd::Note { tx_id, out } => wallet.cmd_note(fmt, &tx_id, &out),
+        WalletCmd::Voucher { tx_id, out } => wallet.cmd_voucher(fmt, &tx_id, &out),
         WalletCmd::Confirm {
             tx_id,
             from,
+            unbacked,
             accept_debit,
         } => {
             wallet
-                .cmd_confirm(fmt, tx_id.as_deref(), from.as_deref(), accept_debit)
+                .cmd_confirm(
+                    fmt,
+                    tx_id.as_deref(),
+                    from.as_deref(),
+                    unbacked,
+                    accept_debit,
+                )
                 .await
         }
         WalletCmd::Vote {
@@ -2102,12 +2141,6 @@ impl Wallet {
 
         if let (Some(c), Some(path)) = (&cert_state, voucher_out) {
             self.write_spend_voucher(path, &c.payload.cert_id, &prop_env)?;
-            eprintln!(
-                "Handing over this voucher is paying: a receiver with `rrn wallet` can deliver \
-                 the payment without you (the phone app cannot). Your time to dispute it starts \
-                 when they deliver it, even while you are offline. If you lose this wallet, ask \
-                 the receiver before paying again."
-            );
         }
 
         crate::emit(
@@ -2121,12 +2154,14 @@ impl Wallet {
     /// are a proposal signed by its sender, name this wallet as receiver, and,
     /// unless they name a certificate, are unexpired — and, for a payment
     /// request (a negative amount, which debits the confirmer, ADR-0018), only
-    /// with `accept_debit`. Nothing is signed before every check passes.
+    /// with `accept_debit`. A payment read from a payment note needs `unbacked`.
+    /// Nothing is signed before every check passes.
     async fn cmd_confirm(
         &self,
         fmt: Format,
         tx_id: Option<&str>,
         from: Option<&Path>,
+        unbacked: bool,
         accept_debit: bool,
     ) -> Result<()> {
         let now = now();
@@ -2138,19 +2173,19 @@ impl Wallet {
         // wallet unlocks before the fetch; the confirmation is still signed only
         // after the checks below.
         let mut online_key = None;
-        let proposal = match from {
+        let (proposal, from_note) = match from {
             Some(path) => self.read_carried_proposal(path, expected.as_ref(), &own, now)?,
             None => {
                 let id = expected.ok_or_else(|| {
-                    anyhow!("give a transaction id, or --from a carried voucher or bundle")
+                    anyhow!("give a transaction id, or --from a carried voucher or payment note")
                 })?;
                 // No paired URL: the station's copy is out of reach, so point at
                 // the carried path rather than ask for a passphrase first.
                 let client = self.client().map_err(|_| {
                     anyhow!(
                         "the station is not reachable (no paired URL); confirm from the \
-                         payer's carried voucher or bundle with `rrn wallet confirm \
-                         <tx_id> --from <file>`"
+                         payer's carried voucher or payment note with `rrn wallet confirm \
+                         --from <file>`"
                     )
                 })?;
                 let keypair = self.unlock()?;
@@ -2163,7 +2198,7 @@ impl Wallet {
                     )
                     .await?;
                 online_key = Some(keypair);
-                open_served_proposal(&served, &id)?
+                (open_served_proposal(&served, &id)?, false)
             }
         };
         let p = &proposal.payload;
@@ -2175,15 +2210,23 @@ impl Wallet {
         // §6). That needs the station's delivery grace, which no wallet holds, so
         // the station judges it: a late confirmation is refused at no cost, a
         // wrongly refused one costs the receiver the payment.
-        let cert_backed_spend = p.cert_id.is_some() && p.amount_centi > 0;
+        let cert_backed_spend = is_cert_backed_spend(p);
         if !cert_backed_spend && now > p.expires_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
             bail!("this proposal has expired");
         }
         let summary = confirm_summary(p);
-        if p.amount_centi < 0 && !accept_debit {
+        let debits_confirmer = p.amount_centi < 0;
+        if debits_confirmer && !accept_debit {
             bail!(
                 "{summary}\nThis is a payment request — confirming it debits YOU. \
                  Re-run with --accept-debit to sign it."
+            );
+        }
+        let unbacked_note = from_note && !debits_confirmer;
+        if unbacked_note && !unbacked {
+            bail!(
+                "{summary}\n{UNBACKED_NOTE}\nThis is a payment note. Re-run with --unbacked to \
+                 sign it."
             );
         }
         self.require_signable()?;
@@ -2208,6 +2251,9 @@ impl Wallet {
             pays.push((request_key(&request_id), serde_json::to_string(&facts)?));
         }
         eprintln!("{summary}");
+        if unbacked_note {
+            eprintln!("{UNBACKED_NOTE}");
+        }
         let keypair = match online_key {
             Some(k) => k,
             None => self.unlock()?,
@@ -2292,105 +2338,105 @@ impl Wallet {
         Ok(reopened)
     }
 
-    /// Reads the proposal to confirm from a carried file: a spend voucher
-    /// (`rrnspend:` or `rrnp:` voucher chunks), which must also pass the
-    /// receiver's offline check against the pinned station and this wallet; or
-    /// a bundle (`rrnp:` bundle chunks, or a raw `payload.bundle`), whose entry
-    /// for `expected` is opened from its verbatim record bytes.
+    /// Reads the proposal to confirm from a carried file: a spend voucher, which
+    /// must also pass the receiver's offline check against the pinned station and
+    /// this wallet, or a payment note, which nothing backs. Returns whether it
+    /// came from a note. A whole bundle is not read: it holds every pending
+    /// payment of its author.
     fn read_carried_proposal(
         &self,
         path: &Path,
         expected: Option<&TransactionId>,
         own: &Address,
         now: i64,
-    ) -> Result<SignedProposal> {
-        let raw = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        let mut vouchers: Vec<Vec<u8>> = Vec::new();
-        let mut bundles: Vec<Vec<u8>> = Vec::new();
-        if Bundle::decode(&raw).is_ok() {
-            bundles.push(raw);
-        } else {
-            let text = String::from_utf8_lossy(&raw);
-            let mut reass = PaperReassembler::new();
-            for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                match classify(line) {
-                    PaperPayloadKind::Multipart => match reass.accept(line) {
-                        Ok(Some((PaperKind::Bundle, bytes))) => bundles.push(bytes),
-                        Ok(Some((PaperKind::SpendVoucher, bytes))) => vouchers.push(bytes),
-                        _ => {}
-                    },
-                    PaperPayloadKind::SpendVoucher => {
-                        let v = paper::decode_spend_voucher(line)
-                            .map_err(|e| anyhow!("bad rrnspend: line: {e}"))?;
-                        vouchers.push(v.encode());
+    ) -> Result<(SignedProposal, bool)> {
+        let raw = read_carried_file(path)?;
+        let mut whole_bundle = Bundle::decode(&raw).is_ok();
+        // One entry per signed payment, with its certificate if any code has it.
+        let mut found: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        let mut reass = PaperReassembler::new();
+        let text = String::from_utf8_lossy(&raw);
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let carried = match classify(line) {
+                PaperPayloadKind::Multipart => match reass.accept(line) {
+                    Ok(Some((PaperKind::SpendVoucher, bytes))) => Some(Carried::voucher(&bytes)?),
+                    Ok(Some((PaperKind::PaymentNote, bytes))) => Some(Carried::note(bytes)),
+                    Ok(Some((PaperKind::Bundle, _))) => {
+                        whole_bundle = true;
+                        None
                     }
-                    _ => {}
+                    _ => None,
+                },
+                PaperPayloadKind::SpendVoucher => {
+                    let v = paper::decode_spend_voucher(line)
+                        .map_err(|e| anyhow!("bad rrnspend: line: {e}"))?;
+                    Some(Carried::from(v))
                 }
+                PaperPayloadKind::PaymentNote => Some(Carried::note(
+                    paper::decode_payment_note(line)
+                        .map_err(|e| anyhow!("bad rrnnote: line: {e}"))?,
+                )),
+                _ => None,
+            };
+            if let Some(carried) = carried {
+                let cert = found.entry(carried.proposal).or_default();
+                *cert = cert.take().or(carried.cert);
             }
         }
-
-        if !vouchers.is_empty() {
-            return self.open_voucher(&vouchers, expected, own, now);
+        if found.is_empty() && whole_bundle {
+            bail!(
+                "{} is a whole bundle, which holds every pending payment of its author, so it is \
+                 not read here. Ask the payer for the payment note (`rrn wallet note <tx_id> --out \
+                 <file>`), or for the voucher of a certificate payment (`rrn wallet voucher`)",
+                path.display()
+            );
         }
-        let id = expected.ok_or_else(|| {
-            anyhow!("give the transaction id to confirm from a bundle: rrn wallet confirm <tx_id> --from …")
-        })?;
-        for bytes in &bundles {
-            let bundle = Bundle::decode(bytes).map_err(|e| anyhow!("bad bundle: {e}"))?;
-            for env in &bundle.entries {
-                let Ok(entry) = env.to_signed() else {
-                    continue;
-                };
-                let e = &entry.payload;
-                if e.record_hash() == id.0 {
-                    return rrn_ledger::transaction::open_signed_proposal(
-                        &e.record_signer,
-                        &e.record_sig,
-                        &e.record_bytes,
-                        id,
-                    )
-                    .map_err(|err| anyhow!("the carried proposal does not check out: {err}"));
-                }
-            }
+        if found.is_empty() {
+            bail!("no voucher or payment note found in {}", path.display());
         }
-        if bundles.is_empty() {
-            bail!("no voucher or bundle found in {}", path.display());
-        }
-        bail!("the carried bundle has no record {}", hex(&id.to_bytes()))
+        self.open_carried(found, expected, own, now)
     }
 
-    /// Picks the voucher for `expected` (or the only one), opens its proposal,
-    /// and runs the receiver's offline check (ADR-0021 §3) against the pinned
-    /// station and this wallet's address.
-    fn open_voucher(
+    /// Picks the payment `expected` (or the only one) and opens its proposal. A
+    /// voucher also has to pass the receiver's offline check (ADR-0021 §3)
+    /// against the pinned station and this wallet's address.
+    fn open_carried(
         &self,
-        vouchers: &[Vec<u8>],
+        found: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
         expected: Option<&TransactionId>,
         own: &Address,
         now: i64,
-    ) -> Result<SignedProposal> {
+    ) -> Result<(SignedProposal, bool)> {
         let mut opened = Vec::new();
-        for bytes in vouchers {
-            let v = SpendVoucher::decode(bytes).map_err(|e| anyhow!("bad voucher: {e}"))?;
-            let (signer, sig, body) = decode_envelope(&v.proposal)
-                .ok_or_else(|| anyhow!("the voucher's proposal is undecodable"))?;
+        for (proposal, cert) in found {
+            let (signer, sig, body) = decode_envelope(&proposal)
+                .ok_or_else(|| anyhow!("the carried proposal is undecodable"))?;
             let id = TransactionId(Hash::of(&body));
-            opened.push((v, signer, sig, body, id));
+            opened.push((cert, signer, sig, body, id));
         }
         let pick = match expected {
             Some(want) => opened.into_iter().find(|o| o.4 == *want).ok_or_else(|| {
                 anyhow!(
-                    "the voucher's proposal is not {} — confirm the id the voucher carries",
+                    "the file carries no payment {} — confirm the id the voucher or note carries",
                     hex(&want.to_bytes())
                 )
             })?,
             None if opened.len() == 1 => opened.remove(0),
-            None => bail!("the file carries several vouchers; give the transaction id"),
+            None => bail!("the file carries several payments; give the transaction id"),
         };
-        let (v, signer, sig, body, id) = pick;
+        let (cert, signer, sig, body, id) = pick;
         let proposal = rrn_ledger::transaction::open_signed_proposal(&signer, &sig, &body, &id)
-            .map_err(|err| anyhow!("the voucher's proposal does not check out: {err}"))?;
-        let cert = escrow::decode_certificate_envelope(&v.cert).ok_or_else(|| {
+            .map_err(|err| anyhow!("the carried proposal does not check out: {err}"))?;
+        let Some(cert) = cert else {
+            if is_cert_backed_spend(&proposal.payload) {
+                bail!(
+                    "this payment spends a certificate, which a payment note does not carry. Ask \
+                     the payer for its voucher (`rrn wallet voucher <tx_id> --out <file>`)"
+                );
+            }
+            return Ok((proposal, true));
+        };
+        let cert = escrow::decode_certificate_envelope(&cert).ok_or_else(|| {
             anyhow!("refused (malformed-certificate): the voucher's certificate is undecodable")
         })?;
         let pin = self.pin_address()?;
@@ -2412,7 +2458,7 @@ impl Wallet {
         for line in crate::paper::certificate_limit_note(cert.payload.cap_centi) {
             eprintln!("{line}");
         }
-        Ok(proposal)
+        Ok((proposal, false))
     }
 
     fn cmd_vote(&self, fmt: Format, proposal_id: &str, choice: VoteChoice) -> Result<()> {
@@ -3394,7 +3440,7 @@ impl Wallet {
                                 format!(
                                     "run `rrn wallet confirm {tx_id}`. If the station does not \
                                      have the payment, confirm with `--from` and the file you \
-                                     used. If that is refused again, ask the payer to deliver the \
+                                     used (add `--unbacked` for a payment note). If that is refused again, ask the payer to deliver the \
                                      payment first."
                                 )
                             };
@@ -3875,8 +3921,82 @@ impl Wallet {
         serde_json::to_string(&history).context("encode cert history")
     }
 
-    /// Writes `rrnspend:` voucher lines for a cert-backed spend so a receiver can
-    /// verify it offline with `rrn paper show`.
+    fn cmd_note(&self, fmt: Format, tx_id: &str, out: &Path) -> Result<()> {
+        let proposal = self.pending_payment(tx_id)?;
+        let tx_id = hex(&proposal.payload.id.to_bytes());
+        if is_cert_backed_spend(&proposal.payload) {
+            bail!(
+                "payment {tx_id} spends a certificate. Hand over its voucher: `rrn wallet voucher \
+                 {tx_id} --out <file>`"
+            );
+        }
+        let lines = paper::encode_payment_note(&signed_record_envelope(&proposal))
+            .map_err(|e| anyhow!("encode payment note: {e}"))?;
+        write_lines(out, &lines)?;
+        eprintln!(
+            "This is a payment note. No certificate backs it: the receiver is paid only if this \
+             payment reaches the station (`rrn wallet submit`, or `rrn wallet export` and a \
+             courier) and you have the credit. The payment stays signed whether or not they take \
+             the note, so before you pay them again another way, or after losing this wallet, ask \
+             them, or they can be paid twice. Whoever reads the note sees this payment, with its \
+             amount and memo, and can deliver it."
+        );
+        crate::emit(
+            fmt,
+            &json!({ "tx_id": tx_id, "written": out.display().to_string() }),
+            |_| Ok(format!("wrote the payment note to {}", out.display())),
+        )
+    }
+
+    fn cmd_voucher(&self, fmt: Format, tx_id: &str, out: &Path) -> Result<()> {
+        let proposal = self.pending_payment(tx_id)?;
+        let tx_id = hex(&proposal.payload.id.to_bytes());
+        let Some(cert_id) = proposal
+            .payload
+            .cert_id
+            .filter(|_| is_cert_backed_spend(&proposal.payload))
+        else {
+            bail!(
+                "payment {tx_id} spends no certificate, so it has no voucher. Write its payment \
+                 note: `rrn wallet note {tx_id} --out <file>`"
+            );
+        };
+        self.write_spend_voucher(out, &cert_id, &signed_record_envelope(&proposal))?;
+        crate::emit(
+            fmt,
+            &json!({ "tx_id": tx_id, "written": out.display().to_string() }),
+            |_| Ok(format!("wrote the voucher to {}", out.display())),
+        )
+    }
+
+    /// The payment `tx_id` that this member signed and has no answer on yet.
+    fn pending_payment(&self, tx_id: &str) -> Result<SignedProposal> {
+        let id = TransactionId(Hash::from_bytes(parse_hash(tx_id)?));
+        let author = self.author()?;
+        let entry = OutboxStore::new(&self.db)
+            .all_rows(&author)?
+            .iter()
+            .filter(|r| r.record_hash == id.0.to_bytes() && r.acked_outcome.is_none())
+            .filter_map(wrapped_entry)
+            .find(|e| e.record_signer.to_bytes() == author)
+            .with_context(|| {
+                format!(
+                    "this wallet has no pending payment of yours with id {}. If the station has \
+                     it, its receiver confirms it by id: `rrn wallet confirm <tx_id>`",
+                    hex(&id.0.to_bytes())
+                )
+            })?;
+        rrn_ledger::transaction::open_signed_proposal(
+            &entry.record_signer,
+            &entry.record_sig,
+            &entry.record_bytes,
+            &id,
+        )
+        .map_err(|err| anyhow!("that record is not a payment of yours: {err}"))
+    }
+
+    /// Writes the voucher of a cert-backed spend, which its receiver can verify
+    /// with `rrn paper show`, and says what handing it over does.
     fn write_spend_voucher(
         &self,
         path: &Path,
@@ -3893,8 +4013,13 @@ impl Wallet {
         };
         let lines = paper::encode_chunks(PaperKind::SpendVoucher, &voucher.encode())
             .map_err(|e| anyhow!("chunk voucher: {e}"))?;
-        std::fs::write(path, lines.join("\n") + "\n")
-            .with_context(|| format!("write {}", path.display()))?;
+        write_lines(path, &lines)?;
+        eprintln!(
+            "Handing over this voucher is paying: a receiver with `rrn wallet` can deliver the \
+             payment without you (the phone app cannot). Your time to dispute it starts when they \
+             deliver it, even while you are offline. If you lose this wallet, ask the receiver \
+             before paying again."
+        );
         Ok(())
     }
 }
@@ -3902,6 +4027,63 @@ impl Wallet {
 // ---------------------------------------------------------------------------
 // Free helpers
 // ---------------------------------------------------------------------------
+
+/// What a receiver is told about a payment note, before and as they sign it.
+const UNBACKED_NOTE: &str =
+    "No certificate. You are paid only if the payer delivers this and has the credit.";
+
+/// One payment found in a carried file: its proposal envelope and, from a
+/// voucher, the certificate envelope that backs it.
+struct Carried {
+    proposal: Vec<u8>,
+    cert: Option<Vec<u8>>,
+}
+
+impl Carried {
+    fn voucher(bytes: &[u8]) -> Result<Self> {
+        SpendVoucher::decode(bytes)
+            .map(Self::from)
+            .map_err(|e| anyhow!("bad voucher: {e}"))
+    }
+
+    fn note(proposal: Vec<u8>) -> Self {
+        Self {
+            proposal,
+            cert: None,
+        }
+    }
+}
+
+impl From<SpendVoucher> for Carried {
+    fn from(v: SpendVoucher) -> Self {
+        Self {
+            proposal: v.proposal,
+            cert: Some(v.cert),
+        }
+    }
+}
+
+/// Reads a carried file, refusing one larger than any bundle before it is held
+/// in memory.
+fn read_carried_file(path: &Path) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_BUNDLE_BYTES as u64 + 1).read_to_end(&mut raw))
+        .with_context(|| format!("read {}", path.display()))?;
+    if raw.len() > MAX_BUNDLE_BYTES {
+        bail!("{} is too large to be a carried file", path.display());
+    }
+    Ok(raw)
+}
+
+fn write_lines(path: &Path, lines: &[String]) -> Result<()> {
+    std::fs::write(path, lines.join("\n") + "\n")
+        .with_context(|| format!("write {}", path.display()))
+}
+
+fn is_cert_backed_spend(p: &TransactionProposal) -> bool {
+    p.cert_id.is_some() && p.amount_centi > 0
+}
 
 /// Fails if a file cannot be written at `path`, leaving what is there as it was.
 /// A pipe or device is not opened: closing a pipe ends its reader.

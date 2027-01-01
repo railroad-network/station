@@ -14,9 +14,10 @@ use std::path::PathBuf;
 use proptest::prelude::*;
 
 use rrn_protocol::paper::{
-    classify, decode_certificate, decode_spend_voucher, encode_certificate, encode_chunks,
-    encode_spend_voucher, PaperKind, PaperPayloadKind, PaperReassembler, SpendVoucher,
-    CHUNK_PAYLOAD_BYTES, MAX_CHUNKS,
+    classify, decode_certificate, decode_payment_note, decode_spend_voucher, encode_certificate,
+    encode_chunks, encode_payment_note, encode_spend_voucher, PaperError, PaperKind,
+    PaperPayloadKind, PaperReassembler, SpendVoucher, CHUNK_PAYLOAD_BYTES, MAX_CHUNKS,
+    MAX_SINGLE_QR_DATA_CHARS, NOTE_PREFIX,
 };
 use rrn_protocol::transport::mock::SplitMix64;
 
@@ -143,6 +144,61 @@ fn fixture_large_voucher() -> SpendVoucher {
             .map(|i| (i.wrapping_mul(9).wrapping_add(2)) as u8)
             .collect(),
     }
+}
+
+/// The deterministic proposal envelope behind `payment_note.txt`: 300 bytes of
+/// `b[i] = (i * 11 + 5) mod 256`.
+fn fixture_note_envelope() -> Vec<u8> {
+    (0..300u32)
+        .map(|i| (i.wrapping_mul(11).wrapping_add(5)) as u8)
+        .collect()
+}
+
+/// The deterministic large proposal envelope behind
+/// `payment_note_multipart.txt`: 1500 bytes of `b[i] = (i * 11 + 5) mod 256`,
+/// past the single-QR budget, so it rides as `rrnp:n/…` chunks.
+fn fixture_large_note_envelope() -> Vec<u8> {
+    (0..1_500u32)
+        .map(|i| (i.wrapping_mul(11).wrapping_add(5)) as u8)
+        .collect()
+}
+
+#[test]
+fn golden_payment_note() {
+    let envelope = fixture_note_envelope();
+    let strings = encode_payment_note(&envelope).unwrap();
+    assert_eq!(strings.len(), 1);
+    let stored = golden("payment_note.txt", &strings);
+    assert_eq!(stored, strings, "payment note string drifted");
+    assert_eq!(classify(&stored[0]), PaperPayloadKind::PaymentNote);
+    assert_eq!(decode_payment_note(&stored[0]).unwrap(), envelope);
+}
+
+#[test]
+fn golden_multipart_payment_note() {
+    let envelope = fixture_large_note_envelope();
+    let chunks = encode_payment_note(&envelope).unwrap();
+    assert!(chunks.len() > 1);
+    let stored = golden("payment_note_multipart.txt", &chunks);
+    assert_eq!(stored, chunks, "multipart payment note strings drifted");
+    let mut r = PaperReassembler::new();
+    let mut got = None;
+    for c in &stored {
+        assert_eq!(classify(c), PaperPayloadKind::Multipart);
+        if let Some(out) = r.accept(c).unwrap() {
+            got = Some(out);
+        }
+    }
+    assert_eq!(got, Some((PaperKind::PaymentNote, envelope)));
+}
+
+#[test]
+fn an_oversized_payment_note_string_is_refused_before_decoding() {
+    let s = format!("{NOTE_PREFIX}{}", "A".repeat(MAX_SINGLE_QR_DATA_CHARS + 1));
+    assert!(matches!(
+        decode_payment_note(&s),
+        Err(PaperError::Oversized { .. })
+    ));
 }
 
 #[test]

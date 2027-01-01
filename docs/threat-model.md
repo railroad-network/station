@@ -2055,8 +2055,9 @@ carrier](#dtn-transport-over-a-constrained-carrier-station-adr-00130026).
 
 *Implemented in the paper-codec layer.* The paper-fallback text layer
 ([`paper`](../crates/rrn-protocol/src/paper.rs), `docs/spec/qr-payloads.md`
-§§5–7): multi-part QR chunking for bundles and receipts (`rrnp:`), and single-QR
-forms for certificates (`rrncert:`) and offline spend vouchers (`rrnspend:`). Like
+§§5–8): multi-part QR chunking for bundles and receipts (`rrnp:`), and single-QR
+forms for certificates (`rrncert:`), offline spend vouchers (`rrnspend:`) and
+payment notes (`rrnnote:`). Like
 the framing layer, this is a **carriage encoding, not signed content** — the paper
 chunk header is human-readable plumbing and the `payload_id8` is only 8 base64url
 characters of the payload's Blake3 hash. Everything it moves is the same signed
@@ -2085,8 +2086,8 @@ malicious oversized single-QR string.
   guarantee, exactly as for the electronic path.
 - *Denial of service — decode.* A crafted string could claim an enormous payload.
   `count` is capped at `MAX_CHUNKS` (64) and `encode_chunks` refuses a payload
-  needing more (`TooManyChunks`); a single-QR `rrncert:`/`rrnspend:` body over
-  `SINGLE_QR_MAX_BYTES` (740) is refused (`Oversized`) as one that could never fit
+  needing more (`TooManyChunks`); a single-QR `rrncert:`/`rrnspend:`/`rrnnote:`
+  body over `SINGLE_QR_MAX_BYTES` (740) is refused (`Oversized`) as one that could never fit
   a QR; `SpendVoucher::decode` reads two byte strings and rides on dCBOR's
   non-canonical rejection. Per-payload reassembly memory is bounded by
   `count × CHUNK_PAYLOAD_BYTES` ≤ ~46 KiB. Out-of-alphabet input (`+`, `=`, `/`)
@@ -2110,7 +2111,21 @@ spend and its certificate, so whoever receives, finds or photographs it reads
 that payment's payer, receiver, amount and memo. It never carries the payer's
 other spends against the certificate, which would show its receiver whom else
 the payer paid (ADR-0021). The spend's nonce, as `rrn wallet` sets it, still
-shows how many spends came before it.
+shows how many spends came before it. A payment note (`rrnnote:`) is not
+encrypted either. It carries one signed payment, in place of the payer's whole
+bundle, which would show the receiver every other pending payment of the payer.
+
+*Threat: a payment note taken for money.* A note is the payer's signature and
+nothing else. The payer may never deliver it, or lack the credit when it
+arrives, and nothing is recorded against them. *Mitigation:* it is a separate
+form from a voucher; `rrn wallet confirm` signs one only with `--unbacked` and
+says "You are paid only if the payer delivers this and has the credit"; `rrn
+paper show` never reports it `ok`; the wallet carries nothing of the payer's for
+it (ADR-0042 §2). *Residual:* a receiver who hands over goods against a note is
+trusting the payer. *Residual:* a note is a member-signed proposal, so whoever
+holds it can deliver it. The payment also stays signed when the receiver declines
+the note: a payer who then pays another way, or pays again after losing the
+wallet, can pay twice if the receiver confirms both.
 
 #### CLI member wallet (`rrn wallet`, ADR-0028)
 
@@ -2315,11 +2330,13 @@ cursors); the wallet's trust anchor (the pinned station address).
 - *Tampering / spoofing — confirming a proposal the member was not shown.*
   `rrn wallet confirm` signs only a proposal it has verified: fetched by id over
   the channel's `signed_record` read, or read from a carried voucher (which must
-  also pass the receiver's offline check against the pin) or bundle. It checks
+  also pass the receiver's offline check against the pin) or payment note (which
+  needs `--unbacked` and may not spend a certificate). It checks
   id → decode → signature → sender → receiver → expiry (with the station's
   clock-skew tolerance) before it unlocks to sign, prints who pays whom, and refuses a payment request — which debits the
   confirmer, ADR-0018 — without `--accept-debit` (test:
-  `confirm_shows_payment_request_and_requires_accept_debit`). Online, the wallet
+  `confirm_shows_payment_request_and_requires_accept_debit`). A carried file over
+  the bundle size cap is refused before it is held in memory. Online, the wallet
   unlocks before the fetch, because the channel request is itself signed by the
   member key; nothing is signed over the id until the checks pass.
 - *The new station surface.* The wallet adds one member-signed channel write,
@@ -4437,7 +4454,7 @@ pipeline enforces.
   decodes as the expected kind, and is signed by its own author before showing
   or signing anything (`rrn_ledger::transaction::open_signed_proposal`; the FFI's
   `signed_record_open` for the phone). `rrn wallet confirm` signs only a
-  proposal it opened this way (or from a carried voucher or bundle), names who
+  proposal it opened this way (or from a carried voucher or payment note), names who
   pays whom, refuses one not addressed to the member, and requires
   `--accept-debit` for a payment request. The read serves three kinds
   (`rrn.tx.proposal`, `rrn.gov.proposal`, `rrn.credit.equivocation`), answers an
@@ -4853,6 +4870,9 @@ core against malformed scanned input; the invariant that the CLI remains a
   spend voucher's verdict is the shared receiver check
   (`rrn_ledger::offline_spend::verify_offline_spend`, the one the FFI's
   `offline_spend_verify` calls), run only with both `--station` and `--receiver`.
+  A payment note is checked for its sender's signature, its expiry and, with
+  `--receiver`, its receiver. It is never reported `verified`, and one that
+  would debit its receiver or that spends a certificate says so.
   *Residual:* `show` checks a station-signed artifact against the station key
   only when given `--station`; without it the output says the signer was not
   checked and reports `verified: false`. Bundle entries are checked against their
@@ -4888,8 +4908,8 @@ core against malformed scanned input; the invariant that the CLI remains a
   `paper_module_stays_keyless`, pins this). Offline *signing* on a phone stays in
   `rrn-mobile-ffi` (ADR-0006).
 - *Disclosure — a lost or photographed sheet.* A sheet is not
-  encrypted. A bundle or a spend voucher shows who paid whom, how much, and the
-  memo; a receipt shows record hashes, outcomes, and refusal reasons; a
+  encrypted. A bundle, a spend voucher or a payment note shows who paid whom,
+  how much, and the memo; a receipt shows record hashes, outcomes, and refusal reasons; a
   certificate card shows the member's address and cap; a credential card shows
   an address, and a name if one was given. A lost sheet costs no funds. The runbook advises a sealed envelope
   and a courier the member is content to show it to.
