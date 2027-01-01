@@ -3948,7 +3948,9 @@ carried through the DTN/cert signers.
 - **Earlier spends are bounded, not seen (ADR-0021 §3, §6).** *Threat:* a
   spender has used the certificate already, and `offline_spend_verify` returns
   `Ok` for a spend that the station will refuse. *Mitigation:* this is accepted by
-  design — the cap bounds each receiver's loss, and an overspend is provable
+  design — a receiver who accepts no more than the cap from one certificate in
+  all can lose no more than that to it (the check judges each spend alone and does
+  not add up what this receiver already holds), and an overspend is provable
   equivocation the station refuses and records; the FFI's `Ok` carries the cap,
   never a remainder, and is documented as no promise of admission. *Residual
   risk:* the once-per-member deliberate burn ADR-0021 §6 prices out. A spend past

@@ -179,9 +179,10 @@ pub enum OfflineSpendVerdict {
     /// The spend verifies. `amount_centi` is what this spend debits (what the
     /// receiver is being asked to accept); `cap_centi` is the certificate's
     /// limit for all spends against it, not what is left. A receiver UI says
-    /// that the spender may have used the certificate already, that the receiver
-    /// can lose at most the cap, that overspending it is recorded, and that the
-    /// station refuses spends past the 15th on one certificate with no record.
+    /// that the spender may have used the certificate already; that a receiver
+    /// who accepts no more than the cap from it in all can lose no more than
+    /// that to it; that overspending it is recorded; and that the station
+    /// refuses spends past the 15th on one certificate with no record.
     Ok {
         /// The amount this spend debits, in centicommons — what to display as the
         /// value being accepted (read off the verified proposal, so the app need

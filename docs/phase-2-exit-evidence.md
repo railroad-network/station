@@ -202,8 +202,8 @@ should weigh before calling the phase done:
 2. **Cleartext carriage.** Bundles, receipts, and sheets are readable by whoever
    carries them; SMS exposes metadata to the phone network; radio exposes
    location. Content is community-public; the residual is metadata.
-3. **Hidden certificate history** — an offline receiver sees only the history
-   the payer presents; the cap bounds the loss (ADR-0021).
+3. **Unseen certificate spends** — an offline receiver sees one spend and its
+   certificate, not the payer's earlier ones; the cap bounds the loss (ADR-0021).
 4. **The station is the liveness single point of failure** (ADR-0020);
    recovery is restore + outbox replay, or the holder ceremony.
 5. **Running-node seizure is not defended** (ADR-0024).

@@ -316,7 +316,7 @@ fn voucher_verdicts_come_from_the_shared_verifier() {
     for needed in [
         "limit is 10.00",
         "may have spent from it already",
-        "at most 10.00",
+        "no more than 10.00",
         "past the 15th",
     ] {
         assert!(insp.text.contains(needed), "{}", insp.text);

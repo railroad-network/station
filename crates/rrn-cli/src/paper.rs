@@ -660,9 +660,9 @@ pub(crate) fn certificate_limit_note(cap_centi: i64) -> [String; 2] {
              station can still refuse this payment."
         ),
         format!(
-            "Each seller can lose at most {cap} this way. Going over the limit is recorded \
-             against the payer. Payments past the {}th on one certificate are refused, and \
-             nothing is recorded.",
+            "Accept no more than {cap} from this certificate in all, and you can lose no more \
+             than that to it. Going over the limit is recorded against the payer. Payments past \
+             the {}th on one certificate are refused, and nothing is recorded.",
             rrn_ledger::escrow::MAX_CERT_BACKED_SPENDS
         ),
     ]

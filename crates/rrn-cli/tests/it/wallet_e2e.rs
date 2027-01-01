@@ -1889,7 +1889,7 @@ async fn a_voucher_carries_only_its_own_payment() {
     for needed in [
         "limit is 5.00",
         "may have spent from it already",
-        "at most 5.00",
+        "no more than 5.00",
         "is recorded",
         "past the 15th",
         "nothing is recorded",

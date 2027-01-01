@@ -1284,13 +1284,15 @@ says `verified: false`.
 
 The voucher holds this payment only, so a receiver does not see what the payer
 paid anyone else, or what is left of the certificate. **Tell members: the payer
-may have spent from the certificate already.** Each seller can lose at most the
-certificate's limit this way. A payment that goes over the limit is refused and
+may have spent from the certificate already, and never accept more than its limit
+from one certificate in all.** A seller who keeps to that can lose no more than
+the limit to it. A payment that goes over the limit is refused and
 recorded as **provable equivocation** when it reaches the station: the member's
 standing drops to nothing, they can issue no new certificates, and a jury case
 opens (ADR-0025). The station also refuses every payment past the 15th on one
 certificate, and records nothing for that. A payer's own `rrn wallet` refuses to
-sign either. This is the one fraud the system cannot prevent offline, only price.
+sign either. Neither can be prevented offline: going over the limit has a price,
+and going past the 15th payment does not.
 
 **Tell members: handing over a voucher is paying.** A receiver who confirms from
 it with `rrn wallet` delivers the payment and the confirmation together, whether

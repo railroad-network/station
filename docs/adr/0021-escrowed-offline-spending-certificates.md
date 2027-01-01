@@ -213,7 +213,10 @@ receiver, the amount against the whole cap, and the dates. The receiver is told
 the cap, never a remainder, and that the spender may have used the certificate
 already. The admission rules do not change:
 
-- Each receiver can lose at most the cap on a certificate.
+- Each payment is checked alone against the cap. A receiver who accepts no more
+  than the cap from one certificate in all can lose no more than that to it. A
+  spender with a modified wallet can hand one receiver several vouchers that each
+  pass, and the check does not add them up.
 - A spend past the cap is refused and recorded (point 5).
 - A spend past the per-certificate count (ADR-0025, ADR-0040) is refused with
   nothing recorded, and a receiver cannot see the count. The spender's own
