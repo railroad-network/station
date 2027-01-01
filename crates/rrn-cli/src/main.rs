@@ -366,8 +366,9 @@ enum Command {
         #[arg(long, allow_hyphen_values = true)]
         price: Option<String>,
     },
-    /// Pay for an inquiry the provider has agreed. Signs a listing-linked payment
-    /// at the agreed price, which the provider then confirms with `rrn confirm`.
+    /// Pay for a one-off inquiry the provider has agreed. Signs a listing-linked
+    /// payment at the agreed price, which the provider then confirms with
+    /// `rrn confirm`.
     /// Only the inquiry's buyer may settle it; a second run returns the existing
     /// payment rather than paying twice.
     SettleInquiry {

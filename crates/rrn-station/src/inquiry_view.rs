@@ -91,8 +91,8 @@ pub struct InquiryThreadView {
     /// contract on it, including once the moment has passed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sign_up_by: Option<i64>,
-    /// Unix seconds the provider took back their yes, if they did. The outcome
-    /// is then `declined_by_seller`.
+    /// Unix seconds by the station's clock at which the provider's yes was
+    /// taken back, if it was. The outcome is then `declined_by_seller`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub yes_taken_back_at: Option<i64>,
     /// Unix seconds of the latest activity — for the inbox's ordering and a
@@ -175,7 +175,10 @@ pub fn thread(records: &InquiryRecords, now: i64) -> InquiryThreadView {
         final_price_centi,
         closed_at,
         sign_up_by: records.sign_up_by(),
-        yes_taken_back_at: closed_at.filter(|_| records.yes == Some(Yes::TakenBack)),
+        yes_taken_back_at: match records.yes {
+            Some(Yes::TakenBack { admitted_at }) => Some(admitted_at),
+            _ => None,
+        },
         last_activity_at: records.last_activity_at(),
     }
 }

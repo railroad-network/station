@@ -374,7 +374,7 @@
       ],
       "params": {},
       "reason": "marketplace.inquiry.already_signed_up",
-      "sentence": "The buyer has already signed up. End the contract instead."
+      "sentence": "The buyer has already signed up, so this yes can’t be taken back."
     },
     {
       "methods": [

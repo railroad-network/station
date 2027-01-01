@@ -174,7 +174,7 @@ const ENTRIES: &[Entry] = &[
     entry("marketplace.inquiry.agreed_not_buyers_offer", &[END_INQUIRY],
         "The buyer’s offer has changed. Check it and try again."),
     entry("marketplace.inquiry.already_signed_up", &[END_INQUIRY],
-        "The buyer has already signed up. End the contract instead."),
+        "The buyer has already signed up, so this yes can’t be taken back."),
     with_params("marketplace.contract.amount_out_of_range", &[SUBSCRIBE],
         &[("amount_centi", CENTI), ("max_centi", CENTI)],
         "A recurring service can charge at most {max_centi} each time. Agree a lower price."),

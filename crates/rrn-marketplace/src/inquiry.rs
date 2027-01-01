@@ -4,9 +4,8 @@
 //! An inquiry is opened by a buyer against an [`Active`](crate::lifecycle::ListingState::Active)
 //! listing, carries an opening message and an optional opening offer, and then
 //! runs as a thread of signed [`InquiryMessage`]s — each of which may carry a
-//! counter-offer — until either party (or the station's expiry sweep) writes the
-//! terminal [`InquiryClosed`]. Three record kinds live on the log for one
-//! inquiry:
+//! counter-offer — until either party (or the station's expiry sweep) writes an
+//! [`InquiryClosed`]. Three record kinds live on the log for one inquiry:
 //!
 //! | Kind | Payload | Signer |
 //! |---|---|---|
@@ -422,7 +421,7 @@ impl TryFrom<CBOR> for InquiryOutcome {
     }
 }
 
-/// The terminal record for an inquiry.
+/// The record that ends an inquiry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InquiryClosed {
     /// The inquiry being closed.
@@ -535,7 +534,10 @@ pub enum Yes {
     /// A contract is signed on it.
     SignedUp,
     /// The provider took it back.
-    TakenBack,
+    TakenBack {
+        /// When the station admitted the take-back (ADR-0022).
+        admitted_at: i64,
+    },
 }
 
 impl InquiryRecords {
@@ -554,7 +556,7 @@ impl InquiryRecords {
     pub fn sign_up_by(&self) -> Option<i64> {
         match self.yes? {
             Yes::Unsigned { admitted_at } => Some(admitted_at.saturating_add(SIGN_UP_WINDOW_SECS)),
-            Yes::SignedUp | Yes::TakenBack => None,
+            Yes::SignedUp | Yes::TakenBack { .. } => None,
         }
     }
 
@@ -621,7 +623,7 @@ pub enum InquiryState {
     /// yet written the close. A real state, not a gap — a reader treats it as
     /// off, and the sweep converts it to a signed [`InquiryClosed`] eventually.
     ExpiredPending,
-    /// Closed for good. Terminal.
+    /// Ended. Only a provider taking back an unsigned yes closes it again.
     Closed {
         /// How it ended.
         outcome: InquiryOutcome,
@@ -894,7 +896,7 @@ impl<'a> InquiriesSoFar<'a> {
         };
         if records.takes_back(close.outcome, signer) {
             records.closed = Some(close);
-            records.yes = Some(Yes::TakenBack);
+            records.yes = Some(Yes::TakenBack { admitted_at });
         } else if records.closed.is_none()
             && closer_is_entitled(
                 close.outcome,
@@ -1288,7 +1290,7 @@ pub enum InquiryError {
     /// No qualifying open for this id that the signer may message or close.
     #[error("no inquiry {0} on this log")]
     UnknownInquiry(InquiryId),
-    /// The inquiry is already closed; `Closed` is terminal.
+    /// The inquiry is already closed.
     #[error("inquiry {inquiry_id} was closed at {closed_at}")]
     AlreadyClosed {
         /// The inquiry.
@@ -1297,7 +1299,7 @@ pub enum InquiryError {
         closed_at: i64,
     },
     /// The provider tried to take back a yes the buyer has signed up to.
-    #[error("inquiry {0}: the buyer has signed up, so end the contract instead")]
+    #[error("inquiry {0}: the buyer has signed up, so the yes cannot be taken back")]
     AlreadySignedUp(InquiryId),
     /// This signer may not close the inquiry with this outcome.
     #[error("{signer} may not close an inquiry as {outcome:?}")]

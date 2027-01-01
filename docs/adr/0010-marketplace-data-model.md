@@ -493,8 +493,8 @@ fields, both for an inquiry on a recurring service:
 - `sign_up_by`, Unix seconds by the station's clock: present while the yes
   stands and no contract has been signed on it, including after that time has
   passed.
-- `yes_taken_back_at`, Unix seconds: present when the provider took the yes
-  back. The outcome is then `declined_by_seller`.
+- `yes_taken_back_at`, Unix seconds by the station's clock: present when the
+  provider took the yes back. The outcome is then `declined_by_seller`.
 
 A client that shows an agreed recurring inquiry offers to sign up only until
 `sign_up_by`, and says the date to both parties. It says when a yes was taken

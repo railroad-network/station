@@ -76,9 +76,9 @@ use rrn_ledger::transaction::{
     TransactionProposal,
 };
 use rrn_marketplace::contract::{
-    all_contract_records, append_service_contract, check_contract_termination, ContractId,
-    ContractRecords, ContractState, ContractTermination, ContractTerms, EndReason, ServiceContract,
-    TerminatedBy,
+    all_contract_records, append_service_contract, check_contract_termination,
+    check_service_contract, ContractId, ContractRecords, ContractState, ContractTermination,
+    ContractTerms, EndReason, ServiceContract, TerminatedBy,
 };
 use rrn_marketplace::lifecycle::{
     append_listing_closed, append_stock_consumed, touched_listing, CloseReason, ListingClosed,
@@ -2359,6 +2359,11 @@ impl Core {
         if inquiry.buyer() != me {
             return Err(invalid_params("only the inquiry's buyer can settle it"));
         }
+        if inquiry.listing.recurring.is_some() {
+            return Err(invalid_params(
+                "that listing is a recurring service: sign up with a contract instead",
+            ));
+        }
         let final_price_centi = match inquiry.closed.as_ref().map(|c| c.outcome) {
             Some(rrn_marketplace::inquiry::InquiryOutcome::Agreed { final_price_centi }) => {
                 final_price_centi
@@ -2462,17 +2467,16 @@ impl Core {
         )
         .map_err(domain_refusal)?;
         let contract_id = contract.contract_id;
-        self.first_period_fits(&contract, now)
+        let signed = rrn_crypto::signed::SignedPayload::sign(contract, &station);
+        // Before the floor check, so a buyer short of credit is still told why
+        // the agreement itself is refused.
+        check_service_contract(&AppendLog::new(&self.db), &signed, &station_pk, now)
+            .map_err(marketplace_err)?;
+        self.first_period_fits(&signed.payload, now)
             .map_err(|e| ledger_err(e).answered_as_invalid_params())?;
 
         let mut log = AppendLog::new(&self.db);
-        append_service_contract(
-            &mut log,
-            rrn_crypto::signed::SignedPayload::sign(contract, &station),
-            &station_pk,
-            now,
-        )
-        .map_err(marketplace_err)?;
+        append_service_contract(&mut log, signed, &station_pk, now).map_err(marketplace_err)?;
 
         // A fresh contract has charged nothing, so it stands `active` at `now`.
         ok(&rpc::ContractStateResult {
@@ -7363,6 +7367,8 @@ impl Core {
         if Address::from_public_key(signed.signer) != signed.payload.buyer {
             return Err(invalid_params("the contract's buyer is not its signer"));
         }
+        check_service_contract(&AppendLog::new(&self.db), &signed, station_pk, now)
+            .map_err(marketplace_write_err)?;
         self.first_period_fits(&signed.payload, now)
             .map_err(|e| ledger_err(e).answered_as_invalid_params())?;
         let mut log = AppendLog::new(&self.db);
@@ -18553,7 +18559,21 @@ mod tests {
         );
 
         core.clock.advance(60);
-        close_by_channel(&mut core, &provider, inquiry_id, declined).unwrap();
+        // Whatever date the seller writes, the thread says when the station
+        // admitted it.
+        let backdated = InquiryClosed {
+            inquiry_id,
+            outcome: declined,
+            closed_at: NOW - 40 * WEEK_SECS,
+        };
+        submit(
+            &mut core,
+            &provider,
+            "submit_inquiry_close",
+            "signed_close",
+            backdated,
+        )
+        .unwrap();
 
         let parties = [addr_of(&provider), addr_of(&buyer)];
         assert_taken_back(&core, parties, inquiry_id, NOW + 60);
@@ -18643,6 +18663,54 @@ mod tests {
 
         assert_taken_back(&core, [station, addr_of(&buyer)], inquiry_id, NOW);
         assert!(try_sign_up(&mut core, &buyer, station, &listing, inquiry_id).is_err());
+    }
+
+    #[test]
+    fn a_late_buyer_short_of_credit_is_told_the_yes_lapsed() {
+        let mut core = test_core();
+        let (provider, buyer) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &buyer);
+        let listing = recurring_listing(&provider);
+        publish_by_channel(&mut core, &provider, &listing);
+        let inquiry_id = inquire(&mut core, &buyer, &listing);
+        grant(&mut core, &provider, inquiry_id, CONTRACT_PRICE).unwrap();
+        core.clock.set(NOW + WEEK_SECS + 1);
+        floor_checked_spend(&core, &buyer, 1_600, 0).unwrap();
+
+        let refused = try_sign_up(&mut core, &buyer, addr_of(&provider), &listing, inquiry_id);
+
+        assert_eq!(
+            slug(refused.unwrap_err()),
+            "marketplace.contract.agreement_lapsed"
+        );
+    }
+
+    #[test]
+    fn a_recurring_service_is_not_paid_as_a_one_off() {
+        let mut core = test_core();
+        let provider = Keypair::generate();
+        let listing = recurring_listing(&provider);
+        publish_by_channel(&mut core, &provider, &listing);
+        let opened = call(
+            &mut core,
+            "marketplace_inquire",
+            serde_json::json!({ "listing_id": hex(&listing.id.to_bytes()) }),
+        );
+        let inquiry = opened["inquiry_id"].as_str().unwrap().to_string();
+        let inquiry_id = parse_inquiry_id(&inquiry).unwrap();
+        grant(&mut core, &provider, inquiry_id, CONTRACT_PRICE).unwrap();
+
+        let refused = call_err(
+            &mut core,
+            "marketplace_settle_inquiry",
+            serde_json::json!({ "inquiry_id": inquiry }),
+        );
+
+        assert!(
+            refused.message.contains("recurring service"),
+            "{}",
+            refused.message
+        );
     }
 
     // --- governance wiring ----------------------------------------

@@ -42,10 +42,11 @@
 //!
 //! As everywhere in this crate, the append helpers guard the *local* write path,
 //! and a replicated entry arrives through `append_raw` (gossip) without passing
-//! through them. So [`scan`] re-applies every rule when it derives state — the
-//! buyer's signature, the agreed-inquiry provenance, the terms match, and the
-//! termination entitlement — through the one function the write path also calls,
-//! so replay and the guards cannot drift apart.
+//! through them. So [`scan`] re-applies the buyer's signature, the
+//! agreed-inquiry provenance, the terms match and the termination entitlement
+//! when it derives state, through the functions the write path also calls. Two
+//! rules are the door's alone: one contract per agreement, and the time to sign
+//! up.
 
 use std::collections::BTreeMap;
 
@@ -763,9 +764,8 @@ fn terminator_entitled(
 /// terms match the listing's cadence and the agreement's price.
 ///
 /// The one function the write path and replay both run, so they reach the same
-/// verdict by construction. The duplicate-per-inquiry check is *not* here:
-/// [`scan`] handles it by first-write-wins, and [`append_service_contract`] by
-/// the yes already being signed up to.
+/// verdict by construction. The one-contract-per-agreement rule is *not* here:
+/// only [`check_service_contract`] applies it.
 pub(crate) fn check_contract(
     contract: &ServiceContract,
     signer: &Address,
@@ -946,7 +946,19 @@ fn check_admission_metrics_size(
 }
 
 /// Signs a buyer up to a recurring service: appends the buyer's signed
-/// [`ServiceContract`] after checking it is born from a matching agreed inquiry.
+/// [`ServiceContract`] once [`check_service_contract`] passes it.
+pub fn append_service_contract(
+    log: &mut AppendLog,
+    signed: SignedServiceContract,
+    station: &PublicKey,
+    now: i64,
+) -> Result<LogEntry> {
+    check_service_contract(log, &signed, station, now)?;
+    Ok(log.append(signed, now)?)
+}
+
+/// The admission check [`append_service_contract`] runs, without the append: the
+/// contract is born from a matching agreed inquiry.
 ///
 /// Rejects a contract whose signer is not its buyer, one that breaks its own
 /// rules, one whose cited inquiry is not `Agreed` for this buyer + provider +
@@ -954,13 +966,13 @@ fn check_admission_metrics_size(
 /// listing and agreement, a second contract over an inquiry already committed,
 /// and one admitted after the time to sign up
 /// ([`SIGN_UP_WINDOW_SECS`](crate::inquiry::SIGN_UP_WINDOW_SECS)) has passed.
-/// That last is asked here alone, never on replay.
-pub fn append_service_contract(
-    log: &mut AppendLog,
-    signed: SignedServiceContract,
+/// Those last two are asked here alone, never on replay.
+pub fn check_service_contract(
+    log: &AppendLog,
+    signed: &SignedServiceContract,
     station: &PublicKey,
     now: i64,
-) -> Result<LogEntry> {
+) -> Result<()> {
     let contract = &signed.payload;
     let signer = Address::from_public_key(signed.signer);
     let cited = inquiry_records(log, &contract.inquiry_id, station)
@@ -984,7 +996,7 @@ pub fn append_service_contract(
             .into());
         }
     }
-    Ok(log.append(signed, now)?)
+    Ok(())
 }
 
 /// Ends a contract early, signed by the buyer or the provider. Takes effect after
@@ -1601,6 +1613,34 @@ mod tests {
 
         let records = contract_records(&log, &contract_id, &station.public_key()).unwrap();
         assert!(records.is_some());
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_reopen_the_time_to_sign_up() {
+        let db = open_log_db();
+        let mut log = AppendLog::new(&db);
+        let provider = Keypair::generate();
+        let buyer = Keypair::generate();
+        let station = Keypair::generate();
+        let listing = publish(&mut log, &provider);
+        let inquiry_id = agree_inquiry(&mut log, &buyer, &provider, &station, &listing);
+        let later = recurring_listing(&Keypair::generate());
+        log.append(
+            SignedPayload::sign(later, &Keypair::generate()),
+            NOW + WEEK + 1,
+        )
+        .unwrap();
+
+        // The clock reads the day of the yes again; the log cannot go back.
+        let signed = contract_of(&buyer, &provider, inquiry_id, &listing, terms(PRICE));
+        let refused = append_service_contract(&mut log, signed, &station.public_key(), NOW);
+
+        assert!(matches!(
+            refused,
+            Err(crate::Error::Contract(
+                ContractError::AgreementLapsed { .. }
+            ))
+        ));
     }
 
     #[test]

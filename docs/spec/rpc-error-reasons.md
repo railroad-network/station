@@ -58,7 +58,7 @@ sends.
 | `marketplace.inquiry.already_opened` |  | `submit_inquiry` | You’ve already sent this inquiry. |
 | `marketplace.inquiry.already_closed` |  | `submit_inquiry_message`, `submit_inquiry_close` | This conversation is already closed. |
 | `marketplace.inquiry.agreed_not_buyers_offer` |  | `submit_inquiry_close` | The buyer’s offer has changed. Check it and try again. |
-| `marketplace.inquiry.already_signed_up` |  | `submit_inquiry_close` | The buyer has already signed up. End the contract instead. |
+| `marketplace.inquiry.already_signed_up` |  | `submit_inquiry_close` | The buyer has already signed up, so this yes can’t be taken back. |
 | `marketplace.contract.amount_out_of_range` | `amount_centi` (centicommons), `max_centi` (centicommons) | `submit_contract` | A recurring service can charge at most {max_centi} each time. Agree a lower price. |
 | `marketplace.contract.agreement_lapsed` |  | `submit_contract` | The time to sign up has passed. Ask the seller again. |
 | `marketplace.contract.already_contracted` |  | `submit_contract` | This agreement already has a contract. |
