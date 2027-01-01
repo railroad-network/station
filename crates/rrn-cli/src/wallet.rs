@@ -2531,7 +2531,11 @@ impl Wallet {
         if arrived(row) {
             return Ok(Some(Queued::Arrived));
         }
-        if below_anchor(row, &rows) || self.is_forked_entry(row)? {
+        // The station will not take a forked entry, and none takes a damaged
+        // one: the record goes in a new entry.
+        let forked = row.refusal_reason.as_deref() == Some(RefusalReason::OutboxFork.as_slug())
+            || self.is_forked_entry(row)?;
+        if below_anchor(row, &rows) || forked || !entry_verifies(row) {
             store.supersede(&author, record_hash)?;
             return Ok(None);
         }
@@ -2552,7 +2556,7 @@ impl Wallet {
         let mut store = OutboxStore::new(&self.db);
         let rows = store.all_rows(&author)?;
         if let Some(row) = rows.iter().find(|r| r.record_hash == record_hash) {
-            if arrived(row) || !below_anchor(row, &rows) {
+            if arrived(row) || (!below_anchor(row, &rows) && entry_verifies(row)) {
                 store.reopen(&author, &record_hash)?;
                 return Ok(row.position);
             }
@@ -2576,7 +2580,8 @@ impl Wallet {
             if arrived(row) || confirmed_id(row).as_deref() != Some(tx_id) {
                 continue;
             }
-            if row.position < payment_position || below_anchor(row, &rows) {
+            let unusable = below_anchor(row, &rows) || !entry_verifies(row);
+            if row.position < payment_position || unusable {
                 store.supersede(&author, &row.record_hash)?;
             } else if !reopened {
                 reopened = store.reopen(&author, &row.record_hash)?;
@@ -3721,11 +3726,6 @@ impl Wallet {
             .collect();
         let positions: std::collections::HashMap<[u8; 32], u64> =
             rows.iter().map(|r| (r.record_hash, r.position)).collect();
-        let damaged: std::collections::HashSet<[u8; 32]> = rows
-            .iter()
-            .filter(|r| r.acked_outcome.is_none() && !entry_verifies(r))
-            .map(|r| r.record_hash)
-            .collect();
         let kind_of: std::collections::HashMap<[u8; 32], String> = rows
             .into_iter()
             .map(|r| (r.record_hash, r.record_kind))
@@ -3776,32 +3776,6 @@ impl Wallet {
                 let unnumbered = payment.is_some_and(|p| p.signed.number().is_none());
                 let request =
                     payment.is_some_and(|p| matches!(p.signed.kind, Kind::Request { .. }));
-                // A station refuses an entry it cannot verify every time it is
-                // sent, so a carried copy or a confirmation of a request would
-                // be sent for ever. A courier may have altered what it carried,
-                // so one that verifies here is given up only on an answer to
-                // what this wallet itself sent.
-                if *reason == RefusalReason::BadSignature
-                    && (carried.contains_key(&record_hash) || request)
-                    && (answers == Answers::OwnSubmit || damaged.contains(&record_hash))
-                    && store.supersede(&author, &record_hash)?
-                {
-                    let next = match confirms.get(&record_hash) {
-                        Some(tx_id) => {
-                            format!("run `rrn wallet confirm {tx_id} --accept-debit` again")
-                        }
-                        None => "you have not been paid by it: confirm from the voucher again, or \
-                                 ask the payer to deliver the payment"
-                            .to_string(),
-                    };
-                    eprintln!(
-                        "{}: refused (bad-signature). The station will not take this wallet's \
-                         entry for it, so it is no longer sent; {next}.",
-                        short_hex(&record_hash)
-                    );
-                    applied += 1;
-                    continue;
-                }
                 let forked = *reason == RefusalReason::OutboxFork;
                 // A receipt names a record, not an entry. Any other one may be
                 // about another entry that holds the same record.
@@ -4306,9 +4280,24 @@ impl Wallet {
         let cap = max_entries
             .unwrap_or(MAX_BUNDLE_ENTRIES)
             .min(MAX_BUNDLE_ENTRIES);
-        let store = OutboxStore::new(&self.db);
+        let mut store = OutboxStore::new(&self.db);
         let mut rows = Vec::new();
         for row in store.pending(&author, None)? {
+            // A station refuses an entry it cannot verify each time it is sent,
+            // and a carried copy or a confirmation would stay to be sent again.
+            // Given up here, its record can be signed or carried afresh.
+            let replaceable =
+                row.record_kind == rrn_ledger::transaction::CONFIRMATION_KIND || is_carried(&row);
+            if replaceable && !entry_verifies(&row) {
+                store.supersede(&author, &row.record_hash)?;
+                eprintln!(
+                    "{}: this wallet's entry for it is damaged, so no station would take it and \
+                     it is not sent. {}",
+                    short_hex(&row.record_hash),
+                    after_a_damaged_entry(&row)
+                );
+                continue;
+            }
             if rows.len() < cap && !self.is_forked_entry(&row)? {
                 rows.push(row);
             }
@@ -4941,6 +4930,28 @@ fn wrapped_entry(row: &OutboxRow) -> Option<OutboxEntry> {
     let envelope: EntryEnvelope =
         rrn_crypto::serialize::from_canonical_bytes(&row.envelope).ok()?;
     Some(envelope.to_signed().ok()?.payload)
+}
+
+/// What a member does about a carried copy or a confirmation that was not sent.
+/// Another copy of it may have reached the station, so nothing here says that
+/// the payment went unpaid.
+fn after_a_damaged_entry(row: &OutboxRow) -> String {
+    let (tx_id, again) = match confirmed_id(row) {
+        Some(tx_id) => {
+            let again = format!(
+                "run `rrn wallet confirm {tx_id}` again (with `--accept-debit` for a payment \
+                 request, and `--from` and the file you used if the station does not have it). Do \
+                 not pay a requester any other way"
+            );
+            (tx_id, again)
+        }
+        // A carried proposal's record hash is its transaction id.
+        None => (
+            hex(&row.record_hash),
+            "confirm from the voucher again, or ask the payer to deliver the payment".to_string(),
+        ),
+    };
+    format!("Look at `rrn wallet transactions`: if {tx_id} is not there, or is pending, {again}.")
 }
 
 /// Whether the entry `row` holds passes the check a station makes of it.

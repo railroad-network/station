@@ -3123,9 +3123,13 @@ async fn confirming_again_in_the_same_second_queues_it_again() {
     h.shutdown().await;
 }
 
-/// Breaks the signature of the outbox entry holding `record_hash`, so that no
-/// station takes it.
-fn damage_entry(home: &Path, record_hash: &str) {
+/// Changes the stored outbox entry holding `record_hash`, as a damaged
+/// database would.
+fn damage(
+    home: &Path,
+    record_hash: &str,
+    change: impl FnOnce(&mut rrn_protocol::bundle::EntryEnvelope),
+) {
     let wanted = rrn_station::core::unhex(record_hash).unwrap();
     let db = rusqlite::Connection::open(home.join("wallet.db")).unwrap();
     let stored: Vec<u8> = db
@@ -3137,9 +3141,7 @@ fn damage_entry(home: &Path, record_hash: &str) {
         .unwrap();
     let mut envelope: rrn_protocol::bundle::EntryEnvelope =
         rrn_crypto::serialize::from_canonical_bytes(&stored).unwrap();
-    let mut signature = envelope.sig.to_bytes();
-    signature[0] ^= 1;
-    envelope.sig = rrn_crypto::keypair::Signature::from_bytes(signature).unwrap();
+    change(&mut envelope);
     let damaged = rrn_crypto::serialize::to_canonical_bytes(envelope);
     db.execute(
         "UPDATE outbox_entries SET envelope = ?1 WHERE record_hash = ?2",
@@ -3148,8 +3150,17 @@ fn damage_entry(home: &Path, record_hash: &str) {
     .unwrap();
 }
 
-/// A carried copy the station refuses as badly signed is not sent for ever, and
-/// confirming from the voucher again delivers the payment.
+/// Breaks the entry's signature, so that no station takes it.
+fn damage_entry(home: &Path, record_hash: &str) {
+    damage(home, record_hash, |envelope| {
+        let mut signature = envelope.sig.to_bytes();
+        signature[0] ^= 1;
+        envelope.sig = rrn_crypto::keypair::Signature::from_bytes(signature).unwrap();
+    });
+}
+
+/// A carried copy that no station would take is not sent, and confirming from
+/// the voucher again delivers the payment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_carried_copy_no_station_will_take_is_given_up() {
     let o = Offline::new().await;
@@ -3158,7 +3169,12 @@ async fn a_carried_copy_no_station_will_take_is_given_up() {
     damage_entry(&o.receiver, &tx);
 
     let said = wsaid(&o.receiver, &["submit"]).await;
-    assert!(said.contains("no longer sent"), "got: {said}");
+    assert!(said.contains("is not sent"), "got: {said}");
+    // The payer may have delivered it: nothing here says it went unpaid.
+    assert!(
+        said.contains("rrn wallet transactions") && !said.contains("not been paid"),
+        "got: {said}"
+    );
     assert_eq!(o.pending(), 1, "the confirmation alone is still queued");
 
     o.confirm(&voucher).await;
@@ -3167,10 +3183,91 @@ async fn a_carried_copy_no_station_will_take_is_given_up() {
     o.h.shutdown().await;
 }
 
-/// The same for the confirmation of a payment request, whose answer here comes
-/// back on paper.
+/// Damage inside the record is no different: the station would name a record
+/// this wallet does not hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_damaged_confirmation_of_a_request_is_given_up_on_a_carried_answer() {
+async fn a_carried_copy_with_a_damaged_record_is_replaced_from_the_voucher() {
+    let o = Offline::new().await;
+    let (tx, voucher, _) = o.pay("2.00").await;
+    o.confirm(&voucher).await;
+    damage(&o.receiver, &tx, |envelope| {
+        let mut entry: OutboxEntry =
+            rrn_crypto::serialize::from_canonical_bytes(&envelope.body).unwrap();
+        *entry.record_bytes.last_mut().unwrap() ^= 1;
+        envelope.body = rrn_crypto::serialize::to_canonical_bytes(entry);
+    });
+
+    // Confirming again replaces it, before anything is sent.
+    o.confirm(&voucher).await;
+    wjson(&o.receiver, &["submit"]).await;
+    assert!(o.confirmed(&tx));
+    assert_eq!(o.pending(), 0);
+    o.h.shutdown().await;
+}
+
+/// A confirmation refused as forked, signed again within the same second, goes
+/// in a new entry: the station will not take the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmation_refused_as_forked_is_not_queued_again_in_its_old_entry() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (payer, payer_addr) = init_wallet(dir.path(), "payer", &h.station_addr).await;
+    let (payee, payee_addr) = init_wallet(dir.path(), "payee", &h.station_addr).await;
+    pair_and_confirm(&h, &payer, &payer_addr).await;
+    pair_and_confirm(&h, &payee, &payee_addr).await;
+    wjson(&payer, &["sync"]).await;
+    wjson(&payee, &["sync"]).await;
+    wjson(&payer, &["pay", &payee_addr, "1.00"]).await;
+    let tx = pending_hashes(&payer).await.remove(0);
+    wjson(&payer, &["submit"]).await;
+
+    let author = payee_addr
+        .parse::<Address>()
+        .unwrap()
+        .public_key()
+        .to_bytes();
+    let newest = || {
+        let db = Database::open(&payee.join("wallet.db")).unwrap();
+        OutboxStore::new(&db).pending(&author, None).unwrap().pop()
+    };
+    let refuse = |record_hash: [u8; 32]| {
+        let db = Database::open(&payee.join("wallet.db")).unwrap();
+        OutboxStore::new(&db)
+            .apply_ack(
+                &author,
+                &record_hash,
+                rrn_storage::outbox::AckOutcome::Refused,
+                None,
+                Some("outbox-fork"),
+            )
+            .unwrap();
+    };
+    for _ in 0..20 {
+        let into_second = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        std::thread::sleep(std::time::Duration::from_nanos(
+            u64::from(1_000_000_000 - into_second) + 1_000_000,
+        ));
+        wjson(&payee, &["confirm", &tx]).await;
+        let first = newest().unwrap();
+        refuse(first.record_hash);
+        wjson(&payee, &["confirm", &tx]).await;
+        let again = newest().unwrap();
+        refuse(again.record_hash);
+        if again.record_hash == first.record_hash {
+            assert!(again.position > first.position, "{}", again.position);
+            h.shutdown().await;
+            return;
+        }
+    }
+    panic!("no attempt signed twice within one second");
+}
+
+/// The same for the confirmation of a payment request, here leaving on paper.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_confirmation_of_a_request_is_not_exported() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
     let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
@@ -3183,8 +3280,7 @@ async fn a_damaged_confirmation_of_a_request_is_given_up_on_a_carried_answer() {
     wjson(&home, &confirm).await;
     let rows = wjson(&home, &["show", "--pending"]).await;
     damage_entry(&home, rows["rows"][0]["record_hash"].as_str().unwrap());
-    // The station answers an author only for a delivery with an entry of theirs
-    // that verifies.
+    // Something sound is queued too, so that there is a delivery to write.
     wjson(&home, &["vote", &"ab".repeat(32), "yes"]).await;
 
     by_paper(&h, &home).await;
