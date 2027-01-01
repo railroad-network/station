@@ -4713,8 +4713,8 @@ impl Core {
         let params = self.dispute_params();
         let anchor = self.dispute_anchor();
         // Founders decide who is called (ADR-0043) and what this sweep enacts is
-        // permanent, so without the charter it judges nothing and tries again at
-        // the next tick.
+        // permanent, so if the charter cannot be read it judges nothing and tries
+        // again at the next tick.
         let founders = match effective_charter(&self.db, &station.public_key()) {
             Ok(charter) => charter.map(|c| c.founders).unwrap_or_default(),
             Err(e) => {

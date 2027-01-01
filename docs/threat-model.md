@@ -1584,7 +1584,8 @@ first; that a silent juror cannot stop a ruling.
 - *Threat: silent jurors run out the window.*
 - *Mitigation:* three days without a ruling brings one more call, and the silent
   juror keeps the right to rule. A member tied to a party and a founder outside
-  the electorate are reserves, not left out.
+  the electorate are reserves, not left out. The station's own identity is not a
+  reserve: it has no jury seat after bootstrap grace (ADR-0038 §1).
 - *Residual:* the first three rulings count, so a called juror who answers at
   once counts ahead of a slower one, and a party's friends who watch for the call
   have that edge. A late juror can also hold a ruling until just before day 14,

@@ -1256,7 +1256,8 @@ and the payment freezes. Then (ADR-0043):
   payment stands. There is no community vote in its place.
 
 Members with no tie to either side are called first, then those with a tie, then
-founders who are not established members. A member is tied if they vouched for a
+founders who are not established members. The station wallet is never one of
+those last founders, even when the Charter names it. A member is tied if they vouched for a
 side, or if a side vouched for them before they were established and they are not
 a founder.
 
