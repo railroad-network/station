@@ -951,25 +951,37 @@ and recovery rebuilds that same key. The station pairs by key, so once the
 member pairs it again, the thief's copy is accepted again too. Ask before
 anyone recovers: **can someone else open the stolen wallet?** Treat it as yes
 if they may know or guess the passphrase, if the app or wallet was open when it
-was taken, or if you are not sure. On Android with **Sync while the app is
-closed** on, the phone also holds a copy of the key that needs no passphrase,
-so a thief able to break into the phone counts as yes.
+was taken, or if you are not sure. With **Sync while the app is closed** on, a
+phone also holds a copy of the key that needs no passphrase, so a thief able to
+get past the phone's lock or break into it counts as yes.
 
 - **No:** the member recovers the same key and pairs again, and keeps their
-  address, balance and standing. The stolen copy stays a copy of their key: if
-  they later learn it was opened, retire the key then.
+  address, balance and standing. From a laptop, first make sure everything the
+  old one signed has reached the station: a record still on paper or radio that
+  arrives after the new laptop has signed counts as signing twice, which zeroes
+  standing (§2.4). If that cannot be known, retire the key instead. The stolen
+  copy stays a copy of their key: if they later learn it was opened, retire the
+  key then.
 - **Yes:** do not recover and pair that key again. Retire it and start a new
   one, as below.
 
-**What a thief who has the key can still do.** Unpairing stops them syncing and
-vouching. It does not stop records the key signs from arriving by paper, bundle
-or radio: until the enrollment ends, they can pay down to the debt floor in the
-member's name, confirm payments, and use the member's vote. Retiring the key
-leaves them what it holds (including anything paid to it later), any certificate
-already issued to it, and the votes, juries and founder's seat listed in section
-2.3. So tell members to stop paying the old address, and the other side of any
-recurring contract with it to end the contract. Vouches made before you unpaired
+**What a thief who has the key can still do.** Unpairing stops them syncing,
+vouching, and ruling or voting on a dispute. Records the key signs can still
+arrive by paper, bundle or radio. Until the enrollment ends, that lets them pay
+down to the debt floor in the member's name, and propose, co-sign and vote.
+After the key is retired they still have what it holds (including anything paid
+to it later), any certificate already issued to it, and the votes and founder's
+seat listed in section 2.3. They can also still confirm payments to it, and
+contest or answer a dispute over its payments. Vouches made before you unpaired
 stand after a retirement; read the list the command shows.
+
+So tell members to stop paying the old address. Anyone paying it under a
+recurring contract should compare what ending it costs (the notice period and
+any early-termination penalty, both paid to the old key) with what is left to
+pay, and end it if that is less. If the member held recovery pieces for others
+(a member's key, the station key, the encrypted volume), tell those owners to
+set their circles up again (§4.2): the member no longer has the piece, and a
+thief who opens the wallet does.
 
 **A member who cannot recover** (no circle, or not enough holders), **or whose
 key someone else can open**, starts again with a new identity. Unpair the old
@@ -1902,7 +1914,7 @@ station unpair <rrn1-addr>        # disconnect a phone (the member stays enrolle
 
 # enrollment — who may go into debt (pairing enrolls automatically)
 station enroll <rrn1-addr>        # enroll a member who never pairs, after an in-person check
-station enroll <rrn1-addr> --retire-key   # end a lost or departed member's key; vouches stand
+station enroll <rrn1-addr> --retire-key   # end a lost, stolen or departed member's key; vouches stand
 station enroll <rrn1-addr> --revoke-fake  # revoke a fake; its vouches are void
 station enroll --list             # the enrolled members, who is established, and through whom
 

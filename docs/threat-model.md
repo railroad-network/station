@@ -4517,8 +4517,9 @@ pipeline enforces.
   device or identity key and acts as that member until noticed. *Mitigation
   (shipped):* the mobile holds the key sealed at rest (passphrase + keychain) and
   the app gates on a lock screen that drops the unlocked wallet when backgrounded, narrowing the window; either side can revoke the bond at any time
-  (operator `station unpair <address>`, or the mobile from Settings), after which
-  the next request is rejected as unpaired, until that key is paired again: a
+  (operator `station unpair <address>`; unpairing in the mobile's Settings only
+  makes that phone forget the station), after which the next request is
+  rejected as unpaired, until that key is paired again: a
   recovery restores the same key, so pairing it lets every copy back in.
   *Residual risk:* actions taken with a
   live key before revocation stand — this is the inherent limit of a bearer key,

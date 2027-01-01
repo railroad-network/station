@@ -795,8 +795,9 @@ fn cmd_unpair(data_dir: &std::path::Path, address: String) -> Result<()> {
     if result["removed"].as_bool().unwrap_or(false) {
         eprintln!("Unpaired {address}.");
         eprintln!(
-            "It is still enrolled. If its wallet was stolen and someone else can open it, do \
-             not pair that key again: station enroll {address} --retire-key"
+            "Unpairing does not end an enrollment. If its wallet was stolen and someone else \
+             can open it, do not pair that key again, and retire it if you have not: \
+             station enroll {address} --retire-key"
         );
     } else {
         eprintln!("{address} was not paired.");
