@@ -2758,7 +2758,10 @@ fn parse_when(s: &str) -> Result<i64> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        return Ok(now + days * 86_400);
+        return days
+            .checked_mul(86_400)
+            .and_then(|offset| now.checked_add(offset))
+            .ok_or_else(|| anyhow!("day offset {s:?} is out of range"));
     }
     if let Some((y, rest)) = s.split_once('-') {
         let (m, d) = rest
@@ -2773,6 +2776,9 @@ fn parse_when(s: &str) -> Result<i64> {
         let day: i64 = d.parse().with_context(|| format!("invalid day in {s:?}"))?;
         if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
             return Err(anyhow!("invalid date {s:?}"));
+        }
+        if year > 9999 {
+            return Err(anyhow!("year in {s:?} is out of range"));
         }
         // End of that day: the last second it is still that date in UTC.
         return Ok(days_from_civil(year, month, day) * 86_400 + 86_399);
@@ -3051,6 +3057,20 @@ mod tests {
             "",
         ] {
             assert!(parse_when(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn refuses_a_moment_past_the_end_of_time() {
+        for absurd in [
+            "+9223372036854775807d",
+            "+200000000000000d",
+            "9223372036854775807-01-01",
+            "+-9223372036854775807d",
+            "300000000000000-01-01",
+        ] {
+            let refused = parse_when(absurd).expect_err(absurd).to_string();
+            assert!(refused.contains("out of range"), "{absurd:?}: {refused}");
         }
     }
 

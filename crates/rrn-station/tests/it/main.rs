@@ -10,6 +10,8 @@ mod at_rest_hygiene;
 mod audit_regressions;
 mod backup_archive;
 mod backup_recover;
+#[cfg(unix)]
+mod ceremony_console;
 mod cross_platform_channel;
 mod cross_platform_contract;
 mod cross_platform_inquiry;

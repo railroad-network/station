@@ -143,7 +143,7 @@ pub enum ChannelClientError {
     /// A method-level error returned by the station (the call reached the method).
     #[error("station refused the request ({code}): {message}")]
     Method {
-        /// The `-326xx` method error code.
+        /// The method error code, one of those [`crate::rpc`] declares.
         code: i32,
         /// The station's error message.
         message: String,

@@ -91,7 +91,7 @@ impl Response {
 /// `reason` (ADR-0037 §1, `docs/spec/rpc-error-reasons.md`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RpcError {
-    /// One of the `-326xx` codes.
+    /// One of the codes this module declares.
     pub code: i32,
     /// Diagnostic text; not meant to be machine-matched.
     pub message: String,

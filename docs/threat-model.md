@@ -2628,6 +2628,15 @@ credit and never delivers.
   in the log and anchoring made it O(V·N), so a search must never be able to
   provoke one. A hit has to pass both the structured filters, which run in SQLite,
   and the text match.
+- *Threat:* search text is a member's input to that one thread. It used to go to
+  the index's query parser, which recurses once per level of nesting: about two
+  thousand opening parentheses, far under the request size limit, overflowed the
+  core thread's stack. A stack overflow aborts the process without unwinding, so
+  the core's panic containment never ran, and any paired member could halt the
+  station again after each restart.
+- *Mitigation (shipped):* search text is plain words, split by the index's own
+  tokenizer and never parsed as query syntax. Over 256 bytes or 32 terms it is
+  refused, on the operator socket and the member channel alike.
 - *Mitigation (shipped — closes the earlier gap):* result size is no longer
   the network caller's choice. `marketplace_view::search` clamps `limit` to
   `MAX_SEARCH_LIMIT` (100) before the query reaches the index, and every caller
@@ -4165,8 +4174,8 @@ pipeline enforces.
   field. The HTTP status, and an exact match of a short body against the
   client's own table, choose one of the client's own sentences. *Residual
   risk:* whoever answers still chooses among those sentences, or blocks the
-  request. *Status:* the phone app shows the body (RRN-M-024 in its audit
-  report). `rrn wallet` words the not-paired, replay and clock-skew refusals of
+  request. *Status:* the phone app words each refusal itself and shows no
+  unsigned body (RRN-M-024 in its audit report). `rrn wallet` words the not-paired, replay and clock-skew refusals of
   `/rpc` itself and prints the body of every other refusal, pairing included.
   It also prints the station address of a pairing offer that does not match its
   pin, before it checks the signature.
@@ -4178,7 +4187,8 @@ pipeline enforces.
   anyway, as the phone app's does on iOS, has made the second request before
   the app sees a reply. A 307 or 308 sends the body again, which is sealed on
   `/rpc` and `/subscribe` and readable JSON on the pairing routes. *Status:*
-  the phone app follows redirects (RRN-M-024); `rrn wallet` does not.
+  the phone app refuses a 3xx and on Android does not follow one; on iOS the
+  redirected request is still made (RRN-M-024). `rrn wallet` does not follow.
 - **Oversized replies.** *Threat:* a reply of unbounded size, compressed or
   not, exhausts memory. *Planned mitigation (a client must):* cap the
   decompressed bytes at the platform layer, before anything buffers the reply,
@@ -4188,8 +4198,10 @@ pipeline enforces.
   cap, iOS among them, decompresses and buffers whatever arrives before the
   request timer ends. The station does not bound an honest reply either:
   `/subscribe` returns a member's whole event backlog, so a backlog over the
-  client's cap is refused on every retry. *Status:* the phone app has neither
-  cap (RRN-M-024). `rrn wallet` reads at most 8 MiB of any reply, pairing
+  client's cap is refused on every retry. *Status:* the phone app caps a channel
+  reply at 8 MiB and a pairing reply at 4 KiB. Its platform cap, 16 MiB after
+  decompression, is on Android only; on iOS a reply is downloaded before the cap
+  refuses it (RRN-M-024). `rrn wallet` reads at most 8 MiB of any reply, pairing
   included, and does not decompress.
 - **Text the app did not write.** *Threat:* a memo, vouch statement, listing,
   message, proposal title, scanned name or advertised station name is taken for
@@ -4209,8 +4221,9 @@ pipeline enforces.
   signs a payment.
   *Residual risk:* what the text says, and a notification still shows the
   amount and a shortened address on a lock screen that allows content.
-  *Status:* the phone app does not meet this yet (RRN-M-027), and `rrn wallet`
-  prints a memo as it is (RRN-A-045).
+  *Status:* the phone app does not meet this yet (RRN-M-027). `rrn wallet` shows
+  control characters and direction marks as escapes (RRN-A-045) but does not
+  limit stacked marks.
 - **Reason params** (ADR-0037 §1). *Threat:* the `params` beside a refusal's
   `reason` hand a member another member's balance or address, or text a third
   party wrote that a reader then draws inside its own sentence. *Mitigation:*

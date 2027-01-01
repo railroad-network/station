@@ -289,7 +289,7 @@ open-source posture, all audit reports are public.
 | `crates/rrn-mobile-ffi` | The uniffi surface the mobile app builds on. |
 | `crates/rrn-station` | The `station` daemon: core, RPC, mobile server, DTN loop, sidecar, SMS, backup, at-rest encryption. |
 | `crates/rrn-cli` | The `rrn` client: operator console, paper tools, member wallet. |
-| `docs/adr/` | Architecture decision records 0001 to 0028, the locked-decision record. |
+| `docs/adr/` | Architecture decision records, the locked-decision record. |
 | `docs/design/` | The design overview, updated in place with dated notes. |
 | `docs/spec/` | Wire formats: QR payloads, DTN bundles, SMS carrier, the ceremony fingerprint, the pairing handshake. |
 | `docs/threat-model.md` | The living STRIDE threat model. |
