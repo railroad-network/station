@@ -641,3 +641,9 @@ up when `sync` reconciles it with the station.
 §4's cursor also returns to the number of a refused ordinary proposal, and the
 wallet keeps a record of such a proposal until the station shows it dead, or,
 for one the station turns out to hold, until its outbox row goes.
+
+## Amended by ADR-0042 (Accepted, 2026-12-31)
+
+[ADR-0042](0042-a-receiver-delivers-the-certificate-backed-spend-it-confirms.md) adds one record to what §4's wallet carries without signing it: on
+`rrn wallet confirm --from`, the payer's certificate-backed proposal, ahead of
+the confirmation.

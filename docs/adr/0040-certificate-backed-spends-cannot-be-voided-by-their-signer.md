@@ -246,3 +246,9 @@ certificate-backed spend no longer folds into the sender's highest seen nonce:
 such a spend is outside the sequence. The two consequences listed above as
 self-inflicted, refused queued records and the pin at `u64::MAX`, no longer
 occur.
+
+## Amended by ADR-0042 (Accepted, 2026-12-31)
+
+[ADR-0042](0042-a-receiver-delivers-the-certificate-backed-spend-it-confirms.md) closes the residual "the payer can withhold the spend" for a receiver
+whose wallet confirms from the voucher or bundle: it delivers the payer's signed
+proposal itself.

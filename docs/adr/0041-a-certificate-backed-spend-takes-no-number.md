@@ -251,3 +251,9 @@ Consequences above about a second payment:
 
 A member who has lost or restored a wallet asks the receiver before paying
 again.
+
+## Amended by ADR-0042 (Accepted, 2026-12-31)
+
+[ADR-0042](0042-a-receiver-delivers-the-certificate-backed-spend-it-confirms.md) closes the residual above about a payer who never delivers the spend,
+for a receiver whose wallet carries it. The payer's rule is unchanged: the
+receiver delivers the same signed record, so it is the same payment.

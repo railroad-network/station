@@ -65,6 +65,10 @@ identifiers:
 3. the embedded signature (`record_sig` by `record_signer` over `record_bytes`)
    verifies.
 
+`record_signer` need not be `author`. The station judges the record by its
+signer, while chain positions, forks and receipts follow the author: a receiver
+carries the payer's certificate-backed proposal this way (ADR-0042).
+
 **Chain validation** (`outbox::validate_chain`) additionally requires positions
 `0, 1, 2, …` and each `prev_hash` linking to the prior `entry_hash`.
 
