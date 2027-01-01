@@ -1,12 +1,14 @@
-//! An exhaustive search for a bill paid twice (ADR-0041 decision 3).
+//! An exhaustive search for a bill paid twice (ADR-0041 decision 3), and for a
+//! receiver told the wrong thing about a payment they deliver (ADR-0042).
 //!
 //! One payer's 3.00 payment is refused for a reason that can change: an
 //! ordinary proposal, a cert-backed spend, or the confirmation of a payment
 //! request. From then on the member pays bills, anyone delivers any signed copy
 //! at any time, the wallet reads each receipt late or never, syncs, and time
-//! passes. Every reachable state is visited. The station is the real ledger
-//! engine and the wallet's decisions are [`Numbering`]'s; the search stands in
-//! only for the wallet's store.
+//! passes. The receiver of a cert-backed spend delivers their own copy of it
+//! and reads their own receipts. Every reachable state is visited. The station
+//! is the real ledger engine and the wallets' decisions are [`Numbering`]'s and
+//! [`delivery`]'s; the search stands in only for the wallets' stores.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -28,7 +30,8 @@ use rrn_storage::log::AppendLog;
 use rrn_storage::migrations;
 
 use super::{
-    may_still_land, Attempt, Kind, Listed, Numbering, Outcome, Refused, Signed, StationWord,
+    delivery, may_still_land, Attempt, Delivery, Kind, Listed, Numbering, Outcome, Refused, Signed,
+    StationWord,
 };
 
 const T0: i64 = 1_000_000;
@@ -96,6 +99,10 @@ enum Flaw {
     OrdinaryBesideCertificate,
     /// Signs a second cert-backed spend beside a refused one.
     CertificateBesideCertificate,
+    /// Tells a receiver they are not paid on any final refusal.
+    GivesUpOnAnyFinal,
+    /// Tells a receiver they are not paid on a refusal the wallet should retry.
+    GivesUpOnRetry,
 }
 
 /// Which record pays.
@@ -154,6 +161,20 @@ impl Payment {
     }
 }
 
+/// The copy of a cert-backed spend its receiver delivers.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Carriage {
+    /// The station's last answer to them.
+    answer: Option<Answer>,
+    /// What their wallet last told them; they carry it while it says `Retry`.
+    told: Delivery,
+}
+
+const UNDELIVERED: Carriage = Carriage {
+    answer: None,
+    told: Delivery::Retry,
+};
+
 /// Admitted paying records in log order, with the phase of admission.
 type Log = Vec<(Payment, u8)>;
 
@@ -167,6 +188,9 @@ struct State {
     answers: Vec<Option<Answer>>,
     /// Refused since the log or the phase last changed: asking again is moot.
     tried: Vec<bool>,
+    /// The receivers' copies, beside the payer's records. Only a cert-backed
+    /// spend is handed over.
+    carried: Vec<Carriage>,
     log: Log,
 }
 
@@ -221,6 +245,17 @@ struct Seen {
     /// How bill 0 came to be paid, and whether by a record signed after its
     /// first payment was refused.
     bill_paid: HashSet<(&'static str, bool)>,
+    receiver_delivered: bool,
+    receiver_told_unpaid: bool,
+}
+
+/// What the search must never reach.
+#[derive(Debug)]
+#[allow(dead_code)] // The fields are read through `Debug`.
+enum Broken {
+    PaidTwice(Vec<Payment>),
+    /// A receiver's wallet said the opposite of what the log holds.
+    Misled(Payment, Delivery),
 }
 
 fn address(kp: &Keypair) -> Address {
@@ -471,6 +506,7 @@ impl Search {
             shown: vec![Shown::Pending; signed.len()],
             answers: vec![None; signed.len()],
             tried: vec![false; signed.len()],
+            carried: vec![UNDELIVERED; signed.len()],
             signed,
             log: Vec::new(),
         }
@@ -576,6 +612,7 @@ impl Search {
                 n.shown.push(Shown::Pending);
                 n.answers.push(None);
                 n.tried.push(false);
+                n.carried.push(UNDELIVERED);
                 if let How::Ordinary { number } = how {
                     n.wallet.signed(number);
                 }
@@ -584,10 +621,19 @@ impl Search {
         }
     }
 
-    /// Anyone presents any signed copy that is not on the log.
+    /// Anyone presents any signed copy that is not on the log, and the payer
+    /// presents their own cert-backed spend after its receiver delivered it.
     fn deliveries(&mut self, s: &State, next: &mut Vec<State>) {
         for (i, p) in s.signed.iter().enumerate() {
-            if s.tried[i] || s.log.iter().any(|(logged, _)| logged == p) {
+            if s.log.iter().any(|(logged, _)| logged == p) {
+                if s.carried[i].answer.is_some() && s.answers[i] != Some(Answer::Admitted) {
+                    let mut n = s.clone();
+                    n.answers[i] = Some(Answer::Known);
+                    next.push(n);
+                }
+                continue;
+            }
+            if s.tried[i] {
                 continue;
             }
             let answer = self.station_answer(s, *p);
@@ -600,6 +646,51 @@ impl Search {
                 n.tried[i] = true;
             }
             next.push(n);
+        }
+    }
+
+    /// A receiver delivers their copy, and reads the station's last answer to
+    /// them, or a refusal of a badly made one, late or never.
+    fn receivers(&mut self, s: &State, next: &mut Vec<State>, seen: &mut Seen) {
+        for (i, p) in s.signed.iter().enumerate() {
+            if !matches!(p.how, How::Certificate { .. }) || s.carried[i].told != Delivery::Retry {
+                continue;
+            }
+            let logged = s.log.iter().any(|(logged, _)| logged == p);
+            let answer = if logged {
+                Answer::Known
+            } else {
+                self.station_answer(s, *p)
+            };
+            let mut n = s.clone();
+            n.carried[i].answer = Some(answer);
+            if answer == Answer::Admitted {
+                seen.receiver_delivered = true;
+                n.log.push((*p, s.phase));
+                n.tried.fill(false);
+            }
+            next.push(n);
+            let forked = Disposition::Refused {
+                reason: RefusalReason::OutboxFork,
+            };
+            let last = s.carried[i].answer.map(Disposition::from);
+            for disposition in last.into_iter().chain([forked]) {
+                let mut n = s.clone();
+                n.carried[i].told = self.tells(&disposition);
+                seen.receiver_told_unpaid |= n.carried[i].told == Delivery::NotPaid;
+                next.push(n);
+            }
+        }
+    }
+
+    fn tells(&self, disposition: &Disposition) -> Delivery {
+        let told = delivery(disposition);
+        match (self.flaw, disposition) {
+            (Flaw::GivesUpOnAnyFinal, Disposition::Refused { reason }) if reason.is_final() => {
+                Delivery::NotPaid
+            }
+            (Flaw::GivesUpOnRetry, _) if told == Delivery::Retry => Delivery::NotPaid,
+            _ => told,
         }
     }
 
@@ -705,9 +796,8 @@ impl Search {
         next.push(n);
     }
 
-    /// Visits every reachable state, breadth first, until a bill is on the log
-    /// twice. `Err` holds what was on the log then.
-    fn run(&mut self) -> Result<Seen, Vec<Payment>> {
+    /// Visits every reachable state, breadth first, until one is [`Broken`].
+    fn run(&mut self) -> Result<Seen, Broken> {
         let mut seen = Seen::default();
         let start = self.start();
         let mut visited = HashSet::from([start.clone()]);
@@ -716,12 +806,22 @@ impl Search {
             let mut next = Vec::new();
             self.payments(&s, &mut next, &mut seen);
             self.deliveries(&s, &mut next);
+            self.receivers(&s, &mut next, &mut seen);
             self.receipts(&s, &mut next);
             self.sync(&s, &mut next);
             self.time_passes(&s, &mut next);
             for n in next {
                 if !visited.insert(n.clone()) {
                     continue;
+                }
+                for (p, carried) in n.signed.iter().zip(&n.carried) {
+                    let logged = n.log.iter().any(|(logged, _)| logged == p);
+                    if matches!(
+                        (carried.told, logged),
+                        (Delivery::NotPaid, true) | (Delivery::Arrived, false)
+                    ) {
+                        return Err(Broken::Misled(*p, carried.told));
+                    }
                 }
                 for bill in 0..AMOUNTS.len() {
                     let paid: Vec<Payment> = n
@@ -731,7 +831,7 @@ impl Search {
                         .filter(|p| p.bill == bill)
                         .collect();
                     if paid.len() > 1 {
-                        return Err(paid);
+                        return Err(Broken::PaidTwice(paid));
                     }
                     if let (0, [p]) = (bill, paid.as_slice()) {
                         let how = match p.how {
@@ -750,13 +850,15 @@ impl Search {
     }
 }
 
-/// The wallet's decisions keep every bill at one payment. `paid` is the ways
-/// the first bill must still be payable, so that no block is for ever.
-fn holds(scene: Scene, most_payments: usize, paid: &[(&'static str, bool)]) {
+/// The wallets' decisions keep every bill at one payment and tell no receiver
+/// wrong. `paid` is the ways the first bill must still be payable, so that no
+/// block is for ever.
+fn holds(scene: Scene, most_payments: usize, paid: &[(&'static str, bool)]) -> Seen {
     let seen = Search::new(scene, Flaw::None, most_payments)
         .run()
-        .unwrap_or_else(|paid| panic!("one bill paid twice: {paid:?}"));
+        .unwrap_or_else(|broken| panic!("{broken:?}"));
     assert!(seen.refused_to_sign > 0);
+    assert!(seen.receiver_delivered);
     for way in paid {
         assert!(
             seen.bill_paid.contains(way),
@@ -764,6 +866,7 @@ fn holds(scene: Scene, most_payments: usize, paid: &[(&'static str, bool)]) {
             seen.bill_paid
         );
     }
+    seen
 }
 
 /// The deep lane (`PROPTEST_CASES`) searches the gap scene one payment further.
@@ -773,7 +876,10 @@ fn deeper() -> usize {
 
 fn pays_twice(scene: Scene, flaw: Flaw, most_payments: usize) {
     let found = Search::new(scene, flaw, most_payments).run();
-    assert!(found.is_err(), "{scene:?} {flaw:?}");
+    assert!(
+        matches!(found, Err(Broken::PaidTwice(_))),
+        "{scene:?} {flaw:?}"
+    );
 }
 
 #[test]
@@ -798,11 +904,23 @@ fn no_bill_is_paid_twice_after_a_refusal_for_a_gap() {
 /// takes it. Once the station refuses it for good, the bill is paid afresh.
 #[test]
 fn no_bill_is_paid_twice_after_a_certificate_spend_is_refused() {
-    holds(
+    let seen = holds(
         Scene::SlowClock,
         3,
         &[("certificate", false), ("ordinary", true)],
     );
+    assert!(seen.receiver_told_unpaid, "past the certificate's boundary");
+}
+
+#[test]
+fn a_receiver_told_too_soon_that_they_are_not_paid_is_found() {
+    for flaw in [Flaw::GivesUpOnAnyFinal, Flaw::GivesUpOnRetry] {
+        let found = Search::new(Scene::SlowClock, flaw, 3).run();
+        assert!(
+            matches!(found, Err(Broken::Misled(_, Delivery::NotPaid))),
+            "{flaw:?}"
+        );
+    }
 }
 
 /// Confirming the same request again is safe, and so is paying afresh once the

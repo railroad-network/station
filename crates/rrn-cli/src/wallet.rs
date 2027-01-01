@@ -83,8 +83,8 @@ use zeroize::Zeroizing;
 
 use crate::display;
 use crate::refused::{
-    self, may_still_land, Attempt, Held, Kind, Listed, Numbering, Outcome, Refused, Signed,
-    StationWord,
+    self, may_still_land, Attempt, Delivery, Held, Kind, Listed, Numbering, Outcome, Refused,
+    Signed, StationWord,
 };
 use crate::wallet_guard::{
     overlaps, planned_canonical, ChainHead, Guard, GuardDir, KeyLock, Recorded,
@@ -311,7 +311,9 @@ pub enum WalletCmd {
         /// The carrier this spend is bound for (sets the default expiry).
         #[arg(long, value_enum, default_value_t = Carrier::Fast)]
         carrier: Carrier,
-        /// Also write `rrnspend:` voucher lines for offline verification.
+        /// Also write `rrnspend:` voucher lines for offline verification. Handing
+        /// the voucher over is paying: the receiver can deliver the payment, and
+        /// your time to dispute it starts then, even while you are offline.
         #[arg(long)]
         voucher_out: Option<PathBuf>,
     },
@@ -321,6 +323,11 @@ pub enum WalletCmd {
     /// by id (online), or read from a carried `rrnspend:` voucher or exported
     /// bundle (`--from`). It shows who pays whom first; a payment *request* — you
     /// pay — needs `--accept-debit`.
+    ///
+    /// For a certificate-backed payment read with `--from`, the payer's signed
+    /// proposal joins your outbox ahead of your confirmation, so it reaches the
+    /// station even if the payer never delivers it. Confirming again carries
+    /// again what you abandoned or the station refused.
     Confirm {
         /// The hex transaction id (required with a bundle; optional with a
         /// voucher, where it must match the voucher's proposal).
@@ -408,7 +415,8 @@ pub enum WalletCmd {
     /// so it no longer holds up the outbox. Not a revocation: a copy already
     /// carried can still be admitted. A record the station never received leaves
     /// its chain position empty there for good, which `sync` reports. A proposal
-    /// cannot be abandoned. Local only: no passphrase, no station.
+    /// you signed cannot be abandoned; a payer's, which `confirm --from` put in
+    /// your outbox, can. Local only: no passphrase, no station.
     Abandon {
         /// The record hash (hex), or a unique prefix of at least 8 hex
         /// characters, as `rrn wallet show` prints it.
@@ -1703,8 +1711,8 @@ impl Wallet {
                 "\nWARNING: these records were signed on this home at positions another device \
                  may have signed different records at: {}. Delivering one the station holds a \
                  different entry for records equivocation. If another device signed there, stop \
-                 carrying each with `rrn wallet abandon <hash>`; a proposal cannot be abandoned, \
-                 and `submit` and `export` carry it until its receipt arrives.",
+                 carrying each with `rrn wallet abandon <hash>`; a proposal you signed cannot be \
+                 abandoned, and `submit` and `export` carry it until its receipt arrives.",
                 listed.join("; ")
             ));
         }
@@ -2011,6 +2019,12 @@ impl Wallet {
 
         if let (Some(c), Some(path)) = (&cert_state, voucher_out) {
             self.write_spend_voucher(path, &c.payload.cert_id, &prop_env)?;
+            eprintln!(
+                "Handing over this voucher is paying: a receiver with `rrn wallet` can deliver \
+                 the payment without you (the phone app cannot). Your time to dispute it starts \
+                 when they deliver it, even while you are offline. If you lose this wallet, ask \
+                 the receiver before paying again."
+            );
         }
 
         crate::emit(
@@ -2122,8 +2136,17 @@ impl Wallet {
             confirmed_at: now,
         };
         let signed = SignedConfirmation::sign(confirmation, &keypair);
-        self.append_record(&keypair, &signed, now, &pays)?;
         let tx_id = hex(&id.to_bytes());
+        // The payer cannot keep back what the receiver delivers, and one ingest
+        // admits both records only with the proposal first (ADR-0042).
+        let carries = from.is_some() && cert_backed_spend;
+        let reopened = carries && {
+            let at = self.carry(&keypair, &proposal, now)?;
+            self.reopen_confirmation(&tx_id, at)?
+        };
+        if !reopened {
+            self.append_record(&keypair, &signed, now, &pays)?;
+        }
         let direction = match p.amount_centi.signum() {
             -1 => "you-pay",
             1 => "you-receive",
@@ -2137,9 +2160,46 @@ impl Wallet {
                 "direction": direction,
                 "proposal_amount_centi": p.amount_centi,
                 "counterparty": p.sender.to_string(),
+                "carried_proposal": carries,
             }),
             |_| Ok(format!("confirmed {tx_id} (pending)")),
         )
+    }
+
+    /// Makes `proposal`, as its payer signed it, a pending record of this
+    /// outbox, unless its row says the station has it. Returns the row's
+    /// position.
+    fn carry(&self, keypair: &Keypair, proposal: &SignedProposal, now: i64) -> Result<u64> {
+        let author = self.author()?;
+        let record_hash = proposal.payload.id.to_bytes();
+        let mut store = OutboxStore::new(&self.db);
+        let row = store
+            .all_rows(&author)?
+            .into_iter()
+            .find(|r| r.record_hash == record_hash);
+        if let Some(row) = row {
+            store.reopen(&author, &record_hash)?;
+            return Ok(row.position);
+        }
+        self.append_record(keypair, proposal, now, &[])?;
+        let head = self.local_head()?.context("the outbox has no head")?;
+        Ok(head.position)
+    }
+
+    /// Carries again a confirmation of `tx_id` that was abandoned or refused, if
+    /// one still follows its payment at `payment_position`.
+    fn reopen_confirmation(&self, tx_id: &str, payment_position: u64) -> Result<bool> {
+        let author = self.author()?;
+        let mut store = OutboxStore::new(&self.db);
+        for row in store.all_rows(&author)? {
+            if row.position > payment_position
+                && confirmed_id(&row).as_deref() == Some(tx_id)
+                && store.reopen(&author, &row.record_hash)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Reads the proposal to confirm from a carried file: a spend voucher
@@ -2802,7 +2862,7 @@ impl Wallet {
             _ => bail!("{wanted} matches more than one record; give more of the hash"),
         };
         let short = short_hex(&row.record_hash);
-        if row.record_kind == rrn_ledger::transaction::PROPOSAL_KIND {
+        if row.record_kind == rrn_ledger::transaction::PROPOSAL_KIND && !is_carried(row) {
             bail!("a proposal cannot be abandoned: it is in flight — wait for its receipt");
         }
         if row.acked_outcome.is_some() {
@@ -2881,18 +2941,21 @@ impl Wallet {
                 Some(words) => (words.clone(), words),
                 None => (disposition, shown),
             };
+            let carried = is_carried(r);
             lines.push(format!(
-                "{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}{}",
                 r.position,
                 r.record_kind,
                 shown,
-                short_hex(&r.record_hash)
+                short_hex(&r.record_hash),
+                if carried { " (carried)" } else { "" }
             ));
             json_rows.push(json!({
                 "position": r.position,
                 "record_kind": r.record_kind,
                 "disposition": disposition,
                 "record_hash": hex(&r.record_hash),
+                "carried": carried,
                 "last_refusal_reason": r.last_refusal_reason,
                 "last_refused_at": r.last_refused_at,
             }));
@@ -3024,6 +3087,21 @@ impl Wallet {
             .collect();
         let payments = self.payments(&rows)?;
         self.note_refused(&payments, &oversize_pending, &signed.payload.outcomes)?;
+        let carried: std::collections::HashMap<[u8; 32], TransactionProposal> = rows
+            .iter()
+            .filter_map(|r| Some((r.record_hash, carried_proposal(r)?)))
+            .collect();
+        let carried_ids: BTreeSet<String> =
+            carried.values().map(|p| hex(&p.id.to_bytes())).collect();
+        let awaiting_carried: std::collections::HashSet<[u8; 32]> = rows
+            .iter()
+            .filter(|r| {
+                carried.contains_key(&r.record_hash)
+                    || confirmed_id(r).is_some_and(|id| carried_ids.contains(&id))
+            })
+            .map(|r| r.record_hash)
+            .collect();
+        self.note_carried_refused(&rows, &carried, &signed.payload.outcomes)?;
         let kind_of: std::collections::HashMap<[u8; 32], String> = rows
             .into_iter()
             .map(|r| (r.record_hash, r.record_kind))
@@ -3071,7 +3149,9 @@ impl Wallet {
                     .iter()
                     .find(|p| p.signed.record_hash == record_hash);
                 let unnumbered = payment.is_some_and(|p| p.signed.number().is_none());
-                let stays = if unnumbered {
+                let stays = if carried.contains_key(&record_hash) {
+                    refused::delivery(&outcome.disposition) == Delivery::Retry
+                } else if unnumbered {
                     may_still_land(*reason) && oversize.is_none()
                 } else {
                     !reason.is_final() && !is_proposal && kind_of.contains_key(&record_hash)
@@ -3086,11 +3166,19 @@ impl Wallet {
                         now(),
                     )? && oversize.is_none()
                     {
+                        if carried.contains_key(&record_hash) {
+                            let key = refused_since_key(&record_hash);
+                            if self.meta(&key)?.is_none() {
+                                self.set_meta(&key, &now().to_string())?;
+                            }
+                        }
                         let short = short_hex(&record_hash);
                         let next = if unnumbered {
                             "it may still go through, so do not pay it again. It stays pending \
                              and is retried on the next submit"
                                 .to_string()
+                        } else if awaiting_carried.contains(&record_hash) {
+                            "it stays pending and is retried on the next submit".to_string()
                         } else {
                             format!(
                                 "it stays pending and is retried on the next submit — run `rrn \
@@ -3153,6 +3241,86 @@ impl Wallet {
             );
         }
         Ok(applied)
+    }
+
+    /// Tells a receiver when the station refuses for good a payment they
+    /// deliver, and drops their confirmation where it can never be paid
+    /// (ADR-0042). Called before any row is acknowledged.
+    fn note_carried_refused(
+        &self,
+        rows: &[OutboxRow],
+        carried: &std::collections::HashMap<[u8; 32], TransactionProposal>,
+        outcomes: &[receipt::Outcome],
+    ) -> Result<()> {
+        let author = self.author()?;
+        let mut store = OutboxStore::new(&self.db);
+        for outcome in outcomes {
+            let Disposition::Refused { reason } = outcome.disposition else {
+                continue;
+            };
+            let record_hash = outcome.record_hash.to_bytes();
+            let Some(payment) = carried.get(&record_hash) else {
+                continue;
+            };
+            let not_paid = match refused::delivery(&outcome.disposition) {
+                Delivery::NotPaid => true,
+                Delivery::Inconclusive => false,
+                Delivery::Arrived | Delivery::Retry => continue,
+            };
+            let tx_id = hex(&payment.id.to_bytes());
+            let confirmations: Vec<&OutboxRow> = rows
+                .iter()
+                .filter(|r| r.acked_outcome.is_none())
+                .filter(|r| confirmed_id(r).as_ref() == Some(&tx_id))
+                .collect();
+            let mut dropped = false;
+            if not_paid {
+                for row in &confirmations {
+                    dropped |= store.abandon(&author, &row.record_hash)?;
+                }
+            }
+            let news = dropped
+                || rows
+                    .iter()
+                    .any(|r| r.record_hash == record_hash && r.acked_outcome.is_none());
+            if !news {
+                continue;
+            }
+            let mut said = format!(
+                "{}: the station refused the {} that {} signed to you ({}).",
+                short_hex(&record_hash),
+                fmt_commons(payment.amount_centi),
+                payment.sender,
+                reason.as_slug()
+            );
+            if not_paid {
+                said.push_str(
+                    " You have not been paid, and this wallet no longer carries your \
+                     confirmation.",
+                );
+                said.push_str(match reason {
+                    RefusalReason::CertExpired => {
+                        " It reached the station after the certificate's delivery window closed."
+                    }
+                    _ => " The station records this against the payer.",
+                });
+                if let Some(since) = self.meta(&refused_since_key(&record_hash))? {
+                    let since = since.parse().context("read when a refusal began")?;
+                    said.push_str(&format!(
+                        " The station had been refusing it since {}; show the voucher to the \
+                         operator.",
+                        refused::utc(since)
+                    ));
+                }
+            } else {
+                if !confirmations.is_empty() {
+                    said.push_str(" Your confirmation stays pending.");
+                }
+                said.push_str(" Show the voucher to the operator.");
+            }
+            eprintln!("{said}");
+        }
+        Ok(())
     }
 
     /// Reassembles receipt payloads from scanned QR text or raw hex/bytes.
@@ -3757,19 +3925,46 @@ fn request_key(tx_id: &str) -> String {
     format!("request:{tx_id}")
 }
 
-fn wrapped_record(row: &OutboxRow) -> Option<Vec<u8>> {
+fn wrapped_entry(row: &OutboxRow) -> Option<OutboxEntry> {
     let envelope: EntryEnvelope =
         rrn_crypto::serialize::from_canonical_bytes(&row.envelope).ok()?;
-    Some(envelope.to_signed().ok()?.payload.record_bytes)
+    Some(envelope.to_signed().ok()?.payload)
+}
+
+/// The record `row` wraps, if another key signed it: the payer's proposal,
+/// which its receiver delivers (ADR-0042).
+fn carried_record(row: &OutboxRow) -> Option<Vec<u8>> {
+    wrapped_entry(row)
+        .filter(|e| e.record_signer.to_bytes() != row.author)
+        .map(|e| e.record_bytes)
+}
+
+fn is_carried(row: &OutboxRow) -> bool {
+    carried_record(row).is_some()
+}
+
+/// The record `row` wraps, if this member signed it.
+fn own_record(row: &OutboxRow) -> Option<Vec<u8>> {
+    wrapped_entry(row)
+        .filter(|e| e.record_signer.to_bytes() == row.author)
+        .map(|e| e.record_bytes)
 }
 
 fn proposal_of(row: &OutboxRow) -> Option<TransactionProposal> {
-    rrn_crypto::serialize::from_canonical_bytes(&wrapped_record(row)?).ok()
+    rrn_crypto::serialize::from_canonical_bytes(&own_record(row)?).ok()
+}
+
+fn carried_proposal(row: &OutboxRow) -> Option<TransactionProposal> {
+    rrn_crypto::serialize::from_canonical_bytes(&carried_record(row)?).ok()
+}
+
+fn refused_since_key(record_hash: &[u8; 32]) -> String {
+    format!("refused_since:{}", hex(record_hash))
 }
 
 fn confirmed_id(row: &OutboxRow) -> Option<String> {
     let confirmation: TransactionConfirmation =
-        rrn_crypto::serialize::from_canonical_bytes(&wrapped_record(row)?).ok()?;
+        rrn_crypto::serialize::from_canonical_bytes(&own_record(row)?).ok()?;
     Some(hex(&confirmation.proposal_id.0.to_bytes()))
 }
 

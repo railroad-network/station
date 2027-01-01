@@ -2,8 +2,9 @@
 //!
 //! Every signing device maintains its own append-only, hash-chained **outbox**.
 //! Each [`OutboxEntry`] wraps exactly one already-signed application record and
-//! is itself signed by the device (member) key that authored that record — one
-//! chain per signing key. Entries chain by [`OutboxEntry::entry_hash`], so a
+//! is itself signed by the device (member) key that presents it — one chain per
+//! signing key. The record is usually that key's own; a receiver also carries a
+//! payer's signed proposal (ADR-0042). Entries chain by [`OutboxEntry::entry_hash`], so a
 //! carried run is tamper-evident and a courier that drops an entry leaves a
 //! detectable gap.
 //!

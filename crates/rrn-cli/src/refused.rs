@@ -399,6 +399,34 @@ pub fn may_still_land(reason: RefusalReason) -> bool {
         )
 }
 
+/// What an answer tells a receiver about the certificate-backed payment they
+/// deliver (ADR-0042).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Delivery {
+    /// The station has it.
+    Arrived,
+    /// It may still arrive, so it is carried again.
+    Retry,
+    /// `cert-overspent`, `cert-returned` or `cert-expired`: the receiver has
+    /// not been paid.
+    NotPaid,
+    /// Refused for good for any other reason, which does not say that the
+    /// payment can never be made.
+    Inconclusive,
+}
+
+pub fn delivery(disposition: &Disposition) -> Delivery {
+    match disposition {
+        d if admits(d) => Delivery::Arrived,
+        Disposition::Refused { reason } if may_still_land(*reason) => Delivery::Retry,
+        Disposition::Refused {
+            reason:
+                RefusalReason::CertOverspent | RefusalReason::CertReturned | RefusalReason::CertExpired,
+        } => Delivery::NotPaid,
+        _ => Delivery::Inconclusive,
+    }
+}
+
 /// `YYYY-MM-DD HH:MM UTC`.
 pub fn utc(secs: i64) -> String {
     let (days, in_day) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
