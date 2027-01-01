@@ -3496,6 +3496,75 @@ async fn a_reason_the_wallet_does_not_know_keeps_the_payment() {
     h.shutdown().await;
 }
 
+/// An expired payment kept for a reason the wallet does not know is ended by
+/// `sync`, which leaves its number free, and reading the old answer again does
+/// not bring it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_payment_that_expires_is_ended_for_good() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    let (_, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &seller, "1.00", "--expires-in=-650"]).await;
+    let tx = pending_hashes(&home).await.remove(0);
+    let receipt = refused_for_a_later_reason(&h, &home, &tx, now_secs());
+    let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
+    wjson(&home, &apply).await;
+
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["nonce_cursor"], 0, "{synced}");
+    wjson(&home, &apply).await;
+
+    wjson(&home, &["pay", &seller, "1.00"]).await;
+    let sent = wjson(&home, &["submit"]).await;
+    assert_eq!(sent["applied"], 1, "{sent}");
+    assert_eq!(refused_on_record(&home).await, 0);
+    h.shutdown().await;
+}
+
+/// What the wallet says around a record kept for a reason it does not know
+/// names the remedy, and the way out where there is one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_record_is_described_with_what_to_do() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    let (_, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &seller, "1.00"]).await;
+    let payment = pending_hashes(&home).await.remove(0);
+    let receipt = refused_for_a_later_reason(&h, &home, &payment, now_secs());
+    let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
+
+    let said = wsaid(&home, &apply).await;
+    assert!(
+        said.contains("wait behind it") && said.contains("rrn wallet submit"),
+        "{said}"
+    );
+    let kept = wfail(&home, Some(PASS), &["abandon", &payment]).await;
+    assert!(kept.contains("update `rrn`"), "{kept}");
+    let blocked = wfail(&home, Some(PASS), &["pay", &seller, "1.00"]).await;
+    assert!(blocked.contains("Update `rrn`"), "{blocked}");
+
+    wjson(&home, &["vote", &"ab".repeat(32), "yes"]).await;
+    let rows = wjson(&home, &["show", "--pending"]).await["rows"].clone();
+    let vote = rows[1]["record_hash"].as_str().unwrap().to_string();
+    let receipt = refused_for_a_later_reason(&h, &home, &vote, now_secs() + 1);
+    let said = wsaid(
+        &home,
+        &["receipts", "apply", "--in", receipt.to_str().unwrap()],
+    )
+    .await;
+    assert!(
+        said.contains("rrn wallet abandon") && !said.contains("pay"),
+        "{said}"
+    );
+    h.shutdown().await;
+}
+
 /// A `sync` that cannot add the station's position to the outbox says so in the
 /// member's words, changes nothing, and works once the fault is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1826,7 +1826,7 @@ impl Wallet {
         let mut numbering = self.numbering()?;
         numbering.synced(station_next, !self.pending_ordinary_numbers()?.is_empty());
         self.store_numbering(&numbering)?;
-        let new_cursor = numbering.cursor;
+        let mut new_cursor = numbering.cursor;
         if let Some(state) = becomes {
             if !self.head_is_trusted()? {
                 let warning = self.previous_station_warning()?;
@@ -1892,6 +1892,9 @@ impl Wallet {
                     store.abandon(&author, &r.signed.record_hash)?;
                 }
             }
+            // A row given up above no longer holds the next number up.
+            numbering.synced(station_next, !self.pending_ordinary_numbers()?.is_empty());
+            new_cursor = numbering.cursor;
             self.store_numbering(&numbering)?;
             report_settled(&settled);
         }
@@ -3458,6 +3461,12 @@ impl Wallet {
         };
         let short = short_hex(&row.record_hash);
         if row.record_kind == rrn_ledger::transaction::PROPOSAL_KIND && !is_carried(row) {
+            if row.last_refusal_reason.as_deref() == Some(RefusalReason::Unrecognized.as_slug()) {
+                bail!(
+                    "a proposal cannot be abandoned. The station refused it for a reason this \
+                     version does not know: update `rrn`, then run `rrn wallet submit`"
+                );
+            }
             bail!("a proposal cannot be abandoned: it is in flight — wait for its receipt");
         }
         if row.acked_outcome.is_some() {
@@ -3848,9 +3857,28 @@ impl Wallet {
                         }
                         let short = short_hex(&record_hash);
                         let next = if unknown {
-                            "the station gave a reason this version of `rrn` does not know. It \
-                             stays pending, so do not pay or sign it again; update `rrn`"
-                                .to_string()
+                            let again = "Update `rrn`, then run `rrn wallet submit`.";
+                            let why = "the station gave a reason this version of `rrn` does not \
+                                       know. It stays pending";
+                            match payment.map(|p| &p.signed.kind) {
+                                Some(Kind::Ordinary { .. }) => format!(
+                                    "{why}, so do not pay it again, and later payments without \
+                                     a certificate wait behind it. {again}"
+                                ),
+                                Some(Kind::Certificate {}) => {
+                                    format!("{why}, so do not pay it again. {again}")
+                                }
+                                Some(Kind::Request { .. }) => format!(
+                                    "{why}, so do not pay the requester any other way. {again}"
+                                ),
+                                None if carried.contains_key(&record_hash) => {
+                                    format!("{why}. {again}")
+                                }
+                                None => format!(
+                                    "{why}. {again} If it can never succeed, `rrn wallet abandon \
+                                     {short}` stops carrying it."
+                                ),
+                            }
                         } else if elsewhere {
                             "this station did not issue its certificate, so it stays in your \
                              outbox for the one that did"
@@ -3981,7 +4009,22 @@ impl Wallet {
                 .collect(),
         );
         self.store_numbering(&numbering)?;
-        if nonce_gap {
+        let behind_a_kept_one = nonce_gap
+            && OutboxStore::new(&self.db)
+                .pending(&author, None)?
+                .iter()
+                .any(|r| {
+                    r.record_kind == rrn_ledger::transaction::PROPOSAL_KIND
+                        && r.last_refusal_reason.as_deref()
+                            == Some(RefusalReason::Unrecognized.as_slug())
+                });
+        if behind_a_kept_one {
+            eprintln!(
+                "warning: a proposal was refused for a nonce gap, behind an earlier one refused \
+                 for a reason this version does not know. Every payment without a certificate \
+                 waits for that one: update `rrn`, then run `rrn wallet submit`."
+            );
+        } else if nonce_gap {
             eprintln!(
                 "warning: a proposal was refused for a nonce gap. Any proposals you signed \
                  after it without a certificate will be refused too — run `rrn wallet sync`, \
@@ -4199,6 +4242,10 @@ impl Wallet {
                     signed,
                     // An abandoned copy already carried can still be admitted.
                     unanswered: matches!(row.acked_outcome, None | Some(AckOutcome::Abandoned)),
+                    // A member cannot abandon a proposal: `sync` did, having
+                    // found that it can no longer be admitted.
+                    ended: row.record_kind == rrn_ledger::transaction::PROPOSAL_KIND
+                        && row.acked_outcome == Some(AckOutcome::Abandoned),
                 });
             }
         }
@@ -4239,9 +4286,18 @@ impl Wallet {
             .filter(|p| p.unanswered)
             .map(|p| p.signed.clone())
             .partition(|s| oversize.contains_key(&s.record_hash));
+        // Of a payment already ended, only news that the station has it counts.
+        let ended: std::collections::HashSet<[u8; 32]> = payments
+            .iter()
+            .filter(|p| p.ended)
+            .map(|p| p.signed.record_hash)
+            .collect();
         let outcomes: Vec<([u8; 32], Disposition)> = outcomes
             .iter()
             .map(|o| (o.record_hash.to_bytes(), o.disposition))
+            .filter(|(hash, disposition)| {
+                !ended.contains(hash) || refused::delivery(disposition) == Delivery::Arrived
+            })
             .collect();
         let mut numbering = self.numbering()?;
         let before = numbering.clone();
@@ -4952,6 +5008,8 @@ enum Answers {
 struct Payment {
     signed: Signed,
     unanswered: bool,
+    /// Given up by `sync` as past admission.
+    ended: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -5134,6 +5192,11 @@ fn signed_facts(row: &OutboxRow, proposal: &TransactionProposal) -> Signed {
 }
 
 fn lifts_when(blocker: &Refused) -> String {
+    if blocker.reason == RefusalReason::Unrecognized.as_slug() {
+        return "Do not pay it again. Update `rrn`, then run `rrn wallet submit`: this version \
+                does not know the reason the station gave."
+            .to_string();
+    }
     match blocker.signed.kind {
         Kind::Ordinary { number, .. } => format!(
             "Run `rrn wallet sync`. If this stays, it lifts when the station admits another \

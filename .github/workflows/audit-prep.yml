@@ -41,6 +41,7 @@ jobs:
           - wallet_decrypt
           - address_parse
           - sealed_delivery
+          - dtn_receipt
     steps:
       - uses: actions/checkout@v7.0.1
       - run: rustup toolchain install --no-self-update

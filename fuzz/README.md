@@ -31,6 +31,7 @@ root workspace); it never builds under `cargo build --workspace` on stable.
 | `wallet_decrypt`      | Arbitrary bytes decoded as an `EncryptedWallet`, then `decrypt` under an arbitrary passphrase. |
 | `address_parse`       | An arbitrary string parsed as an `Address` (bech32m decode + checksum + HRP + curve-point checks). |
 | `sealed_delivery`     | Arbitrary bytes, and arbitrary content inside a genuine box, opened as a sealed delivery and a sealed answer (ADR-0047). |
+| `dtn_receipt`         | Arbitrary envelopes, and edited bodies a station key signed, read as delivery receipts (ADR-0053). |
 
 The crypto-only targets keep `rrn-crypto` as their only `rrn-*` dependency; the
 rest pull in `rrn-storage` / `rrn-identity` / `rrn-ledger` / `rrn-protocol`
@@ -67,6 +68,7 @@ cargo fuzz run shamir_reconstruct  -- -max_total_time=60
 cargo fuzz run wallet_decrypt      -- -max_total_time=60
 cargo fuzz run address_parse       -- -max_total_time=60
 cargo fuzz run sealed_delivery     -- -max_total_time=60
+cargo fuzz run dtn_receipt         -- -max_total_time=60
 ```
 
 The longer **audit-prep** run (≥1 hour per target) is a separate, manually
