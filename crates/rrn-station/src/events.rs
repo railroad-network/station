@@ -223,7 +223,9 @@ fn classify(
     if let Ok(confirmation) = from_canonical_bytes::<TransactionConfirmation>(bytes) {
         // The confirmer is the receiver; notify the original sender.
         let (sender, receiver) = parties(snapshot, &confirmation.proposal_id)?;
-        return (signer == receiver.public_key() && member == &sender)
+        return (signer == receiver.public_key()
+            && confirmation.confirmer == receiver
+            && member == &sender)
             .then_some((EventKind::ConfirmationReceived, confirmation.proposal_id));
     }
     if let Ok(settlement) = from_canonical_bytes::<SettlementRecord>(bytes) {
@@ -439,6 +441,16 @@ mod tests {
         }
 
         assert_eq!((seen(&alice), seen(&bob)), before);
+
+        let unconfirmed = append_proposal(&db, &alice, &addr(&bob), 1);
+        let seen_before = seen(&alice);
+        let misnamed = TransactionConfirmation {
+            proposal_id: unconfirmed,
+            confirmer: addr(&mallory),
+            confirmed_at: 1,
+        };
+        log.append(SignedPayload::sign(misnamed, &bob), 0).unwrap();
+        assert_eq!(seen(&alice), seen_before);
     }
 
     #[test]

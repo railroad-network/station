@@ -364,10 +364,10 @@ enum Concern {
 }
 
 /// Whether one entry belongs in a bundle about `people`. A proposal or
-/// confirmation is considered only when signed by the member it names, and a
-/// settlement, cancellation or enrollment record only when signed by the
-/// community `station`: the verifier's replay skips a forged one, so it is never
-/// shipped.
+/// confirmation is considered only when signed by the member it names. A
+/// settlement, cancellation or enrollment record is considered only when signed
+/// by the community `station`: a forged station-kind record is never shipped in a
+/// bundle, and the verifier's replay pins the same key, so the two agree.
 fn concerns(
     entry: &LogEntry,
     people: &HashSet<Address>,

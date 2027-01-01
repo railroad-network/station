@@ -3331,7 +3331,12 @@ impl Core {
                 }
             };
             let listing = touched_listing(&stored.bytes);
-            match log.append_raw(stored, now) {
+            let applied = match is_held_charter(&log, &stored.bytes) {
+                Ok(true) => Ok(None),
+                Ok(false) => log.append_raw(stored, now),
+                Err(e) => Err(e),
+            };
+            match applied {
                 Ok(Some(_)) => {
                     appended += 1;
                     if let Some(id) = listing {
@@ -8694,6 +8699,14 @@ fn charged_of(charged: &BTreeMap<ContractRef, ChargedPeriods>, id: &ContractId) 
         .unwrap_or_default()
 }
 
+/// Whether `bytes` are a charter this log already holds under any key. A charter
+/// names no author (its founders sign inside it) and readers take the latest one,
+/// so a second copy at the tail would bring an older one back.
+fn is_held_charter(log: &AppendLog, bytes: &[u8]) -> rrn_storage::Result<bool> {
+    Ok(from_canonical_bytes::<SignedCharter>(bytes).is_ok()
+        && log.admission_of(&Hash::of(bytes))?.is_some())
+}
+
 /// The station's current SMS sender registry, derived from the log's
 /// `rrn.net.sms_binding` records: the set of MSISDNs currently bound to an
 /// identity, latest-binding-wins per identity, so a member who rebinds to a new
@@ -9009,6 +9022,54 @@ mod tests {
         // Replaying the same good entry is deduped (idempotent).
         assert_eq!(core.do_append_entries(vec![good]), Some(0));
         assert_eq!(core.tail_seq(), 1);
+    }
+
+    #[test]
+    fn a_strangers_copy_of_a_pending_charter_does_not_unpublish_it() {
+        let mut core = test_core().with_role(crate::config::StationRole::Replica);
+        let (writer, f1, f2) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let charter = |signers: &[Keypair]| {
+            create_charter(
+                CharterParams {
+                    version: 1,
+                    community_id: "c".into(),
+                    founding_principles: vec![],
+                    rights_floor: vec![],
+                    governance_structure: Default::default(),
+                    amendment_rules: Default::default(),
+                    founders: vec![addr_of(&f1), addr_of(&f2)],
+                    created_at: 900,
+                    previous_hash: None,
+                },
+                signers,
+            )
+            .unwrap()
+        };
+        let wire = |charter: SignedCharter, publisher: &Keypair| {
+            let signed = SignedPayload::sign(charter, publisher);
+            WireEntry {
+                signer: signed.signer.to_bytes().to_vec(),
+                signature: signed.signature.to_bytes().to_vec(),
+                bytes: to_canonical_bytes(signed.payload),
+            }
+        };
+        let pending = charter(std::slice::from_ref(&f1));
+        let published = charter(&[f1.clone(), f2.clone()]);
+
+        assert_eq!(
+            core.do_append_entries(vec![
+                wire(pending.clone(), &writer),
+                wire(published, &writer),
+                wire(pending, &Keypair::generate()),
+            ]),
+            Some(2)
+        );
+        let latest = latest_charter(&core.db).unwrap().unwrap();
+        assert!(latest.verify_founders().is_ok());
     }
 
     #[test]

@@ -12,7 +12,7 @@
 //! payment; Bob — a member with his own keypair, not a station — confirms
 //! *offline* and his confirmation reaches the writer through the real courier
 //! path (`bundle_submit`, ADR-0020 §3), exactly as a phone's would. The writer
-//! settles. The replica then converges to a byte-identical copy of the writer's
+//! settles. The replica then converges to the same records as the writer's
 //! chain — and refuses any write with the typed read-replica error. (Its own
 //! balance view reads zero: it pins station-signed records to its own key, not
 //! the writer's — the documented signer-pinning residual, asserted below.)
@@ -293,7 +293,7 @@ async fn writer_admits_and_settles_while_a_replica_copies_the_chain() {
     assert_eq!(balance(&client_w, &alice).await, -300);
     assert_eq!(balance(&client_w, &bob).await, 300);
 
-    // 6. The replica converges to a byte-identical copy of the writer's chain,
+    // 6. The replica converges to the records of the writer's chain,
     //    re-chained locally with dedup intact (ADR-0018).
     let db_w = dir_w.path().join(DB_FILE);
     let db_r = dir_r.path().join(DB_FILE);
@@ -316,7 +316,7 @@ async fn writer_admits_and_settles_while_a_replica_copies_the_chain() {
     assert_eq!(
         log_content_set(&db_w),
         log_content_set(&db_r),
-        "the replica must hold a byte-identical copy of the writer's chain"
+        "the replica must hold every record on the writer's chain"
     );
 
     // The replica saw the records by replication, not by admitting them.

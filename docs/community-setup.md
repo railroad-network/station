@@ -205,8 +205,9 @@ replica's log and let it pull again from the start: stop the replica, remove
 `station.db`, `station.db-wal` and `station.db-shm` from its data directory, and
 start it. Never do this on the writer. An older replica could keep a copy of a
 record, signed by someone else, in place of the genuine one. Pulling again over
-the old log adds the genuine record at the end, out of order, and can leave a
-ledger that does not load.
+the old log adds the genuine record at the end, out of order. The replica still
+starts, but that log may no longer load under the community's key, which is what
+it is kept for.
 
 `station peers list` prints the role, the addresses the chain is served to, and
 the peers of whichever station you run it
