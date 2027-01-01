@@ -5382,6 +5382,29 @@ async fn a_voucher_path_that_cannot_be_written_signs_nothing() {
     o.h.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asking_for_a_voucher_without_a_certificate_signs_nothing() {
+    let o = Offline::new().await;
+    let voucher = o.dir.path().join("voucher.txt");
+
+    let stderr = wfail(
+        &o.payer,
+        Some(PASS),
+        &[
+            "pay",
+            &o.receiver_addr,
+            "2.00",
+            "--voucher-out",
+            voucher.to_str().unwrap(),
+        ],
+    )
+    .await;
+
+    assert!(stderr.contains("--cert"), "got: {stderr}");
+    assert_eq!(pending_rows(&o.payer, &o.payer_addr), 0);
+    o.h.shutdown().await;
+}
+
 async fn change_station(home: &Path, address: &str, answer: &str) -> (bool, String, String) {
     let mut cmd = wallet_command(home, "json", &["station", address]);
     cmd.stdin(Stdio::piped())

@@ -340,8 +340,8 @@ pub enum WalletCmd {
         /// the voucher over is paying: the receiver can deliver the payment, and
         /// your time to dispute it starts then, even while you are offline. The
         /// voucher is not encrypted: whoever reads it sees this payment, with its
-        /// amount and note.
-        #[arg(long)]
+        /// amount and note. Needs `--cert`.
+        #[arg(long, requires = "cert")]
         voucher_out: Option<PathBuf>,
     },
     /// Confirm a proposed payment addressed to you.
@@ -1957,7 +1957,7 @@ impl Wallet {
     ) -> Result<()> {
         self.require_signable()?;
         // The voucher is written after the payment is queued, too late to fail.
-        if let (Some(_), Some(path)) = (cert, voucher_out) {
+        if let Some(path) = voucher_out {
             check_writable(path).context("cannot write the voucher, so nothing was signed")?;
         }
         let keypair = self.unlock()?;
