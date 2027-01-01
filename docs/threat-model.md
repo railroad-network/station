@@ -2255,7 +2255,9 @@ core, a panic restarts the station (see the denial-of-service entry below).
   peer's `prev_hash`), dedupes by content hash and signer, and leaves
   `verify_chain` intact; a peer cannot splice a break into our chain. A replica
   therefore keeps two records with the same bytes and different signers, so a
-  copy signed by someone else cannot keep the genuine record out. Balances are *derived*
+  copy signed by someone else cannot keep the genuine record out. The exception
+  is a charter, which it holds by its bytes alone: a charter names no author, its
+  founders sign inside it, and readers take the latest one on the log. Balances are *derived*
   from settlement records keyed by `proposal_id`, so a replayed or duplicated
   settlement record cannot double-apply.
 - *Residual risk:* fork detection across replicas is out of scope (the gossip
