@@ -5100,3 +5100,32 @@ async fn a_confirmation_refused_as_a_fork_says_what_to_do() {
     ));
     h.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_voucher_path_that_cannot_be_written_signs_nothing() {
+    let o = Offline::new().await;
+    let folder = o.dir.path().join("vouchers");
+    std::fs::create_dir(&folder).unwrap();
+    let missing_parent = o.dir.path().join("nowhere").join("voucher.txt");
+
+    for path in [&folder, &missing_parent] {
+        let stderr = wfail(
+            &o.payer,
+            Some(PASS),
+            &[
+                "pay",
+                &o.receiver_addr,
+                "2.00",
+                "--cert",
+                &o.cert_id,
+                "--voucher-out",
+                path.to_str().unwrap(),
+            ],
+        )
+        .await;
+
+        assert!(stderr.contains("nothing was signed"), "got: {stderr}");
+        assert_eq!(pending_rows(&o.payer, &o.payer_addr), 0);
+    }
+    o.h.shutdown().await;
+}

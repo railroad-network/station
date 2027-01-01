@@ -1888,6 +1888,10 @@ impl Wallet {
         voucher_out: Option<&Path>,
     ) -> Result<()> {
         self.require_signable()?;
+        // The voucher is written after the payment is queued, too late to fail.
+        if let (Some(_), Some(path)) = (cert, voucher_out) {
+            check_writable(path).context("cannot write the voucher, so nothing was signed")?;
+        }
         let keypair = self.unlock()?;
         let sender = Address::from_public_key(keypair.public_key());
         let receiver_addr: Address = receiver
@@ -3735,6 +3739,23 @@ impl Wallet {
 // ---------------------------------------------------------------------------
 // Free helpers
 // ---------------------------------------------------------------------------
+
+/// Fails if a file cannot be written at `path`, leaving what is there as it was.
+fn check_writable(path: &Path) -> Result<()> {
+    let existed = path.symlink_metadata().is_ok();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .and_then(|_| {
+            if existed {
+                Ok(())
+            } else {
+                std::fs::remove_file(path)
+            }
+        })
+        .with_context(|| format!("write {}", path.display()))
+}
 
 /// The current Unix time in seconds — read only at the CLI edge.
 fn now() -> i64 {
