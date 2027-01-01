@@ -248,7 +248,8 @@ pub enum Error {
         /// The configured ceiling.
         max: u32,
     },
-    /// No headroom certificate with the given id exists in the log.
+    /// The signing member holds no headroom certificate with the given id: none
+    /// exists, or it is another member's.
     #[error("certificate not found")]
     UnknownCertificate,
     /// The certificate is not `Outstanding` (already returned), so it cannot be
@@ -262,11 +263,6 @@ pub enum Error {
     /// (ADR-0021 §3–§4).
     #[error("certificate misuse: a cert-backed proposal must be a positive-amount spend")]
     CertificateMisuse,
-    /// A cert-backed proposal names a certificate whose member is not the
-    /// proposal's sender — a member may only spend against their own certificate
-    /// (ADR-0021 §3).
-    #[error("certificate belongs to a different member than the proposal's sender")]
-    CertificateWrongMember,
     /// A cert-backed proposal arrived after the certificate's spend-admissibility
     /// boundary — its validity plus the DTN delivery grace and clock skew
     /// ([`escrow::spend_admissible_until`](crate::escrow::spend_admissible_until)),
@@ -382,7 +378,7 @@ rrn_reason::reasons! {
         BadSignature, SenderMismatch, SelfPayment, ConfirmerMismatch, DuplicateProposal,
         FutureDated, InconsistentTimestamp, InvalidWindow, UnknownTransaction, NotAParty,
         MemberMismatch, UnknownCertificate, CertificateNotOutstanding, CertificateMisuse,
-        CertificateWrongMember, CertificateExpired, CertificateOverspent,
+        CertificateExpired, CertificateOverspent,
         CertificateReturnExceeded, ReturnDeclarationInvalid, MemoTooLong, CertBackedSpendLimit,
         EquivocationBlocked,
     }

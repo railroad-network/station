@@ -1322,14 +1322,14 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
 - *Mitigation:* the bypass is gated on a closed set of checks, all against the
   signed certificate on the log, before the floor check is skipped:
   (1) the proposal is a positive-amount spend — a payment request (which debits
-  the *receiver*) cannot ride an escrow (`CertificateMisuse`); (2) the certificate
-  exists (`UnknownCertificate`); (3) its member is the proposal's sender
-  (`CertificateWrongMember`); (4) `now` is at or before the shared
-  `spend_admissible_until` boundary (`CertificateExpired`); (5) the spend fits
+  the *receiver*) cannot ride an escrow (`CertificateMisuse`); (2) the proposal's
+  sender holds the certificate (`UnknownCertificate`, whether nobody holds it or
+  another member does); (3) `now` is at or before the shared
+  `spend_admissible_until` boundary (`CertificateExpired`); (4) the spend fits
   within `cap − consumed` (`CertificateOverspent`) and, once the certificate is
   returned, within `declared − consumed` (`CertificateReturnExceeded`, ADR-0040
   §3), each carrying its amounts structurally for the equivocation evidence, never
-  string-matched; and (6) the certificate has admitted fewer than
+  string-matched; and (5) the certificate has admitted fewer than
   `MAX_CERT_BACKED_SPENDS` spends. Such a spend is outside the nonce sequence
   (ADR-0040 §5, ADR-0041) and skips the proposal's own expiry, which the
   certificate's window replaces (ADR-0040 §6).
@@ -4559,7 +4559,12 @@ pipeline enforces.
   A read-replica derives no membership, so it answers `read_replica` to the
   dispute and equivocation reads instead of guessing who may see a case.
   A member who holds the id of a payment between two others is told it does not
-  exist, by a confirmation, dispute or response of their own as by a read.
+  exist, by a confirmation, dispute or response of their own as by a read. The
+  same holds for another member's headroom certificate (a spend or a return
+  that names it) and for another pair's inquiry or contract (a message, a
+  close, a termination, or a contract signed over the inquiry): the words and
+  the reason code are those for an id nobody has. The refusal can still take
+  longer for a record that exists, which someone holding its id can time.
   A member also learns what follows from their own dealings. A contract
   party sees which periods were charged, and an uncharged one says the buyer
   was at the debt floor. A member who carries another's signed payment to the

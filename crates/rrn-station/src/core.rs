@@ -8192,12 +8192,11 @@ fn map_refusal(e: &rrn_ledger::Error) -> RefusalReason {
         LE::CertificateNotOutstanding | LE::CertificateReturnExceeded { .. } => {
             RefusalReason::CertReturned
         }
-        LE::CertificateWrongMember => RefusalReason::CertWrongMember,
         LE::CertificateExpired => RefusalReason::CertExpired,
         LE::CertificateOverspent { .. } => RefusalReason::CertOverspent,
         // Everything else has no more specific slug: future-dated/inconsistent
         // testimony, wrong dispute state, not-a-party, closed window, over-long
-        // reason, already-responded, member mismatch on a return, invalid state, and
+        // reason, already-responded, a signer other than the named member, and
         // the admission bounds (`MemoTooLong`, `CertBackedSpendLimit`,
         // `EquivocationBlocked`) — none of which warrant a new wire slug.
         _ => RefusalReason::Rejected,

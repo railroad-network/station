@@ -778,7 +778,10 @@ fn check_contract(
     }
     contract.validate()?;
 
-    let inquiry = inquiry.ok_or(ContractError::UnknownInquiry(contract.inquiry_id))?;
+    // To anyone but its two parties an inquiry does not exist.
+    let inquiry = inquiry
+        .filter(|inquiry| inquiry.has_party(signer))
+        .ok_or(ContractError::UnknownInquiry(contract.inquiry_id))?;
 
     // The provider's grant of the inquiry is their acceptance; without it there
     // is no agreement for the buyer to commit to.
@@ -1002,7 +1005,8 @@ pub fn append_contract_termination(
 
 /// The admission check [`append_contract_termination`] runs, without the append:
 /// the contract exists, has no termination yet, and the signer is the party the
-/// termination names. Returns the contract's records when all three hold.
+/// termination names. Returns the contract's records when all three hold. To
+/// anyone but its two parties the contract does not exist.
 pub fn check_contract_termination(
     log: &AppendLog,
     signed: &SignedContractTermination,
@@ -1012,7 +1016,9 @@ pub fn check_contract_termination(
     let term = &signed.payload;
     let signer = Address::from_public_key(signed.signer);
 
-    let Some(records) = contract_records(log, &term.contract_id, station, admits)? else {
+    let Some(records) = contract_records(log, &term.contract_id, station, admits)?
+        .filter(|records| signer == records.buyer() || signer == records.provider())
+    else {
         return Err(ContractError::UnknownContract(term.contract_id).into());
     };
     if let Some(existing) = records.terminated {
@@ -1779,7 +1785,7 @@ mod tests {
         append_service_contract(&mut log, signed, &station.public_key(), &admit_all(), NOW)
             .unwrap();
 
-        // A stranger cannot terminate.
+        // To a stranger there is no such contract.
         let err = append_contract_termination(
             &mut log,
             termination_of(
@@ -1795,7 +1801,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             err,
-            Error::Contract(ContractError::TerminationNotPermitted { .. })
+            Error::Contract(ContractError::UnknownContract(_))
         ));
 
         // Nor may the buyer claim the provider's role.

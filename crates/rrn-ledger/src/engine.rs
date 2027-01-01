@@ -33,8 +33,8 @@ use crate::cache::ledger;
 use crate::credit::{check_floor, CreditConfig};
 use crate::dispute::{dispute_responses, SignedDispute, SignedDisputeResponse};
 use crate::escrow::{
-    spend_admissible_until, CertBreach, CertId, CertSpendRefusal, CertificateStatus,
-    HeadroomCertificate, SignedCertificateRequest, SignedCertificateReturn,
+    spend_admissible_until, CertBreach, CertId, CertSpendRefusal, CertificateState,
+    CertificateStatus, HeadroomCertificate, SignedCertificateRequest, SignedCertificateReturn,
     SignedHeadroomCertificate, MAX_CERT_BACKED_SPENDS,
 };
 use crate::settlement::SettlementConfig;
@@ -101,8 +101,8 @@ impl<'db> Engine<'db> {
     ///
     /// The checks, in order, each with a typed error: the proposal is a
     /// positive-amount spend (the certificate holder must be the debtor — a
-    /// payment request cannot ride an escrow); the certificate exists; its member
-    /// is the proposal's sender; `now` is at or before the shared
+    /// payment request cannot ride an escrow); the proposal's sender holds the
+    /// certificate; `now` is at or before the shared
     /// spend-admissibility boundary ([`spend_admissible_until`]); this spend keeps
     /// cumulative consumption within the cap, and then within the amount a return
     /// declared ([`CertificateState::breach_by`]); and the certificate has room
@@ -121,14 +121,8 @@ impl<'db> Engine<'db> {
         if p.amount_centi <= 0 {
             return Err(Error::CertificateMisuse);
         }
-        let state = snapshot
-            .certificate(cert_id)
-            .ok_or(Error::UnknownCertificate)?;
+        let state = certificate_for(snapshot, cert_id, &p.sender)?;
         let cert = &state.certificate.payload;
-        // A member may only spend against their own certificate.
-        if cert.member != p.sender {
-            return Err(Error::CertificateWrongMember);
-        }
         // Validity + DTN delivery grace + skew — the single shared boundary the
         // reservation-release condition also uses (ADR-0021 §2/§4). Past it the
         // reservation has released, so the spend can never be honored.
@@ -445,8 +439,8 @@ impl<'db> Engine<'db> {
     /// releases and later spends admit up to the declaration.
     ///
     /// Checks, each with a typed error and nothing written on failure: the return
-    /// signature verifies; the signer is the named member; the certificate exists,
-    /// its member matches, and it is still `Outstanding`; and the declaration (the
+    /// signature verifies; the signer is the named member; that member holds the
+    /// certificate and it is still `Outstanding`; and the declaration (the
     /// cap when absent) is at least what was already consumed and at most the
     /// cap. Returning is idempotent
     /// — a second return of the same certificate is refused here as
@@ -472,12 +466,7 @@ impl<'db> Engine<'db> {
         }
 
         let snapshot = self.snapshot()?;
-        let state = snapshot
-            .certificate(&r.cert_id)
-            .ok_or(Error::UnknownCertificate)?;
-        if state.certificate.payload.member != r.member {
-            return Err(Error::MemberMismatch);
-        }
+        let state = certificate_for(&snapshot, &r.cert_id, &r.member)?;
         if !matches!(state.status, CertificateStatus::Outstanding) {
             return Err(Error::CertificateNotOutstanding);
         }
@@ -696,6 +685,19 @@ fn state_for<'s>(
             signer == p.sender.public_key() || signer == p.receiver.public_key()
         })
         .ok_or(Error::UnknownTransaction)
+}
+
+/// Certificate `id` as `member` may be told of it. To anyone but its holder it
+/// does not exist, so that a refusal cannot say that someone holds it.
+fn certificate_for<'s>(
+    snapshot: &'s LedgerSnapshot,
+    id: &CertId,
+    member: &Address,
+) -> Result<&'s CertificateState> {
+    snapshot
+        .certificate(id)
+        .filter(|state| state.certificate.payload.member == *member)
+        .ok_or(Error::UnknownCertificate)
 }
 
 #[cfg(test)]
@@ -2246,7 +2248,7 @@ mod tests {
                 signed_cert_return(&mallory, cert.payload.cert_id, 200, None),
                 200
             ),
-            Err(Error::MemberMismatch)
+            Err(Error::UnknownCertificate)
         ));
     }
 

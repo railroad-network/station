@@ -347,11 +347,11 @@ fn wrong_member_returned_negative_and_unknown_are_each_refused() {
         Err(Error::UnknownCertificate)
     ));
 
-    // Wrong member: mallory signs a spend against alice's certificate.
+    // To mallory, alice's certificate does not exist.
     let wrong = cert_proposal(&db, &station, &mallory, &bob, 100, cert, now);
     assert!(matches!(
         engine.submit_proposal(wrong, now),
-        Err(Error::CertificateWrongMember)
+        Err(Error::UnknownCertificate)
     ));
 
     // Neither a negative amount (a payment request) nor a zero amount is a spend
