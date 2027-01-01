@@ -239,17 +239,21 @@ impl Evidence {
                     reason: CancelReason::DisputeUpheld,
                     cancelled_at,
                 } => {
+                    // Only a confirmation proven false costs standing, so a
+                    // confirmer who raised the dispute pays nothing, and the
+                    // sender, who confirmed nothing, never does (ADR-0046).
+                    let confirmer = proposal.payload.receiver;
+                    if admission.dispute_raiser == Some(confirmer) {
+                        continue;
+                    }
                     // Penalties are not gated on enrollment (ADR-0038 §8).
-                    dispute_penalties
-                        .entry(proposal.payload.receiver)
-                        .or_default()
-                        .push(Event {
-                            time: *cancelled_at,
-                            // Always set by the cancellation that produced this
-                            // state; were it missing, counting the penalty in
-                            // every prefix errs toward lower standing.
-                            seq: admission.cancellation_seq.unwrap_or(0),
-                        });
+                    dispute_penalties.entry(confirmer).or_default().push(Event {
+                        time: *cancelled_at,
+                        // Always set by the cancellation that produced this
+                        // state; were it missing, counting the penalty in
+                        // every prefix errs toward lower standing.
+                        seq: admission.cancellation_seq.unwrap_or(0),
+                    });
                 }
                 _ => {}
             }

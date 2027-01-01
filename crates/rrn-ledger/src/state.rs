@@ -345,6 +345,10 @@ pub struct AdmissionTimes {
     pub dispute_seq: Option<u64>,
     /// Admission-clock reading of the dispute entry, once disputed.
     pub dispute_admitted_at: Option<i64>,
+    /// Who raised the dispute, once disputed. Kept here because a state that
+    /// leaves `Disputed` drops the dispute record, and who loses standing turns
+    /// on it (ADR-0046).
+    pub dispute_raiser: Option<Address>,
     /// Log seq of the station-signed settlement entry that closed the
     /// transaction to `Settled`, once settled. Reputation reads it to score a
     /// member over a shorter prefix than the snapshot's (ADR-0038 §11).
@@ -892,6 +896,7 @@ impl LedgerSnapshot {
                 if let Some(admission) = self.admissions.get_mut(&dispute.proposal_id) {
                     admission.dispute_seq = Some(entry.seq);
                     admission.dispute_admitted_at = Some(entry.created_at);
+                    admission.dispute_raiser = Some(dispute.raiser);
                 }
             }
         }
