@@ -47,6 +47,11 @@ use crate::rpc_envelope::ChannelError;
 /// as the operator socket's request line; every other request is far smaller.
 const MOBILE_BODY_LIMIT: usize = crate::rpc_client::LOCAL_REQUEST_LINE_LIMIT;
 
+/// The longest a `/subscribe` with a cursor past the end of the log is held:
+/// under the 8 s a phone's background check waits, and not zero, so an app that
+/// ignores a lower cursor does not ask again in a tight loop.
+const PAST_END_HOLD: Duration = Duration::from_secs(3);
+
 /// Router state: the core handle, how long a `/subscribe` is held open, and
 /// what callers may hold open meanwhile.
 #[derive(Clone)]
@@ -199,6 +204,7 @@ async fn rpc(
 /// `last_seen_event_id` cursor). The handler authenticates through the core, then
 /// either returns pending events immediately or parks on the log-tail signal
 /// until an event is appended or `subscribe_hold` elapses (an empty heartbeat).
+/// A cursor past the end of the log is held no longer than [`PAST_END_HOLD`].
 /// The response is the same sealed reply shape, carrying `{last_seen_event_id,
 /// events}` as its result. A request that waits holds one of the member's few
 /// waiting places, and is answered `429` if a newer one takes it.
@@ -221,6 +227,7 @@ async fn subscribe(
         Ok(SubscribeOutcome::Waiting {
             member,
             last_seen,
+            past_end,
             binding,
             reported,
         }) => {
@@ -228,7 +235,11 @@ async fn subscribe(
                 return Err(too_many_waiting());
             };
             let mut tail = core.log_tail_watch();
-            let hold = tokio::time::sleep(state.subscribe_hold);
+            let hold = tokio::time::sleep(if past_end {
+                state.subscribe_hold.min(PAST_END_HOLD)
+            } else {
+                state.subscribe_hold
+            });
             tokio::pin!(hold);
             loop {
                 tokio::select! {
