@@ -328,9 +328,11 @@ impl TransactionState {
 
 /// Station-local admission metadata for one transaction's lifecycle records
 /// (ADR-0022): the log positions and admission-clock readings of the entries
-/// that produced the current state, and who raised its dispute. Local and unsigned — for display and for
+/// that produced the current state. Local and unsigned — for display and for
 /// window arithmetic on the admitting station only, never signed content (see
 /// ADR-0022 §1). Settlement and dispute windows are re-anchored onto these.
+/// [`dispute_raiser`](Self::dispute_raiser) is the exception: it is read from
+/// the signed dispute record, so every replay agrees on it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdmissionTimes {
     /// Log seq of the admitting proposal entry.

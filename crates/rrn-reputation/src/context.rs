@@ -24,6 +24,8 @@
 //!   trade before its confirmation's entry, voucher and subject before the
 //!   vouch's. A self-send earns nothing. A confirmation is credited to its
 //!   confirmer only once its transaction settles. Penalties are not gated.
+//! - **Upheld disputes (ADR-0046).** One costs the confirmer unless the
+//!   confirmer raised it, at most once a week for each proposer.
 //! - **Event times (§9).** Trades and confirmations count at the station-signed
 //!   `settled_at`; vouches at `issued_at`, which the live vouch doors bound to
 //!   the station clock. No event time is a log entry's `created_at`.

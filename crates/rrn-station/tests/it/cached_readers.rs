@@ -943,7 +943,7 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
                 ));
             }
             if upholding {
-                script.now += params.appeal_window_seconds;
+                script.now += params.appeal_window_seconds + 1;
                 let resolved = resolve(db, &founders, station, &id, &params, &[], script.now);
                 out.push(format!("{resolved:?}"));
                 return out.join(",");
@@ -1753,6 +1753,43 @@ fn between() -> impl Strategy<Value = Between> {
         1 => Just(Between::ForeignCommit),
         1 => Just(Between::RolledBackBatch),
     ]
+}
+
+/// The random script seldom reaches an upheld dispute, so one raised by each
+/// party is upheld here.
+#[test]
+fn cached_reads_equal_fresh_reads_of_upheld_disputes() {
+    let mut cached = Database::open_in_memory().unwrap();
+    cached.keep_caches();
+    migrations::run(&cached).unwrap();
+    let plain = Database::open_in_memory().unwrap();
+    migrations::run(&plain).unwrap();
+    let cast = Cast::new();
+    let mut script = open_community(&cached, &cast);
+    let mut same = open_community(&plain, &cast);
+    let probes = [u64::MAX, tail(&plain)];
+    assert_eq!(
+        answers(&cached, &cast, &script, &probes),
+        answers(&plain, &cast, &same, &probes)
+    );
+
+    for flag in [true, false] {
+        let step = Step {
+            op: Op::UpholdNewDispute,
+            a: 0,
+            b: 0,
+            c: 0,
+            flag,
+            gap: 0,
+        };
+        let answered = apply(&cached, &cast, &mut script, &step);
+        assert_eq!(answered, apply(&plain, &cast, &mut same, &step));
+        assert!(answered.ends_with("Ok(Upheld)"), "{answered}");
+        assert_eq!(
+            answers(&cached, &cast, &script, &probes),
+            answers(&plain, &cast, &same, &probes)
+        );
+    }
 }
 
 proptest! {

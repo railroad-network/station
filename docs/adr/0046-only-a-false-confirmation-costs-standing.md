@@ -41,9 +41,11 @@ proposer. The pair is **ordered**: a penalty against A for a payment from B neve
 stands in for one against B for a payment from A.
 
 The week is the one the credit cap uses (ADR-0038 §10): 604,800 seconds,
-trailing and half-open. The first ruling in log order counts. A later one counts
-only when no counted ruling of the same pair falls in the 604,800 seconds up to
-it, so a ruling that did not count holds nothing off.
+trailing and half-open. Rulings are taken in the order of their times, as credit
+takes events, and the first counts. That is the first in log order unless the
+station's clock has stepped back. A later one counts only when no counted ruling
+of the same pair falls in the 604,800 seconds up to it, so a ruling that did not
+count holds nothing off.
 
 A ruling is timed by the station-signed `cancelled_at`. The station writes its
 admission clock into that field (ADR-0022), so no time a party wrote moves the
