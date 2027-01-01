@@ -1624,9 +1624,17 @@ members; four hours. Take a `station backup` first.
 
 **The adversary's brief** (choose two or three; the software should catch every one):
 
-1. Sign the same certificate twice to two different receivers (expect the
-   second refused as an overspend and the member's standing gone — do this
-   with a throwaway identity or accept the consequence).
+1. Spend from two copies of one wallet, with a throwaway identity: the penalty
+   is real. Before the cut, the throwaway makes one payment and runs
+   `rrn wallet submit`. Then put a copy of its `member.rrnwallet` on a second
+   laptop, run `rrn wallet init --station <rrn1…> --restore <copy>` and
+   `rrn wallet pair --url <host:port>`, confirm the pair, and run
+   `rrn wallet sync`. During the
+   outage, sign one payment on each laptop and send both to the station.
+   Expect: the one that arrives second is refused `outbox-fork`, the member's
+   standing drops to nothing, and a jury case opens. Going over a
+   certificate's limit cannot be drilled this way: `rrn wallet` refuses to
+   sign it.
 2. Hand a courier a bundle with one record deleted (expect: the rest lands,
    the author re-sends the missing one later).
 3. Re-scan the same sheet twice (expect: same receipt, nothing double-counted).
@@ -1642,7 +1650,8 @@ outcome. Afterwards verify with the steward:
   members; the harness's `assert_conservation` is the software version);
 - no record was silently lost — everything on the log sheet has a receipt or a
   known re-send;
-- exactly the planted double-spend was flagged, and nothing honest was;
+- the two-copy spend, if you planted it, was flagged
+  (`rrn dispute equivocation list`), and nothing honest was;
 - no settlement happened before its window elapsed from *arrival*;
 - the ceremony completed with the holders you actually had.
 
