@@ -841,14 +841,12 @@ fn a_party_appeals_a_jury_ruling_and_the_electorate_overturns_it() {
         Resolution::AwaitingAppeal
     );
 
-    // The losing party (sender) appeals; the electorate rejects the dispute,
-    // overturning the jury.
     open_escalation(
         &db,
         &[],
         &p,
         ANCHOR,
-        signed_escalation(&tx, &alice, EscalationReason::Appeal, T + 20),
+        signed_escalation(&tx, &bob, EscalationReason::Appeal, T + 20),
         T + 20,
         &test_station().public_key(),
     )
@@ -1715,7 +1713,7 @@ fn jurors_cannot_backdate_a_ruling_to_erase_the_appeal_window() {
         &[],
         &p,
         ANCHOR,
-        signed_escalation(&tx, &alice, EscalationReason::Appeal, T + 1100),
+        signed_escalation(&tx, &bob, EscalationReason::Appeal, T + 1100),
         T + 1100,
         &test_station().public_key(),
     )
@@ -2157,7 +2155,7 @@ fn an_appeal_from_a_slightly_fast_clock_is_accepted_up_to_the_tolerance() {
             &[],
             &p,
             ANCHOR,
-            signed_escalation(&tx, &alice, EscalationReason::Appeal, opened_at),
+            signed_escalation(&tx, &bob, EscalationReason::Appeal, opened_at),
             T + 20,
             &test_station().public_key(),
         )

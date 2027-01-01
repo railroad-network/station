@@ -66,6 +66,8 @@ pub use rrn_ledger::dispute::DEFAULT_DISPUTE_WINDOW_SECONDS;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
+use crate::escalation::EscalationReason;
+
 /// The number of rulings that make a jury: three, so a single bad or bought juror
 /// is outvoted and a clean 2–1 still terminates (ADR-0014 §3).
 pub const PANEL_SIZE: usize = 3;
@@ -197,13 +199,16 @@ pub enum Error {
     /// a panel.
     #[error("the dispute cannot be escalated for the stated reason right now")]
     NotEscalatable,
-    /// Too few can vote for a cannot-seat vote to change anything, so it is not
-    /// opened. It may be asked again until the dispute's window closes.
-    #[error(
-        "too few members can vote to change anything yet; ask again later, before the \
-         dispute's window closes"
-    )]
-    TooFewVoters,
+    /// The member appealing a ruling is the side it went for (ADR-0045).
+    #[error("the jury ruled your way, so only the other side may appeal")]
+    RuledForYou,
+    /// Too few can vote for a vote to change anything, so none is opened
+    /// (ADR-0045).
+    #[error("{}", too_few_voters(*.asked))]
+    TooFewVoters {
+        /// Which vote was asked for.
+        asked: EscalationReason,
+    },
     /// The dispute has already been escalated; a dispute escalates at most once.
     #[error("this dispute has already been escalated")]
     AlreadyEscalated,
@@ -244,6 +249,19 @@ pub enum Error {
     RequesterNotEstablished,
 }
 
+fn too_few_voters(asked: EscalationReason) -> &'static str {
+    match asked {
+        EscalationReason::CannotSeat => {
+            "too few members can vote to change anything yet; ask again later, before the \
+             dispute's window closes"
+        }
+        EscalationReason::Appeal => {
+            "there is no appeal to make: fewer than two members can vote on it, and one vote \
+             can change nothing"
+        }
+    }
+}
+
 /// Convenience alias for dispute results.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -267,6 +285,7 @@ rrn_reason::reasons! {
         AlreadyVoted => "already_voted",
         NotEscalatable => "not_escalatable",
         AlreadyEscalated => "already_escalated",
+        RuledForYou => "ruled_for_you",
         TooFewVoters => "too_few_voters",
         VoterNotEstablished => "voter_not_established",
         NotReseatable => "not_reseatable",

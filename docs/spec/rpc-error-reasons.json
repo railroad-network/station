@@ -240,8 +240,16 @@
         "submit_escalation"
       ],
       "params": {},
+      "reason": "dispute.ruled_for_you",
+      "sentence": "The jury ruled your way, so only the other side can appeal."
+    },
+    {
+      "methods": [
+        "submit_escalation"
+      ],
+      "params": {},
       "reason": "dispute.too_few_voters",
-      "sentence": "Too few members can vote yet to change anything. Ask again later, while the dispute is open."
+      "sentence": "Too few members can vote to change anything, so no vote was opened."
     },
     {
       "methods": [

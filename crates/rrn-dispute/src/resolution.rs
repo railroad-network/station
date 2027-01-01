@@ -260,8 +260,10 @@ pub fn append_verdict(
 /// ([`Error::WindowClosed`]); a reason that does not
 /// match the dispute's state — an appeal without a jury ruling, or a cannot-seat
 /// escalation when the pool can in fact seat a panel ([`Error::NotEscalatable`]);
-/// or a cannot-seat escalation while too few can vote for it to change anything
-/// ([`Error::TooFewVoters`]), which may be asked again (ADR-0045).
+/// a cannot-seat escalation while too few can vote for it to change anything
+/// ([`Error::TooFewVoters`]), which may be asked again; an appeal by the side the
+/// ruling went for ([`Error::RuledForYou`]); or an appeal too few can vote on
+/// ([`Error::TooFewVoters`]) (ADR-0045).
 pub fn open_escalation(
     db: &Database,
     founders: &[Address],
@@ -313,17 +315,40 @@ pub fn open_escalation(
 
     // A dispute escalates once, so a vote nobody could win is not opened. The
     // voters are fixed at the log position the record would take.
-    if record.reason == EscalationReason::CannotSeat {
+    let voters = || -> Result<usize> {
         let position = AppendLog::new(db).tail()?.map_or(0, |tail| tail.seq);
         let voters = escalation_electorate(db, founders, &info, admitted_at, position, station)?;
-        if !enough_voters(voters.len() as u32) {
-            return Err(Error::TooFewVoters);
+        Ok(voters.len())
+    };
+    let refusal = match (record.reason, jury.panel.decision) {
+        (EscalationReason::Appeal, Some(ruling)) => {
+            appeal_refusal(&info, ruling.outcome, &record.initiator, voters)?
         }
+        _ => (!enough_voters(voters()?)).then_some(Error::TooFewVoters {
+            asked: record.reason,
+        }),
+    };
+    if let Some(refusal) = refusal {
+        return Err(refusal);
     }
 
     AppendLog::new(db).append(escalation, now)?;
     tracing::info!(tx = ?record.proposal_id, reason = ?record.reason, "escalation opened");
     Ok(())
+}
+
+pub(crate) fn appeal_refusal(
+    info: &DisputedInfo,
+    ruling: DisputeOutcome,
+    who: &Address,
+    voters: impl FnOnce() -> Result<usize>,
+) -> Result<Option<Error>> {
+    if *who != info.losing_side(ruling) {
+        return Ok(Some(Error::RuledForYou));
+    }
+    Ok((!enough_voters(voters()?)).then_some(Error::TooFewVoters {
+        asked: EscalationReason::Appeal,
+    }))
 }
 
 /// Records an established member's signed ballot in an open escalation.

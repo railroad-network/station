@@ -43,7 +43,8 @@ sends.
 | `dispute.window_closed` |  | `submit_verdict`, `submit_escalation`, `submit_escalation_ballot`, `submit_equivocation_ballot` | The time for this has passed. |
 | `dispute.already_voted` |  | `submit_verdict`, `submit_escalation_ballot`, `submit_equivocation_ballot` | You’ve already voted. |
 | `dispute.not_escalatable` |  | `submit_escalation` | This dispute can’t be escalated right now. |
-| `dispute.too_few_voters` |  | `submit_escalation` | Too few members can vote yet to change anything. Ask again later, while the dispute is open. |
+| `dispute.ruled_for_you` |  | `submit_escalation` | The jury ruled your way, so only the other side can appeal. |
+| `dispute.too_few_voters` |  | `submit_escalation` | Too few members can vote to change anything, so no vote was opened. |
 | `dispute.already_escalated` |  | `submit_escalation` | This dispute has already gone to the community. |
 | `dispute.voter_not_established` |  | `submit_escalation_ballot` | Only members who were established when this went to the community can vote. |
 | `dispute.not_reseatable` |  | `submit_equivocation_reseat` | This case can’t get a new jury right now. |

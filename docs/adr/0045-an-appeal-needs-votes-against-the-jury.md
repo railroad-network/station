@@ -147,3 +147,22 @@ to free it five days after it was opened.
 
 This replaces what "Consequences" says about opening that vote while one member
 can vote.
+
+## Clarification (2027-01-01) — who may appeal
+
+§2 gives "a party" two days to appeal, and the station took an appeal from
+either. A dispute escalates once, so the side that won could open it and leave
+the side that lost with none, at a moment of its choosing.
+
+The station now takes an appeal only from the side the ruling went against. A
+dispute asks to cancel the payment, so a ruling that cancels it goes against the
+side that did not raise the dispute, and one that lets it stand goes against the
+side that did. The other side is refused with `dispute.ruled_for_you`.
+
+It also takes none while fewer than two members can vote on it, counted at the
+log position the record would take, and refuses with `dispute.too_few_voters`.
+A losing side with too few voters simply has no appeal to make, and the ruling
+stands. One is accepted only if two become able to vote before the two days end.
+
+A refusal records nothing. An appeal already on a log replays as before: these
+are checks at admission. `my_cases` asks for an appeal by the same rule.

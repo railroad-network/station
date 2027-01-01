@@ -136,3 +136,10 @@ between two replies can shift another across the boundary, so one pass can miss
 a case. A client therefore drops a case it already knew only when two passes in
 a row do not list it. The cards that ask for a move come first, so the first
 reply is the one that matters most.
+
+## Clarification (2027-01-01) — the appeal the station takes
+
+§3 says the station would accept an appeal while fewer than two members could
+vote. It no longer does
+([ADR-0045](0045-an-appeal-needs-votes-against-the-jury.md), "who may appeal"),
+so the card and the write gate ask and take the same appeals.

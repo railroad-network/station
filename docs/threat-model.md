@@ -1762,8 +1762,9 @@ a member is being asked to judge or vote; that a payment is contested.
 
 #### Appealing a ruling to the community (ADR-0045)
 
-Either party may put a jury's ruling to the established members, and where fewer
-than two can be called may ask them instead, once two can vote. **Assets:** that losing and then
+The side a jury ruled against may put the ruling to the established members.
+Where fewer than two can be called, either party may ask them instead, once two
+can vote. **Assets:** that losing and then
 appealing wins nothing by itself; that the losing side always has time to appeal;
 that no payment moves while it can still be contested.
 
@@ -1776,6 +1777,13 @@ that no payment moves while it can still be contested.
 - *Threat: a late ruling leaves no time to appeal or vote.*
 - *Mitigation:* two days to appeal from the ruling and five to vote from the
   appeal, whatever the day, and nothing is enacted until they have passed.
+- *Threat: the side that won uses up the dispute's one vote before the side that
+  lost can.*
+- *Mitigation:* an appeal is taken only from the side the ruling went against.
+- *Threat: the one appeal is spent while nobody could win it.*
+- *Mitigation:* none is taken while fewer than two members can vote on it.
+- *Residual:* a losing side in that position has no appeal, and the ruling
+  stands unless two become able to vote within its two days.
 - *Threat: a party uses up the dispute's one vote while nobody could win it.*
 - *Mitigation:* the vote with no ruling behind it is not opened while fewer than
   two can vote, and may be asked again until day 14.

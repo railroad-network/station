@@ -7,6 +7,8 @@
 //! phone uses. Every ruling, ballot and appeal is signed over the id the member
 //! typed, never one the station sent back.
 
+use std::collections::HashSet;
+
 use rrn_dispute::docket::{Card, CardKind, CardRole, Cases, Move, Outcome, Stage};
 use rrn_dispute::escalation::{
     EscalationBallot, EscalationReason, EscalationRecord, SignedEscalation, SignedEscalationBallot,
@@ -66,6 +68,9 @@ pub enum WalletDisputeCmd {
     },
     /// Put a jury's ruling to the community, within two days of it. Needs the
     /// station.
+    ///
+    /// Only the side the ruling went against can, and only while two members can
+    /// vote on it.
     ///
     /// The ruling stands unless the votes against it outnumber those for it,
     /// number at least three (two where fewer than five can vote) and are at
@@ -137,9 +142,11 @@ fn refusal_words(reason: &str) -> Option<&'static str> {
             "the time for this has passed. `rrn wallet dispute show <tx>` says where it stands."
         }
         "dispute.too_few_voters" => {
-            "too few members can vote yet to change anything, so the vote was not opened. Ask \
-             again later, while the dispute is open."
+            "too few members can vote to change anything, so no vote was opened. For an appeal \
+             that means there is none to make. Where no jury could be called, ask again later, \
+             while the dispute is open."
         }
+        "dispute.ruled_for_you" => "the jury ruled your way, so only the other side may appeal.",
         "dispute.not_disputed" | "ledger.not_disputed" => NO_PART,
         "dispute.already_escalated" => {
             "this dispute has already gone to the community, which it can do only once. \
@@ -258,6 +265,32 @@ fn how(next: Move, tx_id: &str) -> String {
         Move::Vote => ("vote", " <cancel|stand>"),
     };
     format!("rrn wallet dispute {verb} {tx_id}{rest}")
+}
+
+const MOST_CASES: usize = 5_000;
+
+/// The pages of `my_cases`, put together as they arrive (ADR-0048).
+#[derive(Default)]
+struct Listing {
+    cards: Vec<Card>,
+    more: usize,
+    next_skip: usize,
+    seen: HashSet<String>,
+}
+
+impl Listing {
+    fn take(&mut self, page: Cases) -> bool {
+        let known = self.cards.len();
+        self.next_skip += page.cards.len();
+        self.more = page.more;
+        let seen = &mut self.seen;
+        self.cards.extend(
+            page.cards
+                .into_iter()
+                .filter(|card| seen.insert(card.case_id.clone())),
+        );
+        page.more > 0 && self.cards.len() > known && self.next_skip < MOST_CASES
+    }
 }
 
 /// The station's cards, with every id re-encoded from its bytes: ids are
@@ -462,7 +495,8 @@ impl Shown {
             ),
             "pending" => format!("with the jury, which has until {}", utc(self.jury_until)),
             "awaiting_appeal" => format!(
-                "the jury has ruled; the side it went against can appeal until {}",
+                "the jury has ruled; the side it went against can appeal until {}, if two members \
+                 can vote on it",
                 until(self.appeal_closes_at)
             ),
             "escalation_pending" => {
@@ -652,10 +686,19 @@ impl Wallet {
     }
 
     async fn my_cases(&self, client: &ChannelClient, keypair: &Keypair) -> Result<Cases> {
-        let reply = self.ask(client, keypair, "my_cases", json!({})).await?;
-        serde_json::from_value(reply)
-            .map(hex_ids)
-            .context("decode the station's cases")
+        let mut listing = Listing::default();
+        loop {
+            let params = json!({ "skip": listing.next_skip });
+            let reply = self.ask(client, keypair, "my_cases", params).await?;
+            let page = serde_json::from_value(reply).context("decode the station's cases")?;
+            if !listing.take(page) {
+                break;
+            }
+        }
+        Ok(hex_ids(Cases {
+            cards: listing.cards,
+            more: listing.more,
+        }))
     }
 
     async fn dispute_list(&self, fmt: Format) -> Result<()> {
@@ -900,10 +943,8 @@ impl Wallet {
             bail!("only the payer or the payee can put a dispute to the community");
         }
         if reason == EscalationReason::Appeal && shown.ruled_for_you() {
-            bail!(
-                "the jury ruled your way, so an appeal of yours could only turn that against you. \
-                 Nothing was sent."
-            );
+            let why = refusal_words("dispute.ruled_for_you").unwrap_or_default();
+            bail!("{why} Nothing was sent.");
         }
         let record = EscalationRecord {
             proposal_id: TransactionId(Hash::from_bytes(parse_hash(tx_id)?)),
@@ -978,6 +1019,19 @@ mod tests {
             ends_at: 0,
             outcome: None,
         }
+    }
+
+    #[test]
+    fn a_station_that_ignores_skip_is_asked_twice_and_lists_each_case_once() {
+        let page = || Cases {
+            cards: vec![card(&"ab".repeat(32))],
+            more: 3,
+        };
+        let mut listing = Listing::default();
+
+        assert!(listing.take(page()));
+        assert!(!listing.take(page()));
+        assert_eq!((listing.cards.len(), listing.more), (1, 3));
     }
 
     #[test]

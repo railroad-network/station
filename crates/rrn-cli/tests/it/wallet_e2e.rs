@@ -33,7 +33,9 @@ use rrn_ledger::escrow::{
 };
 use rrn_ledger::settlement::SettlementConfig;
 use rrn_ledger::state::{LedgerSnapshot, TransactionState};
-use rrn_ledger::transaction::{SignedProposal, TransactionId, TransactionProposal};
+use rrn_ledger::transaction::{
+    SignedProposal, TransactionConfirmation, TransactionId, TransactionProposal,
+};
 use rrn_protocol::bundle::{Bundle, EntryEnvelope};
 use rrn_protocol::delivery::{
     SealedAnswer, SealedDelivery, ANSWER_CONTEXT, ANSWER_FIRST_BYTE, MAX_DELIVERY_BYTES,
@@ -6762,6 +6764,68 @@ async fn card(home: &Path, id: &str) -> serde_json::Value {
         .find(|card| card["case_id"] == id)
         .cloned()
         .unwrap_or(serde_json::Value::Null)
+}
+
+fn append_disputed_payment(
+    log: &mut AppendLog,
+    payer: &Keypair,
+    payee: &Keypair,
+    nonce: u64,
+    at: i64,
+) {
+    let of = |kp: &Keypair| Address::from_public_key(kp.public_key());
+    let proposal =
+        TransactionProposal::new(of(payer), of(payee), 100, None, nonce, at, i64::MAX / 2);
+    let id = proposal.id;
+    log.append(SignedPayload::sign(proposal, payer), at)
+        .unwrap();
+    let confirmation = TransactionConfirmation {
+        proposal_id: id,
+        confirmer: of(payee),
+        confirmed_at: at,
+    };
+    log.append(SignedPayload::sign(confirmation, payee), at)
+        .unwrap();
+    let dispute = DisputeRecord {
+        proposal_id: id,
+        raiser: of(payer),
+        reason: "never arrived".into(),
+        evidence_hash: None,
+        opened_at: at,
+    };
+    log.append(SignedPayload::sign(dispute, payer), at).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_and_sync_read_past_the_fiftieth_case() {
+    let cases = rrn_dispute::docket::MAX_CARDS + 1;
+    let h = Harness::start_at(false, now_secs() - 3 * 86_400).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (j1, j1_addr) = init_wallet(dir.path(), "j1", &h.station_addr).await;
+    let (j2, _) = init_wallet(dir.path(), "j2", &h.station_addr).await;
+    let (j3, _) = init_wallet(dir.path(), "j3", &h.station_addr).await;
+    charter_with_founders(&h, &[&j1, &j2, &j3]).await;
+    {
+        let db = Database::open(&h._dir.path().join("station.db")).unwrap();
+        let mut log = AppendLog::new(&db);
+        let (payer, payee) = (Keypair::generate(), Keypair::generate());
+        for nonce in 0..cases as u64 {
+            append_disputed_payment(&mut log, &payer, &payee, nonce, h.station.clock().now());
+        }
+    }
+    h.station.clock().set(now_secs());
+    pair_and_confirm(&h, &j1, &j1_addr).await;
+
+    let listed = wjson(&j1, &["dispute", "list"]).await;
+    assert_eq!(listed["cases"].as_array().unwrap().len(), cases, "{listed}");
+    assert_eq!(listed["not_shown"], 0);
+    let synced = wjson(&j1, &["sync"]).await;
+    assert_eq!(
+        synced["waiting"].as_array().unwrap().len(),
+        cases,
+        "{synced}"
+    );
+    h.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
