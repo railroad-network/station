@@ -1625,6 +1625,12 @@ while the case is open; the payments inside an equivocation's evidence.
 - *Residual:* after the ruling everyone with a role sees the count, and in a small
   community a unanimous one says how each ruled. The operator sees every ruling
   as it arrives.
+- *Threat: a member tests a guess of how a juror ruled.* A ruling is the payment,
+  the juror, one choice and a time in seconds, and a bundle answers `known` for a
+  record the log holds. A party could sign guesses with their own key and carry
+  hundreds at a time.
+- *Mitigation:* `known` is answered only for the copy the log holds under the key
+  that signed the carried record, which nobody but the juror can produce.
 - *Threat: tampering — the station shows a juror words a party did not write.*
 - *Mitigation:* the `dispute` reply carries each side's signed record, and
   `dispute_statement_open` checks its signature, payment and author.

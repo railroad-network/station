@@ -42,6 +42,10 @@ count is withheld, which the reply says (`votes_hidden`). Once two rulings
 agree, everyone with a role is shown the count. The station sends no member
 another juror's name, before or after.
 
+Nor can a member test a guess. A ruling is short enough to guess, so a carried
+record is answered `known` only when the log holds it under the key that signed
+the carried copy.
+
 **Decided for the pilot:** the names stay hidden from the parties after the
 ruling too, who are given the result and the count. This is open to change after
 the pilot: a name can be shown later, and a name once shown cannot be taken back.

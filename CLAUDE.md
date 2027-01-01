@@ -351,7 +351,8 @@ is dated in `fuzz/rust-toolchain.toml`.
   while connected, spent against offline; capped, time-limited, returnable (ADR-0021).
 - **Equivocation** — two conflicting commitments signed by one member (two spends on one
   certificate, or any two records at one outbox position); provable from the log, zeroes
-  reputation, opens a jury case, whose evidence any paired member can read (ADR-0025).
+  reputation, opens a jury case (ADR-0025), whose evidence only those with a part in it
+  can read (ADR-0044).
 - **Writer / replica** — the one station that owns and appends to a community's log, vs. a
   read-only copy that pulls the chain and admits nothing (ADR-0020 §7).
 - **Courier** — anyone who physically carries bundles/receipts/sheets; needs no trust to

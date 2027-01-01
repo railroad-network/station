@@ -5268,12 +5268,13 @@ impl Core {
             // below pushes exactly one outcome, at this index.
             deliveries.push((record_hash.to_bytes(), author, outcomes.len()));
             let entry_hash = entry.entry_hash().to_bytes();
-            if entry.record_bytes.len() > MAX_MEMBER_RECORD_BYTES
-                && AppendLog::new(&self.db)
-                    .admission_of(&record_hash)
-                    .map_err(|e| BundleIngestError::Internal(e.to_string()))?
-                    .is_none()
-            {
+            // The copy of this record the log holds under its own signer's key.
+            // Another key's copy is not it: a ruling is short enough to guess,
+            // and `known` for a guess would say how a juror ruled (ADR-0044).
+            let held = AppendLog::new(&self.db)
+                .entry_signed_by(&record_hash, &entry.record_signer)
+                .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
+            if entry.record_bytes.len() > MAX_MEMBER_RECORD_BYTES && held.is_none() {
                 outcomes.push(refused(record_hash, RefusalReason::Rejected));
                 continue;
             }
@@ -5349,13 +5350,10 @@ impl Core {
 
             // (c) Dedup against the log: a record already admitted answers
             // `known` with its sequence — never re-admitted.
-            if let Some((seq, _)) = AppendLog::new(&self.db)
-                .admission_of(&record_hash)
-                .map_err(|e| BundleIngestError::Internal(e.to_string()))?
-            {
+            if let Some(held) = held {
                 outcomes.push(Outcome {
                     record_hash,
-                    disposition: Disposition::Known { seq },
+                    disposition: Disposition::Known { seq: held.seq },
                 });
                 continue;
             }
@@ -5441,9 +5439,10 @@ impl Core {
                         // Enforce the same Tier-2 staking gate the live paths do
                         // — a confirmation must clear it however it is
                         // carried, so DTN is not a bypass. Keyed on the record's
-                        // own confirmer.
+                        // signer.
+                        let confirmer = Address::from_public_key(signer);
                         if self
-                            .tier2_confirmation_gate(&payload.proposal_id, &payload.confirmer, now)
+                            .tier2_confirmation_gate(&payload.proposal_id, &confirmer, now)
                             .map_err(|e| BundleIngestError::Internal(e.to_string()))?
                             .is_some()
                         {
@@ -6216,9 +6215,9 @@ impl Core {
     ///
     /// A confirmation of a Tier-2 proposal requires `confirmer` to clear the
     /// Member band, unless the community is still in bootstrap grace (ADR-0015).
-    /// Returns `Ok(None)` when the confirmation may proceed (the proposal is
-    /// Tier 1, or Tier 2 and the confirmer is eligible) and `Ok(Some((composite,
-    /// established)))` when the gate refuses — the confirmer's composite standing
+    /// Returns `Ok(None)` when the gate has nothing to say (the proposal is
+    /// Tier 1, `confirmer` is not its receiver, or they are eligible) and
+    /// `Ok(Some((composite, established)))` when the gate refuses — the confirmer's composite standing
     /// and how many members are established, for the caller's message.
     fn tier2_confirmation_gate(
         &self,
@@ -6228,12 +6227,14 @@ impl Core {
     ) -> anyhow::Result<Option<(f32, usize)>> {
         let snapshot = self.ledger()?;
         let tier = match snapshot.get(proposal_id) {
-            Some(rrn_ledger::state::TransactionState::Proposed { proposal }) => {
+            Some(rrn_ledger::state::TransactionState::Proposed { proposal })
+                if proposal.payload.receiver == *confirmer =>
+            {
                 proposal.payload.effective_tier()
             }
-            // A transaction past `Proposed` can never be confirmed: let the
-            // engine refuse it (carried as the final `tx-closed`)
-            // rather than answer the transient `tier2-stake` for it.
+            // Nobody but its receiver can confirm, and nothing past `Proposed`
+            // can be confirmed: let the engine refuse it (carried as the final
+            // `tx-closed`) rather than answer the transient `tier2-stake`.
             Some(_) => return Ok(None),
             // An unknown proposal falls through as Tier 1; the engine is what
             // rejects it authoritatively (UnknownTransaction).
@@ -10964,6 +10965,76 @@ mod tests {
             authors,
             [case.payer.public_key(), case.seller.public_key()],
             "the raiser's grievance, then the answer"
+        );
+    }
+
+    /// A bundle answers `known` for a record the log holds. A ruling is short
+    /// enough to guess, so only its own signer's copy may be answered that way.
+    #[test]
+    fn a_bundle_cannot_test_a_guess_of_how_a_juror_ruled() {
+        let mut core = test_core();
+        let case = contested(&mut core);
+        rule_over_channel(&mut core, &case.jurors[0], case.tx, true);
+
+        let guess = |uphold| {
+            let verdict = JurorVerdict {
+                proposal_id: case.tx,
+                juror: addr_of(&case.jurors[0]),
+                uphold,
+                cast_at: NOW,
+            };
+            SignedVerdict::sign(verdict, &case.payer)
+        };
+        let right = outbox_entry(&case.payer, 0, zero(), &guess(true), NOW);
+        let wrong = outbox_entry(
+            &case.payer,
+            1,
+            right.payload.entry_hash(),
+            &guess(false),
+            NOW,
+        );
+        let bundle = serde_json::json!({ "bundle_hex": encode_bundle(&[right, wrong], NOW) });
+        let reply = ask(&mut core, &case.payer, "bundle_submit", bundle).unwrap();
+        let receipt = unhex(reply["receipt_hex"].as_str().unwrap()).unwrap();
+        let outcomes = receipt::decode_signed(&receipt).unwrap().payload.outcomes;
+        assert_eq!(outcomes[0].disposition, outcomes[1].disposition);
+    }
+
+    #[test]
+    fn a_stranger_confirming_a_large_pending_payment_hears_it_is_unknown() {
+        let mut core = test_core();
+        let now = wall_clock(&mut core);
+        five_founders(&mut core);
+        let (payer, payee, stranger) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        enroll(&core, &payer);
+        let proposal = member_proposal(&payer, &payee, 1_500, 0, now, now + 86_400);
+        AppendLog::new(&core.db)
+            .append(proposal.clone(), now)
+            .unwrap();
+        // The community has left bootstrap grace, so a large confirmation needs
+        // standing.
+        let station = core.station_keypair();
+        rrn_reputation::testutil::establish_members(&core.db, &station, 3, now);
+
+        let mut answer = |tx: TransactionId| {
+            let confirmation = TransactionConfirmation {
+                proposal_id: tx,
+                confirmer: addr_of(&stranger),
+                confirmed_at: now,
+            };
+            let signed = framed(&SignedConfirmation::sign(confirmation, &stranger));
+            let params = serde_json::json!({ "signed_confirmation": signed });
+            let refusal = ask(&mut core, &stranger, "submit_confirmation", params)
+                .expect_err("not their payment");
+            said(refusal, tx)
+        };
+        assert_eq!(
+            answer(proposal.payload.id),
+            answer(TransactionId(Hash::of(b"no such payment")))
         );
     }
 
