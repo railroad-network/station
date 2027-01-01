@@ -99,6 +99,10 @@ use crate::wallet_guard::{
 };
 use crate::{ColorMode, Format};
 
+mod disputes;
+
+use disputes::WalletDisputeCmd;
+
 mod sheets;
 mod station;
 
@@ -420,16 +424,11 @@ pub enum WalletCmd {
         #[arg(value_enum)]
         choice: VoteChoiceArg,
     },
-    /// Contest a confirmed payment.
+    /// Disputes: contest a payment, give your side, rule as a juror, appeal and
+    /// vote (ADR-0014).
     Dispute {
-        /// The hex transaction id.
-        tx_id: String,
-        /// A bounded free-text statement of the grievance.
-        #[arg(long)]
-        reason: String,
-        /// Optional content hash of out-of-band evidence (hex).
-        #[arg(long)]
-        evidence_hash: Option<String>,
+        #[command(subcommand)]
+        cmd: WalletDisputeCmd,
     },
     /// Vouch for another member (online only — needs the station reachable).
     Vouch {
@@ -685,11 +684,7 @@ pub async fn cmd_wallet(
             proposal_id,
             choice,
         } => wallet.cmd_vote(fmt, &proposal_id, choice.into()),
-        WalletCmd::Dispute {
-            tx_id,
-            reason,
-            evidence_hash,
-        } => wallet.cmd_dispute(fmt, &tx_id, &reason, evidence_hash.as_deref()),
+        WalletCmd::Dispute { cmd } => wallet.cmd_dispute(fmt, cmd).await,
         WalletCmd::Vouch {
             address,
             statement,
@@ -1877,9 +1872,26 @@ impl Wallet {
                 listed.join("; ")
             ));
         }
+        // 6. The cases that ask something of this member. A replica derives
+        // none.
+        let mut waiting = Vec::new();
+        if from_writer {
+            match self.waiting_cases(&client, &keypair).await {
+                Ok((cards, lines)) => {
+                    text.push_str(&lines);
+                    waiting = cards;
+                }
+                Err(_) => text.push_str(
+                    "\nnote: the cases that need you could not be read; ask with `rrn wallet \
+                     dispute list`.",
+                ),
+            }
+        }
+
         crate::emit(
             fmt,
             &json!({
+                "waiting": waiting,
                 "station_address": self.pin_address()?.to_string(),
                 "chain_state": self.chain_state()?,
                 "unknown_reason": self.meta(K_UNKNOWN_REASON)?,
@@ -2557,34 +2569,6 @@ impl Wallet {
             &json!({ "proposal_id": proposal_id, "state": "pending" }),
             |_| Ok(format!("voted on {proposal_id} (pending)")),
         )
-    }
-
-    fn cmd_dispute(
-        &self,
-        fmt: Format,
-        tx_id: &str,
-        reason: &str,
-        evidence_hash: Option<&str>,
-    ) -> Result<()> {
-        self.require_signable()?;
-        let keypair = self.unlock()?;
-        let now = now();
-        let evidence = match evidence_hash {
-            Some(h) => Some(Hash::from_bytes(parse_hash(h)?)),
-            None => None,
-        };
-        let record = DisputeRecord {
-            proposal_id: TransactionId(Hash::from_bytes(parse_hash(tx_id)?)),
-            raiser: Address::from_public_key(keypair.public_key()),
-            reason: reason.to_string(),
-            evidence_hash: evidence,
-            opened_at: now,
-        };
-        let signed = SignedPayload::sign(record, &keypair);
-        self.append_record(&keypair, &signed, now, &[])?;
-        crate::emit(fmt, &json!({ "tx_id": tx_id, "state": "pending" }), |_| {
-            Ok(format!("dispute raised on {tx_id} (pending)"))
-        })
     }
 
     async fn cmd_vouch(

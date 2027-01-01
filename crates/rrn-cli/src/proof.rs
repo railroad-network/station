@@ -471,7 +471,7 @@ const BLANKS: [char; 5] = ['\u{2800}', '\u{115f}', '\u{1160}', '\u{3164}', '\u{f
 
 /// `text` as its author wrote it, on one line between quotes it cannot close:
 /// runs of space collapsed, and no more than `limit` characters.
-fn quoted(text: &str, limit: usize) -> String {
+pub(crate) fn quoted(text: &str, limit: usize) -> String {
     let flat = text
         .split(|c: char| c.is_whitespace() || BLANKS.contains(&c))
         .filter(|word| !word.is_empty())

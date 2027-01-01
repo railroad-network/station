@@ -632,7 +632,7 @@ async fn a_record_over_its_limit_is_named_and_never_signed() {
     )
     .await;
     assert!(stderr.contains("memo is 3000 bytes"), "got: {stderr}");
-    let stderr = wfail(&home, Some(PASS), &["dispute", &tx, "--reason", &long]).await;
+    let stderr = wfail(&home, Some(PASS), &["dispute", "raise", &tx, &long]).await;
     assert!(stderr.contains("reason is 3000 bytes"), "got: {stderr}");
     let statement = "a".repeat(1025);
     let stderr = wfail(
