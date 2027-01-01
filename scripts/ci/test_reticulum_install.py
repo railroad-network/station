@@ -4,6 +4,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -30,6 +31,28 @@ def build_wheel(directory, name, code, requires=(), command=None):
     return path
 
 
+def as_source_only(wheel):
+    """Replaces a wheel with a source archive whose build hands the same wheel back."""
+    stem = wheel.name.removesuffix("-py3-none-any.whl")
+    files = {
+        "pyproject.toml": '[build-system]\nrequires = []\nbuild-backend = "backend"\n'
+        'backend-path = ["."]\n',
+        "backend.py": "import shutil\ndef build_wheel(directory, *args):\n"
+        f"    shutil.copy({wheel.name!r}, directory)\n    return {wheel.name!r}\n",
+        "PKG-INFO": f"Metadata-Version: 2.1\nName: {stem.split('-')[0]}\nVersion: 1.0\n",
+    }
+    path = wheel.with_name(f"{stem}.tar.gz")
+    with tarfile.open(path, "w:gz") as archive:
+        for member, text in files.items():
+            source = wheel.with_name(member)
+            source.write_text(text)
+            archive.add(source, f"{stem}/{member}")
+            source.unlink()
+        archive.add(wheel, f"{stem}/{wheel.name}")
+    wheel.unlink()
+    return path
+
+
 class Install(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -49,24 +72,24 @@ class Install(unittest.TestCase):
         )
         self.record(self.core, self.daemon)
 
-    def record(self, *wheels):
+    def record(self, *files, hashes=True):
         lines = ["--no-index", "--find-links index"]
-        for wheel in wheels:
-            name = wheel.name.split("-")[0].replace("_", "-")
-            digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
-            lines.append(f"{name}==1.0 --hash=sha256:{digest}")
+        for file in files:
+            name = file.name.split("-")[0].replace("_", "-")
+            digest = hashlib.sha256(file.read_bytes()).hexdigest()
+            lines.append(f"{name}==1.0" + (f" --hash=sha256:{digest}" if hashes else ""))
         (self.source / "requirements.txt").write_text("\n".join(lines) + "\n")
 
-    def install(self):
+    def install(self, **env):
         return subprocess.run(
             ["bash", str(self.source / "install.sh"), str(self.target)],
-            env={**os.environ, "PYTHON": sys.executable},
+            env={**os.environ, "PYTHON": sys.executable, **env},
             capture_output=True,
             text=True,
         )
 
-    def assert_installed(self):
-        run = self.install()
+    def assert_installed(self, **env):
+        run = self.install(**env)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         return run
 
@@ -92,6 +115,8 @@ class Install(unittest.TestCase):
             [str(self.target / "venv" / "bin" / "python"), "-I", "-c", "import radio_core"]
         )
         self.assertEqual(imported.returncode, 0)
+        # A station running as another user has to be able to execute rnsd.
+        self.assertEqual(self.environments()[0].stat().st_mode & 0o777, 0o755)
 
     def test_runs_again_and_keeps_one_environment(self):
         self.assert_installed()
@@ -110,6 +135,22 @@ class Install(unittest.TestCase):
         self.assert_refused("requires radio-core, which is not installed")
         self.assertFalse((self.target / "venv").exists())
         self.assertEqual(self.environments(), [])
+
+    def test_refuses_a_list_without_hashes(self):
+        self.record(self.core, self.daemon, hashes=False)
+        self.assert_refused("Hashes are required")
+
+    def test_refuses_to_build_a_package_from_source(self):
+        self.record(as_source_only(self.core), self.daemon)
+        self.assert_refused("Could not find a version that satisfies the requirement radio-core")
+
+    def test_ignores_the_operators_pip_settings(self):
+        elsewhere = self.target.parent / "elsewhere"
+        config = self.target.parent / "pip.conf"
+        config.write_text(f"[install]\ntarget = {elsewhere}\n")
+        self.assert_installed(PIP_CONFIG_FILE=str(config), PIP_TARGET=str(elsewhere))
+        self.assertEqual(self.rnsd(), "as recorded")
+        self.assertFalse(elsewhere.exists())
 
     def test_a_refused_run_leaves_the_previous_install_working(self):
         self.assert_installed()

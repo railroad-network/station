@@ -8,6 +8,7 @@
 #   scripts/reticulum/install.sh [directory]     # default ~/.local/share/rrn-reticulum
 #   PYTHON=python3.13 scripts/reticulum/install.sh
 set -euo pipefail
+unset CDPATH # with it set, cd prints the directory into the substitutions below
 
 die() {
   echo "install.sh: $*" >&2
@@ -28,6 +29,7 @@ dir=$(cd "$dir" && pwd)
 
 new=$(mktemp -d "$dir/venv.XXXXXX")
 trap 'rm -rf "$new"' EXIT
+chmod 755 "$new" # mktemp allows only this user, but the station may run as another
 "$python" -I -m venv "$new"
 
 # No pip settings from the environment or from pip.conf: they could add another
@@ -50,7 +52,7 @@ case $old in venv.??????) rm -rf "${dir:?}/$old" ;; esac
 
 cat <<EOF
 
-Installed.
+Installed. Restart a station that is already running, so that it uses this install.
   rnsd:   $dir/venv/bin/rnsd
   Python: $dir/venv/bin/python
 
