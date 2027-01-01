@@ -33,7 +33,7 @@
 //! There is no manual position/hash override — that is the self-fork footgun.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -86,6 +86,7 @@ use rrn_storage::wallet_meta::WalletMeta;
 use zeroize::Zeroizing;
 
 use crate::display;
+use crate::open_payments::{self, Open};
 use crate::proof::{self, Proof};
 use crate::refused::{
     self, may_still_land, Attempt, Delivery, Held, Kind, Listed, Numbering, Outcome, Refused,
@@ -120,6 +121,7 @@ const K_PAIRED: &str = "paired";
 const K_TRANSPORT_NONCE: &str = "transport_nonce";
 const K_NONCE_CURSOR: &str = "nonce_cursor";
 const K_REFUSED: &str = "refused_payments";
+const K_OPEN_PAYMENTS: &str = "open_payments";
 const K_CHAIN_STATE: &str = "chain_state";
 const K_LAST_SYNC_AT: &str = "last_sync_at";
 const K_INSTANCE_BINDING: &str = "instance_binding";
@@ -323,6 +325,12 @@ pub enum WalletCmd {
     /// confirmation of that request. `rrn wallet sync` asks the station whether
     /// the refused one still can be; a `--cert` spend has to be delivered again
     /// first, with `rrn wallet submit` or by courier.
+    ///
+    /// A payment you already made to the same receiver, with no confirmation
+    /// this wallet knows of, is named in a warning on standard error. The new
+    /// one is signed all the same. Run `rrn wallet sync` first to include what
+    /// another copy of your key delivered; a payment signed on a copy that has
+    /// not reached the station cannot be seen.
     Pay {
         /// The receiver's `rrn1…` address.
         receiver: String,
@@ -1716,20 +1724,40 @@ impl Wallet {
             self.mark_signable(state)?;
         }
 
-        // 4. Refused payments the station can now settle. Asked after the next
-        // number, as `StationWord` requires.
-        if !numbering.refused.is_empty() {
-            let asked_at = now();
-            let v = self
-                .call(
-                    &client,
-                    &keypair,
-                    "transactions",
-                    &json!({ "address": address.to_string() }),
+        // 4. What the station lists of this member's payments: those still
+        // unconfirmed, for `pay` to mention, and the refused ones it can now
+        // settle. Asked after the next number, as `StationWord` requires.
+        let asked_at = now();
+        let listed = self
+            .call(
+                &client,
+                &keypair,
+                "transactions",
+                &json!({ "address": address.to_string() }),
+            )
+            .await
+            .and_then(|v| {
+                serde_json::from_value::<Vec<rrn_station::rpc::TransactionRow>>(
+                    v["transactions"].clone(),
                 )
-                .await?;
-            let rows: Vec<rrn_station::rpc::TransactionRow> =
-                serde_json::from_value(v["transactions"].clone()).context("decode transactions")?;
+                .context("decode transactions")
+            });
+        // A replica derives nobody's payments, so its empty list says nothing.
+        match &listed {
+            Ok(rows) if from_writer => {
+                let open = open_payments::synced(rows, self.undelivered_payments()?);
+                self.set_meta(K_OPEN_PAYMENTS, &serde_json::to_string(&open)?)?;
+            }
+            _ => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "note: your unconfirmed payments could not be read from the writer, so `pay` \
+                     may not mention one another copy of this wallet made."
+                );
+            }
+        }
+        if !numbering.refused.is_empty() {
+            let rows = listed?;
             let settled = numbering.resolve(&StationWord {
                 next: station_next,
                 listed: &|tx_id| {
@@ -2152,13 +2180,20 @@ impl Wallet {
 
         let signed = SignedProposal::sign(proposal.clone(), &keypair);
         let prop_env = signed_record_envelope(&signed);
-        let history_committed_with_spend = match &cert_state {
+        let open = self.open_payments(&numbering, now)?;
+        let mut history_committed_with_spend = match &cert_state {
             Some(c) => vec![(
                 Self::cert_history_key(&c.payload.cert_id),
                 self.cert_history_with(&c.payload.cert_id, &prop_env)?,
             )],
             None => Vec::new(),
         };
+        if let Some(signing) = Open::signed_here(&proposal) {
+            let mut listed = open.clone();
+            listed.push(signing);
+            history_committed_with_spend
+                .push((K_OPEN_PAYMENTS.to_string(), serde_json::to_string(&listed)?));
+        }
         self.append_record(&keypair, &signed, now, &history_committed_with_spend)?;
         // Only after a successful append does the cursor advance (ADR-0028 §3.4).
         if cert_state.is_none() {
@@ -2168,6 +2203,14 @@ impl Wallet {
 
         if let (Some(c), Some(path)) = (&cert_state, voucher_out) {
             self.write_spend_voucher(path, &c.payload.cert_id, &prop_env)?;
+        }
+
+        // Last, once everything is kept, and never fatal: a payment reported as
+        // failed because nothing read the warning would be paid again.
+        if amount_centi > 0 {
+            for line in open_payments::warnings(&open, &receiver_text) {
+                let _ = writeln!(std::io::stderr(), "{line}");
+            }
         }
 
         crate::emit(
@@ -3834,6 +3877,51 @@ impl Wallet {
             .filter_map(proposal_of)
             .filter(|p| p.cert_id.is_none())
             .map(|p| p.nonce)
+            .collect())
+    }
+
+    /// The payments still to be confirmed, as far as this home knows, without
+    /// those it was told the station refused. The refused-payment guard speaks
+    /// for those.
+    fn open_payments(&self, numbering: &Numbering, now: i64) -> Result<Vec<Open>> {
+        let Some(json) = self.meta(K_OPEN_PAYMENTS)? else {
+            return Ok(Vec::new());
+        };
+        // Advice only, so a list this version cannot read is an empty one until
+        // the next `sync` rebuilds it.
+        let mut open: Vec<Open> = serde_json::from_str(&json).unwrap_or_default();
+        let author = self.author()?;
+        let refused_rows: BTreeSet<String> = OutboxStore::new(&self.db)
+            .all_rows(&author)?
+            .iter()
+            .filter(|row| row.acked_outcome == Some(AckOutcome::Refused))
+            .filter_map(proposal_of)
+            .map(|p| hex(&p.id.to_bytes()))
+            .collect();
+        open.retain(|o| {
+            let on_record = numbering.refused.iter().find(|r| r.signed.tx_id == o.tx_id);
+            // The station took it after all, though its row still says refused
+            // and the guard no longer blocks.
+            let held = on_record.is_some_and(|r| r.held.is_some());
+            // The refused-payment guard speaks for an ordinary one. A
+            // certificate-backed one it holds can still be admitted and
+            // confirmed, so it stays.
+            let guarded =
+                on_record.is_some_and(|r| r.held.is_none() && r.signed.number().is_some());
+            o.is_live(now)
+                && (o.at_station || held || !(guarded || refused_rows.contains(&o.tx_id)))
+        });
+        Ok(open)
+    }
+
+    /// The payments this home signed that no station has answered.
+    fn undelivered_payments(&self) -> Result<Vec<Open>> {
+        let author = self.author()?;
+        Ok(OutboxStore::new(&self.db)
+            .pending(&author, None)?
+            .iter()
+            .filter_map(proposal_of)
+            .filter_map(|p| Open::signed_here(&p))
             .collect())
     }
 
