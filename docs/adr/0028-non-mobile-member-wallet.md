@@ -670,8 +670,8 @@ What the change does with what the wallet holds:
   Pending records go to the station named now, and `export` works at once because
   it signs nothing. A successor holds the earlier positions. A station with a new
   ledger does not, so a home restored from an old backup could sign again at a
-  position the previous station saw; before `--start-new-chain`, `sync` names the
-  previous stations and says to `sync` with one first.
+  position the previous station saw. `sync` names the previous stations whenever
+  a home whose head is not trusted is on the way to signing again.
 - **Pairing.** The URL and the pairing are forgotten. Nothing is signed into the
   outbox until the member pairs again and a `sync` with the writer has compared
   the chain and stored its next number. Records that never enter the outbox, such
@@ -687,13 +687,15 @@ What the change does with what the wallet holds:
   number. A station that counts differently refuses it (`nonce-gap`), and it is
   then a refused payment like any other (ADR-0041).
 - **Refused payments.** Kept, and they block at the station named now until its
-  word lifts them. That word is about its own ledger only, so the list held on
-  leaving a station is put back when it is named again.
+  word lifts them. That word is about its own ledger only, so what was refused,
+  and each ordinary payment still unanswered, is held on leaving a station and
+  put back when it is named again.
 - **Certificates.** Kept, with their histories. `pay` does not spend one the
   pinned station did not sign. A return can still be signed. A station that
   never issued a certificate refuses a record naming it (`cert-unknown`); a
-  wallet that has named another station keeps that record pending for it. This is
-  stricter than a succession needs (ADR-0035 keeps the old writer's certificates valid),
+  wallet that has named another station keeps that record pending for it, and
+  lets the member abandon it, a spend included, since that station may be gone.
+  This is stricter than a succession needs (ADR-0035 keeps the old writer's certificates valid),
   because the wallet cannot check a lineage.
 - **Receipts.** Only the pinned station's are applied. One from a station named
   before is read out, so the member learns what it admitted, and applied to

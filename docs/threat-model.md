@@ -2025,8 +2025,8 @@ cursors); the wallet's trust anchor (the pinned station address).
   the home can already change.
 - *Repudiation / double payment across stations.* A payment the previous station
   admitted may be unknown to the one now named. The wallet lists those before the
-  change that it still holds, keeps refused payments blocking, puts them back when
-  their station is named again, keeps a record another station's certificate is
+  change that it still holds, keeps refused payments blocking, puts them and the
+  unanswered ones back when their station is named again, keeps a record another station's certificate is
   named in, and applies no receipt of the previous station. *Residual:* a station
   with a new ledger can admit any unexpired record the old one saw, brought by
   whoever holds a copy, and a member can still sign a second payment for a bill

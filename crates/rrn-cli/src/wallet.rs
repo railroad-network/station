@@ -1609,7 +1609,8 @@ impl Wallet {
             (Some(_), None) if !nothing_to_deliver => bail!(
                 "this wallet home has an outbox chain the station has no record of; deliver its \
                  pending records first (`rrn wallet submit` to the writer, or export and carry \
-                 them), then sync again"
+                 them), then sync again.{}",
+                self.previous_station_warning()?
             ),
             (Some(_), None) => {
                 blocked = Some(
@@ -1647,6 +1648,12 @@ impl Wallet {
         self.store_numbering(&numbering)?;
         let new_cursor = numbering.cursor;
         if let Some(state) = becomes {
+            if !self.head_is_trusted()? {
+                let warning = self.previous_station_warning()?;
+                if !warning.is_empty() {
+                    eprintln!("WARNING:{warning}");
+                }
+            }
             self.mark_signable(state)?;
         }
 
@@ -2937,7 +2944,14 @@ impl Wallet {
             _ => bail!("{wanted} matches more than one record; give more of the hash"),
         };
         let short = short_hex(&row.record_hash);
-        if row.record_kind == rrn_ledger::transaction::PROPOSAL_KIND && !is_carried(row) {
+        // One waiting for a station that may be gone has no receipt coming.
+        let left_behind = row.last_refusal_reason.as_deref()
+            == Some(RefusalReason::CertUnknown.as_slug())
+            && !self.previous_stations()?.is_empty();
+        if row.record_kind == rrn_ledger::transaction::PROPOSAL_KIND
+            && !is_carried(row)
+            && !left_behind
+        {
             bail!("a proposal cannot be abandoned: it is in flight — wait for its receipt");
         }
         if row.acked_outcome.is_some() {
@@ -3305,9 +3319,11 @@ impl Wallet {
                         }
                         let short = short_hex(&record_hash);
                         let next = if elsewhere {
-                            "this station did not issue its certificate, so it stays in your \
-                             outbox for the one that did"
-                                .to_string()
+                            format!(
+                                "this station did not issue its certificate, so it stays in your \
+                                 outbox for the one that did — if that one is gone, `rrn wallet \
+                                 abandon {short}` stops carrying it"
+                            )
                         } else if unnumbered {
                             "it may still go through, so do not pay it again. It stays pending \
                              and is retried on the next submit"
@@ -4245,13 +4261,16 @@ fn blocked_message(blocker: &Refused, remedy: &str, now: i64) -> String {
         Some(until) => format!("can still be admitted until {}", refused::utc(until)),
         None => "can still go through".to_string(),
     };
+    let why = match blocker.reason.as_str() {
+        refused::UNANSWERED => refused::UNANSWERED.to_string(),
+        reason => format!("refused {reason}"),
+    };
     format!(
-        "not signed: your payment of {} to {} ({}, refused {}) {until}, so this could pay them \
+        "not signed: your payment of {} to {} ({}, {why}) {until}, so this could pay them \
          twice. {remedy}",
         fmt_commons(blocker.signed.amount_centi),
         blocker.signed.receiver,
         which(blocker),
-        blocker.reason,
     )
 }
 
@@ -4300,7 +4319,8 @@ fn refused_line(r: &Refused, now: i64) -> String {
         (None, None) => "can still go through; do not pay it again".to_string(),
     };
     format!(
-        "refused payment: {} to {} ({}, {}), {standing}",
+        "{}: {} to {} ({}, {}), {standing}",
+        r.noun(),
         fmt_commons(r.signed.amount_centi),
         r.signed.receiver,
         which(r),
@@ -4337,6 +4357,7 @@ fn report_settled(settled: &[(Refused, Outcome)]) {
             r.signed.receiver
         );
         let short = short_hex(&r.signed.record_hash);
+        let noun = r.noun();
         match outcome {
             Outcome::Admitted(state) => {
                 let next = match state.as_deref() {
@@ -4353,21 +4374,21 @@ fn report_settled(settled: &[(Refused, Outcome)]) {
                     Some(state) => format!("it is {}", display::one_line(state)),
                 };
                 eprintln!(
-                    "{short}: the station has your refused payment of {what} after all; {next}. \
+                    "{short}: the station has your {noun} of {what} after all; {next}. \
                      Do not pay it again."
                 );
             }
             Outcome::Cancelled => eprintln!(
-                "{short}: the station admitted your refused payment of {what} and then cancelled \
+                "{short}: the station admitted your {noun} of {what} and then cancelled \
                  it, so it paid nothing; you can pay it again."
             ),
             Outcome::Lapsed => eprintln!(
-                "{short}: the station admitted your refused payment of {what}, but it was not \
+                "{short}: the station admitted your {noun} of {what}, but it was not \
                  confirmed in time, so it paid nothing; you can pay it again."
             ),
             Outcome::Dead => {
                 eprintln!(
-                    "{short}: your refused payment of {what} can no longer be admitted by your \
+                    "{short}: your {noun} of {what} can no longer be admitted by your \
                      station."
                 )
             }

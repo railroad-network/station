@@ -295,11 +295,23 @@ impl Wallet {
             self.mark_unknown(UnknownReason::StationChanged)?;
         }
         let mut numbering = self.numbering()?;
-        // Only a station's own word settles what it refused.
-        self.set_meta(
-            &refused_at_key(current),
-            &serde_json::to_string(&numbering.refused)?,
-        )?;
+        // Only a station's own word settles what was queued for it.
+        let mut left = numbering.refused.clone();
+        let rows = OutboxStore::new(&self.db).all_rows(&self.author()?)?;
+        for payment in self.payments(&rows)? {
+            let signed = payment.signed;
+            let on_record = left
+                .iter()
+                .any(|r| r.signed.record_hash == signed.record_hash);
+            if payment.unanswered && !on_record && matches!(signed.kind, Kind::Ordinary { .. }) {
+                left.push(Refused {
+                    signed,
+                    reason: refused::UNANSWERED.to_string(),
+                    held: None,
+                });
+            }
+        }
+        self.set_meta(&refused_at_key(current), &serde_json::to_string(&left)?)?;
         if let Some(theirs) = self.meta(&refused_at_key(new))? {
             numbering.restore(
                 serde_json::from_str(&theirs).context("read the stored refused payments")?,
