@@ -796,6 +796,28 @@ fn an_appeal_after_two_days_is_too_late() {
 }
 
 #[test]
+fn a_vote_no_one_could_win_is_not_opened_and_can_be_asked_for_later() {
+    let c = Community::new(0);
+    let early = key("early");
+    let late = key("late");
+    establish(&c.db, &c.station, &[early.clone(), c.buyer.clone()], T);
+    let tx = c.dispute();
+
+    // One member can vote, and two must vote against the payment.
+    assert!(c
+        .escalate(&tx, EscalationReason::CannotSeat, T + DAY)
+        .is_err());
+
+    // The refusal used nothing up.
+    establish(&c.db, &c.station, &[late.clone(), key("other")], T);
+    c.escalate(&tx, EscalationReason::CannotSeat, T + 2 * DAY)
+        .unwrap();
+    c.vote(&tx, &early, true, T + 2 * DAY);
+    c.vote(&tx, &late, true, T + 2 * DAY);
+    assert!(c.cancelled_after_resolving(&tx, T + 8 * DAY));
+}
+
+#[test]
 fn a_tied_vote_no_jury_could_hear_leaves_the_payment() {
     // Only one member could be called when the dispute was raised, and two more
     // are established by the time the buyer asks the community.
