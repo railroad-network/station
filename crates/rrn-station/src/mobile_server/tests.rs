@@ -22,7 +22,7 @@ use rrn_storage::log::AppendLog;
 use rrn_storage::migrations;
 
 use super::{app, EdgeLimits};
-use crate::channel_client::{ChannelClient, SentRequest};
+use crate::channel_client::{ChannelClient, ChannelClientError, SentRequest};
 use crate::core::{hex, Core, CoreHandle};
 use crate::events::{MAX_EVENTS_PER_REPLY, MAX_EVENT_PAGE_BYTES};
 use crate::paired::PairedMobiles;
@@ -104,16 +104,14 @@ impl Disk {
         prepare(&mut core);
         let core = core.spawn();
         let router = app(core.clone(), hold, limits);
-        // Two loopback addresses, so a test has two sources.
         let addr = listen("127.0.0.1:0", router.clone()).await;
-        let other = listen("[::1]:0", router).await;
         // Answered only once the core has finished starting.
         core.log_tail().await;
         Rig {
             dir: self.dir,
             core,
             addr,
-            other,
+            router,
             station_pk,
         }
     }
@@ -124,8 +122,7 @@ struct Rig {
     core: CoreHandle,
     /// Reached from `127.0.0.1`.
     addr: SocketAddr,
-    /// The same station, reached from `::1`.
-    other: SocketAddr,
+    router: axum::Router,
     station_pk: PublicKey,
 }
 
@@ -143,6 +140,11 @@ struct InFlight {
 }
 
 impl Rig {
+    /// The same station reached from `::1`, a second source.
+    async fn other(&self) -> SocketAddr {
+        listen("[::1]:0", self.router.clone()).await
+    }
+
     fn client(&self) -> ChannelClient {
         ChannelClient::new("", self.station_pk)
     }
@@ -382,9 +384,10 @@ async fn one_source_cannot_hold_every_large_place() {
     let rig = Disk::new()
         .serve(&[&honest], LONG_HOLD, limits(), |_| {})
         .await;
+    let other = rig.other().await;
     let mut stalled = Vec::new();
     for _ in 0..12 {
-        stalled.push(stall_large(rig.other).await);
+        stalled.push(stall_large(other).await);
     }
     pause().await;
 
@@ -413,7 +416,7 @@ async fn a_large_body_waits_for_a_large_place_and_a_small_one_does_not() {
         ..limits()
     };
     let rig = Disk::new().serve(&[&honest], LONG_HOLD, one, |_| {}).await;
-    let stalled = stall_large(rig.other).await;
+    let stalled = stall_large(rig.other().await).await;
     pause().await;
 
     rig.rpc(&mut honest, "balance", serde_json::json!({})).await;
@@ -436,13 +439,29 @@ async fn a_large_body_is_refused_when_no_place_comes_free_in_time() {
         ..limits()
     };
     let rig = Disk::new().serve(&[&honest], LONG_HOLD, one, |_| {}).await;
-    let _stalled = stall_large(rig.other).await;
+    let _stalled = stall_large(rig.other().await).await;
     pause().await;
 
     let large = rig
         .send("/rpc", &mut honest, "balance", large_params())
         .await;
     assert_eq!(rig.reply(&honest, large).await.unwrap_err(), 503);
+}
+
+#[tokio::test]
+async fn the_command_line_client_reads_a_refusal_sent_while_it_is_still_writing() {
+    let member = Keypair::generate();
+    let rig = Disk::new().serve(&[], LONG_HOLD, limits(), |_| {}).await;
+    let _stalled = stall_large(rig.addr).await;
+    pause().await;
+
+    let client = ChannelClient::new(rig.addr.to_string(), rig.station_pk);
+    let params = serde_json::json!({ "pad": "x".repeat(2_000_000) });
+    let refused = client.call(&member, "balance", &params, 1, NOW).await;
+    assert!(
+        matches!(refused, Err(ChannelClientError::Http { status: 503, .. })),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]
@@ -712,11 +731,12 @@ async fn a_flood_does_not_stop_a_new_phone_pairing() {
 #[tokio::test]
 async fn one_source_cannot_fill_the_pairing_table() {
     let rig = Disk::new().serve(&[], LONG_HOLD, limits(), |_| {}).await;
+    let other = rig.other().await;
     let share = limits().pair_starts_per_source;
     for _ in 0..share {
-        assert_eq!(pair_start(rig.other, &Keypair::generate()).await.0, 200);
+        assert_eq!(pair_start(other, &Keypair::generate()).await.0, 200);
     }
-    let (status, body) = pair_start(rig.other, &Keypair::generate()).await;
+    let (status, body) = pair_start(other, &Keypair::generate()).await;
     assert_eq!(status, 503);
     assert_eq!(body, b"pairing is busy; try again in a few minutes");
     assert_eq!(pair_start(rig.addr, &Keypair::generate()).await.0, 200);

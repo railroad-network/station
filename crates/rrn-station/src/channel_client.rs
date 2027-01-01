@@ -441,16 +441,26 @@ impl ChannelClient {
         );
 
         let io = async {
-            stream.write_all(head.as_bytes()).await?;
-            stream.write_all(body).await?;
-            stream.flush().await?;
+            let sent = async {
+                stream.write_all(head.as_bytes()).await?;
+                stream.write_all(body).await?;
+                stream.flush().await
+            }
+            .await;
             // Bound the read: a wrong or hostile host at a mistyped `--url` (before
             // any pairing/verification) must not be able to stream unbounded bytes
             // into memory. A sealed reply is at most a bundle-sized response plus
             // HTTP headers, so this ceiling is generous.
             let mut raw = Vec::new();
             let mut limited = (&mut stream).take(MAX_RESPONSE_BYTES);
-            limited.read_to_end(&mut raw).await?;
+            let read = limited.read_to_end(&mut raw).await;
+            // A station refusing a large body answers and closes while it is
+            // still being written, so an answer outranks the failed write.
+            if sent.is_err() && raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(raw);
+            }
+            sent?;
+            read?;
             Ok::<Vec<u8>, std::io::Error>(raw)
         };
         let raw = tokio::time::timeout(RESPONSE_TIMEOUT, io)
