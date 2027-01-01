@@ -29,11 +29,17 @@ ordering, or eligibility decision.
 
 Every signing device keeps its own append-only, hash-chained **outbox**: one
 chain per signing key. Each entry wraps exactly one already-signed application
-record (a proposal, confirmation, vote, vouch, dispute opening, …) and is itself
-a `SignedPayload<OutboxEntry>` signed by that device (member) key. The chain
-makes carried records tamper-evident, makes a courier that drops an entry leave
-a detectable **gap**, and makes an owner who signs two entries at the same
-position an **outbox fork** — provable equivocation (ADR-0021).
+record and is itself a `SignedPayload<OutboxEntry>` signed by that device
+(member) key. The chain makes carried records tamper-evident, makes a courier
+that drops an entry leave a detectable **gap**, and makes an owner who signs two
+entries at the same position an **outbox fork** — provable equivocation
+(ADR-0021).
+
+The format carries any signed record. The station admits only some kinds this
+way and refuses the rest `unroutable-kind`; a vouch is one it refuses.
+`rrn wallet` puts proposals, confirmations, votes, dispute openings and
+certificate returns in its outbox. It sends a vouch only online, so it never
+carries one (ADR-0028).
 
 `OutboxEntry` body (the signed canonical CBOR):
 
