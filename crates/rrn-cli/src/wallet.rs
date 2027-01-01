@@ -2514,6 +2514,25 @@ impl Wallet {
         )
     }
 
+    /// Puts `signed`, which no station has answered, on record with the
+    /// refused payments, so that paying its receiver by hand is stopped.
+    fn guard_unanswered(&self, signed: Signed) -> Result<()> {
+        let mut numbering = self.numbering()?;
+        let on_record = numbering
+            .refused
+            .iter()
+            .any(|r| r.signed.record_hash == signed.record_hash);
+        if !on_record {
+            numbering.refused.push(Refused {
+                signed,
+                reason: refused::UNANSWERED.to_string(),
+                held: None,
+            });
+            self.store_numbering(&numbering)?;
+        }
+        Ok(())
+    }
+
     /// For a record already in the outbox, which signing the same thing twice
     /// within a second produces: queues that entry again where it may be sent.
     /// `None` when the record has to be appended.
@@ -4290,17 +4309,14 @@ impl Wallet {
             let replaceable = row.record_kind == rrn_ledger::transaction::CONFIRMATION_KIND
                 || carries_a_payment_from_another(&row, &own);
             if replaceable && !entry_verifies(&row) {
-                // A copy sent earlier may still arrive, so a payment request
-                // this confirms stays guarded against being paid by hand, as
-                // after the station's own refusal.
-                let confirmed = self.payments(std::slice::from_ref(&row))?;
-                let refusal = receipt::Outcome {
-                    record_hash: Hash::from_bytes(row.record_hash),
-                    disposition: Disposition::Refused {
-                        reason: RefusalReason::BadSignature,
-                    },
-                };
-                self.note_refused(&confirmed, &Default::default(), &[refusal])?;
+                // A copy sent earlier may still arrive, so where the entry still
+                // says which payment request it confirmed, that request stays
+                // guarded against being paid by hand.
+                if let Some(tx_id) = intact_confirmation(&row) {
+                    if let Some(request) = self.request_payment(&row, tx_id)? {
+                        self.guard_unanswered(request)?;
+                    }
+                }
                 store.supersede(&author, &row.record_hash)?;
                 eprintln!(
                     "{}: this wallet's entry for it is damaged, so no station would take it and \
@@ -4949,7 +4965,19 @@ fn carries_a_payment_from_another(row: &OutboxRow, own: &Address) -> bool {
     row.record_kind == rrn_ledger::transaction::PROPOSAL_KIND
         && is_carried(row)
         // The member's own, with the signer's name damaged, is not another's.
-        && proposal_of(row).is_none_or(|p| p.sender != *own)
+        && carried_proposal(row).is_none_or(|p| p.sender != *own)
+}
+
+/// The payment `row` confirmed, read from a record that is still the one stored,
+/// whatever name the damaged entry gives its signer.
+fn intact_confirmation(row: &OutboxRow) -> Option<String> {
+    let record = wrapped_entry(row)?.record_bytes;
+    if Hash::of(&record).to_bytes() != row.record_hash {
+        return None;
+    }
+    let confirmation: TransactionConfirmation =
+        rrn_crypto::serialize::from_canonical_bytes(&record).ok()?;
+    Some(hex(&confirmation.proposal_id.0.to_bytes()))
 }
 
 /// What a member does about a carried copy or a confirmation that was not sent.
@@ -4966,10 +4994,7 @@ fn after_a_damaged_entry(row: &OutboxRow) -> String {
             look(&hex(&row.record_hash))
         );
     }
-    // The id is taken only from a record that is still the one stored.
-    let intact =
-        wrapped_entry(row).is_some_and(|e| Hash::of(&e.record_bytes).to_bytes() == row.record_hash);
-    match confirmed_id(row).filter(|_| intact) {
+    match intact_confirmation(row) {
         Some(tx_id) => format!(
             "{}, run `rrn wallet confirm {tx_id}` again (with `--accept-debit` for a payment \
              request, and `--from` and the file you used if the station does not have it). Do not \

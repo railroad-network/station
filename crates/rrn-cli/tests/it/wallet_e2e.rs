@@ -3265,6 +3265,40 @@ async fn a_confirmation_refused_as_forked_is_not_queued_again_in_its_old_entry()
     panic!("no attempt signed twice within one second");
 }
 
+/// Names another key as the signer of the record in the entry.
+fn damage_signer(home: &Path, record_hash: &str) {
+    damage(home, record_hash, |envelope| {
+        let mut entry: OutboxEntry =
+            rrn_crypto::serialize::from_canonical_bytes(&envelope.body).unwrap();
+        entry.record_signer = Keypair::generate().public_key();
+        envelope.body = rrn_crypto::serialize::to_canonical_bytes(entry);
+    });
+}
+
+/// A confirmation whose signer's name alone is damaged still says which request
+/// it was for, so that request is named and stays guarded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmation_with_a_damaged_signer_name_keeps_its_request_guarded() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    let (seller_home, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    pair_and_confirm(&h, &seller_home, &seller).await;
+    wjson(&home, &["sync"]).await;
+    let request = submit_hand_signed(&h, &seller_home, &member, -500).await;
+    wjson(&home, &["confirm", &request, "--accept-debit"]).await;
+    let rows = wjson(&home, &["show", "--pending"]).await;
+    damage_signer(&home, rows["rows"][0]["record_hash"].as_str().unwrap());
+    wjson(&home, &["vote", &"ab".repeat(32), "yes"]).await;
+
+    let said = wsaid(&home, &["submit"]).await;
+    assert!(said.contains(&request), "got: {said}");
+    let refused = wfail(&home, Some(PASS), &["pay", &seller, "5.00"]).await;
+    assert!(refused.contains("not signed"), "got: {refused}");
+    h.shutdown().await;
+}
+
 /// A confirmation too damaged to say which payment it was for gets no advice
 /// meant for the other side, and another damaged record is not taken for a
 /// payment somebody else signed.
@@ -3283,13 +3317,13 @@ async fn a_damaged_entry_is_described_by_what_it_was() {
     let rows = wjson(&home, &["show", "--pending"]).await["rows"].clone();
     let hash = |row: usize| rows[row]["record_hash"].as_str().unwrap().to_string();
     damage(&home, &hash(0), |envelope| envelope.body = vec![0]);
-    // The vote now names another key as its record's signer.
-    damage(&home, &hash(1), |envelope| {
-        let mut entry: OutboxEntry =
-            rrn_crypto::serialize::from_canonical_bytes(&envelope.body).unwrap();
-        entry.record_signer = Keypair::generate().public_key();
-        envelope.body = rrn_crypto::serialize::to_canonical_bytes(entry);
-    });
+    // A vote and a payment of the member's own, each naming another key as its
+    // record's signer.
+    damage_signer(&home, &hash(1));
+    wjson(&home, &["pay", &someone_else(), "1.00"]).await;
+    let own = pending_rows(&home, &member);
+    let rows = wjson(&home, &["show", "--pending"]).await["rows"].clone();
+    damage_signer(&home, rows[own - 1]["record_hash"].as_str().unwrap());
     wjson(&home, &["vote", &"cd".repeat(32), "yes"]).await;
 
     let said = wsaid(&home, &["submit"]).await;
@@ -3329,7 +3363,11 @@ async fn a_damaged_confirmation_of_a_request_is_not_exported() {
     // Another copy of the confirmation may be on its way, so the request is
     // still not to be paid by hand.
     let refused = wfail(&home, Some(PASS), &["pay", &seller, "5.00"]).await;
-    assert!(refused.contains("not signed"), "got: {refused}");
+    // No station refused it: it was never sent.
+    assert!(
+        refused.contains("not signed") && !refused.contains("refused"),
+        "got: {refused}"
+    );
 
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
     wjson(&home, &confirm).await;
