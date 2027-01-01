@@ -26,6 +26,7 @@ use tokio::sync::{oneshot, watch};
 use rrn_crypto::keypair::Keypair;
 use rrn_crypto::serialize::{checked_from_data, from_canonical_bytes, to_canonical_bytes};
 use rrn_dispute::case::Case;
+use rrn_dispute::docket::Docket;
 use rrn_dispute::equivocation::{
     append_equivocation_ballot, append_equivocation_reseat, case_for_record,
     equivocation_case_status, equivocation_cases, resolve_equivocation, EquivCase, EquivCaseStatus,
@@ -4528,6 +4529,29 @@ impl Core {
         }
     }
 
+    fn channel_my_cases(&self, envelope: &RequestEnvelope) -> Result<serde_json::Value, Refusal> {
+        let (params, anchor) = (self.dispute_params(), self.dispute_anchor());
+        let station = self.station_pubkey();
+        let docket =
+            match Docket::kept(&self.db, &params, &anchor, &station).map_err(dispute_err)? {
+                Some(docket) => docket,
+                None => Docket::fold(
+                    &self.db,
+                    &self.dispute_founders()?,
+                    &params,
+                    &anchor,
+                    &station,
+                )
+                .map_err(dispute_err)?,
+            };
+        let now = self.admission_instant().map_err(internal)?;
+        let member = Address::from_public_key(envelope.signer);
+        let cases = docket
+            .cases_for(&self.db, &station, &member, now)
+            .map_err(dispute_err)?;
+        ok(&cases)
+    }
+
     /// `dispute` (member channel): the case as the signer may read it. One they
     /// have no part in answers as a transaction that does not exist.
     fn channel_dispute(&self, envelope: &RequestEnvelope) -> Result<serde_json::Value, Refusal> {
@@ -6636,7 +6660,9 @@ impl Core {
             && !channel_method_is_replica_safe(&envelope.method)
         {
             return Err(match envelope.method.as_str() {
-                "dispute" | "equivocation_cases" | "equivocation_case" => replica_cannot_tell(),
+                "my_cases" | "dispute" | "equivocation_cases" | "equivocation_case" => {
+                    replica_cannot_tell()
+                }
                 method => read_replica_refusal(method),
             });
         }
@@ -6701,6 +6727,7 @@ impl Core {
             // certificate back. Issuance is a live round-trip (refused over DTN),
             // so this is a member's only door to a certificate.
             "cert_request" => self.channel_cert_request(envelope),
+            "my_cases" => self.channel_my_cases(envelope),
             "dispute" => self.channel_dispute(envelope),
             "equivocation_cases" => self.channel_equivocation_cases(envelope),
             "equivocation_case" => self.channel_equivocation_case(envelope),
@@ -20098,6 +20125,528 @@ mod tests {
         assert_eq!(logged.len(), 1, "{logged:?}");
         assert!(logged[0].contains("no such table"), "{logged:?}");
         assert!(!logged[0].contains("north field"), "{logged:?}");
+    }
+
+    fn my_cases(core: &mut Core, who: &Keypair) -> serde_json::Value {
+        ask(core, who, "my_cases", serde_json::json!({})).unwrap()
+    }
+
+    fn the_card(core: &mut Core, who: &Keypair) -> serde_json::Value {
+        let reply = my_cases(core, who);
+        let cards = reply["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 1, "{reply}");
+        cards[0].clone()
+    }
+
+    fn assert_no_card(core: &mut Core, who: &Keypair) {
+        assert_eq!(
+            my_cases(core, who),
+            serde_json::json!({ "cards": [], "more": 0 })
+        );
+    }
+
+    fn asks(core: &mut Core, who: &Keypair) -> (String, String, Option<String>, Option<i64>, i64) {
+        let card = the_card(core, who);
+        let text = |name: &str| card[name].as_str().map(str::to_string);
+        (
+            text("role").unwrap(),
+            text("stage").unwrap(),
+            text("your_move"),
+            card["move_by"].as_i64(),
+            card["ends_at"].as_i64().unwrap(),
+        )
+    }
+
+    fn says(
+        role: &str,
+        stage: &str,
+        your_move: Option<(&str, i64)>,
+        ends_at: i64,
+    ) -> (String, String, Option<String>, Option<i64>, i64) {
+        (
+            role.to_string(),
+            stage.to_string(),
+            your_move.map(|(name, _)| name.to_string()),
+            your_move.map(|(_, by)| by),
+            ends_at,
+        )
+    }
+
+    #[test]
+    fn a_member_learns_which_cases_need_them_and_by_when() {
+        let mut core = test_core();
+        let case = contested(&mut core);
+        let juror = &case.jurors[0];
+        let ends = NOW + 14 * DAY;
+        let rule = Some(("rule", NOW + 3 * DAY));
+
+        assert_eq!(asks(&mut core, juror), says("juror", "jury", rule, ends));
+        assert_eq!(
+            the_card(&mut core, juror),
+            serde_json::json!({
+                "case_id": case.tx.0.to_string(),
+                "kind": "payment",
+                "role": "juror",
+                "stage": "jury",
+                "your_move": "rule",
+                "move_by": NOW + 3 * DAY,
+                "ends_at": ends,
+                "outcome": null,
+            }),
+            "no amount, name, text or count"
+        );
+        assert_eq!(
+            asks(&mut core, &case.payer),
+            says("payer", "jury", None, ends)
+        );
+        assert_eq!(
+            asks(&mut core, &case.seller),
+            says("payee", "jury", None, ends),
+            "the seller has answered"
+        );
+        for who in [&case.uncalled[0], &case.outsider] {
+            assert_no_card(&mut core, who);
+        }
+
+        core.clock.advance(3 * DAY + 1);
+        assert_eq!(
+            asks(&mut core, juror),
+            says("juror", "jury", Some(("rule", ends)), ends),
+            "late, and still able to rule"
+        );
+        assert_eq!(
+            asks(&mut core, &case.uncalled[0]).2.as_deref(),
+            Some("rule"),
+            "one more is called for each juror who is late"
+        );
+
+        rule_over_channel(&mut core, juror, case.tx, true);
+        assert_eq!(asks(&mut core, juror), says("juror", "jury", None, ends));
+
+        rule_over_channel(&mut core, &case.jurors[1], case.tx, true);
+        let appeal_by = NOW + 3 * DAY + 1 + 2 * DAY;
+        assert_eq!(
+            asks(&mut core, &case.seller),
+            says("payee", "ruled", Some(("appeal", appeal_by)), appeal_by),
+            "only the side the jury found against is asked to appeal"
+        );
+        assert_eq!(
+            asks(&mut core, &case.payer),
+            says("payer", "ruled", None, appeal_by)
+        );
+        assert_eq!(
+            asks(&mut core, &case.jurors[2]),
+            says("juror", "ruled", None, appeal_by),
+            "a ruling that can change nothing is not asked for"
+        );
+        let detail = read_dispute(&mut core, &case.seller, case.tx).unwrap();
+        assert_eq!(detail["appeal_closes_at"], appeal_by);
+    }
+
+    #[test]
+    fn the_other_side_of_a_new_dispute_is_asked_to_answer() {
+        let mut core = test_core();
+        let founders = five_founders(&mut core);
+        let (payer, seller) = (Keypair::generate(), Keypair::generate());
+        let tx = disputed_payment(&mut core, &payer, &seller, 0);
+        let (ends, answer_by) = (NOW + 14 * DAY, NOW + 2 * DAY);
+
+        assert_eq!(
+            asks(&mut core, &seller),
+            says("payee", "answering", Some(("answer", answer_by)), ends)
+        );
+        assert_eq!(
+            asks(&mut core, &payer),
+            says("payer", "answering", None, ends)
+        );
+        for founder in &founders {
+            assert_no_card(&mut core, founder);
+        }
+
+        core.clock.advance(2 * DAY + 1);
+        assert_eq!(
+            asks(&mut core, &seller),
+            says("payee", "jury", Some(("answer", ends)), ends),
+            "the jury reads an answer for as long as it sits"
+        );
+
+        let answer = serde_json::json!({ "signed_response": signed_response_hex(&seller, tx) });
+        ask(&mut core, &seller, "submit_dispute_response", answer).unwrap();
+        assert_eq!(asks(&mut core, &seller), says("payee", "jury", None, ends));
+    }
+
+    #[test]
+    fn a_voter_is_asked_to_vote_until_they_have() {
+        let mut core = test_core();
+        let case = contested(&mut core);
+        let voter = &case.uncalled[0];
+        rule_over_channel(&mut core, &case.jurors[0], case.tx, false);
+        rule_over_channel(&mut core, &case.jurors[1], case.tx, false);
+        assert_no_card(&mut core, voter);
+        let appeal = serde_json::json!({
+            "signed_escalation": signed_appeal_hex(&case.payer, case.tx)
+        });
+        ask(&mut core, &case.payer, "submit_escalation", appeal).unwrap();
+        let closes = NOW + 5 * DAY;
+        let vote = Some(("vote", closes));
+
+        assert_eq!(
+            asks(&mut core, voter),
+            says("voter", "community", vote, closes)
+        );
+        assert_eq!(
+            asks(&mut core, &case.jurors[0]),
+            says("voter", "community", vote, closes),
+            "a juror may vote too"
+        );
+        assert_eq!(
+            asks(&mut core, &case.payer),
+            says("payer", "community", None, closes)
+        );
+        let your_ballot = |core: &mut Core, who: &Keypair| {
+            read_dispute(core, who, case.tx).unwrap()["escalation"]["your_ballot"].clone()
+        };
+        assert_eq!(your_ballot(&mut core, voter), serde_json::Value::Null);
+
+        let ballot = serde_json::json!({
+            "signed_ballot": signed_escalation_ballot_hex(voter, case.tx)
+        });
+        ask(&mut core, voter, "submit_escalation_ballot", ballot).unwrap();
+        assert_eq!(
+            asks(&mut core, voter),
+            says("voter", "community", None, closes)
+        );
+        assert_eq!(your_ballot(&mut core, voter), "uphold");
+        assert_eq!(
+            your_ballot(&mut core, &case.uncalled[1]),
+            serde_json::Value::Null
+        );
+
+        core.clock.advance(5 * DAY + 1);
+        assert_no_card(&mut core, voter);
+        assert_eq!(asks(&mut core, &case.jurors[1]).2, None);
+    }
+
+    #[test]
+    fn the_parties_read_a_closed_case_and_nobody_else_does() {
+        let mut core = test_core();
+        let case = contested(&mut core);
+        rule_over_channel(&mut core, &case.jurors[0], case.tx, true);
+        rule_over_channel(&mut core, &case.jurors[1], case.tx, true);
+        core.clock.advance(2 * DAY + 1);
+        assert_eq!(core.do_resolve_disputes(), 1);
+        let closed_at = core.clock.now();
+
+        for (party, role) in [(&case.payer, "payer"), (&case.seller, "payee")] {
+            let card = the_card(&mut core, party);
+            assert_eq!(card["role"], role);
+            assert_eq!(card["stage"], "closed");
+            assert_eq!(card["outcome"], "cancelled");
+            assert_eq!(card["your_move"], serde_json::Value::Null);
+            assert_eq!(card["ends_at"], closed_at);
+
+            let detail = read_dispute(&mut core, party, case.tx).unwrap();
+            assert_eq!(detail["resolution"], "upheld");
+            assert_eq!(detail["closed_at"], closed_at);
+            assert_eq!(detail["sender"], addr_of(&case.payer).to_string());
+            assert_eq!(detail["statements"].as_array().unwrap().len(), 2);
+            assert_eq!(detail["tally"]["uphold"], 2);
+            assert_eq!(detail["tally"]["votes_hidden"], false);
+            assert_eq!(detail["panel"], serde_json::json!([]));
+            for juror in &case.jurors {
+                assert!(!detail.to_string().contains(&addr_of(juror).to_string()));
+            }
+        }
+        for who in [&case.jurors[0], &case.jurors[2], &case.uncalled[0]] {
+            assert_no_card(&mut core, who);
+            assert_no_dispute(&mut core, who, case.tx);
+        }
+
+        core.clock.advance(14 * DAY);
+        assert_no_card(&mut core, &case.payer);
+        read_dispute(&mut core, &case.payer, case.tx).expect("the case stays theirs to read");
+    }
+
+    #[test]
+    fn a_case_nobody_decided_closes_without_a_count() {
+        let mut core = test_core();
+        let case = contested(&mut core);
+        rule_over_channel(&mut core, &case.jurors[0], case.tx, true);
+        core.clock.advance(14 * DAY + 1);
+        assert_eq!(core.do_resolve_disputes(), 1);
+        let detail = read_dispute(&mut core, &case.payer, case.tx).unwrap();
+        assert_eq!(detail["resolution"], "lapsed");
+        assert_eq!(
+            detail["tally"]["votes_hidden"], true,
+            "the jury never ruled"
+        );
+        assert_eq!(detail["tally"]["uphold"], 0);
+        assert_eq!(the_card(&mut core, &case.payer)["outcome"], "stood");
+    }
+
+    #[test]
+    fn a_ruling_that_outlived_an_appeal_closes_the_case() {
+        let mut core = test_core();
+        let case = contested(&mut core);
+        rule_over_channel(&mut core, &case.jurors[0], case.tx, false);
+        rule_over_channel(&mut core, &case.jurors[1], case.tx, false);
+        let appeal = serde_json::json!({
+            "signed_escalation": signed_appeal_hex(&case.payer, case.tx)
+        });
+        ask(&mut core, &case.payer, "submit_escalation", appeal).unwrap();
+        core.clock.advance(5 * DAY + 1);
+        assert_eq!(core.do_resolve_disputes(), 1);
+        let detail = read_dispute(&mut core, &case.seller, case.tx).unwrap();
+        assert_eq!(detail["resolution"], "escalation_rejected");
+        assert_eq!(detail["escalation"]["reject"], 0);
+        assert_eq!(the_card(&mut core, &case.seller)["outcome"], "stood");
+    }
+
+    #[test]
+    fn fifty_members_read_their_cases_with_one_pass_over_the_log() {
+        let mut core = test_core();
+        let case = contested(&mut core);
+        let mut members: Vec<Keypair> = (0..45).map(|_| Keypair::generate()).collect();
+        members.extend(case.jurors.iter().cloned());
+        members.extend([case.payer.clone(), case.seller.clone()]);
+        assert_eq!(members.len(), 50);
+
+        let read_all = |core: &mut Core| {
+            members
+                .iter()
+                .map(|who| my_cases(core, who)["cards"].as_array().unwrap().len())
+                .sum::<usize>()
+        };
+        assert_eq!(read_all(&mut core), 5);
+        assert_eq!(Docket::fold_count(&core.db), 1);
+
+        rule_over_channel(&mut core, &case.jurors[0], case.tx, true);
+        assert_eq!(read_all(&mut core), 5);
+        core.clock.advance(3 * DAY + 1);
+        assert_eq!(read_all(&mut core), 5);
+        assert_eq!(
+            Docket::fold_count(&core.db),
+            2,
+            "one more for the new entry, none for the time that passed"
+        );
+    }
+
+    fn disputed_payment(
+        core: &mut Core,
+        payer: &Keypair,
+        seller: &Keypair,
+        nonce: u64,
+    ) -> TransactionId {
+        enroll(core, payer);
+        enroll(core, seller);
+        let now = core.clock.now();
+        let proposal = member_proposal(payer, seller, 10, nonce, now, now + 86_400);
+        let tx = proposal.payload.id;
+        AppendLog::new(&core.db)
+            .append(proposal.clone(), now)
+            .unwrap();
+        let mut engine = Engine::new(&core.db, core.station_keypair());
+        engine
+            .submit_confirmation(member_confirmation(seller, &proposal, now), now)
+            .unwrap();
+        let dispute = DisputeRecord {
+            proposal_id: tx,
+            raiser: addr_of(payer),
+            reason: "never delivered".into(),
+            evidence_hash: None,
+            opened_at: now,
+        };
+        engine
+            .raise_dispute(SignedDispute::sign(dispute, payer), &core.settlement, now)
+            .unwrap();
+        tx
+    }
+
+    #[test]
+    fn the_community_is_asked_only_when_a_vote_could_cancel() {
+        let mut core = test_core();
+        let t = 20 * rrn_reputation::testutil::WEEK;
+        core.clock.set(t);
+        let founder = Keypair::generate();
+        let secrets = vec![hex(&founder.secret_key().to_bytes())];
+        call(
+            &mut core,
+            "governance_init_charter",
+            serde_json::json!({ "community_id": "commons", "founder_secrets_hex": secrets }),
+        );
+        let (payer, seller) = (Keypair::generate(), Keypair::generate());
+        disputed_payment(&mut core, &payer, &seller, 0);
+        core.clock.advance(2 * DAY);
+        assert_eq!(asks(&mut core, &payer).2, None);
+        assert_eq!(
+            asks(&mut core, &founder).2,
+            None,
+            "one ruling can decide nothing"
+        );
+
+        let station = core.station_keypair();
+        rrn_reputation::testutil::establish_members(&core.db, &station, 2, core.clock.now());
+        assert_eq!(
+            asks(&mut core, &payer),
+            says(
+                "payer",
+                "jury",
+                Some(("ask_community", t + 14 * DAY)),
+                t + 14 * DAY
+            )
+        );
+        assert_eq!(asks(&mut core, &seller).2.as_deref(), Some("answer"));
+    }
+
+    /// The two founders left as reserves can rule, but only one member is left
+    /// to vote, and one vote overturns nothing.
+    #[test]
+    fn no_appeal_is_asked_for_when_too_few_could_vote_on_it() {
+        let mut core = test_core();
+        let t = 20 * rrn_reputation::testutil::WEEK;
+        core.clock.set(t);
+        let founders: Vec<Keypair> = (0..2).map(|_| Keypair::generate()).collect();
+        let secrets: Vec<String> = founders
+            .iter()
+            .map(|k| hex(&k.secret_key().to_bytes()))
+            .collect();
+        call(
+            &mut core,
+            "governance_init_charter",
+            serde_json::json!({ "community_id": "commons", "founder_secrets_hex": secrets }),
+        );
+        let station = core.station_keypair();
+        let members = rrn_reputation::testutil::establish_members(&core.db, &station, 3, t);
+        let tx = disputed_payment(&mut core, &members[0], &members[1], 50);
+        core.clock.advance(2 * DAY);
+        for founder in &founders {
+            rule_over_channel(&mut core, founder, tx, true);
+        }
+
+        let seller = the_card(&mut core, &members[1]);
+        assert_eq!(seller["stage"], "ruled");
+        assert_eq!(seller["your_move"], serde_json::Value::Null);
+    }
+
+    /// Standing ages with no new log entry. Once too few members are
+    /// established the founders may vote again, inside the appeal window. A
+    /// dispute escalates only once, so the appeal is not asked for before then.
+    #[test]
+    fn an_appeal_is_asked_for_once_enough_can_vote_on_it() {
+        let mut core = test_core();
+        let t = 20 * rrn_reputation::testutil::WEEK;
+        core.clock.set(t);
+        let founders: Vec<Keypair> = (0..2).map(|_| Keypair::generate()).collect();
+        let secrets: Vec<String> = founders
+            .iter()
+            .map(|k| hex(&k.secret_key().to_bytes()))
+            .collect();
+        call(
+            &mut core,
+            "governance_init_charter",
+            serde_json::json!({ "community_id": "commons", "founder_secrets_hex": secrets }),
+        );
+        let station = core.station_keypair();
+        let members = rrn_reputation::testutil::establish_members(&core.db, &station, 3, t);
+        let reserves: Vec<Address> = founders.iter().map(addr_of).collect();
+        let station_key = core.station_pubkey();
+        let mut lapses_at = t;
+        while !rrn_reputation::staking::grace_electorate_asof(
+            &core.db,
+            &reserves,
+            lapses_at,
+            u64::MAX,
+            &station_key,
+        )
+        .unwrap()
+        .contains(&reserves[0])
+        {
+            lapses_at += 3600;
+        }
+
+        // The jury is called two days after the dispute, an hour before then.
+        core.clock.set(lapses_at - 3600 - 2 * DAY);
+        let tx = disputed_payment(&mut core, &members[0], &members[1], 50);
+        core.clock.advance(2 * DAY);
+        for founder in &founders {
+            rule_over_channel(&mut core, founder, tx, false);
+        }
+
+        assert_eq!(asks(&mut core, &members[0]).2, None, "one could vote");
+        core.clock.set(lapses_at);
+        assert_eq!(asks(&mut core, &members[0]).2.as_deref(), Some("appeal"));
+    }
+
+    #[test]
+    fn an_equivocation_card_goes_to_the_accused_and_the_called_jurors() {
+        let mut core = test_core();
+        let case = overspend_before_five_founders(&mut core);
+        let juror = &case.jurors[0];
+        let listed = call(
+            &mut core,
+            "equivocation_case",
+            serde_json::json!({ "case_id": case.case_id }),
+        );
+        let opened = listed["round_opened_at"].as_i64().unwrap();
+        let closes = listed["round_closes_at"].as_i64().unwrap();
+
+        assert_eq!(
+            the_card(&mut core, juror),
+            serde_json::json!({
+                "case_id": case.case_id,
+                "kind": "equivocation",
+                "role": "juror",
+                "stage": "jury",
+                "your_move": "rule",
+                "move_by": opened + 3 * DAY,
+                "ends_at": closes,
+                "outcome": null,
+            })
+        );
+        assert_eq!(
+            asks(&mut core, &case.alice),
+            says("accused", "jury", None, closes)
+        );
+        for who in [&case.bob, &case.uncalled[0], &Keypair::generate()] {
+            assert_no_card(&mut core, who);
+        }
+
+        for juror in &case.jurors[..2] {
+            let ballot = overturn_ballot_hex(juror, &case.case_id, 0);
+            let params = serde_json::json!({ "signed_ballot": ballot });
+            ask(&mut core, juror, "submit_equivocation_ballot", params).unwrap();
+            if juror.public_key() == case.jurors[0].public_key() {
+                assert_eq!(asks(&mut core, juror), says("juror", "jury", None, closes));
+                let one = serde_json::json!({ "case_id": case.case_id });
+                let mine = ask(&mut core, juror, "equivocation_case", one).unwrap();
+                assert_eq!(mine["panel"][0]["verdict"], "overturn");
+            }
+        }
+        let decided_at = core.clock.now();
+        let accused = the_card(&mut core, &case.alice);
+        assert_eq!(accused["stage"], "closed");
+        assert_eq!(accused["outcome"], "overturned");
+        assert_eq!(accused["ends_at"], decided_at);
+        for juror in &case.jurors {
+            assert_no_card(&mut core, juror);
+        }
+        core.clock.advance(14 * DAY);
+        assert_no_card(&mut core, &case.alice);
+    }
+
+    #[test]
+    fn a_replica_sends_no_card_list() {
+        let mut core = test_core();
+        let case = contested(&mut core);
+        let mut core = core.with_role(crate::config::StationRole::Replica);
+        let refusal = ask(
+            &mut core,
+            &case.jurors[0],
+            "my_cases",
+            serde_json::json!({}),
+        )
+        .expect_err("a replica cannot tell who has a part");
+        assert_eq!(refusal.code(), rpc::READ_REPLICA);
     }
 
     #[test]

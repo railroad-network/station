@@ -31,7 +31,8 @@
 //!   [`resolve`](resolution::resolve) sweep that enacts a terminal outcome, or
 //!   lets an unresolved dispute lapse to the confirmed status quo.
 //!
-//! [`case`] says who has a part in a case, and so may see it (ADR-0044).
+//! [`case`] says who has a part in a case, and so may see it (ADR-0044), and
+//! [`docket`] what each case asks of a member and by when (ADR-0048).
 //!
 //! The optional escalation/appeal path (ADR-0014 §5) layers on top: when the jury
 //! cannot seat a panel, or a party contests its ruling, [`escalation`] puts the
@@ -51,6 +52,7 @@
 //! inside a record.
 
 pub mod case;
+pub mod docket;
 pub mod equivocation;
 pub mod escalation;
 pub mod panel;
@@ -86,7 +88,7 @@ pub const DEFAULT_ESCALATION_WINDOW_SECONDS: i64 = 5 * 24 * 3600;
 /// Tunable dispute-resolution parameters. Fixed for uniform Phase-1 behavior
 /// (ADR-0014 says panel size and windows are not governance-tunable yet); a
 /// demo/test collapses the windows so a resolution fires promptly.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisputeParams {
     /// How long the jury has. Past it, a dispute with no ruling and no vote
     /// open lapses and the transaction settles as confirmed. An appeal and a

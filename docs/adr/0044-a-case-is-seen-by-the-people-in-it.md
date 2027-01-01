@@ -114,3 +114,10 @@ No signed record or receipt changes. The replies gain `statements` and
 - [ADR-0025](0025-equivocation-dispute-cases.md) — equivocation cases.
 - [ADR-0043](0043-a-jury-nobody-chooses-and-that-can-finish.md) — who is called.
 - Threat model — "Who sees a case".
+
+## Amended by ADR-0048 (Accepted, 2027-01-01)
+
+[ADR-0048](0048-a-member-can-ask-which-cases-need-them.md) lets the two parties
+read a dispute after it closes (the result and the counts, no juror's name), and
+adds the `my_cases` read, which lists for a member the cases that §1 and §4 give
+them a part in.

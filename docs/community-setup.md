@@ -591,7 +591,8 @@ Tell each member this before they join.
 - **A disputed payment is seen by the people in it.** The two sides see the
   payment and what each said. So does a member called to judge it, from the call
   until the case closes, and on an appeal so do the members who can vote, while
-  the vote is open. Nobody else is told it exists. A juror sees only their own
+  the vote is open. Once it has closed, only the two sides can read it. Nobody
+  else is told it exists. A juror sees only their own
   ruling until the jury has ruled; after that the count is shown, and no member
   is told who ruled which way.
 - **That someone signed two things that conflict is not private.** Every member
@@ -1303,16 +1304,26 @@ members, and the same three conditions apply to cancelling the payment. A disput
 goes to them only once, so the station does not open the vote while fewer than
 two members can vote. Ask again once two can, until day 14.
 
+**Who is told.** The station can tell each paired member which cases wait for
+them and by when (ADR-0048): the side that has not answered, each called juror,
+the side a ruling went against, the members who can vote, and the accused in an
+equivocation case. It answers when a member's device asks and pushes nothing.
+**No client asks yet**: the phone app and `rrn wallet` do not show the list, so
+for now nobody learns of a case this way. Tell people yourself.
+
 **Appeals can be opened but rarely voted on for now.** A side can appeal from the
 dispute screen of its own payment in the phone app, or with `rrn dispute appeal`
-for the station wallet. Nothing lets the other members find the vote: the app
-does not list it and `rrn wallet` cannot cast one. `rrn dispute vote` casts only
-the station wallet's ballot. Expect the jury's ruling to stand.
+for the station wallet. The app shows the other members no vote to open and
+`rrn wallet` cannot cast one. `rrn dispute vote` casts only the station wallet's
+ballot. Expect the jury's ruling to stand.
 
-**Expect disputes to lapse for now.** Nothing tells a member they were called,
-and neither the phone app nor `rrn wallet` lets them find the case and rule on
-it. `rrn dispute show <tx>` shows you who has been called, and `rrn dispute rule`
-casts only the station wallet's ruling.
+**Expect disputes to lapse for now.** Neither the phone app nor `rrn wallet` lets
+a called juror find the case and rule on it. `rrn dispute show <tx>` shows you
+who has been called, and `rrn dispute rule` casts only the station wallet's
+ruling.
+
+Once a case has closed the two sides can still read it: what each said, the
+result and the count, with no juror's name. No juror or voter can.
 
 Members see a dispute only if they have a part in it (§2.5). Your `rrn dispute`
 shows you every one whole, votes included, so say so when you tell them.

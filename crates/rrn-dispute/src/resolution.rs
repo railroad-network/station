@@ -31,7 +31,7 @@ use crate::escalation::{
     escalation_of, standing, EscalationReason, EscalationRecord, SignedEscalation,
     SignedEscalationBallot,
 };
-use crate::panel::{resolve_panel, Decision, DisputeOutcome, Panel, Start};
+use crate::panel::{can_decide, resolve_panel, Decision, DisputeOutcome, Panel, Ruling, Start};
 use crate::sortition::{calling_order, disputed_info, DisputedInfo};
 use crate::verdict::{verdicts, SignedVerdict};
 use crate::{admission_instant, DisputeParams, Error, Result};
@@ -82,6 +82,58 @@ pub struct Jury {
     pub pool_size: usize,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct JuryRecord {
+    order: Vec<Address>,
+    answer: Option<(u64, i64)>,
+    rulings: Vec<Ruling>,
+}
+
+impl JuryRecord {
+    pub(crate) fn read(
+        db: &Database,
+        tx_id: &TransactionId,
+        info: &DisputedInfo,
+        order: Vec<Address>,
+    ) -> Result<Self> {
+        Ok(Self {
+            order,
+            answer: response_admitted(db, tx_id, &info.other_side(), info.opened_seq)?,
+            rulings: verdicts(db, tx_id, info.opened_seq)?,
+        })
+    }
+
+    pub(crate) fn answered(&self) -> bool {
+        self.answer.is_some()
+    }
+
+    pub(crate) fn start(&self, info: &DisputedInfo, params: &DisputeParams) -> Start {
+        let unanswered = info.opened_at.saturating_add(params.answer_seconds);
+        match self.answer {
+            Some((seq, at)) if at < unanswered => Start { at, after_seq: seq },
+            _ => Start {
+                at: unanswered,
+                after_seq: info.opened_seq,
+            },
+        }
+    }
+
+    pub(crate) fn at(&self, info: &DisputedInfo, params: &DisputeParams, now: i64) -> Jury {
+        let panel = resolve_panel(
+            &self.order,
+            &self.rulings,
+            self.start(info, params),
+            info.closes_at(params),
+            params,
+            now,
+        );
+        Jury {
+            panel,
+            pool_size: self.order.len(),
+        }
+    }
+}
+
 /// The [`Jury`] of a dispute as of `now`.
 ///
 /// The jury is first called when the other party's answer is admitted, or
@@ -99,26 +151,7 @@ pub fn jury(
     station: &PublicKey,
 ) -> Result<Jury> {
     let order = calling_order(db, founders, tx_id, info, anchor, station)?;
-    let unanswered = info.opened_at.saturating_add(params.answer_seconds);
-    let start = match response_admitted(db, tx_id, &info.other_side(), info.opened_seq)? {
-        Some((seq, at)) if at < unanswered => Start { at, after_seq: seq },
-        _ => Start {
-            at: unanswered,
-            after_seq: info.opened_seq,
-        },
-    };
-    let panel = resolve_panel(
-        &order,
-        &verdicts(db, tx_id, info.opened_seq)?,
-        start,
-        info.closes_at(params),
-        params,
-        now,
-    );
-    Ok(Jury {
-        panel,
-        pool_size: order.len(),
-    })
+    Ok(JuryRecord::read(db, tx_id, info, order)?.at(info, params, now))
 }
 
 /// Records a juror's signed verdict, after checking they have been called.
@@ -450,7 +483,7 @@ fn escalation_applies(
         // A cannot-seat escalation is valid only while the pool genuinely cannot
         // reach a majority, inside the overall window.
         EscalationReason::CannotSeat => {
-            jury.pool_size < params.panel_size / 2 + 1
+            !can_decide(jury.pool_size, params)
                 && admitted_at >= info.opened_at
                 && admitted_at <= info.closes_at(params)
         }
@@ -495,7 +528,8 @@ fn decide_escalation(
     })
 }
 
-fn appeal_deadline(ruled_at: i64, params: &DisputeParams) -> i64 {
+/// The last instant a party may appeal a ruling made at `ruled_at`.
+pub fn appeal_deadline(ruled_at: i64, params: &DisputeParams) -> i64 {
     ruled_at.saturating_add(params.appeal_window_seconds)
 }
 
