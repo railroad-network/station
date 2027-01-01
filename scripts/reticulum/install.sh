@@ -9,6 +9,7 @@
 #   PYTHON=python3.13 scripts/reticulum/install.sh
 set -euo pipefail
 unset CDPATH # with it set, cd prints the directory into the substitutions below
+umask 022    # a station running as another user has to be able to run what this installs
 
 die() {
   echo "install.sh: $*" >&2

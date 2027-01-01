@@ -84,6 +84,7 @@ class Install(unittest.TestCase):
         return subprocess.run(
             ["bash", str(self.source / "install.sh"), str(self.target)],
             env={**os.environ, "PYTHON": sys.executable, **env},
+            umask=0o077,
             capture_output=True,
             text=True,
         )
@@ -116,7 +117,12 @@ class Install(unittest.TestCase):
         )
         self.assertEqual(imported.returncode, 0)
         # A station running as another user has to be able to execute rnsd.
-        self.assertEqual(self.environments()[0].stat().st_mode & 0o777, 0o755)
+        closed = [
+            path
+            for path in [self.target, *self.target.rglob("*")]
+            if not path.is_symlink() and not path.stat().st_mode & 0o004
+        ]
+        self.assertEqual(closed, [])
 
     def test_runs_again_and_keeps_one_environment(self):
         self.assert_installed()
