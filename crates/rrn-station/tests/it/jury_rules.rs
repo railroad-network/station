@@ -151,6 +151,20 @@ impl Community {
         .expect("a live dispute")
     }
 
+    fn member_view(&self, tx: &TransactionId, who: &Keypair, now: i64) -> Option<DisputeDetail> {
+        dispute_view::member_dispute_view(
+            &self.db,
+            &self.founders,
+            tx,
+            &addr(who),
+            &DisputeParams::default(),
+            &[],
+            now,
+            &self.station.public_key(),
+        )
+        .unwrap()
+    }
+
     /// The jurors listed at `now`, in the order they were called.
     fn jury(&self, tx: &TransactionId, now: i64) -> Vec<String> {
         self.view(tx, now)
@@ -230,14 +244,24 @@ impl Community {
         reason: EscalationReason,
         now: i64,
     ) -> rrn_dispute::Result<()> {
+        self.escalate_by(&self.buyer, tx, reason, now)
+    }
+
+    fn escalate_by(
+        &self,
+        party: &Keypair,
+        tx: &TransactionId,
+        reason: EscalationReason,
+        now: i64,
+    ) -> rrn_dispute::Result<()> {
         let record: SignedEscalation = SignedPayload::sign(
             EscalationRecord {
                 proposal_id: *tx,
-                initiator: addr(&self.buyer),
+                initiator: addr(party),
                 reason,
                 opened_at: now,
             },
-            &self.buyer,
+            party,
         );
         open_escalation(
             &self.db,
@@ -251,6 +275,16 @@ impl Community {
     }
 
     fn vote(&self, tx: &TransactionId, voter: &Keypair, uphold: bool, now: i64) {
+        self.try_vote(tx, voter, uphold, now).unwrap();
+    }
+
+    fn try_vote(
+        &self,
+        tx: &TransactionId,
+        voter: &Keypair,
+        uphold: bool,
+        now: i64,
+    ) -> rrn_dispute::Result<()> {
         let ballot = EscalationBallot {
             proposal_id: *tx,
             voter: addr(voter),
@@ -265,7 +299,21 @@ impl Community {
             now,
             &self.station.public_key(),
         )
-        .unwrap();
+    }
+
+    /// Whether the dispute, resolved at `now`, voided the payment. Panics if it
+    /// is still frozen.
+    fn cancelled_after_resolving(&self, tx: &TransactionId, now: i64) -> bool {
+        self.resolve(tx, now);
+        match self.state(tx) {
+            TransactionState::Cancelled { .. } => true,
+            TransactionState::Settled { .. } => false,
+            other => panic!("still frozen: {other:?}"),
+        }
+    }
+
+    fn frozen(&self, tx: &TransactionId) -> bool {
+        matches!(self.state(tx), TransactionState::Disputed { .. })
     }
 
     fn state(&self, tx: &TransactionId) -> TransactionState {
@@ -566,42 +614,207 @@ fn a_silent_jury_lapses_on_day_fourteen_and_no_vote_can_be_called() {
             Err(rrn_dispute::Error::NotEscalatable)
         ));
     }
-    assert_eq!(c.resolve(&tx, T + 14 * DAY - 1), Resolution::Pending);
-    assert_eq!(c.resolve(&tx, T + 14 * DAY), Resolution::Lapsed);
+    assert_eq!(c.resolve(&tx, T + 14 * DAY), Resolution::Pending);
+    assert_eq!(c.resolve(&tx, T + 14 * DAY + 1), Resolution::Lapsed);
     assert!(matches!(c.state(&tx), TransactionState::Settled { .. }));
 }
 
-// --- What an appeal and an upheld dispute do today ------------------------------
+// --- Appeals (ADR-0045) ---------------------------------------------------------
 
-/// A community whose jury has upheld the dispute, and the buyer's appeal of it.
-fn appealed(members: usize) -> (Community, TransactionId) {
-    let c = Community::new(members);
+/// A community of `voters` whose jury has ruled on the buyer's dispute on day 2,
+/// `uphold` cancelling the payment, and the losing side's appeal of the ruling.
+fn appealed(voters: usize, uphold: bool) -> (Community, TransactionId) {
+    let c = Community::new(voters);
     let tx = c.dispute();
     let now = T + 2 * DAY;
     let jury = c.jury(&tx, now);
-    c.rule(&tx, &jury[0], true, now).unwrap();
-    c.rule(&tx, &jury[1], true, now).unwrap();
-    c.escalate(&tx, EscalationReason::Appeal, now).unwrap();
+    c.rule(&tx, &jury[0], uphold, now).unwrap();
+    c.rule(&tx, &jury[1], uphold, now).unwrap();
+    let loser = if uphold { &c.seller } else { &c.buyer };
+    c.escalate_by(loser, &tx, EscalationReason::Appeal, now)
+        .unwrap();
     (c, tx)
 }
 
-#[test]
-fn an_appeal_short_of_quorum_lapses_and_the_payment_stands() {
-    let (c, tx) = appealed(8);
-    // Two of eight is under the 30% quorum.
-    c.vote(&tx, &c.members[0], true, T + 3 * DAY);
-    c.vote(&tx, &c.members[1], true, T + 3 * DAY);
-    assert_eq!(c.resolve(&tx, T + 7 * DAY), Resolution::EscalationLapsed);
-    assert!(matches!(c.state(&tx), TransactionState::Settled { .. }));
+/// Whether the payment ends up cancelled when `agree` members vote for a ruling
+/// of `uphold` and `against` others vote against it.
+fn appeal_cancels(voters: usize, uphold: bool, agree: usize, against: usize) -> bool {
+    let (c, tx) = appealed(voters, uphold);
+    let ballots = std::iter::repeat_n(uphold, agree).chain(std::iter::repeat_n(!uphold, against));
+    for (member, ballot) in c.members.iter().zip(ballots) {
+        c.vote(&tx, member, ballot, T + 3 * DAY);
+    }
+    c.cancelled_after_resolving(&tx, T + 8 * DAY)
+}
+
+/// Checks `(agree, against, overturned)` rows for a ruling either way.
+fn check_appeals(voters: usize, rows: &[(usize, usize, bool)]) {
+    for uphold in [true, false] {
+        for &(agree, against, overturned) in rows {
+            assert_eq!(
+                appeal_cancels(voters, uphold, agree, against),
+                uphold != overturned,
+                "{voters} voters, ruling uphold={uphold}, {agree} for and {against} against"
+            );
+        }
+    }
 }
 
 #[test]
-fn a_tied_appeal_vote_upholds() {
-    let (c, tx) = appealed(6);
-    c.vote(&tx, &c.members[0], true, T + 3 * DAY);
-    c.vote(&tx, &c.members[1], false, T + 3 * DAY);
-    assert_eq!(c.resolve(&tx, T + 7 * DAY), Resolution::EscalationUpheld);
+fn an_appeal_nobody_votes_in_leaves_the_ruling() {
+    // The cheated buyer wins 3-0, the seller appeals, and nobody votes.
+    let c = Community::new(8);
+    let tx = c.dispute();
+    let now = T + 2 * DAY;
+    for juror in &c.jury(&tx, now) {
+        c.rule(&tx, juror, true, now).unwrap();
+    }
+    c.escalate_by(&c.seller, &tx, EscalationReason::Appeal, now)
+        .unwrap();
+
+    assert!(
+        c.cancelled_after_resolving(&tx, T + 8 * DAY),
+        "the seller is not paid"
+    );
 }
+
+#[test]
+fn two_voters_must_both_vote_against_a_ruling() {
+    check_appeals(2, &[(0, 1, false), (1, 1, false), (0, 2, true)]);
+}
+
+#[test]
+fn three_voters_need_two_against() {
+    check_appeals(
+        3,
+        &[(0, 1, false), (0, 2, true), (1, 2, true), (2, 1, false)],
+    );
+}
+
+#[test]
+fn four_voters_need_two_against_and_more_than_for() {
+    check_appeals(4, &[(0, 1, false), (1, 2, true), (2, 2, false)]);
+}
+
+#[test]
+fn five_voters_need_three_against() {
+    check_appeals(
+        5,
+        &[(0, 2, false), (0, 3, true), (2, 3, true), (1, 2, false)],
+    );
+}
+
+#[test]
+fn ten_voters_need_three_against_and_more_than_for() {
+    check_appeals(
+        10,
+        &[(0, 2, false), (0, 3, true), (3, 3, false), (3, 4, true)],
+    );
+}
+
+#[test]
+fn a_ruling_waits_two_days_when_nobody_appeals() {
+    let c = Community::new(6);
+    let tx = c.dispute();
+    let ruled = T + 3 * DAY;
+    let jury = c.jury(&tx, ruled);
+    c.rule(&tx, &jury[0], true, ruled).unwrap();
+    c.rule(&tx, &jury[1], true, ruled).unwrap();
+
+    assert_eq!(c.resolve(&tx, ruled + 2 * DAY), Resolution::AwaitingAppeal);
+    assert!(c.frozen(&tx));
+    assert_eq!(c.resolve(&tx, ruled + 2 * DAY + 1), Resolution::Upheld);
+}
+
+#[test]
+fn nothing_settles_while_an_appeal_can_be_opened_or_a_vote_is_open() {
+    for ruled in [T + 2 * DAY, T + 13 * DAY, T + 14 * DAY] {
+        let c = Community::new(7);
+        let tx = c.dispute();
+        let jury = c.jury(&tx, ruled);
+        c.rule(&tx, &jury[0], false, ruled).unwrap();
+        c.rule(&tx, &jury[1], false, ruled).unwrap();
+
+        let appealed = ruled + 2 * DAY;
+        assert_eq!(c.resolve(&tx, appealed), Resolution::AwaitingAppeal);
+        assert!(c.frozen(&tx), "ruled on day {}", (ruled - T) / DAY);
+        c.escalate(&tx, EscalationReason::Appeal, appealed).unwrap();
+
+        let closes = appealed + 5 * DAY;
+        assert_eq!(c.resolve(&tx, closes), Resolution::EscalationPending);
+        assert!(c.frozen(&tx));
+        for member in &c.members[..3] {
+            c.vote(&tx, member, true, closes);
+        }
+        assert!(matches!(
+            c.try_vote(&tx, &c.members[3], true, closes + 1),
+            Err(rrn_dispute::Error::WindowClosed)
+        ));
+        assert!(
+            c.cancelled_after_resolving(&tx, closes + 1),
+            "three votes overturned it"
+        );
+        // A ruling on day 14 holds the payment until day 21, no longer.
+        assert!(closes <= T + 21 * DAY);
+    }
+}
+
+#[test]
+fn a_voter_reads_the_dispute_until_a_late_vote_closes() {
+    let c = Community::new(6);
+    let tx = c.dispute();
+    // Established after the dispute, so a voter who was never in the jury pool.
+    let voters = [key("late 0"), key("late 1")];
+    establish(&c.db, &c.station, &voters, T);
+    let ruled = T + 14 * DAY;
+    let jury = c.jury(&tx, ruled);
+    c.rule(&tx, &jury[0], true, ruled).unwrap();
+    c.rule(&tx, &jury[1], true, ruled).unwrap();
+    let appealed = ruled + 2 * DAY;
+    c.escalate_by(&c.seller, &tx, EscalationReason::Appeal, appealed)
+        .unwrap();
+
+    let closes = appealed + 5 * DAY;
+    let read = |now| c.member_view(&tx, &voters[0], now);
+    assert!(read(closes).is_some());
+    c.vote(&tx, &voters[0], false, closes);
+    assert!(read(closes + 1).is_none());
+}
+
+#[test]
+fn an_appeal_after_two_days_is_too_late() {
+    let c = Community::new(6);
+    let tx = c.dispute();
+    let ruled = T + 13 * DAY;
+    let jury = c.jury(&tx, ruled);
+    c.rule(&tx, &jury[0], true, ruled).unwrap();
+    c.rule(&tx, &jury[1], true, ruled).unwrap();
+    assert!(matches!(
+        c.escalate(&tx, EscalationReason::Appeal, ruled + 2 * DAY + 1),
+        Err(rrn_dispute::Error::WindowClosed)
+    ));
+}
+
+#[test]
+fn a_tied_vote_no_jury_could_hear_leaves_the_payment() {
+    // Only one member could be called when the dispute was raised, and two more
+    // are established by the time the buyer asks the community.
+    let c = Community::new(0);
+    let early = key("early");
+    let late = [key("late 0"), key("late 1")];
+    establish(&c.db, &c.station, &[early.clone(), c.buyer.clone()], T);
+    let tx = c.dispute();
+    establish(&c.db, &c.station, &late, T);
+
+    c.escalate(&tx, EscalationReason::CannotSeat, T + DAY)
+        .unwrap();
+    c.vote(&tx, &early, true, T + DAY);
+    c.vote(&tx, &late[0], false, T + DAY);
+
+    assert!(!c.cancelled_after_resolving(&tx, T + 7 * DAY));
+}
+
+// --- The penalty ----------------------------------------------------------------
 
 fn parties_with_standing() -> Community {
     let mut c = Community::new(7);

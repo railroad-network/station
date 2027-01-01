@@ -10,8 +10,9 @@
 //!
 //! The freeze is *bounded*, not indefinite. Opening a dispute starts a fixed
 //! **dispute-resolution window** ([`DisputeConfig`], default 14 days). If that
-//! window closes with no terminal ruling the dispute lapses and the transaction
-//! settles as originally confirmed — a non-ruling is a rejection. The orchestration
+//! window closes with no ruling and no vote open the dispute lapses and the
+//! transaction settles as originally confirmed — a non-ruling is a rejection. An
+//! appeal of a late ruling, and its vote, run past the window (ADR-0045). The orchestration
 //! that draws a jury, tallies verdicts, and enacts the outcome lives in the
 //! `rrn-dispute` crate; this module supplies only the ledger-level record, the
 //! window constant, and the frozen state it produces, keeping `rrn-ledger` free of
@@ -31,9 +32,9 @@ use crate::transaction::TransactionId;
 /// Discriminant string carried in a dispute record's canonical CBOR.
 pub const DISPUTE_KIND: &str = "rrn.tx.dispute";
 
-/// The default dispute-resolution window: 14 days. A dispute freezes settlement
-/// for at most this long; if no ruling lands the freeze lifts and the confirmed
-/// transaction settles (ADR-0014 §5).
+/// The default dispute-resolution window: 14 days. If no ruling lands in it the
+/// freeze lifts and the confirmed transaction settles (ADR-0014 §5). An appeal
+/// or a vote can hold the freeze longer (ADR-0045).
 pub const DEFAULT_DISPUTE_WINDOW_SECONDS: i64 = 14 * 24 * 3600;
 
 /// Maximum length, in bytes, of a dispute's free-text `reason`. The evidence
@@ -45,8 +46,8 @@ pub const MAX_DISPUTE_REASON_BYTES: usize = 2048;
 /// demo/test can collapse the freeze the same way it collapses settlement.
 #[derive(Clone, Copy, Debug)]
 pub struct DisputeConfig {
-    /// How long opening a dispute freezes settlement before the dispute lapses
-    /// and the transaction settles as confirmed. Defaults to
+    /// How long after a dispute opens it lapses, absent a ruling or a vote, and
+    /// the transaction settles as confirmed. Defaults to
     /// [`DEFAULT_DISPUTE_WINDOW_SECONDS`].
     pub window_seconds: i64,
 }

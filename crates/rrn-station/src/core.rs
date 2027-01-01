@@ -9603,8 +9603,8 @@ mod tests {
 
     /// Drives the escalation surface over RPC. This bare core seats no
     /// jury (no established members), so a raised dispute is a genuine cannot-seat
-    /// case: the station (a party) escalates it to the electorate, and with no
-    /// electorate to reach quorum it fails open — the transaction settles. The
+    /// case: the station (a party) escalates it to the electorate, and with nobody
+    /// to vote it fails open — the transaction settles. The
     /// electorate-vote paths need reputation seeding and are covered in
     /// `rrn-dispute`'s tests.
     #[test]

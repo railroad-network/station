@@ -11,8 +11,9 @@
 //! a terminal outcome calls the ledger primitive that closes the freeze —
 //! [`Engine::uphold_dispute`](rrn_ledger::engine::Engine::uphold_dispute) to void the
 //! transfer, or [`Settler::settle`](rrn_ledger::settlement::Settler::settle) to let
-//! it settle. Every path is bounded by the resolution window and fails open: an
-//! unresolved dispute **lapses** and settles as confirmed (ADR-0014 §5).
+//! it settle. Every path is bounded: a jury with no ruling by its last instant
+//! **lapses** and the transaction settles as confirmed (ADR-0014 §5), and the
+//! appeal and vote windows each have a fixed length (ADR-0045).
 
 use rrn_crypto::keypair::{Keypair, PublicKey};
 use rrn_identity::address::Address;
@@ -26,8 +27,8 @@ use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
 use crate::escalation::{
-    count_escalation, escalation_ballots, escalation_electorate, escalation_of, EscalationReason,
-    EscalationRecord, SignedEscalation, SignedEscalationBallot,
+    count_escalation, escalation_ballots, escalation_close, escalation_electorate, escalation_of,
+    standing, EscalationReason, EscalationRecord, SignedEscalation, SignedEscalationBallot,
 };
 use crate::panel::{resolve_panel, Decision, DisputeOutcome, Panel, Start};
 use crate::sortition::{calling_order, disputed_info, DisputedInfo};
@@ -43,20 +44,21 @@ pub enum Resolution {
     Upheld,
     /// A majority rejected the dispute; the transaction was settled this pass.
     Rejected,
-    /// The window closed with no majority; the dispute lapsed and the transaction
-    /// was settled as confirmed (fail open).
+    /// The jury's window closed with no majority; the dispute lapsed and the
+    /// transaction was settled as confirmed (fail open).
     Lapsed,
     /// The jury reached a ruling, but its appeal window is still open — enactment is
     /// suspended in case a party escalates it to the electorate.
     AwaitingAppeal,
     /// An escalation vote is open; the electorate has not yet been tallied.
     EscalationPending,
-    /// The electorate upheld the dispute; the transfer was voided this pass.
+    /// A vote ended with the dispute upheld; the transfer was voided this pass.
     EscalationUpheld,
-    /// The electorate rejected the dispute; the transaction was settled this pass.
+    /// An appeal vote ended with the dispute rejected; the transaction was
+    /// settled this pass.
     EscalationRejected,
-    /// The escalation window closed without quorum; the dispute lapsed and the
-    /// transaction settled as confirmed (fail open).
+    /// A vote with no jury ruling behind it did not cancel the payment; the
+    /// transaction was settled as confirmed (fail open).
     EscalationLapsed,
 }
 
@@ -200,7 +202,7 @@ pub fn append_verdict(
 /// ([`Error::NotDisputed`]); a dispute already escalated
 /// ([`Error::AlreadyEscalated`]); an `opened_at` dated into the future beyond the
 /// clock-skew tolerance ([`Error::FutureDated`]); an appeal past its appeal
-/// window, or any escalation past the dispute's window
+/// window, or a cannot-seat escalation past the dispute's window
 /// ([`Error::WindowClosed`]); or a reason that does not
 /// match the dispute's state — an appeal without a jury ruling, or a cannot-seat
 /// escalation when the pool can in fact seat a panel ([`Error::NotEscalatable`]).
@@ -243,8 +245,8 @@ pub fn open_escalation(
     )?;
     if !escalation_applies(&record, admitted_at, &info, &jury, params) {
         let deadline = match (record.reason, jury.panel.decision) {
-            (EscalationReason::Appeal, Some(ruling)) => appeal_deadline(ruling.at, &info, params),
-            _ => info.opened_at.saturating_add(params.window_seconds),
+            (EscalationReason::Appeal, Some(ruling)) => appeal_deadline(ruling.at, params),
+            _ => info.closes_at(params),
         };
         return Err(if admitted_at > deadline {
             Error::WindowClosed
@@ -292,7 +294,7 @@ pub fn append_escalation_ballot(
     let info = disputed_info(db, &proposal_id, station)?;
     let (_escalation, esc_admitted_at, esc_seq) =
         escalation_of(db, &proposal_id, info.opened_seq)?.ok_or(Error::NotEscalated)?;
-    let close = escalation_close(esc_admitted_at, &info, params);
+    let close = escalation_close(esc_admitted_at, params);
 
     let electorate = escalation_electorate(db, founders, &info, esc_admitted_at, esc_seq, station)?;
     let admitted_at = admission_instant(db, now)?;
@@ -319,8 +321,8 @@ pub fn append_escalation_ballot(
 }
 
 /// Recomputes a dispute's jury panel and any escalation, and enacts a terminal
-/// outcome, holds a ruling in its appeal window, or lets the dispute lapse once its
-/// window has closed. Idempotent in effect: enacting an outcome moves the
+/// outcome, holds a ruling in its appeal window, or lets a dispute with no ruling
+/// lapse once its window has closed. Idempotent in effect: enacting an outcome moves the
 /// transaction out of `Disputed`, so a later call finds it no longer disputed.
 ///
 /// `station` signs the settlement or void record; `anchor` is the community value
@@ -374,7 +376,6 @@ fn decide(
     station: &PublicKey,
 ) -> Result<Resolution> {
     let info = disputed_info(db, tx_id, station)?;
-    let main_close = info.opened_at.saturating_add(params.window_seconds);
     let jury = jury(db, founders, tx_id, &info, params, anchor, now, station)?;
 
     // A validly-opened escalation governs the outcome; a bogus or inapplicable one
@@ -388,6 +389,7 @@ fn decide(
                 founders,
                 tx_id,
                 &info,
+                jury.panel.decision.map(|ruling| ruling.outcome),
                 esc_admitted_at,
                 esc_seq,
                 params,
@@ -400,9 +402,8 @@ fn decide(
     match jury.panel.decision {
         Some(Decision { outcome, at }) => {
             // A ruling is not enacted until its appeal window closes, giving a party
-            // the chance to escalate it — bounded, like everything, by the main
-            // window.
-            if now <= appeal_deadline(at, &info, params) {
+            // the chance to escalate it.
+            if now <= appeal_deadline(at, params) {
                 Ok(Resolution::AwaitingAppeal)
             } else {
                 Ok(match outcome {
@@ -411,7 +412,7 @@ fn decide(
                 })
             }
         }
-        None if now >= main_close => Ok(Resolution::Lapsed),
+        None if now > info.closes_at(params) => Ok(Resolution::Lapsed),
         None => Ok(Resolution::Pending),
     }
 }
@@ -427,73 +428,62 @@ fn escalation_applies(
     jury: &Jury,
     params: &DisputeParams,
 ) -> bool {
-    let main_close = info.opened_at.saturating_add(params.window_seconds);
     match escalation.reason {
         // An appeal is valid only against a live jury ruling, and only inside that
         // ruling's appeal window.
         EscalationReason::Appeal => jury.panel.decision.is_some_and(|ruling| {
-            admitted_at >= ruling.at && admitted_at <= appeal_deadline(ruling.at, info, params)
+            admitted_at >= ruling.at && admitted_at <= appeal_deadline(ruling.at, params)
         }),
         // A cannot-seat escalation is valid only while the pool genuinely cannot
         // reach a majority, inside the overall window.
         EscalationReason::CannotSeat => {
             jury.pool_size < params.panel_size / 2 + 1
                 && admitted_at >= info.opened_at
-                && admitted_at <= main_close
+                && admitted_at <= info.closes_at(params)
         }
     }
 }
 
 /// Tallies an open escalation's electorate into the [`Resolution`] it implies:
-/// pending while the sub-window is open, then upheld/rejected on a quorum, or lapsed
-/// (fail open) once the window closes without one. Writes nothing.
+/// pending while its window is open, then the jury's `ruling` unless enough voted
+/// against it (see [`standing`]). Writes nothing.
 ///
 /// Takes the escalation's admission `(admitted_at, admitted_seq)` pair — the time
-/// anchors the sub-window, the seq bounds the electorate (ADR-0022 §5).
+/// anchors the window, the seq bounds the electorate (ADR-0022 §5).
 #[allow(clippy::too_many_arguments)]
 fn decide_escalation(
     db: &Database,
     founders: &[Address],
     tx_id: &TransactionId,
     info: &DisputedInfo,
+    ruling: Option<DisputeOutcome>,
     admitted_at: i64,
     admitted_seq: u64,
     params: &DisputeParams,
     now: i64,
     station: &PublicKey,
 ) -> Result<Resolution> {
-    let close = escalation_close(admitted_at, info, params);
-    if now < close {
+    let close = escalation_close(admitted_at, params);
+    if now <= close {
         return Ok(Resolution::EscalationPending);
     }
     let electorate = escalation_electorate(db, founders, info, admitted_at, admitted_seq, station)?;
     let ballots = escalation_ballots(db, tx_id, admitted_seq)?;
-    let tallied = count_escalation(&ballots, &electorate, params, admitted_at, close);
-    Ok(match tallied.terminal_outcome() {
-        Some(DisputeOutcome::Upheld) => Resolution::EscalationUpheld,
-        Some(DisputeOutcome::Rejected) => Resolution::EscalationRejected,
-        None => Resolution::EscalationLapsed,
+    let tally = count_escalation(&ballots, &electorate, admitted_at, close);
+    let overturned = tally.overturns(standing(ruling));
+    Ok(match (ruling, overturned) {
+        (None, false) => Resolution::EscalationLapsed,
+        (Some(DisputeOutcome::Upheld), false) | (None | Some(DisputeOutcome::Rejected), true) => {
+            Resolution::EscalationUpheld
+        }
+        (Some(DisputeOutcome::Rejected), false) | (Some(DisputeOutcome::Upheld), true) => {
+            Resolution::EscalationRejected
+        }
     })
 }
 
-fn appeal_deadline(ruled_at: i64, info: &DisputedInfo, params: &DisputeParams) -> i64 {
-    ruled_at
-        .saturating_add(params.appeal_window_seconds)
-        .min(info.opened_at.saturating_add(params.window_seconds))
-}
-
-/// An escalation's effective close: its own sub-window, never past the dispute's
-/// overall window — the hard outer bound that guarantees termination. Runs from the
-/// escalation's admission time (`admitted_at`), never the signed `opened_at`
-/// (ADR-0022 §5).
-pub(crate) fn escalation_close(
-    admitted_at: i64,
-    info: &DisputedInfo,
-    params: &DisputeParams,
-) -> i64 {
-    admitted_at
-        .saturating_add(params.escalation_window_seconds)
-        .min(info.opened_at.saturating_add(params.window_seconds))
+fn appeal_deadline(ruled_at: i64, params: &DisputeParams) -> i64 {
+    ruled_at.saturating_add(params.appeal_window_seconds)
 }
 
 /// Enacts a terminal [`Resolution`] through the ledger primitive that closes the

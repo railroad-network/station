@@ -9,8 +9,8 @@ use rrn_ledger::transaction::TransactionId;
 use rrn_storage::db::Database;
 
 use crate::equivocation::{EquivCase, EquivCaseStatus};
-use crate::escalation::{escalation_electorate, escalation_of, EscalationRecord};
-use crate::resolution::{escalation_close, jury, Jury};
+use crate::escalation::{escalation_close, escalation_electorate, escalation_of, EscalationRecord};
+use crate::resolution::{jury, Jury};
 use crate::sortition::{disputed_info_from_snapshot, DisputedInfo};
 use crate::{admission_instant, DisputeParams, Error, Result};
 
@@ -78,7 +78,7 @@ impl Case {
                 Ok(OpenedEscalation {
                     record,
                     admitted_at,
-                    closes_at: escalation_close(admitted_at, &info, params),
+                    closes_at: escalation_close(admitted_at, params),
                     seq,
                     electorate: escalation_electorate(
                         db,

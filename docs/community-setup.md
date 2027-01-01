@@ -1255,9 +1255,7 @@ and the payment freezes. Then (ADR-0043):
   or after the two days.
 - **Three members are called**, in an order drawn by lot. For each one who has not
   ruled after three days, one more is called. A late juror can still rule.
-- **The first three rulings are the jury**, and two that agree decide. The losing
-  side then has two days to appeal to all established members, or until day 14 if
-  that comes first. A ruling made near day 14 leaves little or no time.
+- **The first three rulings are the jury**, and two that agree decide.
 - **After 14 days with no two rulings that agree**, the case lapses and the
   payment stands. There is no community vote in its place.
 - **An upheld dispute can cost standing** to the member who accepted the payment
@@ -1271,6 +1269,27 @@ founders who are not established members. The station wallet is never one of
 those last founders, even when the Charter names it. A member is tied if they vouched for a
 side, or if a side vouched for them before they were established and they are not
 a founder.
+
+Either side can appeal a ruling to all established members other than the two of
+them (ADR-0045):
+
+- **They have two days from the ruling to appeal**, and the vote runs five days
+  from the appeal. Both run in full whatever day the ruling came, so a payment
+  can stay frozen for 21 days.
+- **The ruling stands unless the votes against it outnumber the votes for it**,
+  there are at least three against (two where fewer than five can vote), and
+  those against are at least 30 % of those who can vote. A tie or an empty vote
+  changes nothing.
+
+Where fewer than two members can be called, either side may ask the established
+members at once. The same three conditions apply to cancelling the payment, so
+with one member who can vote it is never cancelled.
+
+**Appeals can be opened but rarely voted on for now.** A side can appeal from the
+dispute screen of its own payment in the phone app, or with `rrn dispute appeal`
+for the station wallet. Nothing lets the other members find the vote: the app
+does not list it and `rrn wallet` cannot cast one. `rrn dispute vote` casts only
+the station wallet's ballot. Expect the jury's ruling to stand.
 
 **Expect disputes to lapse for now.** Nothing tells a member they were called,
 and neither the phone app nor `rrn wallet` lets them find the case and rule on
