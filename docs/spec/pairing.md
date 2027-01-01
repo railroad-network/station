@@ -211,7 +211,7 @@ no row, the client chooses its wording from the status alone.
 | `revealed nonce does not open the commitment` | 400 | finish only |
 | `pairing request already used` | 400 | start only: same commitment as a session already awaiting the operator, or a different commitment not later than the current session's `requested_at` |
 | `pairing protocol v1 is retired; update the app` | 410 | `POST /pair` |
-| `pairing is busy; try again in a few minutes` | 503 | start only: the station holds 16,384 sessions and this device has none among them |
+| `pairing is busy; try again in a few minutes` | 503 | start only: this source address has made 64 starts in five minutes, or the station holds 16,384 sessions and this device has none among them |
 | `station unavailable` | 503 | the station is shutting down |
 
 ## Fixtures

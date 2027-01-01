@@ -4089,13 +4089,15 @@ pipeline enforces.
   own pending list rather than reading it off the device — TOFU is only as safe as
   the pairing environment; this remains a user-facing risk.
 - **Flooding the pairing table.** *Threat:* `/pair/start` needs no pairing, so
-  anyone on the network can open sessions with fresh keys. *Mitigation:* the
-  table holds at most 16,384 sessions (about 10 MiB), each gone five minutes
-  after it last advanced; a device already in it is never refused for its size;
+  anyone on the network can open sessions with fresh keys. *Mitigation:* one
+  source address gets 64 starts in five minutes (`503` after that); the table
+  holds at most 16,384 sessions (about 10 MiB), each gone five minutes after it
+  last advanced; a device already in it is never refused for its size;
   the operator's list shows the newest 50 and the total, and any session can be
-  confirmed by address and code whether listed or not. *Residual risk:* about 55
-  requests a second, kept up, hold the table full, and while it is full a new
-  phone cannot start pairing. A flood that completes the handshake can also push an honest
+  confirmed by address and code whether listed or not. *Residual risk:* a
+  caller with a few hundred source addresses can still hold the table full, and
+  while it is full a new phone cannot start pairing. Devices behind one address
+  translator share its 64 starts. A flood that completes the handshake can also push an honest
   request out of the listed 50.
 - **Push updates over the long-poll (`/subscribe`).** *Threat:* the push channel
   could leak a member's events to an eavesdropper, deliver a forged event, or be
@@ -4126,11 +4128,13 @@ pipeline enforces.
   (`408`) before the request takes any place a small request waits for. At most
   32 calls with a small body wait on the core at once. A body over 64 KiB, which
   only `/rpc` accepts and in practice is a bundle, first needs one of four large
-  places, which bounds the memory large bodies take; a caller who hangs up keeps
-  its place until the core has answered, so the queue behind it stays bounded.
-  *Residual risk:* four slow uploads repeated without pause delay other **large**
-  uploads, which answer `503` after waiting 30 seconds. Connections themselves,
-  and request headers, are not bounded or timed.
+  places, which bounds the memory large bodies take. One source address has at
+  most one large body in hand, and another is refused `503`. A caller who hangs
+  up keeps its place until the core has answered, so the queue behind it stays
+  bounded. *Residual risk:* slow uploads from four source addresses, repeated
+  without pause, delay other **large** uploads, which answer `503` after waiting
+  10 seconds. Connections themselves, and request headers, are not bounded or
+  timed.
 - **Background-sync signing credential (mobile).** *Threat:* draining
   `/subscribe` while the app is backgrounded or killed needs the mobile's signing
   key, but the normal model keeps the key only in memory after a passphrase

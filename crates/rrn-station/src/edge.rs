@@ -3,9 +3,12 @@
 //! Callers here are not yet authenticated while their bytes arrive, so every
 //! bound is on a resource rather than on a person: how long a body may take,
 //! how many calls wait on the core at once, how much of that is large, and how
-//! many update requests wait.
+//! many update requests wait. Where anyone on the network could fill a bound
+//! alone, one source address also gets only a share of it.
 
+use std::collections::{HashMap, HashSet};
 use std::future::{poll_fn, Future};
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -13,8 +16,14 @@ use std::time::Duration;
 use axum::body::{Body, HttpBody};
 use axum::http::StatusCode;
 use rrn_identity::address::Address;
+
+use crate::pairing::PENDING_TTL_SECS;
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
+
+/// The window a source's pairing starts are counted over: how long a session
+/// lasts.
+const PAIR_START_WINDOW: Duration = Duration::from_secs(PENDING_TTL_SECS as u64);
 
 /// The largest body that takes an ordinary place. A bigger one, which in
 /// practice is a bundle, takes one of the few large places instead.
@@ -24,8 +33,7 @@ pub(crate) const SMALL_BODY_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EdgeLimits {
     /// How long a body may take to arrive: once for its first
-    /// [`SMALL_BODY_BYTES`], and once for the rest of a large one. Waiting for
-    /// a large place is bounded by the same again.
+    /// [`SMALL_BODY_BYTES`], and once for the rest of a large one.
     pub(crate) read_timeout: Duration,
     /// Calls with a small body waiting on the core at once.
     pub(crate) small_places: usize,
@@ -35,6 +43,12 @@ pub(crate) struct EdgeLimits {
     pub(crate) parked_total: usize,
     /// Update requests one member may have waiting.
     pub(crate) parked_per_member: usize,
+    /// How long a large body waits for a large place, shorter than a client
+    /// waits for its answer.
+    pub(crate) large_wait: Duration,
+    /// Pairing starts one source may make in [`PAIR_START_WINDOW`], so that one
+    /// source cannot fill the pairing table.
+    pub(crate) pair_starts_per_source: u32,
 }
 
 impl Default for EdgeLimits {
@@ -45,6 +59,8 @@ impl Default for EdgeLimits {
             large_places: 4,
             parked_total: 256,
             parked_per_member: 4,
+            large_wait: Duration::from_secs(10),
+            pair_starts_per_source: 64,
         }
     }
 }
@@ -53,13 +69,32 @@ impl Default for EdgeLimits {
 /// small body has none and takes an ordinary place only for the call.
 #[derive(Debug, Clone)]
 pub(crate) struct LargePlace {
-    _permit: Arc<OwnedSemaphorePermit>,
+    _held: Arc<(OwnedSemaphorePermit, SourceHold)>,
+}
+
+/// One source's only large place, given back on drop.
+#[derive(Debug)]
+struct SourceHold {
+    source: IpAddr,
+    holders: Arc<Mutex<HashSet<IpAddr>>>,
+}
+
+impl Drop for SourceHold {
+    fn drop(&mut self) {
+        lock(&self.holders).remove(&self.source);
+    }
 }
 
 pub(crate) struct Edge {
     read_timeout: Duration,
     small: Arc<Semaphore>,
     large: Arc<Semaphore>,
+    large_wait: Duration,
+    /// Sources now holding or waiting for a large place.
+    large_holders: Arc<Mutex<HashSet<IpAddr>>>,
+    pair_starts_per_source: u32,
+    /// When each source's window opened and its starts since.
+    pair_starts: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     parked: Parked,
 }
 
@@ -69,6 +104,10 @@ impl Edge {
             read_timeout: limits.read_timeout,
             small: Arc::new(Semaphore::new(limits.small_places)),
             large: Arc::new(Semaphore::new(limits.large_places)),
+            large_wait: limits.large_wait,
+            large_holders: Arc::default(),
+            pair_starts_per_source: limits.pair_starts_per_source,
+            pair_starts: Mutex::default(),
             parked: Parked {
                 waiting: Arc::default(),
                 total: limits.parked_total,
@@ -80,11 +119,13 @@ impl Edge {
     /// Reads all of `body`, up to `limit` bytes, before the request takes a
     /// place any small request waits for. A body that outgrows
     /// [`SMALL_BODY_BYTES`] is read no further until it has a large place, so
-    /// the sender is held back by TCP rather than buffered.
+    /// the sender is held back by TCP rather than buffered. A `source` already
+    /// sending a large body is refused another.
     pub(crate) async fn read(
         &self,
         mut body: Body,
         limit: usize,
+        source: IpAddr,
     ) -> Result<(Vec<u8>, Option<LargePlace>), Refused> {
         let mut bytes = Vec::new();
         let small = limit.min(SMALL_BODY_BYTES);
@@ -94,7 +135,14 @@ impl Edge {
         if limit <= SMALL_BODY_BYTES {
             return Err(TOO_LONG);
         }
-        let place = timeout(self.read_timeout, self.large.clone().acquire_owned())
+        if !lock(&self.large_holders).insert(source) {
+            return Err(BUSY);
+        }
+        let hold = SourceHold {
+            source,
+            holders: self.large_holders.clone(),
+        };
+        let place = timeout(self.large_wait, self.large.clone().acquire_owned())
             .await
             .map_err(|_| BUSY)?
             .expect("the semaphore is never closed");
@@ -102,7 +150,7 @@ impl Edge {
             return Err(TOO_LONG);
         }
         let large = LargePlace {
-            _permit: Arc::new(place),
+            _held: Arc::new((place, hold)),
         };
         Ok((bytes, Some(large)))
     }
@@ -160,6 +208,17 @@ impl Edge {
         })
         .await
         .expect("a core call neither panics nor is cancelled")
+    }
+
+    /// Counts a pairing start from `source` and says whether it is within the
+    /// source's share.
+    pub(crate) fn may_start_pairing(&self, source: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut starts = lock(&self.pair_starts);
+        starts.retain(|_, (opened, _)| now.duration_since(*opened) < PAIR_START_WINDOW);
+        let (_, count) = starts.entry(source).or_insert((now, 0));
+        *count = count.saturating_add(1);
+        *count <= self.pair_starts_per_source
     }
 
     /// Takes a waiting place for one of `member`'s update requests. A member at
@@ -245,9 +304,10 @@ impl Drop for ParkedPlace {
     }
 }
 
-/// The list stays consistent across a panic: every change to it is one call.
-fn lock(waiting: &Mutex<Waiting>) -> MutexGuard<'_, Waiting> {
-    waiting.lock().unwrap_or_else(PoisonError::into_inner)
+/// What these locks guard stays consistent across a panic: every change to it
+/// is one call.
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]

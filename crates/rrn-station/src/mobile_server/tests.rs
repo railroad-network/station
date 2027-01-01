@@ -103,16 +103,17 @@ impl Disk {
         );
         prepare(&mut core);
         let core = core.spawn();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let router = app(core.clone(), hold, limits);
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        // Two loopback addresses, so a test has two sources.
+        let addr = listen("127.0.0.1:0", router.clone()).await;
+        let other = listen("[::1]:0", router).await;
         // Answered only once the core has finished starting.
         core.log_tail().await;
         Rig {
             dir: self.dir,
             core,
             addr,
+            other,
             station_pk,
         }
     }
@@ -121,8 +122,19 @@ impl Disk {
 struct Rig {
     dir: tempfile::TempDir,
     core: CoreHandle,
+    /// Reached from `127.0.0.1`.
     addr: SocketAddr,
+    /// The same station, reached from `::1`.
+    other: SocketAddr,
     station_pk: PublicKey,
+}
+
+async fn listen(at: &str, router: axum::Router) -> SocketAddr {
+    let listener = TcpListener::bind(at).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = router.into_make_service_with_connect_info::<SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    addr
 }
 
 struct InFlight {
@@ -266,6 +278,13 @@ async fn answer(stream: &mut TcpStream, wait: Duration) -> Option<(u16, Vec<u8>)
     Some((status, raw[split + 4..].to_vec()))
 }
 
+/// Whether the station is still holding `request` open.
+async fn waiting(request: &mut InFlight) -> bool {
+    answer(&mut request.stream, Duration::from_millis(500))
+        .await
+        .is_none()
+}
+
 async fn pause() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 }
@@ -311,7 +330,7 @@ fn append_long_vouch(db: &Database, subject: Address, statement_bytes: usize) {
 async fn an_unfinished_upload_is_dropped_and_honest_requests_are_answered() {
     let mut honest = Phone::new();
     let short = EdgeLimits {
-        read_timeout: Duration::from_secs(3),
+        read_timeout: Duration::from_secs(5),
         ..limits()
     };
     let rig = Disk::new()
@@ -347,38 +366,99 @@ async fn an_unfinished_upload_is_dropped_and_honest_requests_are_answered() {
     }
 }
 
-#[tokio::test]
-async fn stalled_large_uploads_hold_only_the_large_places() {
-    let mut honest = Phone::new();
-    let two = EdgeLimits {
-        read_timeout: Duration::from_secs(4),
-        large_places: 2,
-        ..limits()
-    };
-    let rig = Disk::new().serve(&[&honest], LONG_HOLD, two, |_| {}).await;
+/// Half of a large upload to `/rpc`, never finished.
+async fn stall_large(addr: SocketAddr) -> TcpStream {
+    let half = vec![0; 256 * 1024];
+    start_upload(addr, "/rpc", 2 * half.len(), &half).await
+}
 
+fn large_params() -> serde_json::Value {
+    serde_json::json!({ "pad": "x".repeat(200_000) })
+}
+
+#[tokio::test]
+async fn one_source_cannot_hold_every_large_place() {
+    let mut honest = Phone::new();
+    let rig = Disk::new()
+        .serve(&[&honest], LONG_HOLD, limits(), |_| {})
+        .await;
     let mut stalled = Vec::new();
-    for _ in 0..2 {
-        let half = vec![0; 256 * 1024];
-        stalled.push(start_upload(rig.addr, "/rpc", 2 * half.len(), &half).await);
+    for _ in 0..12 {
+        stalled.push(stall_large(rig.other).await);
     }
     pause().await;
 
-    // A small request never waits behind a large one.
-    rig.rpc(&mut honest, "balance", serde_json::json!({})).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let large = rig
+        .send("/rpc", &mut honest, "balance", large_params())
+        .await;
+    let answered = tokio::time::timeout(Duration::from_secs(5), rig.reply(&honest, large)).await;
+    assert!(answered.expect("answered at once").is_ok());
+    // All but the one holding the source's place were turned away.
+    let mut turned_away = 0;
+    for stream in &mut stalled {
+        if let Some((status, _)) = answer(stream, Duration::from_millis(50)).await {
+            assert_eq!(status, 503);
+            turned_away += 1;
+        }
+    }
+    assert_eq!(turned_away, 11);
+}
 
-    // A large one waits for a place, then is answered.
-    let padded = serde_json::json!({ "pad": "x".repeat(200_000) });
-    let mut large = rig.send("/rpc", &mut honest, "balance", padded).await;
-    assert!(
-        answer(&mut large.stream, Duration::from_millis(500))
-            .await
-            .is_none(),
-        "both large places are held"
-    );
+#[tokio::test]
+async fn a_large_body_waits_for_a_large_place_and_a_small_one_does_not() {
+    let mut honest = Phone::new();
+    let one = EdgeLimits {
+        large_wait: PROMPT,
+        large_places: 1,
+        ..limits()
+    };
+    let rig = Disk::new().serve(&[&honest], LONG_HOLD, one, |_| {}).await;
+    let stalled = stall_large(rig.other).await;
+    pause().await;
+
+    rig.rpc(&mut honest, "balance", serde_json::json!({})).await;
+
+    let mut large = rig
+        .send("/rpc", &mut honest, "balance", large_params())
+        .await;
+    assert!(waiting(&mut large).await, "the one large place is held");
+    drop(stalled);
     let reply = rig.reply(&honest, large).await.expect("answered in turn");
     assert!(reply.error.is_none(), "{:?}", reply.error);
+}
+
+#[tokio::test]
+async fn a_large_body_is_refused_when_no_place_comes_free_in_time() {
+    let mut honest = Phone::new();
+    let one = EdgeLimits {
+        large_wait: Duration::from_millis(500),
+        large_places: 1,
+        ..limits()
+    };
+    let rig = Disk::new().serve(&[&honest], LONG_HOLD, one, |_| {}).await;
+    let _stalled = stall_large(rig.other).await;
+    pause().await;
+
+    let large = rig
+        .send("/rpc", &mut honest, "balance", large_params())
+        .await;
+    assert_eq!(rig.reply(&honest, large).await.unwrap_err(), 503);
+}
+
+#[tokio::test]
+async fn a_small_body_takes_an_ordinary_place_and_waits_without_refusal() {
+    let mut honest = Phone::new();
+    let none = EdgeLimits {
+        small_places: 0,
+        ..limits()
+    };
+    let rig = Disk::new().serve(&[&honest], LONG_HOLD, none, |_| {}).await;
+
+    let mut small = rig
+        .send("/rpc", &mut honest, "balance", serde_json::json!({}))
+        .await;
+    assert!(waiting(&mut small).await);
+    rig.rpc(&mut honest, "balance", large_params()).await;
 }
 
 #[tokio::test]
@@ -403,27 +483,29 @@ async fn only_the_call_route_takes_a_large_body() {
 async fn a_fifth_waiting_request_replaces_that_members_oldest() {
     let (mut greedy, mut honest) = (Phone::new(), Phone::new());
     let rig = Disk::new()
-        .serve(
-            &[&greedy, &honest],
-            Duration::from_secs(4),
-            limits(),
-            |_| {},
-        )
+        .serve(&[&greedy, &honest], LONG_HOLD, limits(), |_| {})
         .await;
 
-    let other = rig.subscribe(&mut honest, 0).await;
-    let mut waiting = Vec::new();
+    let mut other = rig.subscribe(&mut honest, 0).await;
+    let mut held = Vec::new();
     for _ in 0..5 {
-        waiting.push(rig.subscribe(&mut greedy, 0).await);
+        held.push(rig.subscribe(&mut greedy, 0).await);
         pause().await;
     }
 
-    let oldest = waiting.remove(0);
+    let oldest = held.remove(0);
     assert_eq!(rig.reply(&greedy, oldest).await.unwrap_err(), 429);
-    for request in waiting {
-        rig.reply(&greedy, request).await.expect("still waiting");
+    assert!(waiting(&mut other).await, "another member's is untouched");
+    // The four left are live: an update reaches each of them.
+    rig.operator(
+        "propose",
+        serde_json::json!({ "receiver": greedy.address().to_string(), "amount_centi": 1 }),
+    )
+    .await;
+    for request in held {
+        let reply = rig.reply(&greedy, request).await.expect("still waiting");
+        assert_eq!(updates(reply).1.len(), 1);
     }
-    rig.reply(&honest, other).await.expect("untouched");
 }
 
 #[tokio::test]
@@ -434,10 +516,10 @@ async fn the_total_of_waiting_requests_is_bounded_and_a_closed_one_frees_its_pla
         ..limits()
     };
     let rig = Disk::new()
-        .serve(&[&first, &second], Duration::from_secs(3), two, |_| {})
+        .serve(&[&first, &second], LONG_HOLD, two, |_| {})
         .await;
 
-    let kept = rig.subscribe(&mut first, 0).await;
+    let mut kept = rig.subscribe(&mut first, 0).await;
     let dropped = rig.subscribe(&mut first, 0).await;
     pause().await;
     let refused = rig.subscribe(&mut second, 0).await;
@@ -445,23 +527,21 @@ async fn the_total_of_waiting_requests_is_bounded_and_a_closed_one_frees_its_pla
 
     drop(dropped);
     pause().await;
-    let admitted = rig.subscribe(&mut second, 0).await;
-    rig.reply(&second, admitted)
-        .await
-        .expect("a place was free");
-    rig.reply(&first, kept).await.expect("still waiting");
+    let mut admitted = rig.subscribe(&mut second, 0).await;
+    assert!(waiting(&mut admitted).await, "a place was free");
+    assert!(waiting(&mut kept).await);
 }
 
 #[tokio::test]
 async fn an_unpaired_phone_that_was_waiting_gets_no_answer() {
     let (mut gone, mut honest) = (Phone::new(), Phone::new());
     let rig = Disk::new()
-        .serve(&[&gone, &honest], Duration::from_secs(3), limits(), |_| {})
+        .serve(&[&gone, &honest], LONG_HOLD, limits(), |_| {})
         .await;
 
     // Woken by an update, with a paired member waiting beside them.
     let woken = rig.subscribe(&mut gone, 0).await;
-    let idle = rig.subscribe(&mut honest, 0).await;
+    let mut idle = rig.subscribe(&mut honest, 0).await;
     pause().await;
     rig.operator(
         "unpair",
@@ -474,21 +554,21 @@ async fn an_unpaired_phone_that_was_waiting_gets_no_answer() {
     )
     .await;
     assert_eq!(rig.reply(&gone, woken).await.unwrap_err(), 401);
-    rig.reply(&honest, idle).await.expect("still paired");
+    assert!(waiting(&mut idle).await, "still paired");
 
     // Woken only by the heartbeat.
     let mut heartbeat = Phone::new();
     let rig = Disk::new()
-        .serve(&[&heartbeat], Duration::from_secs(2), limits(), |_| {})
+        .serve(&[&heartbeat], Duration::from_secs(6), limits(), |_| {})
         .await;
-    let waiting = rig.subscribe(&mut heartbeat, 0).await;
+    let held = rig.subscribe(&mut heartbeat, 0).await;
     pause().await;
     rig.operator(
         "unpair",
         serde_json::json!({ "address": heartbeat.address().to_string() }),
     )
     .await;
-    assert_eq!(rig.reply(&heartbeat, waiting).await.unwrap_err(), 401);
+    assert_eq!(rig.reply(&heartbeat, held).await.unwrap_err(), 401);
 }
 
 // --- missed updates ---------------------------------------------------------
@@ -586,7 +666,7 @@ async fn a_failed_update_read_does_not_move_the_cursor() {
 // --- pairing ----------------------------------------------------------------
 
 /// The status and body of one `/pair/start`.
-async fn pair_start(rig: &Rig, key: &Keypair) -> (u16, Vec<u8>) {
+async fn pair_start(addr: SocketAddr, key: &Keypair) -> (u16, Vec<u8>) {
     use rrn_identity::pairing as layout;
     let public = key.public_key().to_bytes();
     let commitment = layout::commitment(&public, &[7; 32]);
@@ -598,7 +678,7 @@ async fn pair_start(rig: &Rig, key: &Keypair) -> (u16, Vec<u8>) {
         "requested_at": NOW,
         "signature": hex(&signature.to_bytes()),
     });
-    let mut stream = post(rig.addr, "/pair/start", body.to_string().as_bytes()).await;
+    let mut stream = post(addr, "/pair/start", body.to_string().as_bytes()).await;
     answer(&mut stream, PROMPT).await.unwrap()
 }
 
@@ -612,12 +692,12 @@ async fn a_flood_does_not_stop_a_new_phone_pairing() {
         .await;
 
     let honest = Keypair::generate();
-    assert_eq!(pair_start(&rig, &honest).await.0, 200);
+    assert_eq!(pair_start(rig.addr, &honest).await.0, 200);
     // Full now: a stranger is refused, a phone already in the table is not.
-    let (status, body) = pair_start(&rig, &Keypair::generate()).await;
+    let (status, body) = pair_start(rig.addr, &Keypair::generate()).await;
     assert_eq!(status, 503);
     assert_eq!(body, b"pairing is busy; try again in a few minutes");
-    assert_eq!(pair_start(&rig, &honest).await.0, 200);
+    assert_eq!(pair_start(rig.addr, &honest).await.0, 200);
 
     let listed = rig
         .operator("pair_list_pending", serde_json::json!({}))
@@ -627,6 +707,19 @@ async fn a_flood_does_not_stop_a_new_phone_pairing() {
         LISTED_PENDING_PAIRS
     );
     assert_eq!(listed["total"], flood);
+}
+
+#[tokio::test]
+async fn one_source_cannot_fill_the_pairing_table() {
+    let rig = Disk::new().serve(&[], LONG_HOLD, limits(), |_| {}).await;
+    let share = limits().pair_starts_per_source;
+    for _ in 0..share {
+        assert_eq!(pair_start(rig.other, &Keypair::generate()).await.0, 200);
+    }
+    let (status, body) = pair_start(rig.other, &Keypair::generate()).await;
+    assert_eq!(status, 503);
+    assert_eq!(body, b"pairing is busy; try again in a few minutes");
+    assert_eq!(pair_start(rig.addr, &Keypair::generate()).await.0, 200);
 }
 
 #[tokio::test]

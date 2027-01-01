@@ -19,11 +19,12 @@
 //! core loop. What a caller may hold open meanwhile is bounded by
 //! [`crate::edge`].
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Extension, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
@@ -83,11 +84,12 @@ fn app(core: CoreHandle, subscribe_hold: Duration, limits: EdgeLimits) -> Router
 /// with the large place they hold if they needed one.
 async fn read_first(
     State((edge, limit)): State<(Arc<Edge>, usize)>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
     next: Next,
 ) -> Response {
     let (parts, body) = request.into_parts();
-    match edge.read(body, limit).await {
+    match edge.read(body, limit, peer.ip()).await {
         Ok((bytes, large)) => {
             let mut request = Request::from_parts(parts, Body::from(bytes));
             request.extensions_mut().insert(large);
@@ -105,7 +107,9 @@ pub async fn serve(
     subscribe_hold: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let result = axum::serve(listener, app(core, subscribe_hold, EdgeLimits::default()))
+    let router = app(core, subscribe_hold, EdgeLimits::default());
+    let service = router.into_make_service_with_connect_info::<SocketAddr>();
+    let result = axum::serve(listener, service)
         .with_graceful_shutdown(async move {
             // Resolves when the station begins shutting down; ignore a dropped
             // sender (the station is going away regardless).
@@ -127,9 +131,13 @@ async fn pair_retired() -> (StatusCode, String) {
 /// signed offer.
 async fn pair_start(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Extension(large): Extension<Option<LargePlace>>,
     Json(request): Json<PairStart>,
 ) -> Result<Json<PairOffer>, (StatusCode, String)> {
+    if !state.edge.may_start_pairing(peer.ip()) {
+        return Err(pair_refusal(PairError::Busy));
+    }
     let core = state.core.clone();
     state
         .edge
@@ -155,8 +163,9 @@ async fn pair_finish(
 }
 
 /// A refused pairing request: a short reason the device shows to the user,
-/// with `410` for the retired route, `503` when the pairing table is full or the
-/// core is shutting down, and `400` otherwise.
+/// with `410` for the retired route, `503` when the pairing table or the
+/// source's share of it is full or the core is shutting down, and `400`
+/// otherwise.
 fn pair_refusal(e: PairError) -> (StatusCode, String) {
     let status = match e {
         PairError::Retired => StatusCode::GONE,
