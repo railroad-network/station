@@ -225,9 +225,10 @@ fn backoff_secs(base: i64, doublings: u32) -> i64 {
 /// Tuning for a [`DtnSyncer`].
 #[derive(Clone, Copy, Debug)]
 pub struct SyncConfig {
-    /// The base interval (seconds) at which the receiver re-asks for a payload's
-    /// still-missing chunks and the sender pokes an un-acked payload; each
-    /// unanswered retry doubles it, up to [`MAX_REQUEST_BACKOFF_SECS`].
+    /// The base wait (seconds) before the receiver asks for a payload's
+    /// still-missing chunks, counted from the last new one, and before the sender
+    /// pokes an un-acked payload; each unanswered retry doubles it, up to
+    /// [`MAX_REQUEST_BACKOFF_SECS`].
     pub resend_interval_secs: i64,
     /// How long (seconds) the sender keeps a paced payload's chunks for
     /// retransmit before giving up, if never acked. Replies use
@@ -275,29 +276,35 @@ struct CachedSend {
     /// that has gone silent is *eventually* abandoned. Our own pokes do **not**
     /// refresh it (or the cache would live forever — a real bug).
     last_activity_at: i64,
-    /// When we last poked (re-sent the first chunk of) this payload — the poke
-    /// cadence anchor, distinct from the TTL anchor above.
+    /// When a chunk of this payload was last handed to the carrier, or a poke
+    /// last considered — the poke cadence anchor, distinct from the TTL anchor
+    /// above.
     last_poke_at: i64,
     pokes: u32,
 }
 
 struct InboundState {
     source: Endpoint,
-    last_request_at: i64,
+    /// When a new chunk last arrived or the missing ones were last asked for.
+    /// The next request waits from here: chunks a sender has handed to a busy
+    /// carrier are late, not lost.
+    quiet_since: i64,
     requests_since_progress: u32,
     carrier_drops_given_back: u32,
-    missing_at_last_request: usize,
+    missing_seen: usize,
 }
 
 impl InboundState {
-    /// Restarts the request count when chunks arrived since the last request.
+    /// Restarts the request count and the quiet wait when a chunk has arrived.
     /// Only a shrinking `missing` counts: a duplicate chunk does not re-arm a
     /// payload that has spent its cap.
-    fn reset_on_progress(&mut self, missing_now: usize) {
-        if missing_now < self.missing_at_last_request {
+    fn note_missing(&mut self, missing_now: usize, now: i64) {
+        if missing_now < self.missing_seen {
             self.requests_since_progress = 0;
             self.carrier_drops_given_back = 0;
+            self.quiet_since = now;
         }
+        self.missing_seen = missing_now;
     }
 
     /// Returns a request that never went on air to the count. A request the
@@ -551,6 +558,11 @@ impl<T: FrameTransport> DtnSyncer<T> {
             .pump(now, |to, frame| outgoing.push((to, frame)));
         for (to, frame) in outgoing {
             self.forget_in_flight(&to, &frame);
+            if let Some(pid) = framing::frame_payload_id(&frame) {
+                if let Some(cached) = self.outbound.get_mut(&(to.clone(), pid)) {
+                    cached.last_poke_at = now;
+                }
+            }
             let _ = self.transport.send(&to, frame);
         }
         for (to, frame) in self.transport.poll_dropped()? {
@@ -596,10 +608,10 @@ impl<T: FrameTransport> DtnSyncer<T> {
                                 {
                                     self.inbound.entry(pid).or_insert(InboundState {
                                         source: from.clone(),
-                                        last_request_at: i64::MIN,
+                                        quiet_since: now,
                                         requests_since_progress: 0,
                                         carrier_drops_given_back: 0,
-                                        missing_at_last_request: usize::MAX,
+                                        missing_seen: usize::MAX,
                                     });
                                 }
                             }
@@ -740,8 +752,8 @@ impl<T: FrameTransport> DtnSyncer<T> {
                     continue;
                 }
             };
-            state.reset_on_progress(missing.len());
-            let due = now.saturating_sub(state.last_request_at)
+            state.note_missing(missing.len(), now);
+            let due = now.saturating_sub(state.quiet_since)
                 >= backoff_secs(interval, state.requests_since_progress);
             if state.requests_since_progress >= MAX_REQUESTS_PER_PAYLOAD
                 || !due
@@ -751,9 +763,8 @@ impl<T: FrameTransport> DtnSyncer<T> {
             {
                 continue;
             }
-            state.last_request_at = now;
+            state.quiet_since = now;
             state.requests_since_progress += 1;
-            state.missing_at_last_request = missing.len();
             missing.truncate(cap);
             requests.push((state.source.clone(), *pid, missing));
         }
@@ -1019,6 +1030,17 @@ mod tests {
         let mut got = None;
         let mut a_acked = false;
         for now in 1..=20000 {
+            // The station's hourly re-send of an undelivered push, which is what
+            // rescues a partial that has spent its requests.
+            if got.is_none() && now % 3_600 == 0 {
+                assert!(a.send(
+                    &ep_b,
+                    PayloadKind::Bundle,
+                    &payload,
+                    Priority::Economic,
+                    now
+                ));
+            }
             for c in a.tick(now).unwrap() {
                 let _ = c;
             }
