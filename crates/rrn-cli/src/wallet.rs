@@ -3140,7 +3140,8 @@ impl Wallet {
                 first_read.push((key, position));
             }
         }
-        self.note_carried_refused(&rows, &carried, &old_news, &signed.payload.outcomes)?;
+        let dropped =
+            self.note_carried_refused(&rows, &carried, &old_news, &signed.payload.outcomes)?;
         let confirms: std::collections::HashMap<[u8; 32], String> = rows
             .iter()
             .filter_map(|r| Some((r.record_hash, confirmed_id(r)?)))
@@ -3258,14 +3259,17 @@ impl Wallet {
                                 reason: RefusalReason::OutboxFork
                             }
                         );
-                        if let Some(tx_id) = confirms.get(&record_hash).filter(|_| forked) {
+                        let live = forked && !dropped.contains(&record_hash);
+                        if let Some(tx_id) = confirms.get(&record_hash).filter(|_| live) {
                             eprintln!(
                                 "{}: the station did not take this confirmation (outbox-fork): \
                                  another copy of your key signed at its position, and the station \
                                  records that against you. Stop signing from more than one copy. \
                                  Run `rrn wallet sync` and do what it says. Once this wallet can \
-                                 sign, run `rrn wallet confirm {tx_id}`, or confirm it from the \
-                                 other copy.",
+                                 sign, run `rrn wallet confirm {tx_id}`. If the station does not \
+                                 have the payment, confirm with `--from` and the file you used, \
+                                 or ask the payer to deliver it first. If this wallet cannot \
+                                 sign, confirm from the other copy.",
                                 short_hex(&record_hash)
                             );
                         }
@@ -3317,16 +3321,18 @@ impl Wallet {
 
     /// Tells a receiver when the station refuses for good a payment they
     /// deliver, and drops their confirmation where it can never be paid
-    /// (ADR-0042). Called before any row is acknowledged.
+    /// (ADR-0042). Called before any row is acknowledged. Returns the
+    /// confirmations it dropped.
     fn note_carried_refused(
         &self,
         rows: &[OutboxRow],
         carried: &std::collections::HashMap<[u8; 32], TransactionProposal>,
         old_news: &std::collections::HashSet<[u8; 32]>,
         outcomes: &[receipt::Outcome],
-    ) -> Result<()> {
+    ) -> Result<std::collections::HashSet<[u8; 32]>> {
         let author = self.author()?;
         let mut store = OutboxStore::new(&self.db);
+        let mut abandoned = std::collections::HashSet::new();
         for outcome in outcomes {
             let Disposition::Refused { reason } = outcome.disposition else {
                 continue;
@@ -3352,7 +3358,10 @@ impl Wallet {
             let mut dropped = false;
             if not_paid {
                 for row in &confirmations {
-                    dropped |= store.abandon(&author, &row.record_hash)?;
+                    if store.abandon(&author, &row.record_hash)? {
+                        abandoned.insert(row.record_hash);
+                        dropped = true;
+                    }
                 }
             }
             let news = dropped
@@ -3399,7 +3408,7 @@ impl Wallet {
             }
             eprintln!("{said}");
         }
-        Ok(())
+        Ok(abandoned)
     }
 
     /// Reassembles receipt payloads from scanned QR text or raw hex/bytes.

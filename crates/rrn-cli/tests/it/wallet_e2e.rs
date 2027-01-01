@@ -2365,17 +2365,17 @@ async fn restore_wallet(h: &Harness, home: &Path, backup: &Path) {
 /// Delivers one outbox entry for `key` at position 0 over the operator socket,
 /// as a carried bundle would.
 async fn seed_outbox_entry(h: &Harness, key: &Keypair) {
-    seed_outbox_chain(h, key, 1).await;
+    seed_outbox_chain(h, key, 0..1).await;
 }
 
-/// Delivers a chain of `len` outbox entries for `key`, from position 0, as
-/// another copy of the key that signed that far would.
-async fn seed_outbox_chain(h: &Harness, key: &Keypair, len: u64) {
+/// Delivers outbox entries for `key` at `positions`, as another copy of the key
+/// that signed there would.
+async fn seed_outbox_chain(h: &Harness, key: &Keypair, positions: std::ops::Range<u64>) {
     let addr = Address::from_public_key(key.public_key());
     let now = now_secs();
     let mut prev_hash = Hash::from_bytes([0u8; 32]);
     let mut entries = Vec::new();
-    for position in 0..len {
+    for position in positions {
         let prop = SignedProposal::sign(
             TransactionProposal::new(
                 addr,
@@ -4804,6 +4804,8 @@ async fn a_forked_payment_is_carried_anew_only_after_a_re_anchor() {
     o.confirm(&voucher).await;
     let said = wsaid(&o.receiver, &["submit"]).await;
     assert!(said.contains("rrn wallet sync"), "got: {said}");
+    // The station has no payment to confirm by id: only the voucher works.
+    assert!(said.contains("confirm with `--from`"), "got: {said}");
     let recorded = equivocations(&o.h);
 
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
@@ -4823,6 +4825,26 @@ async fn a_forked_payment_is_carried_anew_only_after_a_re_anchor() {
 
     assert!(o.confirmed(&tx_id));
     assert_eq!(equivocations(&o.h), recorded);
+    o.h.shutdown().await;
+}
+
+/// One receipt can both kill a payment and refuse its confirmation as a fork.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forked_confirmation_of_a_dead_payment_is_not_said_to_confirm_again() {
+    let o = Offline::new().await;
+    let (_, voucher, _) = o.pay("2.00").await;
+    o.confirm(&voucher).await;
+    // Another copy signed at the confirmation's position, not the payment's.
+    seed_outbox_chain(&o.h, &member_key(&o.receiver), 1..2).await;
+    let now = o.h.station.clock().now();
+    o.h.station.clock().set(now + 60 * 86_400);
+    let receipt = paper_receipt(&o.h, &o.receiver).await;
+    let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
+
+    let said = wsaid(&o.receiver, &apply).await;
+
+    assert!(said.contains("have not been paid"), "got: {said}");
+    assert!(!said.contains("rrn wallet confirm"), "got: {said}");
     o.h.shutdown().await;
 }
 
@@ -5044,7 +5066,7 @@ async fn a_confirmation_refused_as_a_fork_says_what_to_do() {
     wjson(&home_b, &["confirm", &tx_id]).await;
     // Another copy of B's key signed at the position that confirmation holds,
     // and once past it.
-    seed_outbox_chain(&h, &member_key(&home_b), 2).await;
+    seed_outbox_chain(&h, &member_key(&home_b), 0..2).await;
 
     let said = wsaid(&home_b, &["submit"]).await;
 
