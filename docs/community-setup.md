@@ -41,6 +41,8 @@ not optional homework for later — do it the same day you found the community.
 - **Android only, sideloaded.** There is no app-store distribution. Members
   install a signed APK you give them (see the mobile repo's
   [`SIDELOAD.md`](https://github.com/railroad-network/mobile/blob/main/SIDELOAD.md)).
+- **You can read every member's payments.** Tell them before they join; §2.5
+  says what members can see of each other.
 - **The phone app is online-only for signing.** A payment, confirmation, vote,
   or dispute from the app needs the station reachable; the app refuses and the
   member retries later. The offline outbox, headroom certificates, and paper
@@ -545,6 +547,23 @@ station enroll <their-rrn1-address>
 
 Until then they can receive, and spend what they have received, but not go
 below zero.
+
+### 2.5 What members can see of each other — tell them
+
+Tell each member this before they join.
+
+- **A balance and a payment history are private between members.** The station
+  answers each paired member about their own money only.
+- **A disputed payment is not private.** Every member can see who paid whom,
+  the amount, the note, what each side said, who the jurors are and how each has
+  voted. The same goes for a case against a member for spending the same money
+  twice, with the payments that prove it.
+- **Standing is public.** Every member can see another's band, their score
+  rounded down to a half point, and every listing with its price.
+- **Whoever runs the station can read everything:** every balance, payment and
+  note. So can anyone who hosts a read-replica (§1.3), and anyone who can open a
+  backup (§4.1) or copy the station's database. Choose who that is with care,
+  and name them to your members.
 
 ---
 
