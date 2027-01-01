@@ -4169,6 +4169,7 @@ impl Core {
                 }
             }
         }
+        resolved.sort_by(|a, b| a.tx_id.cmp(&b.tx_id));
         ok(&rpc::DisputeResolveResult { resolved })
     }
 
@@ -4512,6 +4513,7 @@ impl Core {
     }
 
     fn channel_my_cases(&self, envelope: &RequestEnvelope) -> Result<serde_json::Value, Refusal> {
+        let MyCasesParams { skip } = json_params(&envelope.params)?;
         let (params, anchor) = (self.dispute_params(), self.dispute_anchor());
         let station = self.station_pubkey();
         let docket =
@@ -4529,7 +4531,7 @@ impl Core {
         let now = self.admission_instant().map_err(internal)?;
         let member = Address::from_public_key(envelope.signer);
         let cases = docket
-            .cases_for(&self.db, &station, &member, now)
+            .cases_for(&self.db, &station, &member, now, skip)
             .map_err(dispute_err)?;
         ok(&cases)
     }
@@ -4856,7 +4858,10 @@ impl Core {
         // the station verdict that lifts the reputation penalty, a `Confirm` records
         // finality, and a lapse (re-seatable) or a still-open round enacts nothing.
         match equivocation_cases(&self.db, &self.station_pubkey()) {
-            Ok(cases) => {
+            Ok(mut cases) => {
+                // Ruled in the order they opened, so that drawing their juries
+                // only reads the log forward.
+                cases.sort_by_key(EquivCase::opened_seq);
                 // One snapshot for the whole sweep: skip cases that already carry a
                 // terminal station ruling so a settled case is neither re-derived nor
                 // re-counted on every tick.
@@ -9252,6 +9257,12 @@ pub(crate) fn stored_from_parts(
         signer,
         signature,
     })
+}
+
+#[derive(serde::Deserialize)]
+struct MyCasesParams {
+    #[serde(default)]
+    skip: usize,
 }
 
 /// A transaction's state as a short string, for the few callers that need it
@@ -21530,6 +21541,67 @@ mod tests {
         assert_eq!(asks(&mut core, &members[0]).2, None, "one could vote");
         core.clock.set(lapses_at);
         assert_eq!(asks(&mut core, &members[0]).2.as_deref(), Some("appeal"));
+    }
+
+    #[test]
+    fn a_member_reads_past_the_fiftieth_card() {
+        let mut core = test_core();
+        five_founders(&mut core);
+        let (payer, seller) = (Keypair::generate(), Keypair::generate());
+        let disputes: std::collections::BTreeSet<String> = (0..53)
+            .map(|nonce| {
+                disputed_payment(&mut core, &payer, &seller, nonce)
+                    .0
+                    .to_string()
+            })
+            .collect();
+        let page = |core: &mut Core, params: serde_json::Value| {
+            let reply = ask(core, &payer, "my_cases", params).unwrap();
+            let ids: Vec<String> = reply["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|card| card["case_id"].as_str().unwrap().to_string())
+                .collect();
+            (ids, reply["more"].as_u64().unwrap())
+        };
+
+        let (first, more) = page(&mut core, serde_json::json!({}));
+        assert_eq!((first.len(), more), (50, 3));
+        let (rest, more) = page(&mut core, serde_json::json!({ "skip": 50 }));
+        assert_eq!((rest.len(), more), (3, 0));
+        let read: std::collections::BTreeSet<String> = first.into_iter().chain(rest).collect();
+        assert_eq!(read, disputes);
+        assert_eq!(
+            page(&mut core, serde_json::json!({ "skip": u32::MAX })),
+            (Vec::new(), 0)
+        );
+        let refusal = ask(
+            &mut core,
+            &payer,
+            "my_cases",
+            serde_json::json!({ "skip": -1 }),
+        )
+        .expect_err("a count");
+        assert_eq!(refusal.code(), rpc::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn a_jury_is_drawn_once_however_often_it_is_read() {
+        let mut core = test_core();
+        let case = contested(&mut core);
+        let (payer, seller) = (Keypair::generate(), Keypair::generate());
+        for nonce in 0..2 {
+            disputed_payment(&mut core, &payer, &seller, nonce);
+        }
+        for _ in 0..2 {
+            my_cases(&mut core, &case.payer);
+            call(&mut core, "dispute_resolve", serde_json::json!({}));
+            call(&mut core, "disputes", serde_json::json!({}));
+            read_dispute(&mut core, &case.payer, case.tx).unwrap();
+        }
+        rule_over_channel(&mut core, &case.jurors[0], case.tx, true);
+        assert_eq!(rrn_dispute::kept::derived_count(&core.db), 3);
     }
 
     #[test]

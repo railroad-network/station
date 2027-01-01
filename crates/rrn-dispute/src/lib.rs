@@ -55,6 +55,7 @@ pub mod case;
 pub mod docket;
 pub mod equivocation;
 pub mod escalation;
+pub mod kept;
 pub mod panel;
 pub mod resolution;
 pub mod sortition;

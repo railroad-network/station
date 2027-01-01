@@ -26,20 +26,20 @@ use serde::{Deserialize, Serialize};
 use rrn_crypto::keypair::PublicKey;
 use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_dispute::case::Case;
+use rrn_dispute::docket::draw_open_disputes;
 use rrn_dispute::equivocation::{
     case_for_record, equivocation_case_status, equivocation_case_statuses, EquivCase,
     EquivCaseStatus, EquivResolution,
 };
 use rrn_dispute::escalation::{count_escalation, escalation_ballots, standing, EscalationReason};
 use rrn_dispute::panel::{CalledJuror, Decision};
-use rrn_dispute::resolution::{appeal_deadline, preview, Resolution};
+use rrn_dispute::resolution::{appeal_deadline, find_disputed, preview, Resolution};
 use rrn_dispute::sortition::closed_dispute;
 use rrn_dispute::DisputeParams;
 use rrn_identity::address::Address;
 use rrn_ledger::cache::ledger;
 use rrn_ledger::dispute::{dispute_response_entries, DisputeRecord};
 use rrn_ledger::escrow::{EquivocationBasis, EquivocationId};
-use rrn_ledger::state::TransactionState;
 use rrn_ledger::transaction::TransactionId;
 use rrn_storage::db::Database;
 use rrn_storage::log::{AppendLog, LogEntry};
@@ -225,18 +225,16 @@ pub fn disputes_view(
     now: i64,
     station: &PublicKey,
 ) -> rrn_dispute::Result<Vec<DisputeSummary>> {
-    let snapshot = ledger(db, station)?;
+    draw_open_disputes(db, founders, anchor, station)?;
     let mut rows = Vec::new();
-    for (id, state) in snapshot.iter() {
-        if let TransactionState::Disputed { .. } = state {
-            if let Some(case) = Case::load(db, founders, id, params, anchor, now, station)? {
-                let resolution = preview(db, founders, id, params, anchor, case.now, station)?;
-                rows.push(summarize(db, id, &case, params, resolution)?);
-            }
+    for id in &find_disputed(db, station)? {
+        if let Some(case) = Case::load(db, founders, id, params, anchor, now, station)? {
+            let resolution = preview(db, founders, id, params, anchor, case.now, station)?;
+            rows.push(summarize(db, id, &case, params, resolution)?);
         }
     }
     // Newest first, by open time.
-    rows.sort_by_key(|r| std::cmp::Reverse(r.opened_at));
+    rows.sort_by(|a, b| (b.opened_at, &a.tx_id).cmp(&(a.opened_at, &b.tx_id)));
     Ok(rows)
 }
 

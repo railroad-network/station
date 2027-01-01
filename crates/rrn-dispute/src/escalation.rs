@@ -29,10 +29,10 @@ use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_ledger::transaction::TransactionId;
-use rrn_reputation::staking::grace_electorate_asof;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
+use crate::kept;
 use crate::panel::DisputeOutcome;
 use crate::sortition::DisputedInfo;
 use crate::{DisputeParams, Result};
@@ -202,21 +202,35 @@ pub fn escalation_of(
     tx_id: &TransactionId,
     after_seq: u64,
 ) -> Result<Option<(EscalationRecord, i64, u64)>> {
+    let wanted = HashMap::from([(*tx_id, after_seq)]);
+    Ok(escalations_by_dispute(db, &wanted)?.remove(tx_id))
+}
+
+pub(crate) fn escalations_by_dispute(
+    db: &Database,
+    wanted: &HashMap<TransactionId, u64>,
+) -> Result<HashMap<TransactionId, (EscalationRecord, i64, u64)>> {
+    let mut out = HashMap::new();
+    let Some(after) = wanted.values().copied().min() else {
+        return Ok(out);
+    };
     let log = AppendLog::new(db);
-    for entry in log.iter_kinds(after_seq.saturating_add(1), &[ESCALATION_KIND]) {
+    for entry in log.iter_kinds(after.saturating_add(1), &[ESCALATION_KIND]) {
         let entry = entry?;
         let Ok(esc) = from_canonical_bytes::<EscalationRecord>(&entry.payload.bytes) else {
             continue;
         };
-        if esc.proposal_id != *tx_id {
+        let asked = wanted.get(&esc.proposal_id);
+        if asked.is_none_or(|after_seq| entry.seq <= *after_seq) {
             continue;
         }
         if Address::from_public_key(entry.payload.signer) != esc.initiator {
             continue;
         }
-        return Ok(Some((esc, entry.created_at, entry.seq)));
+        out.entry(esc.proposal_id)
+            .or_insert((esc, entry.created_at, entry.seq));
     }
-    Ok(None)
+    Ok(out)
 }
 
 /// Every ballot cast on `tx_id`'s escalation, keyed by voter, as
@@ -235,21 +249,39 @@ pub fn escalation_ballots(
     tx_id: &TransactionId,
     after_seq: u64,
 ) -> Result<HashMap<Address, (bool, i64)>> {
+    let wanted = HashMap::from([(*tx_id, after_seq)]);
+    Ok(ballots_by_dispute(db, &wanted)?
+        .remove(tx_id)
+        .unwrap_or_default())
+}
+
+type Ballots = HashMap<TransactionId, HashMap<Address, (bool, i64)>>;
+
+pub(crate) fn ballots_by_dispute(
+    db: &Database,
+    wanted: &HashMap<TransactionId, u64>,
+) -> Result<Ballots> {
+    let mut out = Ballots::new();
+    let Some(after) = wanted.values().copied().min() else {
+        return Ok(out);
+    };
     let log = AppendLog::new(db);
-    let mut out: HashMap<Address, (bool, i64)> = HashMap::new();
-    for entry in log.iter_kinds(after_seq.saturating_add(1), &[ESCALATION_BALLOT_KIND]) {
+    for entry in log.iter_kinds(after.saturating_add(1), &[ESCALATION_BALLOT_KIND]) {
         let entry = entry?;
         let Ok(ballot) = from_canonical_bytes::<EscalationBallot>(&entry.payload.bytes) else {
             continue;
         };
-        if ballot.proposal_id != *tx_id {
+        let asked = wanted.get(&ballot.proposal_id);
+        if asked.is_none_or(|after_seq| entry.seq <= *after_seq) {
             continue;
         }
         // The signer must be the named voter (defends a hostile log copy).
         if Address::from_public_key(entry.payload.signer) != ballot.voter {
             continue;
         }
-        out.entry(ballot.voter)
+        out.entry(ballot.proposal_id)
+            .or_default()
+            .entry(ballot.voter)
             .or_insert((ballot.uphold, entry.created_at));
     }
     Ok(out)
@@ -276,7 +308,7 @@ pub fn escalation_electorate(
     station: &PublicKey,
 ) -> Result<HashSet<Address>> {
     let parties: HashSet<Address> = [info.sender, info.receiver].into_iter().collect();
-    Ok(grace_electorate_asof(db, founders, at, max_seq, station)?
+    Ok(kept::electorate(db, founders, at, max_seq, station)?
         .into_iter()
         .filter(|a| !parties.contains(a))
         .collect())

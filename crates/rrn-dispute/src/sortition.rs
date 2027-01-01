@@ -29,6 +29,7 @@ use rrn_reputation::staking::composite_to_centi;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
+use crate::kept;
 use crate::panel::DisputeOutcome;
 use crate::{DisputeParams, Error, Result};
 
@@ -364,9 +365,16 @@ pub fn calling_order(
     anchor: &[u8],
     station: &PublicKey,
 ) -> Result<Vec<Address>> {
-    let pool = eligible_pool(db, founders, info, info.opened_at, info.opened_seq, station)?;
-    let digest = AppendLog::new(db).digest_through(info.opened_seq)?;
-    Ok(pool.calling_order(sortition_seed(tx_id, &digest, anchor)))
+    let mut inputs = kept::inputs(b"jury", station, founders);
+    inputs.extend_from_slice(&tx_id.to_bytes());
+    inputs.extend_from_slice(&info.sender.public_key().to_bytes());
+    inputs.extend_from_slice(&info.receiver.public_key().to_bytes());
+    inputs.extend_from_slice(anchor);
+    kept::members(db, &inputs, info.opened_at, info.opened_seq, || {
+        let pool = eligible_pool(db, founders, info, info.opened_at, info.opened_seq, station)?;
+        let digest = AppendLog::new(db).digest_through(info.opened_seq)?;
+        Ok(pool.calling_order(sortition_seed(tx_id, &digest, anchor)))
+    })
 }
 
 /// Orders a group by a deterministic, standing-weighted draw: repeatedly selects

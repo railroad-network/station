@@ -6,7 +6,7 @@
 //! log entry.
 
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use rrn_crypto::hash::Hash;
@@ -14,7 +14,6 @@ use rrn_crypto::keypair::PublicKey;
 use rrn_identity::address::Address;
 use rrn_ledger::cache::ledger;
 use rrn_ledger::escrow::VerdictDecision;
-use rrn_ledger::state::TransactionState;
 use rrn_ledger::transaction::TransactionId;
 use rrn_reputation::staking::grace_electorate_asof;
 use rrn_storage::db::Database;
@@ -23,10 +22,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::equivocation::{current_rounds, CurrentRound};
 use crate::escalation::{
-    enough_voters, escalation_ballots, escalation_close, escalation_electorate, escalation_of,
+    ballots_by_dispute, enough_voters, escalation_close, escalation_electorate,
+    escalations_by_dispute,
 };
 use crate::panel::{can_decide, CalledJuror};
-use crate::resolution::{appeal_deadline, JuryRecord};
+use crate::resolution::{appeal_deadline, find_disputed, JuryRecord};
 use crate::sortition::{
     calling_order, closed_dispute, disputed_info_from_snapshot, ClosedDispute, DisputedInfo,
 };
@@ -133,17 +133,18 @@ pub struct Card {
 }
 
 /// A member's cards: the ones that ask for a move, soonest first, then the other
-/// open ones, soonest to end first, then the closed ones, newest first.
+/// open ones, soonest to end first, then the closed ones, newest first. A reply
+/// starts after as many as the reader asked to skip.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cases {
     /// At most [`MAX_CARDS`].
     pub cards: Vec<Card>,
-    /// How many more there are.
+    /// How many more follow these.
     pub more: usize,
 }
 
 impl Cases {
-    fn of(mut cards: Vec<Card>) -> Self {
+    fn of(mut cards: Vec<Card>, skip: usize) -> Self {
         cards.sort_by_cached_key(|card| {
             let (group, date) = match (card.move_by, card.outcome) {
                 (Some(by), _) => (0, by),
@@ -152,6 +153,7 @@ impl Cases {
             };
             (group, date, card.case_id.clone())
         });
+        cards.drain(..skip.min(cards.len()));
         let more = cards.len().saturating_sub(MAX_CARDS);
         cards.truncate(MAX_CARDS);
         Self { cards, more }
@@ -169,6 +171,59 @@ struct OpenDispute {
     info: DisputedInfo,
     jury: JuryRecord,
     vote: Option<Vote>,
+}
+
+/// An open dispute's calling order and, if a party has opened one, its vote's
+/// admission time, position and electorate.
+pub struct OpenDraw {
+    tx_id: TransactionId,
+    info: DisputedInfo,
+    order: Vec<Address>,
+    vote: Option<(i64, u64, HashSet<Address>)>,
+}
+
+/// Works out every open dispute's jury and vote in the order the log fixes them:
+/// the juries as the disputes were raised, then the electorates as the votes
+/// were opened. In that order all of them cost a couple of replays of the log
+/// between them, and a handle that keeps caches has each one from then on.
+pub fn draw_open_disputes(
+    db: &Database,
+    founders: &[Address],
+    anchor: &[u8],
+    station: &PublicKey,
+) -> Result<Vec<OpenDraw>> {
+    let snapshot = ledger(db, station)?;
+    let mut draws = Vec::new();
+    for tx_id in find_disputed(db, station)? {
+        let info = disputed_info_from_snapshot(&snapshot, &tx_id)?;
+        let order = calling_order(db, founders, &tx_id, &info, anchor, station)?;
+        draws.push(OpenDraw {
+            tx_id,
+            info,
+            order,
+            vote: None,
+        });
+    }
+    let positions = draws
+        .iter()
+        .map(|draw| (draw.tx_id, draw.info.opened_seq))
+        .collect();
+    let escalations = escalations_by_dispute(db, &positions)?;
+    let mut opened: Vec<(u64, i64, usize)> = draws
+        .iter()
+        .enumerate()
+        .filter_map(|(i, draw)| {
+            let (_, admitted_at, seq) = escalations.get(&draw.tx_id)?;
+            Some((*seq, *admitted_at, i))
+        })
+        .collect();
+    opened.sort_unstable();
+    for (seq, admitted_at, i) in opened {
+        let electorate =
+            escalation_electorate(db, founders, &draws[i].info, admitted_at, seq, station)?;
+        draws[i].vote = Some((admitted_at, seq, electorate));
+    }
+    Ok(draws)
 }
 
 /// Every case, as one state of the log holds it.
@@ -221,31 +276,8 @@ impl Docket {
         anchor: &[u8],
         station: &PublicKey,
     ) -> Result<Arc<Docket>> {
-        let log = AppendLog::new(db);
         let data_version = db.data_version()?;
-        let tail = log.tail()?;
-        if db.in_transaction() {
-            let draws = &mut Draws::default();
-            let docket = Self::read(db, founders, params, anchor, station, tail.as_ref(), draws)?;
-            return Ok(Arc::new(docket));
-        }
-        let previous = db
-            .with_cache(|cache: &mut DocketCache| {
-                cache.folds += 1;
-                cache
-                    .kept
-                    .take()
-                    .map(|kept| (kept, std::mem::take(&mut cache.draws)))
-            })
-            .flatten();
-        let mut draws = match previous {
-            Some((kept, draws))
-                if kept.draws_still_hold(&log, station, anchor, founders, data_version)? =>
-            {
-                draws
-            }
-            _ => Draws::default(),
-        };
+        let tail = AppendLog::new(db).tail()?;
         let docket = Arc::new(Self::read(
             db,
             founders,
@@ -253,16 +285,15 @@ impl Docket {
             anchor,
             station,
             tail.as_ref(),
-            &mut draws,
         )?);
-        // A commit by another connection while folding can mix two states.
-        if db.data_version()? == data_version {
+        // A commit by another connection while folding can mix two states, and
+        // what a transaction shows may yet be rolled back.
+        if !db.in_transaction() && db.data_version()? == data_version {
             db.with_cache(|cache: &mut DocketCache| {
-                cache.draws = draws;
+                cache.folds += 1;
                 cache.kept = Some(Kept {
                     station: *station,
                     anchor: anchor.to_vec(),
-                    founders: founders.to_vec(),
                     data_version,
                     tail,
                     docket: Arc::clone(&docket),
@@ -285,47 +316,56 @@ impl Docket {
         anchor: &[u8],
         station: &PublicKey,
         tail: Option<&LogEntry>,
-        draws: &mut Draws,
     ) -> Result<Docket> {
         let snapshot = ledger(db, station)?;
-        let mut open = Vec::new();
-        let mut closed = Vec::new();
-        for (tx_id, state) in snapshot.iter() {
-            if !matches!(state, TransactionState::Disputed { .. }) {
-                closed.extend(closed_dispute(&snapshot, tx_id).map(|c| (*tx_id, c)));
-                continue;
-            }
-            let info = disputed_info_from_snapshot(&snapshot, tx_id)?;
-            let order = draws.order(tx_id.0, info.opened_seq, || {
-                calling_order(db, founders, tx_id, &info, anchor, station)
-            })?;
-            let jury = JuryRecord::read(db, tx_id, &info, order)?;
-            let vote = escalation_of(db, tx_id, info.opened_seq)?
-                .map(|(_, admitted_at, seq)| -> Result<Vote> {
-                    let electorate = draws.electorate(tx_id.0, seq, || {
-                        escalation_electorate(db, founders, &info, admitted_at, seq, station)
-                    })?;
-                    Ok(Vote {
-                        admitted_at,
-                        electorate,
-                        voted: escalation_ballots(db, tx_id, seq)?.into_keys().collect(),
-                    })
+        let closed = snapshot
+            .iter()
+            .filter_map(|(tx_id, _)| Some((*tx_id, closed_dispute(&snapshot, tx_id)?)))
+            .collect();
+        let drawn = draw_open_disputes(db, founders, anchor, station)?;
+        let positions = drawn
+            .iter()
+            .filter_map(|draw| Some((draw.tx_id, draw.vote.as_ref()?.1)))
+            .collect();
+        let mut ballots = ballots_by_dispute(db, &positions)?;
+        let votes: Vec<Option<Vote>> = drawn
+            .iter()
+            .map(|draw| {
+                draw.vote.as_ref().map(|(admitted_at, _, electorate)| Vote {
+                    admitted_at: *admitted_at,
+                    electorate: electorate.clone(),
+                    voted: ballots
+                        .remove(&draw.tx_id)
+                        .unwrap_or_default()
+                        .into_keys()
+                        .collect(),
                 })
-                .transpose()?;
-            open.push(OpenDispute {
-                tx_id: *tx_id,
-                jury,
+            })
+            .collect();
+        let disputes: Vec<(TransactionId, DisputedInfo)> =
+            drawn.iter().map(|draw| (draw.tx_id, draw.info)).collect();
+        let records = drawn
+            .into_iter()
+            .map(|draw| (draw.tx_id, draw.info, draw.order))
+            .collect();
+        let open = JuryRecord::read_all(db, records)?
+            .into_iter()
+            .zip(disputes)
+            .zip(votes)
+            .map(|((jury, (tx_id, info)), vote)| OpenDispute {
+                tx_id,
                 info,
+                jury,
                 vote,
-            });
-        }
+            })
+            .collect();
         Ok(Docket {
             params: *params,
             founders: founders.to_vec(),
             tail_seq: tail.map_or(0, |entry| entry.seq),
             open,
             closed,
-            accusations: current_rounds(db, founders, params, anchor, station, draws)?,
+            accusations: current_rounds(db, founders, params, anchor, station)?,
         })
     }
 
@@ -338,6 +378,7 @@ impl Docket {
         station: &PublicKey,
         who: &Address,
         now: i64,
+        skip: usize,
     ) -> Result<Cases> {
         // Who could vote on a vote admitted now, as the write gate would judge it
         // (ADR-0045), before the parties are taken out. Scored once, if asked.
@@ -370,7 +411,7 @@ impl Docket {
                 .iter()
                 .filter_map(|round| equivocation_card(round, who, &self.params, now)),
         );
-        Ok(Cases::of(cards))
+        Ok(Cases::of(cards, skip))
     }
 }
 
@@ -595,85 +636,18 @@ fn equivocation_card(
     })
 }
 
-/// Who a case drew on at a log position: a jury's calling order, or the members
-/// who may vote. The position fixes each one, and working one out replays the
-/// log up to it, which is the costly part of a case.
-#[derive(Default)]
-pub(crate) struct Draws {
-    orders: HashMap<(Hash, u64), Vec<Address>>,
-    electorates: HashMap<(Hash, u64), HashSet<Address>>,
-}
-
-impl Draws {
-    pub(crate) fn order(
-        &mut self,
-        case: Hash,
-        seq: u64,
-        draw: impl FnOnce() -> Result<Vec<Address>>,
-    ) -> Result<Vec<Address>> {
-        kept_or(&mut self.orders, (case, seq), draw)
-    }
-
-    pub(crate) fn electorate(
-        &mut self,
-        case: Hash,
-        seq: u64,
-        derive: impl FnOnce() -> Result<HashSet<Address>>,
-    ) -> Result<HashSet<Address>> {
-        kept_or(&mut self.electorates, (case, seq), derive)
-    }
-}
-
-fn kept_or<T: Clone>(
-    map: &mut HashMap<(Hash, u64), T>,
-    key: (Hash, u64),
-    derive: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    if let Some(kept) = map.get(&key) {
-        return Ok(kept.clone());
-    }
-    let derived = derive()?;
-    map.insert(key, derived.clone());
-    Ok(derived)
-}
-
 #[derive(Default)]
 struct DocketCache {
     kept: Option<Kept>,
-    draws: Draws,
     folds: u64,
 }
 
 struct Kept {
     station: PublicKey,
     anchor: Vec<u8>,
-    founders: Vec<Address>,
     data_version: i64,
     tail: Option<LogEntry>,
     docket: Arc<Docket>,
-}
-
-impl Kept {
-    /// A draw is fixed by the log up to its case's opening, so one made earlier
-    /// holds for as long as the log has only grown.
-    fn draws_still_hold(
-        &self,
-        log: &AppendLog,
-        station: &PublicKey,
-        anchor: &[u8],
-        founders: &[Address],
-        data_version: i64,
-    ) -> Result<bool> {
-        let same_inputs = self.station == *station
-            && self.anchor == anchor
-            && self.founders == founders
-            && self.data_version == data_version;
-        Ok(same_inputs
-            && match &self.tail {
-                Some(last) => log.get(last.seq)?.as_ref() == Some(last),
-                None => true,
-            })
-    }
 }
 
 #[cfg(test)]
@@ -702,7 +676,7 @@ mod tests {
             card(102, Some(90), 90, false),
             card(103, Some(40), 95, false),
         ]);
-        let listed = Cases::of(cards);
+        let listed = Cases::of(cards, 0);
 
         assert_eq!((listed.cards.len(), listed.more), (MAX_CARDS, 2));
         let ids: Vec<&str> = listed.cards.iter().map(|c| c.case_id.as_str()).collect();

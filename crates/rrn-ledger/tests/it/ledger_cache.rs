@@ -11,7 +11,7 @@ use rrn_crypto::keypair::Keypair;
 use rrn_crypto::serialize::{checked_from_data, to_canonical_bytes};
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
-use rrn_ledger::cache::LedgerCache;
+use rrn_ledger::cache::{ledger_to, LedgerCache};
 use rrn_ledger::engine::Engine;
 use rrn_ledger::enrollment::{
     sign_enrollment, EnrollmentAction, EnrollmentBasis, SignedEnrollment,
@@ -49,6 +49,22 @@ fn assert_fresh(cache: &LedgerCache, db: &Database, station: &Keypair) {
     }
 }
 
+#[track_caller]
+fn assert_prefix_fresh(db: &Database, station: &Keypair, pick: prop::sample::Index) {
+    let station = station.public_key();
+    let log = AppendLog::new(db);
+    let tail = log.tail().unwrap().map_or(0, |entry| entry.seq);
+    let max_seq = pick.index(tail as usize + 1) as u64;
+    match (
+        ledger_to(db, &station, max_seq),
+        LedgerSnapshot::derive_to(&log, max_seq, &station),
+    ) {
+        (Ok(kept), Ok(derived)) => assert_eq!(*kept, derived, "up to {max_seq}"),
+        (Err(kept), Err(derived)) => assert_eq!(format!("{kept:?}"), format!("{derived:?}")),
+        (kept, derived) => panic!("the kept prefix answered {kept:?}, a replay {derived:?}"),
+    }
+}
+
 fn reappendable(entry: &LogEntry) -> Option<SignedPayload<dcbor::CBOR>> {
     let payload = checked_from_data(&entry.payload.bytes).ok()?;
     (to_canonical_bytes(payload.clone()) == entry.payload.bytes).then_some(SignedPayload {
@@ -69,6 +85,7 @@ struct Step {
     /// Roll back a batch holding a record that never lands and then this many of
     /// the entries that do, so that a later log ends the way the batch did.
     rolled_back_ahead: usize,
+    prefix: prop::sample::Index,
 }
 
 fn step_strategy() -> impl Strategy<Value = Step> {
@@ -80,13 +97,15 @@ fn step_strategy() -> impl Strategy<Value = Step> {
             1 => proptest::collection::vec(any::<prop::sample::Index>(), 1..4),
         ],
         prop_oneof![5 => Just(0usize), 1 => 2usize..5],
+        any::<prop::sample::Index>(),
     )
         .prop_map(
-            |(read, wrong_signer_copy, rolled_back, rolled_back_ahead)| Step {
+            |(read, wrong_signer_copy, rolled_back, rolled_back_ahead, prefix)| Step {
                 read,
                 wrong_signer_copy,
                 rolled_back,
                 rolled_back_ahead,
+                prefix,
             },
         )
 }
@@ -139,7 +158,8 @@ proptest! {
             .collect::<Result<_, _>>()
             .unwrap();
 
-        let db = fresh_db();
+        let mut db = fresh_db();
+        db.keep_caches();
         let stranger = Keypair::generate();
         let (every, sometimes) = (LedgerCache::new(), LedgerCache::new());
         assert_fresh(&every, &db, &station);
@@ -171,6 +191,7 @@ proptest! {
                 .append_raw(entry.payload.clone(), entry.created_at)
                 .unwrap();
             assert_fresh(&every, &db, &station);
+            assert_prefix_fresh(&db, &station, step.prefix);
             if step.read {
                 assert_fresh(&sometimes, &db, &station);
             }

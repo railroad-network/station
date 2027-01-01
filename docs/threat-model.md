@@ -1738,20 +1738,22 @@ a member is being asked to judge or vote; that a payment is contested.
 - *Residual:* the parties can read it for as long as the station has its log.
 - *Threat: denial of service — many members, or many cases, make the station
   work for each read.*
-- *Mitigation:* every case is folded once for each log entry, and each draw once
-  while the log only grows, so a further read filters what is already folded,
-  except that a member who could appeal or ask the community has the electorate
-  scored for them. A
-  reply lists at most 50 cards, the ones asking for a move first, so a flood of
-  disputes cannot push those out behind finished ones.
+- *Mitigation:* every case is folded once for each log entry, so a further read
+  filters what is already folded, except that a member who could appeal or ask
+  the community has the electorate scored for them. Each jury's calling order is
+  worked out once while the log only grows, and the sweep, the dispute reads and
+  the write gates use the same one. A reply lists at most 50 cards, the ones
+  asking for a move first, so a flood of disputes cannot push those out behind
+  finished ones.
 - *Threat: a party hides a case from its jurors behind many others.*
-- *Residual:* not prevented. Two colluding members who file more than 50
-  disputes just before an honest one keep it off a called juror's list for most
-  of its window, with no way to read past the 50th; filed after it, they hide it
-  for a few days. It comes back as the juror rules on the others, or as their
-  dates move. Left alone it can lapse, and the payment stands.
-- *Residual:* the fold reads the later rulings and answers once for each open
-  dispute, so a great many open disputes make it slow. Reads have no rate limit.
+- *Mitigation:* `my_cases` takes a count to skip, so every card can be read
+  (ADR-0048, clarification).
+- *Residual:* a client has to ask for the further cards, and jurors still have
+  that many to read.
+- *Residual:* the first fold or sweep after a restart replays the log and passes
+  over it again for each open case, so it grows with both. A sweep that finds
+  many votes closed at once can replay it once for each. Reads have no rate
+  limit.
 - *Threat: a member is never told.*
 - *Residual:* nothing is pushed. `rrn wallet` asks on `sync` and `dispute
   list`. The phone app asks from its next release and shows one notification,

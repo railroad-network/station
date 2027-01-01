@@ -53,8 +53,19 @@ impl LedgerCache {
     /// Inside an open transaction the log may hold entries that will be rolled
     /// back, so the answer is derived afresh and the cache is left alone.
     pub fn snapshot(&self, db: &Database, station: &PublicKey) -> Result<Arc<LedgerSnapshot>> {
+        self.snapshot_to(db, station, u64::MAX)
+    }
+
+    fn snapshot_to(
+        &self,
+        db: &Database,
+        station: &PublicKey,
+        max_seq: u64,
+    ) -> Result<Arc<LedgerSnapshot>> {
+        let afresh =
+            || LedgerSnapshot::derive_to(&AppendLog::new(db), max_seq, station).map(Arc::new);
         if db.in_transaction() {
-            return LedgerSnapshot::derive(&AppendLog::new(db), station).map(Arc::new);
+            return afresh();
         }
         let data_version = db.data_version()?;
         // Out of the cache while it changes, so a fold that fails or unwinds
@@ -62,9 +73,10 @@ impl LedgerCache {
         let kept = self
             .kept
             .take()
-            .filter(|folded| folded.station == *station && folded.data_version == data_version);
+            .filter(|folded| folded.station == *station && folded.data_version == data_version)
+            .filter(|folded| folded.last.as_ref().is_none_or(|last| last.seq <= max_seq));
         let resumed = kept.and_then(|mut folded| {
-            matches!(self.advance(&mut folded, db), Ok(true)).then_some(folded)
+            matches!(self.advance(&mut folded, db, max_seq), Ok(true)).then_some(folded)
         });
         let folded = match resumed {
             Some(folded) => folded,
@@ -75,7 +87,7 @@ impl LedgerCache {
                     last: None,
                     snapshot: Arc::new(LedgerSnapshot::empty(station)),
                 };
-                self.advance(&mut folded, db)?;
+                self.advance(&mut folded, db, max_seq)?;
                 folded
             }
         };
@@ -83,11 +95,19 @@ impl LedgerCache {
         // read can leave old entries folded beside new ones. One query reads a
         // single view of the log, so a fresh derivation cannot.
         if db.data_version()? != data_version {
-            return LedgerSnapshot::derive(&AppendLog::new(db), station).map(Arc::new);
+            return afresh();
         }
         let snapshot = Arc::clone(&folded.snapshot);
         *self.kept.borrow_mut() = Some(folded);
         Ok(snapshot)
+    }
+
+    fn position(&self) -> u64 {
+        self.kept
+            .borrow()
+            .as_ref()
+            .and_then(|folded| folded.last.as_ref())
+            .map_or(0, |entry| entry.seq)
     }
 
     #[doc(hidden)]
@@ -95,13 +115,17 @@ impl LedgerCache {
         self.entries_folded.get()
     }
 
-    /// Folds the entries after `folded.last`. `false`, with nothing folded,
-    /// when that entry is no longer where it was.
-    fn advance(&self, folded: &mut Folded, db: &Database) -> Result<bool> {
-        // One query reads the last entry and everything after it, so both come
-        // from the same view of the log.
+    fn advance(&self, folded: &mut Folded, db: &Database, max_seq: u64) -> Result<bool> {
+        // The last entry folded is read with what follows it. Over the whole log
+        // that is one query, so both come from the same view of it.
         let from = folded.last.as_ref().map_or(1, |entry| entry.seq);
-        let mut entries = AppendLog::new(db).iter_from(from);
+        let log = AppendLog::new(db);
+        let mut entries: Box<dyn Iterator<Item = rrn_storage::Result<LogEntry>> + '_> =
+            if max_seq == u64::MAX {
+                Box::new(log.iter_from(from))
+            } else {
+                Box::new(entries_between(log, from, max_seq))
+            };
         if let Some(last) = &folded.last {
             match entries.next().transpose()? {
                 // The whole entry: a sequence number does not name one, and
@@ -120,10 +144,73 @@ impl LedgerCache {
     }
 }
 
+const PAGE: u32 = 4096;
+
+fn entries_between(
+    log: AppendLog<'_>,
+    from: u64,
+    to: u64,
+) -> impl Iterator<Item = rrn_storage::Result<LogEntry>> + '_ {
+    let mut next = Some(from);
+    std::iter::from_fn(move || {
+        let page = log.range(next?, to, PAGE);
+        next = match &page {
+            Ok(entries) if entries.len() == PAGE as usize => {
+                entries.last().and_then(|entry| entry.seq.checked_add(1))
+            }
+            _ => None,
+        };
+        match page {
+            Ok(entries) if entries.is_empty() => None,
+            Ok(entries) => Some(entries.into_iter().map(Ok).collect()),
+            Err(e) => Some(vec![Err(e)]),
+        }
+    })
+    .flatten()
+}
+
 /// The ledger as `db`'s log stands now, under the `station` key pin: from the
 /// handle's [`LedgerCache`] when it keeps caches, derived afresh when it does
 /// not.
 pub fn ledger(db: &Database, station: &PublicKey) -> Result<Arc<LedgerSnapshot>> {
     db.with_cache(|cache: &mut LedgerCache| cache.snapshot(db, station))
         .unwrap_or_else(|| LedgerSnapshot::derive(&AppendLog::new(db), station).map(Arc::new))
+}
+
+const PREFIXES: usize = 2;
+
+#[derive(Default)]
+struct PrefixCaches(Vec<LedgerCache>);
+
+impl PrefixCaches {
+    fn take(&mut self, max_seq: u64) -> LedgerCache {
+        let behind = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, cache)| cache.position() <= max_seq)
+            .max_by_key(|(_, cache)| cache.position())
+            .map(|(i, _)| i);
+        match behind {
+            Some(i) => self.0.remove(i),
+            None if self.0.len() < PREFIXES => LedgerCache::new(),
+            None => self.0.remove(0),
+        }
+    }
+}
+
+/// The ledger as it stood after log position `max_seq`, under the `station` key
+/// pin. A handle that keeps caches folds it forward from an earlier position it
+/// was asked for, so positions asked for in rising order cost one replay between
+/// them.
+pub fn ledger_to(db: &Database, station: &PublicKey, max_seq: u64) -> Result<Arc<LedgerSnapshot>> {
+    db.with_cache(|caches: &mut PrefixCaches| {
+        let cache = caches.take(max_seq);
+        let snapshot = cache.snapshot_to(db, station, max_seq);
+        caches.0.push(cache);
+        snapshot
+    })
+    .unwrap_or_else(|| {
+        LedgerSnapshot::derive_to(&AppendLog::new(db), max_seq, station).map(Arc::new)
+    })
 }

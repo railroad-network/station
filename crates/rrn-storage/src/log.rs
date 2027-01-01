@@ -294,19 +294,21 @@ impl<'a> AppendLog<'a> {
     /// A replica links entries in the order it received them and can hold a
     /// different set, so its digest can differ (see
     /// [`append_raw`](Self::append_raw)).
+    ///
+    /// A handle that [keeps caches](Database::keep_caches) reads each hash once.
     pub fn digest_through(&self, seq: u64) -> Result<Hash> {
         let to = i64::try_from(seq).unwrap_or(i64::MAX);
-        let mut stmt = self
-            .db
-            .conn()
-            .prepare_cached("SELECT content_hash FROM log_entries WHERE seq <= ?1 ORDER BY seq")?;
-        let mut rows = stmt.query([to])?;
-        let mut hashes = Vec::new();
-        while let Some(row) = rows.next()? {
-            let column: Vec<u8> = row.get(0)?;
-            hashes.extend_from_slice(&hash_from_col(&column, "content_hash")?.to_bytes());
+        if !self.db.in_transaction() {
+            let found = self
+                .db
+                .with_cache(|kept: &mut ContentHashes| kept.digest(self, to));
+            if let Some(digest) = found.transpose()?.flatten() {
+                return Ok(digest);
+            }
         }
-        Ok(Hash::of(&hashes))
+        let mut fresh = ContentHashes::default();
+        fresh.read(self, to)?;
+        Ok(Hash::of(fresh.hashes.as_flattened()))
     }
 
     /// Fetches the entry at `seq`, if present.
@@ -556,6 +558,68 @@ impl<'a> AppendLog<'a> {
         };
         rows.map(|r| r.map_err(Error::from).and_then(decode_entry))
             .collect()
+    }
+}
+
+#[derive(Default)]
+struct ContentHashes {
+    data_version: i64,
+    /// Each entry's `seq` and content hash, in `seq` order.
+    seqs: Vec<i64>,
+    hashes: Vec<[u8; 32]>,
+}
+
+impl ContentHashes {
+    fn digest(&mut self, log: &AppendLog, to: i64) -> Result<Option<Hash>> {
+        let data_version = log.db.data_version()?;
+        if data_version != self.data_version || !self.last_is_in_place(log)? {
+            *self = Self {
+                data_version,
+                ..Self::default()
+            };
+        }
+        if let Err(e) = self.read(log, to) {
+            *self = Self::default();
+            return Err(e);
+        }
+        if log.db.data_version()? != data_version {
+            *self = Self::default();
+            return Ok(None);
+        }
+        let count = self.seqs.partition_point(|&seq| seq <= to);
+        Ok(Some(Hash::of(self.hashes[..count].as_flattened())))
+    }
+
+    fn last_is_in_place(&self, log: &AppendLog) -> Result<bool> {
+        let Some(&seq) = self.seqs.last() else {
+            return Ok(true);
+        };
+        let stored: Option<Vec<u8>> = log
+            .db
+            .conn()
+            .prepare_cached("SELECT content_hash FROM log_entries WHERE seq = ?1")?
+            .query_row([seq], |row| row.get(0))
+            .optional()?;
+        Ok(stored.as_deref() == self.hashes.last().map(|hash| hash.as_slice()))
+    }
+
+    fn read(&mut self, log: &AppendLog, to: i64) -> Result<()> {
+        let after = self.seqs.last().copied();
+        if after.is_some_and(|after| after >= to) {
+            return Ok(());
+        }
+        let mut stmt = log.db.conn().prepare_cached(
+            "SELECT seq, content_hash FROM log_entries WHERE seq >= ?1 AND seq <= ?2 ORDER BY seq",
+        )?;
+        let from = after.map_or(i64::MIN, |after| after.saturating_add(1));
+        let mut rows = stmt.query([from, to])?;
+        while let Some(row) = rows.next()? {
+            let column: Vec<u8> = row.get(1)?;
+            self.hashes
+                .push(hash_from_col(&column, "content_hash")?.to_bytes());
+            self.seqs.push(row.get(0)?);
+        }
+        Ok(())
     }
 }
 
@@ -950,6 +1014,40 @@ mod tests {
                 .collect();
             assert_eq!(readable, [1, 2, 3, 4], "by {page}");
             assert!(log.iter_paged(1, page).any(|e| e.is_err()), "by {page}");
+        }
+    }
+
+    #[test]
+    fn a_kept_digest_equals_a_fresh_one_in_any_order() {
+        let mut kept = Database::open_in_memory().unwrap();
+        kept.keep_caches();
+        crate::migrations::run(&kept).unwrap();
+        let fresh = Database::open_in_memory().unwrap();
+        crate::migrations::run(&fresh).unwrap();
+        let signer = Keypair::generate();
+        let push = |db: &Database, n: u64| {
+            append_note(&mut AppendLog::new(db), &signer, n);
+        };
+
+        let same = |seq| {
+            assert_eq!(
+                AppendLog::new(&kept).digest_through(seq).unwrap(),
+                AppendLog::new(&fresh).digest_through(seq).unwrap(),
+                "through {seq}"
+            );
+        };
+        same(0);
+        for n in 1..=5 {
+            push(&kept, n);
+            push(&fresh, n);
+        }
+        for seq in [3, 5, 1, 9, 0] {
+            same(seq);
+        }
+        push(&kept, 6);
+        push(&fresh, 6);
+        for seq in [6, 2, u64::MAX] {
+            same(seq);
         }
     }
 
