@@ -113,8 +113,9 @@ Deferred to Phase 3 (multi-community federation) and beyond:
 - The Rust compiler/toolchain and the cryptographic crates we depend on
   (`ed25519-dalek`, `blake3`, `chacha20poly1305`, `argon2`) are trusted to
   correctly implement their published algorithms. Supply-chain risk is
-  mitigated by lock files (`Cargo.lock`, `fuzz/Cargo.lock` and the workflow
-  action lock), by named versions of the tools CI installs, and by `cargo deny`,
+  mitigated by lock files (`Cargo.lock`, `fuzz/Cargo.lock`, the workflow action
+  lock and the hashed Reticulum list), by named versions of the tools CI
+  installs, and by `cargo deny`,
   which reports known advisories, including unsound and unmaintained crates.
 - The OS-provided CSPRNG (via `getrandom`) provides sufficient entropy
   for key generation and nonces.
@@ -843,7 +844,13 @@ requester's device before it is re-sealed under a new passphrase.
   included, until the address matches (ADR-0016's 2026-12-31 Clarification), so
   any `K` good shares among them recover the key. The work is bounded: at most 16
   shares are held, so under 65,536 subsets. The station and `rrn` also set aside
-  a response they cannot open and name those left out.
+  a response they cannot open and name those left out. On a phone,
+  `reconstruct_with_unused` searches a copy of the held shares on a thread of its
+  own, so the app is not frozen while it works; every copy is wiped when it
+  drops, and an abandoned call runs to its end and then wipes the key it rebuilt.
+  One window is left: uniffi does not release a finished result that is never
+  collected, so a JavaScript runtime torn down between the two leaves that key in
+  memory until the process ends.
 - *Residual risk:* someone who gets forged responses accepted until the cap is
   full keeps later honest ones out; a fresh ceremony (a new ephemeral key) clears
   them. The list of responses left out is not evidence against a holder: a
@@ -1380,11 +1387,18 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   appends the return, not when it is admitted, so that home can then neither
   spend against the certificate nor return it again; the remaining cap
   releases at `spend_admissible_until`.
-- *Residual:* the payer can withhold the spend. `rrn wallet confirm --from`
-  appends only the receiver's confirmation; the payer's signed proposal reaches
-  the station only through the payer's own outbox, so a payer who never
-  delivers it leaves the confirmation pending, with no transaction and no
-  equivocation record. This is outside the three levers ADR-0040 closes.
+- *Threat: withholding the spend.* A payer hands over a voucher and never
+  delivers their own outbox.
+- *Mitigation (ADR-0042):* `rrn wallet confirm --from` puts the payer's signed
+  proposal in the receiver's outbox ahead of the confirmation, so the receiver
+  delivers both. The station judges the proposal by its signer, so an overspend
+  is recorded against the payer and never against the carrier, and someone else
+  holding the voucher gains nothing: only the named receiver can confirm.
+  *Residual:* the receiver's couriers can read the payer, amount and memo.
+  *Residual:* the payer's 24 or 48 hours to dispute run from the receiver's
+  delivery, and can end while the payer is offline (accepted for the pilot).
+  *Residual:* a receiver who uses the phone app, or a wallet from before
+  ADR-0042, carries nothing, and is paid only when the payer delivers.
 - *Threat: replenishment understating exposure.* If a cancelled cert-backed spend
   gave its allowance back, a spender could show an offline receiver a spend history
   that understates how much of the cap is truly committed elsewhere.
@@ -4861,7 +4875,8 @@ now runs a second, unaudited runtime and process.
   Jamming degrades to a connectivity event, never a correctness one.
 
 **Distribution posture (open-source check, ADR-0013 → ADR-0026).** `rnsd` is a
-**separately operator-installed** runtime dependency (`pipx install rns`), never a
+**separately operator-installed** runtime dependency
+(`scripts/reticulum/install.sh`), never a
 Cargo dependency and never bundled or linked — so the hermetic, license-clean Rust
 workspace and its `cargo deny` allowlist are unaffected. It matters nonetheless
 that the reference code is under the non-OSI-approved **"Reticulum License"** (MIT
@@ -4869,6 +4884,17 @@ plus no-harm and no-AI-training field-of-use restrictions) whose conditions atta
 to any system that *uses* it; an operator who enables the sidecar runs
 field-restricted software. This is documented for operators, not resolved in code;
 see ADR-0026.
+
+**What gets installed.** *Threat:* a package is swapped or changed on the Python
+package index, or a dependency resolves to something nobody looked at.
+*Mitigation:* the install script takes only the files recorded with their SHA-256
+in `scripts/reticulum/requirements.txt`, resolves nothing, refuses a list that
+lacks a dependency, compiles nothing (so no unlisted build tool is fetched), and
+ignores pip settings from the environment and `pip.conf`. CI's Reticulum lane
+installs the same way. *Residual:* the hashes show these are the files that were
+recorded, not that they are safe. Python, the pip that comes with it and the
+operating system are trusted. The list moves only when someone regenerates it, so
+a security fix in one of these packages does not arrive by itself.
 
 ### DTN transport over a constrained carrier (station, ADR-0013/0026)
 
@@ -5576,8 +5602,7 @@ entry citing its ADR or the section that owns it.
 - **A lock shows which code ran, not that the code is safe.** A pull request
   also runs its own copy of the CI workflows, so review is the control on
   changes to CI, and merge rules are repository settings, not files here. The
-  runner image, its system packages, and the Python packages of the Reticulum
-  lane (named by version, not by hash) are not locked.
+  runner image and its system packages are not locked.
 
 ### Closed by Phase 2
 

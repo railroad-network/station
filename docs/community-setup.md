@@ -436,8 +436,9 @@ them, and the member applies the returned receipts with `rrn wallet receipts
 apply`. Online, `rrn wallet submit` does the whole round trip. A record the
 station refuses *for now* (a confirmation that arrived before its payment) stays
 pending and is retried on the next submit; `rrn wallet show --pending` says why.
-A refused ordinary payment is closed instead; a certificate payment or the
-confirmation of a payment request stays pending. See the note on refused
+A refused ordinary payment is closed instead; a certificate payment (the
+payer's, or the copy its receiver carries) or the confirmation of a payment
+request stays pending. See the note on refused
 payments in §6.2.
 If a confirmation can never succeed — say the member confirmed a payment whose
 sender lost their laptop before sending it —
@@ -446,6 +447,8 @@ sender lost their laptop before sending it —
 you pay — needs `--accept-debit`. It signs only a proposal it has checked: by id
 against the station's copy when online, or straight from the payer's carried
 voucher or exported bundle with `--from <file>` when not.
+Confirmed that way, a certificate payment travels with the confirmation, so it
+reaches the station even if the payer never delivers it (§6.1).
 That is not a revocation: a copy already carried can still be admitted.
 Before upgrading a station whose log already holds a certificate return or an
 unconfirmed certificate-backed payment, check that each such certificate has
@@ -1128,9 +1131,13 @@ It is **off unless you turn it on** (`[sidecar] enabled = false` by default), an
 turning it on asks something of you first:
 
 - **Install the daemon yourself.** `rnsd` is not bundled with the station — you
-  install it separately, pinned: `pipx install "rns==1.5.2" "lxmf==1.1.1"` (any
-  `1.5.x` is accepted; the station refuses to manage an unpinned build). Confirm
-  with `rnsd --version`.
+  install it separately, as the user that runs the station, with
+  `scripts/reticulum/install.sh` from a checkout of this repository. It installs
+  only the packages listed with their hashes in
+  [`scripts/reticulum/requirements.txt`](../scripts/reticulum/requirements.txt),
+  needs Python 3.11 to 3.15 on 64-bit Linux (Raspberry Pi OS 64-bit included) or
+  a Mac with Apple silicon, and prints where `rnsd` and its Python are (any
+  `rnsd` `1.5.x` is accepted; the station refuses to manage an unpinned build).
 - **Know what you're installing.** Reticulum's code is under the **Reticulum
   License** — permissive (MIT-style) but with two use restrictions (no use in a
   system built to harm people; no use in building AI/ML training datasets). It is
@@ -1139,7 +1146,9 @@ turning it on asks something of you first:
   software. If that is a problem for your community, leave the sidecar off; nothing
   else depends on it.
 - **Turn it on** by adding a `[sidecar]` block to `config.toml` (`enabled = true`,
-  optionally `rnsd_path`, `tcp_listen`, `tcp_peers`). The station generates a
+  `rnsd_path` as the script printed it, optionally `tcp_listen`, `tcp_peers`). To
+  carry traffic, also set `[lora] adapter_script` and `adapter_python` (see the
+  LoRa guide). The station generates a
   Reticulum config under `<data_dir>/reticulum/` on first run and never overwrites
   your edits.
 
@@ -1248,6 +1257,20 @@ equivocation** when the records reach the station: the member's standing drops
 to nothing, they can issue no new certificates, and a jury case opens
 (ADR-0025). Tell members this plainly. It is the one fraud the system cannot
 prevent offline, only price.
+
+**Tell members: handing over a voucher is paying.** A receiver who confirms from
+it with `rrn wallet` delivers the payment and the confirmation together, whether
+or not the payer ever connects again (ADR-0042). So a payer who loses their
+wallet asks the receiver before paying again. The payer's time to dispute (24
+hours, or 48 for a Tier-2 amount) starts when the seller delivers the payment,
+and can run out while the buyer is still offline. The receiver has to reach the
+station, directly or by courier, within the certificate's validity plus the
+delivery grace. A receiver whose wallet says they have not been paid has not
+been. When it says to show the voucher to the operator, check the station's
+clock and what it answered for that payment. Confirming from the voucher again,
+with the same wallet, carries it again, also after the certificate expired. A
+wallet that never accepted the voucher refuses it from then on. The phone app cannot confirm from a voucher: a phone member
+who accepts one is paid only once the payer delivers it.
 
 **How a juror rules from a laptop wallet.** An equivocation case seats three
 jurors from the jury pool, and two matching ballots decide it. A juror who uses

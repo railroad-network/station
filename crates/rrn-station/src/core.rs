@@ -12355,6 +12355,47 @@ mod tests {
         assert_eq!(pending.rows, vec![(record_hash, alice_key)]);
     }
 
+    #[test]
+    fn a_carried_cert_spend_is_judged_by_its_signer() {
+        let mut core = test_core();
+        let alice = Keypair::generate();
+        let bob = Keypair::generate();
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let cert = issue_cert_for(&core, &alice, 500, 1000);
+        let spend = cert_backed_proposal(&alice, &bob, 300, cert, 0, 1000, 901_000);
+        let past_cap = cert_backed_proposal(&alice, &bob, 300, cert, 1, 1000, 901_000);
+
+        let first = outbox_entry(&bob, 0, zero(), &spend, 1000);
+        let second = outbox_entry(&bob, 1, first.payload.entry_hash(), &past_cap, 1000);
+        let carried = submit_bundle(&mut core, &[first, second], 1000);
+
+        assert!(matches!(
+            carried.payload.outcomes[0].disposition,
+            Disposition::Admitted { .. }
+        ));
+        assert_eq!(
+            carried.payload.outcomes[1].disposition,
+            Disposition::Refused {
+                reason: RefusalReason::CertOverspent
+            }
+        );
+        let blamed: Vec<Address> = equivocations(&core)
+            .iter()
+            .map(|r| r.payload.member)
+            .collect();
+        assert_eq!(blamed, [Address::from_public_key(alice.public_key())]);
+        let own = submit_bundle(
+            &mut core,
+            &[outbox_entry(&alice, 0, zero(), &spend, 1000)],
+            1000,
+        );
+        assert!(matches!(
+            own.payload.outcomes[0].disposition,
+            Disposition::Known { .. }
+        ));
+    }
+
     /// A confirmation carried ahead of its proposal is refused `not-proposed`.
     /// Once the proposal lands, the **same bytes** re-presented are evaluated
     /// afresh and admitted; Bob's delivery row is re-pointed at the new answer

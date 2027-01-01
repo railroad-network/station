@@ -200,6 +200,14 @@ pub fn open_response(
 /// recovery key. Each share is wiped when it drops.
 pub struct Answers(Vec<RawShard>);
 
+impl Clone for Answers {
+    fn clone(&self) -> Self {
+        let mut copy = Self::default();
+        copy.0.extend_from_slice(&self.0);
+        copy
+    }
+}
+
 impl Default for Answers {
     fn default() -> Self {
         // Pre-sized to the cap so growth never reallocates and frees an
@@ -324,6 +332,11 @@ impl RecoverySession {
     pub fn add_response(&mut self, response: &[u8]) -> Result<usize, RecoveryError> {
         let share = open_response(response, self.recovery.secret_key())?;
         self.answers.add(share)
+    }
+
+    /// The shares gathered so far.
+    pub fn answers(&self) -> &Answers {
+        &self.answers
     }
 
     /// How many distinct responses have been gathered so far.
@@ -814,6 +827,20 @@ mod tests {
             Err(RecoveryError::Corrupt(_))
         ));
         assert_eq!(session.responses(), 0);
+    }
+
+    #[test]
+    fn a_copy_of_the_answers_has_room_for_the_cap_without_moving() {
+        let mut answers = Answers::default();
+        answers
+            .add(RawShard {
+                index: ShardIndex(1),
+                data: [0x11; 32],
+            })
+            .unwrap();
+        let copy = answers.clone();
+        assert_eq!(copy.0, answers.0);
+        assert!(copy.0.capacity() >= usize::from(MAX_SHARES));
     }
 
     #[test]
