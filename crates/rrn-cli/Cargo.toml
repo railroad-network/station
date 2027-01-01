@@ -68,5 +68,7 @@ rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3"
+# The CLI tests write a second member's inquiry straight to the station's log.
+rrn-marketplace = { path = "../rrn-marketplace", version = "0.1" }
 # One wallet test stops a command partway with a trigger on its database.
 rusqlite = { version = "0.41", features = ["bundled"] }

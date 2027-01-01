@@ -1458,7 +1458,7 @@ mod tests {
     }
 
     #[test]
-    fn inquiries_either_side_of_an_edit_and_a_close_are_judged_by_the_listing_as_it_reads_now() {
+    fn an_agreement_outlives_an_edit_and_a_close_of_its_listing() {
         let db = open_log_db();
         let mut log = AppendLog::new(&db);
         let provider = Keypair::generate();
@@ -1515,12 +1515,13 @@ mod tests {
         append_service_contract(&mut log, signed, &station_pk, &admit_all(), NOW).unwrap();
 
         let inquiries = all_inquiry_records(&log, &station_pk, &admit_all()).unwrap();
-        assert_eq!(inquiries[&agreed_at_old_price].listing, edited);
+        assert_eq!(inquiries[&agreed_at_old_price].listing, listing);
         assert_eq!(inquiries[&agreed_at_new_price].listing, edited);
-        assert!(inquiries[&agreed_at_old_price].closed.is_none());
+        assert!(inquiries[&agreed_at_old_price].closed.is_some());
         assert!(inquiries[&agreed_at_new_price].closed.is_some());
         let contracts = all_contract_records(&log, &station_pk, &admit_all()).unwrap();
-        assert_eq!(contracts.keys().collect::<Vec<_>>(), [&late_contract]);
+        assert_eq!(contracts.len(), 2);
+        assert_eq!(contracts[&early_contract].listing, listing);
         assert_eq!(contracts[&late_contract].listing, edited);
 
         for id in [agreed_at_old_price, agreed_at_new_price] {

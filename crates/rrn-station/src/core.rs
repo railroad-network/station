@@ -18019,6 +18019,540 @@ mod tests {
         assert_ne!(detail["state"], "active");
     }
 
+    // --- an agreement stands --------------------------------------
+
+    use rrn_marketplace::lifecycle::{ListingPatch, ListingUpdated};
+
+    type InquiryId = rrn_marketplace::inquiry::InquiryId;
+
+    /// Signs `record` as `who` and sends it through the member channel.
+    fn submit<T>(
+        core: &mut Core,
+        who: &Keypair,
+        method: &str,
+        field: &str,
+        record: T,
+    ) -> Result<serde_json::Value, (i32, String)>
+    where
+        T: Clone + Into<dcbor::prelude::CBOR>,
+    {
+        let params = serde_json::json!({ field: record_hex(record, who) });
+        core.route_channel_method(&envelope(who, method, params))
+            .map_err(wire)
+    }
+
+    fn reprice(core: &mut Core, provider: &Keypair, listing: &Listing, amount_centi: i64) {
+        let update = ListingUpdated {
+            listing_id: listing.id,
+            patch: ListingPatch {
+                pricing: Some(Pricing {
+                    amount_centi,
+                    ..listing.pricing
+                }),
+                ..ListingPatch::empty()
+            },
+            signed_by: addr_of(provider),
+        };
+        submit(
+            core,
+            provider,
+            "submit_listing_update",
+            "signed_listing_update",
+            update,
+        )
+        .unwrap();
+    }
+
+    fn publish_by_channel(core: &mut Core, provider: &Keypair, listing: &Listing) {
+        submit(
+            core,
+            provider,
+            "submit_listing",
+            "signed_listing",
+            listing.clone(),
+        )
+        .unwrap();
+    }
+
+    /// `buyer` asks for `listing` at its listed price.
+    fn inquire(core: &mut Core, buyer: &Keypair, listing: &Listing) -> InquiryId {
+        let opened = InquiryOpened::new(
+            listing.id,
+            addr_of(buyer),
+            "I'll take it.".into(),
+            None,
+            core.clock.now(),
+        )
+        .unwrap();
+        let inquiry_id = opened.inquiry_id;
+        submit(core, buyer, "submit_inquiry", "signed_inquiry", opened).unwrap();
+        inquiry_id
+    }
+
+    fn grant(
+        core: &mut Core,
+        provider: &Keypair,
+        inquiry_id: InquiryId,
+        final_price_centi: i64,
+    ) -> Result<serde_json::Value, (i32, String)> {
+        let close = InquiryClosed {
+            inquiry_id,
+            outcome: InquiryOutcome::Agreed { final_price_centi },
+            closed_at: core.clock.now(),
+        };
+        submit(
+            core,
+            provider,
+            "submit_inquiry_close",
+            "signed_close",
+            close,
+        )
+    }
+
+    fn sign_up(
+        core: &mut Core,
+        buyer: &Keypair,
+        provider: Address,
+        listing: &Listing,
+        inquiry_id: InquiryId,
+    ) -> ContractId {
+        let contract = ServiceContract::new(
+            inquiry_id,
+            listing.id,
+            addr_of(buyer),
+            provider,
+            seed_contract_terms(),
+            core.clock.now(),
+        )
+        .unwrap();
+        let contract_id = contract.contract_id;
+        submit(core, buyer, "submit_contract", "signed_contract", contract).unwrap();
+        contract_id
+    }
+
+    fn end_by_channel(core: &mut Core, who: &Keypair, contract_id: ContractId, by: TerminatedBy) {
+        let termination = ContractTermination {
+            contract_id,
+            terminated_by: by,
+            requested_at: core.clock.now(),
+        };
+        submit(
+            core,
+            who,
+            "submit_contract_termination",
+            "signed_termination",
+            termination,
+        )
+        .unwrap();
+    }
+
+    /// The ids in `viewer`'s own `"contracts"` or `"inquiries"` list.
+    fn listed(core: &Core, viewer: Address, list: &str) -> Vec<String> {
+        let (rows, id) = match list {
+            "contracts" => (core.run_my_contracts(viewer).unwrap(), "contract_id"),
+            _ => (core.run_my_inquiries(viewer).unwrap(), "inquiry_id"),
+        };
+        rows[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[id].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn thread_of(core: &Core, viewer: Address, inquiry_id: InquiryId) -> serde_json::Value {
+        core.run_inquiry_thread(&hex(&inquiry_id.to_bytes()), viewer)
+            .unwrap()
+    }
+
+    /// A member's recurring service, taken up through the member channel.
+    struct TakenUp {
+        provider: Keypair,
+        buyer: Keypair,
+        listing: Listing,
+        inquiry_id: InquiryId,
+        contract_id: ContractId,
+    }
+
+    impl TakenUp {
+        fn through_the_channel(
+            core: &mut Core,
+            provider: Keypair,
+            buyer: Keypair,
+            listing: Listing,
+        ) -> Self {
+            publish_by_channel(core, &provider, &listing);
+            let inquiry_id = inquire(core, &buyer, &listing);
+            grant(core, &provider, inquiry_id, CONTRACT_PRICE).unwrap();
+            let contract_id = sign_up(core, &buyer, addr_of(&provider), &listing, inquiry_id);
+            TakenUp {
+                provider,
+                buyer,
+                listing,
+                inquiry_id,
+                contract_id,
+            }
+        }
+
+        fn between_enrolled_members(core: &mut Core) -> Self {
+            let (provider, buyer) = (Keypair::generate(), Keypair::generate());
+            enroll(core, &provider);
+            enroll(core, &buyer);
+            let listing = recurring_listing(&provider);
+            Self::through_the_channel(core, provider, buyer, listing)
+        }
+
+        fn assert_listed_for_both(&self, core: &Core) {
+            for who in [&self.buyer, &self.provider] {
+                let who = addr_of(who);
+                assert_eq!(
+                    listed(core, who, "contracts"),
+                    [hex(&self.contract_id.to_bytes())]
+                );
+                assert_eq!(
+                    listed(core, who, "inquiries"),
+                    [hex(&self.inquiry_id.to_bytes())]
+                );
+                let thread = thread_of(core, who, self.inquiry_id);
+                assert_eq!(thread["outcome"], "agreed");
+                assert_eq!(thread["listed_amount_centi"], CONTRACT_PRICE);
+            }
+        }
+
+        /// The provider's balance and the buyer's.
+        fn balances(&self, core: &Core) -> (i64, i64) {
+            let of = |who: &Keypair| {
+                balance_of(&core.db, &addr_of(who), &core.station_pubkey()).unwrap()
+            };
+            (of(&self.provider), of(&self.buyer))
+        }
+    }
+
+    #[test]
+    fn a_price_edit_leaves_a_members_contract_listed_billed_and_terminable() {
+        let mut core = test_core();
+        let deal = TakenUp::between_enrolled_members(&mut core);
+        assert_eq!(core.do_charge_contracts(), 1);
+
+        reprice(&mut core, &deal.provider, &deal.listing, CONTRACT_PRICE + 1);
+
+        deal.assert_listed_for_both(&core);
+        core.clock.set(NOW + WEEK_SECS);
+        assert_eq!(core.do_charge_contracts(), 1);
+        assert_eq!(
+            deal.balances(&core),
+            (2 * CONTRACT_PRICE, -2 * CONTRACT_PRICE)
+        );
+        end_by_channel(
+            &mut core,
+            &deal.buyer,
+            deal.contract_id,
+            TerminatedBy::Buyer,
+        );
+    }
+
+    /// Publishes through the operator's socket and reads the listing back.
+    fn operator_lists(core: &mut Core, params: serde_json::Value) -> Listing {
+        let created = call(core, "marketplace_create_listing", params);
+        let listing_id = parse_listing_id(created["listing_id"].as_str().unwrap()).unwrap();
+        rrn_marketplace::lifecycle::listing_records(
+            &AppendLog::new(&core.db),
+            &listing_id,
+            &core.station_pubkey(),
+        )
+        .unwrap()
+        .created
+        .unwrap()
+    }
+
+    fn operator_reprices(core: &mut Core, listing: &Listing, amount_centi: i64) {
+        let params = serde_json::json!({
+            "listing_id": hex(&listing.id.to_bytes()),
+            "amount_centi": amount_centi,
+        });
+        call(core, "marketplace_edit_listing", params);
+    }
+
+    #[test]
+    fn a_price_edit_leaves_the_operators_contract_listed_billed_and_terminable() {
+        let mut core = test_core();
+        let buyer = Keypair::generate();
+        enroll(&core, &buyer);
+        let station = core.wallet.address;
+        let listing = operator_lists(
+            &mut core,
+            serde_json::json!({
+                "surface": "services",
+                "category": "education",
+                "title": "Weekly house clean",
+                "amount_centi": CONTRACT_PRICE,
+                "next_slot": NOW + WEEK_SECS,
+                "every": "weekly",
+                "periods": CONTRACT_PERIODS,
+                "notice_days": CONTRACT_NOTICE_DAYS,
+                "penalty_centi": CONTRACT_PENALTY,
+            }),
+        );
+        let inquiry_id = inquire(&mut core, &buyer, &listing);
+        let inquiry = hex(&inquiry_id.to_bytes());
+        call(
+            &mut core,
+            "marketplace_inquiry_close",
+            serde_json::json!({ "inquiry_id": inquiry, "outcome": "agreed" }),
+        );
+        let contract_id = sign_up(&mut core, &buyer, station, &listing, inquiry_id);
+        let contract = hex(&contract_id.to_bytes());
+        assert_eq!(core.do_charge_contracts(), 1);
+
+        operator_reprices(&mut core, &listing, CONTRACT_PRICE + 1);
+
+        let contracts = call(&mut core, "marketplace_contracts", serde_json::json!({}));
+        assert_eq!(contracts["contracts"][0]["contract_id"], contract);
+        let inquiries = call(&mut core, "marketplace_my_inquiries", serde_json::json!({}));
+        assert_eq!(inquiries["inquiries"][0]["inquiry_id"], inquiry);
+        let thread = call(
+            &mut core,
+            "marketplace_inquiry_thread",
+            serde_json::json!({ "inquiry_id": inquiry }),
+        );
+        assert_eq!(thread["final_price_centi"], CONTRACT_PRICE);
+        core.clock.set(NOW + WEEK_SECS);
+        assert_eq!(core.do_charge_contracts(), 1);
+        let ended = call(
+            &mut core,
+            "marketplace_contract_terminate",
+            serde_json::json!({ "contract_id": contract }),
+        );
+        assert_eq!(ended["state"], "terminating");
+    }
+
+    #[test]
+    fn the_operators_yes_without_a_price_takes_the_price_when_the_buyer_asked() {
+        let mut core = test_core();
+        let buyer = Keypair::generate();
+        let listing = operator_lists(
+            &mut core,
+            serde_json::json!({
+                "surface": "goods",
+                "category": "food",
+                "title": "Squash",
+                "amount_centi": 500,
+                "capacity": 12,
+            }),
+        );
+        let inquiry_id = inquire(&mut core, &buyer, &listing);
+        operator_reprices(&mut core, &listing, 900);
+
+        call(
+            &mut core,
+            "marketplace_inquiry_close",
+            serde_json::json!({ "inquiry_id": hex(&inquiry_id.to_bytes()), "outcome": "agreed" }),
+        );
+
+        let thread = thread_of(&core, addr_of(&buyer), inquiry_id);
+        assert_eq!(thread["final_price_centi"], 500);
+    }
+
+    #[test]
+    fn a_provider_who_ends_a_contract_and_then_edits_the_price_still_pays_the_penalty() {
+        let mut core = test_core();
+        let deal = TakenUp::between_enrolled_members(&mut core);
+        assert_eq!(core.do_charge_contracts(), 1);
+        core.clock.set(NOW + 100);
+        end_by_channel(
+            &mut core,
+            &deal.provider,
+            deal.contract_id,
+            TerminatedBy::Provider,
+        );
+
+        reprice(&mut core, &deal.provider, &deal.listing, CONTRACT_PRICE + 1);
+
+        core.clock.set(NOW + 10 * WEEK_SECS);
+        core.do_charge_contracts();
+        assert_eq!(
+            deal.balances(&core),
+            (
+                2 * CONTRACT_PRICE - CONTRACT_PENALTY,
+                -2 * CONTRACT_PRICE + CONTRACT_PENALTY
+            )
+        );
+    }
+
+    /// [`recurring_listing`] asking a buyer for a standing of at least 1.0.
+    fn gated_listing(provider: &Keypair) -> Listing {
+        let open = recurring_listing(provider);
+        let mut requirements = open.requirements;
+        requirements.min_reputation = 1.0;
+        Listing::new(
+            open.provider,
+            open.community,
+            open.surface,
+            open.category,
+            open.title,
+            open.description,
+            open.pricing,
+            open.availability,
+            requirements,
+            open.oracle_tier,
+            open.federation_visible,
+            open.created_at,
+            open.expires_at,
+        )
+        .unwrap()
+        .with_recurring(open.recurring.unwrap())
+    }
+
+    /// A contract on a listing that asks for a standing, taken up by a buyer who
+    /// has it, and the time it was taken up. The standing cache ages against the
+    /// wall clock, so the core's clock is set to it.
+    fn gated_deal(core: &mut Core) -> (TakenUp, i64) {
+        let now = wall_clock(core);
+        let station = core.station_keypair();
+        let mut members = rrn_reputation::testutil::establish_members(&core.db, &station, 3, now);
+        let (provider, buyer) = (members.remove(0), members.remove(0));
+        core.do_refresh_reputation();
+        let listing = gated_listing(&provider);
+        (
+            TakenUp::through_the_channel(core, provider, buyer, listing),
+            now,
+        )
+    }
+
+    /// Stores a standing for `who` a tenth of the one they have earned.
+    fn lower_standing(core: &Core, who: &Keypair) {
+        let mut profile = rrn_reputation::snapshot::refresh_snapshot(
+            &core.db,
+            &addr_of(who),
+            core.clock.now(),
+            &core.station_pubkey(),
+        )
+        .unwrap();
+        profile.trade_reliability *= 0.1;
+        profile.attestation_accuracy *= 0.1;
+        profile.governance_participation *= 0.1;
+        rrn_storage::reputation_snapshot::put(
+            &core.db,
+            &who.public_key().to_bytes(),
+            core.clock.now(),
+            &to_canonical_bytes(profile),
+        )
+        .unwrap();
+        assert!(core.capped_composite(&addr_of(who), core.clock.now()) < 1.0);
+    }
+
+    #[test]
+    fn a_buyers_fall_in_standing_leaves_the_contract_its_charges_and_its_termination() {
+        let mut core = test_core();
+        let (deal, now) = gated_deal(&mut core);
+        assert_eq!(core.do_charge_contracts(), 1);
+
+        core.clock.advance(1);
+        lower_standing(&core, &deal.buyer);
+
+        deal.assert_listed_for_both(&core);
+        core.clock.set(now + WEEK_SECS);
+        lower_standing(&core, &deal.buyer);
+        assert_eq!(core.do_charge_contracts(), 1);
+        end_by_channel(
+            &mut core,
+            &deal.buyer,
+            deal.contract_id,
+            TerminatedBy::Buyer,
+        );
+    }
+
+    #[test]
+    fn a_replica_lists_what_the_writer_lists() {
+        let mut core = test_core();
+        let (deal, now) = gated_deal(&mut core);
+        let copied: Vec<WireEntry> = AppendLog::new(&core.db)
+            .iter_from(1)
+            .map(|e| WireEntry::from_stored(&e.unwrap().payload))
+            .collect();
+        let mut replica = test_core().with_role(crate::config::StationRole::Replica);
+        replica.clock.set(now);
+        replica.do_append_entries(copied).unwrap();
+        replica.do_refresh_reputation();
+
+        deal.assert_listed_for_both(&core);
+        deal.assert_listed_for_both(&replica);
+    }
+
+    #[test]
+    fn a_price_raised_under_an_open_inquiry_cannot_be_granted() {
+        let mut core = test_core();
+        let (provider, buyer) = (Keypair::generate(), Keypair::generate());
+        let listing = recurring_listing(&provider);
+        publish_by_channel(&mut core, &provider, &listing);
+        let inquiry_id = inquire(&mut core, &buyer, &listing);
+
+        reprice(&mut core, &provider, &listing, 4_900);
+
+        assert!(grant(&mut core, &provider, inquiry_id, 4_900).is_err());
+        grant(&mut core, &provider, inquiry_id, CONTRACT_PRICE).unwrap();
+        let thread = thread_of(&core, addr_of(&buyer), inquiry_id);
+        assert_eq!(thread["final_price_centi"], CONTRACT_PRICE);
+        assert_eq!(thread["listed_amount_centi"], CONTRACT_PRICE);
+    }
+
+    #[test]
+    fn the_expiry_sweep_signs_nothing_over_an_agreement() {
+        let mut core = test_core();
+        let deal = TakenUp::between_enrolled_members(&mut core);
+        reprice(&mut core, &deal.provider, &deal.listing, CONTRACT_PRICE + 1);
+
+        core.clock
+            .set(NOW + rrn_marketplace::inquiry::INQUIRY_TTL_SECS + 1);
+
+        assert_eq!(core.do_expire_inquiries(), 0);
+        deal.assert_listed_for_both(&core);
+    }
+
+    #[test]
+    fn a_price_edit_before_settlement_still_takes_the_unit_sold() {
+        let mut core = test_core();
+        let (provider, buyer) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &buyer);
+        let listing = Listing::new(
+            addr_of(&provider),
+            VOUCH_COMMUNITY.into(),
+            Surface::Goods,
+            "food".into(),
+            "Seed potatoes".into(),
+            "Picked this week.".into(),
+            Pricing {
+                amount_centi: 250,
+                model: PricingModel::Fixed,
+                negotiable: false,
+            },
+            Availability {
+                status: AvailabilityStatus::Available,
+                capacity: Some(12),
+                next_slot: None,
+            },
+            Requirements {
+                min_reputation: 0.0,
+                community_member_only: false,
+                federation_only: false,
+            },
+            1,
+            false,
+            NOW,
+            None,
+        )
+        .unwrap();
+        publish_by_channel(&mut core, &provider, &listing);
+        let inquiry_id = inquire(&mut core, &buyer, &listing);
+        grant(&mut core, &provider, inquiry_id, 250).unwrap();
+        pay_naming_listing(&core, &buyer, &provider, 250, &listing);
+
+        reprice(&mut core, &provider, &listing, 300);
+
+        assert_eq!(sweep_after_window(&mut core), 1);
+        assert_eq!(stock_left(&core, &listing), 11);
+    }
+
     // --- governance wiring ----------------------------------------
 
     const TEN_MONTHS: i64 = 10 * 30 * 86_400;
