@@ -19,8 +19,12 @@ DEFAULT_SF = 8
 
 ANNOUNCE_BYTES = 232
 ANNOUNCEMENTS_PER_HOUR = 6  # the adapter announces every ten minutes on average
-REPEATS_PER_NEIGHBOUR_ANNOUNCEMENT = 2  # Reticulum's PATHFINDER_R retries, plus one
-NEIGHBOURS = (0, 1, 3)
+REPEATS_PER_HEARD_ANNOUNCEMENT = 2  # Reticulum's PATHFINDER_R retries, plus one
+# Stations whose announcements reach this one, which it then repeats.
+OTHERS = (0, 1, 3, 5, 10)
+
+# What the generated config sets at a 1 % limit.
+ANNOUNCE_CAP_PERCENT = 0.5
 
 # One 480-byte station frame, over an already open LXMF link.
 FRAME_BYTES = 480
@@ -50,11 +54,17 @@ def percent_of_an_hour(seconds):
     return seconds / 36
 
 
-def idle_percent(neighbours, sf):
-    sent = ANNOUNCEMENTS_PER_HOUR * (
-        1 + REPEATS_PER_NEIGHBOUR_ANNOUNCEMENT * neighbours
-    )
-    return percent_of_an_hour(sent * packet_seconds(ANNOUNCE_BYTES, sf))
+def bit_rate(sf):
+    """The nominal rate, which Reticulum's announce_cap is a percentage of."""
+    return sf * 4 / CODING_RATE * BANDWIDTH_HZ / 2**sf
+
+
+def idle_percent(others, sf):
+    seconds = packet_seconds(ANNOUNCE_BYTES, sf)
+    own = percent_of_an_hour(ANNOUNCEMENTS_PER_HOUR * seconds)
+    repeats = own * REPEATS_PER_HEARD_ANNOUNCEMENT * others
+    most = ANNOUNCE_CAP_PERCENT * seconds / (ANNOUNCE_BYTES * 8 / bit_rate(sf))
+    return own + min(repeats, most)
 
 
 def table(header, rows):
@@ -76,18 +86,18 @@ def main():
         (
             (
                 name(sf),
-                f"{sf * 4 / CODING_RATE * BANDWIDTH_HZ / 2**sf / 1000:.1f} kbit/s",
+                f"{bit_rate(sf) / 1000:.1f} kbit/s",
                 f"{254 / lora_packet_seconds(255, sf):.0f}",
                 f"{packet_seconds(ANNOUNCE_BYTES, sf):.2f} s",
             )
             for sf in SPREADING_FACTORS
         ),
     )
-    print("Idle: share of an hour one station transmits, by neighbours in range\n")
+    print("Idle: at most this share of an hour, by how many other stations it hears\n")
     table(
-        ("Setting", *(f"{n} neighbour{'' if n == 1 else 's'}" for n in NEIGHBOURS)),
+        ("Setting", *(f"{n} other{'' if n == 1 else 's'}" for n in OTHERS)),
         (
-            (name(sf), *(f"{idle_percent(n, sf):.2f} %" for n in NEIGHBOURS))
+            (name(sf), *(f"{idle_percent(n, sf):.2f} %" for n in OTHERS))
             for sf in SPREADING_FACTORS
         ),
     )

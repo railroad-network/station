@@ -4721,15 +4721,23 @@ now runs a second, unaudited runtime and process.
   (Reticulum 1.5.2 can drop the first announcement it sees from a destination),
   and then every ten minutes, give or take one. The station's airtime budget
   does not see Reticulum's own traffic; the radio's limit does (see the physical
-  radio interface below). By formula, not yet measured on a radio, an idle station at SF8 and 125 kHz
-  transmits 0.11 % of an hour alone, 0.33 % with one neighbour in range and
-  0.78 % with three (`docs/lora-radio-bringup.md`). `rnsd`'s output is read the
-  same way as the adapter's: 512 bytes of a line, 20 lines in 10 seconds for each
-  stream, control characters escaped.
+  radio interface below). By formula, not yet measured on a radio, an idle
+  station at SF8 and 125 kHz transmits at most 0.11 % of an hour alone, 0.33 %
+  hearing one other station and 0.67 % however many it hears
+  (`docs/lora-radio-bringup.md`). It repeats announcements that reach it, by
+  radio relay or TCP link, so a station with both a radio and TCP interfaces
+  puts the TCP side's announcements on the air. The generated config's
+  `announce_cap` holds all such repeats to half the duty cycle, so whoever sends
+  them cannot use up the radio's hour; they can delay the repeats of honest
+  stations further off. `rnsd`'s output is read the same way as the adapter's:
+  512 bytes of a line, 20 lines in 10 seconds for each stream, control
+  characters escaped.
 - *Residual:* the same sender can fill `rnsd`'s rate limit, so its own
   diagnostics, including why a radio did not come up, can be among the lines not
-  recorded. At SF10 and slower, idle announcements with a neighbour in range pass
-  1 % by formula, and the radio holds what is over.
+  recorded. At SF12 idle announcements pass 1 % by formula even alone, and the
+  radio holds what is over. A station whose Reticulum config predates
+  `announce_cap` keeps Reticulum's default of 2 % of the bit rate, above a 1 %
+  limit.
 
 #### Denial of service — a station that stops hearing its adapter
 
@@ -4796,11 +4804,11 @@ now runs a second, unaudited runtime and process.
 - *Mitigation — airtime:* the generated radio stanza sets the radio's own
   long-term airtime limit from `[lora] duty_cycle_percent` (1 % unless the
   operator sets another) and a 15-second limit of 33 %, or the long-term figure
-  if that is higher. A radio configured with a duty cycle below 0.01 % (which the
-  radio reads as no limit) or above 100 % (which Reticulum refuses) stops the
-  station at start.
-  ESP32 and nRF52 boards count everything they transmit, Reticulum's traffic
-  included, and stop starting transmissions at a limit.
+  if that is higher. It also sets `announce_cap` to half that duty cycle (at
+  most 2). A radio configured with a duty cycle below 0.01 % (which the radio
+  reads as no limit) or above 100 % (which Reticulum refuses) stops the station
+  at start. ESP32 and nRF52 boards count everything they transmit, Reticulum's
+  traffic included, and stop starting transmissions at a limit.
 - *Residual — what the limit does not do (read from Reticulum 1.5.2 and RNode
   firmware 1.86, not observed on a radio):* nothing checks that the radio applied
   it, and older AVR boards enforce none. An existing Reticulum config is never

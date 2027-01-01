@@ -313,7 +313,8 @@ cat <<'EOF'
 
   The run does not judge these. Measure and record both, per
   docs/lora-radio-bringup.md §5:
-    - the airtime for one frame (1-hour reading after minus before; 1 % is 36 s);
+    - airtime per frame (1-hour reading after minus before, 1 % is 36 s, less
+      the idle change, divided by the frames the bundle took);
     - what the radio does at its airtime limit.
 EOF
 
