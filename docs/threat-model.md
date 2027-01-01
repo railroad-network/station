@@ -2677,9 +2677,10 @@ credit and never delivers.
 - *Threat:* discovery must not become a way to make the station do unbounded work,
   since the core thread is the single writer for everything including payments.
 - *Mitigation (shipped):* ranking reads provider standing **only** from
-  the reputation snapshot cache (`get_cached_profile`, one day's tolerance against an
-  hourly sweep) and memoizes it per provider within a search, so a page of fifty
-  results from one prolific provider is one lookup rather than fifty. A cache miss
+  the reputation snapshot cache (`get_cached_profile`, a tolerance of one day or
+  two refresh intervals, whichever is longer) and memoizes it per provider within
+  a search, so a page of fifty results from one prolific provider is one lookup
+  rather than fifty. A cache miss
   ranks the provider as unscored rather than triggering a replay — scoring is O(N)
   in the log and anchoring made it O(V·N), so a search must never be able to
   provoke one. A hit has to pass both the structured filters, which run in SQLite,
@@ -4215,11 +4216,12 @@ pipeline enforces.
   posture. *Mitigation (shipped):* the capability is **opt-in and
   default-off**; nothing is provisioned unless the user turns on Background sync.
   When they do, the wallet is re-encrypted under a fresh random secret and the
-  blob + secret are stored with no biometric ACL, asking for
-  `WHEN_UNLOCKED_THIS_DEVICE_ONLY` — the class the transport nonce and event
-  cursor ask for. iOS releases that copy only while the phone is unlocked.
-  Android has no such limit here, so there it **opens while the phone is locked
-  too**. The secret never leaves Rust in raw form (this is a
+  blob + secret are stored with no biometric ACL, in the same class as the
+  transport nonce and event cursor. iOS stores them
+  `WHEN_UNLOCKED_THIS_DEVICE_ONLY` and releases them only while the phone is
+  unlocked. Android asks for `WHEN_UNLOCKED`, which the secure-store library
+  ignores, so there the copy **opens while the phone is locked too**. The secret
+  never leaves Rust in raw form (this is a
   standard `.rrnwallet` envelope under a machine-generated passphrase), the pair
   is device-bound and non-exportable, and it is cleared when the user turns
   background sync off or factory-resets. *Residual risk (accepted, opt-in):* the
