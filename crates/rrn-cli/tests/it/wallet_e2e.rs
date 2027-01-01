@@ -2976,6 +2976,39 @@ async fn a_block_with_nothing_queued_does_not_warn_of_delivery() {
     h.shutdown().await;
 }
 
+/// The warning stays while anything is queued, though the record at the head
+/// has been abandoned: one below it still conflicts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_over_an_abandoned_head_still_warns_of_what_is_queued() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(&dir.path().join("a"), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    let copy = dir.path().join("b").join("w");
+    copy_home(&home, &copy);
+    wjson(&copy, &["sync"]).await;
+    wjson(&copy, &["pay", &h.station_addr, "2.00"]).await;
+    wjson(&copy, &["vote", &"ab".repeat(32), "yes"]).await;
+    let shown = wjson(&copy, &["show", "--pending"]).await;
+    let vote = shown["rows"][1]["record_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wjson(&copy, &["abandon", &vote]).await;
+    for _ in 0..2 {
+        wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+        wjson(&home, &["submit"]).await;
+    }
+
+    let level = wjson(&copy, &["sync"]).await;
+    let blocked = level["blocked"].as_str().unwrap_or_default();
+    assert!(blocked.contains("Do not `submit`"), "{level}");
+    h.shutdown().await;
+}
+
 /// A `sync` that cannot add the station's position to the outbox says so in the
 /// member's words, changes nothing, and works once the fault is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

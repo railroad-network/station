@@ -653,10 +653,10 @@ fn not_re_anchored(e: rrn_storage::Error) -> anyhow::Error {
     anyhow!(
         "`sync` could not move this wallet's outbox up to the position your station has seen, so \
          this wallet will not sign. Nothing was signed and nothing in the outbox changed. Keep \
-         this wallet home: what it has signed and not delivered is only there. Do not `submit` or \
-         `export` from it until `sync` has succeeded, which names the records that may conflict. \
-         Update `rrn` and run `rrn wallet sync` again. If it still fails, give your operator \
-         this: {e}"
+         this wallet home: what it has signed and not delivered is only there. Deliver nothing \
+         from it for now: a record signed at a position another copy of this key used is \
+         recorded as equivocation. Update `rrn` and run `rrn wallet sync` again. If it still \
+         fails, give your operator this: {e}"
     )
 }
 
@@ -1202,8 +1202,16 @@ fn cmd_recover(
         ),
     })?;
     sync_dir(parent)?;
-    let db = Database::open(&home.join("wallet.db")).context("open wallet.db")?;
-    WalletMeta::new(&db).set(K_INSTANCE_BINDING, &instance_binding(home)?)?;
+    // The home is in place from here, so nothing may report the recovery as
+    // failed. The next `sync` records the binding too.
+    let bound = || -> Result<()> {
+        let db = Database::open(&home.join("wallet.db"))?;
+        WalletMeta::new(&db).set(K_INSTANCE_BINDING, &instance_binding(home)?)?;
+        Ok(())
+    };
+    if let Err(e) = bound() {
+        eprintln!("note: this home's database file was not recorded ({e:#}); `sync` records it.");
+    }
 
     match &kept {
         Some((kept, true)) => {
@@ -1725,15 +1733,14 @@ impl Wallet {
                         self.mark_unknown(UnknownReason::BehindStation)?;
                     }
                 } else if pos == h.position && seen_hash != Some(h.entry_hash) {
-                    let queued = OutboxStore::new(&self.db)
-                        .head(&author)?
-                        .is_some_and(|head| head.acked_outcome.is_none());
-                    let warning = if queued {
-                        " Do not `submit` or `export` from this wallet home: what it queued at \
-                         that position conflicts, and delivering it would be recorded as \
-                         equivocation."
-                    } else {
+                    // Not the head alone: a record below an abandoned one can
+                    // conflict too.
+                    let warning = if nothing_to_deliver {
                         ""
+                    } else {
+                        " Do not `submit` or `export` from this wallet home: what it has queued \
+                         may conflict with what the other copy signed, and delivering a record \
+                         that does would be recorded as equivocation."
                     };
                     blocked = Some(format!(
                         "the station holds a different record at position {pos}, the head of \
