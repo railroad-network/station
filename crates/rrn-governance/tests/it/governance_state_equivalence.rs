@@ -49,8 +49,11 @@ fn cases(default_cases: u32) -> ProptestConfig {
 }
 
 /// Not `proptest!`, which lays `PROPTEST_CASES` back over the capped count.
-fn check<S: Strategy>(plans: S, test: impl Fn(S::Value)) {
-    let mut runner = TestRunner::new(cases(32));
+fn check<S: Strategy>(name: &'static str, plans: S, test: impl Fn(S::Value)) {
+    let mut runner = TestRunner::new(ProptestConfig {
+        test_name: Some(name),
+        ..cases(32)
+    });
     let outcome = runner.run(&plans, |plan| {
         test(plan);
         Ok(())
@@ -1263,7 +1266,8 @@ fn probe_instants(world: &World) -> Vec<i64> {
 
 #[test]
 fn state_matches_reference() {
-    check(plan_strategy(6..16), |plan| {
+    let name = concat!(module_path!(), "::state_matches_reference");
+    check(name, plan_strategy(6..16), |plan| {
         let mut world = World::new(&plan);
         for op in &plan.ops {
             world.apply(op);
@@ -1276,7 +1280,8 @@ fn state_matches_reference() {
 
 #[test]
 fn memo_reuse_matches_a_fresh_derivation() {
-    check(plan_strategy(8..20), |plan| {
+    let name = concat!(module_path!(), "::memo_reuse_matches_a_fresh_derivation");
+    check(name, plan_strategy(8..20), |plan| {
         let mut world = World::new(&plan);
         let (first, second) = plan.ops.split_at(plan.ops.len() / 2);
         for op in first {

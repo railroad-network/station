@@ -1941,7 +1941,13 @@ fn cached_reads_equal_fresh_reads_of_upheld_disputes() {
 #[test]
 fn cached_reads_equal_fresh_reads_at_every_prefix() {
     // Not `proptest!`, which lays `PROPTEST_CASES` back over the capped count.
-    let mut runner = TestRunner::new(cases(4));
+    let mut runner = TestRunner::new(ProptestConfig {
+        test_name: Some(concat!(
+            module_path!(),
+            "::cached_reads_equal_fresh_reads_at_every_prefix"
+        )),
+        ..cases(4)
+    });
     let script = proptest::collection::vec((step(), between()), 20..40);
     let outcome = runner.run(&script, |steps| {
         let dir = tempfile::tempdir().unwrap();
