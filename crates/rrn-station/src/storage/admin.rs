@@ -382,7 +382,7 @@ pub fn finish_unlock_and_mount(
 }
 
 /// Finishes `vmk refresh`: reconstructs the VMK from holder responses and re-splits
-/// it to `new_holders` at `new_threshold`, revoking the old shards. Requires the
+/// it to `new_holders` at `new_threshold`; old shards are not revoked. Requires the
 /// volume to be **mounted** (the full package lives inside it). Returns the new
 /// per-holder shard QR payloads. Cross-platform (no block operations — only the
 /// package and the boot-dir descriptor are rewritten).

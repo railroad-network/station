@@ -60,8 +60,8 @@ scripts/reticulum/install.sh
 export PATH="$HOME/.local/share/rrn-reticulum/bin:$PATH"
 rnsd --version                       # must report 1.5.x
 
-# Confirm the radio is on RNode firmware and shows the correct region:
-rnodeconf -i /dev/ttyUSB0            # ✅ record firmware + region for the Results table
+# Confirm the radio is on RNode firmware and its frequency range fits your band:
+rnodeconf -i /dev/ttyUSB0            # ✅ record firmware + frequency range for the Results table
 
 # The LXMF adapter and the acceptance script both need `import RNS, LXMF`. The system
 # python3 does not have them; the installed environment does (§2 points both at it):
@@ -417,7 +417,7 @@ Fill this table and give it to the human to paste into the tracking issue.
 
 | Metric | Bench (~1 m) | Field (≥ __ km) |
 |---|---|---|
-| RNode firmware / region (both units) | | |
+| RNode firmware / frequency range (both units) | | |
 | RSSI (dBm) | | |
 | SNR (dB) | | |
 | Push → receipt wall-clock | | |

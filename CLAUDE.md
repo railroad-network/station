@@ -176,6 +176,20 @@ Key protocol-level decisions (see the ADR for the full rule):
 - **Station-signer pinning**: station-signed governance attestations and ledger records
   are pinned to the community station key on replay (skip, never halt). Consequence: a
   replica's derived balances/governance views are empty by design.
+- **Who reads what**: balances and payment history are private between members; the
+  member channel answers for the signer alone, while disputes and equivocation cases
+  (with their evidence) are open to every paired member (threat model, "Reading another
+  member's money"). What is carried (bundles, receipts, vouchers, paper, SMS) is
+  **not encrypted**; over Reticulum only its link encryption covers it.
+- **Enrollment** (ADR-0038): only an enrolled identity may go below zero or earn
+  standing; the station appends the enrollment at pairing, `station enroll`, and for
+  charter founders.
+- **Certificate-backed spends** (ADR-0040, ADR-0041, ADR-0042): the signer cannot void
+  one, it takes no number in the sender's sequence, and the receiver who confirms it
+  delivers it.
+- **Also accepted**: reason codes on the wire (ADR-0037), and a co-sign threshold that
+  clamps to the electorate (ADR-0039). ADR-0029–0036 are the Phase 3 federation-era
+  designs; their being accepted does not mean any of it is built.
 - **Member devices** (ADR-0006, ADR-0028): the phone and the `rrn wallet` CLI are the only
   key holders; the station never custodies a member key. Member key recovery runs the
   requester-side ceremony on the member's device (ADR-0016 Clarification).
@@ -333,11 +347,12 @@ is dated in `fuzz/rust-toolchain.toml`.
 - **Headroom certificate** — a station-signed reservation of debt-floor headroom requested
   while connected, spent against offline; capped, time-limited, returnable (ADR-0021).
 - **Equivocation** — two conflicting commitments signed by one member (two spends on one
-  certificate, two entries at one outbox position); provable from the log, zeroes
-  reputation, opens a jury case (ADR-0025).
+  certificate, or any two records at one outbox position); provable from the log, zeroes
+  reputation, opens a jury case, whose evidence any paired member can read (ADR-0025).
 - **Writer / replica** — the one station that owns and appends to a community's log, vs. a
   read-only copy that pulls the chain and admits nothing (ADR-0020 §7).
-- **Courier** — anyone who physically carries bundles/receipts/sheets; needs no trust.
+- **Courier** — anyone who physically carries bundles/receipts/sheets; needs no trust to
+  deliver, but can read what they carry.
 - **VMK** — the Volume Master Key of the encrypted at-rest container, Shamir-split among
   holders, never on disk; reconstructed by the boot ceremony (ADR-0024).
 - **Debt floor** — the lowest projected balance a member may sign themselves down to

@@ -14,9 +14,10 @@
 //! [`Endpoint`]s and knows nothing about identity, sessions, sockets, or IP — an
 //! `Endpoint` is a carrier-local routing handle ("bind, do not collapse"), never
 //! an RRN identity. Integrity and authenticity live *above* the transport, in the
-//! sealed-and-signed envelopes of ADR-0008/0020, exactly as they do over the
-//! mobile↔station HTTP hop. A transport compromise can drop, reorder, duplicate,
-//! or corrupt frames; it can never forge a record, because it never holds a key.
+//! signatures on the carried records (ADR-0008/0020). The transport layer adds no
+//! app-layer encryption to them. A transport compromise can drop, reorder,
+//! duplicate, or corrupt frames; it can never forge a record, because it never
+//! holds a key.
 //!
 //! # Sync and poll-based on purpose
 //!

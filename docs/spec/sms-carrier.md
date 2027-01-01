@@ -13,13 +13,15 @@ consume the format defined here.
 
 ## 1. What SMS is, in one line
 
-SMS is a **carrier for already-signed payloads** — nothing more. A paired phone
-encodes its DTN outbox into text chunks and texts them to the station's number; the
-station decodes, ingests each carried bundle through the *same* front door every
+SMS is a **carrier for already-signed payloads** — nothing more. The format lets
+a paired phone encode its DTN outbox into text chunks and text them to the
+station's number; the station decodes, ingests each carried bundle through the *same* front door every
 other carrier uses (ADR-0020 §3), and texts the station-signed delivery receipt
-back. Integrity and authenticity live in the per-record signatures inside the
-carried bytes (ADR-0008/0013), never in SMS. This is the same posture as paper
-and LoRa/Reticulum: a dumb carrier on the degradation ladder.
+back. Neither end of this path is in use yet: the phone app composes no texts,
+and no modem gateway is built. Integrity and authenticity live in the
+per-record signatures inside the carried bytes (ADR-0008/0013), never in SMS.
+This is the same posture as paper and LoRa/Reticulum: a dumb carrier on the
+degradation ladder.
 
 **Not custody.** The feature-phone model — a human texting `PAY 5 TO ALICE` with the
 station holding the member's keys — is deliberately **out of scope**: it would break
@@ -155,17 +157,21 @@ model is re-send driven, exactly like paper:
 
 - **A sender number is forgeable.** The registry is spam control; the security
   boundary is the per-record signature re-verified at ingest. A spoofed sender can at
-  most re-carry someone's already-public signed bundle (never a second admission; a
+  most re-carry a signed bundle they got hold of (never a second admission; a
   copy under a different outer signature is a different presentation with its own
-  receipt and delivery row, so it cannot answer for the genuine one) or junk
+  receipt and delivery row, so it cannot answer for the genuine one) or send junk
   (refused).
 - **SMS is cleartext to the carrier.** The carrier sees the sender/recipient numbers,
-  the timing, and the payload bytes. The payloads are already community-public signed
-  records, so their *content* leaks nothing new — but the **metadata** (a number's
-  association with a Railroad community and its activity pattern) is a real
-  surveillance residual with no transport-layer fix. **SMS trades privacy for
-  reach.** A community under surveillance pressure should route sensitive activity
-  over LoRa (no carrier) or paper (no electronic trace) instead. This is the design
+  the timing, and the payload bytes. The records in them are signed
+  and nothing is encrypted. A bundle shows who paid whom, how much and the note, which the station otherwise
+  shows only to the two parties unless the payment is disputed or is evidence in
+  a case. A receipt shows a hash and an outcome for each record, with no names or
+  amounts. The **metadata**
+  (a number's association with a Railroad community and its activity pattern) is
+  exposed too, and none of this has a transport-layer fix. **SMS trades privacy
+  for reach.** A community under surveillance pressure should route sensitive
+  activity over LoRa (no phone network, and Reticulum encrypts between the two
+  stations) or paper (no electronic trace) instead. This is the design
   overview's §13 sensitivity, stated factually. See the threat model, *SMS as a DTN
   carrier*.
 

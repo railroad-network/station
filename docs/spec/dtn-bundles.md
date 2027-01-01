@@ -268,11 +268,16 @@ either rejects a receipt carrying that slug.
 
 ## 6. Future (out of scope here)
 
-- **Sealed bundles.** Bundles are cleartext today; the carried records were
-  already log-public *within the community*, so this leaks nothing new to a
-  community member. Sealing a bundle to the station key (privacy against an
-  outside courier — ADR-0008 sealed envelopes) is a later privacy upgrade, not
-  built in the bundle layer.
+- **Sealed bundles.** The records in a bundle are signed, as is a receipt, and
+  neither is encrypted. A bundle shows every record it carries to whoever holds it, including who paid
+  whom, how much and the note, which the station otherwise shows only to the two
+  parties unless the payment is disputed or is evidence in a case. A receipt
+  shows a hash and an outcome for each record, with no names or amounts. Paper,
+  SMS and a courier add no encryption. Reticulum encrypts the link between two
+  stations' adapters, which this project does not count as a protection boundary
+  (ADR-0013). Sealing a
+  bundle to the station key (ADR-0008 sealed envelopes) is a later privacy
+  upgrade, not built in the bundle layer.
 
 ---
 
@@ -282,7 +287,7 @@ When bundles and receipts move over a *constrained* carrier — the Reticulum
 sidecar, and behind it LoRa, from a few bytes to a few thousand a second — three
 things ride on top of the framing
 layer (`rrn_protocol::framing`). All of this is carrier-agnostic: it moves
-opaque frames and never inspects a sealed/signed payload.
+opaque frames and never inspects a payload.
 
 ### 7.1 Payload-kind tag
 

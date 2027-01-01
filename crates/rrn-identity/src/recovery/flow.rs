@@ -179,20 +179,17 @@ impl RecoveryPackage {
     }
 
     /// Re-issues the recovery package to a new set of holders (and possibly a
-    /// new threshold), revoking the old shards.
+    /// new threshold). It does **not** revoke the old shards.
     ///
     /// This is a **completely fresh split** of the *same* secret key: new random
     /// coefficients, so the new shards are mathematically unrelated to the old
     /// ones — an old shard cannot be combined with new shards to reconstruct.
     /// The underlying secret (and thus the identity and its address) never
-    /// changes; that continuity is the whole point. Use this when a relationship
-    /// with a holder deteriorates: re-issue to a new holder set and stop honoring
-    /// the old shards.
+    /// changes; that continuity is the whole point.
     ///
-    /// Invalidating the *distribution* of the old shards is the caller's
-    /// responsibility — a holder who kept their old shard can still try to use
-    /// it, but it is now useless without `K-1` other *old* shards (which the new
-    /// holder set does not have).
+    /// Because the secret is unchanged, `K` of the *old* shards still
+    /// reconstruct it. Former holders must destroy theirs; where `K` of them
+    /// cannot be trusted to, the key has to be treated as exposed.
     ///
     /// `wallet` must be the identity this package was created for, or the refresh
     /// is rejected ([`RecoveryError::AddressMismatch`]).
