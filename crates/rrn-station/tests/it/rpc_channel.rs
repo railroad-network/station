@@ -954,7 +954,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
 }
 
 fn mobile_port(station: &Station) -> u16 {
-    station.mobile_addr().unwrap().port()
+    station.mobile_addr().port()
 }
 
 /// The station's public key, read back from its address.

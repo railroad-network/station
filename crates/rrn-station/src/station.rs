@@ -197,7 +197,7 @@ pub struct Station {
     socket_path: PathBuf,
     address: String,
     peer_addr: SocketAddr,
-    mobile_addr: Option<SocketAddr>,
+    mobile_addr: SocketAddr,
     clock: Clock,
     config: StationConfig,
     _data_dir_lock: DataDirLock,
@@ -443,7 +443,7 @@ impl Station {
 
         // Shared, in-memory connectivity snapshot for the `status` RPC's
         // degradation-legibility block: the gossip loop writes per-peer
-        // reachability, the mobile-bind path below records whether it bound, and
+        // reachability, the mobile-bind path below marks it bound, and
         // the status handler reads it. Purely derived — no signed/persisted state.
         let connectivity = Arc::new(gossip::ConnectivityState::new(
             config.peers.list.clone(),
@@ -458,6 +458,22 @@ impl Station {
         let dtn_enabled = config.sidecar.enabled && config.lora.adapter_script.is_some();
         let (dtn_tx, dtn_rx) = mpsc::channel::<DtnOutbound>(DTN_OUTBOUND_QUEUE);
         let mut dtn_rx = if dtn_enabled { Some(dtn_rx) } else { None };
+
+        let tcp = TcpListener::bind(&config.network.listen)
+            .await
+            .with_context(|| format!("bind peer listener on {}", config.network.listen))?;
+        let peer_addr = tcp.local_addr().context("peer listener address")?;
+        let mobile_listener = TcpListener::bind(&config.mobile.listen)
+            .await
+            .with_context(|| {
+                format!(
+                    "bind mobile listener on {} ([mobile] listen)",
+                    config.mobile.listen
+                )
+            })?;
+        let mobile_addr = mobile_listener
+            .local_addr()
+            .context("mobile listener address")?;
 
         let mut core_builder = Core::new(
             db,
@@ -494,10 +510,6 @@ impl Station {
         // pull the chain from a writer (ADR-0020 §7) — it is a read-only surface
         // (handshake / log_tail / log_range), gated to loopback and
         // `[network] replicas`.
-        let tcp = TcpListener::bind(&config.network.listen)
-            .await
-            .with_context(|| format!("bind peer listener on {}", config.network.listen))?;
-        let peer_addr = tcp.local_addr().context("peer listener address")?;
         tracing::info!(listen = %config.network.listen, "Listening for peers");
         // The chain is served only to loopback and the configured replicas
         // (ADR-0020 Clarification 2026-10-14). A non-loopback bind with no
@@ -554,38 +566,16 @@ impl Station {
             }
         }
 
-        // Mobile-facing HTTP surface (ADR-0008), on the port mDNS
-        // advertises. Best-effort, matching the advertisement below: if the port
-        // cannot be bound — most often another station already holds it on this
-        // host — the station still serves peers and the CLI, and the warning
-        // explains why mobiles cannot reach it. A dark station (advertise =
-        // false) still serves here: `advertise` governs discoverability, not
-        // reachability, since a hand-added mobile must still connect.
-        let mut mobile_addr = None;
-        match TcpListener::bind(&config.mobile.listen).await {
-            Ok(mobile_listener) => {
-                mobile_addr = Some(
-                    mobile_listener
-                        .local_addr()
-                        .context("mobile listener address")?,
-                );
-                tracing::info!(listen = %config.mobile.listen, "Listening for mobiles");
-                connectivity
-                    .mobile_bound
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                tasks.push(tokio::spawn(mobile_server::serve(
-                    mobile_listener,
-                    core.clone(),
-                    std::time::Duration::from_secs(config.mobile.subscribe_hold_secs),
-                    shutdown_rx.clone(),
-                )));
-            }
-            Err(e) => tracing::warn!(
-                error = %e,
-                listen = %config.mobile.listen,
-                "mobile HTTP listener not bound; mobiles cannot reach this station"
-            ),
-        }
+        tracing::info!(listen = %config.mobile.listen, "Listening for mobiles");
+        connectivity
+            .mobile_bound
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        tasks.push(tokio::spawn(mobile_server::serve(
+            mobile_listener,
+            core.clone(),
+            std::time::Duration::from_secs(config.mobile.subscribe_hold_secs),
+            shutdown_rx.clone(),
+        )));
 
         // Local-network advertisement, so a mobile can find this station
         // without being told an IP address.
@@ -863,8 +853,9 @@ impl Station {
         self.peer_addr
     }
 
-    /// The address the mobile listener bound, if it did.
-    pub fn mobile_addr(&self) -> Option<SocketAddr> {
+    /// The address the mobile listener bound. It differs from `[mobile] listen`
+    /// when that names port 0.
+    pub fn mobile_addr(&self) -> SocketAddr {
         self.mobile_addr
     }
 

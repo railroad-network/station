@@ -86,7 +86,7 @@ impl Harness {
         .unwrap();
         let socket = station.socket_path().to_path_buf();
         let station_addr = station.address().to_string();
-        let url = station.mobile_addr().unwrap().to_string();
+        let url = station.mobile_addr().to_string();
         Self {
             station,
             socket,

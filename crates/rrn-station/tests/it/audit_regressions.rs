@@ -72,7 +72,7 @@ async fn unauthenticated_pair_request_with_multibyte_hex() {
     .await
     .unwrap();
     let socket = station.socket_path().to_path_buf();
-    let mobile = station.mobile_addr().unwrap().to_string();
+    let mobile = station.mobile_addr().to_string();
 
     let before = rpc(&socket, "whoami", serde_json::json!({})).await;
     assert!(before.contains("address"), "whoami before: {before}");

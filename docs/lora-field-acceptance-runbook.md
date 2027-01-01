@@ -265,7 +265,8 @@ export A="$HOME/rrn-sender"
 ```
 
 Write `"$A/config.toml"` — same radio parameters as Machine B (📥 the human relayed them),
-but this machine's own serial port. It does **not** need a `[mobile]` listener:
+but this machine's own serial port. It needs no `[mobile]` section, but the default mobile port,
+7500, must be free:
 
 ```toml
 [peers]

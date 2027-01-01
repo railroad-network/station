@@ -52,7 +52,7 @@ async fn open_station(dir: &Path, role: &str) -> Station {
 }
 
 fn mobile_port(station: &Station) -> u16 {
-    station.mobile_addr().unwrap().port()
+    station.mobile_addr().port()
 }
 
 fn station_key(station: &Station) -> PublicKey {

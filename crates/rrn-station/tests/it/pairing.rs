@@ -53,7 +53,7 @@ impl Harness {
         .await
         .unwrap();
         let socket = station.socket_path().to_path_buf();
-        let mobile_port = station.mobile_addr().unwrap().port();
+        let mobile_port = station.mobile_addr().port();
         let station_pk = *station
             .address()
             .to_string()

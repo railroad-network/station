@@ -64,6 +64,10 @@ list = []
 [network]
 listen = "127.0.0.1:${STATION_PORT}"
 
+[mobile]
+advertise = false
+listen = "127.0.0.1:0"
+
 [settlement]
 window_seconds = ${WINDOW_SECONDS}
 
