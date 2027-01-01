@@ -5557,6 +5557,174 @@ async fn a_forked_confirmation_says_to_check_before_confirming_again() {
     h.shutdown().await;
 }
 
+/// Two copies of a key that confirm one payment in the same second sign the
+/// same record. A receipt names only the record, so the station's refusal of the
+/// other copy's entry reads as a refusal of this one's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_refusal_of_an_identical_confirmation_does_not_stop_this_one() {
+    let o = Offline::new().await;
+    let (tx_id, voucher, _) = o.pay("2.00").await;
+    o.confirm(&voucher).await;
+    let kp = member_key(&o.receiver);
+    let now = now_secs();
+    // The other copy signed something else at position 5, then the same
+    // confirmation there, which the station refuses.
+    let mut same = last_record(&o.receiver).await;
+    same.position = 5;
+    let payment = TransactionProposal::new(
+        same.author,
+        someone_else().parse().unwrap(),
+        10,
+        None,
+        0,
+        now,
+        now + 86_400,
+    );
+    let signed = SignedProposal::sign(payment, &kp);
+    let first = OutboxEntry::wrapping(same.author, 5, same.prev_hash, &signed, now);
+    let entries = [first, same]
+        .map(|e| EntryEnvelope::from_signed(&SignedPayload::sign(e, &kp)))
+        .to_vec();
+    let answered = socket_call(
+        &o.h.client(),
+        "bundle_submit",
+        serde_json::json!({ "bundle_hex": hex(&Bundle::new(entries, now).encode()) }),
+    )
+    .await;
+    let receipt = o.dir.path().join("the-other-copys.txt");
+    std::fs::write(&receipt, answered["receipt_hex"].as_str().unwrap()).unwrap();
+    wjson(
+        &o.receiver,
+        &["receipts", "apply", "--in", receipt.to_str().unwrap()],
+    )
+    .await;
+
+    wjson(&o.receiver, &["submit"]).await;
+
+    assert!(o.confirmed(&tx_id));
+    o.h.shutdown().await;
+}
+
+/// A receiver whose confirmation really did fork, against a copy that signed at
+/// `positions` first, and who has just applied the courier's receipt saying so.
+struct ForkedByCourier {
+    o: Offline,
+    tx_id: String,
+    voucher: String,
+    said: String,
+}
+
+impl ForkedByCourier {
+    async fn new(positions: u64) -> Self {
+        let o = Offline::new().await;
+        let (tx_id, voucher, _) = o.pay("2.00").await;
+        o.confirm(&voucher).await;
+        another_copy_signs(&o.h, &o.receiver, positions).await;
+        let folder = o.dir.path().join("courier");
+        wjson(
+            &o.receiver,
+            &["export", "bundle", "--out", folder.to_str().unwrap()],
+        )
+        .await;
+        let bytes = std::fs::read(folder.join("payload.bundle")).unwrap();
+        let answered = socket_call(
+            &o.h.client(),
+            "bundle_submit",
+            serde_json::json!({ "bundle_hex": hex(&bytes) }),
+        )
+        .await;
+        let receipt = o.dir.path().join("carried-back.txt");
+        std::fs::write(&receipt, answered["receipt_hex"].as_str().unwrap()).unwrap();
+        let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
+        let said = wsaid(&o.receiver, &apply).await;
+        Self {
+            o,
+            tx_id,
+            voucher,
+            said,
+        }
+    }
+
+    fn confirmation(shown: &serde_json::Value) -> String {
+        shown["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["record_kind"] == "rrn.tx.confirmation")
+            .and_then(|r| r["record_hash"].as_str())
+            .expect("the confirmation is pending")
+            .to_string()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_carried_fork_refusal_is_settled_by_one_more_submit() {
+    let forked = ForkedByCourier::new(2).await;
+    assert!(forked.said.contains("rrn wallet submit"), "{}", forked.said);
+    let recorded = equivocations(&forked.o.h);
+
+    let said = wsaid(&forked.o.receiver, &["submit"]).await;
+
+    assert!(
+        said.contains("did not take this confirmation"),
+        "got: {said}"
+    );
+    assert_eq!(equivocations(&forked.o.h), recorded);
+    forked.o.h.shutdown().await;
+}
+
+/// The message's way out where `sync` warns that this copy cannot sign: abandon
+/// the confirmation and confirm from the other copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forked_confirmation_on_a_copy_that_cannot_sign_is_confirmed_from_the_other() {
+    let forked = ForkedByCourier::new(2).await;
+    let o = &forked.o;
+    let recorded = equivocations(&o.h);
+    let confirmation =
+        ForkedByCourier::confirmation(&wjson(&o.receiver, &["show", "--pending"]).await);
+
+    let synced = wjson(&o.receiver, &["sync"]).await;
+    assert!(
+        synced["blocked"].to_string().contains("another copy"),
+        "{synced}"
+    );
+    wjson(&o.receiver, &["abandon", &confirmation]).await;
+    let other = o.dir.path().join("other-machine").join("c");
+    restore_wallet(&o.h, &other, &o.receiver.join("member.rrnwallet")).await;
+    pair_and_confirm(&o.h, &other, &o.receiver_addr).await;
+    wjson(&other, &["sync"]).await;
+    wjson(&other, &["confirm", "--from", &forked.voucher]).await;
+    wjson(&other, &["submit"]).await;
+
+    assert!(o.confirmed(&forked.tx_id));
+    assert_eq!(equivocations(&o.h), recorded);
+    forked.o.h.shutdown().await;
+}
+
+/// The message's way out where `sync` re-anchors and lists the confirmation:
+/// abandon it and confirm again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forked_confirmation_sync_lists_is_abandoned_and_confirmed_again() {
+    let forked = ForkedByCourier::new(3).await;
+    let receiver = &forked.o.receiver;
+    let recorded = equivocations(&forked.o.h);
+    let confirmation =
+        ForkedByCourier::confirmation(&wjson(receiver, &["show", "--pending"]).await);
+
+    // The first `sync` asks for a second, which re-anchors.
+    wjson(receiver, &["sync"]).await;
+    let synced = wjson(receiver, &["sync"]).await;
+    let listed = synced["pending_below_anchor"].to_string();
+    assert!(listed.contains(&confirmation), "{synced}");
+    wjson(receiver, &["abandon", &confirmation]).await;
+    forked.o.confirm(&forked.voucher).await;
+    wjson(receiver, &["submit"]).await;
+
+    assert!(forked.o.confirmed(&forked.tx_id));
+    assert_eq!(equivocations(&forked.o.h), recorded);
+    forked.o.h.shutdown().await;
+}
+
 /// Both copies of a wallet read the station's queued answers, so one reads the
 /// other's refusal of a payment they both carry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5571,6 +5739,8 @@ async fn a_fork_refusal_of_the_other_copys_entry_does_not_stop_this_one() {
     o.confirm(&voucher).await;
     wjson(&o.receiver, &["submit"]).await;
 
+    // Signed in a later second, so the two confirmations differ.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
     wjson(&second, &["confirm", "--from", &voucher]).await;
     wjson(&second, &["sync"]).await;
     wjson(&second, &["submit"]).await;
