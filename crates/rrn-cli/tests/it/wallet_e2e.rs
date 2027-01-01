@@ -1835,6 +1835,78 @@ async fn confirm_from_carried_bundle_offline() {
     h.shutdown().await;
 }
 
+/// An ordinary payment is handed over as a payment note: the receiver reads
+/// that payment and no other, and signs it only after being told it is unbacked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ordinary_payment_is_confirmed_from_its_payment_note() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (payer, payer_addr) = init_wallet(dir.path(), "b", &h.station_addr).await;
+    let (receiver, receiver_addr) = init_wallet(dir.path(), "c", &h.station_addr).await;
+    pair_and_confirm(&h, &payer, &payer_addr).await;
+    pair_and_confirm(&h, &receiver, &receiver_addr).await;
+    wjson(&payer, &["sync"]).await;
+    wjson(&receiver, &["sync"]).await;
+    wjson(
+        &payer,
+        &["pay", &someone_else(), "0.50", "--memo", "clinic visit"],
+    )
+    .await;
+    let paid = wjson(&payer, &["pay", &receiver_addr, "2.00", "--memo", "eggs"]).await;
+    let tx_id = paid["tx_id"].as_str().unwrap();
+    let note = dir.path().join("note.txt");
+    let note = note.to_str().unwrap();
+
+    let written = wsaid(&payer, &["note", tx_id, "--out", note]).await;
+
+    for never in ["voucher", "is paying"] {
+        assert!(!written.contains(never), "{never:?} in: {written}");
+    }
+    let refused = wfail(&receiver, Some(PASS), &["confirm", "--from", note]).await;
+    assert!(
+        refused.contains("You are paid only if the payer delivers this and has the credit"),
+        "got: {refused}"
+    );
+    assert!(refused.contains("--unbacked"), "got: {refused}");
+    assert_eq!(pending_rows(&receiver, &receiver_addr), 0, "nothing signed");
+
+    let confirmed = wjson(&receiver, &["confirm", "--from", note, "--unbacked"]).await;
+    assert_eq!(confirmed["tx_id"], tx_id);
+    assert_eq!(confirmed["direction"], "you-receive");
+    assert_eq!(confirmed["carried_proposal"], false);
+    assert_eq!(pending_rows(&receiver, &receiver_addr), 1);
+
+    wjson(&payer, &["submit"]).await;
+    let submitted = wjson(&receiver, &["submit"]).await;
+    assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
+    h.shutdown().await;
+}
+
+/// A whole bundle holds every pending payment of its author, so a receiver is
+/// not handed one to confirm from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirm_refuses_a_whole_bundle() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (receiver, receiver_addr) = init_wallet(dir.path(), "a", &h.station_addr).await;
+    let (payer, _) = init_wallet(dir.path(), "b", &h.station_addr).await;
+    let paid = wjson(&payer, &["pay", &receiver_addr, "2.50"]).await;
+    let tx_id = paid["tx_id"].as_str().unwrap();
+    let out = dir.path().join("out");
+    let out_str = out.to_str().unwrap();
+    wjson(&payer, &["export", "qr", "--out", out_str]).await;
+    wjson(&payer, &["export", "bundle", "--out", out_str]).await;
+
+    for file in ["bundle.txt", "payload.bundle"] {
+        let file = out.join(file);
+        let args = ["confirm", tx_id, "--from", file.to_str().unwrap()];
+        let refused = wfail(&receiver, Some(PASS), &args).await;
+        assert!(refused.contains("payment note"), "got: {refused}");
+    }
+    assert_eq!(pending_rows(&receiver, &receiver_addr), 0);
+    h.shutdown().await;
+}
+
 fn voucher_bytes(path: &str) -> Vec<u8> {
     let mut reassembler = paper::PaperReassembler::new();
     std::fs::read_to_string(path)
