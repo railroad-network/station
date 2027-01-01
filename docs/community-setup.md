@@ -548,6 +548,16 @@ station enroll <their-rrn1-address>
 Until then they can receive, and spend what they have received, but not go
 below zero.
 
+**If the address is wrong, or the community moves to a new station,** the member
+does not need a new wallet. `rrn wallet station` shows the address and whether a
+pairing, certificate or receipt has proved it. `rrn wallet station
+rrn1<the-right-address>` changes it: it shows both, lists the payments the old
+one may have admitted, and asks. The outbox is kept and `rrn wallet export` works
+at once; the member pairs again and runs `rrn wallet sync` before signing. Read
+the new address to them in person, as the first time: whoever holds its key
+answers as their station. Certificates the old station issued are not spent at
+the new one.
+
 ### 2.5 What members can see of each other — tell them
 
 Tell each member this before they join.

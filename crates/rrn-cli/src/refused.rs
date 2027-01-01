@@ -104,7 +104,19 @@ pub struct Refused {
     pub held: Option<Held>,
 }
 
+/// The [`Refused::reason`] of a payment no station had answered when the wallet
+/// stopped naming the one it was queued for. It blocks as a refused one does.
+pub const UNANSWERED: &str = "unanswered";
+
 impl Refused {
+    pub fn noun(&self) -> &'static str {
+        if self.reason == UNANSWERED {
+            "unanswered payment"
+        } else {
+            "refused payment"
+        }
+    }
+
     /// The last second, by the station's clock, at which it can be admitted,
     /// where the wallet can tell.
     pub fn admissible_until(&self) -> Option<i64> {
@@ -188,6 +200,18 @@ impl Numbering {
         self.refused
             .iter()
             .find(|r| r.held.is_none() && r.signed.receiver == receiver && !r.signed.excludes(next))
+    }
+
+    /// Puts back what was on record with a station being named again, over
+    /// anything another station has since said of the same records.
+    pub fn restore(&mut self, theirs: Vec<Refused>) {
+        for refused in theirs {
+            self.refused
+                .retain(|r| r.signed.record_hash != refused.signed.record_hash);
+            self.refused.push(refused);
+        }
+        self.refused
+            .sort_by_key(|r| (r.signed.number(), r.signed.record_hash));
     }
 
     /// Records that an ordinary record was signed at `number`.
