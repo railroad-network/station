@@ -218,13 +218,13 @@ def main():
             )
             report_dropped(dest_hash, frame)
             continue
-        finished = (
-            LXMF.LXMessage.DELIVERED,
-            LXMF.LXMessage.REJECTED,
-            LXMF.LXMessage.CANCELLED,
-            LXMF.LXMessage.FAILED,
-        )
-        held_by_lxmf = {k: m for k, m in held_by_lxmf.items() if m.state not in finished}
+        # A message's state is no guide: LXMF can set one it gave up on back to
+        # queued, so only its own queue says what it will still send.
+        held_by_lxmf = {
+            k: m
+            for k, m in held_by_lxmf.items()
+            if m in router.pending_outbound and m.state != LXMF.LXMessage.DELIVERED
+        }
         if (dest_hash, frame) in held_by_lxmf:
             report_dropped(dest_hash, frame)
             continue
