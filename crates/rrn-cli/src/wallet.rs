@@ -85,6 +85,7 @@ use rrn_storage::wallet_meta::WalletMeta;
 use zeroize::Zeroizing;
 
 use crate::display;
+use crate::proof::{self, Proof};
 use crate::refused::{
     self, may_still_land, Attempt, Delivery, Held, Kind, Listed, Numbering, Outcome, Refused,
     Signed, StationWord,
@@ -538,19 +539,29 @@ pub enum WalletCertCmd {
 pub enum WalletEquivocationCmd {
     /// List every equivocation case, terminal ones included.
     List,
-    /// Show one case: its evidence records, current round, and jury.
+    /// Show one case: its current round and jury, and the records that prove it.
+    ///
+    /// The station shows the records only to the member accused, the members who
+    /// were to be paid and the jurors of the current round. This wallet checks
+    /// each before showing it.
     Show {
         /// The hex id of any equivocation record attached to the case.
         case_id: String,
     },
     /// Cast this wallet's ballot in the case's current round (it must have been
     /// called).
+    ///
+    /// The records that prove the case are opened, checked and shown on standard
+    /// error first. Nothing is signed if one cannot be.
     Rule {
         /// The hex id of any equivocation record attached to the case.
         case_id: String,
         /// `confirm` (the penalty stands) or `overturn` (lift it).
         #[arg(value_enum)]
         decision: DecisionArg,
+        /// Sign even if the proof cannot be opened or does not check out.
+        #[arg(long)]
+        without_proof: bool,
     },
     /// Re-seat a lapsed case in its next round (this wallet must be an
     /// established member other than the subject).
@@ -2582,7 +2593,7 @@ impl Wallet {
                 })
             }
             WalletEquivocationCmd::Show { case_id } => {
-                let v = self
+                let mut v = self
                     .call(
                         &client,
                         &keypair,
@@ -2590,9 +2601,24 @@ impl Wallet {
                         &json!({ "case_id": case_id }),
                     )
                     .await?;
-                crate::emit(fmt, &v, |v| Ok(crate::render_equivocation_case(v)))
+                let case = decode_case(v.clone())?;
+                answered_case_id(&case_id, &case)?;
+                let proofs = self.case_proofs(&client, &keypair, &case).await?;
+                v["proof"] = serde_json::to_value(proofs)?;
+                crate::emit(fmt, &v, |v| {
+                    let proofs: Vec<Proof> = serde_json::from_value(v["proof"].clone())?;
+                    Ok(format!(
+                        "{}\n{}",
+                        crate::render_equivocation_case(v),
+                        proof::render(&proofs)
+                    ))
+                })
             }
-            WalletEquivocationCmd::Rule { case_id, decision } => {
+            WalletEquivocationCmd::Rule {
+                case_id,
+                decision,
+                without_proof,
+            } => {
                 let (equivocation_id, case) =
                     self.equivocation_case(&client, &keypair, &case_id).await?;
                 match case.resolution {
@@ -2615,6 +2641,18 @@ impl Wallet {
                         "case {} is decided (overturned) and takes no more ballots",
                         case.case_id
                     ),
+                }
+                let proofs = self.case_proofs(&client, &keypair, &case).await?;
+                let shown = display::safe_copy(&serde_json::to_value(&proofs)?);
+                eprintln!(
+                    "{}",
+                    proof::render(&serde_json::from_value::<Vec<Proof>>(shown)?)
+                );
+                if !without_proof && !proofs.iter().all(Proof::is_checked) {
+                    bail!(
+                        "not signed: you have not been shown a checked proof of this case; \
+                         `--without-proof` signs a ballot anyway"
+                    );
                 }
                 let decision = EquivocationDecision::from(decision);
                 let ballot = EquivocationBallot {
@@ -2687,6 +2725,51 @@ impl Wallet {
             .await?;
         let case = decode_case(v)?;
         Ok((answered_case_id(case_id, &case)?, case))
+    }
+
+    /// Each record that proves `case`, as far as this wallet can read and check
+    /// it (ADR-0044).
+    async fn case_proofs(
+        &self,
+        client: &ChannelClient,
+        keypair: &Keypair,
+        case: &EquivocationCaseView,
+    ) -> Result<Vec<Proof>> {
+        let station = *self.pin_address()?.public_key();
+        let expected = proof::Expected {
+            subject: &case.subject,
+            basis: case.basis,
+        };
+        let mut records = vec![&case.case_id];
+        records.extend(case.attached.iter().filter(|id| **id != case.case_id));
+        let mut proofs = Vec::with_capacity(records.len());
+        for record in records {
+            let id = Hash::from_hex(record)
+                .map_err(|_| anyhow!("station returned a malformed record id {record:?}"))?;
+            let nonce = self.next_transport_nonce(now_millis())?;
+            let served = client
+                .call(
+                    keypair,
+                    "signed_record",
+                    &json!({ "id": record }),
+                    nonce,
+                    now(),
+                )
+                .await;
+            proofs.push(match served {
+                Ok(served) => proof::open(&served, &id, &station, &expected),
+                // The one answer for a record that is not this member's to read.
+                Err(ChannelClientError::Method { code, .. })
+                    if code == rrn_station::rpc::INVALID_PARAMS =>
+                {
+                    Proof::Private {
+                        record_id: record.clone(),
+                    }
+                }
+                Err(e) => return Err(self.channel_error(e)),
+            });
+        }
+        Ok(proofs)
     }
 
     async fn cert_request(&self, fmt: Format, cap: &str) -> Result<()> {

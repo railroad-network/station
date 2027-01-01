@@ -4467,10 +4467,18 @@ async fn two_wallet_jurors_decide_an_equivocation_case_without_the_operator() {
         "a ballot never touches the outbox"
     );
 
+    // The station refuses the ballot of a member it did not call, whatever the
+    // wallet was shown.
     let stderr = wfail(
         &outsider,
         Some(PASS),
-        &["equivocation", "rule", &case_id, "confirm"],
+        &[
+            "equivocation",
+            "rule",
+            &case_id,
+            "confirm",
+            "--without-proof",
+        ],
     )
     .await;
     assert!(

@@ -11,21 +11,19 @@
 //!
 //! No verification logic of its own: a transaction proposal opens through
 //! `rrn_ledger::transaction::open_signed_proposal`, the helper `rrn wallet
-//! confirm` uses; a governance proposal through the same four checks over
-//! `rrn-governance`'s record type. An equivocation record's author is the
-//! station, so its signer must be the community station key the caller pins,
-//! and its evidence must prove the conflict as a replica checks it — except a
-//! cert overspend's cap, which lives in the certificate the phone is not given.
+//! confirm` uses; an equivocation record through
+//! `rrn_ledger::equivocation_proof::open_equivocation`, the one `rrn wallet
+//! equivocation` uses; a governance proposal through the same four checks over
+//! `rrn-governance`'s record type.
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{PublicKey, Signature};
-use rrn_crypto::serialize::{decode_kinded, from_canonical_bytes, from_canonical_bytes_if_kind};
+use rrn_crypto::serialize::{from_canonical_bytes, from_canonical_bytes_if_kind};
 use rrn_governance::proposal::{Proposal, ProposalKind};
 use rrn_identity::address::Address;
 use rrn_ledger::dispute::{DisputeRecord, DisputeResponse, DISPUTE_KIND, DISPUTE_RESPONSE_KIND};
-use rrn_ledger::escrow::{
-    CertificateReturn, EquivocationBasis, EquivocationRecord, EvidenceItem, EQUIVOCATION_KIND,
-};
+use rrn_ledger::equivocation_proof::{self, OpenEquivocationError, OpenedEquivocation};
+use rrn_ledger::escrow::{CertificateReturn, EquivocationBasis, EQUIVOCATION_KIND};
 use rrn_ledger::transaction::{
     self, OpenProposalError, TransactionId, TransactionProposal, PROPOSAL_KIND,
 };
@@ -73,6 +71,18 @@ impl From<OpenProposalError> for RecordError {
             OpenProposalError::Malformed => RecordError::Malformed,
             OpenProposalError::BadSignature => RecordError::BadSignature,
             OpenProposalError::SignerNotSender => RecordError::SignerNotSender,
+        }
+    }
+}
+
+impl From<OpenEquivocationError> for RecordError {
+    fn from(e: OpenEquivocationError) -> Self {
+        match e {
+            OpenEquivocationError::IdMismatch => RecordError::IdMismatch,
+            OpenEquivocationError::Malformed => RecordError::Malformed,
+            OpenEquivocationError::BadSignature => RecordError::BadSignature,
+            OpenEquivocationError::SignerNotStation => RecordError::SignerNotStation,
+            OpenEquivocationError::BadEvidence => RecordError::BadEvidence,
         }
     }
 }
@@ -382,37 +392,28 @@ fn open_equivocation(
     signature: Option<Signature>,
     station_key: &[u8],
 ) -> Result<VerifiedRecord, RecordError> {
-    let record: EquivocationRecord = match from_canonical_bytes_if_kind(body, EQUIVOCATION_KIND) {
-        Ok(Some(r)) => r,
-        _ => return Err(RecordError::Malformed),
-    };
-    if record.equivocation_id.0 != expected {
-        return Err(RecordError::Malformed);
-    }
-    let (Some(signer), Some(signature)) = (signer, signature) else {
-        return Err(RecordError::BadSignature);
-    };
-    if signer.verify(body, &signature).is_err() {
-        return Err(RecordError::BadSignature);
-    }
-    if signer.to_bytes().as_slice() != station_key {
-        return Err(RecordError::SignerNotStation);
-    }
-    // The same check a replica runs before the record counts. A cert
-    // overspend's cap lives in the certificate, which the phone is not given:
-    // a zero cap leaves the sum check vacuous (every spend must be positive)
-    // and checks everything else.
-    if !record.verify_evidence(Some(0)) {
-        return Err(RecordError::BadEvidence);
-    }
-    let evidence = record
-        .evidence
-        .iter()
-        .map(|item| verified_evidence(item, &record.member))
-        .collect::<Result<_, _>>()?;
+    let OpenedEquivocation { record, evidence } =
+        equivocation_proof::open_equivocation(body, &expected, signer, signature, station_key)?;
+    let subject = record.member.to_string();
+    let evidence = evidence
+        .into_iter()
+        .map(|item| {
+            let (amount_centi, receiver) = amount_and_receiver(&item.record);
+            EquivocationEvidence {
+                signer: subject.clone(),
+                kind: item.kind,
+                amount_centi,
+                receiver,
+                record_kind: item.entry.as_ref().and_then(OutboxEntry::record_kind),
+                record_signer: item
+                    .entry
+                    .map(|e| Address::from_public_key(e.record_signer).to_string()),
+            }
+        })
+        .collect();
     Ok(VerifiedRecord::EquivocationRecord {
         id: hex::encode(record.equivocation_id.0.to_bytes()),
-        subject: record.member.to_string(),
+        subject,
         basis: match record.basis {
             EquivocationBasis::CertOverspend => "cert_overspend",
             EquivocationBasis::CertReturn => "cert_return",
@@ -423,38 +424,6 @@ fn open_equivocation(
         position: record.fork_position(),
         recorded_at: record.recorded_at,
         evidence,
-    })
-}
-
-fn verified_evidence(
-    item: &EvidenceItem,
-    subject: &Address,
-) -> Result<EquivocationEvidence, RecordError> {
-    if &item.signer != subject.public_key() || !item.signature_verifies() {
-        return Err(RecordError::BadEvidence);
-    }
-    let kind = decode_kinded(&item.bytes)
-        .ok()
-        .and_then(|k| k.kind)
-        .ok_or(RecordError::BadEvidence)?;
-    let carried = from_canonical_bytes::<OutboxEntry>(&item.bytes).ok();
-    if let Some(entry) = &carried {
-        entry
-            .verify_embedded()
-            .map_err(|_| RecordError::BadEvidence)?;
-    }
-    let (amount_centi, receiver) = amount_and_receiver(
-        carried
-            .as_ref()
-            .map_or(item.bytes.as_slice(), |e| e.record_bytes.as_slice()),
-    );
-    Ok(EquivocationEvidence {
-        signer: subject.to_string(),
-        kind,
-        amount_centi,
-        receiver,
-        record_kind: carried.as_ref().and_then(OutboxEntry::record_kind),
-        record_signer: carried.map(|e| Address::from_public_key(e.record_signer).to_string()),
     })
 }
 
@@ -474,7 +443,7 @@ mod tests {
     use rrn_crypto::serialize::to_canonical_bytes;
     use rrn_crypto::signed::SignedPayload;
     use rrn_identity::address::Address;
-    use rrn_ledger::escrow::CertId;
+    use rrn_ledger::escrow::{CertId, EquivocationRecord, EvidenceItem};
 
     /// Parts as the `signed_record` read serves them: (body, signer, sig, id).
     type Served = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);

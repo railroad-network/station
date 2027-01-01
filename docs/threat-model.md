@@ -1638,8 +1638,11 @@ while the case is open; the payments inside an equivocation's evidence.
   withhold an answer.
 - *Threat: a conviction on evidence that does not prove it.*
 - *Mitigation:* the accused, the members who were to be paid and the jurors of the
-  current round read the record and check it (`signed_record_open`); every replica
-  of the scoring re-checks its signatures.
+  current round read the record and check it on their own device, with
+  `signed_record_open` on the phone or `rrn wallet equivocation show` and `rule`,
+  which share one check; `rule` signs nothing until it has shown a checked proof,
+  unless told to with `--without-proof`. Every replica of the scoring re-checks
+  its signatures.
 - *Residual:* every other member takes the station's word until a jury rules,
   including a member who asks for a new jury.
 
@@ -4535,7 +4538,9 @@ pipeline enforces.
   client checks that the body hashes to the id it is about to sign over,
   decodes as the expected kind, and is signed by its own author before showing
   or signing anything (`rrn_ledger::transaction::open_signed_proposal`; the FFI's
-  `signed_record_open` for the phone). `rrn wallet confirm` signs only a
+  `signed_record_open` for the phone; an equivocation record is checked by
+  `rrn_ledger::equivocation_proof`, which `rrn wallet equivocation` calls too).
+  `rrn wallet confirm` signs only a
   proposal it opened this way (or from a carried voucher or payment note), names who
   pays whom, refuses one not addressed to the member, and requires
   `--accept-debit` for a payment request. The read serves three kinds
