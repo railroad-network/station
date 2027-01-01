@@ -238,3 +238,11 @@ and the proposal's own expiry no longer apply to such a spend.**
 - `docs/security/audit-2026-10.md` — finding RRN-A-019.
 - `crates/rrn-ledger/src/escrow.rs`, `crates/rrn-ledger/src/engine.rs`,
   `crates/rrn-ledger/src/credit.rs`, `crates/rrn-ledger/src/offline_spend.rs`
+
+## Amended by ADR-0041 (Accepted, 2026-12-31)
+
+[ADR-0041](0041-a-certificate-backed-spend-takes-no-number.md) replaces the last sentence of §5. The nonce of an admitted
+certificate-backed spend no longer folds into the sender's highest seen nonce:
+such a spend is outside the sequence. The two consequences listed above as
+self-inflicted, refused queued records and the pin at `u64::MAX`, no longer
+occur.

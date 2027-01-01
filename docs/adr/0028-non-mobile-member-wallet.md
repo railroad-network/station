@@ -631,3 +631,13 @@ reason it has. A restored backup therefore shows `unknown (restored)`, and a
 home moved after a `behind-station` stop keeps that reason, which names its
 pending records, instead of the replacement Clarification 2026-12-08 (b)
 describes.
+
+## Amended by ADR-0041 (Accepted, 2026-12-31)
+
+[ADR-0041](0041-a-certificate-backed-spend-takes-no-number.md) takes certificate-backed spends out of the nonce sequence §4 describes.
+The wallet's nonce cursor advances for ordinary proposals and certificate
+requests only, and a pending certificate-backed spend does not hold the cursor
+up when `sync` reconciles it with the station.
+§4's cursor also returns to the number of a refused ordinary proposal, and the
+wallet keeps a record of such a proposal until the station shows it dead, or,
+for one the station turns out to hold, until its outbox row goes.

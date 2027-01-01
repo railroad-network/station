@@ -13,5 +13,6 @@ mod idempotency;
 mod ledger_signer_pinning;
 mod lifecycle;
 mod replay_dispatch_equivalence;
+mod replay_old_nonce_rule;
 mod support;
 mod tier_lifecycle;

@@ -126,6 +126,10 @@ pub fn certificate_parse(
 /// station both refuse a non-positive cert-backed amount; this signer does not
 /// pre-check it.
 ///
+/// `nonce` takes no number in the member's proposal-nonce sequence (ADR-0041):
+/// the station does not check it. It only has to differ between spends against
+/// one certificate that would otherwise be identical.
+///
 /// **`expires_at` must accommodate DTN delivery** — set it to at least the
 /// certificate's own `expires_at` (ADR-0021 §4). The proposal's own window is
 /// judged by the admission clock, so a cert-backed spend with a short expiry can

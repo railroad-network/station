@@ -415,10 +415,11 @@ receipts. To pay offline they `rrn wallet pay …` and `rrn wallet export qr
 radio can carry); a courier carries the sheets to you, you `rrn paper ingest`
 them, and the member applies the returned receipts with `rrn wallet receipts
 apply`. Online, `rrn wallet submit` does the whole round trip. A record the
-station refuses *for now* (a confirmation that arrived before its payment, a
-spend over the debt floor) stays pending and is retried on the next submit;
-`rrn wallet show --pending` says why. If one can never succeed — say the member
-confirmed a payment whose sender lost their laptop before sending it —
+station refuses *for now* (a confirmation that arrived before its payment) stays
+pending and is retried on the next submit; `rrn wallet show --pending` says why.
+A refused payment is closed instead; see the note on refused payments in §6.2.
+If a confirmation can never succeed — say the member confirmed a payment whose
+sender lost their laptop before sending it —
 `rrn wallet abandon <hash>` stops carrying it.
 `rrn wallet confirm` shows who pays whom before it signs; a payment *request* —
 you pay — needs `--accept-debit`. It signs only a proposal it has checked: by id
@@ -435,6 +436,16 @@ expiry; the upgraded station holds both again, which can leave that member past
 the debt floor (ADR-0040). When you upgrade the station, have laptop members upgrade `rrn wallet` too: a station can
 answer with a refusal reason an older wallet does not know (such as `tx-closed`),
 and an older wallet then rejects the whole receipt until it is upgraded.
+Before upgrading to a version that keeps certificate-backed payments out of the
+nonce sequence (ADR-0041), either start on a fresh log, or:
+1. Have every member deliver their outbox.
+2. Have members sign no payment until every earlier ordinary payment has expired:
+   14 days covers the wallet's defaults, and anyone who set a longer
+   `--expires-in` needs longer. Upgrading sooner can let a courier's old copy of
+   a refused payment through, after the member has already paid again.
+3. Upgrade the station and the laptop wallets together, and have each laptop
+   member run `rrn wallet sync`.
+
 Do not downgrade `rrn wallet` once a member has returned a certificate with
 this version: an older wallet does not know the returned mark, lets the member
 spend against the certificate, and a spend past what the return declared is
@@ -455,10 +466,10 @@ who loses the laptop rebuilds their key from their recovery circle with
 
 **Two things the member must understand.** First, **back up with
 `rrn wallet backup <folder>`**, into a new or empty folder, not just the key
-file — the outbox and its cursors live beside the key, and a backup of the key
-alone loses the chain. The backup is already marked restored: a wallet restored
-from it signs nothing until `rrn wallet sync` reaches the writer. To restore,
-copy that folder to the wallet home's path (`~/.railroad/wallet` by default), or
+file — the outbox, its cursors and any refused payment still on record live
+beside the key, and a backup of the key alone loses them. The backup is already
+marked restored: a wallet restored from it signs nothing until
+`rrn wallet sync` reaches the writer. To restore, copy that folder to the wallet home's path (`~/.railroad/wallet` by default), or
 point `--home` at it. Second, **full-disk encryption is their responsibility**: the wallet
 encrypts its key file, but the decrypted key is in memory while a command runs.
 **After any restore, sync before signing.** Whenever a member restores a
@@ -1272,6 +1283,18 @@ rrn paper export-receipts --author rrn1… --out receipts/
 
 A laptop member who reaches the station's Wi-Fi again submits their own outbox
 with `rrn wallet submit`; you do not need to do anything at the console.
+
+A refused payment is not always dead: unless the reason is about the payment
+itself (`expired`, `tier-unsupported`), a signed copy may still be admitted
+until it expires. So `rrn wallet` remembers it, and `rrn wallet status` lists
+it. Until the station shows it dead or admitted, the wallet pays that receiver
+only without `--cert` and at the same number, or not at all, and confirms no
+payment request from them; `rrn wallet sync` asks the station. One the station
+turns out to hold shows in `rrn wallet show` as admitted after all: do not pay
+it again unless it says it paid nothing. Some cases it
+cannot see, and the member asks the receiver before paying again: a lost wallet,
+one restored from a backup, a certificate payment that was refused, or a payment
+request they confirmed that was refused (ADR-0041).
 
 Rules of thumb for members: **a receipt is proof; the absence of a receipt is
 not proof of anything.** Keep re-sending until the receipt comes back. Two

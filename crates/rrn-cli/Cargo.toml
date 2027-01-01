@@ -68,3 +68,5 @@ rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3"
+# One wallet test stops a command partway with a trigger on its database.
+rusqlite = { version = "0.41", features = ["bundled"] }
