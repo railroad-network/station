@@ -959,14 +959,17 @@ async fn cmd_ingest(
 
     for p in &payloads {
         if !p.missing.is_empty() {
+            let why = format!(
+                "incomplete: missing page(s) {:?} of {}. Scan them, or have the member print or \
+                 export again",
+                p.missing, p.count
+            );
             text.push_str(&format!(
-                "[{}] {} — INCOMPLETE, missing {:?} of {}; not ingested\n",
-                display::one_line(&p.id8),
-                p.kind.label(),
-                p.missing,
-                p.count
+                "[{}] not ingested: {why}\n",
+                display::one_line(&p.id8)
             ));
-            results.push(json!({ "id8": p.id8, "ingested": false, "reason": "incomplete" }));
+            results.push(json!({ "id8": p.id8, "ingested": false, "reason": why }));
+            not_taken += 1;
             continue;
         }
         match p.kind {
@@ -1031,6 +1034,20 @@ async fn cmd_ingest(
                     "reason": "receipt-display-only",
                 }));
             }
+            // What could not be read may have been a delivery.
+            _ if p.note.is_some() => {
+                let note = p.note.as_deref().unwrap_or_default();
+                let why = format!(
+                    "damaged ({note}). Scan it again, or have the member print or export again"
+                );
+                text.push_str(&format!(
+                    "[{}] not ingested: {}\n",
+                    display::one_line(&p.id8),
+                    display::one_line(&why)
+                ));
+                results.push(json!({ "id8": p.id8, "ingested": false, "reason": why }));
+                not_taken += 1;
+            }
             other => {
                 text.push_str(&format!(
                     "[{}] {} — not ingestible; use `rrn paper show`\n",
@@ -1059,7 +1076,7 @@ async fn cmd_ingest(
     let raw = json!({ "results": results });
     emit(fmt, &raw, |_| Ok(text.trim_end().to_string()))?;
     if not_taken > 0 {
-        bail!("{not_taken} of the deliveries here were not ingested");
+        bail!("{not_taken} of the sheets here were not ingested");
     }
     Ok(())
 }

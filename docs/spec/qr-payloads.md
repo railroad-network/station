@@ -189,7 +189,8 @@ electronic-only.
 
 **A delivery says nothing of whose it is.** A producer names the file it writes
 after the `payload_id8` and prints a blank `From:` line on the sheet for the
-courier to fill in. `rrn wallet export` and `rrn paper render` do.
+courier to fill in. `rrn wallet export` does both; `rrn paper render` prints the
+`From:` line on a delivery it renders.
 
 **Reassembly.** The first chunk pins the payload's `kind`, `payload_id8`, and
 `count`; a later chunk disagreeing on any of them is refused (sheets of two

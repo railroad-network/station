@@ -335,8 +335,8 @@ impl<G: SmsGateway> SmsRelay<G> {
                 match slot.re.accept(&msg.text) {
                     // A chunk of a DIFFERENT payload than the one in progress
                     // (`Mixed`): SMS is machine-driven and a member re-sending its
-                    // outbox re-encodes it with a fresh `payload_id8` (the bundle's
-                    // assembled_at is in the bytes), so a new payload SUPERSEDES the
+                    // outbox seals it again, with a fresh `payload_id8` (sealing is
+                    // randomized), so a new payload SUPERSEDES the
                     // stalled one rather than being refused forever. Reset and take
                     // this chunk as the new payload's first.
                     Err(PaperError::Mixed) => {
@@ -785,8 +785,8 @@ mod tests {
 
     #[test]
     fn a_new_payload_supersedes_a_stalled_one_from_the_same_sender() {
-        // The reliability model re-sends the outbox, and a re-encoded bundle has a
-        // fresh payload_id8 (its assembled_at is in the bytes). So after a partial
+        // The reliability model re-sends the outbox, and a delivery sealed again has
+        // a fresh payload_id8. So after a partial
         // send is stranded (a chunk lost), the sender's NEXT, different payload must
         // reset the reassembler — never be refused forever as `Mixed`.
         let mut relay = open_relay(MockSmsGateway::new(SmsFaults::none(11)));

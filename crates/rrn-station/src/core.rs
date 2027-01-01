@@ -6809,7 +6809,7 @@ impl Core {
         envelope: &RequestEnvelope,
     ) -> Result<serde_json::Value, Refusal> {
         // A read-replica admits nothing (ADR-0020 §7): every mobile write —
-        // including `bundle_submit`, where the phone is a courier — is refused
+        // including `bundle_submit` — is refused
         // with a typed [`rpc::READ_REPLICA`] error. A channel-level error means
         // "no verdict", so the record stays in the device outbox and is
         // re-couriered to the writer, which is the correct semantics (a replica

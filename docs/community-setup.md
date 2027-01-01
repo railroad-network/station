@@ -1598,9 +1598,11 @@ certificate card and a recovery piece (Part 5).
 The three kinds of thing a courier carries:
 
 - **A delivery**: one member's signed records, sealed, going *to* the station.
-  From a laptop member this is `rrn wallet export bundle` (one file, for a radio
-  or a USB stick) or `rrn wallet export qr` (a printed sheet). `--to rrn1…` seals
-  to another station; nobody else can open what it writes.
+  From a laptop member this is `rrn wallet export qr` (a printed sheet, whose
+  `.txt` also travels on a USB stick to `rrn paper ingest`) or `rrn wallet export
+  bundle` (one file, for a radio). `--to rrn1…` seals to another station; nobody
+  else can open what it writes, and the wallet reads an answer only from a station
+  it names.
 - **Delivery receipts**: the station's signed answer, going *back* to each
   author, saying per record whether it was admitted, was already known, or was
   refused and why. Each is sealed to its author, and names the sheet it answers.
@@ -1807,11 +1809,11 @@ members; four hours. Take a `station backup` first.
    standing drops to nothing, and a jury case opens. Going over a
    certificate's limit cannot be drilled this way: `rrn wallet` refuses to
    sign it.
-2. Hand a courier a bundle with one record deleted (expect: the rest lands,
-   the author re-sends the missing one later).
+2. Lose one member's sheet on the way (expect: the others land; that member's
+   `rrn wallet status` still lists the sheet, and they export again).
 3. Re-scan the same sheet twice (expect: same receipt, nothing double-counted).
-4. Edit one character of a QR payload line before ingest (expect: refused,
-   `bad-signature`).
+4. Edit one character of a QR payload line before ingest (expect: that sheet is
+   not ingested and is called damaged; the others are).
 5. Try to co-sign the emergency declaration with a phone that is not in the
    electorate (expect: refused).
 

@@ -5391,6 +5391,35 @@ async fn a_carried_receipt_opens_only_for_its_member() {
     o.h.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_stations_answer_does_not_hold_back_the_rest() {
+    let o = Offline::new().await;
+    wjson(&o.payer, &["pay", &o.receiver_addr, "1.00"]).await;
+    let (_, delivery) = exported(&o.payer, &o.dir.path().join("sheets")).await;
+    let reply = courier_submits(&o.h, &delivery).await;
+
+    let elsewhere = Keypair::generate();
+    let receipt = SignedPayload::sign(
+        DeliveryReceipt {
+            station: Address::from_public_key(elsewhere.public_key()),
+            outcomes: Vec::new(),
+            received_at: now_secs(),
+        },
+        &elsewhere,
+    );
+    let member = member_key(&o.payer).public_key();
+    let theirs = SealedAnswer::seal(&receipt, &member, None).unwrap();
+    let file = o.dir.path().join("both.txt");
+    let mine = reply["answers_hex"][0].as_str().unwrap();
+    std::fs::write(&file, format!("{}\n{mine}\n", hex(theirs.as_bytes()))).unwrap();
+
+    let args = ["receipts", "apply", "--in", file.to_str().unwrap()];
+    let said = wfail(&o.payer, Some(PASS), &args).await;
+    assert!(said.contains("not signed by the pinned station"), "{said}");
+    assert_eq!(pending_rows(&o.payer, &o.payer_addr), 0);
+    o.h.shutdown().await;
+}
+
 /// A plain receipt is refused, and the record it answers stays pending.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plain_receipt_is_not_applied() {

@@ -371,7 +371,7 @@ async fn ingest_says_why_a_sheet_is_not_taken() {
     let mut damaged = vec![0x01];
     damaged.extend_from_slice(&[0; 40]);
 
-    let pile: Vec<String> = [
+    let mut pile: Vec<String> = [
         &anothers.as_bytes().to_vec(),
         &plain,
         &damaged,
@@ -380,6 +380,20 @@ async fn ingest_says_why_a_sheet_is_not_taken() {
     .iter()
     .flat_map(|bytes| encode_chunks(PaperKind::Bundle, bytes).unwrap())
     .collect();
+    // A scan with one character wrong, and a sheet with its second page missing.
+    let scanned = SealedDelivery::seal(&bundle(), &Keypair::generate().public_key()).unwrap();
+    let mut misread = encode_chunks(PaperKind::Bundle, scanned.as_bytes())
+        .unwrap()
+        .remove(0)
+        .into_bytes();
+    let at = misread.len() - 5;
+    misread[at] = if misread[at] == b'A' { b'B' } else { b'A' };
+    pile.push(String::from_utf8(misread).unwrap());
+    pile.push(
+        encode_chunks(PaperKind::Bundle, &[1; 1000])
+            .unwrap()
+            .remove(0),
+    );
     let sheets = dir.path().join("pile.txt");
     std::fs::write(&sheets, pile.join("\n")).unwrap();
 
@@ -394,10 +408,10 @@ async fn ingest_says_why_a_sheet_is_not_taken() {
     })
     .await
     .unwrap();
-    assert!(!out.status.success(), "three sheets were not ingested");
+    assert!(!out.status.success(), "five sheets were not ingested");
     let said: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let results = said["results"].as_array().unwrap();
-    assert_eq!(results.len(), 4, "{said}");
+    assert_eq!(results.len(), 6, "{said}");
     let reason = |i: usize| results[i]["reason"].as_str().unwrap().to_string();
     let here = Address::from_public_key(here).to_string();
     for needed in [
@@ -413,5 +427,11 @@ async fn ingest_says_why_a_sheet_is_not_taken() {
     }
     assert!(reason(2).contains("damaged"), "{}", reason(2));
     assert_eq!(results[3]["ingested"], true, "{said}");
+    for needed in ["damaged", "export again"] {
+        assert!(reason(4).contains(needed), "no {needed:?} in {}", reason(4));
+    }
+    for needed in ["missing", "export again"] {
+        assert!(reason(5).contains(needed), "no {needed:?} in {}", reason(5));
+    }
     station.shutdown().await;
 }

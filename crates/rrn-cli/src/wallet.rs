@@ -3050,7 +3050,8 @@ impl Wallet {
         if to != pin {
             eprintln!(
                 "This is sealed to {to}, which is not the station this wallet names. If that \
-                 address is wrong, nobody can open it."
+                 address is wrong, nobody can open it. This wallet reads an answer only from a \
+                 station it names."
             );
         } else if self.station_proof()?.is_none() {
             eprintln!(
@@ -3169,12 +3170,20 @@ impl Wallet {
         let answers = self.read_answers(files)?;
         let mut applied = 0usize;
         let mut for_another_member = 0usize;
+        let mut from_another_station = 0usize;
         if !answers.is_empty() {
             let keypair = self.unlock()?;
             for answer in answers {
-                let Some(receipt) = self.open_answer(&answer, &keypair)? else {
-                    for_another_member += 1;
-                    continue;
+                let receipt = match self.open_answer(&answer, &keypair)? {
+                    Opening::Mine(receipt) => receipt,
+                    Opening::AnotherMembers => {
+                        for_another_member += 1;
+                        continue;
+                    }
+                    Opening::AnotherStations => {
+                        from_another_station += 1;
+                        continue;
+                    }
                 };
                 self.note_unknown_delivery(&answer, &receipt.receipt)?;
                 applied += self.apply_receipt_bytes(&receipt.receipt_bytes, Answers::Unknown)?;
@@ -3194,25 +3203,33 @@ impl Wallet {
             fmt,
             &json!({ "applied": applied, "for_another_member": for_another_member }),
             |_| Ok(format!("{applied} receipt outcome(s) applied")),
-        )
+        )?;
+        if from_another_station > 0 {
+            bail!(
+                "{from_another_station} receipt(s) here are not signed by the pinned station, so \
+                 they were not applied. If you exported with `--to`, only a wallet that names that \
+                 station reads its answer"
+            );
+        }
+        Ok(())
     }
 
-    /// What a carried answer holds, if it is sealed to this member, checked
-    /// against the station this wallet names or one it named before.
-    fn open_answer(&self, answer: &SealedAnswer, key: &Keypair) -> Result<Option<OpenedAnswer>> {
+    /// Opens a carried answer, checking it against the station this wallet names
+    /// and any it named before.
+    fn open_answer(&self, answer: &SealedAnswer, key: &Keypair) -> Result<Opening> {
         let mut stations = vec![self.pin_address()?];
         for previous in self.previous_stations()? {
             stations.push(previous.parse().context("read a previous station")?);
         }
         for station in &stations {
             match answer.open(key.secret_key(), station.public_key()) {
-                Ok(opened) => return Ok(Some(opened)),
-                Err(DeliveryError::NotForThisKey) => return Ok(None),
+                Ok(opened) => return Ok(Opening::Mine(opened)),
+                Err(DeliveryError::NotForThisKey) => return Ok(Opening::AnotherMembers),
                 Err(DeliveryError::NotFromStation) => {}
                 Err(e) => bail!("malformed delivery receipt: {e}"),
             }
         }
-        bail!("receipt is not signed by the pinned station")
+        Ok(Opening::AnotherStations)
     }
 
     /// Says so when a refusal of one of this wallet's records answers a delivery
@@ -4692,6 +4709,14 @@ fn signed_record_envelope<T: Clone + Into<CBOR>>(signed: &SignedPayload<T>) -> V
         CBOR::to_byte_string(to_canonical_bytes(signed.payload.clone())),
     );
     CBOR::from(m).to_cbor_data()
+}
+
+/// A carried answer, as far as this wallet can read it.
+enum Opening {
+    Mine(OpenedAnswer),
+    AnotherMembers,
+    /// Sealed to this member, and signed by no station this wallet names.
+    AnotherStations,
 }
 
 /// Which presentation a receipt answers.

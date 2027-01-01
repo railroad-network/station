@@ -2474,8 +2474,9 @@ cursors); the wallet's trust anchor (the pinned station address).
   `recover_keeps_the_old_home_when_the_passphrase_is_refused`). The secret is
   zeroized on drop (`WalletContents`). *Residual:* no `mlock` — the decrypted key can reach swap or
   a core dump; full-disk encryption is the member's responsibility, as stated in
-  the operator runbook. QR sheets and DTN bundles are not
-  encrypted (§Information-disclosure).
+  the operator runbook. What the wallet exports is sealed to the
+  station (ADR-0047); its vouchers and payment notes are not encrypted
+  (§Information-disclosure).
 - *Elevation / wrong home.* A pre-unlock guard refuses a home that looks like a
   station data directory (`station.db`/`config.toml`/`wallet.rrnwallet`/
   `station.sock`) or whose `wallet_meta.role ≠ member`, before any passphrase is
@@ -4875,8 +4876,8 @@ availability of the single-threaded core.
   write paths bound the free fields: a vouch's statement and community, a
   contract's metrics, an administrative rule's scope, a replacement charter's
   principles and rights, an emergency declaration's reason and scope. A transport
-  binding's destination must be 32 lowercase hex characters. The station logs the
-  address of the paired member who carried each bundle.
+  binding's destination must be 32 lowercase hex characters. A paired member's
+  channel takes that member's own entries only, so what comes over it is theirs.
 - *Residual:* these are admission rules; replay never applies them, so a record
   already on a log stays at full size. They bound each record, **not how many a
   member writes**. An entry refused for size is not recorded, so it is also not
@@ -5010,7 +5011,7 @@ the `rrn paper` command family turns station-held payloads into printable QR
 sheets (`export-receipts`, `cert`, `credential`, `render`) and turns scanned QR
 *text* back into ingested bundles (`ingest`), with an offline inspection path
 (`show`). The record codecs and DTN ingest are unchanged — this is a new
-*encoding/rendering and input* surface over `bundle_submit`/`receipts_fetch` plus
+*encoding/rendering and input* surface over `delivery_submit`/`receipts_fetch` plus
 one read-only `cert_export` RPC. It is the software realization of the
 already-recorded decision (see the mobile–station transport note above) that the
 CLI consumes QR **text**, not camera images: a headless station cannot scan, so a
@@ -5039,8 +5040,8 @@ core against malformed scanned input; the invariant that the CLI remains a
   would debit its receiver or that spends a certificate says so.
   *Residual:* `show` checks a station-signed artifact against the station key
   only when given `--station`; without it the output says the signer was not
-  checked and reports `verified: false`. Bundle entries are checked against their
-  own authors; membership is the station's decision.
+  checked and reports `verified: false`. `show` cannot look inside a delivery;
+  the station checks its entries.
 - *Spoofing / DoS — malformed or oversized scanned text.* Scanned lines are
   untrusted input. Reassembly and decode run entirely through `rrn-protocol`'s
   bounded codecs — the `MAX_CHUNKS`/`CHUNK_PAYLOAD_BYTES`/`MAX_QR_TEXT_CHARS`
@@ -5071,12 +5072,14 @@ core against malformed scanned input; the invariant that the CLI remains a
   helpers, `paper` imports nothing from the wallet (a build-time test,
   `paper_module_stays_keyless`, pins this). Offline *signing* on a phone stays in
   `rrn-mobile-ffi` (ADR-0006).
-- *Disclosure — a lost or photographed sheet.* A sheet is not
-  encrypted. A bundle, a spend voucher or a payment note shows who paid whom,
-  how much, and the memo; a receipt shows only the sheet it answers and its size
-  (ADR-0047); a certificate card shows the member's address and cap; a credential card shows
-  an address, and a name if one was given. A lost sheet costs no funds. The runbook advises a sealed envelope
-  and a courier the member is content to show it to.
+- *Disclosure — a lost or photographed sheet.* A delivery sheet is sealed to
+  the station and a receipt sheet to its member (ADR-0047): each shows its size,
+  and a receipt sheet which delivery it answers. A spend voucher or a payment
+  note is not sealed and shows who paid whom, how much, and the memo; a
+  certificate card shows the member's address and cap; a credential card shows
+  an address, and a name if one was given. A lost sheet costs no funds. The
+  runbook advises a sealed envelope and a courier the member is content to show
+  what is not sealed to.
 
 **Rendering surface.** The PNG (stored/uncompressed DEFLATE) and PDF writers are
 hand-rolled over the raw QR module matrix, so **no imaging or compression
@@ -5255,9 +5258,8 @@ now runs a second, unaudited runtime and process.
   pointer to the bring-up runbook and its regional compliance table). App-layer
   integrity is unchanged by the carrier being a radio: bundles are signed
   per-entry at the app layer (ADR-0002/0020). RF interception yields metadata:
-  Reticulum encrypts bundles and receipts between the two stations' adapters, and
-  that link encryption is a bundle's only confidentiality on the air; a receipt is
-  also sealed to its member.
+  deliveries and receipts are sealed to their readers (ADR-0047), and Reticulum
+  encrypts them between the two stations' adapters besides.
 - *Mitigation — airtime:* by default nothing limits how long the radio is on
   air (ADR-0013 Clarification). The station paces the frames it hands to
   Reticulum, by default at half of what the channel carries with the replies
@@ -5557,7 +5559,7 @@ communication-metadata privacy.
   not authentication** — it processes inbound only from numbers a `rrn.net.sms_binding`
   record names, but the **security boundary is the per-record signature** re-verified
   at the ingest front door. A spoofed sender can at most deliver records that already
-  carry valid member signatures (i.e. re-carry a real bundle the attacker got hold
+  carry valid member signatures (i.e. re-send a real delivery the attacker got hold
   of, which is idempotent and harmless) or junk that is refused. A binding itself is
   **self-signed by the bound identity** (`binding::validate_sms_binding` requires
   signer == the bound address): an attacker cannot bind a victim's `rrn1…` to a number
