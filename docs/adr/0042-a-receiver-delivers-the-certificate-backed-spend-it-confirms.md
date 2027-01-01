@@ -175,3 +175,10 @@ proposal spends a certificate, and, as decision 2 says, carries nothing for it.
 [ADR-0047](0047-a-delivery-and-its-answer-open-only-to-their-reader.md) seals a
 delivery to the station, so the consequence that a receiver's couriers can read
 the payment ends once the carriers seal. They do not yet.
+
+## Amended by ADR-0052 (Accepted, 2027-01-01)
+
+[ADR-0052](0052-an-outbox-position-is-not-a-promise.md) ends fork
+detection for a member's chain: a carried record is judged whatever positions
+either chain used, and the residual about an entry refused `outbox-fork`
+applies only to a station from before it.

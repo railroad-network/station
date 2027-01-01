@@ -270,3 +270,8 @@ and may re-seat a lapsed one, but sees no juror's seat but their own. The
 evidence goes only to the accused, the members who were to be paid and the
 current round's jurors. The cost is that a member with no part can no longer
 check the proof, and asks for a new jury without having seen it.
+
+## Amended by ADR-0052 (Accepted, 2027-01-01)
+
+[ADR-0052](0052-an-outbox-position-is-not-a-promise.md) retires the outbox fork as an offence of a
+member. No station opens such a case again; certificate cases are unchanged.

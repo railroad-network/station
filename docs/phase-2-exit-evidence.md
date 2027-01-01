@@ -47,8 +47,8 @@ offline channel the platform supports:
   drops, duplicates, and reorders frames, exactly as a real radio would.
 
 Interleaved with the honest traffic are the cases the system must catch: a member
-who tries to spend the same reserved credit twice, a member who signs two
-conflicting versions of the same record, a spend that would breach the debt limit,
+who tries to spend the same reserved credit twice, a member whose two wallet
+copies use one outbox position, a spend that would breach the debt limit,
 and outright hostile inputs — a forged record, a tampered record, and a replayed
 old batch.
 
@@ -86,10 +86,11 @@ spend clears even when their live balance could not cover it. The harness confir
 such spends are accepted on their reservation, and that no reservation is ever
 overspent.
 
-**Double-spends and conflicting records are caught — and only those.** Exactly the
-one planted double-spend and the one planted conflicting-record case are flagged;
-the honest look-alikes (a legitimate spend that happens to use a reservation to the
-last unit, and the same batch delivered twice) are not.
+**Double-spends are caught — and only those.** Exactly the one planted
+double-spend is flagged; the honest look-alikes (a legitimate spend that happens to
+use a reservation to the last unit, the same batch delivered twice, and two records
+at one outbox position) are not. Until 2027-01-01 the simulation flagged the last
+of these too; ADR-0052 ended that offence, and both records are now admitted.
 
 **Settlement windows respected.** No transaction settles before its settlement
 window has fully elapsed, measured from when the station admitted the confirmation —

@@ -167,8 +167,9 @@ Key protocol-level decisions (see the ADR for the full rule):
   timestamps are testimony. Governance and dispute electorates are position-bounded.
 - **Offline spending** (ADR-0021, ADR-0025): headroom certificates reserve debt-floor
   headroom ahead of a partition; a certificate-backed spend skips the fresh floor check;
-  an overspend or a conflicting outbox entry is recorded as provable equivocation, zeroes
-  both reputation dimensions, and opens a distinct jury case kind.
+  an overspend is recorded as provable equivocation, zeroes both reputation dimensions,
+  and opens a distinct jury case kind. Two records at one outbox position are no offence
+  for a member: each is judged on its own (ADR-0052).
 - **Emergency governance** (ADR-0023, ADR-0027): activates at the first crossing of
   ceil(2N/3) electorate co-signatures, compresses only the emergency-proposal window (24h
   floor), freezes both charter doors, pins the electorate, enforces measure expiry; a
@@ -353,10 +354,10 @@ is dated in `fuzz/rust-toolchain.toml`.
   answer (admitted / known / refused) (ADR-0020, `docs/spec/dtn-bundles.md`).
 - **Headroom certificate** — a station-signed reservation of debt-floor headroom requested
   while connected, spent against offline; capped, time-limited, returnable (ADR-0021).
-- **Equivocation** — two conflicting commitments signed by one member (two spends on one
-  certificate, or any two records at one outbox position); provable from the log, zeroes
-  reputation, opens a jury case (ADR-0025), whose evidence only those with a part in it
-  can read (ADR-0044).
+- **Equivocation** — two conflicting commitments signed by one member (spends on one
+  certificate past its cap or its return); provable from the log, zeroes reputation, opens
+  a jury case (ADR-0025), whose evidence only those with a part in it can read (ADR-0044).
+  An outbox position used twice is not one (ADR-0052).
 - **Writer / replica** — the one station that owns and appends to a community's log, vs. a
   read-only copy that pulls the chain and admits nothing (ADR-0020 §7).
 - **Courier** — anyone who physically carries deliveries/receipts/sheets; needs no trust

@@ -715,3 +715,11 @@ What the change does with what the wallet holds:
 `sync` does not yet recognise a succession (ADR-0035 §6). A member is told to run
 this command by a person.
 
+## Amended by ADR-0052 (Accepted, 2027-01-01)
+
+[ADR-0052](0052-an-outbox-position-is-not-a-promise.md) ends the penalty behind points 2 and 7: using
+a member key on two devices, or signing again at a position the station has
+seen, is not equivocation. One device at a time stays the rule for the reasons
+that decision gives there, and the wallet still re-anchors. It warns the member
+when it finds another copy has signed, and may then abandon a queued ordinary
+payment.
