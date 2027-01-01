@@ -612,6 +612,16 @@ pub fn listing_records(
         .unwrap_or_default())
 }
 
+pub(crate) fn current_listings(
+    log: &AppendLog,
+    station: &PublicKey,
+) -> Result<BTreeMap<ListingId, Listing>> {
+    Ok(scan(log, Scope::All, station)?
+        .into_iter()
+        .filter_map(|(id, records)| Some((id, records.current()?)))
+        .collect())
+}
+
 /// Whether this signer may close the listing for this reason: the provider may
 /// withdraw their own offer, and the station may attest to expiry or cleanup.
 fn closer_is_entitled(

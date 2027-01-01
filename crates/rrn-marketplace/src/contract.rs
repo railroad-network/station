@@ -58,7 +58,9 @@ use rrn_storage::log::{AppendLog, LogEntry};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::inquiry::{inquiry_records, InquiryId, InquiryOutcome};
+use crate::inquiry::{
+    all_inquiry_records, inquiry_records, InquiryId, InquiryOutcome, InquiryRecords,
+};
 use crate::listing::{
     Frequency, Listing, ListingId, RecurringTerms, MAX_CONTRACT_CHARGE_CENTI, MAX_DURATION_PERIODS,
     MAX_NOTICE_PERIOD_DAYS, MIN_CUSTOM_PERIOD_SECS,
@@ -753,22 +755,20 @@ fn terminator_entitled(
     }
 }
 
-/// Checks a signed contract against the log, returning the listing it subscribes
-/// to when it holds up: the signer is the buyer, the cited inquiry is `Agreed`
-/// for exactly this buyer + provider + listing, the listing is recurring, and the
+/// Checks a signed contract against the inquiry it cites (`None` when the log
+/// holds no qualifying open for it), returning the listing it subscribes to when
+/// it holds up: the signer is the buyer, the cited inquiry is `Agreed` for
+/// exactly this buyer + provider + listing, the listing is recurring, and the
 /// terms match the listing's cadence and the agreement's price.
 ///
 /// The one function the write path and replay both run, so they reach the same
-/// verdict by construction. `admits` is the listing-requirements gate the inquiry
-/// resolution needs — see [`crate::inquiry::scan`] on why that fact is an input.
-/// The duplicate-per-inquiry check is *not* here: [`scan`] handles it by
-/// first-write-wins, and [`append_service_contract`] by an explicit log scan.
+/// verdict by construction. The duplicate-per-inquiry check is *not* here:
+/// [`scan`] handles it by first-write-wins, and [`append_service_contract`] by an
+/// explicit log scan.
 fn check_contract(
-    log: &AppendLog,
     contract: &ServiceContract,
     signer: &Address,
-    station: &PublicKey,
-    admits: &dyn Fn(&Listing, &Address) -> bool,
+    inquiry: Option<&InquiryRecords>,
 ) -> std::result::Result<Listing, ContractError> {
     if *signer != contract.buyer {
         return Err(ContractError::SignerNotBuyer {
@@ -778,13 +778,11 @@ fn check_contract(
     }
     contract.validate()?;
 
-    let inquiry = inquiry_records(log, &contract.inquiry_id, station, admits)
-        .map_err(|_| ContractError::UnknownInquiry(contract.inquiry_id))?
-        .ok_or(ContractError::UnknownInquiry(contract.inquiry_id))?;
+    let inquiry = inquiry.ok_or(ContractError::UnknownInquiry(contract.inquiry_id))?;
 
     // The provider's grant of the inquiry is their acceptance; without it there
     // is no agreement for the buyer to commit to.
-    let Some(closed) = inquiry.closed else {
+    let Some(closed) = &inquiry.closed else {
         return Err(ContractError::InquiryNotAgreed {
             inquiry_id: contract.inquiry_id,
         });
@@ -819,7 +817,7 @@ fn check_contract(
         });
     }
 
-    Ok(inquiry.listing)
+    Ok(inquiry.listing.clone())
 }
 
 /// Whether a *valid* contract for this inquiry already exists on the log, for the
@@ -855,6 +853,7 @@ fn scan(
     admits: &dyn Fn(&Listing, &Address) -> bool,
 ) -> Result<BTreeMap<ContractId, ContractRecords>> {
     let mut found: BTreeMap<ContractId, ContractRecords> = BTreeMap::new();
+    let mut inquiries: Option<BTreeMap<InquiryId, InquiryRecords>> = None;
 
     for entry in log.iter_kinds(1, &[CONTRACT_KIND, TERMINATION_KIND]) {
         let entry = entry?;
@@ -864,7 +863,12 @@ fn scan(
             if !scope.wants(&contract.contract_id) {
                 continue;
             }
-            if let Ok(listing) = check_contract(log, &contract, &signer, station, admits) {
+            let inquiries = match &mut inquiries {
+                Some(read) => read,
+                unread => unread.insert(all_inquiry_records(log, station, admits)?),
+            };
+            let cited = inquiries.get(&contract.inquiry_id);
+            if let Ok(listing) = check_contract(&contract, &signer, cited) {
                 // First valid signing wins; a duplicate id is the same contract
                 // stated twice, and `append_service_contract` refuses one.
                 found
@@ -965,7 +969,10 @@ pub fn append_service_contract(
 ) -> Result<LogEntry> {
     let contract = &signed.payload;
     let signer = Address::from_public_key(signed.signer);
-    check_contract(log, contract, &signer, station, admits)?;
+    let cited = inquiry_records(log, &contract.inquiry_id, station, admits)
+        .ok()
+        .flatten();
+    check_contract(contract, &signer, cited.as_ref())?;
     check_admission_metrics_size(&contract.terms.performance_metrics)?;
     if inquiry_already_contracted(log, &contract.inquiry_id, station, admits)? {
         return Err(ContractError::AlreadyContracted {
@@ -1188,10 +1195,13 @@ mod tests {
     const NOW: i64 = 1_800_000_000;
     use super::*;
     use crate::inquiry::{
-        append_inquiry_closed, append_inquiry_opened, Admits, InquiryClosed, InquiryOpened,
-        SignedInquiryClosed, SignedInquiryOpened,
+        all_inquiry_records, append_inquiry_closed, append_inquiry_opened, Admits, InquiryClosed,
+        InquiryOpened, SignedInquiryClosed, SignedInquiryOpened,
     };
-    use crate::lifecycle::append_listing_created;
+    use crate::lifecycle::{
+        append_listing_closed, append_listing_created, append_listing_updated, listing_records,
+        CloseReason, ListingClosed, ListingPatch, ListingUpdated,
+    };
     use crate::listing::{
         Availability, AvailabilityStatus, Pricing, PricingModel, Requirements, Surface,
     };
@@ -1440,6 +1450,82 @@ mod tests {
         );
         assert_eq!(records.total_periods(), PERIODS);
         assert!(records.terminated.is_none());
+    }
+
+    #[test]
+    fn inquiries_either_side_of_an_edit_and_a_close_are_judged_by_the_listing_as_it_reads_now() {
+        let db = open_log_db();
+        let mut log = AppendLog::new(&db);
+        let provider = Keypair::generate();
+        let (early, late) = (Keypair::generate(), Keypair::generate());
+        let station = Keypair::generate();
+        let station_pk = station.public_key();
+        let listing = publish(&mut log, &provider);
+
+        let agreed_at_old_price = agree_inquiry(&mut log, &early, &provider, &station, &listing);
+        let signed = contract_of(
+            &early,
+            &provider,
+            agreed_at_old_price,
+            &listing,
+            terms(PRICE),
+        );
+        let early_contract = signed.payload.contract_id;
+        append_service_contract(&mut log, signed, &station_pk, &admit_all(), NOW).unwrap();
+
+        let update = ListingUpdated {
+            listing_id: listing.id,
+            patch: ListingPatch {
+                pricing: Some(Pricing {
+                    amount_centi: PRICE + 100,
+                    ..listing.pricing
+                }),
+                ..ListingPatch::empty()
+            },
+            signed_by: Address::from_public_key(provider.public_key()),
+        };
+        let update = SignedPayload::sign(update, &provider);
+        append_listing_updated(&mut log, update, &station_pk, NOW).unwrap();
+        let close = ListingClosed {
+            listing_id: listing.id,
+            reason: CloseReason::ProviderClosed,
+            closed_at: NOW,
+        };
+        let close = SignedPayload::sign(close, &provider);
+        append_listing_closed(&mut log, close, &station_pk, NOW).unwrap();
+
+        let edited = listing_records(&log, &listing.id, &station_pk)
+            .unwrap()
+            .current()
+            .unwrap();
+        let agreed_at_new_price = agree_inquiry(&mut log, &late, &provider, &station, &edited);
+        let signed = contract_of(
+            &late,
+            &provider,
+            agreed_at_new_price,
+            &edited,
+            terms(PRICE + 100),
+        );
+        let late_contract = signed.payload.contract_id;
+        append_service_contract(&mut log, signed, &station_pk, &admit_all(), NOW).unwrap();
+
+        let inquiries = all_inquiry_records(&log, &station_pk, &admit_all()).unwrap();
+        assert_eq!(inquiries[&agreed_at_old_price].listing, edited);
+        assert_eq!(inquiries[&agreed_at_new_price].listing, edited);
+        assert!(inquiries[&agreed_at_old_price].closed.is_none());
+        assert!(inquiries[&agreed_at_new_price].closed.is_some());
+        let contracts = all_contract_records(&log, &station_pk, &admit_all()).unwrap();
+        assert_eq!(contracts.keys().collect::<Vec<_>>(), [&late_contract]);
+        assert_eq!(contracts[&late_contract].listing, edited);
+
+        for id in [agreed_at_old_price, agreed_at_new_price] {
+            let one = inquiry_records(&log, &id, &station_pk, &admit_all()).unwrap();
+            assert_eq!(format!("{:?}", one), format!("{:?}", inquiries.get(&id)));
+        }
+        for id in [early_contract, late_contract] {
+            let one = contract_records(&log, &id, &station_pk, &admit_all()).unwrap();
+            assert_eq!(format!("{:?}", one), format!("{:?}", contracts.get(&id)));
+        }
     }
 
     #[test]
