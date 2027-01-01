@@ -127,6 +127,86 @@ fn a_body_that_is_not_canonical_is_refused_though_signed() {
     assert!(receipt::decode_signed(&envelope(&station, &body, None)).is_err());
 }
 
+/// `body` with the one occurrence of `integer` replaced by `other`.
+fn respelled(body: &[u8], integer: &[u8], other: &[u8]) -> Vec<u8> {
+    let at: Vec<usize> = (0..body.len())
+        .filter(|&i| body[i..].starts_with(integer))
+        .collect();
+    assert_eq!(at.len(), 1, "{at:?}");
+    let mut respelled = body.to_vec();
+    respelled.splice(at[0]..at[0] + integer.len(), other.iter().copied());
+    respelled
+}
+
+/// 3 000 000 000 as dCBOR writes it, and as a float.
+const THREE_BILLION: [u8; 5] = [0x1a, 0xb2, 0xd0, 0x5e, 0x00];
+const THREE_BILLION_FLOAT: [u8; 5] = [0xfa, 0x4f, 0x32, 0xd0, 0x5e];
+
+#[test]
+fn a_whole_number_written_as_a_float_is_refused_wherever_it_is() {
+    let station = station();
+    let seq = to_canonical_bytes(sample(&[Disposition::Admitted { seq: 3_000_000_000 }], 1));
+    let time = to_canonical_bytes(sample(&[], 3_000_000_000));
+    let CBORCase::Map(mut map) = CBOR::try_from_data(to_canonical_bytes(sample(&[], 1)))
+        .unwrap()
+        .into_case()
+    else {
+        panic!("a receipt body is a map");
+    };
+    map.insert("later_key", 3_000_000_000u64);
+    let unknown = CBOR::from(map).to_cbor_data();
+
+    for body in [seq, time, unknown] {
+        let float = respelled(&body, &THREE_BILLION, &THREE_BILLION_FLOAT);
+        assert!(receipt::decode_signed(&envelope(&station, &body, None)).is_ok());
+        assert!(receipt::decode_signed(&envelope(&station, &float, None)).is_err());
+    }
+}
+
+#[test]
+fn a_negative_sequence_is_refused() {
+    let station = station();
+    let mut outcome = Map::new();
+    outcome.insert("record_hash", CBOR::to_byte_string([7u8; 32]));
+    outcome.insert("outcome", "admitted");
+    outcome.insert("seq", -1i64);
+    let CBORCase::Map(mut map) = CBOR::try_from_data(to_canonical_bytes(sample(&[], 1)))
+        .unwrap()
+        .into_case()
+    else {
+        panic!("a receipt body is a map");
+    };
+    map.insert("outcomes", vec![CBOR::from(outcome)]);
+    let body = CBOR::from(map).to_cbor_data();
+
+    assert!(receipt::decode_signed(&envelope(&station, &body, None)).is_err());
+}
+
+#[test]
+fn a_part_of_a_receipt_keeps_what_this_version_does_not_know() {
+    let station = station();
+    let mut later = with_slug("some-later-reason");
+    let CBORCase::Map(mut map) = CBOR::try_from_data(&later).unwrap().into_case() else {
+        panic!("a receipt body is a map");
+    };
+    map.insert("later_key", "later");
+    later = CBOR::from(map).to_cbor_data();
+    let whole = receipt::decode_signed(&envelope(&station, &later, None)).unwrap();
+
+    let part = whole.keeping(&[true], &station).unwrap();
+
+    // One outcome of one: the same body, so the same bytes and receipt id.
+    assert_eq!(
+        receipt::encode_signed(&part),
+        receipt::encode_signed(&whole)
+    );
+    let none = whole.keeping(&[false], &station).unwrap();
+    assert!(none.verify().is_ok());
+    assert!(none.payload().outcomes.is_empty());
+    let bytes = receipt::encode_signed(&none);
+    assert!(bytes.windows(9).any(|w| w == b"later_key"));
+}
+
 #[test]
 fn a_changed_bit_anywhere_is_refused() {
     let station = station();

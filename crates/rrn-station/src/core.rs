@@ -4986,17 +4986,19 @@ impl Core {
         if authors.iter().all(|a| a == author || *a == UNATTESTED) {
             return Ok(stored.envelope.clone());
         }
-        let mut receipt = receipt::decode_signed(&stored.envelope)
-            .map_err(|e| BundleIngestError::Internal(e.to_string()))?
-            .into_payload();
-        receipt.outcomes = receipt
-            .outcomes
-            .into_iter()
-            .zip(authors)
-            .filter_map(|(outcome, a)| (a == author).then_some(outcome))
-            .collect();
-        let signed = SignedReceipt::sign(receipt, &self.station_keypair());
-        Ok(receipt::encode_signed(&signed))
+        let internal = |e: rrn_protocol::Error| BundleIngestError::Internal(e.to_string());
+        let whole = receipt::decode_signed(&stored.envelope).map_err(internal)?;
+        // What is signed again must be what this station signed before.
+        if *whole.signer() != self.station_pubkey() || whole.verify().is_err() {
+            return Err(BundleIngestError::Internal(
+                "the stored receipt is not signed by this station".into(),
+            ));
+        }
+        let theirs: Vec<bool> = authors.iter().map(|a| a == author).collect();
+        let part = whole
+            .keeping(&theirs, &self.station_keypair())
+            .map_err(internal)?;
+        Ok(receipt::encode_signed(&part))
     }
 
     /// `author`'s receipt of `stored`, sealed to them, naming the delivery it

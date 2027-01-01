@@ -351,10 +351,10 @@ impl TryFrom<CBOR> for Outcome {
         let disposition = match map.extract::<&str, String>("outcome")?.as_str() {
             "admitted" | "known" if has_reason => return Err(dcbor::Error::WrongType),
             "admitted" => Disposition::Admitted {
-                seq: map.extract::<&str, u64>("seq")?,
+                seq: sequence(map.extract::<&str, CBOR>("seq")?)?,
             },
             "known" => Disposition::Known {
-                seq: map.extract::<&str, u64>("seq")?,
+                seq: sequence(map.extract::<&str, CBOR>("seq")?)?,
             },
             "refused" if has_seq => return Err(dcbor::Error::WrongType),
             "refused" => {
@@ -368,6 +368,14 @@ impl TryFrom<CBOR> for Outcome {
             record_hash,
             disposition,
         })
+    }
+}
+
+/// A log sequence: an unsigned integer and nothing dCBOR would convert to one.
+fn sequence(value: CBOR) -> std::result::Result<u64, dcbor::Error> {
+    match value.into_case() {
+        CBORCase::Unsigned(n) => Ok(n),
+        _ => Err(dcbor::Error::WrongType),
     }
 }
 
@@ -455,6 +463,39 @@ impl SignedReceipt {
         self.signer.verify(&self.body, &self.signature)
     }
 
+    /// This receipt with only the outcomes `keep` marks, in order, signed by
+    /// `keypair`. Every other part of the body stays as it was, whether or not
+    /// this version knows it.
+    pub fn keeping(&self, keep: &[bool], keypair: &Keypair) -> Result<Self> {
+        let cbor = |e: dcbor::Error| Error::Cbor(e.to_string());
+        let CBORCase::Map(mut map) = checked_from_data(&self.body)
+            .map_err(|e| Error::Cbor(e.to_string()))?
+            .into_case()
+        else {
+            return Err(Error::Cbor("receipt body is not a map".into()));
+        };
+        let CBORCase::Array(outcomes) = map
+            .extract::<&str, CBOR>("outcomes")
+            .map_err(cbor)?
+            .into_case()
+        else {
+            return Err(Error::Cbor("receipt outcomes are not an array".into()));
+        };
+        let kept: Vec<CBOR> = outcomes
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(outcome, &keep)| keep.then_some(outcome))
+            .collect();
+        map.insert("outcomes", kept);
+        let body = CBOR::from(map).to_cbor_data();
+        Ok(Self {
+            signature: keypair.sign(&body),
+            signer: keypair.public_key(),
+            payload: from_canonical_bytes(&body)?,
+            body,
+        })
+    }
+
     /// What the body says.
     pub fn payload(&self) -> &DeliveryReceipt {
         &self.payload
@@ -536,7 +577,13 @@ pub fn decode_signed(bytes: &[u8]) -> Result<SignedReceipt> {
         .map_err(|e| Error::Cbor(e.to_string()))?
         .try_into_byte_string()
         .map_err(|e| Error::Cbor(e.to_string()))?;
-    let payload: DeliveryReceipt = from_canonical_bytes(body.as_slice())?;
+    // dCBOR takes some whole-number floats for the integers they equal, so a
+    // body is canonical only if it is what its own reading writes back.
+    let tree = checked_from_data(body.as_slice()).map_err(|e| Error::Cbor(e.to_string()))?;
+    if tree.to_cbor_data() != body.as_slice() {
+        return Err(Error::Cbor("receipt body is not canonical".into()));
+    }
+    let payload = DeliveryReceipt::try_from(tree).map_err(|e| Error::Cbor(e.to_string()))?;
     Ok(SignedReceipt {
         payload,
         signer: PublicKey::from_bytes(signer_bytes)
