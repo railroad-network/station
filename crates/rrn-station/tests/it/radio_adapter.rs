@@ -191,7 +191,6 @@ async fn the_generated_radio_carries_the_airtime_limit_of_the_configured_region(
     }
 }
 
-/// The radio reads a limit below 0.01 % or above 100 % as no limit at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_radio_is_refused_a_duty_cycle_it_would_not_enforce() {
     for duty in ["0.005", "101.0", "nan"] {

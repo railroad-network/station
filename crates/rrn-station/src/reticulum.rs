@@ -666,8 +666,6 @@ class LXMRouter:
         threading.Thread(target=deliver, daemon=True).start()
 "#;
 
-    /// Stands in for `RNS` and `LXMF` and records each announcement and each
-    /// pause between them, so the announce schedule can be read without waiting.
     const ANNOUNCE_RNS: &str = r#"
 import sys, threading, time
 real_sleep = time.sleep

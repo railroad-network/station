@@ -1,18 +1,12 @@
-//! What the station records of a carrier child's log output.
-//!
 //! A stranger in radio range can make Reticulum and LXMF log, so each line is
-//! cut, escaped and rate limited before it reaches the station's own log. The
-//! caller reads the child's stream to its end and feeds it here, so the child
-//! never blocks writing.
+//! cut, escaped and rate limited before it reaches the station's own log.
 
 use std::time::{Duration, Instant};
 
 const LINE_MAX_BYTES: usize = 512;
-/// The most lines recorded from one stream per [`WINDOW`].
 const LINES_PER_WINDOW: u32 = 20;
 const WINDOW: Duration = Duration::from_secs(10);
 
-/// Which child stream the lines came from.
 #[derive(Clone, Copy)]
 pub(crate) enum LogSource {
     Adapter,
@@ -48,7 +42,6 @@ impl LogDrain {
         }
     }
 
-    /// Records an unterminated last line and what the rate limit left out.
     pub(crate) fn finish(mut self, now: Instant) {
         if !self.line.is_empty() {
             self.record_line(now);
@@ -129,8 +122,6 @@ pub(crate) mod tests {
         String::from_utf8(bytes).unwrap()
     }
 
-    /// Output a stranger could provoke: control bytes, one enormous line, and
-    /// more lines than the rate limit lets through.
     pub(crate) fn hostile_output() -> Vec<u8> {
         let mut stream = b"\x1b[2Jforged\rline\n".to_vec();
         stream.extend(vec![b'a'; 100_000]);

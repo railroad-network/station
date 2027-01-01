@@ -52,11 +52,9 @@ DROPPED_PREFIX = "!dropped:"
 DEST_HASH_BYTES = RNS.Reticulum.TRUNCATED_HASHLENGTH // 8
 
 # Every announcement spends radio airtime, its own and each neighbour's repeat of
-# it (docs/lora-radio-bringup.md has the figures). The spread keeps neighbours
-# from falling into step. Between announcements, the path request below is how
-# either side hears a peer it has forgotten or never heard.
+# it (docs/lora-radio-bringup.md has the figures).
 ANNOUNCE_INTERVAL_SECS = 10 * 60
-ANNOUNCE_SPREAD_SECS = 60
+ANNOUNCE_JITTER_SECS = 60
 # rnsd 1.5.2 can drop the first announcement it sees from a destination: it may
 # try to send it before it has recorded the path. So the start one is said twice.
 ANNOUNCE_REPEAT_SECS = 20
@@ -188,7 +186,7 @@ def main():
             except Exception:
                 pass
             pause = ANNOUNCE_INTERVAL_SECS + random.uniform(
-                -ANNOUNCE_SPREAD_SECS, ANNOUNCE_SPREAD_SECS
+                -ANNOUNCE_JITTER_SECS, ANNOUNCE_JITTER_SECS
             )
 
     threading.Thread(target=announce_loop, daemon=True).start()

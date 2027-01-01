@@ -59,7 +59,7 @@ pub const DEFAULT_PINNED_RNSD_VERSION: &str = "1.5";
 
 /// The limit the radio itself puts on its airtime over about 15 seconds, the
 /// value in Reticulum's example config. A short limit near the long one would
-/// hold back a link handshake for the whole window, and the link would time out.
+/// hold back a link handshake for the whole window, and the link can time out.
 const SHORT_AIRTIME_LIMIT_PERCENT: f64 = 33.0;
 
 /// The generated Reticulum config file name within the sidecar's config dir.
@@ -401,9 +401,8 @@ fn capture_output(child: &mut Child) {
     }
 }
 
-/// Reads `reader` to its end into [`LogDrain`], tagged by `stream`. Reading to
-/// the end, whatever the bytes, keeps `rnsd` from blocking on a full pipe with
-/// the liveness-only supervisor none the wiser.
+/// Reading to the end, whatever the bytes, keeps `rnsd` from blocking on a full
+/// pipe with the liveness-only supervisor none the wiser.
 async fn drain<R: AsyncRead + Unpin>(mut reader: R, stream: &'static str) {
     let mut chunk = [0u8; 4096];
     let mut log = LogDrain::new(LogSource::Rnsd { stream }, Instant::now());

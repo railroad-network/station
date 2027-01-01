@@ -512,8 +512,6 @@ async fn originate_receipt_round_trip_over_two_real_rnsd() {
 
 const LINK_SETTLE: Duration = Duration::from_secs(8);
 
-/// Two supervised `rnsd` joined by a local TCP link, standing in for two
-/// stations that share one radio channel. `a` serves the link, `b` dials it.
 struct Link {
     dir_a: PathBuf,
     dir_b: PathBuf,
@@ -556,9 +554,8 @@ async fn link(work: &Path, tag: &str, shared_port: u16) -> Link {
     }
 }
 
-/// Starts the two production adapters a few seconds apart, as two stations come
-/// up. Started together, one side's path request can reach the other's `rnsd`
-/// before it has its own adapter's announcement, and go unanswered.
+/// Started together, one side's path request can reach the other's `rnsd` before
+/// it has its own adapter's announcement, and go unanswered.
 async fn station_then_peer(link: &Link, peer_script: PathBuf) -> [ReticulumTransport; 2] {
     let station = start_adapter(&link.dir_a, adapter_script());
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -583,9 +580,6 @@ fn start_adapter(config_dir: &Path, script: PathBuf) -> ReticulumTransport {
     .expect("spawn the adapter")
 }
 
-/// The production adapter, changed only to stop announcing once it has started.
-/// A peer running it cannot be heard through an announcement that happened to be
-/// due.
 fn adapter_announcing_at_start_only(dir: &Path) -> PathBuf {
     let source = std::fs::read_to_string(adapter_script()).unwrap();
     let interval = "ANNOUNCE_INTERVAL_SECS = 10 * 60";
@@ -599,9 +593,7 @@ fn adapter_announcing_at_start_only(dir: &Path) -> PathBuf {
     path
 }
 
-/// The destination of the adapter whose config dir is `config_dir`, creating its
-/// identity if it has none yet.
-async fn adapter_destination(config_dir: &Path) -> Endpoint {
+async fn new_adapter_identity(config_dir: &Path) -> Endpoint {
     let identity = config_dir.join("adapter.identity");
     let out = run_helper(&["hash", "--identity", identity.to_str().unwrap()]).await;
     assert!(
@@ -612,9 +604,10 @@ async fn adapter_destination(config_dir: &Path) -> Endpoint {
     Endpoint::new(String::from_utf8_lossy(&out.stdout).trim())
 }
 
-/// Sends a frame, and again every 30 s as the station's first retransmissions
-/// do, until the other side receives one from `from_is`.
-async fn heard(
+/// The station's first retransmission delay.
+const RESEND_EVERY: Duration = Duration::from_secs(30);
+
+async fn send_until_heard(
     from: &ReticulumTransport,
     from_is: &Endpoint,
     at: &ReticulumTransport,
@@ -624,7 +617,7 @@ async fn heard(
     let start = std::time::Instant::now();
     let mut sends = 0u32;
     while start.elapsed() < within {
-        if start.elapsed() >= Duration::from_secs(30) * sends {
+        if start.elapsed() >= RESEND_EVERY * sends {
             from.send(to, format!("frame {sends}").into_bytes())
                 .expect("send a frame");
             sends += 1;
@@ -648,26 +641,24 @@ async fn a_peer_is_heard_within_about_a_minute_of_a_station_restart() {
     let work = tempfile::tempdir().unwrap();
     let mut link = link(work.path(), "restart", 37440).await;
     let (a, b) = (
-        adapter_destination(&link.dir_a).await,
-        adapter_destination(&link.dir_b).await,
+        new_adapter_identity(&link.dir_a).await,
+        new_adapter_identity(&link.dir_b).await,
     );
     let [station, peer] =
         station_then_peer(&link, adapter_announcing_at_start_only(work.path())).await;
-    heard(&peer, &b, &station, &a, Duration::from_secs(75))
+    send_until_heard(&peer, &b, &station, &a, Duration::from_secs(75))
         .await
         .expect("first contact");
 
-    // The station loses power before Reticulum saved what it had learned. The
-    // peer keeps running and is not due to announce.
     station.shutdown();
     stop_rnsd(link.rnsd_a).await;
-    std::fs::remove_dir_all(link.dir_a.join("storage")).unwrap();
+    lose_unsaved_state(&link.dir_a);
     link.rnsd_a = boot_rnsd(link.dir_a.clone());
     await_running(&link.rnsd_a, "a again").await;
     tokio::time::sleep(LINK_SETTLE).await;
     let station = start_adapter(&link.dir_a, adapter_script());
 
-    let after = heard(&peer, &b, &station, &a, Duration::from_secs(75)).await;
+    let after = send_until_heard(&peer, &b, &station, &a, Duration::from_secs(75)).await;
     station.shutdown();
     peer.shutdown();
     stop_rnsd(link.rnsd_a).await;
@@ -688,19 +679,19 @@ async fn a_peer_that_was_silent_for_a_long_time_is_heard_when_it_sends() {
     let work = tempfile::tempdir().unwrap();
     let link = link(work.path(), "silent", 37444).await;
     let (a, b) = (
-        adapter_destination(&link.dir_a).await,
-        adapter_destination(&link.dir_b).await,
+        new_adapter_identity(&link.dir_a).await,
+        new_adapter_identity(&link.dir_b).await,
     );
     let [station, peer] =
         station_then_peer(&link, adapter_announcing_at_start_only(work.path())).await;
-    heard(&peer, &b, &station, &a, Duration::from_secs(75))
+    send_until_heard(&peer, &b, &station, &a, Duration::from_secs(75))
         .await
         .expect("first contact");
 
     tokio::time::sleep(silent).await;
     station.poll_recv().unwrap();
-    // Under the 30 s retransmission, so the one frame has to arrive.
-    let after = heard(&peer, &b, &station, &a, Duration::from_secs(25)).await;
+    let before_a_resend = RESEND_EVERY - Duration::from_secs(5);
+    let after = send_until_heard(&peer, &b, &station, &a, before_a_resend).await;
     station.shutdown();
     peer.shutdown();
     stop_rnsd(link.rnsd_a).await;
@@ -715,28 +706,27 @@ async fn a_new_sender_is_heard_while_forged_senders_flood_the_station() {
     let work = tempfile::tempdir().unwrap();
     let link = link(work.path(), "forged", 37448).await;
     let (a, b) = (
-        adapter_destination(&link.dir_a).await,
-        adapter_destination(&link.dir_b).await,
+        new_adapter_identity(&link.dir_a).await,
+        new_adapter_identity(&link.dir_b).await,
     );
     let station = start_adapter(&link.dir_a, adapter_script());
 
-    // The forger shares the sender's `rnsd`, so the station hears both on one
-    // interface, as it would on one radio channel.
+    let shared_rnsd = &link.dir_b;
     let mut forger = Command::new(python_bin())
         .arg(helper_script())
         .args(["forge", "--peer", &a.0, "--timeout", "150", "--config"])
-        .arg(&link.dir_b)
+        .arg(shared_rnsd)
         .arg("--storage")
-        .arg(link.dir_b.join("forger"))
+        .arg(shared_rnsd.join("forger"))
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .expect("spawn forger");
     let mut lines = BufReader::new(forger.stdout.take().unwrap()).lines();
-    // Enough forged messages to have used up the minute's path requests.
+    let more_than_the_path_requests_a_minute = 10;
     let mut forged = 0;
     tokio::time::timeout(Duration::from_secs(60), async {
-        while forged < 10 {
+        while forged < more_than_the_path_requests_a_minute {
             let line = lines.next_line().await.unwrap().expect("forger stopped");
             forged += u32::from(line == "LXMF-FORGED-DELIVERED");
         }
@@ -745,8 +735,8 @@ async fn a_new_sender_is_heard_while_forged_senders_flood_the_station() {
     .expect("the forged messages never reached the station");
     let flood = tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
 
-    let sender = start_adapter(&link.dir_b, adapter_script());
-    let after = heard(&sender, &b, &station, &a, Duration::from_secs(75)).await;
+    let sender = start_adapter(shared_rnsd, adapter_script());
+    let after = send_until_heard(&sender, &b, &station, &a, Duration::from_secs(75)).await;
     let _ = forger.kill().await;
     flood.abort();
     station.shutdown();
@@ -755,6 +745,11 @@ async fn a_new_sender_is_heard_while_forged_senders_flood_the_station() {
     stop_rnsd(link.rnsd_b).await;
     let after = after.expect("the new sender was not heard during the flood");
     println!("heard {after:?} after it started, during the flood");
+}
+
+/// What a power cut loses when it comes before Reticulum has saved.
+fn lose_unsaved_state(config_dir: &Path) {
+    std::fs::remove_dir_all(config_dir.join("storage")).unwrap();
 }
 
 /// Lowercase hex of a byte slice.

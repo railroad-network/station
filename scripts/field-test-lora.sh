@@ -163,8 +163,6 @@ require_radio_up() {
   rnstatus "${RNSTATUS_ARGS[@]}" 2>/dev/null | grep -qi "rnode"
 }
 
-# Print the radio's own airtime readings (15 seconds and 1 hour), which the
-# runbook's airtime measurements are taken from.
 show_airtime() {
   if [ "$DRY_RUN" = 1 ]; then
     progress "[dry-run] would print the radio airtime $1 the run"

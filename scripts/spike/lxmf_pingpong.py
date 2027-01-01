@@ -113,9 +113,13 @@ def role_send(args):
     sys.exit(0 if DELIVERED else 4)
 
 
+def unannounced_source():
+    return RNS.Destination(
+        RNS.Identity(), RNS.Destination.IN, RNS.Destination.SINGLE, "lxmf", "delivery"
+    )
+
+
 def role_forge(args):
-    # A sender the receiver cannot verify, once a second, each time from an
-    # identity that was never announced. Runs until killed or --timeout.
     RNS.Reticulum(args.config, require_shared_instance=True)
     router = LXMF.LXMRouter(storagepath=args.storage, enforce_stamps=False)
     peer = bytes.fromhex(args.peer)
@@ -134,9 +138,7 @@ def role_forge(args):
         sys.stdout.flush()
 
     while time.time() < deadline:
-        source = RNS.Destination(
-            RNS.Identity(), RNS.Destination.IN, RNS.Destination.SINGLE, "lxmf", "delivery"
-        )
+        source = unannounced_source()
         lxm = LXMF.LXMessage(dest, source, os.urandom(64), desired_method=LXMF.LXMessage.DIRECT)
         lxm.register_delivery_callback(on_delivered)
         router.handle_outbound(lxm)

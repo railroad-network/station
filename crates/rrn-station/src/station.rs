@@ -634,8 +634,8 @@ impl Station {
             }
         }
 
-        // The duty cycle becomes the radio's own airtime limit, and the radio
-        // reads one below 0.01 % or above 100 % as no limit at all.
+        // The duty cycle becomes the radio's own airtime limit. The radio reads
+        // one below 0.01 % as no limit, and Reticulum refuses one above 100 %.
         if config.lora.rnode.is_some() && !(0.01..=100.0).contains(&config.lora.duty_cycle_percent)
         {
             anyhow::bail!(
