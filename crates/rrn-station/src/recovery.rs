@@ -132,8 +132,9 @@ fn holder_shards(package: &RecoveryPackage) -> Result<Vec<HolderShard>> {
 /// address), requiring `threshold` to reconstruct, persists the package, and
 /// returns the per-holder shard payloads to distribute.
 ///
-/// Overwrites any existing package — a fresh split, which invalidates shards
-/// handed out under a previous setup (that is what re-arming means).
+/// Overwrites any existing package with a fresh split of the same key. Shards
+/// from a previous setup cannot be mixed with the new ones, and a threshold of
+/// them still rebuilds the key.
 pub fn setup(
     data_dir: &Path,
     passphrase: &str,
