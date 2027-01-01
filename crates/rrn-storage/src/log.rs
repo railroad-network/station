@@ -21,10 +21,12 @@
 //! so the single `payload` column carries the whole signed envelope without
 //! needing extra schema columns.
 
+use std::collections::HashMap;
+
 use dcbor::CBOR;
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{PublicKey, Signature};
-use rrn_crypto::serialize::to_canonical_bytes;
+use rrn_crypto::serialize::{decode_kinded, to_canonical_bytes, KindedCbor};
 use rrn_crypto::signed::SignedPayload;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
 
@@ -291,12 +293,11 @@ impl<'a> AppendLog<'a> {
         let raw = self
             .db
             .conn()
-            .query_row(
+            .prepare_cached(
                 "SELECT seq, prev_hash, content_hash, payload, created_at \
                  FROM log_entries WHERE seq = ?1",
-                [seq as i64],
-                row_to_raw,
-            )
+            )?
+            .query_row([seq as i64], row_to_raw)
             .optional()?;
         raw.map(decode_entry).transpose()
     }
@@ -320,6 +321,29 @@ impl<'a> AppendLog<'a> {
     /// loaded eagerly (Phase 0 logs are small), so the iterator borrows nothing.
     pub fn iter_from(&self, from_seq: u64) -> impl Iterator<Item = Result<LogEntry>> {
         self.collect_from(from_seq).into_iter()
+    }
+
+    /// The entries from `from_seq` on whose record `kind` is one of `kinds`, in
+    /// ascending order, and possibly others: a caller still checks what it
+    /// decodes. A handle that [keeps caches](Database::keep_caches) answers from
+    /// an index that parses each entry once. Any other handle, an open
+    /// transaction, and a log the index cannot read are answered with every
+    /// entry, as [`iter_from`](Self::iter_from) gives them.
+    pub fn iter_kinds(
+        &self,
+        from_seq: u64,
+        kinds: &[&str],
+    ) -> impl Iterator<Item = Result<LogEntry>> {
+        let indexed = if self.db.in_transaction() {
+            None
+        } else {
+            self.db
+                .with_cache(|index: &mut KindIndex| index.entries(self, from_seq, kinds))
+                .flatten()
+        };
+        indexed
+            .unwrap_or_else(|| self.collect_from(from_seq))
+            .into_iter()
     }
 
     /// The entries with `from_seq <= seq <= to_seq`, ascending, at most `limit`
@@ -485,6 +509,92 @@ impl<'a> AppendLog<'a> {
         };
         rows.map(|r| r.map_err(Error::from).and_then(decode_entry))
             .collect()
+    }
+}
+
+/// Which entries hold which record `kind`, kept by a [`Database`] for
+/// [`AppendLog::iter_kinds`]. A cache and nothing more.
+#[derive(Default)]
+struct KindIndex {
+    /// [`Database::data_version`] when the index read the log. The log's own
+    /// writers only append, so a change to an entry already indexed can only
+    /// come from another connection.
+    data_version: i64,
+    /// The last entry indexed.
+    last: Option<LogEntry>,
+    seqs: HashMap<String, Vec<u64>>,
+}
+
+impl KindIndex {
+    /// `None`, with the index emptied, when it cannot answer from one view of a
+    /// readable log.
+    fn entries(
+        &mut self,
+        log: &AppendLog,
+        from_seq: u64,
+        kinds: &[&str],
+    ) -> Option<Vec<Result<LogEntry>>> {
+        let entries = self.read(log, from_seq, kinds);
+        if entries.is_none() {
+            *self = Self::default();
+        }
+        entries
+    }
+
+    fn read(
+        &mut self,
+        log: &AppendLog,
+        from_seq: u64,
+        kinds: &[&str],
+    ) -> Option<Vec<Result<LogEntry>>> {
+        let data_version = log.db.data_version().ok()?;
+        if data_version != self.data_version || !self.advance(log)? {
+            *self = Self {
+                data_version,
+                ..Self::default()
+            };
+            self.advance(log)?;
+        }
+        let mut wanted: Vec<u64> = kinds
+            .iter()
+            .filter_map(|kind| self.seqs.get(*kind))
+            .flat_map(|seqs| &seqs[seqs.partition_point(|&seq| seq < from_seq)..])
+            .copied()
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let entries = wanted
+            .into_iter()
+            .map(|seq| log.get(seq).ok().flatten().map(Ok))
+            .collect::<Option<Vec<_>>>()?;
+        // A commit by another connection since the version was read may have
+        // changed what was indexed or fetched.
+        (log.db.data_version().ok()? == data_version).then_some(entries)
+    }
+
+    /// Indexes the entries after `self.last`. `Some(false)`, with nothing
+    /// indexed, when that entry is no longer where it was; `None` when an entry
+    /// cannot be read.
+    fn advance(&mut self, log: &AppendLog) -> Option<bool> {
+        let from = self.last.as_ref().map_or(1, |entry| entry.seq);
+        let mut entries = log.iter_from(from);
+        if let Some(last) = &self.last {
+            match entries.next().transpose().ok()? {
+                Some(entry) if entry == *last => {}
+                _ => return Some(false),
+            }
+        }
+        for entry in entries {
+            let entry = entry.ok()?;
+            if let Ok(KindedCbor {
+                kind: Some(kind), ..
+            }) = decode_kinded(&entry.payload.bytes)
+            {
+                self.seqs.entry(kind).or_default().push(entry.seq);
+            }
+            self.last = Some(entry);
+        }
+        Some(true)
     }
 }
 
@@ -678,6 +788,163 @@ mod tests {
         assert!(log.get(2).unwrap().unwrap().payload.verify().is_ok());
         assert_eq!(log.tail().unwrap().unwrap().seq, 3);
         assert_eq!(log.iter_from(2).count(), 2);
+    }
+
+    /// A signed map carrying a record `kind`.
+    #[derive(Clone)]
+    struct Kinded(&'static str, u64);
+
+    impl From<Kinded> for CBOR {
+        fn from(k: Kinded) -> Self {
+            let mut map = dcbor::Map::new();
+            map.insert("kind", k.0);
+            map.insert("n", k.1);
+            map.into()
+        }
+    }
+
+    fn append_kinded(db: &Database, kind: &'static str, n: u64) {
+        let signed = SignedPayload::sign(Kinded(kind, n), &Keypair::generate());
+        AppendLog::new(db).append(signed, NOW).unwrap();
+    }
+
+    fn seqs_of(db: &Database, from_seq: u64, kinds: &[&str]) -> Vec<u64> {
+        AppendLog::new(db)
+            .iter_kinds(from_seq, kinds)
+            .map(|entry| entry.unwrap().seq)
+            .collect()
+    }
+
+    fn overwrite_payload(db: &Database, seq: u64) {
+        db.conn()
+            .execute(
+                "UPDATE log_entries SET payload = x'00' WHERE seq = ?1",
+                [seq as i64],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn iter_kinds_gives_the_entries_of_those_kinds_as_the_log_grows() {
+        let mut db = fresh_log_db();
+        db.keep_caches();
+        for (n, kind) in ["a", "b", "a", "c"].into_iter().enumerate() {
+            append_kinded(&db, kind, n as u64);
+        }
+        assert_eq!(seqs_of(&db, 1, &["a"]), [1, 3]);
+        assert_eq!(seqs_of(&db, 1, &["c", "a", "a"]), [1, 3, 4]);
+        assert_eq!(seqs_of(&db, 2, &["a"]), [3]);
+        assert!(seqs_of(&db, 1, &["d"]).is_empty());
+
+        append_kinded(&db, "a", 4);
+        append_raw_note(&db, 5);
+        append_kinded(&db, "d", 6);
+        assert_eq!(seqs_of(&db, 1, &["a"]), [1, 3, 5]);
+        assert_eq!(seqs_of(&db, 4, &["a", "d"]), [5, 7]);
+    }
+
+    fn append_raw_note(db: &Database, n: u64) {
+        append_note(&mut AppendLog::new(db), &Keypair::generate(), n);
+    }
+
+    #[test]
+    fn iter_kinds_without_caches_gives_every_entry() {
+        let db = fresh_log_db();
+        append_kinded(&db, "a", 0);
+        append_kinded(&db, "b", 1);
+        assert_eq!(seqs_of(&db, 1, &["a"]), [1, 2]);
+    }
+
+    #[test]
+    fn iter_kinds_parses_each_entry_once() {
+        let mut db = fresh_log_db();
+        db.keep_caches();
+        for (n, kind) in ["a", "b", "a"].into_iter().enumerate() {
+            append_kinded(&db, kind, n as u64);
+        }
+        assert_eq!(seqs_of(&db, 1, &["a"]), [1, 3]);
+
+        // A row of another kind, behind the tail, is not read again.
+        overwrite_payload(&db, 2);
+        assert_eq!(seqs_of(&db, 1, &["a"]), [1, 3]);
+        assert!(AppendLog::new(&db).iter_from(1).any(|e| e.is_err()));
+    }
+
+    #[test]
+    fn iter_kinds_gives_what_a_full_read_gives_for_a_log_it_cannot_read() {
+        let mut db = fresh_log_db();
+        db.keep_caches();
+        append_kinded(&db, "a", 0);
+        append_kinded(&db, "b", 1);
+        overwrite_payload(&db, 2);
+        let read: Vec<bool> = AppendLog::new(&db)
+            .iter_kinds(1, &["a"])
+            .map(|e| e.is_ok())
+            .collect();
+        assert_eq!(read, [true, false]);
+    }
+
+    #[test]
+    fn iter_kinds_sees_an_open_batch_and_keeps_nothing_of_it() {
+        let mut db = fresh_log_db();
+        db.keep_caches();
+        append_kinded(&db, "a", 0);
+        assert_eq!(seqs_of(&db, 1, &["a"]), [1]);
+        {
+            let mut batch = AppendLog::new(&db).begin_batch().unwrap();
+            let signed = SignedPayload::sign(Kinded("a", 1), &Keypair::generate());
+            batch.append(signed, NOW).unwrap();
+            assert_eq!(seqs_of(&db, 1, &["a"]), [1, 2]);
+        }
+        append_kinded(&db, "b", 2);
+        assert_eq!(seqs_of(&db, 1, &["a"]), [1]);
+    }
+
+    #[test]
+    fn iter_kinds_keeps_nothing_of_a_batch_whose_tail_is_later_committed() {
+        let mut db = fresh_log_db();
+        db.keep_caches();
+        let writer = Keypair::generate();
+        let sign = |kind, n| SignedPayload::sign(Kinded(kind, n), &writer);
+        assert!(seqs_of(&db, 1, &["b"]).is_empty());
+        {
+            let mut batch = AppendLog::new(&db).begin_batch().unwrap();
+            for signed in [sign("a", 0), sign("x", 1), sign("x", 2)] {
+                batch.append(signed, NOW).unwrap();
+            }
+            // Inside the batch every entry is given, and none of it is kept.
+            assert_eq!(seqs_of(&db, 1, &["a"]), [1, 2, 3]);
+        }
+        // The committed log ends in the very entry the batch ended in.
+        for signed in [sign("b", 3), sign("x", 1), sign("x", 2)] {
+            AppendLog::new(&db).append(signed, NOW).unwrap();
+        }
+        assert_eq!(seqs_of(&db, 1, &["b"]), [1]);
+    }
+
+    #[test]
+    fn iter_kinds_indexes_again_after_another_connection_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.db");
+        let mut db = Database::open(&path).unwrap();
+        db.keep_caches();
+        crate::migrations::run(&db).unwrap();
+        append_kinded(&db, "a", 0);
+        append_kinded(&db, "b", 1);
+        assert_eq!(seqs_of(&db, 1, &["a"]), [1]);
+
+        // An old row takes another row's content: only a full reindex sees it.
+        Database::open(&path)
+            .unwrap()
+            .conn()
+            .execute(
+                "UPDATE log_entries SET payload = \
+                 (SELECT payload FROM log_entries WHERE seq = 1) WHERE seq = 2",
+                [],
+            )
+            .unwrap();
+        append_kinded(&db, "c", 2);
+        assert_eq!(seqs_of(&db, 1, &["a"]), [1, 2]);
     }
 
     #[test]
