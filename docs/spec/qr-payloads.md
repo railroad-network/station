@@ -146,7 +146,7 @@ The scanner routes by prefix, so every prefix is a reserved namespace. Allocated
 
 ## 5. Multi-part paper payload — prefix `rrnp:`
 
-Bundles (`rrn_protocol::bundle::Bundle`) and sealed answers
+Sealed deliveries (`rrn_protocol::delivery::SealedDelivery`) and sealed answers
 (`rrn_protocol::delivery::SealedAnswer`) exceed one QR's practical capacity, so
 on paper they are split into ordered **paper chunks**, one per QR:
 
@@ -154,7 +154,8 @@ on paper they are split into ordered **paper chunks**, one per QR:
 rrnp:<kind>/<payload_id8>/<index>/<count>/<data>
 ```
 
-- `kind` — one letter: `b` (bundle) · `r` (sealed answer, a receipt only its
+- `kind` — one letter: `b` (a bundle sealed to its station,
+  [`sealed-delivery.md`](sealed-delivery.md#3-delivery)) · `r` (sealed answer, a receipt only its
   member can open, [`sealed-delivery.md`](sealed-delivery.md#4-answer)) · `s` (spend
   voucher too large for a single §7 QR) · `n` (payment note too large for a
   single §8 QR).
@@ -182,8 +183,13 @@ With `count ≤ 64` at 720 bytes each, the multipart form carries a **maximum of
 64 × 720 = 46,080 bytes**; `encode_chunks` refuses a larger payload
 (`TooManyChunks`). A DTN bundle (`MAX_BUNDLE_BYTES` = 4 MiB) can far exceed this
 — a cert-backed proposal envelope is ≈ 336 bytes, so only ~140 entries already
-overflow — so a producer intending paper carriage MUST assemble the bundle under
-46,080 bytes; larger bundles are electronic-only.
+overflow — so a producer intending paper carriage MUST keep the sealed delivery
+within 46,080 bytes, which leaves 46,006 for the bundle; larger ones are
+electronic-only.
+
+**A delivery says nothing of whose it is.** A producer names the file it writes
+after the `payload_id8` and prints a blank `From:` line on the sheet for the
+courier to fill in. `rrn wallet export` and `rrn paper render` do.
 
 **Reassembly.** The first chunk pins the payload's `kind`, `payload_id8`, and
 `count`; a later chunk disagreeing on any of them is refused (sheets of two

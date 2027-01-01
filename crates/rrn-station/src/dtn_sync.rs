@@ -42,8 +42,8 @@ use rrn_protocol::transport::{Endpoint, FrameTransport, TransportError};
 /// chunking, so the receiver can route a completed payload without decoding it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PayloadKind {
-    /// A carriage [`Bundle`](rrn_protocol::bundle::Bundle) of signed records to
-    /// ingest. Tag byte `0x01`.
+    /// A [`SealedDelivery`](rrn_protocol::delivery::SealedDelivery) to ingest.
+    /// Tag byte `0x01`.
     Bundle,
     /// A [`SealedAnswer`](rrn_protocol::delivery::SealedAnswer) to a bundle, which
     /// the sending station cannot open or check. Tag byte `0x02`.

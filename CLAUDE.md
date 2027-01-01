@@ -182,10 +182,10 @@ Key protocol-level decisions (see the ADR for the full rule):
   member channel answers for the signer alone. A dispute is seen only by those with a
   part in it (ADR-0044); every paired member sees that an equivocation case exists, and
   only the accused, the members who were to be paid and its jurors see the evidence
-  (threat model, "Reading another member's money"). A carried receipt is sealed to its
-  author (ADR-0047). The rest of what is carried (bundles, vouchers, payment notes, on
-  paper, in files or by SMS) is **not encrypted**; over Reticulum only its link
-  encryption covers it.
+  (threat model, "Reading another member's money"). On paper, in files, by SMS and
+  over Reticulum a delivery is sealed to the station and a receipt to its author
+  (ADR-0047). Vouchers, payment notes, certificate cards and recovery pieces are
+  **not encrypted**.
 - **Enrollment** (ADR-0038): only an enrolled identity may go below zero or earn
   standing; the station appends the enrollment at pairing, `station enroll`, and for
   charter founders.
@@ -358,8 +358,11 @@ is dated in `fuzz/rust-toolchain.toml`.
   can read (ADR-0044).
 - **Writer / replica** — the one station that owns and appends to a community's log, vs. a
   read-only copy that pulls the chain and admits nothing (ADR-0020 §7).
-- **Courier** — anyone who physically carries bundles/receipts/sheets; needs no trust to
-  deliver, but can read the bundles and vouchers they carry (receipts are sealed).
+- **Courier** — anyone who physically carries deliveries/receipts/sheets; needs no trust
+  to deliver, and can read the vouchers, notes and cards they carry but no delivery or
+  receipt (both sealed).
+- **Delivery** — one member's bundle sealed to the station, the only form a carrier takes
+  (ADR-0047).
 - **VMK** — the Volume Master Key of the encrypted at-rest container, Shamir-split among
   holders, never on disk; reconstructed by the boot ceremony (ADR-0024).
 - **Debt floor** — the lowest projected balance a member may sign themselves down to

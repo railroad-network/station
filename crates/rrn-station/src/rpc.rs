@@ -164,6 +164,28 @@ pub struct BundleSubmitResult {
     pub answers_hex: Vec<String>,
 }
 
+/// `delivery_submit` params: a sealed delivery
+/// ([`rrn_protocol::delivery::SealedDelivery`]), hex-encoded.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeliverySubmitParams {
+    /// The delivery's bytes, hex-encoded.
+    pub delivery_hex: String,
+}
+
+/// `delivery_submit` result: what [`BundleSubmitResult`] holds, and whose
+/// delivery it was.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeliverySubmitResult {
+    /// The signed-receipt envelope bytes, hex-encoded: every entry's outcome,
+    /// for the operator.
+    pub receipt_hex: String,
+    /// The [`rrn_protocol::delivery::SealedAnswer`] to carry back, hex-encoded.
+    /// None where no entry verified.
+    pub answers_hex: Vec<String>,
+    /// The `rrn1…` address the delivery's entries are signed by, as they claim.
+    pub author: String,
+}
+
 /// `receipts_fetch` params (ADR-0020 §3): pick up pending delivery
 /// receipts to carry back. Over the operator/Unix-socket surface this is a
 /// **courier** fetch — it bumps each receipt's fetched count but never confirms
@@ -1032,14 +1054,14 @@ pub struct CertExportResult {
 
 // --- Station-originated DTN push (ADR-0013, ADR-0020) ---------------------
 
-/// `dtn_push` params: the bundle to push (`bundle_hex`, the same hex the
-/// `bundle_submit` surface uses) and exactly one peer identifier — a bare
+/// `dtn_push` params: the sealed delivery to push (`delivery_hex`, the same hex
+/// the `delivery_submit` surface uses) and exactly one peer identifier — a bare
 /// `endpoint_hex` Reticulum destination (the bench path) or an `rrn_address`
 /// resolved through the log-derived binding directory.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DtnPushParams {
-    /// The bundle's encoded bytes, hex-encoded.
-    pub bundle_hex: String,
+    /// A sealed delivery's bytes, hex-encoded.
+    pub delivery_hex: String,
     /// The peer's Reticulum destination hex (a bare-endpoint push). Mutually
     /// exclusive with `rrn_address`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1062,18 +1084,16 @@ pub struct DtnAnswersResult {
 /// as `answered` in `dtn_pushes`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DtnPushResult {
-    /// The push id (the delivery id, Blake3 of the bundle's bytes),
+    /// The push id (the delivery id, Blake3 of the delivery's bytes),
     /// hex-encoded.
     pub push_id_hex: String,
     /// Whether the push is now awaiting delivery (`true` for a freshly-queued or
-    /// still-pending row; `false` when an identical bundle to the same peer was
+    /// still-pending row; `false` when an identical delivery to the same peer was
     /// already answered or abandoned).
     pub queued: bool,
     /// The tracked row's state: `"pending"`, `"answered"`, or `"abandoned"` — an
     /// identical re-push returns the existing row's state, not a fresh queue.
     pub state: String,
-    /// How many records the pushed bundle carries.
-    pub records: usize,
     /// Whether the outbound loop was woken immediately (`false` when the wake
     /// channel was full/closed — the push is still durable and will be re-scanned).
     pub signalled: bool,
@@ -1104,8 +1124,6 @@ pub struct DtnPushRow {
     pub push_id_hex: String,
     /// The carrier destination the push was sent to.
     pub peer: String,
-    /// How many records the bundle carries.
-    pub records: usize,
     /// `"pending"`, `"answered"`, or `"abandoned"`.
     pub state: String,
     /// How many times the loop has (re-)sent this push.

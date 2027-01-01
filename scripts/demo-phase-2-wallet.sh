@@ -148,13 +148,13 @@ ls -1 "$PRINTED"
 # --- 4. carry → ingest → receipt → apply ------------------------------------
 
 say "A courier carries the paper to the station (a file copy stands in)"
-cp "$PRINTED/bundle.txt" "$CARRIED/bundle.txt"
+cp "$PRINTED"/delivery-*.txt "$CARRIED/delivery.txt"
 
 say "The courier inspects the sheet before handing it over (needs no station)"
-"$RRN" paper show --station "$OP_ADDR" --in "$CARRIED/bundle.txt"
+"$RRN" paper show --station "$OP_ADDR" --in "$CARRIED/delivery.txt"
 
 say "The station scans and ingests the carried confirmation"
-"$RRN" --socket "$OP_SOCK" paper ingest --in "$CARRIED/bundle.txt" --out "$BACK"
+"$RRN" --socket "$OP_SOCK" paper ingest --in "$CARRIED/delivery.txt" --out "$BACK"
 
 say "Operator exports the delivery receipt for the member to carry back"
 "$RRN" --socket "$OP_SOCK" paper export-receipts --author "$MEMBER_ADDR" --out "$BACK"

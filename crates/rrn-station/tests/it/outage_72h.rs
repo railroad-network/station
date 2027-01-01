@@ -77,7 +77,7 @@ use rrn_ledger::transaction::{
 };
 use rrn_protocol::airtime::{AirtimeBudget, Priority};
 use rrn_protocol::bundle::{Bundle, EntryEnvelope};
-use rrn_protocol::delivery::SealedAnswer;
+use rrn_protocol::delivery::{SealedAnswer, SealedDelivery};
 use rrn_protocol::outbox::{OutboxEntry, SignedOutboxEntry};
 use rrn_protocol::paper::{encode_chunks, PaperKind, PaperReassembler};
 use rrn_protocol::receipt::{self, Disposition, RefusalReason, SignedReceipt};
@@ -471,40 +471,51 @@ impl Harness {
         signed
     }
 
-    /// Ingests raw bundle bytes through the DTN front door — the path a carrier
-    /// (the mock LoRa syncer) delivers on.
-    /// The carrier gets a sealed answer for each author. This opens them all and
-    /// puts their outcomes back in bundle order, in a receipt the harness signs
-    /// with the station's key for `reconcile`.
-    async fn ingest(&self, bytes: Vec<u8>) -> SignedReceipt {
-        let bundle = Bundle::decode(&bytes).unwrap();
+    /// `entry` alone, sealed to the station, as its author's device hands it to
+    /// a carrier (a delivery has one author, ADR-0047).
+    fn delivery(&self, entry: &SignedOutboxEntry) -> Vec<u8> {
+        let bundle = Bundle::new(vec![EntryEnvelope::from_signed(entry)], self.now());
         let station = self.cast.key(0).public_key();
-        let opened: Vec<SignedReceipt> = self
-            .station
-            .core()
-            .ingest_bundle_bytes(bytes)
+        let delivery = SealedDelivery::seal(&bundle, &station).unwrap();
+        delivery.as_bytes().to_vec()
+    }
+
+    /// Gives a sealed delivery to the station as a courier with paper does.
+    async fn courier(&self, delivery: &[u8]) -> SignedReceipt {
+        let v = self
+            .client
+            .call(
+                "delivery_submit",
+                serde_json::json!({ "delivery_hex": hex(delivery) }),
+            )
             .await
-            .into_iter()
-            .map(|answer| {
-                let answer = SealedAnswer::parse(answer).unwrap();
-                (0..MEMBER_COUNT)
-                    .find_map(|i| answer.open(self.cast.key(i).secret_key(), &station).ok())
-                    .expect("an answer opens for its author")
-                    .receipt
-            })
-            .collect();
-        let mut whole = opened[0].payload.clone();
-        whole.outcomes = bundle
-            .entries
+            .unwrap();
+        let receipt_hex = v["receipt_hex"].as_str().unwrap();
+        let signed = receipt::decode_signed(&unhex(receipt_hex).unwrap()).unwrap();
+        assert!(signed.verify().is_ok(), "station receipt must verify");
+        signed
+    }
+
+    /// Ingests a sealed delivery through the carrier front door — the path the
+    /// mock LoRa syncer delivers on — and opens the sealed answer it gets.
+    async fn ingest(&self, delivery: Vec<u8>) -> SignedReceipt {
+        let station = self.cast.key(0).public_key();
+        let answers = self.station.core().ingest_delivery_bytes(delivery).await;
+        assert_eq!(answers.len(), 1, "one answer to one author");
+        let answer = SealedAnswer::parse(answers[0].clone()).unwrap();
+        (0..MEMBER_COUNT)
+            .find_map(|i| answer.open(self.cast.key(i).secret_key(), &station).ok())
+            .expect("an answer opens for its author")
+            .receipt
+    }
+
+    /// The outcomes of `receipts`, in order, as one receipt the harness signs
+    /// with the station's key for `reconcile`.
+    fn together(&self, receipts: &[SignedReceipt]) -> SignedReceipt {
+        let mut whole = receipts[0].payload.clone();
+        whole.outcomes = receipts
             .iter()
-            .map(|env| {
-                let record = env.to_signed().unwrap().payload.record_hash();
-                *opened
-                    .iter()
-                    .flat_map(|r| &r.payload.outcomes)
-                    .find(|o| o.record_hash == record)
-                    .expect("every record is answered")
-            })
+            .flat_map(|r| r.payload.outcomes.clone())
             .collect();
         SignedPayload::sign(whole, self.cast.key(0))
     }
@@ -896,29 +907,26 @@ async fn outage_paper_leg(h: &mut Harness) {
     let conf = h.confirmation(3, &prop);
     let e1 = h.outboxes.wrap(&h.cast, 6, &prop, h.now());
     let e2 = h.outboxes.wrap(&h.cast, 3, &conf, h.now());
-    let bundle = Bundle::new(
-        vec![
-            EntryEnvelope::from_signed(&e1),
-            EntryEnvelope::from_signed(&e2),
-        ],
-        h.now(),
-    );
-    let bytes = bundle.encode();
 
-    // Paper round trip: chunk to card lines, reassemble, and confirm byte-identity.
-    let chunks = encode_chunks(PaperKind::Bundle, &bytes).unwrap();
-    let mut re = PaperReassembler::new();
-    let mut recovered = None;
-    for line in &chunks {
-        if let Some((kind, out)) = re.accept(line).unwrap() {
-            recovered = Some((kind, out));
+    // Paper round trip for each member's delivery: chunk to card lines,
+    // reassemble, and confirm byte-identity.
+    let mut receipts = Vec::new();
+    for entry in [e1, e2] {
+        let bytes = h.delivery(&entry);
+        let chunks = encode_chunks(PaperKind::Bundle, &bytes).unwrap();
+        let mut re = PaperReassembler::new();
+        let mut recovered = None;
+        for line in &chunks {
+            if let Some((kind, out)) = re.accept(line).unwrap() {
+                recovered = Some((kind, out));
+            }
         }
+        let (kind, out) = recovered.expect("paper chunks reassemble");
+        assert_eq!(kind, PaperKind::Bundle);
+        assert_eq!(out, bytes, "paper round trip must be byte-identical");
+        receipts.push(h.courier(&out).await);
     }
-    let (kind, out) = recovered.expect("paper chunks reassemble");
-    assert_eq!(kind, PaperKind::Bundle);
-    assert_eq!(out, bytes, "paper round trip must be byte-identical");
-
-    let r = h.submit_bundle_hex(&hex(&out)).await;
+    let r = h.together(&receipts);
     h.reconcile("paper leg", &r, &[Expect::Admit, Expect::Admit]);
     h.bump_nonce(6);
     h.expect_balance(6, 3, 400);
@@ -933,27 +941,23 @@ async fn outage_lora_leg(h: &mut Harness) {
     let conf = h.confirmation(1, &prop);
     let e1 = h.outboxes.wrap(&h.cast, 10, &prop, h.now());
     let e2 = h.outboxes.wrap(&h.cast, 1, &conf, h.now());
-    let bytes = Bundle::new(
-        vec![
-            EntryEnvelope::from_signed(&e1),
-            EntryEnvelope::from_signed(&e2),
-        ],
-        h.now(),
-    )
-    .encode();
 
-    let delivered = drive_lossy_carrier(&bytes, h.rng.fault_seed(0x10_4A));
-    assert_eq!(delivered, bytes, "the bundle survives the lossy carrier");
-
-    let r = h.ingest(delivered).await;
+    let mut receipts = Vec::new();
+    for entry in [e1, e2] {
+        let bytes = h.delivery(&entry);
+        let delivered = drive_lossy_carrier(&bytes, h.rng.fault_seed(0x10_4A));
+        assert_eq!(delivered, bytes, "the delivery survives the lossy carrier");
+        receipts.push(h.ingest(delivered).await);
+    }
+    let r = h.together(&receipts);
     h.reconcile("mock-LoRa leg", &r, &[Expect::Admit, Expect::Admit]);
     h.bump_nonce(10);
     h.expect_balance(10, 1, 300);
 }
 
-/// Runs a bundle through a drop/dup/reorder mock carrier at the design's punishing
+/// Runs a delivery through a drop/dup/reorder mock carrier at the design's punishing
 /// LoRa airtime budget until the receiver reassembles it, returning the bytes.
-fn drive_lossy_carrier(bundle_bytes: &[u8], fault_seed: u64) -> Vec<u8> {
+fn drive_lossy_carrier(delivery: &[u8], fault_seed: u64) -> Vec<u8> {
     let net = LoopbackNet::new(180);
     let fault = FaultConfig {
         drop_prob: 0.15,
@@ -986,7 +990,7 @@ fn drive_lossy_carrier(bundle_bytes: &[u8], fault_seed: u64) -> Vec<u8> {
     assert!(sender.send(
         &ep_stn,
         PayloadKind::Bundle,
-        bundle_bytes,
+        delivery,
         Priority::Economic,
         0
     ));
@@ -999,7 +1003,7 @@ fn drive_lossy_carrier(bundle_bytes: &[u8], fault_seed: u64) -> Vec<u8> {
             }
         }
     }
-    panic!("bundle failed to cross the lossy carrier within the tick budget");
+    panic!("delivery failed to cross the lossy carrier within the tick budget");
 }
 
 /// The operator's headroom-certificate flow: an at-cap spend (innocent) and the

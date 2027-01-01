@@ -14,7 +14,8 @@
 //! Four families of signed bytes cross on paper, each with its own prefix so one
 //! scanner entry point ([`classify`]) can route a scanned string without guessing:
 //!
-//! - **Multi-part payloads** — [`crate::bundle::Bundle`]s and sealed receipts
+//! - **Multi-part payloads** — sealed deliveries
+//!   ([`crate::delivery::SealedDelivery`]) and sealed receipts
 //!   ([`crate::delivery::SealedAnswer`]) exceed one QR's practical capacity, so
 //!   they are split into ordered **paper chunks** under the [`MULTIPART_PREFIX`]
 //!   (`rrnp:`) and rebuilt by a [`PaperReassembler`].
@@ -37,7 +38,7 @@
 //! [`payload_id8`] is only the first 8 base64url characters of the payload's
 //! Blake3 hash, an accidental-mixing guard, not an integrity proof. Real integrity
 //! lives, as everywhere in this crate (ADR-0008/0020), in the signatures *inside*
-//! the carried bytes: a reassembled bundle's entries and a receipt's station
+//! the carried bytes: a delivery's entries and a receipt's station
 //! signature are verified by the same code the electronic path uses. Reassembly
 //! recomputes the full Blake3 over the concatenation and checks its `payload_id8`
 //! matches the sheets' claim, so a mis-collated set of sheets is caught, and a
@@ -259,7 +260,8 @@ pub enum PaperError {
 /// Which multi-part payload family a chunk carries, one letter on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaperKind {
-    /// A [`crate::bundle::Bundle`] — kind letter `b`.
+    /// A sealed delivery ([`crate::delivery::SealedDelivery`]) — kind letter
+    /// `b`.
     Bundle,
     /// A sealed receipt ([`crate::delivery::SealedAnswer`]) — kind letter `r`.
     Receipt,

@@ -14,9 +14,9 @@
 //! Usage:
 //!   paper-phone-sim gen-key <keyfile>
 //!       → generate a member keypair, save it, print its rrn1… address
-//!   paper-phone-sim sign-confirmation <keyfile> <proposal-id-hex> <out.txt>
-//!       → confirm a proposal OFFLINE, wrap it in a one-entry DTN bundle, and
-//!         write the bundle as `rrnp:` QR-text lines (one per line)
+//!   paper-phone-sim sign-confirmation <keyfile> <proposal-id-hex> <station-rrn1> <out.txt>
+//!       → confirm a proposal OFFLINE, wrap it in a one-entry DTN bundle, seal
+//!         that to the station, and write it as `rrnp:` QR-text lines
 //!   paper-phone-sim read-receipt <keyfile> <station-rrn1> <receipts.txt>
 //!       → reassemble the station's sealed receipt(s), open them with the
 //!         member's key and print the outcomes
@@ -36,7 +36,7 @@ use rrn_crypto::keypair::{Keypair, SecretKey};
 use rrn_identity::address::Address;
 use rrn_ledger::transaction::{SignedConfirmation, TransactionConfirmation, TransactionId};
 use rrn_protocol::bundle::{Bundle, EntryEnvelope};
-use rrn_protocol::delivery::SealedAnswer;
+use rrn_protocol::delivery::{SealedAnswer, SealedDelivery};
 use rrn_protocol::outbox::{OutboxEntry, SignedOutboxEntry};
 use rrn_protocol::paper::{classify, encode_chunks, PaperKind, PaperPayloadKind, PaperReassembler};
 use rrn_protocol::receipt::Disposition;
@@ -98,9 +98,12 @@ fn gen_key(args: &[String]) -> R {
 }
 
 fn sign_confirmation(args: &[String]) -> R {
-    let [keyfile, proposal_hex, out] = args else {
-        return Err("sign-confirmation <keyfile> <proposal-id-hex> <out.txt>".into());
+    let [keyfile, proposal_hex, station, out] = args else {
+        return Err(
+            "sign-confirmation <keyfile> <proposal-id-hex> <station-rrn1> <out.txt>".into(),
+        );
     };
+    let station: Address = station.parse().map_err(|_| "bad station address")?;
     let kp = load_key(keyfile)?;
     let addr = Address::from_public_key(kp.public_key());
     let id = Hash::from_hex(proposal_hex).map_err(|e| format!("bad proposal id: {e}"))?;
@@ -122,8 +125,10 @@ fn sign_confirmation(args: &[String]) -> R {
         &kp,
     );
     let bundle = Bundle::new(vec![EntryEnvelope::from_signed(&entry)], now());
-    let chunks = encode_chunks(PaperKind::Bundle, &bundle.encode())
-        .map_err(|e| format!("chunk bundle: {e}"))?;
+    let delivery = SealedDelivery::seal(&bundle, station.public_key())
+        .map_err(|e| format!("seal delivery: {e}"))?;
+    let chunks = encode_chunks(PaperKind::Bundle, delivery.as_bytes())
+        .map_err(|e| format!("chunk delivery: {e}"))?;
     std::fs::write(out, format!("{}\n", chunks.join("\n")))
         .map_err(|e| format!("write {out}: {e}"))?;
     println!(

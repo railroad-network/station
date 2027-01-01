@@ -123,7 +123,7 @@ TX_ID="$("$RRN" --socket "$OP_SOCK" pay "$PHONE_ADDR" 3.00 --memo "lunch")"
 echo "Proposed transaction: $TX_ID"
 
 say "The member confirms OFFLINE on the phone (no station in reach)"
-"$PHONE" sign-confirmation "$PHONE_KEY" "$TX_ID" "$WORKDIR/payload.txt"
+"$PHONE" sign-confirmation "$PHONE_KEY" "$TX_ID" "$OP_ADDR" "$WORKDIR/payload.txt"
 
 # --- 3. print → carry → inspect → ingest ------------------------------------
 

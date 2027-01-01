@@ -169,8 +169,11 @@ pub fn outbox_next_entry(
 }
 
 /// Assembles a carriage bundle from a set of signed outbox entry envelopes (each
-/// the bytes [`outbox_next_entry`] returned), for a courier to move to the
-/// station.
+/// the bytes [`outbox_next_entry`] returned), for the station.
+///
+/// A station takes these bytes only over the member's own paired channel. A
+/// carrier takes a bundle only sealed to the station (ADR-0047), which this
+/// surface does not do yet.
 ///
 /// Returns the bundle as canonical dCBOR. The result is round-tripped through the
 /// station's own [`Bundle::decode`], so a bundle this returns is one the station

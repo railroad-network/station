@@ -3,7 +3,7 @@
 //! The *inbound* half over Reticulum was wired earlier: the daemon receives a
 //! [`PayloadKind::Bundle`](crate::dtn_sync::PayloadKind::Bundle), ingests it on
 //! the single-writer core, and sends back sealed answers. This module closes
-//! the loop — it lets a station **originate** an outbound bundle push to a named
+//! the loop — it lets a station **originate** an outbound delivery push to a named
 //! peer, track it durably, and match the peer's answer back to the push so it
 //! can be marked answered.
 //!
@@ -17,12 +17,12 @@
 //!   empty retransmit cache), so the loop re-sends every undelivered,
 //!   un-abandoned row from the table on **every** start and on a periodic
 //!   re-scan. Idempotent on the receiving side by construction (ADR-0020 §3: a
-//!   re-presented bundle yields `known`, never a second admission).
+//!   re-presented delivery yields `known`, never a second admission).
 //! - This module is the **glue**: [`DtnLoop`] holds the syncer and, on each
 //!   [`step`](DtnLoop::step), (1) on first call re-sends all pending pushes from
 //!   the store, (2) drains the [`DtnOutbound`] wake channel for freshly-queued
 //!   pushes, (3) ticks the syncer and routes completed payloads — ingesting a
-//!   received bundle and replying with its answers, matching a received answer
+//!   received delivery and replying with its answers, matching a received answer
 //!   to a tracked push — and (4) periodically re-scans the store for pending
 //!   pushes to re-send.
 //!
@@ -58,13 +58,13 @@ pub enum DtnOutbound {
 /// from the `dtn_pushes` table (a loop start / wake, or a periodic re-scan).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushToSend {
-    /// The push id: the delivery id, Blake3 of the bundle's bytes.
+    /// The push id: the delivery id, Blake3 of the delivery's bytes.
     pub push_id: [u8; 32],
     /// The carrier destination to send to.
     pub to: Endpoint,
-    /// The encoded bundle bytes.
-    pub bundle: Vec<u8>,
-    /// The airtime class the bundle is paced at.
+    /// The sealed delivery's bytes.
+    pub delivery: Vec<u8>,
+    /// The airtime class the delivery is paced at.
     pub priority: Priority,
 }
 
@@ -153,7 +153,7 @@ impl<T: FrameTransport> DtnLoop<T> {
                 for c in completed {
                     match c.kind {
                         PayloadKind::Bundle => {
-                            for answer in core.ingest_bundle_bytes(c.bytes).await {
+                            for answer in core.ingest_delivery_bytes(c.bytes).await {
                                 self.syncer.send_reply(
                                     &c.source,
                                     PayloadKind::Receipt,
@@ -188,19 +188,19 @@ impl<T: FrameTransport> DtnLoop<T> {
         }
     }
 
-    /// Enqueues one pending push onto the paced sender. A bundle too large to
+    /// Enqueues one pending push onto the paced sender. A delivery too large to
     /// frame for this carrier can never be sent, so it is abandoned **immediately**
     /// (surfaced by `rrn dtn status`) rather than retried silently until its TTL —
     /// economic payload must fail legibly.
     async fn send_push(&mut self, p: PushToSend, now: i64, core: &CoreHandle) {
         let framed = self
             .syncer
-            .send(&p.to, PayloadKind::Bundle, &p.bundle, p.priority, now);
+            .send(&p.to, PayloadKind::Bundle, &p.delivery, p.priority, now);
         if !framed {
             tracing::warn!(
                 peer = %p.to.0,
-                bytes = p.bundle.len(),
-                "outbound bundle is too large to frame for this carrier; abandoning it \
+                bytes = p.delivery.len(),
+                "outbound delivery is too large to frame for this carrier; abandoning it \
                  (it can never be sent) — split it or use the paper fallback"
             );
             core.dtn_abandon_push(p.push_id).await;
@@ -213,7 +213,7 @@ mod tests {
     use super::*;
 
     use rrn_crypto::hash::Hash;
-    use rrn_crypto::keypair::Keypair;
+    use rrn_crypto::keypair::{Keypair, PublicKey};
     use rrn_crypto::signed::SignedPayload;
     use rrn_identity::address::Address;
     use rrn_identity::wallet::WalletContents;
@@ -222,7 +222,7 @@ mod tests {
     use rrn_ledger::transaction::TransactionProposal;
     use rrn_marketplace::search::SearchIndex;
     use rrn_protocol::bundle::{Bundle, EntryEnvelope};
-    use rrn_protocol::delivery::SealedAnswer;
+    use rrn_protocol::delivery::{SealedAnswer, SealedDelivery};
     use rrn_protocol::outbox::OutboxEntry;
     use rrn_protocol::receipt::Disposition;
     use rrn_protocol::transport::mock::{
@@ -258,10 +258,27 @@ mod tests {
         core.spawn()
     }
 
-    /// A real one-record proposal bundle (encoded bytes + its push id + the
-    /// sender's key), which the receiver admits — once it has enrolled the
+    async fn station_key(core: &CoreHandle) -> PublicKey {
+        let who = core
+            .call(rpc::Request {
+                id: "0".into(),
+                method: "whoami".into(),
+                params: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        *who["address"]
+            .as_str()
+            .unwrap()
+            .parse::<Address>()
+            .unwrap()
+            .public_key()
+    }
+
+    /// A real one-record proposal sealed to `station` (its bytes + its push id +
+    /// the sender's key), which the receiver admits — once it has enrolled the
     /// sender (ADR-0038) — so delivery reflects a genuine log append.
-    fn proposal_bundle() -> (Vec<u8>, [u8; 32], Keypair) {
+    fn proposal_delivery(station: &PublicKey) -> (Vec<u8>, [u8; 32], Keypair) {
         let alice = Keypair::generate();
         let bob = Keypair::generate();
         let alice_addr = Address::from_public_key(alice.public_key());
@@ -271,9 +288,10 @@ mod tests {
         let signed = SignedPayload::sign(proposal, &alice);
         let entry = OutboxEntry::wrapping(alice_addr, 0, Hash::from_bytes([0u8; 32]), &signed, 900);
         let soe = SignedPayload::sign(entry, &alice);
-        let bundle = Bundle::new(vec![EntryEnvelope::from_signed(&soe)], 1000).encode();
-        let push_id = Hash::of(&bundle).to_bytes();
-        (bundle, push_id, alice)
+        let bundle = Bundle::new(vec![EntryEnvelope::from_signed(&soe)], 1000);
+        let delivery = SealedDelivery::seal(&bundle, station).unwrap();
+        let push_id = delivery.id().to_bytes();
+        (delivery.as_bytes().to_vec(), push_id, alice)
     }
 
     fn mock_pair(now: i64, drop_prob: f64) -> (DtnLoop<Mock>, DtnLoop<Mock>, LoopbackNet) {
@@ -325,7 +343,7 @@ mod tests {
             .and_then(|p| p["state"].as_str().map(String::from))
     }
 
-    /// The core new coverage: A originates a bundle push over a lossy ~2 B/s mock
+    /// The core new coverage: A originates a push over a lossy ~2 B/s mock
     /// carrier through the real [`DtnLoop`], B ingests it and returns an answer,
     /// A matches it and marks the row answered — exactly once — and the same
     /// answer afterward does not disturb it.
@@ -338,7 +356,8 @@ mod tests {
         let core_b = spawn_core(clock.clone(), None);
         let (mut a, mut b, _net) = mock_pair(1000, 0.10);
 
-        let (bundle, push_id, sender) = proposal_bundle();
+        let station_b = station_key(&core_b).await;
+        let (delivery, push_id, sender) = proposal_delivery(&station_b);
         // B's operator enrolled the sender, so B admits its debit.
         core_b
             .call(rpc::Request {
@@ -357,7 +376,7 @@ mod tests {
                 id: "1".into(),
                 method: "dtn_push".into(),
                 params: serde_json::json!({
-                    "bundle_hex": hex(&bundle),
+                    "delivery_hex": hex(&delivery),
                     "endpoint_hex": "b"
                 }),
             })
@@ -386,14 +405,9 @@ mod tests {
         };
         let held = core_a.call(ask("dtn_answers")).await.unwrap();
         let answer = unhex(held["answers_hex"][0].as_str().unwrap()).unwrap();
-        let station_b: Address = core_b.call(ask("whoami")).await.unwrap()["address"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap();
         let opened = SealedAnswer::parse(answer.clone())
             .unwrap()
-            .open(sender.secret_key(), station_b.public_key())
+            .open(sender.secret_key(), &station_b)
             .unwrap();
         assert!(matches!(
             opened.receipt.payload.outcomes[0].disposition,
@@ -420,13 +434,13 @@ mod tests {
         let (_tx_b, mut rx_b) = mpsc::channel(16);
         let core_a = spawn_core(clock.clone(), Some(tx_a));
         let core_b = spawn_core(clock.clone(), None);
-        let (bundle, push_id, _) = proposal_bundle();
+        let (delivery, push_id, _) = proposal_delivery(&station_key(&core_b).await);
 
         core_a
             .call(rpc::Request {
                 id: "1".into(),
                 method: "dtn_push".into(),
-                params: serde_json::json!({ "bundle_hex": hex(&bundle), "endpoint_hex": "b" }),
+                params: serde_json::json!({ "delivery_hex": hex(&delivery), "endpoint_hex": "b" }),
             })
             .await
             .unwrap();
@@ -511,12 +525,12 @@ mod tests {
         let clock = Clock::manual(1000);
         let (tx_a, mut rx_a) = mpsc::channel(16);
         let core_a = spawn_core(clock.clone(), Some(tx_a));
-        let (bundle, push_id, _) = proposal_bundle();
+        let (delivery, push_id, _) = proposal_delivery(&Keypair::generate().public_key());
         core_a
             .call(rpc::Request {
                 id: "1".into(),
                 method: "dtn_push".into(),
-                params: serde_json::json!({ "bundle_hex": hex(&bundle), "endpoint_hex": "gone" }),
+                params: serde_json::json!({ "delivery_hex": hex(&delivery), "endpoint_hex": "gone" }),
             })
             .await
             .unwrap();

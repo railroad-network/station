@@ -304,7 +304,7 @@ for _ in $(seq 1 50); do [ -S "$A/station.sock" ] && break; sleep 0.2; done
 rnstatus --config "$A/reticulum" | grep -i rnode     # ✅ RNode interface up on A
 ```
 
-### S2. Provision the member wallet and export a signed bundle
+### S2. Provision the member wallet and export a sealed delivery
 
 📥 **RELAY IN:** get **`$WRITER_ADDR`** and **Machine B's LAN IP** from the human, and confirm
 **Machine B's station is already up** (its mobile listener binds only after R2 — pairing
@@ -335,7 +335,7 @@ WRITER_ADDR="<relayed from Machine B>"
 # 4. sign a payment bound for a SLOW carrier (two-week TTL survives a slow radio) and export:
 "$RRN" wallet --home "$MEMBER" pay "$WRITER_ADDR" 1.00 --memo "lora field test" --carrier slow
 "$RRN" wallet --home "$MEMBER" export bundle --out "$HOME/rrn-out"
-ls "$HOME/rrn-out/payload.bundle"     # this is what crosses the radio
+ls "$HOME"/rrn-out/delivery-*.sealed   # this is what crosses the radio, sealed to B
 ```
 
 ### S3. Confirm the LoRa path, then push
@@ -360,7 +360,7 @@ Once a path resolves (the receiver must already be running per R4):
 source "$HOME/rrn-field.env"; export A="$HOME/rrn-sender"
 "$FIELD" --role sender --data-dir "$A" \
     --peer <receiver-destination-hex> \
-    --bundle "$HOME/rrn-out/payload.bundle"
+    --bundle "$HOME"/rrn-out/delivery-*.sealed
 "$RRN" --socket "$A/station.sock" dtn status    # the push moves pending → answered
 ```
 
@@ -382,8 +382,8 @@ retransmit counts.
 
 Move Machine A (radio) to real separation.
 
-⚠️ **You MUST sign and export a FRESH bundle for the field run.** `dtn push` is idempotent on
-the bundle's content hash: re-pushing the *same* `payload.bundle` returns the old `answered`
+⚠️ **You MUST sign and export a FRESH delivery for the field run.** `dtn push` is idempotent on
+the file's content hash: re-pushing the *same* `.sealed` file returns the old `answered`
 row instantly, so the sender would print a false PASS with nothing crossing the radio while the
 receiver times out. So on Machine A, before the field push:
 
@@ -394,7 +394,7 @@ WRITER_ADDR="<from B>"
 "$RRN" wallet --home "$MEMBER" export bundle --out "$HOME/rrn-out-field"
 ```
 
-Then re-run R4 (receiver) / S3 (sender) with `--bundle "$HOME/rrn-out-field/payload.bundle"`.
+Then re-run R4 (receiver) / S3 (sender) with `--bundle "$HOME"/rrn-out-field/delivery-*.sealed`.
 The field PASS requires **both** the receiver's Stage 3 green **and** a **new** push id on the
 sender. Record RSSI/SNR/latency/retransmits at distance.
 

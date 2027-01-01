@@ -34,13 +34,13 @@ use rrn_ledger::escrow::{
 use rrn_ledger::settlement::SettlementConfig;
 use rrn_ledger::state::{LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::{SignedProposal, TransactionId, TransactionProposal};
-use rrn_protocol::bundle::{Bundle, EntryEnvelope, MAX_BUNDLE_BYTES};
-use rrn_protocol::delivery::SealedAnswer;
+use rrn_protocol::bundle::{Bundle, EntryEnvelope};
+use rrn_protocol::delivery::{SealedAnswer, SealedDelivery, MAX_DELIVERY_BYTES};
 use rrn_protocol::outbox::OutboxEntry;
-use rrn_protocol::paper::{self, PaperKind, SpendVoucher};
+use rrn_protocol::paper::{self, PaperKind, PaperReassembler, SpendVoucher};
 use rrn_protocol::receipt::{self, DeliveryReceipt, Disposition, Outcome};
 use rrn_station::rpc_client::UnixClient;
-use rrn_station::station::{Station, StationParams};
+use rrn_station::station::{Station, StationParams, WALLET_FILE};
 use rrn_station::Clock;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
@@ -402,8 +402,8 @@ async fn offline_paper_round_trip() {
     assert_eq!(pending_rows(&home, &member), 1);
 
     let out = home.join("out");
-    wjson(&home, &["export", "qr", "--out", out.to_str().unwrap()]).await;
-    let payload = out.join("bundle.txt");
+    let written = wjson(&home, &["export", "qr", "--out", out.to_str().unwrap()]).await;
+    let payload = PathBuf::from(written["path"].as_str().unwrap());
     assert!(payload.exists());
 
     // Operator ingests the exported bundle from the file (existing paper tool).
@@ -733,13 +733,14 @@ fn station_ledger(h: &Harness) -> LedgerSnapshot {
 async fn last_record(home: &Path) -> OutboxEntry {
     let out = tempfile::tempdir().unwrap();
     let folder = out.path().join("copy");
-    wjson(
-        home,
-        &["export", "bundle", "--out", folder.to_str().unwrap()],
-    )
-    .await;
-    let bytes = std::fs::read(folder.join("payload.bundle")).unwrap();
-    let bundle = Bundle::decode(&bytes).unwrap();
+    let folder = folder.to_str().unwrap();
+    let reader = Keypair::generate();
+    let to = Address::from_public_key(reader.public_key()).to_string();
+    let args = ["export", "bundle", "--out", folder, "--to", &to];
+    let path = wjson(home, &args).await;
+    let bytes = std::fs::read(path["path"].as_str().unwrap()).unwrap();
+    let delivery = SealedDelivery::parse(bytes).unwrap();
+    let bundle = delivery.open(reader.secret_key()).unwrap().bundle;
     bundle.entries.last().unwrap().to_signed().unwrap().payload
 }
 
@@ -1303,18 +1304,12 @@ async fn a_request_that_can_no_longer_be_confirmed_stops_being_carried() {
     h.shutdown().await;
 }
 
-/// Exports the pending bundle, gives it to the operator socket, and returns the
-/// file holding the station's receipt.
+/// Exports the pending records, gives them to the station as a courier does,
+/// and returns the file holding its receipt.
 async fn paper_receipt(h: &Harness, home: &Path) -> PathBuf {
     let out = home.join(format!("paper-{}", now_secs()));
-    wjson(home, &["export", "bundle", "--out", out.to_str().unwrap()]).await;
-    let bytes = std::fs::read(out.join("payload.bundle")).unwrap();
-    let reply = socket_call(
-        &h.client(),
-        "bundle_submit",
-        serde_json::json!({ "bundle_hex": hex(&bytes) }),
-    )
-    .await;
+    let (_, delivery) = exported(home, &out).await;
+    let reply = courier_submits(h, &delivery).await;
     let receipt = out.join("receipt.txt");
     std::fs::write(&receipt, reply["answers_hex"][0].as_str().unwrap()).unwrap();
     receipt
@@ -1329,8 +1324,8 @@ async fn by_paper(h: &Harness, home: &Path) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bundle_export_matches_ingest() {
-    // A `export bundle` file, submitted over the operator socket, yields the
-    // same admitted receipt shape an online submit would.
+    // A `export bundle` file, given to the station, yields the same admitted
+    // receipt shape an online submit would.
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
     let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
@@ -1343,16 +1338,9 @@ async fn bundle_export_matches_ingest() {
     )
     .await;
     wjson(&home, &["pay", &h.station_addr, "1.50"]).await;
-    let out = home.join("out");
-    wjson(&home, &["export", "bundle", "--out", out.to_str().unwrap()]).await;
-    let bundle = std::fs::read(out.join("payload.bundle")).unwrap();
+    let (_, delivery) = exported(&home, &home.join("out")).await;
 
-    let res = socket_call(
-        &h.client(),
-        "bundle_submit",
-        serde_json::json!({ "bundle_hex": hex(&bundle) }),
-    )
-    .await;
+    let res = courier_submits(&h, &delivery).await;
     let receipt_hex = res["receipt_hex"].as_str().unwrap();
     let signed = receipt::decode_signed(&rrn_station::core::unhex(receipt_hex).unwrap()).unwrap();
     assert!(matches!(
@@ -2047,12 +2035,80 @@ async fn confirm_refuses_an_oversized_file() {
     let dir = tempfile::tempdir().unwrap();
     let (home, _) = init_wallet(dir.path(), "a", &someone_else()).await;
     let file = dir.path().join("huge.txt");
-    std::fs::write(&file, vec![b'a'; MAX_BUNDLE_BYTES + 1]).unwrap();
+    std::fs::write(&file, vec![b'a'; MAX_DELIVERY_BYTES + 1]).unwrap();
 
     let args = ["confirm", "--from", file.to_str().unwrap()];
     let refused = wfail(&home, Some(PASS), &args).await;
 
     assert!(refused.contains("too large"), "got: {refused}");
+}
+
+/// What `rrn wallet export` leaves in a folder names neither the payee nor the
+/// note, and its files carry the sheet's id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_export_shows_no_payee_and_no_note() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, _) = init_wallet(dir.path(), "a", &h.station_addr).await;
+    let payee = Keypair::generate().public_key();
+    let payee_addr = Address::from_public_key(payee).to_string();
+    let memo = "eggs for the neighbour";
+    wjson(&home, &["pay", &payee_addr, "2.50", "--memo", memo]).await;
+
+    let out = dir.path().join("out");
+    let out_str = out.to_str().unwrap();
+    wjson(&home, &["export", "qr", "--out", out_str]).await;
+    wjson(&home, &["export", "bundle", "--out", out_str]).await;
+
+    let mut sheets = Vec::new();
+    for entry in std::fs::read_dir(&out).unwrap() {
+        let path = entry.unwrap().path();
+        let raw = std::fs::read(&path).unwrap();
+        let mut carried = vec![raw.clone()];
+        let mut pages = PaperReassembler::new();
+        for line in String::from_utf8_lossy(&raw).lines() {
+            if !line.starts_with("rrnp:") {
+                continue;
+            }
+            if let Ok(Some((_, bytes))) = pages.accept(line.trim()) {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                sheets.push((name.to_string(), paper::payload_id8(&bytes)));
+                carried.push(bytes.to_vec());
+            }
+        }
+        for bytes in carried {
+            let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+            assert!(!has(memo.as_bytes()), "{path:?} shows the note");
+            assert!(!has(&payee.to_bytes()), "{path:?} shows the payee");
+            assert!(!has(payee_addr.as_bytes()), "{path:?} shows the payee");
+        }
+    }
+    assert_eq!(sheets.len(), 1, "one sheet of codes");
+    for (name, id) in sheets {
+        assert!(name.contains(&id), "{name} does not name sheet {id}");
+    }
+    h.shutdown().await;
+}
+
+/// `export --to` seals to the reader it names, and says that nobody else can
+/// open what it wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_to_another_address_says_who_alone_can_open_it() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, _) = init_wallet(dir.path(), "a", &h.station_addr).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    let other = some_address();
+    let out = dir.path().join("out");
+    let out = out.to_str().unwrap();
+
+    let said = wsaid(&home, &["export", "bundle", "--out", out, "--to", &other]).await;
+    for needed in [other.as_str(), "nobody can open it"] {
+        assert!(said.contains(needed), "no {needed:?} in: {said}");
+    }
+    let (_, delivery) = exported(&home, &dir.path().join("pinned")).await;
+    assert_eq!(opened(&h, &delivery).entries.len(), 1);
+    h.shutdown().await;
 }
 
 /// A whole bundle holds every pending payment of its author, so a receiver is
@@ -2067,11 +2123,11 @@ async fn confirm_refuses_a_whole_bundle() {
     let tx_id = paid["tx_id"].as_str().unwrap();
     let out = dir.path().join("out");
     let out_str = out.to_str().unwrap();
-    wjson(&payer, &["export", "qr", "--out", out_str]).await;
-    wjson(&payer, &["export", "bundle", "--out", out_str]).await;
+    let sheets = wjson(&payer, &["export", "qr", "--out", out_str]).await;
+    let file = wjson(&payer, &["export", "bundle", "--out", out_str]).await;
 
-    for file in ["bundle.txt", "payload.bundle"] {
-        let file = out.join(file);
+    for written in [sheets, file] {
+        let file = PathBuf::from(written["path"].as_str().unwrap());
         let args = ["confirm", tx_id, "--from", file.to_str().unwrap()];
         let refused = wfail(&receiver, Some(PASS), &args).await;
         assert!(refused.contains("payment note"), "got: {refused}");
@@ -3528,16 +3584,14 @@ async fn abandoned_only_home(h: &Harness, dir: &Path) -> (PathBuf, String, Vec<u
     pair_and_confirm(h, &home, &member).await;
     wjson(&home, &["sync"]).await;
     wjson(&home, &["vote", &"ab".repeat(32), "yes"]).await;
-    let out = dir.join("carried");
-    wjson(&home, &["export", "bundle", "--out", out.to_str().unwrap()]).await;
-    let bundle = std::fs::read(out.join("payload.bundle")).unwrap();
+    let (_, delivery) = exported(&home, &dir.join("carried")).await;
     let shown = wjson(&home, &["show", "--pending"]).await;
     let vote = shown["rows"][0]["record_hash"]
         .as_str()
         .unwrap()
         .to_string();
     wjson(&home, &["abandon", &vote]).await;
-    (home, member, bundle)
+    (home, member, delivery)
 }
 
 async fn start_new_chain_above_abandoned_records(h: &Harness, home: &Path) {
@@ -3586,12 +3640,7 @@ async fn a_moved_home_with_only_abandoned_records_can_start_a_new_chain() {
     assert_eq!(status["unknown_reason"], "moved-or-restored");
 
     start_new_chain_above_abandoned_records(&h, &moved).await;
-    socket_call(
-        &h.client(),
-        "bundle_submit",
-        serde_json::json!({ "bundle_hex": hex(&carried) }),
-    )
-    .await;
+    courier_submits(&h, &carried).await;
     assert!(
         !station_recorded_fork(&h.station_data_dir(), &member),
         "the abandoned vote arriving late keeps its own position"
@@ -3641,12 +3690,7 @@ async fn restoring_only_the_key_on_this_machine_anchors_on_the_guard_and_never_f
     assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
     let status = wjson(&fresh, &["status"]).await;
     assert_eq!(status["head_position"], 1, "above the guarded vote");
-    socket_call(
-        &h.client(),
-        "bundle_submit",
-        serde_json::json!({ "bundle_hex": hex(&carried) }),
-    )
-    .await;
+    courier_submits(&h, &carried).await;
     assert!(
         !station_recorded_fork(&h.station_data_dir(), &member),
         "the guard keeps the abandoned position 0, so a late delivery does not fork"
@@ -3670,12 +3714,7 @@ async fn restoring_only_the_key_on_another_machine_restarts_at_zero_and_forks_wi
     wjson(&fresh, &["pay", &h.station_addr, "1.00"]).await;
     let submitted = wjson(&fresh, &["submit"]).await;
     assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
-    socket_call(
-        &h.client(),
-        "bundle_submit",
-        serde_json::json!({ "bundle_hex": hex(&carried) }),
-    )
-    .await;
+    courier_submits(&h, &carried).await;
     assert!(
         station_recorded_fork(&h.station_data_dir(), &member),
         "the key alone forgets the abandoned position 0, so a late delivery forks"
@@ -5284,18 +5323,26 @@ async fn a_refusal_already_read_does_not_undo_confirming_again() {
 }
 
 /// Writes `home`'s pending records to a folder, as `export` does; returns the
-/// sheet id and the bundle bytes.
+/// sheet id and the sealed delivery.
 async fn exported(home: &Path, folder: &Path) -> (String, Vec<u8>) {
     let out = folder.to_str().unwrap();
-    wjson(home, &["export", "bundle", "--out", out]).await;
-    let bytes = std::fs::read(folder.join("payload.bundle")).unwrap();
-    (paper::payload_id8(&bytes), bytes)
+    let written = wjson(home, &["export", "bundle", "--out", out]).await;
+    let bytes = std::fs::read(written["path"].as_str().unwrap()).unwrap();
+    (written["sheet"].as_str().unwrap().to_string(), bytes)
 }
 
-/// The station ingests `bundle` and answers; returns its reply.
-async fn courier_submits(h: &Harness, bundle: &[u8]) -> serde_json::Value {
-    let params = serde_json::json!({ "bundle_hex": hex(bundle) });
-    socket_call(&h.client(), "bundle_submit", params).await
+/// The station takes `delivery` and answers; returns its reply.
+async fn courier_submits(h: &Harness, delivery: &[u8]) -> serde_json::Value {
+    let params = serde_json::json!({ "delivery_hex": hex(delivery) });
+    socket_call(&h.client(), "delivery_submit", params).await
+}
+
+/// What a delivery to `h`'s station holds.
+fn opened(h: &Harness, delivery: &[u8]) -> Bundle {
+    let wallet = h._dir.path().join(WALLET_FILE);
+    let station = WalletContents::load_from_file(&wallet, STATION_PASS).unwrap();
+    let delivery = SealedDelivery::parse(delivery.to_vec()).unwrap();
+    delivery.open(&station.secret_key).unwrap().bundle
 }
 
 /// The first sealed answer in a station's reply, written to `file`.
@@ -5312,7 +5359,7 @@ async fn a_carried_receipt_opens_only_for_its_member() {
     let paid = wjson(&o.payer, &["pay", &o.receiver_addr, "1.00"]).await;
     let record = paid["tx_id"].as_str().unwrap().to_string();
     let (sheet, bundle) = exported(&o.payer, &o.dir.path().join("sheets")).await;
-    let bundle_file = o.dir.path().join("sheets").join("payload.bundle");
+    let bundle_file = o.dir.path().join("sheets").join("scanned.txt");
     let lines = paper::encode_chunks(PaperKind::Bundle, &bundle).unwrap();
     std::fs::write(&bundle_file, lines.join("\n")).unwrap();
     let back = o.dir.path().join("back");
@@ -5465,11 +5512,12 @@ async fn a_refusal_answering_an_unknown_delivery_says_so() {
     let o = Offline::new().await;
     wjson(&o.payer, &["pay", &o.receiver_addr, "30.00"]).await;
     let (_, bundle) = exported(&o.payer, &o.dir.path().join("sheets")).await;
-    let mut other = Bundle::decode(&bundle).unwrap();
+    let mut other = opened(&o.h, &bundle);
     other.assembled_at += 1;
     let own = courier_submits(&o.h, &bundle).await;
     let own = answer_file(&own, &o.dir.path().join("own.txt"));
-    let stray = courier_submits(&o.h, &other.encode()).await;
+    let params = serde_json::json!({ "bundle_hex": hex(&other.encode()) });
+    let stray = socket_call(&o.h.client(), "bundle_submit", params).await;
     let stray = answer_file(&stray, &o.dir.path().join("stray.txt"));
 
     let said = wsaid(&o.payer, &["receipts", "apply", "--in", &stray]).await;
@@ -5772,23 +5820,15 @@ async fn a_late_fork_refusal_of_an_old_entry_does_not_stop_the_new_one() {
     // The payment alone, so its answer is a receipt of its own.
     let slow = o.dir.path().join("slow");
     let out = slow.to_str().unwrap();
-    wjson(
-        &o.receiver,
-        &["export", "bundle", "--out", out, "--max-entries", "1"],
-    )
-    .await;
+    let args = ["export", "bundle", "--out", out, "--max-entries", "1"];
+    let written = wjson(&o.receiver, &args).await;
     by_paper(&o.h, &o.receiver).await;
     wjson(&o.receiver, &["sync"]).await;
     wjson(&o.receiver, &["sync"]).await;
     o.confirm(&voucher).await;
 
-    let bytes = std::fs::read(slow.join("payload.bundle")).unwrap();
-    let late = socket_call(
-        &o.h.client(),
-        "bundle_submit",
-        serde_json::json!({ "bundle_hex": hex(&bytes) }),
-    )
-    .await;
+    let bytes = std::fs::read(written["path"].as_str().unwrap()).unwrap();
+    let late = courier_submits(&o.h, &bytes).await;
     let receipt = slow.join("receipt.txt");
     std::fs::write(&receipt, late["answers_hex"][0].as_str().unwrap()).unwrap();
     wjson(
@@ -5892,19 +5932,8 @@ impl ForkedByCourier {
         let (tx_id, voucher, _) = o.pay("2.00").await;
         o.confirm(&voucher).await;
         another_copy_signs(&o.h, &o.receiver, positions).await;
-        let folder = o.dir.path().join("courier");
-        wjson(
-            &o.receiver,
-            &["export", "bundle", "--out", folder.to_str().unwrap()],
-        )
-        .await;
-        let bytes = std::fs::read(folder.join("payload.bundle")).unwrap();
-        let answered = socket_call(
-            &o.h.client(),
-            "bundle_submit",
-            serde_json::json!({ "bundle_hex": hex(&bytes) }),
-        )
-        .await;
+        let (_, bytes) = exported(&o.receiver, &o.dir.path().join("courier")).await;
+        let answered = courier_submits(&o.h, &bytes).await;
         let receipt = o.dir.path().join("carried-back.txt");
         std::fs::write(&receipt, answered["answers_hex"][0].as_str().unwrap()).unwrap();
         let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];

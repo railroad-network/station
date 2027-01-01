@@ -424,7 +424,7 @@ enum Command {
         #[command(subcommand)]
         cmd: paper::PaperCmd,
     },
-    /// Delay-tolerant networking: originate an outbound bundle push to a peer over
+    /// Delay-tolerant networking: originate an outbound delivery push to a peer over
     /// the Reticulum transport, inspect tracked pushes, and publish this station's
     /// own reachability binding (ADR-0013, ADR-0020).
     Dtn {
@@ -433,7 +433,7 @@ enum Command {
     },
     /// The self-custody member wallet (ADR-0028): hold your own key on a computer
     /// with no phone, sign payments offline into a durable outbox, carry them on
-    /// paper or a DTN bundle, and pair/sync over the sealed channel when online.
+    /// paper or a sealed file, and pair/sync over the sealed channel when online.
     Wallet {
         /// The wallet home directory (else `$RRN_WALLET_HOME`, else
         /// `$HOME/.railroad/wallet`).
@@ -447,7 +447,7 @@ enum Command {
 /// The `rrn dtn …` subcommands.
 #[derive(Subcommand)]
 enum DtnCmd {
-    /// Push a bundle file to a peer over the DTN transport. Returns a queued
+    /// Push a sealed delivery file to a peer over the DTN transport. Returns a queued
     /// acknowledgement — the peer's answer comes later, sealed to the member
     /// (watch `rrn dtn status`, then `rrn dtn answers`).
     Push {
@@ -455,12 +455,12 @@ enum DtnCmd {
         /// bare Reticulum destination hex.
         #[arg(long)]
         peer: String,
-        /// Path to a bundle file (encoded bytes), e.g. one produced by the paper
-        /// tooling.
+        /// Path to a sealed delivery file, as `rrn wallet export bundle` writes
+        /// one.
         #[arg(long)]
         bundle: PathBuf,
     },
-    /// List tracked outbound pushes: peer, records, state, and attempts. An
+    /// List tracked outbound pushes: peer, state, and attempts. An
     /// answer is sealed to the member, so this says only that one came back.
     Status,
     /// Write the answers that came back for pushes, for their members to apply
@@ -1282,14 +1282,14 @@ async fn cmd_dtn(client: &UnixClient, fmt: Format, cmd: DtnCmd) -> Result<()> {
     match cmd {
         DtnCmd::Push { peer, bundle } => {
             let bytes = std::fs::read(&bundle)
-                .with_context(|| format!("read bundle file {}", bundle.display()))?;
-            let bundle_hex = hex_encode(&bytes);
+                .with_context(|| format!("read delivery file {}", bundle.display()))?;
+            let delivery_hex = hex_encode(&bytes);
             // An `rrn1…` peer resolves through the binding directory; anything else
             // is a bare Reticulum destination hex.
             let params = if peer.starts_with("rrn1") {
-                json!({ "bundle_hex": bundle_hex, "rrn_address": peer })
+                json!({ "delivery_hex": delivery_hex, "rrn_address": peer })
             } else {
-                json!({ "bundle_hex": bundle_hex, "endpoint_hex": peer })
+                json!({ "delivery_hex": delivery_hex, "endpoint_hex": peer })
             };
             let v = client.call("dtn_push", params).await?;
             emit(fmt, &v, |v| {
@@ -1306,14 +1306,7 @@ async fn cmd_dtn(client: &UnixClient, fmt: Format, cmd: DtnCmd) -> Result<()> {
                 } else {
                     "durable; will be re-scanned".to_string()
                 };
-                Ok(format!(
-                    "{} {}  ({} record{})  {}",
-                    verb,
-                    r.push_id_hex,
-                    r.records,
-                    if r.records == 1 { "" } else { "s" },
-                    note
-                ))
+                Ok(format!("{} {}  {}", verb, r.push_id_hex, note))
             })
         }
         DtnCmd::Status => {
@@ -1334,11 +1327,9 @@ async fn cmd_dtn(client: &UnixClient, fmt: Format, cmd: DtnCmd) -> Result<()> {
                         .map(|id| rrn_protocol::paper::hash_id8(&Hash::from_bytes(id)))
                         .unwrap_or_default();
                     lines.push(format!(
-                        "{}  sheet {sheet}  {}  {} record{}  {} attempt{}  → {}",
+                        "{}  sheet {sheet}  {}  {} attempt{}  → {}",
                         &p.push_id_hex[..p.push_id_hex.len().min(12)],
                         state,
-                        p.records,
-                        if p.records == 1 { "" } else { "s" },
                         p.attempts,
                         if p.attempts == 1 { "" } else { "s" },
                         p.peer

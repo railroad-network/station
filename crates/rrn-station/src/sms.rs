@@ -2,9 +2,9 @@
 //!
 //! Where a community has cellular text messaging but no data, a paired member's
 //! phone could still reach its station: encode its outbox into SMS text chunks
-//! and text them to the station's number; the station decodes, ingests the
-//! carried bundle through the **same** front door the online path uses (ADR-0020
-//! §3), and texts the signed delivery receipt back. SMS is a *carrier for signed
+//! and text them to the station's number; the station decodes, opens and ingests
+//! the carried delivery through the **same** front door the online path uses
+//! (ADR-0020 §3), and texts the signed delivery receipt back. SMS is a *carrier for signed
 //! payloads*, nothing more — exactly like paper, LoRa, or a courier (ADR-0008/0013).
 //! The feature-phone "text `PAY 5 TO ALICE`" model is deliberately **out of scope**
 //! (it would need custodial keys, breaking ADR-0006); there is no command parser
@@ -29,10 +29,10 @@
 //!
 //! An MSISDN is forgeable at the carrier, so the sender registry is **spam control,
 //! not authentication** — the security boundary is the per-record signature the
-//! carried bundle already verifies at ingest. The carried records are signed and
-//! nothing is encrypted, so the phone network reads them (a bundle shows who paid
-//! whom, how much and the note) along with the metadata (who texts the station,
-//! when). The only mitigation is to prefer LoRa or paper where that matters.
+//! carried delivery already verifies at ingest. A delivery and its receipt are
+//! sealed (ADR-0047), so the phone network reads neither; it sees the metadata
+//! (who texts the station, when, how much). The only mitigation for that is to
+//! prefer LoRa or paper where it matters.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;

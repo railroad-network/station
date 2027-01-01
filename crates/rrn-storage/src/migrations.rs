@@ -94,6 +94,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "receipt_owners",
         sql: include_str!("../migrations/0014_receipt_owners.sql"),
     },
+    Migration {
+        version: 15,
+        name: "push_record_hashes",
+        sql: include_str!("../migrations/0015_push_record_hashes.sql"),
+    },
 ];
 
 /// Applies every migration that has not yet been recorded, in order.

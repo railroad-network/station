@@ -310,7 +310,8 @@ pub fn chunk(payload: &[u8], max_frame_bytes: usize) -> Result<Vec<Vec<u8>>, Fra
 #[derive(Clone, Copy, Debug)]
 pub struct ReassemblerConfig {
     /// Largest payload the reassembler will assemble; a frame claiming more is
-    /// refused. Defaults to [`crate::bundle::MAX_BUNDLE_BYTES`] (4 MiB).
+    /// refused. Defaults to [`crate::delivery::MAX_DELIVERY_BYTES`] and a
+    /// carrier's one-byte tag (just over 4 MiB).
     pub max_payload_bytes: usize,
     /// Most payloads reassembled concurrently. Adding one beyond this evicts the
     /// oldest in-flight payload of the source holding the most, counting the new
@@ -333,7 +334,7 @@ pub struct ReassemblerConfig {
 impl Default for ReassemblerConfig {
     fn default() -> Self {
         Self {
-            max_payload_bytes: crate::bundle::MAX_BUNDLE_BYTES,
+            max_payload_bytes: crate::delivery::MAX_DELIVERY_BYTES + 1,
             max_inflight_payloads: 64,
             ttl_secs: 7 * 24 * 60 * 60,
             completed_ttl_secs: None,

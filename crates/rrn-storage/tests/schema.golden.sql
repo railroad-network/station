@@ -1,6 +1,6 @@
 CREATE TABLE attestations ( id BLOB PRIMARY KEY, kind TEXT NOT NULL, payload BLOB NOT NULL, signature BLOB NOT NULL, signer BLOB NOT NULL, created_at INTEGER NOT NULL, FOREIGN KEY (signer) REFERENCES identities (pubkey) ) STRICT
 CREATE TABLE balances ( identity BLOB PRIMARY KEY, positive_increments BLOB NOT NULL, negative_increments BLOB NOT NULL ) STRICT
-CREATE TABLE dtn_pushes ( push_id BLOB NOT NULL PRIMARY KEY, peer TEXT NOT NULL, expected_station BLOB, bundle BLOB NOT NULL, record_hashes BLOB NOT NULL, priority INTEGER NOT NULL, queued_at INTEGER NOT NULL, last_sent_at INTEGER, attempts INTEGER NOT NULL DEFAULT 0, delivered_at INTEGER, receipt BLOB, abandoned_at INTEGER ) STRICT
+CREATE TABLE dtn_pushes ( push_id BLOB NOT NULL PRIMARY KEY, peer TEXT NOT NULL, expected_station BLOB, bundle BLOB NOT NULL, priority INTEGER NOT NULL, queued_at INTEGER NOT NULL, last_sent_at INTEGER, attempts INTEGER NOT NULL DEFAULT 0, delivered_at INTEGER, receipt BLOB, abandoned_at INTEGER ) STRICT
 CREATE TABLE identities ( pubkey BLOB PRIMARY KEY, created_at INTEGER NOT NULL, metadata BLOB ) STRICT
 CREATE TABLE issued_receipts ( presentation_hash BLOB NOT NULL PRIMARY KEY, receipt_envelope BLOB NOT NULL, issued_at INTEGER NOT NULL , outcome_authors BLOB NOT NULL DEFAULT x'', delivery_id BLOB) STRICT
 CREATE TABLE kv ( key TEXT PRIMARY KEY, value BLOB ) STRICT

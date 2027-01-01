@@ -35,7 +35,7 @@ use rrn_ledger::transaction::{
 use rrn_protocol::airtime::Priority;
 use rrn_protocol::binding::SmsBinding;
 use rrn_protocol::bundle::{Bundle, EntryEnvelope};
-use rrn_protocol::delivery::SealedAnswer;
+use rrn_protocol::delivery::{SealedAnswer, SealedDelivery};
 use rrn_protocol::outbox::{OutboxEntry, SignedOutboxEntry};
 use rrn_protocol::paper::{
     encode_chunks_with_budget, sms_chunk_budget_bytes, PaperKind, PaperReassembler,
@@ -54,6 +54,26 @@ const PASSPHRASE: &str = "sms-carrier-passphrase";
 const START: i64 = 1_000_000;
 const WINDOW: u64 = 60;
 const MEMBER: &str = "+15550100200";
+
+/// `bundle` sealed to `station`, as its author's device hands it to a carrier.
+fn sealed(bundle: Bundle, station: &Keypair) -> Vec<u8> {
+    let delivery = SealedDelivery::seal(&bundle, &station.public_key()).unwrap();
+    delivery.as_bytes().to_vec()
+}
+
+/// The text messages carrying each of `entries`, sealed to `station` on its own:
+/// a delivery has one author (ADR-0047).
+fn texts(entries: &[SignedOutboxEntry], station: &Keypair, now: i64) -> Vec<String> {
+    entries
+        .iter()
+        .flat_map(|entry| {
+            let bundle = Bundle::new(vec![EntryEnvelope::from_signed(entry)], now);
+            let delivery = sealed(bundle, station);
+            encode_chunks_with_budget(PaperKind::Bundle, &delivery, sms_chunk_budget_bytes(4))
+                .unwrap()
+        })
+        .collect()
+}
 
 /// The receipt in a sealed answer, opened by the member it answers.
 fn opened(answer: Vec<u8>, member: &Keypair, station: &Keypair) -> SignedReceipt {
@@ -181,35 +201,20 @@ async fn run_cert_spend_over_sms() {
         },
         &b,
     );
-    let bundle_bytes = Bundle::new(
-        vec![
-            EntryEnvelope::from_signed(&outbox_entry(
-                &operator,
-                0,
-                Hash::from_bytes([0u8; 32]),
-                &spend,
-                clock.now(),
-            )),
-            EntryEnvelope::from_signed(&outbox_entry(
-                &b,
-                0,
-                Hash::from_bytes([0u8; 32]),
-                &conf,
-                clock.now(),
-            )),
-        ],
-        clock.now(),
-    )
-    .encode();
-
-    // The member's phone chunks the bundle for SMS and texts it over a lossy carrier.
+    // The phones seal each member's delivery and text it over a lossy carrier.
     let member = Msisdn::parse(MEMBER).unwrap();
-    let chunks =
-        encode_chunks_with_budget(PaperKind::Bundle, &bundle_bytes, sms_chunk_budget_bytes(4))
-            .unwrap();
+    let now = clock.now();
+    let chunks = texts(
+        &[
+            outbox_entry(&operator, 0, Hash::from_bytes([0u8; 32]), &spend, now),
+            outbox_entry(&b, 0, Hash::from_bytes([0u8; 32]), &conf, now),
+        ],
+        &operator,
+        now,
+    );
     assert!(
-        chunks.len() > 1,
-        "the bundle should span several SMS chunks"
+        chunks.len() > 2,
+        "the deliveries should span several SMS chunks"
     );
 
     let mut relay = SmsRelay::new(
@@ -234,7 +239,7 @@ async fn run_cert_spend_over_sms() {
     let bound = BoundSenders::new(); // open mode
 
     // Drive re-send rounds until both sealed answers reassemble on the member
-    // side. SMS has no ack: the member re-texts the bundle each round; the
+    // side. SMS has no ack: the member re-texts the deliveries each round; the
     // station re-ingests idempotently and queues the same receipts, sealed again,
     // which the carrier eventually carries back intact. A persistent member-side reassembler
     // fed the *new* texts each round gets the HashMismatch-reset recovery a real
@@ -249,8 +254,7 @@ async fn run_cert_spend_over_sms() {
         }
         for c in relay.poll(now, &bound).unwrap() {
             assert_eq!(c.kind, PaperKind::Bundle);
-            // One sealed answer for each of the two authors.
-            for answer in station.core().ingest_bundle_bytes(c.bytes).await {
+            for answer in station.core().ingest_delivery_bytes(c.bytes).await {
                 relay
                     .queue_payload(&member, PaperKind::Receipt, &answer, Priority::Economic)
                     .unwrap();
@@ -267,6 +271,15 @@ async fn run_cert_spend_over_sms() {
             }
         }
         consumed = sent.len();
+        // Each member's delivery crosses on its own, so the confirmation can
+        // arrive before its payment; it is refused then and admitted when sent
+        // again.
+        receipts.retain(|r| {
+            r.payload
+                .outcomes
+                .iter()
+                .all(|o| !matches!(o.disposition, Disposition::Refused { .. }))
+        });
         if receipts.len() == 2 {
             break;
         }
@@ -333,9 +346,11 @@ async fn sms_binding_admits_via_ingest_and_flips_the_registry() {
             now,
         ))],
         now,
-    )
-    .encode();
-    let answers = station.core().ingest_bundle_bytes(forged_bundle).await;
+    );
+    let answers = station
+        .core()
+        .ingest_delivery_bytes(sealed(forged_bundle, &operator))
+        .await;
     let signed = opened(answers[0].clone(), &mallory, &operator);
     assert!(
         matches!(
@@ -346,9 +361,9 @@ async fn sms_binding_admits_via_ingest_and_flips_the_registry() {
     );
     assert!(station.core().sms_bound_senders().await.is_empty());
 
-    // B self-signs its own binding; admitted through the normal DTN front door.
+    // B self-signs its own binding. Handed over unsealed it is not taken.
     let binding = SignedPayload::sign(SmsBinding::new(b_addr, MEMBER, now), &b);
-    let bundle = Bundle::new(
+    let plain = Bundle::new(
         vec![EntryEnvelope::from_signed(&outbox_entry(
             &b,
             0,
@@ -359,7 +374,24 @@ async fn sms_binding_admits_via_ingest_and_flips_the_registry() {
         now,
     )
     .encode();
-    let answers = station.core().ingest_bundle_bytes(bundle).await;
+    assert!(station.core().ingest_delivery_bytes(plain).await.is_empty());
+    assert!(station.core().sms_bound_senders().await.is_empty());
+
+    // Sealed to the station it is admitted through the normal DTN front door.
+    let bundle = Bundle::new(
+        vec![EntryEnvelope::from_signed(&outbox_entry(
+            &b,
+            0,
+            Hash::from_bytes([0u8; 32]),
+            &binding,
+            now,
+        ))],
+        now,
+    );
+    let answers = station
+        .core()
+        .ingest_delivery_bytes(sealed(bundle, &operator))
+        .await;
     let signed = opened(answers[0].clone(), &b, &operator);
     let first_receipt = signed.clone();
     assert!(
@@ -388,9 +420,11 @@ async fn sms_binding_admits_via_ingest_and_flips_the_registry() {
             now,
         ))],
         now,
-    )
-    .encode();
-    let replay = station.core().ingest_bundle_bytes(again).await;
+    );
+    let replay = station
+        .core()
+        .ingest_delivery_bytes(sealed(again, &operator))
+        .await;
     assert_eq!(
         opened(replay[0].clone(), &b, &operator),
         first_receipt,
@@ -416,9 +450,11 @@ async fn sms_binding_admits_via_ingest_and_flips_the_registry() {
             EntryEnvelope::from_signed(&rebind_entry),
         ],
         now + 10,
-    )
-    .encode();
-    let answers = station.core().ingest_bundle_bytes(rebind_bundle).await;
+    );
+    let answers = station
+        .core()
+        .ingest_delivery_bytes(sealed(rebind_bundle, &operator))
+        .await;
     let signed = opened(answers[0].clone(), &b, &operator);
     assert!(
         matches!(
@@ -466,7 +502,7 @@ async fn run_gateway_loop_bridge() {
     let b_addr = addr(&b);
     let member = Msisdn::parse(MEMBER).unwrap();
 
-    // A plain payment bundle (operator proposes 250 to B, B confirms), offline.
+    // A plain payment (operator proposes 250 to B, B confirms), offline.
     let prop = SignedProposal::sign(
         TransactionProposal::new(
             a_addr,
@@ -487,29 +523,14 @@ async fn run_gateway_loop_bridge() {
         },
         &b,
     );
-    let bundle = Bundle::new(
-        vec![
-            EntryEnvelope::from_signed(&outbox_entry(
-                &operator,
-                0,
-                Hash::from_bytes([0u8; 32]),
-                &prop,
-                now,
-            )),
-            EntryEnvelope::from_signed(&outbox_entry(
-                &b,
-                0,
-                Hash::from_bytes([0u8; 32]),
-                &conf,
-                now,
-            )),
+    let chunks = texts(
+        &[
+            outbox_entry(&operator, 0, Hash::from_bytes([0u8; 32]), &prop, now),
+            outbox_entry(&b, 0, Hash::from_bytes([0u8; 32]), &conf, now),
         ],
+        &operator,
         now,
-    )
-    .encode();
-    let chunks =
-        encode_chunks_with_budget(PaperKind::Bundle, &bundle, sms_chunk_budget_bytes(4)).unwrap();
-
+    );
     // A shared, faultless gateway: the test holds one Arc handle to inject/inspect,
     // the relay owns another. Push the inbound bundle chunks, then spawn the bridge.
     let gateway = Arc::new(MockSmsGateway::new(SmsFaults::none(1)));

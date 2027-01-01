@@ -43,12 +43,16 @@ fn sheet_pdf_is_well_formed() {
             caption: vec!["AAAAAAAA  2/2".to_string(), "bundle".to_string()],
         },
     ];
-    let pdf = render_sheet_pdf(&items).expect("render");
+    let pdf = render_sheet_pdf(&items, Some(FROM_LINE)).expect("render");
     assert!(pdf.starts_with(b"%PDF-1.4"));
     assert!(pdf.ends_with(b"%%EOF\n"));
     let s = String::from_utf8_lossy(&pdf);
     assert!(s.contains("/Type /Catalog"));
     assert!(s.contains("startxref"));
+    assert!(
+        s.contains("(From: ____"),
+        "a line for the courier to fill in"
+    );
 }
 
 #[test]

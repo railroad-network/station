@@ -79,38 +79,6 @@ impl Priority {
     pub const ORDER: [Priority; 3] = [Priority::Economic, Priority::Governance, Priority::Bulk];
 }
 
-/// Classifies a signed record `kind` discriminator (`"rrn.<area>.<name>"`) into a
-/// pacing [`Priority`]. Money moves first, governance second, the rest last; an
-/// unknown kind is [`Priority::Bulk`] — the safe default, since misclassifying
-/// *down* only ever delays a frame, never a settlement.
-///
-/// A **bundle** carries several records and takes the highest priority among
-/// them ([`bundle_priority`]); a station sending over a constrained carrier should
-/// therefore assemble single-class bundles (the DTN wiring does).
-pub fn classify(kind: &str) -> Priority {
-    // Money and its proof.
-    if kind.starts_with("rrn.tx.") || kind.starts_with("rrn.credit.") || kind == "rrn.dtn.receipt" {
-        return Priority::Economic;
-    }
-    // Governance and disputes.
-    if kind.starts_with("rrn.gov.") || kind.starts_with("rrn.dispute.") {
-        return Priority::Governance;
-    }
-    Priority::Bulk
-}
-
-/// The highest [`Priority`] among a bundle's carried records — the class the whole
-/// bundle is paced at. A bundle whose records cannot be decoded (it should never
-/// happen post-validation) is treated as [`Priority::Bulk`], never elevated.
-pub fn bundle_priority(bundle: &crate::bundle::Bundle) -> Priority {
-    bundle
-        .record_kinds()
-        .into_iter()
-        .map(|k| classify(&k))
-        .min() // min discriminant == highest priority (Economic = 0)
-        .unwrap_or(Priority::Bulk)
-}
-
 /// The sustained rate and burst ceiling a [`PacedSender`] paces to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AirtimeBudget {
@@ -508,57 +476,6 @@ mod tests {
 
     fn ep(s: &str) -> Endpoint {
         Endpoint::new(s)
-    }
-
-    #[test]
-    fn classify_maps_kinds_to_classes() {
-        // Economic: money and its proof.
-        for k in [
-            "rrn.tx.proposal",
-            "rrn.tx.confirmation",
-            "rrn.tx.settlement",
-            "rrn.tx.cancellation",
-            "rrn.tx.contract_charge",
-            "rrn.tx.dispute",
-            "rrn.credit.certificate",
-            "rrn.credit.cert_request",
-            "rrn.credit.cert_return",
-            "rrn.credit.equivocation",
-            "rrn.credit.equivocation_verdict",
-            "rrn.dtn.receipt",
-        ] {
-            assert_eq!(classify(k), Priority::Economic, "{k}");
-        }
-        // Governance and disputes.
-        for k in [
-            "rrn.gov.proposal",
-            "rrn.gov.vote",
-            "rrn.gov.charter",
-            "rrn.gov.proposal_cosign",
-            "rrn.gov.proposal_implemented",
-            "rrn.gov.emergency_declaration",
-            "rrn.gov.emergency_cosign",
-            "rrn.gov.emergency_activated",
-            "rrn.gov.emergency_refused",
-            "rrn.gov.emergency_declaration_admitted",
-            "rrn.dispute.verdict",
-            "rrn.dispute.escalation",
-            "rrn.dispute.equivocation_ballot",
-            "rrn.dispute.equivocation_reseat",
-            "rrn.dispute.escalation_ballot",
-        ] {
-            assert_eq!(classify(k), Priority::Governance, "{k}");
-        }
-        // Everything else, including unknowns and the raw outbox wrapper, is Bulk.
-        for k in [
-            "rrn.market.listing",
-            "rrn.rep.snapshot",
-            "rrn.dtn.outbox",
-            "nonsense",
-            "",
-        ] {
-            assert_eq!(classify(k), Priority::Bulk, "{k}");
-        }
     }
 
     #[test]

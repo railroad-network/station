@@ -97,7 +97,7 @@ use rrn_storage::log::{AppendLog, StoredPayload};
 use rrn_protocol::airtime::Priority;
 use rrn_protocol::binding::{self, TransportBinding};
 use rrn_protocol::bundle::Bundle;
-use rrn_protocol::delivery::SealedAnswer;
+use rrn_protocol::delivery::{DeliveryError, SealedAnswer, SealedDelivery};
 use rrn_protocol::outbox;
 use rrn_protocol::receipt::{
     self, DeliveryReceipt, Disposition, Outcome, RefusalReason, SignedReceipt,
@@ -300,12 +300,12 @@ pub enum Command {
         /// the subscriber gets no answer.
         reply: oneshot::Sender<Result<Option<Vec<u8>>, ChannelError>>,
     },
-    /// Ingest a DTN bundle that came over a carrier, the same front door as
-    /// `bundle_submit`; reply with the sealed answers to send back.
-    IngestBundle {
-        /// The reassembled bundle bytes.
+    /// Open and ingest a sealed delivery that came over a carrier; reply with
+    /// the sealed answers to send back.
+    IngestDelivery {
+        /// The reassembled delivery.
         bytes: Vec<u8>,
-        /// A sealed answer for each author; none on a malformed bundle.
+        /// The sealed answer to its author; none where it was not taken.
         reply: oneshot::Sender<Vec<Vec<u8>>>,
     },
     /// The current SMS sender registry (bound MSISDNs), derived from the log.
@@ -484,16 +484,16 @@ impl CoreHandle {
         rx.await.unwrap_or(0)
     }
 
-    /// Ingests a DTN bundle that came over a carrier and returns the sealed
-    /// answers to send back, one for each author in it (ADR-0047). None if the
-    /// bundle was malformed or no entry in it verified, if this station is a
+    /// Opens and ingests a sealed delivery that came over a carrier and returns
+    /// the sealed answers to send back (ADR-0047). None if the delivery was not
+    /// sealed to this station or no entry in it verified, if this station is a
     /// replica, if ingest failed, or if the core stopped. Idempotent (ADR-0020
     /// §3).
-    pub async fn ingest_bundle_bytes(&self, bytes: Vec<u8>) -> Vec<Vec<u8>> {
+    pub async fn ingest_delivery_bytes(&self, bytes: Vec<u8>) -> Vec<Vec<u8>> {
         let (reply, rx) = oneshot::channel();
         if self
             .tx
-            .send(Command::IngestBundle { bytes, reply })
+            .send(Command::IngestDelivery { bytes, reply })
             .is_err()
         {
             return Vec::new();
@@ -1036,30 +1036,30 @@ impl Core {
                 let n = self.do_prune_receipts();
                 let _ = reply.send(n);
             }
-            Command::IngestBundle { bytes, reply } => {
-                // A read-replica admits nothing (ADR-0020 §7): a bundle that
+            Command::IngestDelivery { bytes, reply } => {
+                // A read-replica admits nothing (ADR-0020 §7): a delivery that
                 // arrives over a transport (Reticulum or SMS) is not ingested,
                 // and no answer is returned. Both carriers already treat an
-                // empty reply as "send nothing" — the bundle is a misroute
+                // empty reply as "send nothing" — the delivery is a misroute
                 // (bindings name the *writer*'s destination), so dropping it
                 // silently is correct; the sender re-couriers to the writer.
                 if self.role == crate::config::StationRole::Replica {
                     tracing::warn!(
-                        "dropping a DTN bundle: this station is a read-replica and admits \
-                             nothing (ADR-0020 §7) — bundles belong to the community's writer"
+                        "dropping a delivery: this station is a read-replica and admits \
+                             nothing (ADR-0020 §7) — deliveries belong to the community's writer"
                     );
                     let _ = reply.send(Vec::new());
                     return ControlFlow::Continue(());
                 }
                 let now = self.clock.now();
                 let answers = self
-                    .ingest_bundle(&bytes, now)
-                    .and_then(|stored| self.sealed_answers(&stored, None))
+                    .ingest_delivery(bytes, now)
+                    .and_then(|(stored, _)| self.sealed_answers(&stored))
                     .unwrap_or_else(|e| {
                         // The peer has already been framing-acked, so a lost
-                        // bundle here is not re-driven — log it (a transient DB
+                        // delivery here is not re-driven — log it (a transient DB
                         // error must not vanish silently).
-                        tracing::warn!(error = ?e, "ingest of a carried DTN bundle failed");
+                        tracing::warn!(error = %e, "a carried delivery was not ingested");
                         Vec::new()
                     });
                 let _ = reply.send(answers);
@@ -1259,6 +1259,7 @@ impl Core {
             // uses and answers with a signed delivery receipt, and a sealed answer
             // for each author to carry back.
             "bundle_submit" => self.m_bundle_submit(req),
+            "delivery_submit" => self.m_delivery_submit(req),
             // DTN receipt pickup (ADR-0020 §3): a courier fetches pending
             // receipts to carry back (bumps fetched count, never confirms), and
             // the operator confirms delivery of its own-wallet records' receipts.
@@ -1643,7 +1644,7 @@ impl Core {
 
     // --- station-originated DTN push (ADR-0013, ADR-0020) -----------------
 
-    /// `dtn_push` (operator / Unix socket): originate an outbound DTN bundle push
+    /// `dtn_push` (operator / Unix socket): originate an outbound delivery push
     /// to a named peer over the Reticulum transport. The peer is `endpoint_hex` (a
     /// bare Reticulum destination, the bench path) **or** `rrn_address` (resolved
     /// through the log-derived binding directory). Returns an accepted/**queued**
@@ -1651,33 +1652,22 @@ impl Core {
     /// later, sealed to the member (see `dtn_pushes` / `rrn dtn status`).
     fn m_dtn_push(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::DtnPushParams = parse_params(req)?;
-        let bundle_bytes =
-            unhex(&params.bundle_hex).ok_or_else(|| invalid_params("bundle_hex is not hex"))?;
+        let bytes =
+            unhex(&params.delivery_hex).ok_or_else(|| invalid_params("delivery_hex is not hex"))?;
 
-        // A malformed bundle is INVALID_PARAMS, never queued. The push id is
-        // the delivery id, which the peer's answer names (ADR-0047).
-        let bundle = Bundle::decode(&bundle_bytes)
-            .map_err(|e| invalid_params(format!("bundle does not decode: {e}")))?;
-        let records = bundle.entries.len();
-        if records == 0 {
-            return Err(invalid_params("bundle carries no records; nothing to push"));
-        }
-        let mut record_hashes = Vec::with_capacity(records * 32);
-        for env in &bundle.entries {
-            let signed = env
-                .to_signed()
-                .map_err(|e| invalid_params(format!("bundle entry is malformed: {e}")))?;
-            // One answer is kept for a push, and entries that do not verify get
-            // none, so neither would ever tell its member anything.
-            if outbox::validate(&signed).is_err() || env.signer != bundle.entries[0].signer {
-                return Err(invalid_params(
-                    "a push carries one member's entries, each with a good signature",
-                ));
-            }
-            record_hashes.extend_from_slice(&signed.payload.record_hash().to_bytes());
-        }
-        let push_id = Hash::of(&bundle_bytes).to_bytes();
-        let priority = rrn_protocol::airtime::bundle_priority(&bundle);
+        // Anything but a sealed delivery is INVALID_PARAMS, never queued: a push
+        // goes over a carrier, which takes no plain form (ADR-0047). What it
+        // holds is sealed to the peer, so nothing more can be checked here.
+        let delivery = SealedDelivery::parse(bytes).map_err(|e| {
+            invalid_params(match e {
+                DeliveryError::NotSealed => "a push carries a sealed delivery, and this is not \
+                     sealed: export it again with `rrn wallet export bundle`"
+                    .to_string(),
+                e => format!("not a sealed delivery: {e}"),
+            })
+        })?;
+        // The push id is the delivery id, which the peer's answer names.
+        let push_id = delivery.id().to_bytes();
 
         // Resolve the peer: exactly one of endpoint_hex / rrn_address. An
         // operator-supplied destination is normalized to lowercase hex (the
@@ -1721,7 +1711,7 @@ impl Core {
         if let Some(existing) = PushStore::new(&self.db).get(&push_id).map_err(internal)? {
             if existing.peer != endpoint || existing.expected_station != expected_station {
                 return Err(invalid_params(
-                    "this bundle is already queued to a different peer or identity; \
+                    "this delivery is already queued to a different peer or identity; \
                      a push is keyed by its bytes",
                 ));
             }
@@ -1732,7 +1722,6 @@ impl Core {
                 push_id_hex: hex(&push_id),
                 queued: existing.is_pending(),
                 state: state.to_string(),
-                records,
                 signalled,
             });
         }
@@ -1744,9 +1733,9 @@ impl Core {
                 &push_id,
                 &endpoint,
                 expected_station.as_ref(),
-                &bundle_bytes,
-                &record_hashes,
-                priority_to_i64(priority),
+                delivery.as_bytes(),
+                // What it holds cannot be seen from here, and it may be money.
+                priority_to_i64(Priority::Economic),
                 now,
             )
             .map_err(internal)?;
@@ -1767,7 +1756,6 @@ impl Core {
             push_id_hex: hex(&push_id),
             queued: true,
             state: "pending".to_string(),
-            records,
             signalled,
         })
     }
@@ -1802,8 +1790,8 @@ impl Core {
     }
 
     /// `dtn_pushes` (operator / Unix socket): the tracked outbound pushes for
-    /// `rrn dtn status` — peer, record count, state (pending/answered/abandoned)
-    /// and attempts. What the answer says is the member's to read.
+    /// `rrn dtn status` — peer, state (pending/answered/abandoned) and
+    /// attempts. What the answer says is the member's to read.
     fn m_dtn_pushes(&self) -> Result<serde_json::Value, Refusal> {
         let rows = PushStore::new(&self.db).all().map_err(internal)?;
         let pushes = rows
@@ -1813,7 +1801,6 @@ impl Core {
                 rpc::DtnPushRow {
                     push_id_hex: hex(&row.push_id),
                     peer: row.peer,
-                    records: (row.record_hashes.len() / 32),
                     state: state.to_string(),
                     attempts: row.attempts,
                     queued_at: row.queued_at,
@@ -4935,9 +4922,9 @@ impl Core {
         resolved
     }
 
-    /// `bundle_submit` (operator / Unix socket): ingest a DTN bundle handed over
-    /// by a courier and answer with the signed delivery receipt and the sealed
-    /// answers to carry back, both hex.
+    /// `bundle_submit` (operator / Unix socket): ingest a DTN bundle, which stays
+    /// on this machine, and answer with the signed delivery receipt and the
+    /// sealed answers to carry back, both hex.
     fn m_bundle_submit(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::BundleSubmitParams = parse_params(req)?;
         let bundle_bytes =
@@ -4947,7 +4934,7 @@ impl Core {
             .ingest_bundle(&bundle_bytes, now)
             .map_err(BundleIngestError::refusal)?;
         let answers = self
-            .sealed_answers(&stored, None)
+            .sealed_answers(&stored)
             .map_err(BundleIngestError::refusal)?;
         ok(&rpc::BundleSubmitResult {
             receipt_hex: hex(&stored.envelope),
@@ -4955,47 +4942,49 @@ impl Core {
         })
     }
 
-    /// `bundle_submit` (paired mobile / sealed channel): the authenticated mobile
-    /// is a **courier** here, not the author — the carried records may be signed
-    /// by other members, so this does not bind the record signer to the mobile.
-    /// The pairing gate (already cleared before dispatch) is the DoS boundary;
-    /// per-entry signatures are the integrity boundary (ADR-0020 §3). What it
-    /// gets back about its own entries is a receipt; about another author's, an
-    /// answer sealed to them to carry back (ADR-0047). Where no entry verified,
-    /// so that there is nobody to seal to, it gets the whole receipt.
+    /// `delivery_submit` (operator / Unix socket): open and ingest a sealed
+    /// delivery that a courier brought (ADR-0047). Says whose it was, which only
+    /// this station can tell.
+    fn m_delivery_submit(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
+        let params: rpc::DeliverySubmitParams = parse_params(req)?;
+        let bytes =
+            unhex(&params.delivery_hex).ok_or_else(|| invalid_params("delivery_hex is not hex"))?;
+        let now = self.clock.now();
+        let (stored, author) = self
+            .ingest_delivery(bytes, now)
+            .map_err(BundleIngestError::refusal)?;
+        let answers = self
+            .sealed_answers(&stored)
+            .map_err(BundleIngestError::refusal)?;
+        ok(&rpc::DeliverySubmitResult {
+            receipt_hex: hex(&stored.envelope),
+            answers_hex: answers.iter().map(|a| hex(a)).collect(),
+            author: Address::from_public_key(author).to_string(),
+        })
+    }
+
+    /// `bundle_submit` (paired mobile / sealed channel): ingest the paired
+    /// member's own entries and answer with their receipt. The channel is sealed
+    /// already, so the bundle is not, and it takes no other member's entries:
+    /// those travel sealed to the station (ADR-0047).
     fn channel_bundle_submit(
         &mut self,
         envelope: &RequestEnvelope,
     ) -> Result<serde_json::Value, Refusal> {
         let bundle_bytes = hex_param(&envelope.params, "bundle_hex")?;
+        let bundle = Bundle::decode(&bundle_bytes)
+            .map_err(|e| BundleIngestError::Malformed(e.to_string()).refusal())?;
+        if bundle.entries.iter().any(|e| e.signer != envelope.signer) {
+            return Err(invalid_params(
+                "this channel takes the paired member's own records; hand another member's \
+                 delivery to the station operator",
+            ));
+        }
         let now = self.clock.now();
         let stored = self
             .ingest_bundle(&bundle_bytes, now)
             .map_err(BundleIngestError::refusal)?;
-        let outcomes = receipt::decode_signed(&stored.envelope)
-            .map_err(internal)?
-            .payload
-            .outcomes;
-        tracing::info!(
-            courier = %Address::from_public_key(envelope.signer),
-            outcomes = %summarize_outcomes(&outcomes),
-            "bundle carried by a paired member"
-        );
-        let courier = envelope.signer.to_bytes();
-        let answers = self
-            .sealed_answers(&stored, Some(&courier))
-            .map_err(BundleIngestError::refusal)?;
-        let mut reply = serde_json::json!({
-            "answers_hex": answers.iter().map(|a| hex(a)).collect::<Vec<_>>(),
-        });
-        let authors = &stored.outcome_authors;
-        if authors.contains(&courier) || authors.iter().all(|a| *a == UNATTESTED) {
-            let receipt = self
-                .receipt_for_author(&stored, &courier)
-                .map_err(BundleIngestError::refusal)?;
-            reply["receipt_hex"] = hex(&receipt).into();
-        }
-        Ok(reply)
+        Ok(serde_json::json!({ "receipt_hex": hex(&stored.envelope) }))
     }
 
     /// The signed receipt `author` is given: the stored one, unless it also
@@ -5041,16 +5030,12 @@ impl Core {
         Ok(answer.as_bytes().to_vec())
     }
 
-    /// A sealed answer for each author `stored` has outcomes for, but `except`.
-    fn sealed_answers(
-        &self,
-        stored: &StoredReceipt,
-        except: Option<&[u8; 32]>,
-    ) -> Result<Vec<Vec<u8>>, BundleIngestError> {
+    /// A sealed answer for each author `stored` has outcomes for.
+    fn sealed_answers(&self, stored: &StoredReceipt) -> Result<Vec<Vec<u8>>, BundleIngestError> {
         let authors: BTreeSet<&[u8; 32]> = stored
             .outcome_authors
             .iter()
-            .filter(|a| **a != UNATTESTED && Some(*a) != except)
+            .filter(|a| **a != UNATTESTED)
             .collect();
         authors
             .into_iter()
@@ -5352,7 +5337,55 @@ impl Core {
     ) -> Result<StoredReceipt, BundleIngestError> {
         let bundle = Bundle::decode(bundle_bytes)
             .map_err(|e| BundleIngestError::Malformed(e.to_string()))?;
-        let delivery_id = Some(Hash::of(bundle_bytes).to_bytes());
+        self.ingest_entries(&bundle, Hash::of(bundle_bytes), now)
+    }
+
+    /// Opens a delivery sealed to this station and ingests what it holds, under
+    /// the id of the sealed bytes. Returns its one author with the receipt.
+    fn ingest_delivery(
+        &self,
+        bytes: Vec<u8>,
+        now: i64,
+    ) -> Result<(StoredReceipt, PublicKey), BundleIngestError> {
+        let delivery = SealedDelivery::parse(bytes).map_err(|e| self.not_taken(e))?;
+        let opened = delivery
+            .open(self.station_keypair().secret_key())
+            .map_err(|e| self.not_taken(e))?;
+        let stored = self.ingest_entries(&opened.bundle, delivery.id(), now)?;
+        Ok((stored, opened.author))
+    }
+
+    /// Tells the operator what a delivery this station does not take may be,
+    /// and what its member should do.
+    fn not_taken(&self, why: DeliveryError) -> BundleIngestError {
+        let station = self.wallet.address;
+        BundleIngestError::NotTaken(match why {
+            DeliveryError::NotSealed => "not sealed: it was made by an older wallet. Update `rrn` \
+                 and export again"
+                .into(),
+            DeliveryError::NotForThisKey => format!(
+                "this station cannot open it: it was sealed to another station, or altered on the \
+                 way. This station is {station}. The member should run `rrn wallet status`, \
+                 compare the station address, and export again"
+            ),
+            DeliveryError::UnknownVersion(version) => format!(
+                "sealed in form {version}, which this station does not read: update the station, \
+                 or, if the sheet is damaged, have the member export again"
+            ),
+            DeliveryError::WrongForm => "this is a station's answer on its way back to a member, \
+                 not a delivery"
+                .into(),
+            why => format!("damaged ({why}). The member should export again"),
+        })
+    }
+
+    fn ingest_entries(
+        &self,
+        bundle: &Bundle,
+        delivery_id: Hash,
+        now: i64,
+    ) -> Result<StoredReceipt, BundleIngestError> {
+        let delivery_id = Some(delivery_id.to_bytes());
 
         // Decode each carried entry once, up front, and capture the envelope
         // bytes (for the presentation hash) and the record hash (for dedup and
@@ -5957,7 +5990,7 @@ impl Core {
             out.push(PushToSend {
                 push_id: row.push_id,
                 to: Endpoint(row.peer),
-                bundle: row.bundle,
+                delivery: row.bundle,
                 priority: priority_from_i64(row.priority),
             });
         }
@@ -8271,15 +8304,26 @@ const KIND_EMERGENCY_LAPSE: &str = "rrn.gov.emergency_lapse";
 enum BundleIngestError {
     /// The bundle bytes did not decode as a valid [`Bundle`].
     Malformed(String),
+    /// A delivery that is not one this station opens; says what it may be.
+    NotTaken(String),
     /// A storage failure occurred mid-ingest; no trustworthy receipt is possible.
     Internal(String),
+}
+
+impl std::fmt::Display for BundleIngestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BundleIngestError::Malformed(m) => write!(f, "malformed bundle: {m}"),
+            BundleIngestError::NotTaken(m) | BundleIngestError::Internal(m) => f.write_str(m),
+        }
+    }
 }
 
 impl BundleIngestError {
     fn refusal(self) -> Refusal {
         match self {
-            BundleIngestError::Malformed(m) => invalid_params(format!("malformed bundle: {m}")),
             BundleIngestError::Internal(m) => internal(m),
+            refused => invalid_params(refused.to_string()),
         }
     }
 }
@@ -9214,34 +9258,6 @@ fn normalize_destination_hex(s: &str) -> Result<String, Refusal> {
         return Err(invalid_params("destination hex must not be empty"));
     }
     Ok(s)
-}
-
-/// A one-line summary of a delivery receipt's per-record outcomes, for the log,
-/// e.g. `"2 admitted, 1 refused"`.
-fn summarize_outcomes(outcomes: &[Outcome]) -> String {
-    let (mut admitted, mut known, mut refused) = (0u32, 0u32, 0u32);
-    for o in outcomes {
-        match o.disposition {
-            Disposition::Admitted { .. } => admitted += 1,
-            Disposition::Known { .. } => known += 1,
-            Disposition::Refused { .. } => refused += 1,
-        }
-    }
-    let mut parts = Vec::new();
-    if admitted > 0 {
-        parts.push(format!("{admitted} admitted"));
-    }
-    if known > 0 {
-        parts.push(format!("{known} known"));
-    }
-    if refused > 0 {
-        parts.push(format!("{refused} refused"));
-    }
-    if parts.is_empty() {
-        "no records".to_string()
-    } else {
-        parts.join(", ")
-    }
 }
 
 /// The stored `dtn_pushes.priority` discriminant for an airtime [`Priority`].
@@ -14260,16 +14276,24 @@ mod tests {
             (reader, hex(&opened.receipt_bytes))
         };
 
-        // A third member carries it over the paired channel: answers to carry,
-        // and no receipt of anyone's.
+        // The paired channel takes a member's own records, so neither a third
+        // member nor one of the two authors can carry it there.
         let bundle_hex = encode_bundle(&entries, 1000);
-        let carry = envelope(
-            &courier,
-            "bundle_submit",
-            serde_json::json!({ "bundle_hex": bundle_hex }),
-        );
-        let reply = core.route_channel_method(&carry).unwrap();
-        assert!(reply.get("receipt_hex").is_none(), "{reply}");
+        let before = AppendLog::new(&core.db).tail().unwrap();
+        for member in [&courier, &alice] {
+            let env = envelope(
+                member,
+                "bundle_submit",
+                serde_json::json!({ "bundle_hex": bundle_hex }),
+            );
+            let refusal = core.route_channel_method(&env).unwrap_err();
+            assert_eq!(refusal.code(), rpc::INVALID_PARAMS);
+        }
+        assert_eq!(AppendLog::new(&core.db).tail().unwrap(), before);
+
+        // The operator socket takes it whole and answers each author.
+        let params = serde_json::json!({ "bundle_hex": bundle_hex });
+        let reply = call(&mut core, "bundle_submit", params);
         let mut carried: Vec<(usize, String)> = reply["answers_hex"]
             .as_array()
             .unwrap()
@@ -14300,21 +14324,6 @@ mod tests {
                 "{mine}"
             );
         }
-
-        // An author who carries it gets their own receipt, and the other's
-        // answer to carry.
-        let own = envelope(
-            &alice,
-            "bundle_submit",
-            serde_json::json!({ "bundle_hex": bundle_hex }),
-        );
-        let reply = core.route_channel_method(&own).unwrap();
-        let receipt = unhex(reply["receipt_hex"].as_str().unwrap()).unwrap();
-        let outcomes = receipt::decode_signed(&receipt).unwrap().payload.outcomes;
-        assert_eq!(outcomes.len(), 1);
-        assert_eq!(outcomes[0].record_hash, records[0]);
-        assert_eq!(reply["answers_hex"].as_array().unwrap().len(), 1);
-        assert_eq!(read(reply["answers_hex"][0].as_str().unwrap()).0, 1);
     }
 
     /// The receipt round trip (ADR-0020 §3): Bob signs a proposal offline;
@@ -18494,54 +18503,58 @@ mod tests {
 
     // --- station-originated DTN push (ADR-0013, ADR-0020) -----------------
 
-    /// The delivery id of `entries` bundled at 1000, which is their push id.
-    fn push_id_of(entries: &[SignedOutboxEntry]) -> [u8; 32] {
-        Hash::of(&unhex(&encode_bundle(entries, 1000)).unwrap()).to_bytes()
-    }
-
-    fn concat_record_hashes(entries: &[SignedOutboxEntry]) -> Vec<u8> {
-        let mut v = Vec::with_capacity(entries.len() * 32);
-        for e in entries {
-            v.extend_from_slice(&e.payload.record_hash().to_bytes());
-        }
-        v
-    }
-
-    /// A single-record proposal bundle from `alice` to `bob`, for push tests.
+    /// A single-record proposal chain from `alice` to `bob`, for push tests.
     fn one_record_bundle(alice: &Keypair, bob: &Keypair) -> Vec<SignedOutboxEntry> {
         let proposal = member_proposal(alice, bob, 300, 0, 900, 900 + 1_000_000);
         vec![outbox_entry(alice, 0, zero(), &proposal, 900)]
     }
 
+    /// `entries` bundled at 1000 and sealed to `station`.
+    fn sealed_to(station: &PublicKey, entries: &[SignedOutboxEntry]) -> Vec<u8> {
+        let envs = entries.iter().map(EntryEnvelope::from_signed).collect();
+        let delivery = SealedDelivery::seal(&Bundle::new(envs, 1000), station).unwrap();
+        delivery.as_bytes().to_vec()
+    }
+
+    /// A delivery for a station elsewhere, which a push cannot look inside.
+    fn pushed_delivery() -> Vec<u8> {
+        let alice = Keypair::generate();
+        let bob = Keypair::generate();
+        sealed_to(
+            &Keypair::generate().public_key(),
+            &one_record_bundle(&alice, &bob),
+        )
+    }
+
+    /// A push goes over a carrier, which takes no plain form (ADR-0047).
     #[test]
-    fn dtn_push_refuses_a_malformed_bundle() {
-        let mut core = test_core();
-        let err = call_err(
-            &mut core,
-            "dtn_push",
-            serde_json::json!({ "bundle_hex": "zzzz", "endpoint_hex": "deadbeef" }),
-        );
-        assert_eq!(err.code, rpc::INVALID_PARAMS);
-        // A well-formed-hex but non-bundle payload is also INVALID_PARAMS.
-        let err = call_err(
-            &mut core,
-            "dtn_push",
-            serde_json::json!({ "bundle_hex": "00010203", "endpoint_hex": "deadbeef" }),
-        );
-        assert_eq!(err.code, rpc::INVALID_PARAMS);
+    fn dtn_push_takes_only_a_sealed_delivery() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let mut core = test_core().with_dtn_outbound(tx);
+        let alice = Keypair::generate();
+        let bob = Keypair::generate();
+        let plain = encode_bundle(&one_record_bundle(&alice, &bob), 1000);
+        for (delivery_hex, said) in [
+            ("zzzz".to_string(), "not hex"),
+            ("00010203".to_string(), "not a sealed delivery"),
+            (plain, "this is not sealed"),
+        ] {
+            let params =
+                serde_json::json!({ "delivery_hex": delivery_hex, "endpoint_hex": "deadbeef" });
+            let err = call_err(&mut core, "dtn_push", params);
+            assert_eq!(err.code, rpc::INVALID_PARAMS);
+            assert!(err.message.contains(said), "{}", err.message);
+        }
     }
 
     #[test]
     fn dtn_push_refuses_when_no_transport_configured() {
         let mut core = test_core(); // no dtn_outbound set
-        let alice = Keypair::generate();
-        let bob = Keypair::generate();
-        let entries = one_record_bundle(&alice, &bob);
-        let bundle_hex = encode_bundle(&entries, 1000);
+        let delivery_hex = hex(&pushed_delivery());
         let err = call_err(
             &mut core,
             "dtn_push",
-            serde_json::json!({ "bundle_hex": bundle_hex, "endpoint_hex": "deadbeef" }),
+            serde_json::json!({ "delivery_hex": delivery_hex, "endpoint_hex": "deadbeef" }),
         );
         assert_eq!(err.code, rpc::INVALID_PARAMS);
         assert!(err.message.contains("no DTN transport configured"));
@@ -18551,15 +18564,12 @@ mod tests {
     fn dtn_push_requires_exactly_one_peer_identifier() {
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let mut core = test_core().with_dtn_outbound(tx);
-        let alice = Keypair::generate();
-        let bob = Keypair::generate();
-        let entries = one_record_bundle(&alice, &bob);
-        let bundle_hex = encode_bundle(&entries, 1000);
+        let delivery_hex = hex(&pushed_delivery());
         // Neither.
         let err = call_err(
             &mut core,
             "dtn_push",
-            serde_json::json!({ "bundle_hex": bundle_hex.clone() }),
+            serde_json::json!({ "delivery_hex": delivery_hex.clone() }),
         );
         assert_eq!(err.code, rpc::INVALID_PARAMS);
         // Both.
@@ -18567,7 +18577,7 @@ mod tests {
             &mut core,
             "dtn_push",
             serde_json::json!({
-                "bundle_hex": bundle_hex,
+                "delivery_hex": delivery_hex,
                 "endpoint_hex": "deadbeef",
                 "rrn_address": "rrn1xyz"
             }),
@@ -18575,48 +18585,21 @@ mod tests {
         assert_eq!(err.code, rpc::INVALID_PARAMS);
     }
 
-    /// A push gets one answer back and no reason for a refusal of the whole, so
-    /// it carries one member's entries, each of which verifies.
-    #[test]
-    fn dtn_push_takes_one_members_verified_entries() {
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let mut core = test_core().with_dtn_outbound(tx);
-        let alice = Keypair::generate();
-        let bob = Keypair::generate();
-        let mut entries = one_record_bundle(&alice, &bob);
-        let mut unsigned = entries[0].clone();
-        unsigned.signer = bob.public_key();
-        entries.extend(one_record_bundle(&bob, &alice));
-        for refused in [entries, vec![unsigned]] {
-            let params = serde_json::json!({
-                "bundle_hex": encode_bundle(&refused, 1000),
-                "endpoint_hex": "deadbeef",
-            });
-            assert_eq!(
-                call_err(&mut core, "dtn_push", params).code,
-                rpc::INVALID_PARAMS
-            );
-        }
-    }
-
     #[test]
     fn dtn_push_queues_and_signals_and_status_reflects_it() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let mut core = test_core().with_dtn_outbound(tx);
-        let alice = Keypair::generate();
-        let bob = Keypair::generate();
-        let entries = one_record_bundle(&alice, &bob);
-        let expect_id = hex(&push_id_of(&entries));
-        let bundle_hex = encode_bundle(&entries, 1000);
+        let delivery = pushed_delivery();
+        let expect_id = hex(&Hash::of(&delivery).to_bytes());
+        let delivery_hex = hex(&delivery);
 
         let result = call(
             &mut core,
             "dtn_push",
-            serde_json::json!({ "bundle_hex": bundle_hex, "endpoint_hex": "deadbeef" }),
+            serde_json::json!({ "delivery_hex": delivery_hex, "endpoint_hex": "deadbeef" }),
         );
         assert_eq!(result["queued"], true);
         assert_eq!(result["state"], "pending");
-        assert_eq!(result["records"], 1);
         assert_eq!(result["signalled"], true);
         assert_eq!(result["push_id_hex"], expect_id);
 
@@ -18632,27 +18615,25 @@ mod tests {
         assert_eq!(pushes.len(), 1);
         assert_eq!(pushes[0]["state"], "pending");
         assert_eq!(pushes[0]["peer"], "deadbeef");
-        assert_eq!(pushes[0]["records"], 1);
 
-        // A re-push of the identical presentation to the SAME peer is idempotent
+        // A re-push of the identical delivery to the SAME peer is idempotent
         // (still one row) and returns the existing row's state.
-        let bundle_hex = encode_bundle(&entries, 1000);
         let again = call(
             &mut core,
             "dtn_push",
-            serde_json::json!({ "bundle_hex": bundle_hex.clone(), "endpoint_hex": "deadbeef" }),
+            serde_json::json!({ "delivery_hex": delivery_hex.clone(), "endpoint_hex": "deadbeef" }),
         );
         assert_eq!(again["state"], "pending");
         let status = call(&mut core, "dtn_pushes", serde_json::json!({}));
         assert_eq!(status["pushes"].as_array().unwrap().len(), 1);
 
-        // The same bundle to a DIFFERENT peer collides on its push row and is
+        // The same delivery to a DIFFERENT peer collides on its push row and is
         // refused (a push is keyed by its bytes), not silently kept on the
         // first peer.
         let conflict = call_err(
             &mut core,
             "dtn_push",
-            serde_json::json!({ "bundle_hex": bundle_hex, "endpoint_hex": "beefdead" }),
+            serde_json::json!({ "delivery_hex": delivery_hex, "endpoint_hex": "beefdead" }),
         );
         assert_eq!(conflict.code, rpc::INVALID_PARAMS);
         assert!(conflict.message.contains("different peer"));
@@ -18662,30 +18643,15 @@ mod tests {
     fn dtn_push_normalizes_uppercase_endpoint_hex() {
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let mut core = test_core().with_dtn_outbound(tx);
-        let alice = Keypair::generate();
-        let bob = Keypair::generate();
-        let bundle_hex = encode_bundle(&one_record_bundle(&alice, &bob), 1000);
+        let delivery_hex = hex(&pushed_delivery());
         let _ = call(
             &mut core,
             "dtn_push",
-            serde_json::json!({ "bundle_hex": bundle_hex, "endpoint_hex": "DEADBEEF" }),
+            serde_json::json!({ "delivery_hex": delivery_hex, "endpoint_hex": "DEADBEEF" }),
         );
         // Stored lowercase, so a lowercase carrier-reported source correlates.
         let status = call(&mut core, "dtn_pushes", serde_json::json!({}));
         assert_eq!(status["pushes"][0]["peer"], "deadbeef");
-    }
-
-    #[test]
-    fn dtn_push_refuses_an_empty_bundle() {
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let mut core = test_core().with_dtn_outbound(tx);
-        let empty = hex(&Bundle::new(vec![], 1000).encode());
-        let err = call_err(
-            &mut core,
-            "dtn_push",
-            serde_json::json!({ "bundle_hex": empty, "endpoint_hex": "deadbeef" }),
-        );
-        assert_eq!(err.code, rpc::INVALID_PARAMS);
     }
 
     #[test]
@@ -18722,16 +18688,14 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let mut core = test_core().with_dtn_outbound(tx);
         let station = core.wallet.address.to_string();
-        let alice = Keypair::generate();
-        let bob = Keypair::generate();
-        let bundle_hex = encode_bundle(&one_record_bundle(&alice, &bob), 1000);
+        let delivery_hex = hex(&pushed_delivery());
 
         // Unbound address → typed miss.
         let unknown = Address::from_public_key(Keypair::generate().public_key()).to_string();
         let err = call_err(
             &mut core,
             "dtn_push",
-            serde_json::json!({ "bundle_hex": bundle_hex.clone(), "rrn_address": unknown }),
+            serde_json::json!({ "delivery_hex": delivery_hex.clone(), "rrn_address": unknown }),
         );
         assert_eq!(err.code, rpc::INVALID_PARAMS);
         assert!(err.message.contains("no known transport binding"));
@@ -18745,7 +18709,7 @@ mod tests {
         let result = call(
             &mut core,
             "dtn_push",
-            serde_json::json!({ "bundle_hex": bundle_hex, "rrn_address": station }),
+            serde_json::json!({ "delivery_hex": delivery_hex, "rrn_address": station }),
         );
         assert_eq!(result["queued"], true);
         // The push row pins the expected station and points at the resolved dest.
@@ -18854,31 +18818,24 @@ mod tests {
     /// answered. It is sealed to the member, so the relay checks nothing else.
     #[test]
     fn dtn_receipt_correlation_and_negatives() {
-        // Receiver B ingests a bundle and answers it.
+        // Receiver B takes a delivery and answers it.
         let recv = test_core();
         let alice = Keypair::generate();
         let bob = Keypair::generate();
         let entries = one_record_bundle(&alice, &bob);
-        let bundle_bytes = unhex(&encode_bundle(&entries, 1000)).unwrap();
-        let answer_to = |bundle: &[u8]| {
-            let stored = recv.ingest_bundle(bundle, 1000).unwrap();
-            recv.sealed_answers(&stored, None).unwrap().remove(0)
+        let here = recv.station_pubkey();
+        let answer_to = |delivery: Vec<u8>| {
+            let (stored, _) = recv.ingest_delivery(delivery, 1000).unwrap();
+            recv.sealed_answers(&stored).unwrap().remove(0)
         };
-        let answer = answer_to(&bundle_bytes);
-        let push_id = push_id_of(&entries);
+        let delivery = sealed_to(&here, &entries);
+        let push_id = Hash::of(&delivery).to_bytes();
+        let answer = answer_to(delivery.clone());
 
         let tracking = |peer: &str| {
             let sender = test_core();
             PushStore::new(&sender.db)
-                .insert(
-                    &push_id,
-                    peer,
-                    None,
-                    &bundle_bytes,
-                    &concat_record_hashes(&entries),
-                    0,
-                    500,
-                )
+                .insert(&push_id, peer, None, &delivery, 0, 500)
                 .unwrap();
             sender
         };
@@ -18903,7 +18860,7 @@ mod tests {
         assert!(!answered(&sender));
 
         // The answer to another delivery of the same records.
-        let other = answer_to(&unhex(&encode_bundle(&entries, 1001)).unwrap());
+        let other = answer_to(sealed_to(&here, &entries));
         assert!(!sender.do_dtn_receipt(&other, &Endpoint::new("b")));
 
         // Not a sealed answer at all: the plain receipt, and junk.
@@ -18918,7 +18875,7 @@ mod tests {
         let core = test_core(); // clock = 1000
         let store_insert = |id: &[u8; 32], queued_at: i64| {
             PushStore::new(&core.db)
-                .insert(id, "peer", None, b"bundle", &[0u8; 32], 0, queued_at)
+                .insert(id, "peer", None, b"bundle", 0, queued_at)
                 .unwrap();
         };
         let fresh = [1u8; 32];
@@ -18946,7 +18903,7 @@ mod tests {
         let core = test_core(); // clock = 1000
         let id = [7u8; 32];
         PushStore::new(&core.db)
-            .insert(&id, "peer", None, b"bundle", &[0u8; 32], 0, 0)
+            .insert(&id, "peer", None, b"bundle", 0, 0)
             .unwrap();
         // Age 1000 > TTL 100 → abandoned.
         assert!(core.do_dtn_pending_pushes(100, None).is_empty());
@@ -20178,29 +20135,6 @@ mod tests {
             disposition_of(&mut core, &carried),
             Disposition::Known { .. }
         ));
-    }
-
-    #[test]
-    fn the_station_logs_who_carried_a_bundle() {
-        let mut core = test_core();
-        let (courier, member) = (Keypair::generate(), Keypair::generate());
-        let entry = binding_entry(&member, 0, zero(), &"a".repeat(32));
-        let env = envelope(
-            &courier,
-            "bundle_submit",
-            serde_json::json!({ "bundle_hex": encode_bundle(&[entry], NOW) }),
-        );
-
-        let (reply, logged) = logged_at(tracing::Level::INFO, || {
-            core.dispatch_channel_call(&env, &reply_binding(&env))
-        });
-
-        assert!(reply.error.is_none());
-        let line = logged
-            .iter()
-            .find(|l| l.contains(&kaddr(&courier).to_string()))
-            .unwrap_or_else(|| panic!("no line names the courier: {logged:?}"));
-        assert!(line.contains("1 refused"), "{line}");
     }
 
     fn errors_logged<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {

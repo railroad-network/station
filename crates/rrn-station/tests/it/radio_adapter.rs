@@ -2,11 +2,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
+use rrn_crypto::keypair::Keypair;
 use rrn_station::rpc_client::UnixClient;
 use rrn_station::station::{Station, StationParams};
 use rrn_station::Clock;
 
-use crate::reticulum_spike::build_bundle;
+use crate::reticulum_spike::sealed_delivery;
 
 const RNSD: &str = "#!/bin/sh\n\
     if [ \"$1\" = --version ]; then echo 'rnsd 1.5.2'; exit 0; fi\n\
@@ -89,7 +90,7 @@ exec cat > "$config_dir/sent-$n"
         .call(
             "dtn_push",
             serde_json::json!({
-                "bundle_hex": hex(&build_bundle(1).encode()),
+                "delivery_hex": hex(&sealed_delivery(1, &Keypair::generate().public_key())),
                 "endpoint_hex": destination,
             }),
         )
