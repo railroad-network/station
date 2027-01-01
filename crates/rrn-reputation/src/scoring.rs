@@ -23,9 +23,10 @@
 //!   transaction or another member: the vouches it signed (at `issued_at`), plus
 //!   the confirmations it signed as a receiver, credited once the transaction
 //!   settles (at `settled_at`). Each counts as accurate *unless later
-//!   proven wrong*: a dispute upheld against a confirmation (ADR-0014) both strips
-//!   its positive credit and levies a penalty, dragging the dimension below
-//!   neutral — the "proven wrong" negative event ADR-0009 always reserved for this
+//!   proven wrong*: a dispute upheld against a confirmation (ADR-0014) strips its
+//!   positive credit and, unless the confirmer raised the dispute, levies a
+//!   penalty, at most one a week for each member who proposed (ADR-0046). That is
+//!   the "proven wrong" negative event ADR-0009 always reserved for this
 //!   dimension, and the forfeiture the Tier-2 stake finally pays. A proven
 //!   equivocation zeroes this dimension too (ADR-0021 §5 / ADR-0025).
 //!

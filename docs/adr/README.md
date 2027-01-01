@@ -90,6 +90,7 @@ scheme (ADR-0017 renumbered: Phase 2 is now single-community resilience).
 | [0042](0042-a-receiver-delivers-the-certificate-backed-spend-it-confirms.md) | A receiver delivers the certificate-backed spend it confirms | Accepted |
 | [0043](0043-a-jury-nobody-chooses-and-that-can-finish.md) | A jury nobody can choose, and that can finish | Accepted |
 | [0044](0044-a-case-is-seen-by-the-people-in-it.md) | A case is seen by the people in it | Accepted |
+| [0046](0046-only-a-false-confirmation-costs-standing.md) | Only a false confirmation costs standing | Accepted |
 
 See also [`docs/threat-model.md`](../threat-model.md) for the project's living
 threat model, which references decisions recorded here, and the docs site's

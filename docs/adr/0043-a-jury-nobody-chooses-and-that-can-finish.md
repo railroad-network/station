@@ -162,3 +162,8 @@ seat.
 - [ADR-0038](0038-enrollment-and-standing-accrual.md) — enrollment, anchoring and
   recusal.
 - Threat model — "Who is called to judge a case".
+
+## Amended by ADR-0046 (Accepted, 2027-01-01)
+
+[ADR-0046](0046-only-a-false-confirmation-costs-standing.md) decides the second
+point under "Left open", the penalty.
