@@ -3552,16 +3552,31 @@ inherited standing.
   that a key now enrolled was once ended as one. That exposes several members' trade histories inside another
   member's bundle. A succinct proof of a voucher's standing is the later
   improvement.
-- *Residual risk (portable penalties):* an exported history carries what the
-  member, their anchor chain and whoever vouched for either paid for vouching
-  for a fake (ADR-0051), as of the export. It carries no equivocation records, and upheld-dispute cancellations only for the selected
-  transactions, so a verifier can read an identity whose history is only partly
-  selected higher than the exporter does — a convicted equivocator, or a voucher
-  off the anchor chain whose penalties came from other trades — and can then
-  form an anchoring edge the exporter did not, reading the subject uncapped.
-  Nothing consumes an exported history yet; the portable-standing work
-  (ADR-0032) must carry the penalty evidence of every voucher a bundle names
-  before it is relied on.
+- *Residual risk (portable penalties):* an exported history carries the upheld
+  disputes (ADR-0046) lost by the member and everyone on their anchor chain, and
+  what they and whoever vouched for either paid for vouching for a fake
+  (ADR-0051), as of the export. It carries no equivocation record, for anybody,
+  so a convicted equivocator reads as unpunished, the member included. Nor does
+  it carry a dispute that a voucher off the anchor chain lost over a payment with
+  somebody else, which would show a third party's payment. A verifier can read
+  such an identity higher than the exporter does, and can then form an anchoring
+  edge the exporter did not, reading the subject uncapped. Nothing consumes an
+  exported history yet; the portable-standing work (ADR-0032) must close the
+  equivocation gap and decide the other before it relies on one.
+- *Threat: the exporting station shapes the history.* It signs the selection, so
+  it can leave entries out, a lost dispute among them. It also lists which upheld
+  disputes the confirmer raised, and the verifier cannot check that list, the
+  dispute records staying behind. *Mitigation:* a dispute the list says nothing
+  about costs its confirmer, and a list naming a payment with no upheld dispute
+  in the history is refused. *Residual:* accepted, as ADR-0032 accepts a home
+  station's selective export.
+- *Information disclosure — who raised a dispute.* For each upheld dispute a
+  history carries, its reader learns which of the two parties raised it: the
+  confirmer if the root lists the payment, and the other party otherwise. They
+  already see the payment with its parties, amount and note, and that a dispute
+  voided it. No word of the dispute, a response or a ruling travels. This is an
+  exception to ADR-0044, and it reaches people who did not ask for the history:
+  the member's counterparties, and the members of the anchor chain and theirs.
 
 #### Reading a score over the mobile channel
 

@@ -10,11 +10,13 @@ use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_identity::attestation::Attestation;
 use rrn_identity::vouch::{VouchBody, VouchKind};
+use rrn_ledger::dispute::DisputeRecord;
 use rrn_ledger::enrollment::{
     append_enrollment, sign_fake_revocation, EnrollmentAction, EnrollmentBasis,
 };
 use rrn_ledger::settlement::SettlementRecord;
-use rrn_ledger::transaction::{TransactionConfirmation, TransactionProposal};
+use rrn_ledger::state::{CancelReason, CancellationRecord};
+use rrn_ledger::transaction::{TransactionConfirmation, TransactionId, TransactionProposal};
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
@@ -112,6 +114,57 @@ pub fn settle_trade(
     };
     log.append(SignedPayload::sign(settlement, station), settled_at)
         .expect("append settlement");
+}
+
+/// Appends a payment from `from` to `to` that `to` confirmed, a dispute of it
+/// raised by `raiser`, and the station's cancellation upholding that dispute at
+/// `at`. `nonce` is the sender's proposal nonce and must be fresh for `from`.
+pub fn upheld_dispute(
+    db: &Database,
+    station: &Keypair,
+    from: &Keypair,
+    to: &Keypair,
+    raiser: &Keypair,
+    nonce: u64,
+    at: i64,
+) -> TransactionId {
+    let mut log = AppendLog::new(db);
+    let proposal = TransactionProposal::new(
+        addr(from),
+        addr(to),
+        TRADE_CENTI,
+        None,
+        nonce,
+        1,
+        i64::MAX / 2,
+    );
+    let pid = proposal.id;
+    log.append(SignedPayload::sign(proposal, from), at)
+        .expect("append proposal");
+    let confirmation = TransactionConfirmation {
+        proposal_id: pid,
+        confirmer: addr(to),
+        confirmed_at: at,
+    };
+    log.append(SignedPayload::sign(confirmation, to), at)
+        .expect("append confirmation");
+    let dispute = DisputeRecord {
+        proposal_id: pid,
+        raiser: addr(raiser),
+        reason: "goods never arrived".into(),
+        evidence_hash: None,
+        opened_at: at,
+    };
+    log.append(SignedPayload::sign(dispute, raiser), at)
+        .expect("append dispute");
+    let cancellation = CancellationRecord {
+        proposal_id: pid,
+        reason: CancelReason::DisputeUpheld,
+        cancelled_at: at,
+    };
+    log.append(SignedPayload::sign(cancellation, station), at)
+        .expect("append cancellation");
+    pid
 }
 
 /// Appends a vouch from `voucher` for `subject`, issued at `at`.

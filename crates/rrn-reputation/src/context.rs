@@ -65,7 +65,11 @@ use rrn_ledger::escrow::{
     EquivocationId, EquivocationRecord, EquivocationVerdictRecord, VerdictDecision,
     EQUIVOCATION_KIND, EQUIVOCATION_VERDICT_KIND,
 };
-use rrn_ledger::state::{CancelReason, Enrollments, LedgerSnapshot, TransactionState};
+use rrn_ledger::state::{
+    CancelReason, CancellationRecord, Enrollments, LedgerSnapshot, TransactionState,
+    CANCELLATION_KIND,
+};
+use rrn_ledger::transaction::{TransactionId, TransactionProposal};
 use rrn_storage::db::Database;
 use rrn_storage::log::{AppendLog, LogEntry};
 
@@ -122,6 +126,23 @@ struct Event {
     /// Log seq of the entry that brought the event into the prefix.
     seq: u64,
     vouch_subject: Option<Address>,
+}
+
+/// Counts an upheld dispute against whoever confirmed `proposal`'s payment
+/// (ADR-0046). Penalties are not gated on enrollment (ADR-0038 §8).
+fn charge(
+    penalties: &mut HashMap<Address, HashMap<Address, Vec<Event>>>,
+    proposal: &TransactionProposal,
+    ruled_at: i64,
+    seq: u64,
+) {
+    let ruling = Event {
+        time: ruled_at,
+        seq,
+        vouch_subject: None,
+    };
+    let proposers = penalties.entry(proposal.receiver).or_default();
+    proposers.entry(proposal.sender).or_default().push(ruling);
 }
 
 /// One eligible vouch in the prefix (ADR-0038 §8): voucher and subject distinct,
@@ -298,21 +319,16 @@ impl Evidence {
                     if admission.dispute_raiser == Some(confirmer) {
                         continue;
                     }
-                    // Penalties are not gated on enrollment (ADR-0038 §8).
-                    let ruling = Event {
-                        time: *cancelled_at,
-                        // Always set by the cancellation that produced this
-                        // state; were it missing, counting the penalty in
-                        // every prefix errs toward lower standing.
-                        seq: admission.cancellation_seq.unwrap_or(0),
-                        vouch_subject: None,
-                    };
-                    dispute_penalties
-                        .entry(confirmer)
-                        .or_default()
-                        .entry(proposal.payload.sender)
-                        .or_default()
-                        .push(ruling);
+                    // Always set by the cancellation that produced this state;
+                    // were it missing, counting the penalty in every prefix
+                    // errs toward lower standing.
+                    let seq = admission.cancellation_seq.unwrap_or(0);
+                    charge(
+                        &mut dispute_penalties,
+                        &proposal.payload,
+                        *cancelled_at,
+                        seq,
+                    );
                 }
                 _ => {}
             }
@@ -533,6 +549,28 @@ impl ScoringContext {
     /// Builds a context over the log prefix `[1, max_seq]`, pinning station-signed
     /// records to `station` (ADR-0020). `max_seq == u64::MAX` covers the whole log.
     pub fn new(db: &Database, station: &PublicKey, max_seq: u64) -> Result<Self> {
+        Self::read(db, station, max_seq, None)
+    }
+
+    /// A context over the replay of a portable history, which holds no dispute
+    /// record. The ledger therefore leaves a payment whose dispute was upheld as
+    /// confirmed, and the penalty is read off its `dispute_upheld` cancellation:
+    /// it costs the confirmer unless the payment is one of `confirmer_raised`
+    /// (ADR-0046).
+    pub(crate) fn of_history(
+        db: &Database,
+        station: &PublicKey,
+        confirmer_raised: &HashSet<TransactionId>,
+    ) -> Result<Self> {
+        Self::read(db, station, u64::MAX, Some(confirmer_raised))
+    }
+
+    fn read(
+        db: &Database,
+        station: &PublicKey,
+        max_seq: u64,
+        confirmer_raised: Option<&HashSet<TransactionId>>,
+    ) -> Result<Self> {
         let log = AppendLog::new(db);
         let station = *station;
         let (mut source, whole) = Source::of(db, &station, max_seq)?;
@@ -550,7 +588,11 @@ impl ScoringContext {
         // vouchers/subjects (unbounded), plus what evidence not yet read counts
         // of them (bounded to `max_seq`). Each entry is parsed once and
         // dispatched on its `kind` discriminator; a malformed entry is skipped.
-        let kinds = [VOUCH_KIND_TAG, EQUIVOCATION_KIND, EQUIVOCATION_VERDICT_KIND];
+        let mut kinds = vec![VOUCH_KIND_TAG, EQUIVOCATION_KIND, EQUIVOCATION_VERDICT_KIND];
+        if confirmer_raised.is_some() {
+            kinds.push(CANCELLATION_KIND);
+        }
+        let mut charged: HashSet<TransactionId> = HashSet::new();
         for entry in log.iter_kinds(1, &kinds) {
             let entry = entry?;
             let signer = entry.payload.signer;
@@ -590,6 +632,30 @@ impl ScoringContext {
             let Unread {
                 evidence, ledger, ..
             } = unread.as_mut();
+
+            if kind == CANCELLATION_KIND {
+                let (Some(raised), Ok(record)) =
+                    (confirmer_raised, CancellationRecord::try_from(cbor))
+                else {
+                    continue;
+                };
+                let id = record.proposal_id;
+                if record.reason != CancelReason::DisputeUpheld || raised.contains(&id) {
+                    continue;
+                }
+                let Some(TransactionState::Confirmed { proposal, .. }) = ledger.get(&id) else {
+                    continue;
+                };
+                if charged.insert(id) {
+                    charge(
+                        &mut evidence.dispute_penalties,
+                        &proposal.payload,
+                        record.cancelled_at,
+                        entry.seq,
+                    );
+                }
+                continue;
+            }
 
             if kind == EQUIVOCATION_KIND {
                 let Ok(record) = EquivocationRecord::try_from(cbor) else {
@@ -1578,12 +1644,15 @@ mod tests {
     use rrn_storage::migrations;
 
     use crate::model::BAND_MEMBER_MIN;
-    use crate::portability::{export_history_at, verify_history};
+    use crate::portability::{export_history_at, verify_history, PortableReputationHistory};
     use crate::sybil::ANCHOR_DIMENSION_CAP;
     use crate::testutil::{
-        enroll, establish_members, retire, revoke, revoke_fake, settle_trade, vouch, WEEK,
+        enroll, establish_members, retire, revoke, revoke_fake, settle_trade, upheld_dispute,
+        vouch, WEEK,
     };
     use proptest::prelude::*;
+    use rrn_crypto::serialize::from_canonical_bytes_if_kind;
+    use rrn_ledger::transaction::PROPOSAL_KIND;
 
     const MONTH: i64 = 30 * 86_400;
 
@@ -2528,6 +2597,37 @@ mod tests {
         assert!(ctx(&w.db, &w.station).is_anchored(&addr(&w.newcomer), decided));
     }
 
+    /// Holds `history` to carrying the payment behind every penalty in `charged`
+    /// against `people`, its member and their anchor chain. Then says whether it
+    /// also carries those against everybody else who vouched in it. Without one
+    /// of those, the verifier can read a voucher off the chain higher than the
+    /// station does.
+    fn carries_penalties(
+        history: &PortableReputationHistory,
+        people: &[Address],
+        charged: &[(Address, TransactionId)],
+    ) -> std::result::Result<bool, TestCaseError> {
+        let mut givers: HashSet<Address> = HashSet::new();
+        let mut carried: HashSet<TransactionId> = HashSet::new();
+        for entry in &history.log_entries {
+            let bytes = &entry.payload.bytes;
+            if let Ok(Some(_)) = from_canonical_bytes_if_kind::<Vouch>(bytes, VOUCH_KIND_TAG) {
+                givers.insert(Address::from_public_key(entry.payload.signer));
+            }
+            let proposal =
+                from_canonical_bytes_if_kind::<TransactionProposal>(bytes, PROPOSAL_KIND);
+            if let Ok(Some(proposal)) = proposal {
+                carried.insert(proposal.id);
+            }
+        }
+        let mut all = true;
+        for (confirmer, id) in charged.iter().filter(|(_, id)| !carried.contains(id)) {
+            prop_assert!(!people.contains(confirmer), "no penalty {:?}", id);
+            all &= !givers.contains(confirmer);
+        }
+        Ok(all)
+    }
+
     #[derive(Clone, Debug)]
     enum Happens {
         Vouch(usize, usize),
@@ -2536,6 +2636,14 @@ mod tests {
         Fake(usize),
         Enroll(usize),
         PaysNobody(usize),
+        /// A payment upheld as disputed, once or twice between the same two:
+        /// raised by the payer, or by the confirmer, which costs nobody.
+        Disputed {
+            payer: usize,
+            confirmer: usize,
+            confirmer_raised: bool,
+            twice: bool,
+        },
     }
 
     fn happens() -> impl Strategy<Value = Happens> {
@@ -2546,6 +2654,14 @@ mod tests {
             2 => (0usize..6).prop_map(Happens::Fake),
             2 => (0usize..6).prop_map(Happens::Enroll),
             6 => (0usize..6).prop_map(Happens::PaysNobody),
+            4 => (0usize..6, 0usize..6, any::<bool>(), any::<bool>()).prop_map(
+                |(payer, confirmer, confirmer_raised, twice)| Happens::Disputed {
+                    payer,
+                    confirmer,
+                    confirmer_raised,
+                    twice,
+                }
+            ),
         ]
     }
 
@@ -2595,6 +2711,7 @@ mod tests {
 
             let mut nonces = [0u64; 6];
             let mut marks = Vec::new();
+            let mut charged: Vec<(Address, TransactionId)> = Vec::new();
             for (w, happenings) in weeks.iter().enumerate() {
                 let week = GIVEN_AT + (w as i64 + 1) * WEEK;
                 let tail = || AppendLog::new(&db).tail().unwrap().unwrap().seq;
@@ -2612,6 +2729,30 @@ mod tests {
                         Happens::Retire(m) => retire(&db, &station, &addr(&members[m]), now),
                         Happens::Revoke(m) => revoke(&db, &station, &addr(&members[m]), now),
                         Happens::Fake(m) => revoke_fake(&db, &station, &addr(&members[m]), now),
+                        Happens::Disputed {
+                            payer,
+                            confirmer,
+                            confirmer_raised,
+                            twice,
+                        } if payer != confirmer => {
+                            let raiser = if confirmer_raised { confirmer } else { payer };
+                            for _ in 0..=usize::from(twice) {
+                                let id = upheld_dispute(
+                                    &db,
+                                    &station,
+                                    &members[payer],
+                                    &members[confirmer],
+                                    &members[raiser],
+                                    nonces[payer],
+                                    now,
+                                );
+                                nonces[payer] += 1;
+                                if !confirmer_raised {
+                                    charged.push((addr(&members[confirmer]), id));
+                                }
+                            }
+                        }
+                        Happens::Disputed { .. } => {}
                         Happens::Enroll(m) => {
                             enroll(
                                 &db,
@@ -2639,11 +2780,15 @@ mod tests {
                 let c = ctx(&db, &station);
                 let member = &members[w % 6];
                 let history = export_history_at(&db, &addr(member), &station, now).unwrap();
-                prop_assert_eq!(
-                    verify_history(&history).unwrap(),
-                    c.score(&addr(member), now),
-                    "week {}", w
-                );
+                let mut people = c.anchor_chain(&addr(member), now);
+                people.push(addr(member));
+                if carries_penalties(&history, &people, &charged)? {
+                    prop_assert_eq!(
+                        verify_history(&history).unwrap(),
+                        c.score(&addr(member), now),
+                        "week {}", w
+                    );
+                }
                 marks.push((tail(), now, answers(&c, now)));
             }
             let whole = ctx(&db, &station);
@@ -2658,11 +2803,15 @@ mod tests {
                 for m in &members {
                     let who = addr(m);
                     let history = export_history_at(&db, &who, &station, now).unwrap();
-                    prop_assert_eq!(
-                        verify_history(&history).unwrap(),
-                        whole.score(&who, now),
-                        "at the end"
-                    );
+                    let mut people = whole.anchor_chain(&who, now);
+                    people.push(who);
+                    if carries_penalties(&history, &people, &charged)? {
+                        prop_assert_eq!(
+                            verify_history(&history).unwrap(),
+                            whole.score(&who, now),
+                            "at the end"
+                        );
+                    }
                 }
             }
             for (tail, now, answered) in marks {
