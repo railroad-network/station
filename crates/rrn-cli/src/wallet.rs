@@ -4281,14 +4281,26 @@ impl Wallet {
             .unwrap_or(MAX_BUNDLE_ENTRIES)
             .min(MAX_BUNDLE_ENTRIES);
         let mut store = OutboxStore::new(&self.db);
+        let own = self.address()?;
         let mut rows = Vec::new();
         for row in store.pending(&author, None)? {
             // A station refuses an entry it cannot verify each time it is sent,
             // and a carried copy or a confirmation would stay to be sent again.
             // Given up here, its record can be signed or carried afresh.
-            let replaceable =
-                row.record_kind == rrn_ledger::transaction::CONFIRMATION_KIND || is_carried(&row);
+            let replaceable = row.record_kind == rrn_ledger::transaction::CONFIRMATION_KIND
+                || carries_a_payment_from_another(&row, &own);
             if replaceable && !entry_verifies(&row) {
+                // A copy sent earlier may still arrive, so a payment request
+                // this confirms stays guarded against being paid by hand, as
+                // after the station's own refusal.
+                let confirmed = self.payments(std::slice::from_ref(&row))?;
+                let refusal = receipt::Outcome {
+                    record_hash: Hash::from_bytes(row.record_hash),
+                    disposition: Disposition::Refused {
+                        reason: RefusalReason::BadSignature,
+                    },
+                };
+                self.note_refused(&confirmed, &Default::default(), &[refusal])?;
                 store.supersede(&author, &row.record_hash)?;
                 eprintln!(
                     "{}: this wallet's entry for it is damaged, so no station would take it and \
@@ -4932,26 +4944,43 @@ fn wrapped_entry(row: &OutboxRow) -> Option<OutboxEntry> {
     Some(envelope.to_signed().ok()?.payload)
 }
 
+/// Whether `row` carries a payment that somebody else signed to `own`.
+fn carries_a_payment_from_another(row: &OutboxRow, own: &Address) -> bool {
+    row.record_kind == rrn_ledger::transaction::PROPOSAL_KIND
+        && is_carried(row)
+        // The member's own, with the signer's name damaged, is not another's.
+        && proposal_of(row).is_none_or(|p| p.sender != *own)
+}
+
 /// What a member does about a carried copy or a confirmation that was not sent.
 /// Another copy of it may have reached the station, so nothing here says that
 /// the payment went unpaid.
 fn after_a_damaged_entry(row: &OutboxRow) -> String {
-    let (tx_id, again) = match confirmed_id(row) {
-        Some(tx_id) => {
-            let again = format!(
-                "run `rrn wallet confirm {tx_id}` again (with `--accept-debit` for a payment \
-                 request, and `--from` and the file you used if the station does not have it). Do \
-                 not pay a requester any other way"
-            );
-            (tx_id, again)
-        }
-        // A carried proposal's record hash is its transaction id.
-        None => (
-            hex(&row.record_hash),
-            "confirm from the voucher again, or ask the payer to deliver the payment".to_string(),
-        ),
+    let look = |tx_id: &str| {
+        format!("Look at `rrn wallet transactions`: if {tx_id} is not there, or is pending")
     };
-    format!("Look at `rrn wallet transactions`: if {tx_id} is not there, or is pending, {again}.")
+    if row.record_kind != rrn_ledger::transaction::CONFIRMATION_KIND {
+        // A carried proposal's record hash is its transaction id.
+        return format!(
+            "{}, confirm from the voucher again, or ask the payer to deliver the payment.",
+            look(&hex(&row.record_hash))
+        );
+    }
+    // The id is taken only from a record that is still the one stored.
+    let intact =
+        wrapped_entry(row).is_some_and(|e| Hash::of(&e.record_bytes).to_bytes() == row.record_hash);
+    match confirmed_id(row).filter(|_| intact) {
+        Some(tx_id) => format!(
+            "{}, run `rrn wallet confirm {tx_id}` again (with `--accept-debit` for a payment \
+             request, and `--from` and the file you used if the station does not have it). Do not \
+             pay a requester any other way.",
+            look(&tx_id)
+        ),
+        None => "It is too damaged to say which payment it confirmed: look at `rrn wallet \
+                 transactions` for one waiting for your confirmation, and confirm that again. If \
+                 it was a payment request, do not pay the requester any other way."
+            .to_string(),
+    }
 }
 
 /// Whether the entry `row` holds passes the check a station makes of it.

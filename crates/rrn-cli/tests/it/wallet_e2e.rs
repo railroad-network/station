@@ -3265,6 +3265,39 @@ async fn a_confirmation_refused_as_forked_is_not_queued_again_in_its_old_entry()
     panic!("no attempt signed twice within one second");
 }
 
+/// A confirmation too damaged to say which payment it was for gets no advice
+/// meant for the other side, and another damaged record is not taken for a
+/// payment somebody else signed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_entry_is_described_by_what_it_was() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    let (seller_home, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    pair_and_confirm(&h, &seller_home, &seller).await;
+    wjson(&home, &["sync"]).await;
+    let request = submit_hand_signed(&h, &seller_home, &member, -500).await;
+    wjson(&home, &["confirm", &request, "--accept-debit"]).await;
+    wjson(&home, &["vote", &"ab".repeat(32), "yes"]).await;
+    let rows = wjson(&home, &["show", "--pending"]).await["rows"].clone();
+    let hash = |row: usize| rows[row]["record_hash"].as_str().unwrap().to_string();
+    damage(&home, &hash(0), |envelope| envelope.body = vec![0]);
+    // The vote now names another key as its record's signer.
+    damage(&home, &hash(1), |envelope| {
+        let mut entry: OutboxEntry =
+            rrn_crypto::serialize::from_canonical_bytes(&envelope.body).unwrap();
+        entry.record_signer = Keypair::generate().public_key();
+        envelope.body = rrn_crypto::serialize::to_canonical_bytes(entry);
+    });
+    wjson(&home, &["vote", &"cd".repeat(32), "yes"]).await;
+
+    let said = wsaid(&home, &["submit"]).await;
+    assert!(said.contains("do not pay"), "got: {said}");
+    assert!(!said.contains("voucher"), "got: {said}");
+    h.shutdown().await;
+}
+
 /// The same for the confirmation of a payment request, here leaving on paper.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_damaged_confirmation_of_a_request_is_not_exported() {
@@ -3293,6 +3326,10 @@ async fn a_damaged_confirmation_of_a_request_is_not_exported() {
             .all(|row| row["record_kind"] != "rrn.tx.confirmation"),
         "{left}"
     );
+    // Another copy of the confirmation may be on its way, so the request is
+    // still not to be paid by hand.
+    let refused = wfail(&home, Some(PASS), &["pay", &seller, "5.00"]).await;
+    assert!(refused.contains("not signed"), "got: {refused}");
 
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
     wjson(&home, &confirm).await;
