@@ -56,16 +56,20 @@ fn summarize(entry: &LogEntry, station: &PublicKey) -> HistoryEntry {
     }
 }
 
-/// `signer`/`station`: the rich, authoritative summary of a balance record
-/// (settlement, cancellation) — its amount and parties — is shown only when the
-/// community station signed it. A forged one falls through to the generic
-/// `kind`-tag naming, so it still names itself by its `kind` (e.g. "settlement")
-/// but carries none of the numbers a reader would take as real. History is
-/// presentation only and nothing here is authoritative, but it should not dress a
-/// forgery in the full detail of a genuine record.
+/// `signer`/`station`: the rich summary of a payment record — its amount and
+/// parties — is shown only when the member it names (proposal, confirmation) or
+/// the community station (settlement, cancellation) signed it. A forged one
+/// falls through to the generic `kind`-tag naming, so it still names itself by
+/// its `kind` (e.g. "settlement") but carries none of the numbers a reader would
+/// take as real. History is presentation only and nothing here is
+/// authoritative, but it should not dress a forgery in the full detail of a
+/// genuine record.
 fn decode_summary(bytes: &[u8], signer: &PublicKey, station: &PublicKey) -> (String, String) {
     let station_signed = signer == station;
-    if let Ok(p) = from_canonical_bytes::<TransactionProposal>(bytes) {
+    if let Some(p) = from_canonical_bytes::<TransactionProposal>(bytes)
+        .ok()
+        .filter(|p| signer == p.sender.public_key())
+    {
         return (
             "proposal".into(),
             format!(
@@ -77,7 +81,10 @@ fn decode_summary(bytes: &[u8], signer: &PublicKey, station: &PublicKey) -> (Str
             ),
         );
     }
-    if let Ok(c) = from_canonical_bytes::<TransactionConfirmation>(bytes) {
+    if let Some(c) = from_canonical_bytes::<TransactionConfirmation>(bytes)
+        .ok()
+        .filter(|c| signer == c.confirmer.public_key())
+    {
         return (
             "confirmation".into(),
             format!(
@@ -185,6 +192,9 @@ fn short_addr(addr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rrn_crypto::keypair::Keypair;
+    use rrn_crypto::serialize::to_canonical_bytes;
+    use rrn_identity::address::Address;
 
     #[test]
     fn fmt_commons_handles_sign_and_padding() {
@@ -218,6 +228,21 @@ mod tests {
             friendly_kind("weird"),
             ("weird".to_string(), "weird".to_string())
         );
+    }
+
+    #[test]
+    fn a_proposal_its_sender_did_not_sign_is_only_named() {
+        let (alice, mallory) = (Keypair::generate(), Keypair::generate());
+        let address = Address::from_public_key(alice.public_key());
+        let proposal = TransactionProposal::new(address, address, 500, None, 0, 1, 2);
+        let bytes = to_canonical_bytes(proposal);
+        let station = Keypair::generate().public_key();
+
+        let (_, genuine) = decode_summary(&bytes, &alice.public_key(), &station);
+        assert!(genuine.contains("5.00 Commons"), "{genuine}");
+        let (kind, copy) = decode_summary(&bytes, &mallory.public_key(), &station);
+        assert_eq!(kind, "proposal");
+        assert!(!copy.contains("Commons"), "{copy}");
     }
 
     #[test]

@@ -6720,15 +6720,20 @@ impl Core {
         signed
             .verify()
             .map_err(|_| invalid_params("vouch signature does not verify"))?;
-        // A vouch is scored at its signed `issued_at`, so the door bounds it to
-        // the station clock, both ways (ADR-0038 §9). A phone whose clock is off
-        // by more than the tolerance cannot vouch until it is corrected.
         let now = self.clock.now();
-        check_issued_at(signed.payload.issued_at, now, CLOCK_SKEW_TOLERANCE_SECS)
-            .map_err(|_| invalid_params(VOUCH_ISSUED_AT_REFUSAL))?;
         let vouch_id = hex(&signed.payload_hash().to_bytes());
         let mut log = AppendLog::new(&self.db);
-        append_vouch(&mut log, signed, now).map_err(vouch_append_err)?;
+        // A vouch is scored at its signed `issued_at`, so the door bounds a new
+        // one to the station clock, both ways (ADR-0038 §9). A phone whose clock
+        // is off by more than the tolerance cannot vouch until it is corrected.
+        let held = log
+            .entry_signed_by(&signed.payload_hash(), &signed.signer)
+            .map_err(internal)?;
+        if held.is_none() {
+            check_issued_at(signed.payload.issued_at, now, CLOCK_SKEW_TOLERANCE_SECS)
+                .map_err(|_| invalid_params(VOUCH_ISSUED_AT_REFUSAL))?;
+            append_vouch(&mut log, signed, now).map_err(vouch_append_err)?;
+        }
         Ok(serde_json::json!({ "vouch_id": vouch_id }))
     }
 
@@ -10307,6 +10312,33 @@ mod tests {
                 .is_empty()
         );
         assert!(rrn_reputation::staking::in_grace(&core.db, now, &station_pk).unwrap());
+    }
+
+    #[test]
+    fn a_resent_vouch_is_answered_and_recorded_once() {
+        let mut core = test_core();
+        let voucher = Keypair::generate();
+        let subject = kaddr(&Keypair::generate());
+        let issued_at = core.clock.now();
+        let v = create_vouch_at(&voucher, &subject, VOUCH_COMMUNITY, "known", 0, issued_at);
+        let frame = rpc_envelope::frame_signed_record(
+            &to_canonical_bytes(v.payload.clone()),
+            &v.signer,
+            &v.signature,
+        );
+        let env = envelope(
+            &voucher,
+            "submit_vouch",
+            serde_json::json!({ "signed_vouch": hex(&frame) }),
+        );
+
+        let first = core.route_channel_method(&env).unwrap();
+        let tail = core.tail_seq();
+        core.clock.advance(CLOCK_SKEW_TOLERANCE_SECS + 60);
+        let resent = core.route_channel_method(&env).unwrap();
+
+        assert_eq!(resent["vouch_id"], first["vouch_id"]);
+        assert_eq!(core.tail_seq(), tail);
     }
 
     #[test]

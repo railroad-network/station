@@ -16,10 +16,9 @@
 #
 # The writer vouches for Bob and pays him 3 Commons; Bob confirms OFFLINE and his
 # confirmation reaches the writer on paper (a file copy stands in for the
-# courier); the writer settles. The replica then shows it holds a byte-identical
-# copy of the writer's chain — and refuses any write, because a replica never
-# admits. This is the human-runnable cousin of the `two_station_e2e` integration
-# test.
+# courier); the writer settles. The replica then shows it holds the writer's
+# records — and refuses any write, because a replica never admits. This is the
+# human-runnable cousin of the `two_station_e2e` integration test.
 #
 # macOS + Linux only. Requires a release build (the script does it for you).
 
@@ -212,11 +211,11 @@ grep -i "read-replica" "$WORKDIR/replica.err" || cat "$WORKDIR/replica.err"
 say "Waiting out the ${WINDOW_SECONDS}s settlement window (the writer sweeps)"
 wait_for_balance "$BOB_ADDR" "3.00 Commons" "Bob's balance on the writer after settlement"
 
-# --- 8. the replica converges on the writer's chain -------------------------
+# --- 8. the replica pulls the writer's records ------------------------------
 
 say "The replica pulls the writer's chain (settlement record included)"
 wait_for_kind "$REPLICA_SOCK" "settlement" "the settlement to replicate to the replica"
-echo "The replica now holds the settlement record — a faithful copy of the chain."
+echo "The replica now holds the settlement record."
 
 # --- 9. report --------------------------------------------------------------
 
@@ -225,7 +224,7 @@ printf 'Writer = %s, Bob = %s\n' \
   "$("$RRN" --socket "$WRITER_SOCK" balance "$WRITER_ADDR")" \
   "$("$RRN" --socket "$WRITER_SOCK" balance "$BOB_ADDR")"
 
-say "History (the replica's copy of the writer's chain)"
+say "History (the records the replica pulled)"
 "$RRN" --socket "$REPLICA_SOCK" history
 
 echo

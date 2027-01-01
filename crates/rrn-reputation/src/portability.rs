@@ -363,10 +363,11 @@ enum Concern {
     Enrollment(Address),
 }
 
-/// Whether one entry belongs in a bundle about `people`. A settlement,
-/// cancellation or enrollment record is considered only when signed by the
-/// community `station`: a forged station-kind record is never shipped in a
-/// bundle, and the verifier's replay pins the same key, so the two agree.
+/// Whether one entry belongs in a bundle about `people`. A proposal or
+/// confirmation is considered only when signed by the member it names, and a
+/// settlement, cancellation or enrollment record only when signed by the
+/// community `station`: the verifier's replay skips a forged one, so it is never
+/// shipped.
 fn concerns(
     entry: &LogEntry,
     people: &HashSet<Address>,
@@ -383,14 +384,15 @@ fn concerns(
         return None;
     };
     let from_station = entry.payload.signer == *station;
+    let signed_by = |author: &Address| entry.payload.signer == *author.public_key();
     let names = match kind.as_str() {
         PROPOSAL_KIND => TransactionProposal::try_from(cbor)
             .ok()
-            .filter(|p| transactions.contains(&p.id))
+            .filter(|p| signed_by(&p.sender) && transactions.contains(&p.id))
             .map(|p| vec![p.sender, p.receiver]),
         CONFIRMATION_KIND => TransactionConfirmation::try_from(cbor)
             .ok()
-            .filter(|c| transactions.contains(&c.proposal_id))
+            .filter(|c| signed_by(&c.confirmer) && transactions.contains(&c.proposal_id))
             .map(|c| vec![c.confirmer]),
         SETTLEMENT_KIND => SettlementRecord::try_from(cbor)
             .ok()
@@ -603,6 +605,44 @@ mod tests {
         assert_eq!(bundle.log_entries.len(), 9);
         assert_eq!(bundle.signed_root.payload.from_seq, 1);
         assert_eq!(bundle.signed_root.payload.to_seq, 9);
+    }
+
+    #[test]
+    fn a_strangers_copy_is_not_exported() {
+        let (alice, bob, station) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let db = populated_db(&alice, &bob, &station);
+        let export = || export_history_at(&db, &addr(&alice), &station, 9 * MONTH).unwrap();
+        let before = export().log_entries.len();
+
+        let mallory = Keypair::generate();
+        let mut log = AppendLog::new(&db);
+        let originals: Vec<StoredPayload> = log
+            .iter_from(1)
+            .map(|entry| entry.unwrap().payload)
+            .filter(|p| {
+                from_canonical_bytes_if_kind::<TransactionProposal>(&p.bytes, PROPOSAL_KIND)
+                    .is_ok_and(|found| found.is_some())
+                    || from_canonical_bytes_if_kind::<TransactionConfirmation>(
+                        &p.bytes,
+                        CONFIRMATION_KIND,
+                    )
+                    .is_ok_and(|found| found.is_some())
+            })
+            .collect();
+        for genuine in originals {
+            let copy = StoredPayload {
+                signer: mallory.public_key(),
+                signature: mallory.sign(&genuine.bytes),
+                bytes: genuine.bytes,
+            };
+            assert!(log.append_raw(copy, 0).unwrap().is_some());
+        }
+
+        assert_eq!(export().log_entries.len(), before);
     }
 
     #[test]

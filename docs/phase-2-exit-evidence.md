@@ -216,8 +216,9 @@ should weigh before calling the phase done:
    signer-pinned to the community station key on replay, and a
    replica's key differs from the writer's, so a replica sees no station-signed
    state (balances read zero; governance is genesis-only) — loud and tested,
-   never silent. A replica is a faithful copy of the *chain* for audit/backup,
-   not a balance oracle; the pilot runs a single writer and no peers.
+   never silent. A replica holds the writer's records for audit/backup (not as an
+   exact copy of its chain), and is not a balance oracle; the pilot runs a single
+   writer and no peers.
 7. **Emergency governance's structural residuals** (ADR-0023): a standing
    two-thirds faction; a ≤ 2-member grace electorate; scope as testimony; the
    off-log stale-consent bundle (ADR-0027 D2).

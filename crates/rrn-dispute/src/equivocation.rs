@@ -352,7 +352,7 @@ fn cases_in(log: &AppendLog, snapshot: &LedgerSnapshot) -> Result<Vec<EquivCase>
     for rec in snapshot.equivocations() {
         let r = &rec.payload;
         // A verified record was admitted, so its admission position exists.
-        let Some((seq, opened_at)) = log.admission_of(&r.equivocation_id.0)? else {
+        let Some(admitted) = log.entry_signed_by(&r.equivocation_id.0, &rec.signer)? else {
             continue;
         };
         let evidence: Vec<Vec<u8>> = r.evidence.iter().map(|e| e.bytes.clone()).collect();
@@ -364,8 +364,8 @@ fn cases_in(log: &AppendLog, snapshot: &LedgerSnapshot) -> Result<Vec<EquivCase>
         };
         groups.entry(key).or_default().push(Attached {
             id: r.equivocation_id,
-            seq,
-            opened_at,
+            seq: admitted.seq,
+            opened_at: admitted.created_at,
             payees: payees_of(&evidence),
         });
     }

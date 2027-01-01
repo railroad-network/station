@@ -145,8 +145,8 @@ here:
 - **Two hardware sign-offs are pending.** The SMS modem gateway is not built
   (the codec and relay are), and the LoRa field-acceptance run at real range
   has not been recorded (the radios are bench-verified).
-- **A replica is a copy of the chain, not a second balance oracle.**
-  Station-signed records are pinned to the writer's key on replay, so a
+- **A replica holds the writer's records; it is not a second balance oracle, nor
+  an exact copy.** Station-signed records are pinned to the writer's key on replay, so a
   replica's derived balances read zero. The pilot runs a single writer.
 - **No per-member rate limiting** on any surface. Accepted at pilot scale
   behind the pairing gate.
@@ -184,7 +184,7 @@ itself, and is safe to re-run.
 
 | Script | What it shows |
 | --- | --- |
-| `scripts/demo-phase-0.sh` | A writer station and a read replica converge on the same log and balances after a vouch, a payment, and settlement. |
+| `scripts/demo-phase-0.sh` | A vouch, a payment and its settlement on a writer station, whose records a read replica then pulls. |
 | `scripts/demo-phase-2-paper.sh` | A member confirms a payment with no network at all; the confirmation travels to the station as printed QR sheets and the receipt travels back the same way. |
 | `scripts/demo-phase-2-wallet.sh` | A laptop member with `rrn wallet`: pair, sync, confirm a payment checked against the station's copy, export to paper, courier, ingest, apply receipts, pay back online. |
 | `scripts/demo-phase-2-outage.sh` | The 72-hour outage simulation, narrated step by step. |

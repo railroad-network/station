@@ -160,7 +160,7 @@ Two practical notes:
   by hand (the app has an "Add by address" option for exactly this).
 
 **Running a read-replica (optional).** You can run a second station as a
-read-only *replica*: a warm second copy of the writer's chain, useful for a live
+read-only *replica*: a warm second copy of the writer's records, useful for a live
 off-site backup or an audit workstation. A replica pulls the writer's log and
 re-derives from it, but **admits nothing** — every attempt to write to it (a
 payment, a vouch, a courier bundle) is refused with a "this station is a
@@ -200,15 +200,26 @@ list the replica's VPN address. Upgrade the writer and its replicas
 together — a replica and a writer on different versions cannot copy the chain,
 and the writer shows as unreachable in the replica's `rrn status`.
 
+**Upgrading from a release that kept one record per content.** Delete each
+replica's log and let it pull again from the start: stop the replica, remove
+`station.db`, `station.db-wal` and `station.db-shm` from its data directory, and
+start it. Never do this on the writer. An older replica could keep a copy of a
+record, signed by someone else, in place of the genuine one. Pulling again over
+the old log adds the genuine record at the end, out of order, and can leave a
+ledger that does not load.
+
 `station peers list` prints the role, the addresses the chain is served to, and
 the peers of whichever station you run it
 against, and `rrn status` shows the role at the top. A replica is **not** a
 failover standby — if the writer is lost, you recover it from the encrypted
 backup (§4.1), not by promoting a replica; writer succession is a later-phase
-feature. Because the writer signs its own settlement and governance records, a
-replica shows the *chain* faithfully but reads its own balance/governance views
-as empty (it cannot re-derive records signed by a different station's key) — use
-the replica for chain integrity and audit, and the writer for balances.
+feature. A replica's log is not an exact copy of the writer's: it keeps one of
+each record, in the order it received them, so its chain can differ from the
+writer's, and nothing compares the two. Because the writer signs its own
+settlement and governance records, a replica reads its own balance/governance
+views as empty (it cannot re-derive records signed by a different station's key)
+— use the replica for audit and as a spare set of records, and the writer for
+balances.
 
 ### 1.4 Run it
 
