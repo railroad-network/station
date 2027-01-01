@@ -975,6 +975,9 @@ pub fn append_inquiry_opened(
 }
 
 /// Records a message from the buyer or the provider in an open inquiry.
+///
+/// A message this log already holds under the same signer answers with that
+/// entry, even once the inquiry has closed.
 pub fn append_inquiry_message(
     log: &mut AppendLog,
     signed: SignedInquiryMessage,
@@ -992,6 +995,9 @@ pub fn append_inquiry_message(
         .into());
     }
     message.validate()?;
+    if let Some(held) = log.entry_signed_by(&signed.payload_hash(), &signed.signer)? {
+        return Ok(held);
+    }
 
     let Some(records) = inquiry_records(log, &message.inquiry_id, station, admits)? else {
         return Err(InquiryError::UnknownInquiry(message.inquiry_id).into());
@@ -1643,6 +1649,53 @@ mod tests {
             .unwrap();
         assert_eq!(records.messages.len(), 2);
         assert!(records.state(OPENED_AT + 10).is_open());
+    }
+
+    #[test]
+    fn a_resent_message_is_one_record_even_after_the_close() {
+        let db = open_log_db();
+        let mut log = AppendLog::new(&db);
+        let provider = Keypair::generate();
+        let buyer = Keypair::generate();
+        let station = Keypair::generate();
+        let listing = publish(&mut log, &provider, true);
+        let opened = opened_of(&buyer, &listing, None);
+        let inquiry_id = opened.payload.inquiry_id;
+        append_inquiry_opened(&mut log, opened, &listing, 3.0, true, NOW).unwrap();
+        let message = message_of(&buyer, inquiry_id, "still there?", None, OPENED_AT + 5);
+        let send = |log: &mut AppendLog| {
+            append_inquiry_message(
+                log,
+                message.clone(),
+                &station.public_key(),
+                &admit_all(),
+                NOW,
+            )
+            .unwrap()
+            .seq
+        };
+
+        let first = send(&mut log);
+        assert_eq!(send(&mut log), first);
+
+        append_inquiry_closed(
+            &mut log,
+            close_of(
+                &provider,
+                inquiry_id,
+                InquiryOutcome::DeclinedBySeller,
+                OPENED_AT + 9,
+            ),
+            &station.public_key(),
+            &admit_all(),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(send(&mut log), first);
+        let records = inquiry_records(&log, &inquiry_id, &station.public_key(), &admit_all())
+            .unwrap()
+            .unwrap();
+        assert_eq!(records.messages.len(), 1);
     }
 
     #[test]

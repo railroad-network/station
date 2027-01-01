@@ -217,13 +217,15 @@ fn classify(
 ) -> Option<(EventKind, TransactionId)> {
     if let Ok(proposal) = from_canonical_bytes::<TransactionProposal>(bytes) {
         // The sender already knows they proposed; notify only the receiver.
-        return (member == &proposal.receiver)
+        return (signer == proposal.sender.public_key() && member == &proposal.receiver)
             .then_some((EventKind::ProposalReceived, proposal.id));
     }
     if let Ok(confirmation) = from_canonical_bytes::<TransactionConfirmation>(bytes) {
         // The confirmer is the receiver; notify the original sender.
-        let (sender, _receiver) = parties(snapshot, &confirmation.proposal_id)?;
-        return (member == &sender)
+        let (sender, receiver) = parties(snapshot, &confirmation.proposal_id)?;
+        return (signer == receiver.public_key()
+            && confirmation.confirmer == receiver
+            && member == &sender)
             .then_some((EventKind::ConfirmationReceived, confirmation.proposal_id));
     }
     if let Ok(settlement) = from_canonical_bytes::<SettlementRecord>(bytes) {
@@ -293,6 +295,7 @@ mod tests {
     use rrn_crypto::keypair::Keypair;
     use rrn_crypto::signed::SignedPayload;
     use rrn_ledger::transaction::{SignedConfirmation, SignedProposal};
+    use rrn_storage::log::StoredPayload;
     use rrn_storage::migrations;
 
     /// Include everything appended (the handler passes the real observed tail).
@@ -410,6 +413,44 @@ mod tests {
             &Keypair::generate().public_key()
         )
         .is_empty());
+    }
+
+    #[test]
+    fn a_strangers_copy_raises_no_event() {
+        let db = fresh_db();
+        let (alice, bob, mallory) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let station = Keypair::generate().public_key();
+        let id = append_proposal(&db, &alice, &addr(&bob), 0);
+        append_confirmation(&db, &bob, id);
+        let seen = |member: &Keypair| events_since(&db, &addr(member), 0, ALL, &station).len();
+        let before = (seen(&alice), seen(&bob));
+
+        let mut log = AppendLog::new(&db);
+        for seq in [1, 2] {
+            let genuine = log.get(seq).unwrap().unwrap().payload;
+            let copy = StoredPayload {
+                signer: mallory.public_key(),
+                signature: mallory.sign(&genuine.bytes),
+                bytes: genuine.bytes,
+            };
+            assert!(log.append_raw(copy, 0).unwrap().is_some());
+        }
+
+        assert_eq!((seen(&alice), seen(&bob)), before);
+
+        let unconfirmed = append_proposal(&db, &alice, &addr(&bob), 1);
+        let seen_before = seen(&alice);
+        let misnamed = TransactionConfirmation {
+            proposal_id: unconfirmed,
+            confirmer: addr(&mallory),
+            confirmed_at: 1,
+        };
+        log.append(SignedPayload::sign(misnamed, &bob), 0).unwrap();
+        assert_eq!(seen(&alice), seen_before);
     }
 
     #[test]

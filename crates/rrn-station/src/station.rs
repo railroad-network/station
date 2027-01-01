@@ -746,10 +746,7 @@ impl Station {
         // Log-appending sweep timers run only on a writer (ADR-0020 §1/§7): each
         // of these admits station-signed records (settlement/cancellation,
         // listing/inquiry expiry, contract charges, governance enactment, dispute
-        // resolution) at the front door. On a replica they must not run — a
-        // replica that swept would fork its own chain under its own key rather
-        // than remain a faithful copy of the writer's. A replica re-derives all
-        // of this state by replaying the writer's chain instead (ADR-0018).
+        // resolution) at the front door. A replica admits nothing.
         if config.network.role.admits() {
             // Settlement sweep timer.
             tasks.push(tokio::spawn(sweep_timer(

@@ -234,6 +234,40 @@ fn case_opens_by_replay_with_the_right_subject() {
 }
 
 #[test]
+fn a_strangers_earlier_copy_of_the_record_does_not_anchor_the_case() {
+    let db = fresh_db();
+    let station = test_station();
+    let subject = kp("equiv:subject");
+    let cert = append_certificate(&db, &subject, &station, T);
+    let payee = addr(&kp("equiv:partner:subject"));
+    let spends = [(300, 1), (300, 2)];
+    let evidence = spends
+        .iter()
+        .map(|(amount, nonce)| cert_spend(&subject, &payee, cert, *amount, *nonce))
+        .collect();
+    let record = EquivocationRecord::new(
+        addr(&subject),
+        EquivocationBasis::CertOverspend,
+        Some(cert),
+        evidence,
+        T,
+    );
+    AppendLog::new(&db)
+        .append(
+            SignedPayload::sign(record, &kp("equiv:stranger")),
+            T - 10_000,
+        )
+        .unwrap();
+    append_overspend(&db, &subject, &station, &payee, cert, &spends, T);
+
+    let case = &equivocation_cases(&db, &station.public_key()).unwrap()[0];
+    let status =
+        equivocation_case_status(&db, &[], case, &params(), ANCHOR, T, &station.public_key())
+            .unwrap();
+    assert_eq!(status.round_opened_at, T);
+}
+
+#[test]
 fn a_cert_return_breach_is_its_own_case() {
     let fx = setup();
     let cert = equivocation_cases(&fx.db, &fx.station.public_key()).unwrap()[0]

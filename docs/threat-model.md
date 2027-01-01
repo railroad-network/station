@@ -410,7 +410,10 @@ of committed writes.
   station writes (ADR-0020); across communities, fork detection is Phase 3
   (`rrn-protocol` federation). An attacker who truncates the log to a prior
   valid prefix produces a still-consistent shorter chain; detecting rollback
-  needs external anchoring (Phase 3).
+  needs external anchoring (Phase 3). The chain covers a record's bytes, not its
+  signer: someone who can write the file can swap in another valid signature.
+  Replay ignores a ledger record whose signer is not the member it names, but a
+  vouch names its voucher only by its signature.
 
 #### Repudiation
 
@@ -469,7 +472,7 @@ of committed writes.
   entries (`DuplicateRecord`, backed by the `(author, record_hash)` unique
   index); once an acked entry is pruned this local guard no longer covers it, and
   the authoritative safeguard against a record being *admitted* twice is the
-  log's admission-time content-hash dedup (`AppendLog::append_raw`), not this
+  log's admission-time content-hash dedup (`AppendLog::admission_of`), not this
   store. Authenticity is *not* this
   store's job: it holds opaque, already-validated envelope bytes, and the caller
   (a layer with `rrn-protocol`) verifies the outer and embedded signatures via
@@ -877,7 +880,19 @@ transition; the derivability of all state from the log.
   confirmation unless its signer is, and it names, the proposal's `receiver`
   (`Error::ConfirmerMismatch`). Settlement and cancellation are signed by the
   station key (ADR-0005), so even those terminal transitions are attributable,
-  not anonymous log writes.
+  not anonymous log writes. Replay applies the same rule to a log it is handed:
+  a proposal, confirmation, dispute, certificate request or certificate return
+  counts only when the member it names signed it, and a confirmation only from
+  the receiver. Any other is skipped, never an error. The writer's doors never
+  admit one; a replica, a log that was once a replica's, or an edited file can
+  hold one.
+- *Residual risk (a replica holding only the copy):* someone on the path to a
+  replica can leave the genuine record out and serve their copy instead. Replay
+  skips the copy, so the record is missing, and where a station-signed
+  certificate then names a missing request the ledger does not load under the
+  community key, as for any withheld request. A replica pulled under an earlier
+  release may hold copies in place of genuine records; delete its log and pull
+  again.
 - *Residual risk:* anyone holding a party's secret key acts as that party — non-
   repudiation rests on the `rrn-crypto` key-secrecy assumption. The single
   Phase 0 station is trusted to decide *when* to settle (it cannot forge a
@@ -2237,8 +2252,12 @@ core, a panic restarts the station (see the denial-of-service entry below).
   the *authenticated* content is the `StoredPayload` inside, whose signature and
   Blake3 content hash are checked on append. Replicated entries are appended via
   `append_raw`, which re-chains them onto the *local* tail (it does not import a
-  peer's `prev_hash`), dedupes by content hash, and leaves `verify_chain`
-  intact; a peer cannot splice a break into our chain. Balances are *derived*
+  peer's `prev_hash`), dedupes by content hash and signer, and leaves
+  `verify_chain` intact; a peer cannot splice a break into our chain. A replica
+  therefore keeps two records with the same bytes and different signers, so a
+  copy signed by someone else cannot keep the genuine record out. The exception
+  is a charter, which it holds by its bytes alone: a charter names no author, its
+  founders sign inside it, and readers take the latest one on the log. Balances are *derived*
   from settlement records keyed by `proposal_id`, so a replayed or duplicated
   settlement record cannot double-apply.
 - *Residual risk:* fork detection across replicas is out of scope (the gossip
@@ -4368,7 +4387,11 @@ availability of the single-threaded core.
   across the now-contiguous run). Neither a fork nor a gap can cause a double
   *admission*: the log's content-hash dedup (`AppendLog::admission_of`) answers an
   already-admitted record `known`, and the debt floor is checked at the one front
-  door in arrival order (ADR-0018/0021).
+  door in arrival order (ADR-0018/0021). *Residual:* that `known` answer, like
+  serving a record by its id, looks the bytes up whoever signed them. A writer
+  holds only what its doors admitted, unless it was once a replica or wrote its
+  log before writers stopped pulling (ADR-0020 §7); there a copy signed by
+  someone else can answer for a member's record.
 
 #### Repudiation / replay — receipts and re-ingest
 
@@ -5349,7 +5372,8 @@ property of any one signature but of the *log + ledger* enforcing single use:
   settlement records keyed by `proposal_id`, so a duplicated settlement entry
   (including one re-delivered over gossip) cannot double-apply.
 - Replicated entries arrive via `AppendLog::append_raw`, which **dedupes by
-  Blake3 content hash** before writing, so a replayed log entry is dropped.
+  Blake3 content hash and signer** before writing, so a replayed log entry is
+  dropped.
 
 *Residual:* the nonce sequence is per-sender on a *single* writer. A sender
 acting on two stations, or cross-replica nonce coordination generally, is a
@@ -5574,8 +5598,11 @@ entry citing its ADR or the section that owns it.
   community station key on replay, and a replica's own key differs from the
   writer's — so a replica sees no station-signed state (every balance reads as
   zero) and its governance view is the genesis charter and nothing else. This is a
-  loud, tested failure, never a silent partial; a replica is a faithful copy of
-  the *chain* for audit/backup, not a second balance oracle. The pilot runs a
+  loud, tested failure, never a silent partial; a replica holds the writer's
+  records for audit/backup, not a second balance oracle. It is not an exact copy:
+  it chains entries in the order it received them and keeps one of each, so where
+  the writer holds the same record twice the two chains differ from there on, and
+  nothing compares them. The pilot runs a
   single writer and no gossip peers; a configured or in-log community key that
   would let a replica derive correctly needs its own ADR (the `rrn-governance`
   residual list, item 3). The log-head freshness witness ADR-0027 deferred (item
@@ -5687,7 +5714,7 @@ above; this is the index. Anticipated mitigations from the design overview
 
 - **Replay attack** → per-sender monotonic nonce + ±5-minute future-dating bound
   + content-addressed ids in `rrn-ledger`, idempotent exactly-once settlement,
-  content-hash dedupe on replication (`append_raw`) and on DTN ingest
+  content-hash and signer dedupe on replication (`append_raw`) and on DTN ingest
   (`admission_of`, the envelope-keyed receipt cache). See [Replay across
   crates](#replay-across-crates).
 - **Tampering / forgery** → `verify_strict` over canonical CBOR via

@@ -197,7 +197,9 @@ pub enum VouchAppendError {
 
 /// Appends a signed vouch to the append-only log as the next entry.
 ///
-/// Refuses a statement or community over its limit.
+/// Refuses a statement or community over its limit. A vouch this log already
+/// holds under the same signer answers with that entry, so a resend after a
+/// lost reply makes one record.
 /// The signature is verified before the entry is written (by the log layer); an
 /// invalid vouch is never persisted. `now` is the admitting station's injected
 /// clock (ADR-0022); the daemon threads it from `clock.rs`.
@@ -213,6 +215,9 @@ pub fn append_vouch(
     }
     if community > MAX_VOUCH_COMMUNITY_BYTES {
         return Err(VouchAppendError::CommunityTooLong { len: community });
+    }
+    if let Some(held) = log.entry_signed_by(&vouch.payload_hash(), &vouch.signer)? {
+        return Ok(held);
     }
     Ok(log.append(vouch, now)?)
 }
@@ -303,6 +308,24 @@ mod tests {
         let mut tampered = log.get(entry.seq).unwrap().unwrap().payload;
         *tampered.bytes.last_mut().unwrap() ^= 0x01;
         assert!(tampered.verify().is_err());
+    }
+
+    #[test]
+    fn a_resent_vouch_is_one_record() {
+        let voucher = Keypair::generate();
+        let other = Keypair::generate();
+        let vouched = Address::from_public_key(Keypair::generate().public_key());
+        let signed = create_vouch_at(&voucher, &vouched, "demo", "known", 0, 10);
+
+        let db = fresh_log_db();
+        let mut log = AppendLog::new(&db);
+        let first = append_vouch(&mut log, signed.clone(), 1_000).unwrap();
+        let resent = append_vouch(&mut log, signed, 1_060).unwrap();
+        assert_eq!(resent.seq, first.seq);
+
+        let theirs = create_vouch_at(&other, &vouched, "demo", "known", 0, 10);
+        assert_eq!(append_vouch(&mut log, theirs, 1_061).unwrap().seq, 2);
+        assert_eq!(log.tail().unwrap().unwrap().seq, 2);
     }
 
     #[test]
