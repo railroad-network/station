@@ -1685,8 +1685,8 @@ while the case is open; the payments inside an equivocation's evidence.
 - *Threat: tampering — the station shows a juror words a party did not write.*
 - *Mitigation:* the `dispute` reply carries each side's signed record, and
   `dispute_statement_open` checks its signature, payment and author.
-- *Residual:* the phone app does not check them yet. The station can still
-  withhold an answer.
+- *Residual:* the phone app checks them from its next release; an app built
+  before 2027-01-01 does not. The station can still withhold an answer.
 - *Threat: tampering — a laptop member rules on a payment or words that are not
   the real ones.*
 - *Mitigation:* `rrn wallet dispute show`, `rule` and `vote` check the payment
@@ -1754,7 +1754,9 @@ a member is being asked to judge or vote; that a payment is contested.
   dispute, so a great many open disputes make it slow. Reads have no rate limit.
 - *Threat: a member is never told.*
 - *Residual:* nothing is pushed. `rrn wallet` asks on `sync` and `dispute
-  list`; the phone app does not call `my_cases` yet.
+  list`. The phone app asks from its next release and shows one notification,
+  which depends on background sync that phones often stop; an app built before
+  2027-01-01 does not ask.
 
 #### Appealing a ruling to the community (ADR-0045)
 
@@ -1779,9 +1781,9 @@ that no payment moves while it can still be contested.
   payment stays frozen until day 14.
 - *Residual:* the side that wants the payment through can still open it once two
   can vote, before more become able to, and both must then vote to cancel.
-- *Residual:* the phone app lists no vote for the member who could cast it, so
-  only `rrn wallet` members and the station wallet can vote, and where most
-  members have phones even a clearly wrong ruling is hard to overturn. Friends of a party who meet
+- *Residual:* the phone app lists a vote for the member who could cast it from
+  its next release; an app built before 2027-01-01 does not. Where most members
+  have such an app, even a clearly wrong ruling is hard to overturn. Friends of a party who meet
   the count overturn a ruling if the others stay away: two of four voters, three
   of ten. A party who lost can hold the payment up to seven days from the
   ruling, five more than if they had not appealed. Everyone with a part in the
@@ -1869,10 +1871,10 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
   kind is routed over DTN. A ruling needs two ballots from called jurors, and
   the operator CLI casts only the station wallet's, when that wallet is called.
   Member wallets sign and submit their own ballots and re-seats over the sealed
-  channel (`rrn wallet equivocation rule | reseat`). The phone app has no
-  ballot screen until the mobile follow-up ships, so a called juror who holds
-  only a phone cannot rule, and a case still lapses when fewer than two called
-  jurors can.
+  channel (`rrn wallet equivocation rule | reseat`). The phone app has a
+  ballot screen, and from its next release it tells a called juror that the
+  case waits. An app built before 2027-01-01 does not, and a case still lapses
+  when fewer than two called jurors rule.
   The two channel writes bind the record's signer to the authenticated mobile
   before the gate runs, and the gates alone decide who was called, round and
   eligibility; the operator writes take `round` from the case's derived state.
@@ -2440,9 +2442,10 @@ cursors); the wallet's trust anchor (the pinned station address).
   A fork recorded against an honest member is overturned by its equivocation
   jury (ADR-0025). The operator CLI casts the station wallet's ballot, one of
   the two a ruling needs, and only when that wallet is called. Other called
-  jurors vote over the sealed channel with `rrn wallet equivocation rule`. The
-  phone app has no ballot screen for it yet, so such a case lapses with its
-  penalty standing when fewer than two called jurors can rule.
+  jurors vote over the sealed channel with `rrn wallet equivocation rule` or on
+  the phone app's ballot screen. The app tells a called juror that the case
+  waits from its next release; an app built before 2027-01-01 does not. A case
+  lapses with its penalty standing when fewer than two called jurors rule.
   *Residual:* after a `behind-station` re-anchor, a pending record below the
   anchor can still conflict with the other device's entry there. The wallet
   names it and the member can abandon it, but a pending proposal cannot be
@@ -6136,13 +6139,14 @@ entry citing its ADR or the section that owns it.
   kind is routed over DTN. The operator CLI casts only the station wallet's
   ballot, one of the two a ruling needs. Member wallets cast their own ballots
   and re-seats (`rrn wallet equivocation rule | reseat`), so two member jurors
-  can decide a case. The phone app has no ballot screen until the mobile
-  follow-up ships, so a called juror who holds only a phone cannot rule, and a
-  case still lapses when fewer than two called jurors can.
+  can decide a case. The phone app has a ballot screen, and from its next
+  release it tells a called juror that the case waits; an app built before
+  2027-01-01 does not. A case still lapses when fewer than two called jurors
+  rule.
 - **Whoever reads the whole log can try for a jury.** The draw is unknown to
   members, not to the operator or a replica host (ADR-0043). A member called to a
-  disputed payment can find and rule on it with `rrn wallet dispute`, not yet
-  from the phone app.
+  disputed payment can find and rule on it with `rrn wallet dispute`, and from
+  the phone app's next release; an app built before 2027-01-01 cannot.
 - **Equivocation cases cost a scoring replay each.** One member can open one
   case per forked outbox position. Each case's jury is drawn from a scoring
   replay of its own log prefix, so the case list read and the hourly sweep are

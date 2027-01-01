@@ -86,8 +86,8 @@ in [`scripts/`](scripts/) or an integration test.
   escalation and appeal to the electorate, a case with no ruling failing open to
   the status quo, and a ruling overturned only by enough votes against it
   (ADR-0014, ADR-0043, ADR-0045). A member answers, judges, appeals and votes
-  with `rrn wallet dispute`; the phone app cannot yet list a case to rule on or
-  vote on.
+  with `rrn wallet dispute`. The phone app does this from its next release; an
+  app built before 2027-01-01 cannot list a case to rule on or vote on.
 - **Pilot readiness**: encrypted station backup and restore, station key
   recovery through member-held shards (ADR-0016), a signed sideloadable
   Android release, and operator runbooks.

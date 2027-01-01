@@ -1397,7 +1397,10 @@ them and by when (ADR-0048): the side that has not answered, each called juror,
 the side a ruling went against, the members who can vote, and the accused in an
 equivocation case. It answers when a member's device asks and pushes nothing.
 `rrn wallet sync` ends with a line for each case that asks something of the
-member. **The phone app does not show the list**, so tell phone members yourself.
+member. The phone app lists the cases and shows one notification from its next
+release. **An app built before 2027-01-01 does neither**, so tell those members
+yourself. The notification needs the app's background sync, which phones often
+stop.
 
 **From a laptop.** A member with `rrn wallet` (§2.4) can take every step:
 
@@ -1416,17 +1419,13 @@ rrn wallet dispute vote <tx> cancel|stand            # the community vote
 `rule` and `vote` check the payment and each statement on the member's computer,
 and nothing is signed if the payment cannot be checked.
 
-**Appeals are hard to win where most members have only phones.** A side can
-appeal from the dispute screen of its own payment in the phone app, with
-`rrn wallet dispute appeal`, or with `rrn dispute appeal` for the station wallet.
-The app shows the other members no vote to open, so only laptop members and the
-station wallet (`rrn dispute vote`) can vote. Unless enough of them do, the
-jury's ruling stands.
-
-**Expect disputes to lapse where called jurors have only phones.** The phone app
-does not let a called juror find the case and rule on it. A juror with
-`rrn wallet` can. `rrn dispute show <tx>` shows you who has been called, and
-`rrn dispute rule` casts only the station wallet's ruling.
+**From a phone.** From its next release the phone app lets a member answer,
+rule, appeal and vote on the cases it lists. **An app built before 2027-01-01**
+answers and appeals only from the dispute screen of the member's own payment,
+and shows no case to rule on or vote on. Where most members have such an app,
+expect disputes to lapse and a jury's ruling to stand: only laptop members and
+the station wallet can rule or vote. `rrn dispute show <tx>` shows you who has
+been called; `rrn dispute rule` and `vote` cast only the station wallet's.
 
 Once a case has closed the two sides can still read it: what each said, the
 result and the count, with no juror's name. No juror or voter can.
@@ -1603,7 +1602,9 @@ than the accused can then open the next round with `reseat`. These commands
 need the station reachable: a ballot is never carried on paper. Your
 `rrn dispute equivocation rule` casts only the station wallet's ballot, and
 only when the station wallet has been called, so a ruling needs jurors who rule
-from their own wallets. The phone app cannot cast this ballot yet.
+from their own wallets. The phone app casts this ballot too, and from its next
+release it tells a called juror that the case waits. An app built before
+2027-01-01 does not, so tell them yourself.
 
 ### 6.2 The courier workflow
 
