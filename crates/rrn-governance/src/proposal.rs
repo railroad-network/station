@@ -77,6 +77,7 @@ use crate::derive::GovernanceState;
 use crate::emergency::{
     active_emergency_at, freezing_emergency_at, EmergencyError, EMERGENCY_UNDECLARED_MEASURE_GRACE,
 };
+use crate::window::WINDOW_KIND;
 use crate::window::{build_window, window_for, ProposalWindow};
 
 /// Discriminant carried in the `kind` field of a [`Proposal`]'s canonical CBOR,
@@ -700,7 +701,7 @@ fn open_proposals_by(
 ) -> Result<usize, ProposalError> {
     let mut authored = HashSet::new();
     let mut closes_at = HashMap::new();
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[PROPOSAL_KIND, WINDOW_KIND]) {
         let entry = entry?;
         if let Ok(proposal) = from_canonical_bytes::<Proposal>(&entry.payload.bytes) {
             if proposal.author == *author

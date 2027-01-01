@@ -291,17 +291,17 @@ fn a_failed_fold_keeps_nothing_and_reports_the_fresh_error() {
 
 #[test]
 fn engine_and_settler_fold_each_entry_once() {
-    let db = fresh_db();
+    let mut db = fresh_db();
+    db.keep_caches();
     let station = Keypair::generate();
     let (a, b) = (Keypair::generate(), Keypair::generate());
     enroll(&db, &station, &a);
     enroll(&db, &station, &b);
-    let cache = LedgerCache::new();
 
     for nonce in 0..5 {
         // Past the last settlement, which the admission clock never goes back behind.
         let now = 1_000 * (nonce as i64 + 1);
-        let mut engine = Engine::new(&db, station.clone()).with_cache(&cache);
+        let mut engine = Engine::new(&db, station.clone());
         let proposal =
             TransactionProposal::new(addr(&a), addr(&b), 100, None, nonce, now, now + 500);
         let id = proposal.id;
@@ -317,13 +317,14 @@ fn engine_and_settler_fold_each_entry_once() {
             .submit_confirmation(SignedPayload::sign(confirmation, &b), now)
             .unwrap();
         Settler::new(&db, station.clone(), SettlementConfig::uniform(1))
-            .with_cache(&cache)
             .sweep(now + 1)
             .unwrap();
     }
-    assert_fresh(&cache, &db, &station);
-
     let tail = AppendLog::new(&db).tail().unwrap().unwrap().seq;
     assert_eq!(tail, 17, "two enrollments and five settled payments");
-    assert_eq!(cache.entries_folded(), tail);
+    db.with_cache(|cache: &mut LedgerCache| {
+        assert_fresh(cache, &db, &station);
+        assert_eq!(cache.entries_folded(), tail);
+    })
+    .expect("the handle keeps caches");
 }

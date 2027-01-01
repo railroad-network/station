@@ -18,8 +18,8 @@
 //!   (propose for the sender, confirm for a payment request's receiver).
 //!
 //! Each accepted operation appends one signed entry to the log; the engine keeps
-//! no mutable state of its own, deriving everything from the log, through a
-//! [`LedgerCache`] when it is given one.
+//! no mutable state of its own, deriving everything from the log, through
+//! [`ledger`].
 
 use std::sync::Arc;
 
@@ -29,7 +29,7 @@ use rrn_storage::log::AppendLog;
 
 use rrn_identity::address::Address;
 
-use crate::cache::{snapshot_of, LedgerCache};
+use crate::cache::ledger;
 use crate::credit::{check_floor, CreditConfig};
 use crate::dispute::{dispute_responses, SignedDispute, SignedDisputeResponse};
 use crate::escrow::{
@@ -54,7 +54,6 @@ pub struct Engine<'db> {
     station: Keypair,
     db: &'db Database,
     credit: CreditConfig,
-    cache: Option<&'db LedgerCache>,
 }
 
 impl<'db> Engine<'db> {
@@ -66,19 +65,11 @@ impl<'db> Engine<'db> {
             station,
             db,
             credit: CreditConfig::default(),
-            cache: None,
         }
     }
 
-    /// Reads the ledger through `cache` instead of deriving it for every
-    /// operation. The cache must be used with this engine's database only.
-    pub fn with_cache(mut self, cache: &'db LedgerCache) -> Self {
-        self.cache = Some(cache);
-        self
-    }
-
     fn snapshot(&self) -> Result<Arc<LedgerSnapshot>> {
-        snapshot_of(self.cache, self.db, &self.station.public_key())
+        ledger(self.db, &self.station.public_key())
     }
 
     /// Overrides the credit parameters (the debt floor) this engine enforces.

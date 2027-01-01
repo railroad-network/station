@@ -45,7 +45,7 @@ use rrn_identity::address::Address;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
-use crate::cache::{snapshot_of, LedgerCache};
+use crate::cache::ledger;
 use crate::state::{LedgerSnapshot, TransactionState};
 use crate::transaction::TransactionId;
 use crate::{Error, Result};
@@ -165,7 +165,6 @@ pub struct Settler<'db> {
     config: SettlementConfig,
     station: Keypair,
     db: &'db Database,
-    cache: Option<&'db LedgerCache>,
 }
 
 impl<'db> Settler<'db> {
@@ -175,19 +174,11 @@ impl<'db> Settler<'db> {
             config,
             station,
             db,
-            cache: None,
         }
     }
 
-    /// Reads the ledger through `cache` instead of deriving it for every
-    /// transaction. The cache must be used with this settler's database only.
-    pub fn with_cache(mut self, cache: &'db LedgerCache) -> Self {
-        self.cache = Some(cache);
-        self
-    }
-
     fn snapshot(&self) -> Result<Arc<LedgerSnapshot>> {
-        snapshot_of(self.cache, self.db, &self.station.public_key())
+        ledger(self.db, &self.station.public_key())
     }
 
     /// Transaction ids that are confirmed and whose settlement window has now

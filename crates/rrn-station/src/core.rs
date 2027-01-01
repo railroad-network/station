@@ -57,7 +57,7 @@ use rrn_identity::vouch::{
     append_vouch, check_issued_at, create_vouch_at, SignedVouch, VouchAppendError,
 };
 use rrn_identity::wallet::WalletContents;
-use rrn_ledger::cache::LedgerCache;
+use rrn_ledger::cache::ledger;
 use rrn_ledger::contract::{ContractCharge, ContractRef};
 use rrn_ledger::dispute::{DisputeRecord, DisputeResponse, SignedDispute, SignedDisputeResponse};
 use rrn_ledger::engine::{Engine, CLOCK_SKEW_TOLERANCE_SECS};
@@ -768,9 +768,6 @@ pub struct Core {
     role: crate::config::StationRole,
     /// The writer's concluded-proposal cache; a replica never reads it.
     governance_memo: std::cell::RefCell<ConcludedMemo>,
-    /// The ledger as last read, so each log entry is folded once. A cache and
-    /// nothing more.
-    ledger_cache: LedgerCache,
 }
 
 /// Default DTN receipt retention (30 days), matching `[dtn]
@@ -788,7 +785,7 @@ impl Core {
     /// Builds a core over an opened `db`, decrypted `wallet`, the persisted
     /// paired-mobile list, and the marketplace search index.
     pub fn new(
-        db: Database,
+        mut db: Database,
         wallet: WalletContents,
         settlement: SettlementConfig,
         credit: rrn_ledger::credit::CreditConfig,
@@ -796,6 +793,7 @@ impl Core {
         paired: PairedMobiles,
         listings: SearchIndex,
     ) -> Self {
+        db.keep_caches();
         let (tail_tx, _) = watch::channel(0u64);
         Core {
             db,
@@ -814,25 +812,21 @@ impl Core {
             binding_dir: None,
             role: crate::config::StationRole::Writer,
             governance_memo: std::cell::RefCell::default(),
-            ledger_cache: LedgerCache::new(),
         }
     }
 
     /// The ledger as the log stands now, under the community station-key pin.
     fn ledger(&self) -> rrn_ledger::Result<Arc<LedgerSnapshot>> {
-        self.ledger_cache.snapshot(&self.db, &self.station_pubkey())
+        ledger(&self.db, &self.station_pubkey())
     }
 
     /// The transaction engine over this core's log, signing as the station.
     fn engine(&self) -> Engine<'_> {
-        Engine::new(&self.db, self.station_keypair())
-            .with_credit_config(self.credit)
-            .with_cache(&self.ledger_cache)
+        Engine::new(&self.db, self.station_keypair()).with_credit_config(self.credit)
     }
 
     fn settler(&self) -> Settler<'_> {
         Settler::new(&self.db, self.station_keypair(), self.settlement)
-            .with_cache(&self.ledger_cache)
     }
 
     /// Sets this station's role (`[network] role`). Builder-style; a core left
@@ -6459,14 +6453,7 @@ impl Core {
         match AppendLog::new(&self.db).tail() {
             Ok(entry) => {
                 let tail = entry.map_or(0, |e| e.seq);
-                events::events_since(
-                    &self.db,
-                    &self.ledger_cache,
-                    member,
-                    last_seen,
-                    tail,
-                    &self.station_pubkey(),
-                )
+                events::events_since(&self.db, member, last_seen, tail, &self.station_pubkey())
             }
             // No tail to compare the cursor with, so it stays where it is.
             Err(e) => EventPage {
@@ -19152,6 +19139,9 @@ mod tests {
             11,
             "two enrollments and three settled payments"
         );
-        assert_eq!(core.ledger_cache.entries_folded(), core.tail_seq());
+        let folded = core
+            .db
+            .with_cache(|cache: &mut rrn_ledger::cache::LedgerCache| cache.entries_folded());
+        assert_eq!(folded, Some(core.tail_seq()));
     }
 }

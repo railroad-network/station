@@ -260,7 +260,7 @@ pub fn dispute_responses(
 ) -> crate::Result<Vec<DisputeResponse>> {
     let log = AppendLog::new(db);
     let mut out = Vec::new();
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[DISPUTE_RESPONSE_KIND]) {
         let entry = entry?;
         let Ok(response) = from_canonical_bytes::<DisputeResponse>(&entry.payload.bytes) else {
             continue;

@@ -369,6 +369,54 @@ pub struct EnrollmentEvent {
     pub basis: EnrollmentBasis,
 }
 
+/// Who was enrolled at each log position (ADR-0038 §1): the enrollment part of
+/// a [`LedgerSnapshot`], which a reader can keep on its own.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Enrollments {
+    /// The community station's own address, set from the pinned station key. The
+    /// station identity is enrolled at every position by derivation, with no
+    /// record.
+    station_address: Option<Address>,
+    /// Effective enrollment events per member, in log order, keyed by the raw
+    /// 32-byte public key. Only station-signed, well-formed enrollment records
+    /// that changed something land here.
+    members: BTreeMap<[u8; 32], (Address, Vec<EnrollmentEvent>)>,
+}
+
+impl Enrollments {
+    /// Whether `member` is *enrolled at position `p`*: its most recent effective
+    /// enrollment event with `seq < p` is an enroll. The station's own identity
+    /// is enrolled at every position.
+    pub fn is_enrolled_at(&self, member: &Address, p: u64) -> bool {
+        if self.station_address.as_ref() == Some(member) {
+            return true;
+        }
+        self.last_event_before(member, p)
+            .is_some_and(|e| e.action == EnrollmentAction::Enroll)
+    }
+
+    /// The current basis of `member`'s enrollment at position `p` — the basis of
+    /// its most recent effective event before `p`, a founder upgrade included —
+    /// or `None` if it is not enrolled there.
+    pub fn basis_at(&self, member: &Address, p: u64) -> Option<EnrollmentBasis> {
+        self.last_event_before(member, p)
+            .filter(|e| e.action == EnrollmentAction::Enroll)
+            .map(|e| e.basis)
+    }
+
+    /// `member`'s effective enrollment events in log order — empty for an
+    /// address that was never enrolled.
+    pub fn events(&self, member: &Address) -> &[EnrollmentEvent] {
+        self.members
+            .get(&member.public_key().to_bytes())
+            .map_or(&[], |(_, events)| events.as_slice())
+    }
+
+    fn last_event_before(&self, member: &Address, p: u64) -> Option<&EnrollmentEvent> {
+        self.events(member).iter().rev().find(|e| e.seq < p)
+    }
+}
+
 /// A point-in-time view of every transaction, derived by replaying the log.
 ///
 /// Replay is the only way to learn a transaction's state: the log is the source
@@ -419,14 +467,8 @@ pub struct LedgerSnapshot {
     /// [`Confirm`](crate::escrow::VerdictDecision::Confirm) records finality but
     /// leaves both standing. The first station-signed ruling per id wins.
     equivocation_verdict: BTreeMap<EquivocationId, VerdictDecision>,
-    /// The community station's own address, set by [`derive_to`](Self::derive_to)
-    /// from the pinned station key. The station identity is enrolled at every
-    /// position by derivation, with no record (ADR-0038 §1).
-    station_address: Option<Address>,
-    /// Effective enrollment events per member, in log order, keyed by the raw
-    /// 32-byte public key (ADR-0038 §1). Only station-signed, well-formed
-    /// enrollment records that changed something land here.
-    enrollments: BTreeMap<[u8; 32], (Address, Vec<EnrollmentEvent>)>,
+    /// The enrollment fold (ADR-0038 §1).
+    enrollments: Enrollments,
     /// Settled balance per member, in centicommons, keyed by the raw 32-byte
     /// public key — the balance members see and the debt floor reads (ADR-0018).
     /// Folded from the two station-signed balance records: a
@@ -447,7 +489,10 @@ pub struct LedgerSnapshot {
 impl LedgerSnapshot {
     pub(crate) fn empty(station: &PublicKey) -> Self {
         LedgerSnapshot {
-            station_address: Some(Address::from_public_key(*station)),
+            enrollments: Enrollments {
+                station_address: Some(Address::from_public_key(*station)),
+                ..Enrollments::default()
+            },
             ..LedgerSnapshot::default()
         }
     }
@@ -1219,6 +1264,7 @@ impl LedgerSnapshot {
         let key = record.member.public_key().to_bytes();
         let (_, events) = self
             .enrollments
+            .members
             .entry(key)
             .or_insert_with(|| (record.member, Vec::new()));
         let current = events
@@ -1241,7 +1287,7 @@ impl LedgerSnapshot {
         } else if events.is_empty() {
             // Never leave an empty entry behind: "has any enrollment event" is
             // how the startup backfill tells a never-enrolled address apart.
-            self.enrollments.remove(&key);
+            self.enrollments.members.remove(&key);
         }
         Ok(())
     }
@@ -1253,15 +1299,15 @@ impl LedgerSnapshot {
         self.is_enrolled_at(member, u64::MAX)
     }
 
-    /// Whether `member` is *enrolled at position `p`*: its most recent effective
-    /// enrollment event with `seq < p` is an enroll (ADR-0038 §1). The station's
-    /// own identity is enrolled at every position.
+    /// The enrollment fold on its own.
+    pub fn enrollments(&self) -> &Enrollments {
+        &self.enrollments
+    }
+
+    /// Whether `member` is enrolled at position `p`
+    /// ([`Enrollments::is_enrolled_at`]).
     pub fn is_enrolled_at(&self, member: &Address, p: u64) -> bool {
-        if self.station_address.as_ref() == Some(member) {
-            return true;
-        }
-        self.last_event_before(member, p)
-            .is_some_and(|e| e.action == EnrollmentAction::Enroll)
+        self.enrollments.is_enrolled_at(member, p)
     }
 
     /// The current basis of `member`'s enrollment, or `None` if it is not
@@ -1275,44 +1321,36 @@ impl LedgerSnapshot {
     /// its most recent effective event before `p`, a founder upgrade included —
     /// or `None` if it is not enrolled there (ADR-0038 §1).
     pub fn enrollment_basis_at(&self, member: &Address, p: u64) -> Option<EnrollmentBasis> {
-        self.last_event_before(member, p)
-            .filter(|e| e.action == EnrollmentAction::Enroll)
-            .map(|e| e.basis)
+        self.enrollments.basis_at(member, p)
     }
 
     /// Every currently enrolled member (the station identity excluded), with its
     /// current basis and its enrollment position — the seq of the record that
     /// enrolled it, which a later founder upgrade does not move.
     pub fn enrolled(&self) -> impl Iterator<Item = (&Address, EnrollmentBasis, u64)> {
-        self.enrollments.values().filter_map(|(address, events)| {
-            let last = events.last()?;
-            if last.action != EnrollmentAction::Enroll {
-                return None;
-            }
-            let since = events
-                .iter()
-                .rev()
-                .take_while(|e| e.action == EnrollmentAction::Enroll)
-                .last()
-                .map_or(last.seq, |e| e.seq);
-            Some((address, last.basis, since))
-        })
+        self.enrollments
+            .members
+            .values()
+            .filter_map(|(address, events)| {
+                let last = events.last()?;
+                if last.action != EnrollmentAction::Enroll {
+                    return None;
+                }
+                let since = events
+                    .iter()
+                    .rev()
+                    .take_while(|e| e.action == EnrollmentAction::Enroll)
+                    .last()
+                    .map_or(last.seq, |e| e.seq);
+                Some((address, last.basis, since))
+            })
     }
 
     /// `member`'s effective enrollment events in log order — empty for an
     /// address that was never enrolled. The writer's startup backfill reads this
     /// to skip anyone already enrolled, revoked, or upgraded (ADR-0038 §6).
     pub fn enrollment_events(&self, member: &Address) -> &[EnrollmentEvent] {
-        self.enrollments
-            .get(&member.public_key().to_bytes())
-            .map_or(&[], |(_, events)| events.as_slice())
-    }
-
-    fn last_event_before(&self, member: &Address, p: u64) -> Option<&EnrollmentEvent> {
-        self.enrollment_events(member)
-            .iter()
-            .rev()
-            .find(|e| e.seq < p)
+        self.enrollments.events(member)
     }
 
     /// The state of one transaction, if it appears in the log.
@@ -1666,10 +1704,7 @@ mod tests {
             let snapshot = LedgerSnapshot::derive(&AppendLog::new(&db), &station.public_key())
                 .unwrap_or_else(|e| panic!("kind {kind} must be skipped, not a hard error: {e}"));
             // Empty but for the pinned station identity every derivation records.
-            let empty = LedgerSnapshot {
-                station_address: Some(Address::from_public_key(station.public_key())),
-                ..LedgerSnapshot::default()
-            };
+            let empty = LedgerSnapshot::empty(&station.public_key());
             assert_eq!(
                 snapshot, empty,
                 "a wrong-shape {kind} record must leave the snapshot empty"

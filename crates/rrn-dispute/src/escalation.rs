@@ -199,7 +199,7 @@ pub fn escalation_of(
     after_seq: u64,
 ) -> Result<Option<(EscalationRecord, i64, u64)>> {
     let log = AppendLog::new(db);
-    for entry in log.iter_from(after_seq.saturating_add(1)) {
+    for entry in log.iter_kinds(after_seq.saturating_add(1), &[ESCALATION_KIND]) {
         let entry = entry?;
         let Ok(esc) = from_canonical_bytes::<EscalationRecord>(&entry.payload.bytes) else {
             continue;
@@ -233,7 +233,7 @@ pub fn escalation_ballots(
 ) -> Result<HashMap<Address, (bool, i64)>> {
     let log = AppendLog::new(db);
     let mut out: HashMap<Address, (bool, i64)> = HashMap::new();
-    for entry in log.iter_from(after_seq.saturating_add(1)) {
+    for entry in log.iter_kinds(after_seq.saturating_add(1), &[ESCALATION_BALLOT_KIND]) {
         let entry = entry?;
         let Ok(ballot) = from_canonical_bytes::<EscalationBallot>(&entry.payload.bytes) else {
             continue;
