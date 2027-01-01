@@ -299,3 +299,10 @@ days have passed. §4's redraw is replaced: a late juror keeps the right to rule
 while one more member is called, and the first three rulings are the jury. §5's
 escalation for a pool exhausted by no-shows is not offered. What a failed appeal
 does and the §6 penalty are unchanged.
+
+## Amended by ADR-0044 (Accepted, 2027-01-01)
+
+[ADR-0044](0044-a-case-is-seen-by-the-people-in-it.md) says who may see a
+dispute: its parties, a juror from their call until it closes, and a voter while
+a community vote is open. Nobody sees another juror's ruling while the jury is
+out, and no member is told the jurors' names.

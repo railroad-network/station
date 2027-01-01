@@ -178,10 +178,12 @@ Key protocol-level decisions (see the ADR for the full rule):
   are pinned to the community station key on replay (skip, never halt). Consequence: a
   replica's derived balances/governance views are empty by design.
 - **Who reads what**: balances and payment history are private between members; the
-  member channel answers for the signer alone, while disputes and equivocation cases
-  (with their evidence) are open to every paired member (threat model, "Reading another
-  member's money"). What is carried (bundles, receipts, vouchers, paper, SMS) is
-  **not encrypted**; over Reticulum only its link encryption covers it.
+  member channel answers for the signer alone. A dispute is seen only by those with a
+  part in it (ADR-0044); every paired member sees that an equivocation case exists, and
+  only the accused, the members who were to be paid and its jurors see the evidence
+  (threat model, "Reading another member's money"). What is carried (bundles, receipts,
+  vouchers, paper, SMS) is **not encrypted**; over Reticulum only its link encryption
+  covers it.
 - **Enrollment** (ADR-0038): only an enrolled identity may go below zero or earn
   standing; the station appends the enrollment at pairing, `station enroll`, and for
   charter founders.

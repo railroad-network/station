@@ -572,24 +572,27 @@ Tell each member this before they join.
   answers each paired member about their own money only.
 - **A stock count is not private.** Every member can see how many units a goods
   listing has left, so they can see when one sells.
-- **A disputed payment is not private.** Every member can see who paid whom,
-  the amount, the note, what each side said, who the jurors are and how each has
-  voted.
-- **A case for signing two things that conflict is not private.** Every member
-  can see who is accused, the jurors, each ballot, and the signed records that
-  prove it, in full. For a certificate, those are the payments that conflict,
-  with their notes. A case also opens when one member key signs two different
-  records at the same place in its outbox, which a restored or copied wallet can
-  do by accident. Then the proof is whatever those two records are: a vote or a
-  dispute as much as a payment, even a payment another member signed and this one
-  was carrying.
+- **A disputed payment is seen by the people in it.** The two sides see the
+  payment and what each said. So does a member called to judge it, from the call
+  until the case closes, and on an appeal so do the members who can vote, while
+  the vote is open. Nobody else is told it exists. A juror sees only their own
+  ruling until the jury has ruled; after that the count is shown, and no member
+  is told who ruled which way.
+- **That someone signed two things that conflict is not private.** Every member
+  can see who is accused, on what basis and where the case stands. The proof is
+  shown only to the accused, the members who were to be paid and the jurors. For
+  a certificate, it is the payments that conflict, with their notes. A case also
+  opens when one member key signs two different records at the same place in its
+  outbox, which a restored or copied wallet can do by accident. Then the proof is
+  whatever those two records are: a vote or a dispute as much as a payment, even
+  a payment another member signed and this one was carrying.
 - **A record on its way to the station is not private.** Paper, a bundle file,
   a voucher and a text message are not encrypted, so whoever holds one can read
   it (Part 5, §6.3).
 - **Standing is public.** Every member can see another's band, their score
   rounded down to a half point, and every listing with its price.
 - **Whoever runs the station can read everything:** every balance, payment and
-  note. So can anyone who hosts a read-replica (§1.3), and anyone who can open a
+  note, and how every juror voted. So can anyone who hosts a read-replica (§1.3), and anyone who can open a
   backup (§4.1) or copy the station's database. Choose who that is with care,
   and name them to your members.
 
@@ -1269,6 +1272,9 @@ and neither the phone app nor `rrn wallet` lets them find the case and rule on
 it. `rrn dispute show <tx>` shows you who has been called, and `rrn dispute rule`
 casts only the station wallet's ruling.
 
+Members see a dispute only if they have a part in it (§2.5). Your `rrn dispute`
+shows you every one whole, votes included, so say so when you tell them.
+
 You, and anyone hosting a read-replica, can read every record, so you can try
 wordings of a dispute before you send one and see which jury each would call.
 Members cannot.
@@ -1402,7 +1408,7 @@ station over their paired connection:
 
 ```sh
 rrn wallet equivocation list                        # every case and where it stands
-rrn wallet equivocation show <case>                 # the evidence, the round, who has been called
+rrn wallet equivocation show <case>                 # who is accused, the round, your own seat
 rrn wallet equivocation rule <case> overturn        # or `confirm`; the station checks you were called
 rrn wallet equivocation reseat <case>               # open the next round of a lapsed case
 ```
