@@ -1,7 +1,7 @@
 #![no_main]
 //! Fuzz opening a sealed delivery and a sealed answer (ADR-0047). Neither the
-//! carried bytes nor whatever a sender who knows the reader's key seals inside
-//! them may panic.
+//! carried bytes nor whatever anyone holding the reader's public key seals
+//! inside them may panic.
 
 use libfuzzer_sys::fuzz_target;
 use rrn_crypto::keypair::{Keypair, SecretKey};
@@ -20,11 +20,13 @@ fn open(reader: &Keypair, bytes: Vec<u8>) {
 
 fuzz_target!(|data: &[u8]| {
     let reader = Keypair::from_secret(SecretKey::from_bytes([7; 32]));
-    // As carried.
     open(&reader, data.to_vec());
-    // A genuine box around arbitrary content, which reaches the decoders.
     for (context, header) in [(DELIVERY_CONTEXT, &[1][..]), (ANSWER_CONTEXT, &[1; 33])] {
-        let boxed = sealed::seal(&reader.public_key(), data, context).unwrap();
-        open(&reader, [header, &boxed.to_bytes()].concat());
+        // A genuine box around arbitrary content, then around the same content
+        // with its padding marker, which is what reaches the decoders.
+        for content in [data.to_vec(), [data, &[0x80]].concat()] {
+            let boxed = sealed::seal(&reader.public_key(), &content, context).unwrap();
+            open(&reader, [header, &boxed.to_bytes()].concat());
+        }
     }
 });

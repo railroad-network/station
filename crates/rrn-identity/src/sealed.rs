@@ -53,8 +53,9 @@ const EPH_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
 /// Length of the XChaCha20-Poly1305 authentication tag.
 const TAG_LEN: usize = 16;
-/// Smallest well-formed sealed box: `eph ‖ nonce ‖ tag` (empty plaintext).
-const MIN_SEALED_LEN: usize = EPH_LEN + NONCE_LEN + TAG_LEN;
+/// Smallest well-formed sealed box: `eph ‖ nonce ‖ tag` (empty plaintext), and
+/// so what a box adds to its plaintext.
+pub const MIN_SEALED_LEN: usize = EPH_LEN + NONCE_LEN + TAG_LEN;
 
 /// Errors from sealing or opening.
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]

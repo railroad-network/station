@@ -2,8 +2,8 @@
 //! `docs/spec/sealed-delivery.md`).
 //!
 //! A [`SealedDelivery`] is a [`Bundle`] sealed to one recipient, normally the
-//! station. A [`SealedAnswer`] is that station's signed receipt sealed to the
-//! member who wrote the bundle. Both use the sealed box of
+//! station. A [`SealedAnswer`] is a station's signed receipt sealed to the
+//! member who wrote the bundle it answers. Both use the sealed box of
 //! [`rrn_identity::sealed`], each under its own context.
 //!
 //! ```text
@@ -17,7 +17,7 @@
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{PublicKey, SecretKey};
-use rrn_identity::sealed::{self, SealError, SealedBox};
+use rrn_identity::sealed::{self, SealError, SealedBox, MIN_SEALED_LEN};
 
 use crate::bundle::{Bundle, MAX_BUNDLE_BYTES};
 use crate::framing::HEADER_LEN;
@@ -35,28 +35,28 @@ pub const DELIVERY_CONTEXT: &str = "railroad-network sealed delivery v1 \
 pub const ANSWER_CONTEXT: &str = "railroad-network sealed answer v1 \
     x25519-ecdh blake3-derive-key xchacha20poly1305";
 
-/// A sealed delivery's whole length is a multiple of this. It divides the 720
-/// bytes one paper code carries.
+/// A delivery is sealed to a multiple of this. It divides the 720 bytes one
+/// paper code carries.
 pub const DELIVERY_PAD_BYTES: usize = 240;
 
-/// What the sealed box adds: an ephemeral key, a nonce and a tag.
-const BOX_BYTES: usize = 32 + 24 + 16;
-/// A delivery around its content: the version byte and the box.
-const DELIVERY_OVERHEAD: usize = 1 + BOX_BYTES;
-/// An answer around its content: the version byte, the delivery id and the box.
-const ANSWER_OVERHEAD: usize = 1 + 32 + BOX_BYTES;
+const DELIVERY_OVERHEAD: usize = 1 + MIN_SEALED_LEN;
+const ANSWER_OVERHEAD: usize = 1 + 32 + MIN_SEALED_LEN;
 
-/// An answer's content is filled up to what one 480-byte radio frame holds
-/// after its header and the payload-kind byte, so that the length of a short
-/// answer says nothing of what the station decided.
-const ANSWER_FILL_BYTES: usize = 480 - HEADER_LEN - 1 - ANSWER_OVERHEAD;
+const RADIO_FRAME_BYTES: usize = 480;
+const PAYLOAD_KIND_BYTES: usize = 1;
+/// An answer's content is filled up to what one radio frame holds, so that a
+/// one-outcome answer has one length whether the station admitted or refused,
+/// for every reason but the three longest.
+const ANSWER_FILL_BYTES: usize =
+    RADIO_FRAME_BYTES - HEADER_LEN - PAYLOAD_KIND_BYTES - ANSWER_OVERHEAD;
 /// A longer answer's content grows in steps of this.
 const ANSWER_STEP_BYTES: usize = 96;
 
 /// The largest sealed delivery read: one holding the largest bundle.
 pub const MAX_DELIVERY_BYTES: usize =
     (DELIVERY_OVERHEAD + MAX_BUNDLE_BYTES + 1).next_multiple_of(DELIVERY_PAD_BYTES);
-/// The largest sealed answer read. A receipt for a full bundle is under this.
+/// The largest sealed answer built or read. A receipt for a full bundle is under
+/// this.
 pub const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
 /// Why bytes are not a sealed delivery or answer this key can read.
@@ -167,7 +167,7 @@ impl SealedDelivery {
     }
 }
 
-/// A station's signed receipt only its author can open.
+/// A station's signed receipt that only the member it answers can open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedAnswer(Vec<u8>);
 
@@ -191,17 +191,17 @@ impl OpenedAnswer {
 }
 
 impl SealedAnswer {
-    /// Seals `receipt` to `author`. `delivery` is the id of the sealed delivery
-    /// it answers, when there was one.
+    /// Seals `receipt` to `member`, who wrote what it answers. `delivery` is the
+    /// id of the sealed delivery it answers, when there was one.
     pub fn seal(
         receipt: &SignedReceipt,
-        author: &PublicKey,
+        member: &PublicKey,
         delivery: Option<Hash>,
     ) -> Result<Self, DeliveryError> {
         let encoded = receipt::encode_signed(receipt);
         let over = (encoded.len() + 1).saturating_sub(ANSWER_FILL_BYTES);
         let content_len = ANSWER_FILL_BYTES + over.next_multiple_of(ANSWER_STEP_BYTES);
-        let boxed = sealed::seal(author, &pad(encoded, content_len), ANSWER_CONTEXT)?;
+        let boxed = sealed::seal(member, &pad(encoded, content_len), ANSWER_CONTEXT)?;
         let mut bytes = vec![ANSWER_VERSION];
         bytes.extend_from_slice(&delivery.map_or([0; 32], |id| id.to_bytes()));
         bytes.extend_from_slice(&boxed.to_bytes());
@@ -220,23 +220,23 @@ impl SealedAnswer {
         &self.0
     }
 
-    /// The delivery this says it answers. Nothing signs it, so it is a hint: a
-    /// reader who can open the answer checks the receipt's records against what
-    /// that delivery held.
+    /// The delivery this says it answers. Nothing signs it and nothing here
+    /// checks it: a caller that relies on it compares the receipt's records with
+    /// what it put in that delivery.
     pub fn delivery_id(&self) -> Option<Hash> {
         let mut id = [0; 32];
         id.copy_from_slice(&self.0[1..33]);
         (id != [0; 32]).then(|| Hash::from_bytes(id))
     }
 
-    /// Opens the answer with its author's key and checks that `station` signed
+    /// Opens the answer with the member's key and checks that `station` signed
     /// the receipt.
     pub fn open(
         &self,
-        author: &SecretKey,
+        member: &SecretKey,
         station: &PublicKey,
     ) -> Result<OpenedAnswer, DeliveryError> {
-        let receipt_bytes = open_box(&self.0[33..], author, ANSWER_CONTEXT)?;
+        let receipt_bytes = open_box(&self.0[33..], member, ANSWER_CONTEXT)?;
         let receipt = receipt::decode_signed(&receipt_bytes).map_err(DeliveryError::Receipt)?;
         // Other bytes that decode to the same receipt would give it another id.
         if receipt::encode_signed(&receipt) != receipt_bytes {

@@ -2,8 +2,8 @@
 //! the cross-platform vectors in `fixtures/cross_platform_sealed_delivery.json`.
 //!
 //! Sealing is randomized, so the two sealed samples in the fixture are kept from
-//! the committed file and checked by opening them. Everything else is
-//! deterministic. Regenerate with:
+//! the committed file and checked by opening them; the delivery id follows from
+//! its sample. Everything else is deterministic. Regenerate with:
 //!   RRN_REGEN=1 cargo test -p rrn-protocol --test it sealed_delivery
 //! then copy the fixture into the mobile repo.
 
@@ -121,7 +121,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// A delivery around `content` that `seal` would not build.
+/// A box around `content` that `seal` would not build, under a version byte.
 fn hand_sealed(content: &[u8], to: &Keypair, context: &str) -> Vec<u8> {
     let boxed = sealed::seal(&to.public_key(), content, context).unwrap();
     [&[1u8][..], &boxed.to_bytes()].concat()
@@ -254,15 +254,17 @@ fn what_is_sealed_as_an_answer_does_not_open_as_a_delivery() {
     );
 }
 
-/// The first chunk of a radio payload has one byte taken by the payload kind.
+/// The tag a radio payload carrying a receipt starts with (`dtn-bundles.md`).
+const RECEIPT_TAG: u8 = 2;
+
 fn radio_frames(answer: &[u8]) -> usize {
-    framing::chunk(&[&[2][..], answer].concat(), 480)
+    framing::chunk(&[&[RECEIPT_TAG][..], answer].concat(), 480)
         .unwrap()
         .len()
 }
 
-/// One outcome is one radio frame, and its length does not tell admitted from
-/// refused. Only the three longest reasons spill into a longer answer.
+/// One outcome is one radio frame with one length, admitted or refused. Only the
+/// three longest reasons spill into a longer answer.
 #[test]
 fn a_one_outcome_answer_fills_one_radio_frame() {
     let (member, station) = (keypair("member"), keypair("station"));
@@ -393,8 +395,8 @@ fn a_receipt_padded_with_extra_fields_is_refused() {
     assert!(matches!(error, DeliveryError::Receipt(_)), "{error:?}");
 }
 
-/// The id of the delivery is outside the box and nothing signs it: a reader
-/// checks the receipt's records against what that delivery held.
+/// The id of the delivery is outside the box and nothing signs it: changing it
+/// does not stop the answer opening.
 #[test]
 fn an_answers_delivery_id_is_a_hint() {
     let (member, station) = (keypair("member"), keypair("station"));
@@ -463,7 +465,7 @@ fn cross_platform_vectors_are_committed_and_open() {
         .ok()
         .map(|s| serde_json::from_str(&s).expect("parse fixture"));
 
-    // A committed sample is kept while it still opens to the same content.
+    // A committed sample is kept while it still says what this vector says.
     let sealed_delivery = committed
         .as_ref()
         .map(|v| hex::decode(&v.sealed_delivery_hex).unwrap())
@@ -481,7 +483,11 @@ fn cross_platform_vectors_are_committed_and_open() {
     let sealed_answer = committed
         .as_ref()
         .map(|v| hex::decode(&v.sealed_answer_hex).unwrap())
-        .filter(|bytes| open_answer(bytes.clone()).is_ok_and(|a| a.receipt_bytes == receipt_bytes))
+        .filter(|bytes| {
+            open_answer(bytes.clone()).is_ok_and(|a| a.receipt_bytes == receipt_bytes)
+                && SealedAnswer::parse(bytes.clone())
+                    .is_ok_and(|a| a.delivery_id() == Some(delivery_id))
+        })
         .unwrap_or_else(|| {
             SealedAnswer::seal(&signed, &member.public_key(), Some(delivery_id))
                 .unwrap()
