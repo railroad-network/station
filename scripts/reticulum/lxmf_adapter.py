@@ -21,8 +21,7 @@
 #   u32 body_len (BE) · u16 endpoint_len (BE) · endpoint (utf-8 hex) · frame bytes
 #
 # The adapter holds no RRN key. Its LXMF identity is a rotatable reachability
-# handle (ADR-0013 "bind, do not collapse"); integrity of anything carried rides
-# on the app-layer sealed/signed envelope, never on LXMF.
+# handle (ADR-0013 "bind, do not collapse").
 #
 # Verified against rns==1.5.2 / lxmf==1.1.1 by the reticulum-spike CI lane
 # (2026-12-09).

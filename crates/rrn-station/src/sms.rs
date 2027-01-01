@@ -1,8 +1,8 @@
 //! SMS as a DTN carrier (Overview §10.3 "No internet — SMS").
 //!
-//! When a community has cellular text messaging but no data, a paired member's
-//! phone can still reach its station: the app encodes its outbox into SMS text
-//! chunks and texts them to the station's number; the station decodes, ingests the
+//! Where a community has cellular text messaging but no data, a paired member's
+//! phone could still reach its station: encode its outbox into SMS text chunks
+//! and text them to the station's number; the station decodes, ingests the
 //! carried bundle through the **same** front door the online path uses (ADR-0020
 //! §3), and texts the signed delivery receipt back. SMS is a *carrier for signed
 //! payloads*, nothing more — exactly like paper, LoRa, or a courier (ADR-0008/0013).
@@ -29,11 +29,10 @@
 //!
 //! An MSISDN is forgeable at the carrier, so the sender registry is **spam control,
 //! not authentication** — the security boundary is the per-record signature the
-//! carried bundle already verifies at ingest. SMS content is cleartext to the
-//! carrier (metadata + payload visible); the carried payloads are already
-//! community-public signed records, but the *metadata* (who texts the station,
-//! when) is a surveillance residual, mitigated only by preferring paper/LoRa where
-//! that matters.
+//! carried bundle already verifies at ingest. The carried records are signed and
+//! nothing is encrypted, so the phone network reads them (a bundle shows who paid
+//! whom, how much and the note) along with the metadata (who texts the station,
+//! when). The only mitigation is to prefer LoRa or paper where that matters.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;

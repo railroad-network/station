@@ -558,8 +558,18 @@ Tell each member this before they join.
   listing has left, so they can see when one sells.
 - **A disputed payment is not private.** Every member can see who paid whom,
   the amount, the note, what each side said, who the jurors are and how each has
-  voted. The same goes for a case against a member for spending the same money
-  twice, with the payments that prove it.
+  voted.
+- **A case for signing two things that conflict is not private.** Every member
+  can see who is accused, the jurors, each ballot, and the signed records that
+  prove it, in full. For a certificate, those are the payments that conflict,
+  with their notes. A case also opens when one member key signs two different
+  records at the same place in its outbox, which a restored or copied wallet can
+  do by accident. Then the proof is whatever those two records are: a vote or a
+  dispute as much as a payment, even a payment another member signed and this one
+  was carrying.
+- **A record on its way to the station is not private.** Paper, a bundle file,
+  a voucher and a text message are not encrypted, so whoever holds one can read
+  it (Part 5, §6.3).
 - **Standing is public.** Every member can see another's band, their score
   rounded down to a half point, and every listing with its price.
 - **Whoever runs the station can read everything:** every balance, payment and
@@ -720,6 +730,16 @@ Restore refuses to overwrite an existing station unless you add `--force`.
 It restores everything, pairings included — members' phones simply resume.
 The ledger resumes from the snapshot: anything transacted after your last
 backup is gone, which is why the routine is weekly, not yearly.
+
+**A dispute raised after the backup is gone too**, and the payment it froze can
+then settle. If the backup holds the confirmed payment and not the dispute, the
+restored station sees an ordinary confirmed payment. The dispute window is 24
+hours, or 48 for a Tier-2 amount, from when the station received the
+confirmation, and it has usually passed by the time you restore. The payment then
+settles about 30 seconds after the station starts, and nobody can dispute it
+again. Only a payment back undoes it. If the window is still open, the member
+raises the dispute again before it closes. Tell members to check for this after a
+restore.
 
 ### 4.2 Key recovery — the lost-passphrase net
 
@@ -1137,11 +1157,26 @@ Each `--out` directory gets individual `chunk_NN_of_MM.png` files, a captioned
 `sheet.pdf` (every QR labelled with its payload id and index, so a dropped page
 is identifiable by eye), and a `*.txt` of the raw strings (the no-printer path).
 
-**Courier handling.** Sheets are *public information* — a bundle, a receipt, or a
-certificate carries no secret, so losing one is a **delay, not a loss of funds**.
-Re-scanning the same sheet is safe: the station recognizes it and never admits a
-payment twice. If a receipt sheet goes missing, just run `export-receipts` again;
-the receipt is proof of what actually landed. A member without a phone originates
+**Courier handling.** A sheet is not encrypted. Whoever carries, finds or
+photographs one can read it:
+
+- A **bundle** or a **voucher** shows who paid whom, how much, and the note. A
+  bundle also shows every other record in it, such as a vote or a dispute. A
+  voucher also shows the payer's earlier payments on that certificate (§6.1).
+- A **receipt** names no member and shows no amount. It lists a hash for each
+  record, whether the station admitted it, and why it refused one. Someone who
+  knows whose sheet it is can learn from a `debt-floor` refusal that the member
+  was at their credit limit.
+- A **certificate** card shows the member's address and the cap.
+- A **credential** card shows a member's address, and their name if you gave
+  one with `--name`.
+
+Tell members to fold each sheet, seal it in an envelope, and choose a courier
+they are content to show it to. A courier cannot forge or alter a record, and
+losing a sheet is a **delay, not a loss of funds**. Re-scanning the same sheet
+is safe: the station recognizes it and never admits a payment twice. If a
+receipt sheet goes missing, just run `export-receipts` again; the receipt is
+proof of what actually landed. A member without a phone originates
 their own payments offline with `rrn wallet` and prints them with `rrn wallet
 export` (§2.4); these `rrn paper` tools are the *courier's* verify-and-ingest
 side. See the end-to-end walkthroughs in
@@ -1290,6 +1325,12 @@ to nothing, they can issue no new certificates, and a jury case opens
 (ADR-0025). Tell members this plainly. It is the one fraud the system cannot
 prevent offline, only price.
 
+**Tell members: a voucher shows their other payments.** `rrn wallet pay --cert
+… --voucher-out` puts every earlier payment made on that certificate into the
+voucher, each one whole. Whoever receives, finds or photographs it reads whom
+else the payer paid from that certificate, how much, and every note. Write each
+note as one that the next person you pay will read.
+
 **Tell members: handing over a voucher is paying.** A receiver who confirms from
 it with `rrn wallet` delivers the payment and the confirmation together, whether
 or not the payer ever connects again (ADR-0042). So a payer who loses their
@@ -1331,9 +1372,10 @@ from their own wallets. The phone app cannot cast this ballot yet.
 
 A **courier** is anyone who physically moves records between a cut-off member
 and the station: a neighbour walking to the community hall, the person who
-drives to town, a bicycle. Couriers need no trust — every record is signed by
-its author and the station re-checks every signature. A courier can lose,
-delay, or duplicate what they carry; they cannot forge or alter it.
+drives to town, a bicycle. A courier needs no trust to deliver — every record is
+signed by its author and the station re-checks every signature. A courier can
+lose, delay, or duplicate what they carry; they cannot forge or alter it. They
+can read it (Part 5), so a member chooses one they are content to show it to.
 
 The three kinds of thing a courier carries:
 
@@ -1395,8 +1437,10 @@ the commonest are `nonce-gap` (an earlier record has not arrived yet — wait) a
 Two electronic carriers sit between "Wi-Fi to the station" and "paper":
 
 - **LoRa radio via Reticulum** — the station supervises a Reticulum daemon and,
-  with an RNode-class radio attached, can push bundles to and receive them from
-  another station or a member's radio, kilometres away with no infrastructure.
+  with an RNode-class radio attached, can push bundles to another station's
+  radio and receive them from it, kilometres away with no infrastructure. A
+  member has no radio tool: they hand a bundle file to the operator of a station
+  that has a radio, who sends it with `rrn dtn push`.
   Bring-up, frequency and power (your responsibility, per region), and the field
   acceptance checklist are in [the LoRa radio bring-up
   guide](lora-radio-bringup.md). Watch a push cross with `rrn dtn status`.
@@ -1405,18 +1449,29 @@ Two electronic carriers sit between "Wi-Fi to the station" and "paper":
   as on the common EU 868 MHz sub-bands).
   The radio is **off unless you configure it** (`[lora.rnode]` has no default
   frequency or power, on purpose).
-- **SMS** — a phone with cellular text but no data can text its records to the
-  station's number as `rrnp:` chunks, and the station texts the receipt back.
+- **SMS** — the design is for a phone with cellular text but no data to text
+  its records to the station's number as `rrnp:` chunks, and for the station to
+  text the receipt back. The phone app does not compose these texts yet.
   The codec, the sender registry (`[sms] allowed_senders = "paired"` — spam
   control, not security), the per-sender rate cap, and money-first pacing are
   built and tested against a mock gateway. **The physical modem gateway is not
   built yet** ([`spec/sms-carrier.md`](spec/sms-carrier.md) §7 records what is
   reserved), so today SMS is a tested seam, not a carrier you can switch on.
 
-Both are dumb carriers: they see only signed, already-public records. What they
-leak is *metadata* — a phone number's association with the community, a radio's
-location. A community under surveillance pressure should prefer paper (Part 5)
-for sensitive traffic; the honest trade is spelled out in the threat model.
+Neither one can forge or alter a record. They differ in what others can read:
+
+- **Radio.** Reticulum encrypts between the two stations' radio adapters, so a
+  listener or a relay node cannot read what is sent. A listener can still tell
+  when a station transmits and how much, can find the transmitter, and hears it
+  announce itself by the name `rrn-station`. The operator of the station that
+  sends a member's file can read the file.
+- **SMS.** The phone network can read the whole message, including who paid
+  whom, how much, and the note, and it sees which numbers text the station and
+  when.
+
+A community under surveillance pressure should prefer paper (Part 5), sealed in
+an envelope, for sensitive traffic; the honest trade is spelled out in the
+threat model.
 
 ### 6.4 Seizure drills
 

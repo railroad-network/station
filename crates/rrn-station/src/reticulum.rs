@@ -8,8 +8,7 @@
 //! length-prefixed binary pipe: hand it `{destination, opaque frame bytes}`, it
 //! does the `LXMF.LXMessage` / `handle_outbound` dance; it hands back
 //! `{source, opaque frame bytes}` on delivery. The adapter is carrier plumbing and
-//! holds no RRN key — integrity stays in the app-layer sealed/signed envelopes the
-//! [`DtnSyncer`](crate::dtn_sync) moves (ADR-0013).
+//! holds no RRN key (ADR-0013).
 //!
 //! This module is the Rust half: the [line protocol](`codec`) (unit-tested) and
 //! [`ReticulumTransport`], a [`FrameTransport`] that spawns the adapter, writes

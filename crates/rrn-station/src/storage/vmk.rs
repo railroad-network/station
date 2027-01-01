@@ -231,8 +231,8 @@ pub fn arm(
     Ok((package, descriptor, shards))
 }
 
-/// Re-splits the **same** VMK to a (possibly changed) holder set, revoking the old
-/// shards — ADR-0016 `RecoveryPackage::refresh`. Needs the VMK in userspace, so it
+/// Re-splits the **same** VMK to a (possibly changed) holder set — ADR-0016
+/// `RecoveryPackage::refresh`, which does not revoke the old shards. Needs the VMK in userspace, so it
 /// runs inside an unlock (or is itself a quorum ceremony), never in the background.
 pub fn refresh(
     vmk: &Vmk,
