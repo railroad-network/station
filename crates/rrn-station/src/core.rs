@@ -18,6 +18,7 @@ use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use tokio::sync::{oneshot, watch};
@@ -56,6 +57,7 @@ use rrn_identity::vouch::{
     append_vouch, check_issued_at, create_vouch_at, SignedVouch, VouchAppendError,
 };
 use rrn_identity::wallet::WalletContents;
+use rrn_ledger::cache::LedgerCache;
 use rrn_ledger::contract::{ContractCharge, ContractRef};
 use rrn_ledger::dispute::{DisputeRecord, DisputeResponse, SignedDispute, SignedDisputeResponse};
 use rrn_ledger::engine::{Engine, CLOCK_SKEW_TOLERANCE_SECS};
@@ -112,6 +114,7 @@ use crate::events::{self, EventPage};
 use crate::gossip::WireEntry;
 use crate::governance_view;
 use crate::inquiry_view;
+#[cfg(test)]
 use crate::ledger_view;
 use crate::limits::MAX_MEMBER_RECORD_BYTES;
 use crate::marketplace_view;
@@ -764,6 +767,9 @@ pub struct Core {
     role: crate::config::StationRole,
     /// The writer's concluded-proposal cache; a replica never reads it.
     governance_memo: std::cell::RefCell<ConcludedMemo>,
+    /// The ledger as last read, so each log entry is folded once. A cache and
+    /// nothing more.
+    ledger_cache: LedgerCache,
 }
 
 /// Default DTN receipt retention (30 days), matching `[dtn]
@@ -807,7 +813,25 @@ impl Core {
             binding_dir: None,
             role: crate::config::StationRole::Writer,
             governance_memo: std::cell::RefCell::default(),
+            ledger_cache: LedgerCache::new(),
         }
+    }
+
+    /// The ledger as the log stands now, under the community station-key pin.
+    fn ledger(&self) -> rrn_ledger::Result<Arc<LedgerSnapshot>> {
+        self.ledger_cache.snapshot(&self.db, &self.station_pubkey())
+    }
+
+    /// The transaction engine over this core's log, signing as the station.
+    fn engine(&self) -> Engine<'_> {
+        Engine::new(&self.db, self.station_keypair())
+            .with_credit_config(self.credit)
+            .with_cache(&self.ledger_cache)
+    }
+
+    fn settler(&self) -> Settler<'_> {
+        Settler::new(&self.db, self.station_keypair(), self.settlement)
+            .with_cache(&self.ledger_cache)
     }
 
     /// Sets this station's role (`[network] role`). Builder-style; a core left
@@ -1376,8 +1400,7 @@ impl Core {
             Some(s) => parse_addr(&s)?,
             None => self.wallet.address,
         };
-        let balance_centi =
-            ledger_view::balance_of(&self.db, &who, &self.station_pubkey()).map_err(internal)?;
+        let balance_centi = self.ledger().map_err(internal)?.balance_of(&who);
         ok(&rpc::BalanceResult { balance_centi })
     }
 
@@ -1388,11 +1411,7 @@ impl Core {
         let station = self.station_keypair();
 
         // The next nonce for *this* identity, derived from the log.
-        let snapshot = rrn_ledger::state::LedgerSnapshot::derive(
-            &AppendLog::new(&self.db),
-            &self.station_pubkey(),
-        )
-        .map_err(internal)?;
+        let snapshot = self.ledger().map_err(internal)?;
         let nonce = snapshot.next_nonce(&self.wallet.address.public_key().to_bytes());
 
         let mut proposal = TransactionProposal::new(
@@ -1413,7 +1432,7 @@ impl Core {
         let tx_id = proposal.id;
         let signed: SignedProposal = SignedProposal::sign(proposal, &station);
 
-        let mut engine = Engine::new(&self.db, station).with_credit_config(self.credit);
+        let mut engine = self.engine();
         engine.submit_proposal(signed, now).map_err(ledger_err)?;
 
         ok(&rpc::ProposeResult {
@@ -1453,7 +1472,7 @@ impl Core {
         };
         let signed: SignedConfirmation = SignedConfirmation::sign(confirmation, &station);
 
-        let mut engine = Engine::new(&self.db, station).with_credit_config(self.credit);
+        let mut engine = self.engine();
         engine
             .submit_confirmation(signed, now)
             .map_err(ledger_err)?;
@@ -1482,8 +1501,7 @@ impl Core {
         let params: rpc::TransactionsParams = parse_params(req)?;
         let member = parse_addr(&params.address)?;
         let log = AppendLog::new(&self.db);
-        let snapshot = rrn_ledger::state::LedgerSnapshot::derive(&log, &self.station_pubkey())
-            .map_err(internal)?;
+        let snapshot = self.ledger().map_err(internal)?;
         let station_pk = self.station_keypair().public_key();
         let transactions = transaction_view::member_transactions(
             &snapshot,
@@ -1506,11 +1524,7 @@ impl Core {
             Some(s) => parse_addr(&s)?,
             None => self.wallet.address,
         };
-        let snapshot = rrn_ledger::state::LedgerSnapshot::derive(
-            &AppendLog::new(&self.db),
-            &self.station_pubkey(),
-        )
-        .map_err(internal)?;
+        let snapshot = self.ledger().map_err(internal)?;
         let nonce = snapshot.next_nonce(&who.public_key().to_bytes());
         ok(&rpc::NextNonceResult { nonce })
     }
@@ -1526,11 +1540,7 @@ impl Core {
 
         // The next nonce for this identity — certificate requests share the
         // member's proposal nonce sequence (ADR-0021 §1).
-        let snapshot = rrn_ledger::state::LedgerSnapshot::derive(
-            &AppendLog::new(&self.db),
-            &self.station_pubkey(),
-        )
-        .map_err(internal)?;
+        let snapshot = self.ledger().map_err(internal)?;
         let nonce = snapshot.next_nonce(&self.wallet.address.public_key().to_bytes());
 
         let request = rrn_ledger::escrow::CertificateRequest::new(
@@ -1541,7 +1551,7 @@ impl Core {
         );
         let signed = rrn_ledger::escrow::SignedCertificateRequest::sign(request, &station);
 
-        let mut engine = Engine::new(&self.db, station).with_credit_config(self.credit);
+        let mut engine = self.engine();
         let certificate = engine
             .submit_certificate_request(signed, now)
             .map_err(ledger_err)?;
@@ -1565,11 +1575,7 @@ impl Core {
             None => self.wallet.address,
         };
         let now = self.clock.now();
-        let snapshot = rrn_ledger::state::LedgerSnapshot::derive(
-            &AppendLog::new(&self.db),
-            &self.station_pubkey(),
-        )
-        .map_err(internal)?;
+        let snapshot = self.ledger().map_err(internal)?;
         let certificates = snapshot
             .certs_of(&who)
             .filter_map(|state| {
@@ -1603,11 +1609,7 @@ impl Core {
         let params: rpc::CertExportParams = parse_params(req)?;
         let id = rrn_ledger::escrow::CertId(Hash::from_bytes(parse_record_hash(&params.cert_id)?));
         let now = self.clock.now();
-        let snapshot = rrn_ledger::state::LedgerSnapshot::derive(
-            &AppendLog::new(&self.db),
-            &self.station_pubkey(),
-        )
-        .map_err(internal)?;
+        let snapshot = self.ledger().map_err(internal)?;
         let state = snapshot
             .certificate(&id)
             .ok_or_else(|| invalid_params(format!("unknown certificate {}", params.cert_id)))?;
@@ -2366,11 +2368,7 @@ impl Core {
             &hex(&inquiry_id.to_bytes())[..8]
         );
 
-        let snapshot = rrn_ledger::state::LedgerSnapshot::derive(
-            &AppendLog::new(&self.db),
-            &self.station_pubkey(),
-        )
-        .map_err(internal)?;
+        let snapshot = self.ledger().map_err(internal)?;
 
         // Idempotency: if a payment for this agreement is already on the log, return
         // it instead of signing a second one — the station-side of the guard the
@@ -2404,7 +2402,7 @@ impl Core {
         let tx_id = proposal.id;
         let signed: SignedProposal = SignedProposal::sign(proposal, &station);
 
-        let mut engine = Engine::new(&self.db, station).with_credit_config(self.credit);
+        let mut engine = self.engine();
         engine.submit_proposal(signed, now).map_err(ledger_err)?;
 
         ok(&rpc::ProposeResult {
@@ -2617,22 +2615,17 @@ impl Core {
     fn do_sweep(&mut self) -> usize {
         let now = self.clock.now();
 
-        // Which transactions are due, and the sale each listing-linked one claims
-        // — captured from the snapshot *before* settling, since settling changes
-        // it. The same snapshot later resolves the payments behind earlier
-        // attestations. A direct pay carries no link and settles as it always has.
-        let (snapshot, due) = {
-            let log = AppendLog::new(&self.db);
-            let snapshot =
-                match rrn_ledger::state::LedgerSnapshot::derive(&log, &self.station_pubkey()) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "settlement sweep could not read the log");
-                        return 0;
-                    }
-                };
-            let settler = Settler::new(&self.db, self.station_keypair(), self.settlement);
-            let due: Vec<(TransactionId, Option<SaleClaim>)> = match settler.find_eligible(now) {
+        // Which transactions are due, and the sale each listing-linked one claims.
+        // A direct pay carries no link and settles as it always has.
+        let due: Vec<(TransactionId, Option<SaleClaim>)> = {
+            let snapshot = match self.ledger() {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(error = %e, "settlement sweep could not read the log");
+                    return 0;
+                }
+            };
+            match self.settler().find_eligible(now) {
                 Ok(ids) => ids
                     .into_iter()
                     .map(|id| (id, snapshot.get(&id).and_then(sale_claim)))
@@ -2641,20 +2634,18 @@ impl Core {
                     tracing::warn!(error = %e, "settlement sweep: find_eligible failed");
                     return 0;
                 }
-            };
-            (snapshot, due)
+            }
         };
 
         let mut settled = 0;
         for (tx_id, claim) in due {
-            let mut settler = Settler::new(&self.db, self.station_keypair(), self.settlement);
-            if let Err(e) = settler.settle(&tx_id, now) {
+            if let Err(e) = self.settler().settle(&tx_id, now) {
                 tracing::warn!(error = %e, tx = ?tx_id, "could not settle a transaction");
                 continue;
             }
             settled += 1;
             if let Some(claim) = claim {
-                self.attest_sale(&claim, tx_id, &snapshot, now);
+                self.attest_sale(&claim, tx_id, now);
             }
         }
         settled
@@ -2674,19 +2665,11 @@ impl Core {
     /// payment request, a price nobody agreed — consumes nothing. Only a listing
     /// still on offer that *tracks* stock is decremented at all.
     ///
-    /// `snapshot` is a ledger view that holds this payment and every payment an
-    /// earlier attestation names: the sweep's pre-settle view, or the view after a
-    /// dispute settled. The listing's attestations are re-read on every call, so
-    /// two payments settling in one sweep against one agreement consume one unit.
+    /// The listing's attestations are re-read on every call, so two payments
+    /// settling in one sweep against one agreement consume one unit.
     /// Declining to attest is not an error: the settlement it follows already
     /// stands.
-    fn attest_sale(
-        &mut self,
-        claim: &SaleClaim,
-        tx_id: TransactionId,
-        snapshot: &rrn_ledger::state::LedgerSnapshot,
-        now: i64,
-    ) {
+    fn attest_sale(&mut self, claim: &SaleClaim, tx_id: TransactionId, now: i64) {
         let station = self.station_keypair();
         let station_pk = station.public_key();
 
@@ -2729,6 +2712,13 @@ impl Core {
                     return;
                 }
             };
+        let snapshot = match self.ledger() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, tx = ?tx_id, "could not read the log to attest a sale");
+                return;
+            }
+        };
         // Units this buyer's agreements at this price have already taken: every
         // distinct attested payment that resolves to the same payer and amount. An
         // attestation whose payment the snapshot does not hold counts toward nothing.
@@ -2773,21 +2763,18 @@ impl Core {
         }
     }
 
-    /// The snapshot is derived after the dispute settled the transaction, so it
-    /// holds the payment and every earlier attested one (ADR-0014 §5, §6).
+    /// [`Core::attest_sale`] for a transaction a dispute has just settled
+    /// (ADR-0014 §5, §6).
     fn attest_settled_sale(&mut self, tx_id: TransactionId, now: i64) {
-        let snapshot = match LedgerSnapshot::derive(
-            &AppendLog::new(&self.db),
-            &self.station_pubkey(),
-        ) {
-            Ok(s) => s,
+        let claim = match self.ledger() {
+            Ok(snapshot) => snapshot.get(&tx_id).and_then(sale_claim),
             Err(e) => {
                 tracing::warn!(error = %e, tx = ?tx_id, "could not read the log to attest a disputed sale");
                 return;
             }
         };
-        if let Some(claim) = snapshot.get(&tx_id).and_then(sale_claim) {
-            self.attest_sale(&claim, tx_id, &snapshot, now);
+        if let Some(claim) = claim {
+            self.attest_sale(&claim, tx_id, now);
         }
     }
 
@@ -3122,7 +3109,7 @@ impl Core {
     /// makes first; every later period is checked when the sweep charges it.
     /// Runs at every door a contract is admitted through.
     fn first_period_fits(&self, contract: &ServiceContract, now: i64) -> rrn_ledger::Result<()> {
-        let snapshot = LedgerSnapshot::derive(&AppendLog::new(&self.db), &self.station_pubkey())?;
+        let snapshot = self.ledger()?;
         rrn_ledger::credit::check_floor(
             &snapshot,
             &contract.buyer,
@@ -3212,7 +3199,8 @@ impl Core {
         );
         let snapshot = match floor.snapshot.take() {
             Some(snapshot) => snapshot,
-            None => LedgerSnapshot::derive(&AppendLog::new(&self.db), &self.station_pubkey())
+            None => self
+                .ledger()
                 .inspect_err(|_| floor.derive_failed = true)
                 .context("could not derive the ledger for a contract charge")?,
         };
@@ -4092,7 +4080,7 @@ impl Core {
             opened_at: now,
         };
         let signed = SignedDispute::sign(record, &station);
-        let mut engine = Engine::new(&self.db, station);
+        let mut engine = self.engine();
         engine
             .raise_dispute(signed, &self.settlement, now)
             .map_err(ledger_err)?;
@@ -4117,7 +4105,7 @@ impl Core {
             responded_at: now,
         };
         let signed = SignedDisputeResponse::sign(record, &station);
-        let mut engine = Engine::new(&self.db, station);
+        let mut engine = self.engine();
         engine.respond_to_dispute(signed, now).map_err(ledger_err)?;
         ok(&rpc::DisputeRespondResult {
             tx_id: params.tx_id,
@@ -4506,8 +4494,7 @@ impl Core {
         }
         let tx_id = signed.payload.proposal_id.0.to_string();
         let now = self.clock.now();
-        let station = self.station_keypair();
-        let mut engine = Engine::new(&self.db, station);
+        let mut engine = self.engine();
         engine
             .raise_dispute(signed, &self.settlement, now)
             .map_err(ledger_err)?;
@@ -4526,8 +4513,7 @@ impl Core {
         }
         let tx_id = signed.payload.proposal_id.0.to_string();
         let now = self.clock.now();
-        let station = self.station_keypair();
-        let mut engine = Engine::new(&self.db, station);
+        let mut engine = self.engine();
         engine.respond_to_dispute(signed, now).map_err(ledger_err)?;
         Ok(serde_json::json!({ "tx_id": tx_id }))
     }
@@ -4766,8 +4752,7 @@ impl Core {
                 // One snapshot for the whole sweep: skip cases that already carry a
                 // terminal station ruling so a settled case is neither re-derived nor
                 // re-counted on every tick.
-                let snapshot =
-                    LedgerSnapshot::derive(&AppendLog::new(&self.db), &self.station_pubkey());
+                let snapshot = self.ledger();
                 for case in cases {
                     if let Ok(snap) = &snapshot {
                         if case
@@ -5031,8 +5016,7 @@ impl Core {
             ));
         }
         let now = self.clock.now();
-        let station = self.station_keypair();
-        let mut engine = Engine::new(&self.db, station).with_credit_config(self.credit);
+        let mut engine = self.engine();
         let certificate = engine
             .submit_certificate_request(signed, now)
             .map_err(ledger_err)?;
@@ -5301,8 +5285,7 @@ impl Core {
         let signer = entry.record_signer;
         let signature = entry.record_sig;
         let bytes = &entry.record_bytes;
-        let mut engine =
-            Engine::new(&self.db, self.station_keypair()).with_credit_config(self.credit);
+        let mut engine = self.engine();
 
         // Decode the record's payload to its typed form (the `kind` inside the
         // canonical bytes selects the branch), rebuild the signed envelope from
@@ -5487,11 +5470,9 @@ impl Core {
     /// Whether the key `signer` is enrolled in this community at the next log
     /// position (ADR-0038 §1), derived from the log under the station-key pin.
     fn is_enrolled_signer(&self, signer: &PublicKey) -> Result<bool, BundleIngestError> {
-        let snapshot = LedgerSnapshot::derive(
-            &AppendLog::new(&self.db),
-            &self.station_keypair().public_key(),
-        )
-        .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
+        let snapshot = self
+            .ledger()
+            .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
         Ok(snapshot.is_enrolled(&Address::from_public_key(*signer)))
     }
 
@@ -5996,11 +5977,9 @@ impl Core {
             return Ok(());
         };
         let member = refused.payload.sender;
-        let snapshot = rrn_ledger::state::LedgerSnapshot::derive(
-            &AppendLog::new(&self.db),
-            &self.station_pubkey(),
-        )
-        .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
+        let snapshot = self
+            .ledger()
+            .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
         let Some(state) = snapshot.certificate(&cert_id) else {
             return Ok(());
         };
@@ -6059,11 +6038,9 @@ impl Core {
     ) -> Result<(), BundleIngestError> {
         let member = incoming.payload.author;
         let position = incoming.payload.position;
-        let snapshot = rrn_ledger::state::LedgerSnapshot::derive(
-            &AppendLog::new(&self.db),
-            &self.station_pubkey(),
-        )
-        .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
+        let snapshot = self
+            .ledger()
+            .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
         if snapshot.has_fork_equivocation(&member, position) {
             return Ok(());
         }
@@ -6117,10 +6094,7 @@ impl Core {
         confirmer: &Address,
         now: i64,
     ) -> anyhow::Result<Option<(f32, usize)>> {
-        let snapshot = rrn_ledger::state::LedgerSnapshot::derive(
-            &AppendLog::new(&self.db),
-            &self.station_pubkey(),
-        )?;
+        let snapshot = self.ledger()?;
         let tier = match snapshot.get(proposal_id) {
             Some(rrn_ledger::state::TransactionState::Proposed { proposal }) => {
                 proposal.payload.effective_tier()
@@ -6461,7 +6435,14 @@ impl Core {
         match AppendLog::new(&self.db).tail() {
             Ok(entry) => {
                 let tail = entry.map_or(0, |e| e.seq);
-                events::events_since(&self.db, member, last_seen, tail, &self.station_pubkey())
+                events::events_since(
+                    &self.db,
+                    &self.ledger_cache,
+                    member,
+                    last_seen,
+                    tail,
+                    &self.station_pubkey(),
+                )
             }
             // No tail to compare the cursor with, so it stays where it is.
             Err(e) => EventPage {
@@ -6650,8 +6631,7 @@ impl Core {
         // the proof.
         let refused_copy = signed.clone();
         let result = {
-            let mut engine =
-                Engine::new(&self.db, self.station_keypair()).with_credit_config(self.credit);
+            let mut engine = self.engine();
             engine.submit_proposal(signed, now)
         };
         if result.as_ref().is_err_and(is_cert_breach) {
@@ -6694,8 +6674,7 @@ impl Core {
             .explained_by(&StationReason::ConfirmationNeedsStanding));
         }
 
-        let mut engine =
-            Engine::new(&self.db, self.station_keypair()).with_credit_config(self.credit);
+        let mut engine = self.engine();
         engine
             .submit_confirmation(signed, now)
             .map_err(ledger_err)?;
@@ -7598,15 +7577,6 @@ impl Core {
 
     // --- Enrollment (ADR-0038 Part A) ---------------------------------------
 
-    /// The ledger view the writer reads enrollment from: the whole log, under
-    /// the community station-key pin.
-    fn ledger_snapshot(&self) -> anyhow::Result<LedgerSnapshot> {
-        Ok(LedgerSnapshot::derive(
-            &AppendLog::new(&self.db),
-            &self.station_keypair().public_key(),
-        )?)
-    }
-
     /// Appends an `Enroll` for `member` with `basis` iff the record would take
     /// effect and the rules of ADR-0038 §1 call for it; returns whether it
     /// appended. Writer only.
@@ -7625,7 +7595,7 @@ impl Core {
         basis: EnrollmentBasis,
         now: i64,
     ) -> anyhow::Result<bool> {
-        let snapshot = self.ledger_snapshot()?;
+        let snapshot = self.ledger()?;
         if !self.enrollment_owed(&snapshot, &member, basis) {
             return Ok(false);
         }
@@ -7678,7 +7648,7 @@ impl Core {
             && root_founder_charter(&self.db)
                 .map_err(|e| internal(&e))?
                 .is_none();
-        let snapshot = self.ledger_snapshot().map_err(|e| internal(&e))?;
+        let snapshot = self.ledger().map_err(|e| internal(&e))?;
         let log = AppendLog::new(&self.db);
         let mut batch = log.begin_batch().map_err(|e| internal(&e))?;
         if checked {
@@ -7727,7 +7697,7 @@ impl Core {
         if !self.role.admits() {
             return Ok(0);
         }
-        let snapshot = self.ledger_snapshot()?;
+        let snapshot = self.ledger()?;
         let mut owed: Vec<(Address, EnrollmentBasis)> = Vec::new();
         let mut queued = std::collections::HashSet::new();
         if let Some(root) = root_founder_charter(&self.db)? {
@@ -7785,7 +7755,7 @@ impl Core {
             .ensure_enrolled(member, EnrollmentBasis::Operator, now)
             .map_err(internal)?;
         let basis = self
-            .ledger_snapshot()
+            .ledger()
             .map_err(internal)?
             .enrollment_basis(&member)
             .map(EnrollmentBasis::as_str);
@@ -7811,11 +7781,7 @@ impl Core {
                 "the station's own identity cannot be revoked",
             ));
         }
-        if !self
-            .ledger_snapshot()
-            .map_err(internal)?
-            .is_enrolled(&member)
-        {
+        if !self.ledger().map_err(internal)?.is_enrolled(&member) {
             return Err(invalid_params(format!("{member} is not enrolled")));
         }
         let now = self.clock.now();
@@ -7840,7 +7806,7 @@ impl Core {
     /// enrollment position, read from the log. The station's own identity is
     /// enrolled by derivation and is not listed.
     fn m_list_enrolled(&self) -> Result<serde_json::Value, Refusal> {
-        let snapshot = self.ledger_snapshot().map_err(internal)?;
+        let snapshot = self.ledger().map_err(internal)?;
         let mut members: Vec<_> = snapshot
             .enrolled()
             .map(|(address, basis, seq)| {
@@ -8610,7 +8576,7 @@ const MAX_CHARGES_PER_CONTRACT_PER_SWEEP: u32 = 24;
 /// this pass has appended since.
 #[derive(Default)]
 struct ChargeFloor {
-    snapshot: Option<LedgerSnapshot>,
+    snapshot: Option<Arc<LedgerSnapshot>>,
     /// The derive failed once this pass: fail every later charge without
     /// replaying the log again.
     derive_failed: bool,
@@ -18630,5 +18596,50 @@ mod tests {
         assert_eq!(logged.len(), 1, "{logged:?}");
         assert!(logged[0].contains("no such table"), "{logged:?}");
         assert!(!logged[0].contains("north field"), "{logged:?}");
+    }
+
+    #[test]
+    fn the_station_folds_each_log_entry_once() {
+        let mut core = test_core();
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+
+        for nonce in 0..3 {
+            let now = core.clock.now();
+            let p = member_proposal(&alice, &bob, 100, nonce, now, now + 1_000_000);
+            let c = member_confirmation(&bob, &p, now);
+            submit_bundle(
+                &mut core,
+                &[outbox_entry(&alice, nonce, zero(), &p, now)],
+                now,
+            );
+            submit_bundle(
+                &mut core,
+                &[outbox_entry(&bob, nonce, zero(), &c, now)],
+                now,
+            );
+            core.clock.advance(core.settlement.window_for(1) as i64);
+            assert_eq!(core.do_sweep(), 1);
+            let address = kaddr(&bob).to_string();
+            call(
+                &mut core,
+                "balance",
+                serde_json::json!({ "address": address }),
+            );
+            call(
+                &mut core,
+                "next_nonce",
+                serde_json::json!({ "address": address }),
+            );
+            core.event_page(&kaddr(&bob), 0);
+        }
+
+        assert_eq!(
+            core.tail_seq(),
+            11,
+            "two enrollments and three settled payments"
+        );
+        assert_eq!(core.ledger_cache.entries_folded(), core.tail_seq());
     }
 }
