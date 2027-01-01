@@ -356,6 +356,8 @@ pub enum SubscribeOutcome {
         member: Address,
         /// The cursor to poll from.
         last_seen: u64,
+        /// The log was read and ends before the phone's own cursor.
+        past_end: bool,
         /// What the eventual reply (events or a heartbeat) must answer — built
         /// when the subscribe request was authenticated.
         binding: ReplyBinding,
@@ -6411,6 +6413,7 @@ impl Core {
                 // Not the phone's own number: one past a restored log would
                 // never be sent what arrives while it waits.
                 last_seen: page.cursor,
+                past_end: page.cursor < last_seen,
                 binding,
                 reported,
             })
@@ -18277,6 +18280,7 @@ mod tests {
             last_seen,
             binding,
             reported,
+            ..
         } = parked
         else {
             panic!("the subscribe should have parked");

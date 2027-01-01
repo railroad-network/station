@@ -2,7 +2,7 @@
 //! the honest caller checked beside the one being limited.
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -21,7 +21,7 @@ use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 use rrn_storage::migrations;
 
-use super::{app, EdgeLimits};
+use super::{app, EdgeLimits, PAST_END_HOLD};
 use crate::channel_client::{ChannelClient, ChannelClientError, SentRequest};
 use crate::core::{hex, Core, CoreHandle};
 use crate::events::{MAX_EVENTS_PER_REPLY, MAX_EVENT_PAGE_BYTES};
@@ -712,8 +712,10 @@ async fn a_cursor_past_the_end_of_the_log_comes_back_to_it() {
     let mut phone = Phone::new();
     let rig = restored_behind(&phone, Duration::from_secs(1)).await;
 
+    let asked = Instant::now();
     let (cursor, _, _) = rig.page(&mut phone, 500).await;
     assert_eq!(cursor, 4);
+    assert!(asked.elapsed() < PAST_END_HOLD);
 
     pay(&rig, &phone).await;
     let (cursor, events, _) = rig.page(&mut phone, cursor).await;
@@ -734,16 +736,40 @@ async fn a_phone_ahead_of_the_log_is_sent_what_arrives_while_it_waits() {
 }
 
 #[tokio::test]
-async fn an_unreadable_tail_does_not_move_a_cursor_that_is_past_it() {
+async fn a_phone_ahead_of_the_log_is_answered_within_a_background_wait() {
     let mut phone = Phone::new();
-    let rig = restored_behind(&phone, Duration::from_secs(1)).await;
-    // The last entry, the enrollment written at start, no longer decodes.
-    rig.sql()
-        .execute("UPDATE log_entries SET payload = x'00' WHERE seq = 4", [])
-        .unwrap();
+    let rig = restored_behind(&phone, LONG_HOLD).await;
 
+    let end = 4;
+    let mut caught_up = rig.subscribe(&mut phone, end).await;
+    pause().await;
+    let asked = Instant::now();
     let (cursor, events, _) = rig.page(&mut phone, 500).await;
-    assert_eq!((cursor, events.len()), (500, 0));
+    let took = asked.elapsed();
+
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!((cursor, events.len()), (end, 0));
+    assert!(waiting(&mut caught_up).await, "held as before");
+}
+
+#[tokio::test]
+async fn an_unreadable_log_does_not_move_or_hurry_a_cursor_past_its_end() {
+    let hold = Duration::from_secs(4);
+    for (unreadable, seq) in [("tail", 4), ("ledger only", 1)] {
+        let mut phone = Phone::new();
+        let rig = restored_behind(&phone, hold).await;
+        rig.sql()
+            .execute(
+                "UPDATE log_entries SET payload = x'00' WHERE seq = ?1",
+                [seq],
+            )
+            .unwrap();
+
+        let asked = Instant::now();
+        let (cursor, events, _) = rig.page(&mut phone, 500).await;
+        assert!(asked.elapsed() >= hold, "{unreadable}: held as before");
+        assert_eq!((cursor, events.len()), (500, 0), "{unreadable}");
+    }
 }
 
 // --- pairing ----------------------------------------------------------------
