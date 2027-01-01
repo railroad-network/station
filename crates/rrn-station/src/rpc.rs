@@ -320,6 +320,9 @@ pub struct VouchParams {
 pub struct VouchResult {
     /// The vouch's content hash, hex-encoded.
     pub vouch_id: String,
+    /// What the vouch does for its subject: `counts`, `waiting`,
+    /// `not_enrolled` or `never` (ADR-0050).
+    pub effect: String,
 }
 
 /// `backup_export` params.

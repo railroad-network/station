@@ -2617,9 +2617,13 @@ impl Wallet {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        crate::emit(fmt, &json!({ "vouch_id": vouch_id }), |v| {
-            Ok(crate::s(v, "vouch_id"))
-        })
+        crate::say_why_a_vouch_does_not_count(fmt, &result);
+        let effect = result.get("effect").cloned().unwrap_or_default();
+        crate::emit(
+            fmt,
+            &json!({ "vouch_id": vouch_id, "effect": effect }),
+            |v| Ok(crate::s(v, "vouch_id")),
+        )
     }
 
     async fn cmd_cert(&self, fmt: Format, cmd: WalletCertCmd) -> Result<()> {

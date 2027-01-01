@@ -266,9 +266,9 @@ fn replay_into_profile(
 ///   records of every party, voucher and subject in the selection travel too.
 ///   Eligibility is judged by log order, which the bundle preserves.
 /// - **Anchoring (ADR-0038 §11)** is a chain of edges from a founder root, each
-///   judged at its vouch over the shorter prefix before it. So the bundle carries
-///   the evidence of each voucher on the chain, and — for each edge — of the
-///   chain that anchored its voucher when the edge formed
+///   formed over the shorter prefix at its vouch or at a later entry (ADR-0050).
+///   So the bundle carries the evidence of each voucher on the chain, and — for
+///   each edge — of the chain that anchored its voucher when the edge formed
 ///   ([`ScoringContext::anchor_chain`]), down to the roots, whose `founder`
 ///   enrollments come with the enrollment records.
 ///
@@ -279,8 +279,14 @@ fn replay_into_profile(
 /// identity whose history is only partly selected — a voucher off the chain who
 /// vouched for a chain member — a penalty the exporter counted can be missing,
 /// and the verifier can read that identity higher, and may then form an
-/// anchoring edge the exporter did not. Closing that needs the penalty evidence
-/// of every voucher the bundle names; it is recorded as a residual for the
+/// anchoring edge the exporter did not. The verdict that overturns an
+/// equivocation is not carried either, so an edge that formed at a verdict
+/// (ADR-0050) is formed again only if its voucher scored afterwards, and without
+/// that the subject reads lower. Closing both needs the penalty evidence of
+/// every voucher the bundle names. Nor are chains that had anchored a voucher
+/// earlier and are gone by the time an edge forms, so a verifier can form an
+/// edge at a different entry and leave one further down unformed, which also
+/// reads lower. These are recorded as residuals for the
 /// portable-standing work (ADR-0032). The cost of what is carried is
 /// disclosure: the chain members' trade histories travel inside someone else's
 /// bundle. A succinct proof of a voucher's standing is the later improvement.

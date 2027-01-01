@@ -371,6 +371,9 @@ pub struct EnrollmentEvent {
     pub action: EnrollmentAction,
     /// The record's basis.
     pub basis: EnrollmentBasis,
+    /// The record's station-signed time. Unlike its entry's admission time it
+    /// survives a portable replay, so a score may be taken at it (ADR-0050).
+    pub recorded_at: i64,
 }
 
 /// Who was enrolled at each log position (ADR-0038 §1): the enrollment part of
@@ -1301,6 +1304,7 @@ impl LedgerSnapshot {
                 seq: entry.seq,
                 action: record.action,
                 basis: record.basis,
+                recorded_at: record.recorded_at,
             });
         }
         Ok(())

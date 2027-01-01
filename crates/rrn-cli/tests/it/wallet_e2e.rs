@@ -581,6 +581,7 @@ async fn vouch_is_online_only() {
     )
     .await;
     assert_eq!(voucher["vouch_id"].as_str().unwrap().len(), 64);
+    assert_eq!(voucher["effect"], "not_enrolled");
     assert_eq!(pending_rows(&home, &member), 0, "still no outbox row");
     h.shutdown().await;
 }
