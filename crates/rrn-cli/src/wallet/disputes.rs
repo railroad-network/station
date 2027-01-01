@@ -444,9 +444,12 @@ impl Shown {
         out
     }
 
-    /// Whether the jury's ruling went this member's way, so that an appeal of
-    /// theirs could only turn it against them.
+    /// Whether the jury's ruling, still open to appeal, went this member's way,
+    /// so that an appeal of theirs could only turn it against them.
     fn ruled_for_you(&self) -> bool {
+        if self.resolution != "awaiting_appeal" {
+            return false;
+        }
         match self.rulings {
             Some((cancel, _)) if cancel >= 2 => self.you == self.raiser,
             Some((_, stand)) if stand >= 2 => self.you != self.raiser,
@@ -1064,5 +1067,38 @@ mod tests {
 
         assert!(!by_when(&last).contains("still rule"), "{}", by_when(&last));
         assert!(by_when(&earlier).contains("still rule"));
+    }
+
+    #[test]
+    fn a_winner_is_refused_as_one_only_while_the_ruling_can_be_appealed() {
+        let shown = |resolution: &str| Shown {
+            tx_id: "ab".repeat(32),
+            you: "the raiser".into(),
+            payment: None,
+            statements: Vec::new(),
+            unchecked_statements: 0,
+            resolution: resolution.into(),
+            stage: Some(Stage::Ruled),
+            raiser: "the raiser".into(),
+            no_jury: false,
+            outcome: None,
+            closed_at: None,
+            votes_hidden: false,
+            rulings: Some((2, 0)),
+            your_ruling: None,
+            ballots: None,
+            your_ballot: None,
+            your_move: None,
+            move_by: None,
+            due: String::new(),
+            appeal_closes_at: None,
+            vote_closes_at: None,
+            jury_until: 0,
+        };
+
+        assert!(shown("awaiting_appeal").ruled_for_you());
+        // The window has closed and the station has not enacted the ruling yet:
+        // the station's answer, that the time has passed, is the one to hear.
+        assert!(!shown("upheld").ruled_for_you());
     }
 }
