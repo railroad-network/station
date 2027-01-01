@@ -46,7 +46,8 @@ use rrn_ledger::transaction::{SignedProposal, TransactionProposal};
 use rrn_protocol::delivery::{DeliveryError, SealedAnswer, SealedDelivery};
 use rrn_protocol::paper::{
     self, classify, decode_certificate, decode_payment_note, decode_spend_voucher,
-    encode_certificate, encode_chunks, PaperKind, PaperPayloadKind, PaperReassembler, SpendVoucher,
+    encode_certificate, encode_chunks, PaperError, PaperKind, PaperPayloadKind, PaperReassembler,
+    SpendVoucher,
 };
 use rrn_protocol::receipt::{self, Disposition};
 use rrn_station::core::{hex, unhex};
@@ -238,12 +239,12 @@ impl PayloadKind {
 /// payloads: multi-part `rrnp:` chunks reassembled per id, single QRs standalone.
 /// Order-independent; a re-scanned complete group is ignored (idempotent), and a
 /// malformed line becomes a reported error payload rather than aborting the run —
-/// one mangled QR must never hide the good payloads beside it. A payload is
-/// reported once, and not at all as damaged if a later line completes it.
+/// one mangled QR must never hide the good payloads beside it.
 fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
-    // Multi-part groups keyed by id8, in first-seen order.
-    let mut order: Vec<String> = Vec::new();
-    let mut groups: std::collections::HashMap<String, (PaperReassembler, usize, PayloadKind)> =
+    // Multi-part groups in first-seen order, keyed by the whole header, which
+    // nothing checks: a misread one must not turn away the good pages.
+    let mut order: Vec<(char, String, usize)> = Vec::new();
+    let mut groups: std::collections::HashMap<(char, String, usize), PaperReassembler> =
         std::collections::HashMap::new();
     // id8s already completed — later duplicate chunks for them are dropped, so a
     // re-scanned sheet does not resurrect a phantom "incomplete" group.
@@ -272,11 +273,10 @@ fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
                     if done.contains(&id8) {
                         continue; // already reassembled; ignore the re-scan
                     }
-                    let claimed = PaperKind::from_letter(&letter.to_string())
-                        .map_or(PayloadKind::Unknown, kind_of);
-                    let (reass, _, _) = groups.entry(id8.clone()).or_insert_with(|| {
-                        order.push(id8.clone());
-                        (PaperReassembler::new(), count, claimed)
+                    let key = (letter, id8.clone(), count);
+                    let reass = groups.entry(key.clone()).or_insert_with(|| {
+                        order.push(key.clone());
+                        PaperReassembler::new()
                     });
                     match reass.accept(line) {
                         Ok(Some((kind, bytes))) => {
@@ -288,19 +288,21 @@ fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
                                 count,
                                 note: None,
                             });
-                            groups.remove(&id8);
-                            order.retain(|o| o != &id8);
+                            groups.remove(&key);
                             done.insert(id8);
                         }
                         Ok(None) => {}
                         Err(e) => {
                             let why = format!("chunk rejected: {e}");
-                            out.push(error_payload(id8.clone(), claimed, &why));
-                            // The pages already read stay, unless none were or
-                            // they do not add up to their id.
-                            if reass.missing().is_none() {
-                                groups.remove(&id8);
-                                order.retain(|o| o != &id8);
+                            out.push(error_payload(id8, kind_claimed(letter), &why));
+                            if e == PaperError::ChunkConflict {
+                                // Either page may be the wrong one, so the newer
+                                // one is kept.
+                                *reass = PaperReassembler::new();
+                                let _ = reass.accept(line);
+                            } else if reass.missing().is_none() {
+                                // Nothing was read, or it did not add up to the id.
+                                groups.remove(&key);
                             }
                         }
                     }
@@ -310,21 +312,13 @@ fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
         }
     }
 
-    let mut reported = std::collections::HashSet::new();
-    out.retain(|p| {
-        p.note.is_none()
-            || (!done.contains(&p.id8)
-                && !groups.contains_key(&p.id8)
-                && reported.insert(p.id8.clone()))
-    });
-
-    // Any groups still open are incomplete — report their missing chunks, under
-    // the kind their header claims.
-    for id8 in order {
-        if let Some((re, count, kind)) = groups.remove(&id8) {
+    // Any groups still open are incomplete — report their missing chunks.
+    for key in order {
+        if let Some(re) = groups.remove(&key) {
+            let (letter, id8, count) = key;
             out.push(Payload {
                 id8,
-                kind,
+                kind: kind_claimed(letter),
                 bytes: None,
                 missing: re.missing().unwrap_or_default(),
                 count,
@@ -332,7 +326,44 @@ fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
             });
         }
     }
-    Ok(out)
+    Ok(one_report_per_sheet(out, &done))
+}
+
+/// The kind a multi-part header says it carries.
+fn kind_claimed(letter: char) -> PayloadKind {
+    PaperKind::from_letter(&letter.to_string()).map_or(PayloadKind::Unknown, kind_of)
+}
+
+/// Reports what went wrong with a sheet once, and not at all where it was
+/// completed. Lines that disagree on what a sheet is leave it unknown.
+fn one_report_per_sheet(
+    found: Vec<Payload>,
+    done: &std::collections::HashSet<String>,
+) -> Vec<Payload> {
+    let mut out: Vec<Payload> = Vec::new();
+    let mut failed = std::collections::HashMap::new();
+    for mut p in found {
+        if p.note.is_none() && p.missing.is_empty() {
+            out.push(p);
+        } else if !done.contains(&p.id8) {
+            let Some(&at) = failed.get(&p.id8) else {
+                failed.insert(p.id8.clone(), out.len());
+                out.push(p);
+                continue;
+            };
+            let kept: &mut Payload = &mut out[at];
+            if p.kind != kept.kind {
+                p.kind = PayloadKind::Unknown;
+                kept.kind = PayloadKind::Unknown;
+            }
+            // The group nearest to whole says best which pages to scan.
+            let nearer = kept.missing.is_empty() || p.missing.len() < kept.missing.len();
+            if !p.missing.is_empty() && nearer {
+                *kept = p;
+            }
+        }
+    }
+    out
 }
 
 /// A payload that could not be recovered from its line(s), carrying the reason.

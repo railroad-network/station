@@ -171,6 +171,39 @@ fn a_rejected_line_keeps_the_pages_already_read() {
     assert_eq!(found[0].missing, [2]);
 }
 
+#[test]
+fn a_misread_header_does_not_hide_a_delivery() {
+    let pages = encode_chunks(PaperKind::Bundle, &[1; 1000]).unwrap();
+    let as_receipt = pages[0].replacen(":b/", ":r/", 1);
+    let miscounted = pages[0].replacen("/1/2/", "/1/3/", 1);
+
+    // Never completed, it still counts as what may be a delivery.
+    let found = read(&[&as_receipt, &pages[1]]);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].kind == PayloadKind::Unknown);
+    assert_eq!(found[0].missing.len(), 1);
+
+    // Scanned again, it completes, and nothing else is said of it.
+    for bad in [&as_receipt, &miscounted] {
+        let found = read(&[bad, &pages[1], &pages[0], &pages[1]]);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].bytes.is_some());
+    }
+}
+
+#[test]
+fn a_wrong_page_read_first_gives_way_to_a_good_one() {
+    let pages = encode_chunks(PaperKind::Bundle, &[1; 1000]).unwrap();
+    let other = encode_chunks(PaperKind::Bundle, &[2; 1000]).unwrap();
+    let (head, _) = pages[0].rsplit_once('/').unwrap();
+    let (_, data) = other[0].rsplit_once('/').unwrap();
+    let wrong = format!("{head}/{data}");
+
+    let found = read(&[&wrong, &pages[0], &pages[0], &pages[1]]);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].bytes.is_some());
+}
+
 // --- `show` pins station-signed artifacts to `--station` -------------------
 
 use rrn_crypto::hash::Hash;
