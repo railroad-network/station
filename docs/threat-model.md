@@ -1637,8 +1637,8 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
   *Residual:* any paired member can list cases and read a case's round, seated
   jury and each juror's live ballot (`equivocation_cases`, `equivocation_case`),
   so a juror who has not voted sees how the others voted. This is the audience
-  of the `disputes`/`dispute` reads; scoping live verdicts to the caller belongs
-  to the fix for RRN-A-040 (the 2026-10 internal review), which covers both.
+  of the `disputes`/`dispute` reads. Both are the open part of RRN-A-040 (the
+  2026-10 internal review), with no date.
 - *Known limitation:* the per-`(member, certificate)` / per-`(member, fork
   position)` dedup is first-wins, so after a case is **overturned** a *later*
   genuine overspend on the same certificate is refused by the engine (no ledger
@@ -3106,14 +3106,25 @@ inherited standing.
   (`reputation_view::address_band`) does take an address, which is a considered
   exception: a band is what one member shows another in order to be worth trading
   with (marketplace listing cards), and ADR-0009 puts no local policy on who may see a
-  score. It returns only the band and composite, never the breakdown. Both ride
+  score. It returns only the band and composite, never the breakdown. About
+  another member the composite is rounded down to a half point
+  (`rrn_reputation::model::public_composite`) and the computation time is cut to
+  the hour, because the exact score moves when that member trades or loses a
+  dispute. Every band edge and whole-number listing minimum is on a half point,
+  so no band or comparison with one changes. Listing cards and search apply the
+  same rounding to a paired member: the order of results and
+  `min_provider_reputation` use the rounded score too. The operator's socket
+  reads exact scores. Both ride
   the sealed, signed channel, so only a paired mobile can call either
   ([Mobile–station transport](#mobilestation-transport)).
 - *Residual risk (disclosure):* a paired mobile can learn the band of any address
   it already knows. That is by design, and it is not a directory — addresses are
   32-byte public keys, so there is nothing to walk without already holding the
   address — but a member who has collected addresses through ordinary trade can
-  score all of them. Reputation is treated as community-visible, not secret.
+  score all of them. Reputation is treated as community-visible, not secret. A
+  rounded score still changes when it crosses a half point. A provider whose
+  listing states a minimum sees an inquiry only while its buyer meets it, which
+  compares the buyer's exact score with that minimum.
 - *Mitigation (availability):* a band is read only from the snapshot cache, at
   any age. A miss reads `New` and neither scores nor stores, so asking about
   invented addresses costs one lookup each. The cache is filled when the station
@@ -4270,11 +4281,12 @@ pipeline enforces.
   `cert_overspend` record's cap, which is in the certificate and not the record;
   it checks the spends with the cap taken as zero. A phone must not treat an
   opened `cert_overspend` record as proof the cap was crossed without the
-  certificate. *Residual:* any paired member may read any served record — the
-  same audience as today's `transactions`/`dispute`/`governance_proposal` reads;
-  per-caller scoping is separate work. The phone app does not yet consume the
-  read. An outbox-fork record's evidence names, for each entry, the record it
-  carries (`record_kind`, `record_signer`), whose signature the opener checks.
+  certificate. A payment proposal is served to its sender and receiver, and to
+  any paired member while it is disputed, since a juror or an appeal voter
+  signs over its id. *Residual:* any paired member may read a disputed payment,
+  a governance proposal or an equivocation record (see **Reading another
+  member's money**). An outbox-fork record's evidence names, for each entry,
+  the record it carries (`record_kind`, `record_signer`), whose signature the opener checks.
 - **Unsigned refusals.** *Threat:* a refusal from `/rpc`, `/subscribe` or a
   pairing route is plain text over plain HTTP, so whoever answers at the saved
   address writes it, and a client that shows it lends it the app's voice. The
@@ -4333,6 +4345,40 @@ pipeline enforces.
   *Status:* the phone app does not meet this yet (RRN-M-027). `rrn wallet` shows
   control characters and direction marks as escapes (RRN-A-045) but does not
   limit stacked marks.
+- **Reading another member's money.** *Threat:* a paired member, or a client
+  they modified, asks the station what another member holds, paid or was paid.
+  *Mitigation:* over the channel `balance`, `transactions` and `next_nonce`
+  answer for the signer alone, and another address is refused
+  (`station.own_ledger_only`). This is what one paired member can read about
+  another:
+
+  | Read | About another member |
+  |---|---|
+  | `balance`, `transactions`, `next_nonce` | nothing |
+  | `signed_record`, a payment by its id | nothing, unless the payment is disputed |
+  | `subscribe` events | nothing: a member's events are their own |
+  | contracts and inquiries | nothing, unless the reader is a party |
+  | vouches and vouch counts, own standing, outbox chain, receipts, certificates | nothing: the signer's own |
+  | `reputation_band`, listing cards, search | the band, and the score rounded down to a half point ([Reading a score](#reading-a-score-over-the-mobile-channel)) |
+  | listings | the provider's address, the offer and its asking price, its requirements, the vouches the provider has received; for goods with a stock count, the units left, so a fall shows a sale and, at the asking price, about what it paid; for a sold-out listing, when the last sale settled |
+  | `disputes`, `dispute`, and `signed_record` while disputed | **open**: both parties, the amount and note, the reason and responses, the jurors and each juror's verdict |
+  | `equivocation_cases`, `equivocation_case`, `signed_record` of the case | **open**: the member accused, their conflicting payments with amounts and notes, the jurors and each ballot |
+  | proposals, tallies, the charter, `whoami` | no money; `whoami` counts the established members |
+
+  The two rows marked open are not scoped, and no date is set for it. The
+  operator, anyone hosting a read-replica, and anyone who can open a backup or
+  copy the database read **everything**: every balance, payment and note is on
+  the log in the clear. The encrypted profile protects the disk from someone
+  who takes the machine, not from the operator.
+  A read-replica never sees the writer's settlements and cancellations, so a
+  payment that was ever disputed stays served there to every paired member.
+  *Residual:* a member who holds a payment's id learns its state, though no
+  amount or party, from how a confirmation or dispute of their own is refused.
+  A member also learns what follows from their own dealings. A contract
+  party sees which periods were charged, and an uncharged one says the buyer
+  was at the debt floor. A member who carries another's signed payment to the
+  station is told whether it was admitted, and if not, the refusal, which may
+  be the debt floor.
 - **Reason params** (ADR-0037 §1). *Threat:* the `params` beside a refusal's
   `reason` hand a member another member's balance or address, or text a third
   party wrote that a reader then draws inside its own sentence. *Mitigation:*

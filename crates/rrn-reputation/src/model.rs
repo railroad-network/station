@@ -54,6 +54,16 @@ pub const DORMANT_DIMENSIONS: &[(&str, f32)] = &[
     ("domain_competence", WEIGHT_DOMAIN_COMPETENCE),
 ];
 
+/// The step of the score one member is shown for another: half a point, so that
+/// every band edge and every whole-number listing minimum falls on a step.
+pub const PUBLIC_COMPOSITE_STEP: f32 = 0.5;
+
+/// `composite` as one member is shown another's: rounded down to
+/// [`PUBLIC_COMPOSITE_STEP`]. The band of the result is the band of `composite`.
+pub fn public_composite(composite: f32) -> f32 {
+    (composite / PUBLIC_COMPOSITE_STEP).floor() * PUBLIC_COMPOSITE_STEP
+}
+
 /// The highest composite anyone can currently reach: every *live* dimension at
 /// [`DIMENSION_MAX`], every dormant one at `0.0`. Today that is
 /// `(0.30 + 0.25) × 5.0 = 2.75`, which sits inside the `Member` band — so
@@ -326,6 +336,24 @@ mod tests {
             last_updated: 0,
         };
         assert!(approx(p.composite(), 3.50));
+    }
+
+    #[test]
+    fn a_public_composite_keeps_the_band_and_every_whole_number_minimum() {
+        for thousandth in 0u16..=5_000 {
+            let exact = f32::from(thousandth) / 1_000.0;
+            let public = public_composite(exact);
+            assert!(public <= exact && exact - public < PUBLIC_COMPOSITE_STEP);
+            assert_eq!(
+                ReputationBand::from_composite(public),
+                ReputationBand::from_composite(exact),
+                "{exact}"
+            );
+            for minimum in 0u8..=5 {
+                let minimum = f32::from(minimum);
+                assert_eq!(public >= minimum, exact >= minimum, "{exact}");
+            }
+        }
     }
 
     #[test]
