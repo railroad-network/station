@@ -504,8 +504,6 @@ async fn inquiry_close_names_the_price_it_agreed() {
                 "12",
             ],
         );
-        // The buyer is another member, whose inquiry the operator's socket
-        // cannot open.
         let db = Database::open(&db_path).unwrap();
         let mut log = AppendLog::new(&db);
         let parsed = rrn_marketplace::listing::ListingId(
@@ -515,7 +513,7 @@ async fn inquiry_close_names_the_price_it_agreed() {
             .unwrap()
             .created
             .unwrap();
-        let mut ask = || {
+        let mut another_member_asks = || {
             let buyer = Keypair::generate();
             let opened = InquiryOpened::new(
                 listing.id,
@@ -530,7 +528,7 @@ async fn inquiry_close_names_the_price_it_agreed() {
             append_inquiry_opened(&mut log, signed, &listing, 0.0, true, 1_000).unwrap();
             id
         };
-        let (first, second) = (ask(), ask());
+        let (first, second) = (another_member_asks(), another_member_asks());
         rrn(&socket, &["edit-listing", &listing_id, "--price", "9.00"]);
 
         assert_eq!(

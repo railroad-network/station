@@ -1059,10 +1059,6 @@ struct Market {
     contracts: Vec<ContractId>,
 }
 
-fn admit_all(_: &Listing, _: &Address) -> bool {
-    true
-}
-
 /// A weekly service, or with `stock` a countable good.
 fn listing_of(provider: &Keypair, title: String, stock: Option<u32>, now: i64) -> Listing {
     let listing = Listing::new(
@@ -1202,7 +1198,6 @@ fn deal(
         &mut log,
         SignedPayload::sign(message, provider),
         &station,
-        &admit_all,
         now,
     )));
     let agreed = InquiryClosed {
@@ -1216,7 +1211,6 @@ fn deal(
         &mut log,
         SignedPayload::sign(agreed, provider),
         &station,
-        &admit_all,
         now,
     )));
 
@@ -1241,7 +1235,6 @@ fn deal(
         &mut log,
         SignedPayload::sign(contract, buyer),
         &station,
-        &admit_all,
         now,
     )));
     out.join(",")
@@ -1353,7 +1346,7 @@ fn terminate(db: &Database, cast: &Cast, script: &Script, pick_of: u8, by_buyer:
     };
     let station = cast.station.public_key();
     let mut log = AppendLog::new(db);
-    let Some(records) = contract_records(&log, &contract_id, &station, &admit_all).unwrap() else {
+    let Some(records) = contract_records(&log, &contract_id, &station).unwrap() else {
         return "refused contract".into();
     };
     let (who, terminated_by) = if by_buyer {
@@ -1371,7 +1364,6 @@ fn terminate(db: &Database, cast: &Cast, script: &Script, pick_of: u8, by_buyer:
         &mut log,
         SignedPayload::sign(termination, key),
         &station,
-        &admit_all,
         script.now,
     ))
 }
@@ -1501,8 +1493,8 @@ fn listing_when_opened(db: &Database, cast: &Cast, id: &InquiryId) -> Option<Lis
 fn agreements(db: &Database, cast: &Cast) -> BTreeMap<String, String> {
     let station = cast.station.public_key();
     let log = AppendLog::new(db);
-    let inquiries = all_inquiry_records(&log, &station, &admit_all).unwrap();
-    let contracts = all_contract_records(&log, &station, &admit_all).unwrap();
+    let inquiries = all_inquiry_records(&log, &station).unwrap();
+    let contracts = all_contract_records(&log, &station).unwrap();
     let agreed = inquiries.into_iter().filter_map(|(id, records)| {
         let closed = records.closed?;
         matches!(closed.outcome, InquiryOutcome::Agreed { .. }).then(|| {
@@ -1527,9 +1519,9 @@ fn lists_agree_with_single_reads(
     let station = cast.station.public_key();
     let log = AppendLog::new(db);
 
-    let inquiries = all_inquiry_records(&log, &station, &admit_all).unwrap();
+    let inquiries = all_inquiry_records(&log, &station).unwrap();
     for id in &script.market.inquiries {
-        let one = inquiry_records(&log, id, &station, &admit_all).unwrap();
+        let one = inquiry_records(&log, id, &station).unwrap();
         prop_assert_eq!(
             format!("{:?}", inquiries.get(id)),
             format!("{:?}", one.as_ref())
@@ -1540,14 +1532,14 @@ fn lists_agree_with_single_reads(
         }
     }
 
-    let contracts = all_contract_records(&log, &station, &admit_all).unwrap();
+    let contracts = all_contract_records(&log, &station).unwrap();
     let mut should_be_listed = BTreeSet::new();
     for entry in log.iter_from(1) {
         let payload = entry.unwrap().payload;
         let Ok(contract) = from_canonical_bytes::<ServiceContract>(&payload.bytes) else {
             continue;
         };
-        let cited = inquiry_records(&log, &contract.inquiry_id, &station, &admit_all).unwrap();
+        let cited = inquiry_records(&log, &contract.inquiry_id, &station).unwrap();
         let signer = Address::from_public_key(payload.signer);
         if signed_by_buyer_and_still_agreed(&contract, signer, cited) {
             should_be_listed.insert(contract.contract_id);
@@ -1558,7 +1550,7 @@ fn lists_agree_with_single_reads(
         should_be_listed
     );
     for id in &script.market.contracts {
-        let one = contract_records(&log, id, &station, &admit_all).unwrap();
+        let one = contract_records(&log, id, &station).unwrap();
         prop_assert_eq!(
             format!("{:?}", contracts.get(id)),
             format!("{:?}", one.as_ref())
@@ -1590,22 +1582,22 @@ fn market_answers(db: &Database, cast: &Cast, script: &Script) -> Vec<(String, S
     }
     say(
         "inquiries".into(),
-        format!("{:?}", all_inquiry_records(&log, &station, &admit_all)),
+        format!("{:?}", all_inquiry_records(&log, &station)),
     );
     for id in script.market.inquiries.iter().rev().take(2) {
         say(
             format!("inquiry {id}"),
-            format!("{:?}", inquiry_records(&log, id, &station, &admit_all)),
+            format!("{:?}", inquiry_records(&log, id, &station)),
         );
     }
     say(
         "contracts".into(),
-        format!("{:?}", all_contract_records(&log, &station, &admit_all)),
+        format!("{:?}", all_contract_records(&log, &station)),
     );
     for id in script.market.contracts.iter().rev().take(2) {
         say(
             format!("contract {id}"),
-            format!("{:?}", contract_records(&log, id, &station, &admit_all)),
+            format!("{:?}", contract_records(&log, id, &station)),
         );
     }
 

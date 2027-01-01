@@ -2874,9 +2874,8 @@ credit and never delivers.
 > authorization question from the operator path above: the envelope's signer must
 > equal the record's provider, as `submit_vouch` already requires. And the
 > `Requirements` enforcement that turns recorded provider intent into an access
-> check arrives with the inquiry flow — until then the note under *Requirements that are
-> stated but not yet enforced* stands, and note that the RPC work makes it *easier* to
-> reach: `rrn list --min-reputation` records a threshold that nothing yet checks.
+> check arrived with the inquiry flow; see *Requirements are asked once, when an
+> inquiry is admitted*.
 
 #### Spoofing — publishing or editing as someone else
 
@@ -2946,10 +2945,10 @@ credit and never delivers.
   positive payment from a buyer to the listing's provider that matches an agreed
   inquiry on that listing, by that buyer, at exactly that price, which no earlier
   attested payment of the same buyer and amount has used
-  (`inquiry::purchases_entitled`, checked in `Core::attest_sale`). The check asks
-  only whether the provider signed the agreement, not whether the buyer would
-  still pass the listing's requirements today, so a real sale never fails to
-  consume stock. Every other listing-linked payment settles normally and consumes
+  (`inquiry::purchases_entitled`, checked in `Core::attest_sale`). The agreement
+  is judged by the log up to it (ADR-0010, Clarification 2027-01-01), so neither a
+  later price edit nor a change in the buyer's standing stops the sale consuming
+  stock. Every other listing-linked payment settles normally and consumes
   nothing; the attestations are re-read per payment, so two payments against one
   agreement in one sweep take one unit. A payment that settles because its
   dispute was rejected or lapsed is attested by the same rule when the dispute
@@ -3092,7 +3091,7 @@ credit and never delivers.
   Whether needs should be ephemeral rather than logged is worth revisiting when
   the marketplace UI work exposes them and real members start writing them.
 
-#### Requirements that are stated but not yet enforced
+#### Requirements are asked once, when an inquiry is admitted
 
 - *Threat:* `Requirements` lets a provider say a buyer must hold a minimum
   reputation or be a community member. A requirement that is displayed but not
@@ -3106,15 +3105,16 @@ credit and never delivers.
   create-time gate and is never re-applied on read. It is compared against the
   capped, public composite, never the raw score, which exists only to make
   anchoring computable.
-- *Residual risk:* **nothing enforces `min_reputation` or `community_member_only`
-  against a buyer yet.** The data-model work validates them; the check belongs at the point a
-  buyer approaches a provider, which is the inquiry flow. Until then they
-  are provider intent recorded on the log, not access control, and the UI must not
-  present them as the latter. The marketplace UI work sharpens this rather than fixing it: the
-  `marketplace_listing` detail view now carries both fields to any paired mobile,
-  so the requirement is *displayed* over the network before anything checks it. The
-  view's field docs say so explicitly, so that whoever renders them cannot mistake
-  the display for a gate.
+- *Mitigation (shipped):* the station checks both against the buyer when it
+  admits an inquiry, through either door (`inquiry::append_inquiry_opened`), with
+  the capped composite read from the snapshot cache.
+- *Residual risk:* that is the one time they are asked (ADR-0010, Clarification
+  2027-01-01). A provider can say yes to a buyer whose standing has since fallen
+  below the minimum, and a replay does not check an inquiry that reached the log
+  some other way. Nothing binds the provider until the provider signs the grant,
+  and any new way to admit an inquiry has to ask there.
+- *Residual risk:* every listing and every paired member is in the station's one
+  community, so `community_member_only` excludes no paired member.
 
 #### Listing fraud — the lister never delivers
 
@@ -3258,12 +3258,19 @@ credit and never delivers.
   keep a quiet inquiry from reading stale by dating a message in the future.
   An agreed inquiry still needs the provider's grant, so this delays an
   expiry; it moves no credit.
-- *Residual risk:* inquiry and contract validity are still derived at read
-  time — against the reputation cache, and against the listing's *current*
-  pricing (a provider may patch it) — not pinned to what held when the record
-  was admitted. A Commons provider who moves a subsidy listing's price from
-  below zero to above it makes past below-zero inquiries on it read as void;
-  no credit moves, since Commons never recurs.
+- *Mitigation (shipped):* **an agreement is judged by the log up to it**
+  (ADR-0010, Clarification 2027-01-01). An inquiry is judged by its listing as it
+  read at the open's log position, a contract by its inquiry at the contract's,
+  and neither by a standing read later. So a price edit, a closed listing, or a
+  fallen or unreadable standing cannot hide a contract, stop its charges, block
+  its termination, drop an early-termination penalty, or turn a raised price into
+  the buyer's offer.
+- *Residual risk:* a buyer who takes the listed price names no number, so an edit
+  admitted just before their open sets a price they may not have seen. No credit
+  moves until they sign the payment or the contract, which shows the amount.
+- *Residual risk:* replay still validates each record with today's rules. A later
+  version with tighter listing or contract limits would drop older records unless
+  the limit applies only from a log position on.
 - *Mitigation (shipped):* **a fixed-price recurring listing is priced in the
   contract range** (ADR-0010, Clarification 2026-10-09). A recurring listing
   that does not invite offers (`negotiable: false`) must be priced
@@ -3458,8 +3465,8 @@ inherited standing.
   address — but a member who has collected addresses through ordinary trade can
   score all of them. Reputation is treated as community-visible, not secret. A
   rounded score still changes when it crosses a half point. A provider whose
-  listing states a minimum sees an inquiry only while its buyer meets it, which
-  compares the buyer's exact score with that minimum.
+  listing states a minimum learns from an inquiry that the buyer's exact score met
+  it when they opened the inquiry.
 - *Mitigation (availability):* a band is read only from the snapshot cache, at
   any age. A miss reads `New` and neither scores nor stores, so asking about
   invented addresses costs one lookup each. The cache is filled when the station
@@ -6193,10 +6200,10 @@ entry citing its ADR or the section that owns it.
 
 ### Marketplace and mobile (standing, from Phase 1)
 
-- **The marketplace has no admission control, and its stated requirements are
-  not enforced.** Listings are size-bounded but not count-bounded; a listing's
-  `Requirements` are provider intent, not access control, until the inquiry
-  flow enforces them. See [`rrn-marketplace`](#rrn-marketplace).
+- **The marketplace has no admission control on how much is listed, and asks a
+  listing's requirements once.** Listings are size-bounded but not
+  count-bounded; `Requirements` are checked when an inquiry is admitted and not
+  again. See [`rrn-marketplace`](#rrn-marketplace).
 - **The mobile sealed channel has no forward secrecy** (ADR-0008; Noise_KK is
   the named upgrade), the pairing bond is TOFU with an in-person code
   comparison, and the opt-in background-sync credential is a full-power signing

@@ -30,39 +30,41 @@
 //! specific offer, so it is the one place the check belongs. [`check_requirements`]
 //! is a pure comparison; the two facts it needs about the buyer — their capped
 //! (public) composite and whether they belong to the listing's community — are
-//! *inputs*, supplied by the caller. That keeps this crate free of any reputation
-//! lookup and lets the local write path and replay run the identical check.
+//! *inputs*, supplied by the caller, which keeps this crate free of any
+//! reputation lookup.
 //!
-//! Requirements are evaluated **at open time only** (ADR-0010): a buyer whose
-//! standing drops mid-negotiation keeps the inquiry
-//! they legitimately opened. What a listing may demand — `min_reputation`,
-//! `community_member_only` — is immutable after creation (a
-//! [`ListingPatch`](crate::lifecycle::ListingPatch) cannot touch `requirements`),
-//! so re-deriving the current listing to re-check on replay is stable regardless
-//! of any later price or availability edit.
+//! They are asked **once**, by [`append_inquiry_opened`] (ADR-0010, Clarification
+//! 2027-01-01): a buyer whose standing drops afterwards keeps the inquiry and
+//! whatever is agreed on it.
+//!
+//! # A thread is judged by the listing it was opened against
+//!
+//! An inquiry is judged by its listing as that read at the open's own log
+//! position. The listed price and whether offers are invited are fixed there for
+//! the whole thread, so a later edit or close of the listing changes nothing in
+//! it.
 //!
 //! # These checks are not the last line of defence
 //!
 //! As in [`lifecycle`](crate::lifecycle), the append helpers guard the *local*
 //! write path, and a replicated entry arrives through `append_raw` (gossip)
-//! without passing through them. So [`scan`] re-applies every rule when it
-//! derives state — signer entitlement, thread membership, and (for an
-//! `InquiryOpened`) the listing's requirements via a caller-supplied `admits`
-//! predicate. A gossiped `InquiryOpened` from a buyer who does not qualify never
-//! becomes an inquiry this station believes in.
+//! without passing through them. So [`scan`] re-applies signer entitlement,
+//! thread membership and the price rules when it derives state. The listing's
+//! requirements are the exception: only the append asks them.
 
 use std::collections::BTreeMap;
 
 use dcbor::prelude::*;
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::PublicKey;
-use rrn_crypto::serialize::{from_canonical_bytes, to_canonical_bytes};
+use rrn_crypto::serialize::{decode_kinded, from_canonical_bytes, to_canonical_bytes, KindedCbor};
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_storage::log::{AppendLog, LogEntry};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::lifecycle::ListingsSoFar;
 use crate::listing::{Listing, ListingId, Requirements, Surface};
 use crate::Result;
 
@@ -454,17 +456,10 @@ pub type SignedInquiryMessage = SignedPayload<InquiryMessage>;
 /// An [`InquiryClosed`] signed by the buyer, the provider, or the station.
 pub type SignedInquiryClosed = SignedPayload<InquiryClosed>;
 
-/// A listing-requirements gate: given a listing and a buyer, whether the buyer
-/// qualifies to open an inquiry against it. The station backs this with a read
-/// of the reputation snapshot cache plus community membership; the crate's tests
-/// inject the numbers directly. See [`scan`] on why the fact is an input.
-pub type Admits = dyn Fn(&Listing, &Address) -> bool;
-
 /// Whether a listing's requirements admit a particular buyer.
 ///
-/// A pure comparison — the whole point of enforcement living here is that the
-/// two facts about the buyer are *inputs*, so this crate performs no reputation
-/// lookup and the write path and replay run byte-for-byte the same check.
+/// A pure comparison — the two facts about the buyer are *inputs*, so this crate
+/// performs no reputation lookup.
 ///
 /// - `buyer_capped_composite` is the **capped (public)** composite, never the
 ///   raw score, which exists only to make anchoring computable (ADR-0009).
@@ -494,7 +489,7 @@ pub fn check_requirements(
 /// Every record on the log concerning one inquiry, in log order, together with
 /// the listing it is about.
 ///
-/// A key exists in a [`scan`]'s result only once a valid, *admitted*
+/// A key exists in a [`scan`]'s result only once a valid
 /// [`InquiryOpened`] has been seen for an existing listing — so "no record
 /// before a qualifying open counts" falls out of the structure, exactly as it
 /// does for [`ListingRecords`](crate::lifecycle::ListingRecords).
@@ -502,8 +497,8 @@ pub fn check_requirements(
 pub struct InquiryRecords {
     /// The opening record.
     pub opened: InquiryOpened,
-    /// The listing as it currently reads — carried so message authorization and
-    /// the negotiability rule have the provider and price without a second scan.
+    /// The listing as it read when the inquiry was opened: the provider, price
+    /// and terms every later record in the thread is judged by.
     pub listing: Listing,
     /// Every message, in log order.
     pub messages: Vec<InquiryMessage>,
@@ -716,106 +711,159 @@ fn agreed_is_buyers_offer(outcome: InquiryOutcome, records: &InquiryRecords) -> 
     }
 }
 
-/// Collects the records for every inquiry in `scope` in one pass over the log.
+/// The inquiries in `scope` as they stand at the log position a replay has
+/// reached.
 ///
-/// `admits` is the listing-requirements gate: for each candidate
-/// [`InquiryOpened`] whose signer is its buyer and whose listing exists, it
-/// decides whether the buyer qualified — the one fact this crate cannot compute
-/// itself, since it needs the buyer's reputation. Everything else (signer
-/// entitlement, thread membership, the negotiability rule) is settled here, so
-/// replay and the append guards reach the same verdict by construction.
+/// Fed the log in order, so each record is judged by what came before it and
+/// nothing later changes the verdict.
+pub(crate) struct InquiriesSoFar<'a> {
+    scope: Scope<'a>,
+    listings: ListingsSoFar,
+    found: BTreeMap<InquiryId, InquiryRecords>,
+}
+
+impl<'a> InquiriesSoFar<'a> {
+    /// Every kind [`fold`](Self::fold) has to be shown.
+    pub(crate) const KINDS: [&'static str; 6] = [
+        ListingsSoFar::KINDS[0],
+        ListingsSoFar::KINDS[1],
+        ListingsSoFar::KINDS[2],
+        OPENED_KIND,
+        MESSAGE_KIND,
+        CLOSED_KIND,
+    ];
+
+    fn new(scope: Scope<'a>) -> Self {
+        Self {
+            scope,
+            listings: ListingsSoFar::default(),
+            found: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn all() -> Self {
+        Self::new(Scope::All)
+    }
+
+    pub(crate) fn get(&self, id: &InquiryId) -> Option<&InquiryRecords> {
+        self.found.get(id)
+    }
+
+    pub(crate) fn fold(&mut self, kind: &str, cbor: CBOR, signer: &Address, station: &PublicKey) {
+        match kind {
+            OPENED_KIND => {
+                if let Ok(opened) = InquiryOpened::try_from(cbor) {
+                    self.fold_opened(opened, signer);
+                }
+            }
+            MESSAGE_KIND => {
+                if let Ok(message) = InquiryMessage::try_from(cbor) {
+                    self.fold_message(message, signer);
+                }
+            }
+            CLOSED_KIND => {
+                if let Ok(close) = InquiryClosed::try_from(cbor) {
+                    self.fold_closed(close, signer, station);
+                }
+            }
+            _ => self.listings.fold(kind, cbor, signer, station),
+        }
+    }
+
+    fn fold_opened(&mut self, opened: InquiryOpened, signer: &Address) {
+        if !self.scope.wants(&opened.inquiry_id) || *signer != opened.buyer {
+            return;
+        }
+        let Some(listing) = self.listings.get(&opened.listing_id) else {
+            return;
+        };
+        // `append_inquiry_opened` refuses these too; an entry can arrive without
+        // passing through it.
+        if opened.buyer == listing.provider
+            || opened
+                .initial_offer_centi
+                .is_some_and(|offer| !amount_sign_ok(listing, offer))
+        {
+            return;
+        }
+        // First open wins; a duplicate id is the same inquiry stated twice, and
+        // `append_inquiry_opened` refuses one.
+        self.found
+            .entry(opened.inquiry_id)
+            .or_insert_with(|| InquiryRecords::new(opened, listing.clone()));
+    }
+
+    fn fold_message(&mut self, message: InquiryMessage, signer: &Address) {
+        let Some(records) = self.found.get_mut(&message.inquiry_id) else {
+            return;
+        };
+        if records.closed.is_none()
+            && *signer == message.sender
+            && (message.sender == records.opened.buyer
+                || message.sender == records.listing.provider)
+            && message.validate().is_ok()
+            && message
+                .counter_offer_centi
+                .is_none_or(|offer| amount_sign_ok(&records.listing, offer))
+        {
+            records.messages.push(message);
+        }
+    }
+
+    fn fold_closed(&mut self, close: InquiryClosed, signer: &Address, station: &PublicKey) {
+        let Some(records) = self.found.get_mut(&close.inquiry_id) else {
+            return;
+        };
+        if records.closed.is_none()
+            && closer_is_entitled(
+                close.outcome,
+                signer,
+                &records.opened.buyer,
+                &records.listing.provider,
+                station,
+            )
+            && agreed_price_ok(close.outcome, &records.listing)
+            && agreed_is_buyers_offer(close.outcome, records)
+        {
+            records.closed = Some(close);
+        }
+    }
+}
+
+/// Collects the records for every inquiry in `scope` in one pass over the log.
 fn scan(
     log: &AppendLog,
     scope: Scope<'_>,
     station: &PublicKey,
-    admits: &dyn Fn(&Listing, &Address) -> bool,
 ) -> Result<BTreeMap<InquiryId, InquiryRecords>> {
-    let mut found: BTreeMap<InquiryId, InquiryRecords> = BTreeMap::new();
-    let mut current_listings: Option<BTreeMap<ListingId, Listing>> = None;
-
-    for entry in log.iter_kinds(1, &[OPENED_KIND, MESSAGE_KIND, CLOSED_KIND]) {
-        let entry = entry?;
-        let signer = Address::from_public_key(entry.payload.signer);
-
-        if let Ok(opened) = from_canonical_bytes::<InquiryOpened>(&entry.payload.bytes) {
-            if !scope.wants(&opened.inquiry_id) || signer != opened.buyer {
-                continue;
-            }
-            let listings = match &mut current_listings {
-                Some(read) => read,
-                unread => unread.insert(crate::lifecycle::current_listings(log, station)?),
-            };
-            let Some(listing) = listings.get(&opened.listing_id).cloned() else {
-                continue;
-            };
-            // The same refusals `append_inquiry_opened` makes, re-applied to an
-            // entry that arrived without passing through it.
-            if opened.buyer == listing.provider {
-                continue;
-            }
-            if opened
-                .initial_offer_centi
-                .is_some_and(|offer| !amount_sign_ok(&listing, offer))
-            {
-                continue;
-            }
-            if admits(&listing, &opened.buyer) {
-                // First qualifying open wins; a duplicate id is the same
-                // inquiry stated twice, and `append_inquiry_opened` refuses one.
-                found
-                    .entry(opened.inquiry_id)
-                    .or_insert_with(|| InquiryRecords::new(opened, listing));
-            }
-            continue;
-        }
-        if let Ok(message) = from_canonical_bytes::<InquiryMessage>(&entry.payload.bytes) {
-            let Some(records) = found.get_mut(&message.inquiry_id) else {
-                continue;
-            };
-            if records.closed.is_none()
-                && signer == message.sender
-                && (message.sender == records.opened.buyer
-                    || message.sender == records.listing.provider)
-                && message.validate().is_ok()
-                && message
-                    .counter_offer_centi
-                    .is_none_or(|offer| amount_sign_ok(&records.listing, offer))
-            {
-                records.messages.push(message);
-            }
-            continue;
-        }
-        if let Ok(close) = from_canonical_bytes::<InquiryClosed>(&entry.payload.bytes) {
-            let Some(records) = found.get_mut(&close.inquiry_id) else {
-                continue;
-            };
-            if records.closed.is_none()
-                && closer_is_entitled(
-                    close.outcome,
-                    &signer,
-                    &records.opened.buyer,
-                    &records.listing.provider,
-                    station,
-                )
-                && agreed_price_ok(close.outcome, &records.listing)
-                && agreed_is_buyers_offer(close.outcome, records)
-            {
-                records.closed = Some(close);
-            }
-        }
+    // Without an open there is no inquiry, and no listing worth reading.
+    if log.iter_kinds(1, &[OPENED_KIND]).next().is_none() {
+        return Ok(BTreeMap::new());
     }
-    Ok(found)
+    let mut so_far = InquiriesSoFar::new(scope);
+    for entry in log.iter_kinds(1, &InquiriesSoFar::KINDS) {
+        let entry = entry?;
+        let Ok(KindedCbor {
+            kind: Some(kind),
+            cbor,
+        }) = decode_kinded(&entry.payload.bytes)
+        else {
+            continue;
+        };
+        let signer = Address::from_public_key(entry.payload.signer);
+        so_far.fold(&kind, cbor, &signer, station);
+    }
+    Ok(so_far.found)
 }
 
 /// Collects every record for `inquiry_id` in one pass, or `None` if this log has
-/// no qualifying open for it. See [`scan`] for what `admits` decides.
+/// no qualifying open for it.
 pub fn inquiry_records(
     log: &AppendLog,
     inquiry_id: &InquiryId,
     station: &PublicKey,
-    admits: &dyn Fn(&Listing, &Address) -> bool,
 ) -> Result<Option<InquiryRecords>> {
-    Ok(scan(log, Scope::One(inquiry_id), station, admits)?.remove(inquiry_id))
+    Ok(scan(log, Scope::One(inquiry_id), station)?.remove(inquiry_id))
 }
 
 /// Every inquiry this log has seen, keyed by content address. What the station's
@@ -823,9 +871,8 @@ pub fn inquiry_records(
 pub fn all_inquiry_records(
     log: &AppendLog,
     station: &PublicKey,
-    admits: &dyn Fn(&Listing, &Address) -> bool,
 ) -> Result<BTreeMap<InquiryId, InquiryRecords>> {
-    scan(log, Scope::All, station, admits)
+    scan(log, Scope::All, station)
 }
 
 /// How many purchases of `listing` the provider agreed to sell `buyer` at
@@ -869,9 +916,8 @@ pub fn compute_inquiry_state(
     inquiry_id: &InquiryId,
     station: &PublicKey,
     now: i64,
-    admits: &dyn Fn(&Listing, &Address) -> bool,
 ) -> Result<Option<InquiryState>> {
-    Ok(inquiry_records(log, inquiry_id, station, admits)?.map(|r| r.state(now)))
+    Ok(inquiry_records(log, inquiry_id, station)?.map(|r| r.state(now)))
 }
 
 /// Which inquiry a log payload concerns, or `None` for a payload that is not one
@@ -891,9 +937,7 @@ pub fn touched_inquiry(payload_bytes: &[u8]) -> Option<InquiryId> {
     None
 }
 
-/// Whether this buyer already opened this inquiry, for the duplicate check. A
-/// content-addressed open is byte-identical to any duplicate, so this needs no
-/// `admits`: it only reports whether *this* buyer already opened *this* id.
+/// Whether this buyer already opened this inquiry, for the duplicate check.
 fn already_opened(log: &AppendLog, inquiry_id: &InquiryId) -> Result<bool> {
     for entry in log.iter_kinds(1, &[OPENED_KIND]) {
         let entry = entry?;
@@ -973,7 +1017,6 @@ pub fn append_inquiry_message(
     log: &mut AppendLog,
     signed: SignedInquiryMessage,
     station: &PublicKey,
-    admits: &dyn Fn(&Listing, &Address) -> bool,
     now: i64,
 ) -> Result<LogEntry> {
     let message = &signed.payload;
@@ -990,7 +1033,7 @@ pub fn append_inquiry_message(
         return Ok(held);
     }
 
-    let Some(records) = inquiry_records(log, &message.inquiry_id, station, admits)?
+    let Some(records) = inquiry_records(log, &message.inquiry_id, station)?
         .filter(|records| records.has_party(&signer))
     else {
         return Err(InquiryError::UnknownInquiry(message.inquiry_id).into());
@@ -1020,13 +1063,12 @@ pub fn append_inquiry_closed(
     log: &mut AppendLog,
     signed: SignedInquiryClosed,
     station: &PublicKey,
-    admits: &dyn Fn(&Listing, &Address) -> bool,
     now: i64,
 ) -> Result<LogEntry> {
     let close = signed.payload;
     let signer = Address::from_public_key(signed.signer);
 
-    let Some(records) = inquiry_records(log, &close.inquiry_id, station, admits)?
+    let Some(records) = inquiry_records(log, &close.inquiry_id, station)?
         .filter(|records| records.has_party(&signer) || signer.public_key() == station)
     else {
         return Err(InquiryError::UnknownInquiry(close.inquiry_id).into());
@@ -1243,13 +1285,6 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         migrations::run(&db).unwrap();
         db
-    }
-
-    /// A predicate that admits everyone — the common case in these tests, where
-    /// requirements are exercised directly on [`check_requirements`] and the
-    /// scan-level gate has its own dedicated test.
-    fn admit_all() -> Box<Admits> {
-        Box::new(|_, _| true)
     }
 
     fn listing_of(provider: &Keypair, negotiable: bool) -> Listing {
@@ -1604,7 +1639,6 @@ mod tests {
             &mut log,
             message_of(&buyer, inquiry_id, "still there?", None, OPENED_AT + 5),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap();
@@ -1612,7 +1646,6 @@ mod tests {
             &mut log,
             message_of(&provider, inquiry_id, "yes", Some(275), OPENED_AT + 6),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap();
@@ -1622,7 +1655,6 @@ mod tests {
             &mut log,
             message_of(&stranger, inquiry_id, "me too", None, OPENED_AT + 7),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap_err();
@@ -1631,7 +1663,7 @@ mod tests {
             Error::Inquiry(InquiryError::UnknownInquiry(_))
         ));
 
-        let records = inquiry_records(&log, &inquiry_id, &station.public_key(), &admit_all())
+        let records = inquiry_records(&log, &inquiry_id, &station.public_key())
             .unwrap()
             .unwrap();
         assert_eq!(records.messages.len(), 2);
@@ -1651,15 +1683,9 @@ mod tests {
         append_inquiry_opened(&mut log, opened, &listing, 3.0, true, NOW).unwrap();
         let message = message_of(&buyer, inquiry_id, "still there?", None, OPENED_AT + 5);
         let send = |log: &mut AppendLog| {
-            append_inquiry_message(
-                log,
-                message.clone(),
-                &station.public_key(),
-                &admit_all(),
-                NOW,
-            )
-            .unwrap()
-            .seq
+            append_inquiry_message(log, message.clone(), &station.public_key(), NOW)
+                .unwrap()
+                .seq
         };
 
         let first = send(&mut log);
@@ -1674,12 +1700,11 @@ mod tests {
                 OPENED_AT + 9,
             ),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap();
         assert_eq!(send(&mut log), first);
-        let records = inquiry_records(&log, &inquiry_id, &station.public_key(), &admit_all())
+        let records = inquiry_records(&log, &inquiry_id, &station.public_key())
             .unwrap()
             .unwrap();
         assert_eq!(records.messages.len(), 1);
@@ -1701,7 +1726,6 @@ mod tests {
             &mut log,
             message_of(&buyer, inquiry_id, "   ", None, OPENED_AT + 5),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap_err();
@@ -1712,7 +1736,6 @@ mod tests {
             &mut log,
             message_of(&buyer, inquiry_id, "", Some(250), OPENED_AT + 6),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap();
@@ -1741,7 +1764,6 @@ mod tests {
                 OPENED_AT + 5,
             ),
             &station_key,
-            &admit_all(),
             NOW,
         )
         .unwrap();
@@ -1752,7 +1774,6 @@ mod tests {
             &mut log,
             message_of(&buyer, inquiry_id, "Deal — 2.75", Some(275), OPENED_AT + 8),
             &station_key,
-            &admit_all(),
             NOW,
         )
         .unwrap();
@@ -1769,20 +1790,13 @@ mod tests {
                 OPENED_AT + 10,
             ),
             &station_key,
-            &admit_all(),
             NOW,
         )
         .unwrap();
 
-        let state = compute_inquiry_state(
-            &log,
-            &inquiry_id,
-            &station_key,
-            OPENED_AT + 20,
-            &admit_all(),
-        )
-        .unwrap()
-        .unwrap();
+        let state = compute_inquiry_state(&log, &inquiry_id, &station_key, OPENED_AT + 20)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             state,
             InquiryState::Closed {
@@ -1798,7 +1812,6 @@ mod tests {
             &mut log,
             message_of(&buyer, inquiry_id, "actually...", None, OPENED_AT + 30),
             &station_key,
-            &admit_all(),
             NOW,
         )
         .unwrap_err();
@@ -1833,7 +1846,6 @@ mod tests {
                 OPENED_AT + 10,
             ),
             &station_key,
-            &admit_all(),
             NOW,
         )
         .unwrap_err();
@@ -1854,7 +1866,6 @@ mod tests {
                 OPENED_AT + 11,
             ),
             &station_key,
-            &admit_all(),
             NOW,
         )
         .unwrap();
@@ -1883,7 +1894,6 @@ mod tests {
                 &mut log,
                 close_of(signer, inquiry_id, outcome, OPENED_AT + 10),
                 &station_key,
-                &admit_all(),
                 NOW,
             )
             .unwrap_err();
@@ -1903,7 +1913,6 @@ mod tests {
                 OPENED_AT + 10,
             ),
             &station_key,
-            &admit_all(),
             NOW,
         )
         .unwrap();
@@ -1934,7 +1943,6 @@ mod tests {
                 OPENED_AT + 5,
             ),
             &station_key,
-            &admit_all(),
             NOW,
         )
         .unwrap_err();
@@ -1956,7 +1964,6 @@ mod tests {
                 OPENED_AT + 6,
             ),
             &station_key,
-            &admit_all(),
             NOW,
         )
         .unwrap();
@@ -1972,7 +1979,6 @@ mod tests {
                     OPENED_AT + 7,
                 ),
                 &station_key,
-                &admit_all(),
                 NOW,
             )
             .unwrap_err();
@@ -1988,7 +1994,6 @@ mod tests {
             &mut log,
             message_of(&buyer, inquiry_id, "ok, 2.75", Some(275), OPENED_AT + 8),
             &station_key,
-            &admit_all(),
             NOW,
         )
         .unwrap();
@@ -2003,7 +2008,6 @@ mod tests {
                 OPENED_AT + 9,
             ),
             &station_key,
-            &admit_all(),
             NOW,
         )
         .unwrap();
@@ -2021,7 +2025,7 @@ mod tests {
         let inquiry_id = opened.payload.inquiry_id;
         append_inquiry_opened(&mut log, opened, &listing, 3.0, true, NOW).unwrap();
 
-        let records = inquiry_records(&log, &inquiry_id, &station.public_key(), &admit_all())
+        let records = inquiry_records(&log, &inquiry_id, &station.public_key())
             .unwrap()
             .unwrap();
         assert!(records.state(OPENED_AT + INQUIRY_TTL_SECS).is_open());
@@ -2092,7 +2096,7 @@ mod tests {
         let station = Keypair::generate();
         let listing = publish(&mut log, &provider, true);
         let scan_one = |log: &AppendLog, id: &InquiryId| {
-            inquiry_records(log, id, &station.public_key(), &admit_all()).unwrap()
+            inquiry_records(log, id, &station.public_key()).unwrap()
         };
 
         // A negative opening offer, appended raw: replay drops the open.
@@ -2184,7 +2188,6 @@ mod tests {
                 &mut log,
                 message_of(sender, inquiry_id, "", Some(-1), OPENED_AT),
                 &station.public_key(),
-                &admit_all(),
                 NOW,
             )
             .unwrap_err();
@@ -2204,7 +2207,6 @@ mod tests {
                 OPENED_AT,
             ),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap_err();
@@ -2215,69 +2217,6 @@ mod tests {
     }
 
     // --- replay safety ----------------------------------------------------
-
-    #[test]
-    fn replay_drops_a_gossiped_open_the_buyer_did_not_qualify_for() {
-        let db = open_log_db();
-        let mut log = AppendLog::new(&db);
-        let provider = Keypair::generate();
-        let buyer = Keypair::generate();
-        let station = Keypair::generate();
-
-        // Publish a listing whose *on-log* requirements carry the floor — the
-        // scan resolves the listing from the log, so a floor set only on a local
-        // copy would not be what replay reads.
-        let mut listing = listing_of(&provider, true);
-        listing.requirements.min_reputation = 2.0;
-        let listing = Listing::new(
-            listing.provider,
-            listing.community,
-            listing.surface,
-            listing.category,
-            listing.title,
-            listing.description,
-            listing.pricing,
-            listing.availability,
-            listing.requirements,
-            listing.oracle_tier,
-            listing.federation_visible,
-            listing.created_at,
-            listing.expires_at,
-        )
-        .unwrap();
-        crate::lifecycle::append_listing_created(
-            &mut log,
-            SignedPayload::sign(listing.clone(), &provider),
-            NOW,
-        )
-        .unwrap();
-
-        // A gossiped open bypasses the append guard entirely.
-        let opened = opened_of(&buyer, &listing, None);
-        let inquiry_id = opened.payload.inquiry_id;
-        log.append(opened, 0).unwrap();
-
-        // A predicate standing in for "read the buyer's reputation": this buyer
-        // is below the floor, so replay must not believe the inquiry.
-        let below_floor = |listing: &Listing, _buyer: &Address| {
-            check_requirements(&listing.requirements, &listing.community, 1.0, true).is_ok()
-        };
-        assert!(
-            inquiry_records(&log, &inquiry_id, &station.public_key(), &below_floor)
-                .unwrap()
-                .is_none()
-        );
-
-        // A buyer who does qualify is admitted from the very same log.
-        let at_floor = |listing: &Listing, _buyer: &Address| {
-            check_requirements(&listing.requirements, &listing.community, 2.0, true).is_ok()
-        };
-        assert!(
-            inquiry_records(&log, &inquiry_id, &station.public_key(), &at_floor)
-                .unwrap()
-                .is_some()
-        );
-    }
 
     #[test]
     fn replay_drops_messages_and_closes_no_one_was_entitled_to_write() {
@@ -2309,7 +2248,7 @@ mod tests {
         )
         .unwrap();
 
-        let records = inquiry_records(&log, &inquiry_id, &station.public_key(), &admit_all())
+        let records = inquiry_records(&log, &inquiry_id, &station.public_key())
             .unwrap()
             .unwrap();
         assert!(records.messages.is_empty());

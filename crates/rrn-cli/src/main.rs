@@ -361,7 +361,7 @@ enum Command {
         #[arg(long, value_parser = PossibleValuesParser::new(["agreed", "declined"]))]
         outcome: String,
         /// The agreed price, in Commons (for `--outcome agreed`); omitted takes
-        /// the listed price.
+        /// the listed price when the buyer asked.
         #[arg(long, allow_hyphen_values = true)]
         price: Option<String>,
     },
@@ -1198,10 +1198,23 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(p) = price {
                 params["final_price_centi"] = json!(parse_signed_amount(&p)?);
             }
-            let v = client.call("marketplace_inquiry_close", params).await?;
+            let mut v = client.call("marketplace_inquiry_close", params).await?;
+            if outcome == "agreed" {
+                let thread = client
+                    .call(
+                        "marketplace_inquiry_thread",
+                        json!({ "inquiry_id": inquiry_id }),
+                    )
+                    .await
+                    .context("the inquiry is agreed, but its price could not be read back")?;
+                v["final_price_centi"] = thread["final_price_centi"].clone();
+            }
             emit(fmt, &v, |v| {
                 let r: InquiryStateResult = parse(v)?;
-                Ok(r.state)
+                Ok(match i(v, "final_price_centi") {
+                    Some(price) => format!("{} at {}", r.state, fmt_commons(price)),
+                    None => r.state,
+                })
             })
         }
         Command::SettleInquiry { inquiry_id } => {
