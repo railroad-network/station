@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# The deep lane: every property test at 1024 cases (PROPTEST_CASES overrides the
-# fast per-test defaults). Slow by design; run before a release tag, on the
-# weekly CI schedule, or when touching a property-tested invariant.
+# The deep lane: property tests at 1024 cases (PROPTEST_CASES overrides the
+# fast per-test defaults). A test too slow for that runs fewer, whatever is
+# asked: search for MAX_CASES. Slow by design; run before a release tag, on
+# the weekly CI schedule, or when touching a property-tested invariant.
 #
 # With no arguments it runs the whole workspace. Any arguments are passed to
 # nextest verbatim and REPLACE the default `--workspace` — so
