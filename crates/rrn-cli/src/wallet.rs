@@ -1686,7 +1686,9 @@ impl Wallet {
             // that can change, which would put it back on record.
             let mut store = OutboxStore::new(&self.db);
             for (r, outcome) in &settled {
-                if *outcome == Outcome::Dead {
+                // No station refused an unanswered one, which this one may
+                // never have been given.
+                if *outcome == Outcome::Dead && r.reason != refused::UNANSWERED {
                     store.abandon(&author, &r.signed.record_hash)?;
                 }
             }
@@ -2944,14 +2946,7 @@ impl Wallet {
             _ => bail!("{wanted} matches more than one record; give more of the hash"),
         };
         let short = short_hex(&row.record_hash);
-        // One waiting for a station that may be gone has no receipt coming.
-        let left_behind = row.last_refusal_reason.as_deref()
-            == Some(RefusalReason::CertUnknown.as_slug())
-            && !self.previous_stations()?.is_empty();
-        if row.record_kind == rrn_ledger::transaction::PROPOSAL_KIND
-            && !is_carried(row)
-            && !left_behind
-        {
+        if row.record_kind == rrn_ledger::transaction::PROPOSAL_KIND && !is_carried(row) {
             bail!("a proposal cannot be abandoned: it is in flight — wait for its receipt");
         }
         if row.acked_outcome.is_some() {
@@ -3319,11 +3314,9 @@ impl Wallet {
                         }
                         let short = short_hex(&record_hash);
                         let next = if elsewhere {
-                            format!(
-                                "this station did not issue its certificate, so it stays in your \
-                                 outbox for the one that did — if that one is gone, `rrn wallet \
-                                 abandon {short}` stops carrying it"
-                            )
+                            "this station did not issue its certificate, so it stays in your \
+                             outbox for the one that did"
+                                .to_string()
                         } else if unnumbered {
                             "it may still go through, so do not pay it again. It stays pending \
                              and is retried on the next submit"

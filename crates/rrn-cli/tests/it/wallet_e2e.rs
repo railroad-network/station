@@ -5474,23 +5474,28 @@ async fn a_certificate_return_survives_a_visit_to_another_station() {
     b.shutdown().await;
 }
 
-/// A certificate payment queued for a station that is gone would be carried for
-/// ever, so the member may give it up.
+/// Another station's word on a payment it was never given stops nothing from
+/// being carried to the station it was queued for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_certificate_payment_for_a_lost_station_can_be_abandoned() {
-    let o = Offline::new().await;
-    o.pay("2.00").await;
-    let new = Harness::start(false).await;
-    move_to(&new, &o.payer, &o.payer_addr).await;
-    let said = wsaid(&o.payer, &["submit"]).await;
-    assert!(said.contains("rrn wallet abandon"), "got: {said}");
-    let queued = outbox_hashes(&o.payer, &o.payer_addr);
+async fn another_stations_numbers_do_not_drop_an_unanswered_payment() {
+    let (a, b) = (Harness::start(false).await, Harness::start(false).await);
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &a.station_addr).await;
+    pair_and_confirm(&a, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    move_to(&b, &home, &member).await;
+    wjson(&home, &["pay", &some_address(), "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    move_to(&a, &home, &member).await;
+    wjson(&home, &["pay", &some_address(), "2.00"]).await;
+    move_to(&b, &home, &member).await;
+    move_to(&a, &home, &member).await;
 
-    wjson(&o.payer, &["abandon", &hex(&queued[0])]).await;
+    move_to(&b, &home, &member).await;
 
-    assert_eq!(pending_rows(&o.payer, &o.payer_addr), 0);
-    new.shutdown().await;
-    o.h.shutdown().await;
+    assert_eq!(pending_rows(&home, &member), 1);
+    a.shutdown().await;
+    b.shutdown().await;
 }
 
 /// A payment the station had not answered when the wallet left it is still that

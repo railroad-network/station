@@ -693,9 +693,11 @@ What the change does with what the wallet holds:
 - **Certificates.** Kept, with their histories. `pay` does not spend one the
   pinned station did not sign. A return can still be signed. A station that
   never issued a certificate refuses a record naming it (`cert-unknown`); a
-  wallet that has named another station keeps that record pending for it, and
-  lets the member abandon it, a spend included, since that station may be gone.
-  This is stricter than a succession needs (ADR-0035 keeps the old writer's certificates valid),
+  wallet that has named another station keeps that record pending for it. If that
+  station is gone for good, a pending spend has no way out of the outbox and is
+  carried with each bundle, since a proposal cannot be abandoned. Dropping it
+  could let the member pay the same bill twice if the station returned. This is
+  stricter than a succession needs (ADR-0035 keeps the old writer's certificates valid),
   because the wallet cannot check a lineage.
 - **Receipts.** Only the pinned station's are applied. One from a station named
   before is read out, so the member learns what it admitted, and applied to
