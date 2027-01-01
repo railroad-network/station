@@ -4100,7 +4100,10 @@ passphrase; the integrity of the app doing the signing.
   XChaCha20-Poly1305, the same scheme `rrn-identity` uses on the station); a lost
   device is recovered via Shamir social recovery ([ADR-0004](adr/0004-own-shamir-implementation.md)).
   *Residual risk:* a thief with an *unlocked* device, or who coerces the member,
-  acts as the member.
+  acts as the member. Recovery gives back the same key, and pairing is by key, so
+  it is for a wallet nobody else can open; a key someone else may open is retired
+  and replaced ([ADR-0049](adr/0049-a-lost-key-is-retired-not-revoked.md); runbook
+  §4.3).
 - **Malware on the phone.** *Threat:* a malicious app or compromised OS reads the
   key or invokes signing. *Planned mitigation:* secure-store access control ties
   key use to our app plus a biometric prompt. *Residual risk:* per the project's
@@ -4527,8 +4530,11 @@ pipeline enforces.
   device or identity key and acts as that member until noticed. *Mitigation
   (shipped):* the mobile holds the key sealed at rest (passphrase + keychain) and
   the app gates on a lock screen that drops the unlocked wallet when backgrounded, narrowing the window; either side can revoke the bond at any time
-  (operator `station unpair <address>`, or the mobile from Settings), after which
-  the next request is rejected as unpaired. *Residual risk:* actions taken with a
+  (operator `station unpair <address>`; unpairing in the mobile's Settings only
+  makes that phone forget the station), after which the next request is
+  rejected as unpaired, until that key is paired again: a
+  recovery restores the same key, so pairing it lets every copy back in.
+  *Residual risk:* actions taken with a
   live key before revocation stand — this is the inherent limit of a bearer key,
   the same as any self-custody wallet.
 - **Envelope confidentiality / traffic analysis.** *Threat:* an observer learns

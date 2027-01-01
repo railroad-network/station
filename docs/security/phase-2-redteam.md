@@ -117,7 +117,7 @@ watch.
 | **Direction-find a transmitting station** | **Not mitigated** (threat model, "physical radio interface"). A community under RF-hunting threat should not transmit. | — | — |
 | **Intercept SMS** at the carrier | A delivery and its receipt are sealed (ADR-0047). **Accepted residual:** the carrier sees the **metadata** (which numbers talk to the station, when, how much), with no transport-layer fix (`docs/spec/sms-carrier.md` §6), and reads a voucher or note texted by hand. | — | — |
 | **Steal or photograph a printed sheet** | Re-scanning is idempotent and a lost receipt sheet is re-exported. A delivery or receipt sheet is sealed (ADR-0047). **Accepted residual:** a voucher, payment note, certificate card or recovery piece is not (threat model, "Paper credential layer"). The runbook advises a sealed envelope and a courier the member is content to show those to. | No loss of funds. The holder reads what a voucher or note carries. | Take one. |
-| **Steal a member's phone** | Mobile repo: OS keystore + passphrase + lock screen; `station unpair`; social recovery. Actions taken with a live key before revocation stand (bearer-key limit). | — | — |
+| **Steal a member's phone** | Mobile repo: OS keystore + passphrase + lock screen; `station unpair`; then social recovery only if nobody else can open the wallet, else the key is retired (ADR-0049). Pairing a recovered key again lets a copy back in. Actions taken with a live key before revocation stand (bearer-key limit). | — | — |
 
 ## 6. Attacker: the outsider
 

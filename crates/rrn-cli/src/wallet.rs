@@ -274,6 +274,10 @@ pub enum WalletCmd {
     /// rebuilds your key locally — nothing touches the station (ADR-0006). The
     /// recovered wallet is treated as restored: it refuses signing until one
     /// `sync` re-anchors it (ADR-0028).
+    ///
+    /// Recovery rebuilds the same key. If the old wallet was stolen and someone
+    /// else can open it, do not recover it: ask your operator to retire that
+    /// key, and start a new wallet with `init`.
     Recover {
         /// The station's `rrn1…` address to pin (as for `init`).
         #[arg(long)]
@@ -1023,6 +1027,10 @@ fn cmd_recover(
     // (the JSON/text object), so `rrn --format json wallet recover` stays
     // machine-parseable.
     eprintln!("Recovering {target}");
+    eprintln!(
+        "This rebuilds the same key. If the old wallet was stolen and someone else may be able \
+         to open it, stop here: ask your operator to retire that key, and make a new wallet."
+    );
     eprintln!("\nHave each holder scan this request in their wallet's \"help recover\" flow:\n");
     eprintln!("{}", rrn_station::recovery::render_qr(&request_line));
     eprintln!("or paste this line to each holder:");
