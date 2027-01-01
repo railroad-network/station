@@ -439,8 +439,8 @@ receipts. To pay offline they `rrn wallet pay …` and `rrn wallet export qr
 radio can carry); a courier carries the sheets to you, you `rrn paper ingest`
 them, and the member applies the returned receipts with `rrn wallet receipts
 apply`. Each receipt is sealed to its member (ADR-0047), so this asks for their
-passphrase. Until the station has answered what a sheet holds, `rrn wallet
-status` lists it with its id, the one its pages print. Online, `rrn wallet
+passphrase. `rrn wallet status` lists each sheet that still has a record waiting
+and no answer read, with the id its pages print. Online, `rrn wallet
 submit` does the whole round trip. A record the
 station refuses *for now* (a confirmation that arrived before its payment) stays
 pending and is retried on the next submit; `rrn wallet show --pending` says why.

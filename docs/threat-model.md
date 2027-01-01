@@ -190,7 +190,8 @@ new surface, STRIDE by STRIDE:
   state that leaves the already-applied penalty standing, never to a verdict no
   juror signed.
 - **Information disclosure.** This is where Phase 2 traded most. Bundles,
-  receipts, vouchers, and sheets are **not encrypted**. Their records are signed.
+  vouchers, and the sheets that carry them are **not encrypted**. Their records
+  are signed.
   Whoever holds a bundle or a voucher reads who paid whom, how much, and the
   note, although members' payments are otherwise private from each other. A carried
   receipt is sealed to its author (ADR-0047). SMS is cleartext to the
@@ -4894,11 +4895,12 @@ core against malformed scanned input; the invariant that the CLI remains a
   every DTN bundle, so a tampered entry is refused `BadSignature` exactly as on
   the radio path — paper adds no bypass. `show` verifies every signature it can
   offline (`outbox::validate` per bundle entry; `SignedPayload::verify` for
-  receipts and certificates) before printing a word, and flags any entry whose
-  signature does not hold. A station-signed artifact (certificate, receipt, a
-  voucher's certificate) is reported `verified` only when its signer is the
-  station given with `--station`, and a receipt must also name that station; a
-  spend voucher's verdict is the shared receiver check
+  certificates) before printing a word, and flags any entry whose signature does
+  not hold. A station-signed artifact (a certificate, a voucher's certificate) is
+  reported `verified` only when its signer is the station given with
+  `--station`. A carried receipt is sealed to its member, so `show` reports only
+  the delivery it names; the member's wallet checks the station's signature
+  (ADR-0047). A spend voucher's verdict is the shared receiver check
   (`rrn_ledger::offline_spend::verify_offline_spend`, the one the FFI's
   `offline_spend_verify` calls), run only with both `--station` and `--receiver`.
   A payment note is checked for its sender's signature, its expiry and, with
@@ -4940,8 +4942,8 @@ core against malformed scanned input; the invariant that the CLI remains a
   `rrn-mobile-ffi` (ADR-0006).
 - *Disclosure — a lost or photographed sheet.* A sheet is not
   encrypted. A bundle, a spend voucher or a payment note shows who paid whom,
-  how much, and the memo; a receipt shows record hashes, outcomes, and refusal reasons; a
-  certificate card shows the member's address and cap; a credential card shows
+  how much, and the memo; a receipt shows only the sheet it answers and its size
+  (ADR-0047); a certificate card shows the member's address and cap; a credential card shows
   an address, and a name if one was given. A lost sheet costs no funds. The runbook advises a sealed envelope
   and a courier the member is content to show it to.
 

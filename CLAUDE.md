@@ -358,7 +358,7 @@ is dated in `fuzz/rust-toolchain.toml`.
 - **Writer / replica** — the one station that owns and appends to a community's log, vs. a
   read-only copy that pulls the chain and admits nothing (ADR-0020 §7).
 - **Courier** — anyone who physically carries bundles/receipts/sheets; needs no trust to
-  deliver, but can read what they carry.
+  deliver, but can read the bundles and vouchers they carry (receipts are sealed).
 - **VMK** — the Volume Master Key of the encrypted at-rest container, Shamir-split among
   holders, never on disk; reconstructed by the boot ceremony (ADR-0024).
 - **Debt floor** — the lowest projected balance a member may sign themselves down to

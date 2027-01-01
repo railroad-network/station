@@ -286,8 +286,8 @@ either rejects a receipt carrying that slug.
 - **Sealed deliveries.** The records in a bundle are signed and not encrypted.
   A bundle shows every record it carries to whoever holds it, including who paid
   whom, how much and the note, which the station otherwise shows only to the two
-  parties unless the payment is disputed or is evidence in a case. A receipt
-  Paper, SMS and a courier add no encryption. Reticulum encrypts the link between
+  parties unless the payment is disputed or is evidence in a case. Paper, SMS and
+  a courier add no encryption. Reticulum encrypts the link between
   two stations' adapters, which this project does not count as a protection
   boundary (ADR-0013). The form that seals a bundle to its reader is specified in
   [`sealed-delivery.md`](sealed-delivery.md) (ADR-0047). No carrier writes or
