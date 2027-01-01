@@ -917,9 +917,14 @@ transition; the derivability of all state from the log.
   (`verify_chain`), so an edited or reordered entry is detected. A `Settled`
   state is only ever derived from a `Confirmed` state plus a station settlement
   record. The ledger reads no balance table; every balance, including the one
-  the debt floor reads, is derived from the log on each operation.
+  the debt floor reads, is derived from the log. A running station folds each
+  entry into an in-memory snapshot once (`LedgerCache`), which answers exactly as
+  a fresh derivation would: it keeps nothing read while a transaction is open,
+  and derives again when another connection has written to the database.
 - *Residual risk:* integrity is enforced on read (replay and `verify_chain`)
-  rather than prevented at write, as in `rrn-storage`. Logs are plaintext on
+  rather than prevented at write, as in `rrn-storage`. A running station does not
+  read an already folded entry again, so a change to the database file made
+  beneath SQLite shows in the ledger only after a restart. Logs are plaintext on
   disk under the default profile per the device-trust assumption.
 
 #### Repudiation
@@ -948,15 +953,16 @@ transition; the derivability of all state from the log.
 
 - *Threat:* adversarial input or pathological state — a flood of proposals to
   grow the log, malformed records, or a `now` that forces large sweeps; deriving
-  state by full log replay is O(N) per operation.
+  state by full log replay is O(N).
 - *Mitigation:* all engine/settler operations return `Result` and never panic on
   malformed records (unrecognized log payloads are ignored during replay).
-  Replay is O(N) but logs are small; every balance read, including the debt
-  floor's, folds the log once inside the snapshot the operation already
-  derives, and a persisted snapshot/index is the natural optimization when
-  logs grow (reserved, not yet needed).
-- *Residual risk:* unbounded log growth and the O(N) replay cost are real at
-  scale; snapshotting and rate-limiting are post-Phase-0 work.
+  The station derives the ledger from the whole log once and then folds only
+  what was appended (`LedgerCache`), so a Tier-1 payment, its confirmation, a
+  waiting phone and an idle settlement sweep do not replay the log as it grows.
+- *Residual risk:* the log and the snapshot held in memory grow without bound.
+  Reputation, governance and dispute reads still replay the log on each request,
+  and so does the Tier-2 staking gate, so a member can make the station do O(N)
+  work by asking. The snapshot is not persisted, so each start replays the log.
 
 #### Elevation of privilege — replay and double-spend
 
@@ -2683,9 +2689,10 @@ credit and never delivers.
 - *Threat:* discovery must not become a way to make the station do unbounded work,
   since the core thread is the single writer for everything including payments.
 - *Mitigation (shipped):* ranking reads provider standing **only** from
-  the reputation snapshot cache (`get_cached_profile`, one day's tolerance against an
-  hourly sweep) and memoizes it per provider within a search, so a page of fifty
-  results from one prolific provider is one lookup rather than fifty. A cache miss
+  the reputation snapshot cache (`get_cached_profile`, a tolerance of one day or
+  two refresh intervals, whichever is longer) and memoizes it per provider within
+  a search, so a page of fifty results from one prolific provider is one lookup
+  rather than fifty. A cache miss
   ranks the provider as unscored rather than triggering a replay — scoring is O(N)
   in the log and anchoring made it O(V·N), so a search must never be able to
   provoke one. A hit has to pass both the structured filters, which run in SQLite,
@@ -4221,16 +4228,20 @@ pipeline enforces.
   posture. *Mitigation (shipped):* the capability is **opt-in and
   default-off**; nothing is provisioned unless the user turns on Background sync.
   When they do, the wallet is re-encrypted under a fresh random secret and the
-  blob + secret are stored at **device-unlock accessibility** (`WHEN_UNLOCKED_
-  THIS_DEVICE_ONLY`, no biometric ACL) — the same at-rest class as the transport
-  nonce and event cursor. The secret never leaves Rust in raw form (this is a
+  blob + secret are stored with no biometric ACL, in the same class as the
+  transport nonce and event cursor. iOS stores them
+  `WHEN_UNLOCKED_THIS_DEVICE_ONLY` and releases them only while the phone is
+  unlocked. Android asks for `WHEN_UNLOCKED`, which the secure-store library
+  ignores, so there the copy **opens while the phone is locked too**. The secret
+  never leaves Rust in raw form (this is a
   standard `.rrnwallet` envelope under a machine-generated passphrase), the pair
   is device-bound and non-exportable, and it is cleared when the user turns
   background sync off or factory-resets. *Residual risk (accepted, opt-in):* the
   stored pair is a **full-power** signing wallet (there is no read-only subkey),
-  so the app process — or malware running as it on an unlocked device — could use
-  it to sign, not just read. The named hardening is a **station-issued,
-  read-scoped background token** minted at pairing, which would let the phone
+  so the app process — or malware running as it, on Android even while the phone
+  is locked — could use it to sign, not just read. The named hardening is a
+  **station-issued, read-scoped background token** minted at pairing, which
+  would let the phone
   fetch events without carrying a transacting key; that is a future cross-repo
   change, out of scope for Phase 1.
 - **Signing over an id the client did not build.** *Threat:* a confirmation,
@@ -5760,7 +5771,8 @@ entry citing its ADR or the section that owns it.
   gate bounds *who*, not *how often*; at pilot scale that is the accepted bound. A replica pulls in
   bounded pages from an in-memory cursor, so a replica restart re-pulls the chain
   once; `seen_outbox_*`/`outbox_forks` are never
-  pruned; O(N) replay has no snapshotting.
+  pruned; reputation, governance and dispute reads replay the whole log per
+  request, and the ledger snapshot is not persisted across restarts.
 - **Some Phase 2 deliverables stop at a software seam.** The SMS *modem
   gateway* is not built (only the codec, registry, relay, and a mock gateway);
   the RNode/LoRa field round-trip is bench-verified but the human field sign-off

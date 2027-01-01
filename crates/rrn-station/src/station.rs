@@ -374,7 +374,8 @@ impl Station {
                 );
                 SearchIndex::in_memory()
             }
-        };
+        }
+        .with_refresh_interval(config.timers.reputation_refresh_interval_secs);
 
         // The floor is "how far below zero", so it must not be positive — a
         // positive value would silently refuse every payment from members whose

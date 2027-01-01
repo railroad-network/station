@@ -35,6 +35,8 @@
 //! record for the same transaction moves no balance: the fold applies the first
 //! one per `proposal_id`.
 
+use std::sync::Arc;
+
 use dcbor::prelude::*;
 use rrn_crypto::keypair::Keypair;
 use rrn_crypto::keypair::PublicKey;
@@ -43,6 +45,7 @@ use rrn_identity::address::Address;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
+use crate::cache::{snapshot_of, LedgerCache};
 use crate::state::{LedgerSnapshot, TransactionState};
 use crate::transaction::TransactionId;
 use crate::{Error, Result};
@@ -162,6 +165,7 @@ pub struct Settler<'db> {
     config: SettlementConfig,
     station: Keypair,
     db: &'db Database,
+    cache: Option<&'db LedgerCache>,
 }
 
 impl<'db> Settler<'db> {
@@ -171,14 +175,25 @@ impl<'db> Settler<'db> {
             config,
             station,
             db,
+            cache: None,
         }
+    }
+
+    /// Reads the ledger through `cache` instead of deriving it for every
+    /// transaction. The cache must be used with this settler's database only.
+    pub fn with_cache(mut self, cache: &'db LedgerCache) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    fn snapshot(&self) -> Result<Arc<LedgerSnapshot>> {
+        snapshot_of(self.cache, self.db, &self.station.public_key())
     }
 
     /// Transaction ids that are confirmed and whose settlement window has now
     /// elapsed (`admitted_at(confirmation) + window_seconds <= now`).
     pub fn find_eligible(&self, now: i64) -> Result<Vec<TransactionId>> {
-        let snapshot =
-            LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
+        let snapshot = self.snapshot()?;
         let mut eligible = Vec::new();
         for (id, state) in snapshot.iter() {
             if let TransactionState::Confirmed { proposal, .. } = state {
@@ -214,8 +229,7 @@ impl<'db> Settler<'db> {
     /// Settles a single transaction. Idempotent: an already-settled transaction
     /// is a no-op; a non-existent one is an error.
     pub fn settle(&mut self, tx_id: &TransactionId, now: i64) -> Result<()> {
-        let snapshot =
-            LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
+        let snapshot = self.snapshot()?;
         let state = snapshot.get(tx_id).ok_or(Error::UnknownTransaction)?;
 
         // The derived state already passed log-time signature verification, but

@@ -14,21 +14,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::collections::BTreeMap;
 
+use dcbor::prelude::*;
+
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::Keypair;
+use rrn_crypto::serialize::to_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_identity::recovery::ceremony::{self, RecoveryRequest};
 use rrn_identity::recovery::flow::RecoveryPackage;
 use rrn_identity::wallet::WalletContents;
+use rrn_ledger::credit::DEFAULT_CERT_VALIDITY_SECS;
 use rrn_ledger::dispute::DisputeRecord;
 use rrn_ledger::engine::Engine;
-use rrn_ledger::escrow::CertId;
+use rrn_ledger::escrow::{
+    encode_certificate_envelope, CertId, CertificateRequest, SignedCertificateRequest,
+};
 use rrn_ledger::settlement::SettlementConfig;
 use rrn_ledger::state::{LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::{SignedProposal, TransactionId, TransactionProposal};
 use rrn_protocol::bundle::{Bundle, EntryEnvelope};
 use rrn_protocol::outbox::OutboxEntry;
+use rrn_protocol::paper::{self, PaperKind, SpendVoucher};
 use rrn_protocol::receipt::{self, DeliveryReceipt, Disposition, Outcome};
 use rrn_station::rpc_client::UnixClient;
 use rrn_station::station::{Station, StationParams};
@@ -2358,23 +2365,34 @@ async fn restore_wallet(h: &Harness, home: &Path, backup: &Path) {
 /// Delivers one outbox entry for `key` at position 0 over the operator socket,
 /// as a carried bundle would.
 async fn seed_outbox_entry(h: &Harness, key: &Keypair) {
+    seed_outbox_chain(h, key, 0..1).await;
+}
+
+/// Delivers outbox entries for `key` at `positions`, as another copy of the key
+/// that signed there would.
+async fn seed_outbox_chain(h: &Harness, key: &Keypair, positions: std::ops::Range<u64>) {
     let addr = Address::from_public_key(key.public_key());
     let now = now_secs();
-    let prop = SignedProposal::sign(
-        TransactionProposal::new(
-            addr,
-            h.station_addr.parse().unwrap(),
-            100,
-            None,
-            0,
-            now,
-            now + 100_000,
-        ),
-        key,
-    );
-    let entry = OutboxEntry::wrapping(addr, 0, Hash::from_bytes([0u8; 32]), &prop, now);
-    let signed_entry = SignedPayload::sign(entry, key);
-    let bundle = Bundle::new(vec![EntryEnvelope::from_signed(&signed_entry)], now).encode();
+    let mut prev_hash = Hash::from_bytes([0u8; 32]);
+    let mut entries = Vec::new();
+    for position in positions {
+        let prop = SignedProposal::sign(
+            TransactionProposal::new(
+                addr,
+                h.station_addr.parse().unwrap(),
+                100,
+                None,
+                position,
+                now,
+                now + 100_000,
+            ),
+            key,
+        );
+        let entry = OutboxEntry::wrapping(addr, position, prev_hash, &prop, now);
+        prev_hash = entry.entry_hash();
+        entries.push(EntryEnvelope::from_signed(&SignedPayload::sign(entry, key)));
+    }
+    let bundle = Bundle::new(entries, now).encode();
     socket_call(
         &h.client(),
         "bundle_submit",
@@ -4786,6 +4804,11 @@ async fn a_forked_payment_is_carried_anew_only_after_a_re_anchor() {
     o.confirm(&voucher).await;
     let said = wsaid(&o.receiver, &["submit"]).await;
     assert!(said.contains("rrn wallet sync"), "got: {said}");
+    // The station has no payment to confirm by id: only the voucher works, and
+    // only after a re-anchor.
+    for needed in ["with `--from`", "refused again", "ask the payer"] {
+        assert!(said.contains(needed), "no {needed:?} in: {said}");
+    }
     let recorded = equivocations(&o.h);
 
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
@@ -4805,6 +4828,49 @@ async fn a_forked_payment_is_carried_anew_only_after_a_re_anchor() {
 
     assert!(o.confirmed(&tx_id));
     assert_eq!(equivocations(&o.h), recorded);
+    o.h.shutdown().await;
+}
+
+/// One receipt can both kill a payment and refuse its confirmation as a fork.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forked_confirmation_of_a_dead_payment_is_not_said_to_confirm_again() {
+    let o = Offline::new().await;
+    // A confirmation still waiting for its payment keeps the later rows listed.
+    let earlier = wjson(&o.payer, &["pay", &o.receiver_addr, "1.00"]).await;
+    let carried = o.dir.path().join("carried");
+    wjson(
+        &o.payer,
+        &["export", "bundle", "--out", carried.to_str().unwrap()],
+    )
+    .await;
+    wjson(
+        &o.receiver,
+        &[
+            "confirm",
+            earlier["tx_id"].as_str().unwrap(),
+            "--from",
+            carried.join("payload.bundle").to_str().unwrap(),
+        ],
+    )
+    .await;
+    let (_, voucher, _) = o.pay("2.00").await;
+    o.confirm(&voucher).await;
+    // Another copy signed at the confirmation's position, not the payment's.
+    seed_outbox_chain(&o.h, &member_key(&o.receiver), 2..3).await;
+    let now = o.h.station.clock().now();
+    o.h.station.clock().set(now + 60 * 86_400);
+    let receipt = paper_receipt(&o.h, &o.receiver).await;
+    let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
+
+    let said = wsaid(&o.receiver, &apply).await;
+
+    assert!(said.contains("have not been paid"), "got: {said}");
+    assert!(!said.contains("rrn wallet confirm"), "got: {said}");
+
+    // Confirming again puts both back, and the same receipt is read again.
+    o.confirm(&voucher).await;
+    let said = wsaid(&o.receiver, &apply).await;
+    assert!(!said.contains("rrn wallet confirm"), "got: {said}");
     o.h.shutdown().await;
 }
 
@@ -4869,5 +4935,223 @@ async fn a_late_refusal_of_an_admitted_payment_says_nothing() {
     assert_eq!(o.pending(), pending);
     wjson(&o.receiver, &["submit"]).await;
     assert!(o.confirmed(&tx_id));
+    o.h.shutdown().await;
+}
+
+/// A certificate-backed spend of `amount_centi` the payer signed in the
+/// certificate's last hour, as the voucher file they would have handed over.
+/// The certificate was issued at `issued`, on the station's clock.
+fn voucher_from_the_past(
+    h: &Harness,
+    payer: &Keypair,
+    receiver: &str,
+    amount_centi: i64,
+    issued: i64,
+    path: &Path,
+) -> String {
+    let payer_addr = Address::from_public_key(payer.public_key());
+    let db = Database::open(&h._dir.path().join("station.db")).unwrap();
+    let wallet =
+        WalletContents::load_from_file(&h._dir.path().join("wallet.rrnwallet"), STATION_PASS)
+            .unwrap();
+    let station = Keypair::from_secret(wallet.secret_key.clone());
+    let request = CertificateRequest::new(payer_addr, 500, 0, issued);
+    let cert = Engine::new(&db, station)
+        .submit_certificate_request(SignedCertificateRequest::sign(request, payer), issued)
+        .unwrap();
+    let spend = TransactionProposal::new(
+        payer_addr,
+        receiver.parse().unwrap(),
+        amount_centi,
+        None,
+        1,
+        cert.payload.expires_at - 3_600,
+        cert.payload.expires_at,
+    )
+    .with_certificate(cert.payload.cert_id);
+    let tx_id = hex(&spend.id.to_bytes());
+    let signed = SignedProposal::sign(spend, payer);
+    let mut envelope = dcbor::Map::new();
+    envelope.insert("signer", CBOR::to_byte_string(signed.signer.to_bytes()));
+    envelope.insert("sig", CBOR::to_byte_string(signed.signature.to_bytes()));
+    envelope.insert(
+        "body",
+        CBOR::to_byte_string(to_canonical_bytes(signed.payload.clone())),
+    );
+    let voucher = SpendVoucher {
+        proposal: CBOR::from(envelope).to_cbor_data(),
+        cert: encode_certificate_envelope(&cert),
+        history: Vec::new(),
+    };
+    let lines = paper::encode_chunks(PaperKind::SpendVoucher, &voucher.encode()).unwrap();
+    std::fs::write(path, lines.join("\n") + "\n").unwrap();
+    tx_id
+}
+
+/// The station takes a certificate-backed spend for a delivery grace past the
+/// certificate's expiry, which no wallet holds, so the receiver can still
+/// confirm a voucher they first see after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_voucher_first_seen_after_its_certificate_expired_is_confirmed_with_a_warning() {
+    let now = now_secs();
+    let issued = now - DEFAULT_CERT_VALIDITY_SECS - 86_400;
+    let h = Harness::start_at(false, issued).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (payer, payer_addr) = init_wallet(dir.path(), "b", &h.station_addr).await;
+    let (receiver, receiver_addr) = init_wallet(dir.path(), "c", &h.station_addr).await;
+    socket_call(
+        &h.client(),
+        "enroll",
+        serde_json::json!({ "address": payer_addr }),
+    )
+    .await;
+    let voucher = dir.path().join("voucher.txt");
+    let tx_id = voucher_from_the_past(
+        &h,
+        &member_key(&payer),
+        &receiver_addr,
+        200,
+        issued,
+        &voucher,
+    );
+    h.station.clock().set(now);
+    pair_and_confirm(&h, &receiver, &receiver_addr).await;
+    wjson(&receiver, &["sync"]).await;
+
+    let said = wsaid(&receiver, &["confirm", "--from", voucher.to_str().unwrap()]).await;
+
+    for needed in ["expired", "may refuse", "not paid until", "receipt"] {
+        assert!(said.contains(needed), "no {needed:?} in: {said}");
+    }
+    assert_eq!(pending_rows(&receiver, &receiver_addr), 2);
+    wjson(&receiver, &["submit"]).await;
+    let id = TransactionId(Hash::from_bytes(
+        rrn_station::core::unhex(&tx_id)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    ));
+    assert!(matches!(
+        station_ledger(&h).get(&id),
+        Some(TransactionState::Confirmed { .. } | TransactionState::Settled { .. })
+    ));
+    h.shutdown().await;
+}
+
+/// An expired certificate excuses the expiry only: the voucher's other checks
+/// still run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_voucher_over_its_cap_is_still_refused() {
+    let now = now_secs();
+    let issued = now - DEFAULT_CERT_VALIDITY_SECS - 86_400;
+    let h = Harness::start_at(false, issued).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (payer, payer_addr) = init_wallet(dir.path(), "b", &h.station_addr).await;
+    let (receiver, receiver_addr) = init_wallet(dir.path(), "c", &h.station_addr).await;
+    socket_call(
+        &h.client(),
+        "enroll",
+        serde_json::json!({ "address": payer_addr }),
+    )
+    .await;
+    let voucher = dir.path().join("voucher.txt");
+    voucher_from_the_past(
+        &h,
+        &member_key(&payer),
+        &receiver_addr,
+        600,
+        issued,
+        &voucher,
+    );
+
+    let stderr = wfail(
+        &receiver,
+        Some(PASS),
+        &["confirm", "--from", voucher.to_str().unwrap()],
+    )
+    .await;
+
+    assert!(stderr.contains("refused (overspent)"), "got: {stderr}");
+    assert_eq!(pending_rows(&receiver, &receiver_addr), 0);
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmation_refused_as_a_fork_says_what_to_do() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home_a, a) = init_wallet(dir.path(), "a", &h.station_addr).await;
+    let (home_b, b) = init_wallet(dir.path(), "b", &h.station_addr).await;
+    pair_and_confirm(&h, &home_a, &a).await;
+    pair_and_confirm(&h, &home_b, &b).await;
+    wjson(&home_a, &["sync"]).await;
+    wjson(&home_b, &["sync"]).await;
+    let paid = wjson(&home_a, &["pay", &b, "1.00"]).await;
+    let tx_id = paid["tx_id"].as_str().unwrap().to_string();
+    wjson(&home_a, &["submit"]).await;
+    wjson(&home_b, &["confirm", &tx_id]).await;
+    // Another copy of B's key signed at the position that confirmation holds,
+    // and once past it.
+    seed_outbox_chain(&h, &member_key(&home_b), 0..2).await;
+
+    let said = wsaid(&home_b, &["submit"]).await;
+
+    let confirm_again = format!("rrn wallet confirm {tx_id}");
+    for needed in [
+        "outbox-fork",
+        "another copy of your key",
+        "rrn wallet sync",
+        &confirm_again,
+        "the other copy",
+    ] {
+        assert!(said.contains(needed), "no {needed:?} in: {said}");
+    }
+    assert_eq!(pending_rows(&home_b, &b), 0);
+
+    wjson(&home_b, &["sync"]).await;
+    let behind = wjson(&home_b, &["status"]).await;
+    assert_eq!(behind["unknown_reason"], "behind-station", "{behind}");
+    wjson(&home_b, &["sync"]).await;
+    wjson(&home_b, &["confirm", &tx_id]).await;
+    wjson(&home_b, &["submit"]).await;
+    let id = TransactionId(Hash::from_bytes(
+        rrn_station::core::unhex(&tx_id)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    ));
+    assert!(matches!(
+        station_ledger(&h).get(&id),
+        Some(TransactionState::Confirmed { .. } | TransactionState::Settled { .. })
+    ));
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_voucher_path_that_cannot_be_written_signs_nothing() {
+    let o = Offline::new().await;
+    let folder = o.dir.path().join("vouchers");
+    std::fs::create_dir(&folder).unwrap();
+    let missing_parent = o.dir.path().join("nowhere").join("voucher.txt");
+
+    for path in [&folder, &missing_parent] {
+        let stderr = wfail(
+            &o.payer,
+            Some(PASS),
+            &[
+                "pay",
+                &o.receiver_addr,
+                "2.00",
+                "--cert",
+                &o.cert_id,
+                "--voucher-out",
+                path.to_str().unwrap(),
+            ],
+        )
+        .await;
+
+        assert!(stderr.contains("nothing was signed"), "got: {stderr}");
+        assert_eq!(pending_rows(&o.payer, &o.payer_addr), 0);
+    }
     o.h.shutdown().await;
 }

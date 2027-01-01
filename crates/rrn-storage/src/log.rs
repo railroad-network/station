@@ -38,7 +38,7 @@ const HEADER_LEN: usize = SIGNER_LEN + SIGNATURE_LEN;
 
 /// The signed content of a log entry: the exact canonical bytes that were
 /// signed, plus the signer and signature over those bytes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredPayload {
     /// The canonical CBOR bytes of the original signed value.
     pub bytes: Vec<u8>,
@@ -86,7 +86,7 @@ impl StoredPayload {
 }
 
 /// One entry in the append-only log.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogEntry {
     /// 1-based sequence number (SQLite rowid).
     pub seq: u64,

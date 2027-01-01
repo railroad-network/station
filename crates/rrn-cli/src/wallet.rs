@@ -42,7 +42,7 @@ use dcbor::prelude::*;
 use serde_json::json;
 
 use rrn_crypto::hash::Hash;
-use rrn_crypto::keypair::Keypair;
+use rrn_crypto::keypair::{Keypair, PublicKey};
 use rrn_crypto::serialize::to_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
 use rrn_dispute::equivocation::{
@@ -58,8 +58,9 @@ use rrn_ledger::dispute::{DisputeRecord, MAX_DISPUTE_REASON_BYTES};
 use rrn_ledger::engine::CLOCK_SKEW_TOLERANCE_SECS;
 use rrn_ledger::escrow::{
     self, CertId, CertificateRequest, CertificateReturn, EquivocationId, SignedCertificateRequest,
+    SignedHeadroomCertificate,
 };
-use rrn_ledger::offline_spend::OfflineSpendVerdict;
+use rrn_ledger::offline_spend::{verify_offline_spend, OfflineSpendVerdict};
 use rrn_ledger::transaction::{
     SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionId,
     TransactionProposal, MAX_MEMO_BYTES,
@@ -291,10 +292,14 @@ pub enum WalletCmd {
     Status,
     /// Sign a payment: chained into the outbox, pending until submitted/carried.
     ///
-    /// While an earlier payment the station refused can still be admitted, a new
-    /// one to the same receiver is signed only without `--cert` and at the same
-    /// number, and no payment request from them is confirmed; `rrn wallet sync`
-    /// asks the station whether it still can.
+    /// While a payment the station refused can still be admitted, what you can
+    /// sign to that receiver depends on what was refused. After an ordinary
+    /// payment: only another without `--cert`, at the refused one's number, so
+    /// that at most one of the two is admitted. After a `--cert` spend:
+    /// nothing. After your confirmation of their payment request: only another
+    /// confirmation of that request. `rrn wallet sync` asks the station whether
+    /// the refused one still can be; a `--cert` spend has to be delivered again
+    /// first, with `rrn wallet submit` or by courier.
     Pay {
         /// The receiver's `rrn1…` address.
         receiver: String,
@@ -1887,6 +1892,10 @@ impl Wallet {
         voucher_out: Option<&Path>,
     ) -> Result<()> {
         self.require_signable()?;
+        // The voucher is written after the payment is queued, too late to fail.
+        if let (Some(_), Some(path)) = (cert, voucher_out) {
+            check_writable(path).context("cannot write the voucher, so nothing was signed")?;
+        }
         let keypair = self.unlock()?;
         let sender = Address::from_public_key(keypair.public_key());
         let receiver_addr: Address = receiver
@@ -2175,7 +2184,6 @@ impl Wallet {
         let record_hash = proposal.payload.id.to_bytes();
         let mut store = OutboxStore::new(&self.db);
         let rows = store.all_rows(&author)?;
-        self.set_meta(&accepted_key(&hex(&record_hash)), "1")?;
         if let Some(row) = rows.iter().find(|r| r.record_hash == record_hash) {
             if arrived(row) || !below_anchor(row, &rows) {
                 store.reopen(&author, &record_hash)?;
@@ -2327,19 +2335,19 @@ impl Wallet {
             })
             .collect();
         let pin = self.pin_address()?;
-        let verdict = rrn_ledger::offline_spend::verify_offline_spend(
-            &cert,
-            &proposal,
-            &history,
-            own,
-            pin.public_key(),
-            now,
-        );
-        let accepted = self.meta(&accepted_key(&hex(&id.to_bytes())))?.is_some();
-        if !voucher_passes(verdict, accepted) {
-            bail!(
-                "refused ({}): this voucher does not pass the receiver's offline check",
-                verdict.slug()
+        let expired = check_voucher(&cert, &proposal, &history, own, pin.public_key(), now)
+            .map_err(|verdict| {
+                anyhow!(
+                    "refused ({}): this voucher does not pass the receiver's offline check",
+                    verdict.slug()
+                )
+            })?;
+        if expired {
+            eprintln!(
+                "warning: this voucher's certificate expired {}. The station takes a payment for \
+                 a delivery grace after that, which this wallet cannot know, so it may refuse \
+                 this one. You are not paid until a station receipt says so.",
+                refused::utc(cert.payload.expires_at)
             );
         }
         Ok(proposal)
@@ -3141,6 +3149,19 @@ impl Wallet {
             }
         }
         self.note_carried_refused(&rows, &carried, &old_news, &signed.payload.outcomes)?;
+        let confirms: std::collections::HashMap<[u8; 32], String> = rows
+            .iter()
+            .filter_map(|r| Some((r.record_hash, confirmed_id(r)?)))
+            .collect();
+        // Payments this receipt shows as dead, whether or not it was read before.
+        let unpaid: BTreeSet<String> = signed
+            .payload
+            .outcomes
+            .iter()
+            .filter(|o| refused::delivery(&o.disposition) == Delivery::NotPaid)
+            .filter_map(|o| carried.get(&o.record_hash.to_bytes()))
+            .map(|p| hex(&p.id.to_bytes()))
+            .collect();
         let kind_of: std::collections::HashMap<[u8; 32], String> = rows
             .into_iter()
             .map(|r| (r.record_hash, r.record_kind))
@@ -3248,6 +3269,26 @@ impl Wallet {
                 Ok(matched) => {
                     if matched && pending_before.contains(&record_hash) {
                         applied += 1;
+                        let forked = matches!(
+                            outcome.disposition,
+                            Disposition::Refused {
+                                reason: RefusalReason::OutboxFork
+                            }
+                        );
+                        let confirmed = confirms.get(&record_hash).filter(|_| forked);
+                        if let Some(tx_id) = confirmed.filter(|id| !unpaid.contains(*id)) {
+                            eprintln!(
+                                "{}: the station did not take this confirmation (outbox-fork): \
+                                 another copy of your key signed at its position, and the station \
+                                 records that against you. Stop signing from more than one copy. \
+                                 Run `rrn wallet sync` and do what it says. Once this wallet can \
+                                 sign, run `rrn wallet confirm {tx_id}`. If the station does not \
+                                 have the payment, confirm with `--from` and the file you used. \
+                                 If that is refused again, ask the payer to deliver the payment \
+                                 first. If this wallet cannot sign, confirm from the other copy.",
+                                short_hex(&record_hash)
+                            );
+                        }
                     } else if matched
                         && abandoned_before.contains(&record_hash)
                         && matches!(ack, AckOutcome::Admitted | AckOutcome::Known)
@@ -3706,6 +3747,27 @@ impl Wallet {
 // Free helpers
 // ---------------------------------------------------------------------------
 
+/// Fails if a file cannot be written at `path`, leaving what is there as it was.
+/// A pipe or device is not opened: closing a pipe ends its reader.
+fn check_writable(path: &Path) -> Result<()> {
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+        return Ok(());
+    }
+    let existed = path.symlink_metadata().is_ok();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .and_then(|_| {
+            if existed {
+                Ok(())
+            } else {
+                std::fs::remove_file(path)
+            }
+        })
+        .with_context(|| format!("write {}", path.display()))
+}
+
 /// The current Unix time in seconds — read only at the CLI edge.
 fn now() -> i64 {
     SystemTime::now()
@@ -4020,11 +4082,6 @@ fn refused_since_key(record_hash: &[u8; 32]) -> String {
     format!("refused_since:{}", hex(record_hash))
 }
 
-/// Set for each spend this wallet has accepted from a voucher or bundle.
-fn accepted_key(tx_id: &str) -> String {
-    format!("accepted:{tx_id}")
-}
-
 /// The position a carried record was at when a receipt first refused it for
 /// good.
 fn refusal_read_key(record_hash: &[u8; 32], receipt: &Hash) -> String {
@@ -4049,14 +4106,29 @@ fn below_anchor(row: &OutboxRow, rows: &[OutboxRow]) -> bool {
         .any(|r| r.record_kind == ANCHOR_KIND && r.position > row.position)
 }
 
-/// Whether the receiver's check lets this voucher be confirmed. The station
-/// takes a payment for its delivery grace past the expiries, so one the wallet
-/// has `accepted` is confirmed again after them.
-fn voucher_passes(verdict: OfflineSpendVerdict, accepted: bool) -> bool {
+/// The receiver's check on a voucher (ADR-0042). `Ok(true)` means it passes
+/// but for its expiries: the station takes a payment for a delivery grace past
+/// them that no wallet holds.
+fn check_voucher(
+    cert: &SignedHeadroomCertificate,
+    proposal: &SignedProposal,
+    history: &[Option<SignedProposal>],
+    own: &Address,
+    station: &PublicKey,
+    now: i64,
+) -> std::result::Result<bool, OfflineSpendVerdict> {
+    use OfflineSpendVerdict::{CertExpired, ProposalExpired};
+    let check = |at| verify_offline_spend(cert, proposal, history, own, station, at);
+    let mut verdict = check(now);
+    let expired = matches!(verdict, ProposalExpired | CertExpired);
+    if expired {
+        // The history and cap checks come after the expiry ones, so run them
+        // as of the expiry.
+        verdict = check(cert.payload.expires_at);
+    }
     match verdict {
-        OfflineSpendVerdict::Ok { .. } => true,
-        OfflineSpendVerdict::ProposalExpired | OfflineSpendVerdict::CertExpired => accepted,
-        _ => false,
+        OfflineSpendVerdict::Ok { .. } => Ok(expired),
+        refused => Err(refused),
     }
 }
 
@@ -4562,15 +4634,19 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn a_voucher_accepted_before_passes_again_past_its_expiry() {
-        use OfflineSpendVerdict::*;
-        for late in [ProposalExpired, CertExpired] {
-            assert!(voucher_passes(late, true), "{late:?}");
-            assert!(!voucher_passes(late, false), "{late:?}");
-        }
-        assert!(!voucher_passes(WrongReceiver, true));
-        assert!(!voucher_passes(SpendLimitReached, true));
+    fn a_named_pipe_is_not_opened_to_check_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (done, checked) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || done.send(check_writable(&pipe).is_ok()));
+
+        let waited = std::time::Duration::from_secs(5);
+        assert_eq!(checked.recv_timeout(waited), Ok(true));
     }
 
     #[test]
