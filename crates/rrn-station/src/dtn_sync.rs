@@ -1089,6 +1089,111 @@ mod tests {
         );
     }
 
+    /// Takes frames at once and puts them on air one at a time, as a radio
+    /// behind its own queue does.
+    struct QueuedTransport {
+        air: LoopbackTransport,
+        queue: Mutex<std::collections::VecDeque<(Endpoint, Vec<u8>)>>,
+        chunks_taken: Mutex<usize>,
+    }
+
+    impl QueuedTransport {
+        fn put_one_on_air(&self) {
+            if let Some((to, frame)) = self.queue.lock().unwrap().pop_front() {
+                self.air.send(&to, frame).unwrap();
+            }
+        }
+    }
+
+    impl FrameTransport for QueuedTransport {
+        fn profile(&self) -> TransportProfile {
+            self.air.profile()
+        }
+        fn send(&self, to: &Endpoint, frame: Vec<u8>) -> Result<(), TransportError> {
+            if framing::frame_ids(&frame).is_some() {
+                *self.chunks_taken.lock().unwrap() += 1;
+            }
+            self.queue.lock().unwrap().push_back((to.clone(), frame));
+            Ok(())
+        }
+        fn poll_recv(&self) -> Result<Vec<(Endpoint, Vec<u8>)>, TransportError> {
+            self.air.poll_recv()
+        }
+    }
+
+    #[test]
+    fn chunks_still_queued_in_the_carrier_are_not_sent_again() {
+        let net = LoopbackNet::new(480);
+        let budget = AirtimeBudget {
+            sustained_bytes_per_sec: 1_000.0,
+            burst_bytes: 500,
+        };
+        let station = |name: &str| {
+            let carrier = QueuedTransport {
+                air: net.endpoint(name),
+                queue: Mutex::default(),
+                chunks_taken: Mutex::default(),
+            };
+            DtnSyncer::new(carrier, budget, SyncConfig::default(), 0)
+        };
+        let (mut a, mut b) = (station("a"), station("b"));
+        let payload = vec![7u8; 2_000];
+        assert!(a.send(
+            &Endpoint::new("b"),
+            PayloadKind::Bundle,
+            &payload,
+            Priority::Economic,
+            0
+        ));
+        let chunks = framing::chunk(&[&[0x01][..], &payload].concat(), 480)
+            .unwrap()
+            .len();
+
+        let mut got = None;
+        for now in 1..=120 {
+            a.tick(now).unwrap();
+            got = b.tick(now).unwrap().pop().or(got);
+            if now % 4 == 0 {
+                a.transport().put_one_on_air();
+                b.transport().put_one_on_air();
+            }
+        }
+
+        assert_eq!(got.map(|c| c.bytes), Some(payload));
+        assert_eq!(a.outbound_cached(), 0, "acked");
+        assert_eq!(*a.transport().chunks_taken.lock().unwrap(), chunks);
+    }
+
+    #[test]
+    fn a_payload_is_not_poked_until_its_last_chunk_has_been_quiet() {
+        let net = LoopbackNet::new(480);
+        let budget = AirtimeBudget {
+            sustained_bytes_per_sec: 20.0,
+            burst_bytes: 500,
+        };
+        let mut a = DtnSyncer::new(net.endpoint("a"), budget, SyncConfig::default(), 0);
+        let gone = net.endpoint("gone");
+        assert!(a.send(
+            &Endpoint::new("gone"),
+            PayloadKind::Bundle,
+            &[7u8; 2_000],
+            Priority::Economic,
+            0
+        ));
+
+        let mut arrived = Vec::new();
+        for now in 1..=300 {
+            a.tick(now).unwrap();
+            for (_, frame) in gone.poll_recv().unwrap() {
+                arrived.push((now, framing::frame_ids(&frame).unwrap().1));
+            }
+        }
+
+        let (poke, _) = arrived[5..][0];
+        let (last, _) = arrived[4];
+        assert!(poke - last >= 30, "{arrived:?}");
+    }
+
     #[test]
     fn control_frame_roundtrips() {
         let req = ControlFrame::RequestMissing {
