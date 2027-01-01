@@ -32,7 +32,7 @@
 //! returns it to the refused number (ADR-0041).
 //! There is no manual position/hash override — that is the self-fork footgun.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -2352,8 +2352,8 @@ impl Wallet {
     ) -> Result<(SignedProposal, bool)> {
         let raw = read_carried_file(path)?;
         let mut whole_bundle = Bundle::decode(&raw).is_ok();
-        // A code scanned twice is one payment.
-        let mut found: BTreeSet<Carried> = BTreeSet::new();
+        // One entry per signed payment, with its certificate if any code has it.
+        let mut found: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
         let mut reass = PaperReassembler::new();
         let text = String::from_utf8_lossy(&raw);
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -2378,7 +2378,10 @@ impl Wallet {
                 )),
                 _ => None,
             };
-            found.extend(carried);
+            if let Some(carried) = carried {
+                let cert = found.entry(carried.proposal).or_default();
+                *cert = cert.take().or(carried.cert);
+            }
         }
         if found.is_empty() && whole_bundle {
             bail!(
@@ -2399,17 +2402,17 @@ impl Wallet {
     /// against the pinned station and this wallet's address.
     fn open_carried(
         &self,
-        found: BTreeSet<Carried>,
+        found: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
         expected: Option<&TransactionId>,
         own: &Address,
         now: i64,
     ) -> Result<(SignedProposal, bool)> {
         let mut opened = Vec::new();
-        for carried in found {
-            let (signer, sig, body) = decode_envelope(&carried.proposal)
+        for (proposal, cert) in found {
+            let (signer, sig, body) = decode_envelope(&proposal)
                 .ok_or_else(|| anyhow!("the carried proposal is undecodable"))?;
             let id = TransactionId(Hash::of(&body));
-            opened.push((carried.cert, signer, sig, body, id));
+            opened.push((cert, signer, sig, body, id));
         }
         let pick = match expected {
             Some(want) => opened.into_iter().find(|o| o.4 == *want).ok_or_else(|| {
@@ -4031,7 +4034,6 @@ const UNBACKED_NOTE: &str =
 
 /// One payment found in a carried file: its proposal envelope and, from a
 /// voucher, the certificate envelope that backs it.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Carried {
     proposal: Vec<u8>,
     cert: Option<Vec<u8>>,

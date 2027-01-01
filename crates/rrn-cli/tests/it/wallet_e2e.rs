@@ -1952,6 +1952,28 @@ async fn a_note_and_a_voucher_are_written_only_for_their_own_kind() {
     o.h.shutdown().await;
 }
 
+/// A file may hold both a voucher and a note of one payment. The voucher is what
+/// backs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_voucher_wins_over_a_note_of_the_same_payment() {
+    let o = Offline::new().await;
+    let (tx_id, voucher, _) = o.pay("2.00").await;
+    let mut both = std::fs::read_to_string(&voucher).unwrap();
+    let body = SpendVoucher::decode(&voucher_bytes(&voucher)).unwrap();
+    for line in paper::encode_payment_note(&body.proposal).unwrap() {
+        both.push_str(&line);
+        both.push('\n');
+    }
+    let file = o.dir.path().join("both.txt");
+    std::fs::write(&file, both).unwrap();
+    let file = file.to_str().unwrap();
+
+    let confirmed = wjson(&o.receiver, &["confirm", &tx_id, "--from", file]).await;
+
+    assert_eq!(confirmed["carried_proposal"], true, "{confirmed}");
+    o.h.shutdown().await;
+}
+
 /// A note carries no certificate, so a certificate payment is not taken from one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_certificate_payment_is_not_confirmed_from_a_note() {
