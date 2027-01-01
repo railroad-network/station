@@ -292,10 +292,13 @@ pub enum WalletCmd {
     Status,
     /// Sign a payment: chained into the outbox, pending until submitted/carried.
     ///
-    /// While an earlier payment the station refused can still be admitted, a new
-    /// one to the same receiver is signed only without `--cert` and at the same
-    /// number, and no payment request from them is confirmed; `rrn wallet sync`
-    /// asks the station whether it still can.
+    /// While a payment the station refused can still be admitted, what you can
+    /// sign to that receiver depends on what was refused. After an ordinary
+    /// payment: only another without `--cert`, at the refused one's number, so
+    /// that at most one of the two is admitted. After a `--cert` spend:
+    /// nothing. After your confirmation of their payment request: only another
+    /// confirmation of that request. `rrn wallet sync` asks the station whether
+    /// the refused one still can be.
     Pay {
         /// The receiver's `rrn1…` address.
         receiver: String,
