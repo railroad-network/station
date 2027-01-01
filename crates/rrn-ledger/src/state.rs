@@ -742,9 +742,9 @@ impl LedgerSnapshot {
         // §5 arrival-order accounting) — nothing here ever subtracts, and the
         // cancellation branch below leaves `consumed_centi` untouched, so the
         // cancelled amount stops counting as a pending debit but stays
-        // consumed. Rationale: an offline receiver may already have been shown
-        // the spend history; replenishing would let presented history
-        // understate the member's true exposure. A cert-backed proposal is
+        // consumed. Rationale: an offline receiver may already hold the spend;
+        // replenishing would let the member commit past the cap across
+        // receivers. A cert-backed proposal is
         // only ever admitted by the engine against the signer's own
         // outstanding certificate, so in a well-formed single-writer log the
         // certificate is present, its member is the sender, and the amount is

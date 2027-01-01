@@ -112,11 +112,10 @@ namespace rrn_mobile_ffi {
     // the amount is a positive debit, that the proposal is not otherwise
     // inadmissible (window/memo/tier), that the proposal and certificate are
     // unexpired at `now` (the receiver's clock — testimony — with the station's
-    // clock-skew tolerance), that each
-    // presented-history entry verifies and references this certificate, and that
-    // the amount fits the allowance left (cap − Σ history). Returns a verdict;
+    // clock-skew tolerance), and that the amount is no more than the cap.
+    // Earlier spends against the certificate are not seen. Returns a verdict;
     // never throws.
-    OfflineSpendVerdict offline_spend_verify(bytes cert_envelope, bytes proposal_envelope, sequence<bytes> presented_history, string receiver_address, bytes station_pubkey, i64 now);
+    OfflineSpendVerdict offline_spend_verify(bytes cert_envelope, bytes proposal_envelope, string receiver_address, bytes station_pubkey, i64 now);
 
     // ---- Served records (the station's `signed_record` read) ---------------
     // Opens a record the station served by content id, before the phone signs
@@ -517,12 +516,12 @@ dictionary CertificateInfo {
 };
 
 // The receiver's verdict on an offline cert-backed spend (ADR-0021 §3). Exactly
-// one variant is returned. `Ok.remaining_centi` is the allowance left after this
-// spend (cap − presented history − amount); every other variant is a typed
-// refusal reason.
+// one variant is returned. `Ok.cap_centi` is the certificate's limit, not what is
+// left of it: the spender may have used it already. Every other variant is a
+// typed refusal reason.
 [Enum]
 interface OfflineSpendVerdict {
-    Ok(i64 amount_centi, i64 remaining_centi);
+    Ok(i64 amount_centi, i64 cap_centi);
     MalformedCertificate();
     BadCertificateSignature();
     MalformedProposal();
@@ -534,11 +533,9 @@ interface OfflineSpendVerdict {
     CertExpired();
     ProposalExpired();
     ProposalInadmissible();
-    Overspent(i64 available_centi, i64 attempted_centi);
-    MalformedHistory();
+    Overspent(i64 cap_centi, i64 attempted_centi);
     ProposalFutureDated();
     ProposalExpiresBeforeCertificate();
-    SpendLimitReached();
 };
 
 // ---------------------------------------------------------------------------

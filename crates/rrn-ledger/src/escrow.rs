@@ -445,8 +445,8 @@ pub struct CertificateState {
     pub status: CertificateStatus,
     /// Cumulative admitted cert-backed spend against it, in centicommons.
     /// Populated by replay from admitted cert-backed proposals and **monotone**:
-    /// a cancelled spend stays consumed (ADR-0021 §5), so the remaining allowance
-    /// an offline receiver is shown is a true floor. The reservation arithmetic in
+    /// a cancelled spend stays consumed (ADR-0021 §5), so the cap is never
+    /// spendable beyond its total. The reservation arithmetic in
     /// [`crate::credit`] subtracts it from the reserved cap.
     pub consumed_centi: i64,
 }

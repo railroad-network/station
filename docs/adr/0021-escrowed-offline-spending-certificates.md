@@ -198,3 +198,33 @@ A certificate counts toward the §1 issuance limit while it reserves headroom,
 returned or not.
 The receiver's offline check also refuses a spend dated past its clock plus
 skew and one that expires before its certificate (§3).
+
+## Clarification (2027-01-01) — a voucher carries one spend, not the earlier ones
+
+Point 3 had the receiver judge the remaining allowance against the spender's
+presented history, so a voucher carried the spender's earlier spends on the
+certificate. Each receiver read whom the spender had paid before, how much and
+with what note. Payments are private between members. The list also protected
+nobody: it was the spender's own word, and a spender could leave spends out.
+
+A voucher now carries the spend and the certificate only, and the receiver's
+check takes no history. It covers the certificate, the spender's signature, the
+receiver, the amount against the whole cap, and the dates. The receiver is told
+the cap, never a remainder, and that the spender may have used the certificate
+already. The admission rules do not change:
+
+- Each payment is checked alone against the cap. A receiver who accepts no more
+  than the cap from one certificate in all can lose no more than that to it. A
+  spender with a modified wallet can hand one receiver several vouchers that each
+  pass, and the check does not add them up.
+- A spend past the cap is refused and recorded (point 5).
+- A spend past the per-certificate count (ADR-0025, ADR-0040) is refused with
+  nothing recorded, and a receiver cannot see the count. The spender's own
+  wallet, from its own list, refuses to sign past the cap or the count.
+- `rrn wallet` still sets the nonce of a spend to the number of spends before it,
+  so a receiver can read how many there were, and nothing else about them.
+
+The voucher container is now version 2, without the `history` field. A version 1
+voucher is still read, and its history is ignored. The consequence above about
+presented history, and demanding the spender's outbox segment, no longer apply
+to vouchers.

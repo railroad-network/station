@@ -650,6 +650,24 @@ fn decode_proposal_envelope(bytes: &[u8]) -> Option<SignedProposal> {
     })
 }
 
+/// What a seller is told about a certificate payment that passes their offline
+/// check. The check sees this payment only, so no remainder is stated.
+pub(crate) fn certificate_limit_note(cap_centi: i64) -> [String; 2] {
+    let cap = rrn_station::history::fmt_commons(cap_centi);
+    [
+        format!(
+            "The certificate's limit is {cap}. The payer may have spent from it already, so the \
+             station can still refuse this payment."
+        ),
+        format!(
+            "Accept no more than {cap} from this certificate in all, and you can lose no more \
+             than that to it. Going over the limit is recorded against the payer. Payments past \
+             the {}th on one certificate are refused, and nothing is recorded.",
+            rrn_ledger::escrow::MAX_CERT_BACKED_SPENDS
+        ),
+    ]
+}
+
 fn inspect_spend_voucher(bytes: &[u8], pins: &ShowPins, now: i64) -> Inspection {
     let v = match SpendVoucher::decode(bytes) {
         Ok(v) => v,
@@ -719,12 +737,11 @@ fn inspect_spend_voucher(bytes: &[u8], pins: &ShowPins, now: i64) -> Inspection 
         }
         None => lines.push("  certificate: undecodable".to_string()),
     }
-    lines.push(format!("  history: {} prior entr(y/ies)", v.history.len()));
 
     // The receiver's full verdict — the same check a phone runs — needs both
     // the station that must have signed the certificate and the receiver the
     // spend must name.
-    let mut remaining = None;
+    let mut cap = None;
     let verdict: Option<&'static str> = match (&pins.station, &pins.receiver) {
         (Some(station), Some(receiver)) => Some(match (&cert, &proposal) {
             (None, _) => "malformed-certificate",
@@ -736,29 +753,20 @@ fn inspect_spend_voucher(bytes: &[u8], pins: &ShowPins, now: i64) -> Inspection 
                 }
             }
             (Some(c), Some(p)) => {
-                let history: Vec<_> = v
-                    .history
-                    .iter()
-                    .map(|h| decode_proposal_envelope(h))
-                    .collect();
-                let verdict =
-                    verify_offline_spend(c, p, &history, receiver, station.public_key(), now);
-                if let OfflineSpendVerdict::Ok {
-                    remaining_centi, ..
-                } = verdict
-                {
-                    remaining = Some(remaining_centi);
+                let verdict = verify_offline_spend(c, p, receiver, station.public_key(), now);
+                if let OfflineSpendVerdict::Ok { cap_centi, .. } = verdict {
+                    cap = Some(cap_centi);
                 }
                 verdict.slug()
             }
         }),
         _ => None,
     };
-    match (verdict, remaining) {
-        (Some(slug), Some(rem)) => lines.push(format!(
-            "  verdict: {slug} — {} would remain on the certificate",
-            rrn_station::history::fmt_commons(rem)
-        )),
+    match (verdict, cap) {
+        (Some(slug), Some(cap)) => {
+            lines.push(format!("  verdict: {slug}"));
+            lines.extend(certificate_limit_note(cap).map(|line| format!("  {line}")));
+        }
         (Some(slug), None) => lines.push(format!("  verdict: {slug} — DO NOT ACCEPT")),
         (None, _) => lines.push(
             "  verdict: not checked — pass --station rrn1… and --receiver rrn1… (your own \
@@ -772,15 +780,14 @@ fn inspect_spend_voucher(bytes: &[u8], pins: &ShowPins, now: i64) -> Inspection 
         "proposal_verified": proposal_ok,
         "certificate_verified": cert_ok,
         "sender_binds_certificate": sender_binds,
-        "history_len": v.history.len(),
         "signer": cert_signer.as_ref().map(|(a, _)| a.to_string()),
         "signature_valid": cert_signer.as_ref().map(|(_, ok)| *ok),
         "signer_checked": pins.station.is_some(),
         "verdict": verdict,
         "verified": verdict == Some("ok"),
     });
-    if let Some(rem) = remaining {
-        json["remaining_centi"] = json!(rem);
+    if let Some(cap) = cap {
+        json["cap_centi"] = json!(cap);
     }
     Inspection {
         json,

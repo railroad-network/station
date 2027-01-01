@@ -252,3 +252,14 @@ occur.
 [ADR-0042](0042-a-receiver-delivers-the-certificate-backed-spend-it-confirms.md) closes the residual "the payer can withhold the spend" for a receiver
 whose wallet confirms from the voucher or bundle: it delivers the payer's signed
 proposal itself.
+
+## Clarification (2027-01-01) — the receiver holds no history
+
+Under Consequences, the receiver's `Ok` excludes every station refusal
+computable from the history the receiver holds, including the per-certificate
+spend limit. A voucher no longer carries a history
+([ADR-0021](0021-escrowed-offline-spending-certificates.md), Clarification of the
+same date), so the receiver's check has no `SpendLimitReached` verdict and sees
+no earlier spend. `Ok` excludes only what the spend and its certificate show. The
+station still refuses a spend past the limit with `CertBackedSpendLimit` and no
+record, and `rrn wallet` still refuses to sign one.

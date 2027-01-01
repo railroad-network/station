@@ -1162,7 +1162,7 @@ photographs one can read it:
 
 - A **bundle** or a **voucher** shows who paid whom, how much, and the note. A
   bundle also shows every other record in it, such as a vote or a dispute. A
-  voucher also shows the payer's earlier payments on that certificate (§6.1).
+  voucher holds one payment and its certificate (§6.1).
 - A **receipt** names no member and shows no amount. It lists a hash for each
   record, whether the station admitted it, and why it refused one. Someone who
   knows whose sheet it is can learn from a `debt-floor` refusal that the member
@@ -1309,27 +1309,28 @@ rrn paper cert --cert-id <hex> --out cards/   # print it as a wallet card (Part 
 ```
 
 What a receiver checks offline, before handing over goods: the certificate is
-station-signed, it belongs to the payer, the payment fits the remaining cap, and
-it has not expired (the `rrnspend:` voucher the payer's wallet writes with
+station-signed, it belongs to the payer, the payment fits the certificate's
+limit, and it has not expired (the `rrnspend:` voucher the payer's wallet writes with
 `--voucher-out` carries what is needed). Check it with `rrn paper show --in
 voucher.txt --station <the station's rrn1…> --receiver <your rrn1…>`, or confirm
 straight from it with `rrn wallet confirm --from voucher.txt`; without both
 addresses `paper show` only checks that the signatures are self-consistent and
-says `verified: false`. The
-receiver also sees the payer's earlier spends against that certificate — but
-only the ones the payer *presents*. A
-payer can hide earlier spends; the cap still bounds what the community can lose
-per certificate, and the double-spend is refused and recorded as **provable
-equivocation** when the records reach the station: the member's standing drops
-to nothing, they can issue no new certificates, and a jury case opens
-(ADR-0025). Tell members this plainly. It is the one fraud the system cannot
-prevent offline, only price.
+says `verified: false`.
 
-**Tell members: a voucher shows their other payments.** `rrn wallet pay --cert
-… --voucher-out` puts every earlier payment made on that certificate into the
-voucher, each one whole. Whoever receives, finds or photographs it reads whom
-else the payer paid from that certificate, how much, and every note. Write each
-note as one that the next person you pay will read.
+The voucher holds this payment only, so a receiver does not see what the payer
+paid anyone else, or what is left of the certificate. **Tell members: the payer
+may have spent from the certificate already, and never accept more than its limit
+from one certificate in all.** A seller who keeps to that can lose no more than
+the limit to it. A payment that goes over the limit is refused and
+recorded as **provable equivocation** when it reaches the station: the member's
+standing drops to nothing, they can issue no new certificates, and a jury case
+opens (ADR-0025). The station also refuses every payment past the 15th on one
+certificate, and records nothing for that. A payer's own `rrn wallet` refuses to
+sign either. Neither can be prevented offline: going over the limit has a price,
+and going past the 15th payment does not.
+
+**Tell members: a voucher is not encrypted.** Whoever receives, finds or
+photographs it reads its one payment: who paid whom, how much, and the note.
 
 **Tell members: handing over a voucher is paying.** A receiver who confirms from
 it with `rrn wallet` delivers the payment and the confirmation together, whether

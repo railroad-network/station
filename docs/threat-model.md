@@ -1296,8 +1296,8 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   *bounded* offline overspend — burning standing to double-commit one
   certificate's cap — is not preventable without connectivity; it is
   provable equivocation and a reputation event (see "Provable equivocation"
-  below), and the cap bounds the exposure. The receiver's offline verification is only as good as the spend
-  history a spender presents (ADR-0021 Consequences); the cap still bounds the
+  below), and the cap bounds the exposure. The receiver's offline verification
+  does not see the spender's earlier spends (ADR-0021); the cap still bounds the
   damage.
 - *Threat: the floor-bypass carve-out admitting an unbacked debit.* A
   cert-backed spend is admitted **without a fresh debt-floor check** — the single
@@ -1411,20 +1411,19 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   *Residual:* a receiver who uses the phone app, or a wallet from before
   ADR-0042, carries nothing, and is paid only when the payer delivers.
 - *Threat: replenishment understating exposure.* If a cancelled cert-backed spend
-  gave its allowance back, a spender could show an offline receiver a spend history
-  that understates how much of the cap is truly committed elsewhere.
+  gave its allowance back, a spender could commit more than the cap across
+  receivers who each saw a valid spend.
 - *Mitigation:* consumption is **monotone** — a cancelled or rejected cert-backed
   spend stops counting as a pending debit but its amount stays `consumed` (derive
-  only ever adds; the cancellation path never subtracts). So the remaining
-  allowance a receiver is shown is a true floor on what is left, and the cap is
-  never re-spendable beyond its total once. The committed position still drops on
+  only ever adds; the cancellation path never subtracts). So the cap is never
+  spendable beyond its total. The committed position still drops on
   the cancel (the pending debit is gone), so headroom is not double-charged; the
   sum of the pending cert-backed debit and the certificate's remaining reservation
   is invariant across admission and settlement (the proptest guards against
   double-counting).
-- *Residual risk (hidden history):* the offline receiver's check remains only as
-  good as the spend history the holder presents; a holder can conceal earlier
-  cert-backed spends from a new receiver, up to the cap. The cap bounds the damage
+- *Residual risk (hidden history):* the offline receiver's check sees one spend
+  and its certificate; a holder may have used the certificate already, up to the
+  cap, and the receiver cannot tell. The cap bounds the damage
   per certificate, the overspend refusal + the equivocation evidence convict the
   equivocator, and the mobile FFI (`offline_spend_verify`) gives receivers a
   verification API. Replay tolerates a hostile log
@@ -1962,7 +1961,7 @@ malicious oversized single-QR string.
   `count` is capped at `MAX_CHUNKS` (64) and `encode_chunks` refuses a payload
   needing more (`TooManyChunks`); a single-QR `rrncert:`/`rrnspend:` body over
   `SINGLE_QR_MAX_BYTES` (740) is refused (`Oversized`) as one that could never fit
-  a QR; `SpendVoucher::decode` bounds `history` (64 entries) and rides on dCBOR's
+  a QR; `SpendVoucher::decode` reads two byte strings and rides on dCBOR's
   non-canonical rejection. Per-payload reassembly memory is bounded by
   `count × CHUNK_PAYLOAD_BYTES` ≤ ~46 KiB. Out-of-alphabet input (`+`, `=`, `/`)
   is rejected (`BadAlphabet`), never mis-decoded. A maximally nested payload
@@ -1980,11 +1979,12 @@ malicious oversized single-QR string.
 *Residual / out of scope:* QR image rendering, PDF layout, and camera scanning
 (the paper CLI; mobile repo for phones); sealed/private paper forms.
 
-*Residual (disclosure):* a `rrnspend:` voucher is not encrypted. It
-carries the certificate, the spend, and the payer's earlier spends against that
-certificate, each a whole signed proposal. The receiver therefore reads whom else
-the payer paid from it, how much, and every memo, and so does anyone who finds or
-photographs the sheet. `rrn wallet` includes all of them.
+*Residual (disclosure):* a `rrnspend:` voucher is not encrypted. It carries one
+spend and its certificate, so whoever receives, finds or photographs it reads
+that payment's payer, receiver, amount and memo. It never carries the payer's
+other spends against the certificate, which would show its receiver whom else
+the payer paid (ADR-0021). The spend's nonce, as `rrn wallet` sets it, still
+shows how many spends came before it.
 
 #### CLI member wallet (`rrn wallet`, ADR-0028)
 
@@ -3940,23 +3940,20 @@ carried through the DTN/cert signers.
   engine's skew** (`ProposalFutureDated`: the station admits later, by a clock that
   can only be further ahead, so this is exact) **and an `expires_at` no earlier
   than the certificate's** (`ProposalExpiresBeforeCertificate`, the ADR-0021 §4
-  wallet rule), proposal and certificate validity at `now`, and —
-  over the presented history — the cap, mirroring the station's `submit_proposal` /
-  `check_cert_backed` receiver-facing rules, including the per-certificate spend
-  count (`SpendLimitReached` once the presented history holds
-  `MAX_CERT_BACKED_SPENDS` spends). A receiver's `Ok` therefore excludes every
-  station refusal computable from the history the receiver holds; hidden
-  history, including spends hidden to fill the count, stays the residual
+  wallet rule), proposal and certificate validity at `now`, and the amount
+  against the cap, mirroring the station's `submit_proposal` /
+  `check_cert_backed` receiver-facing rules. A receiver's `Ok` therefore excludes
+  every station refusal computable from the spend and its certificate; earlier
+  spends, including the per-certificate count, stay the residual
   (below); since ADR-0040 the spender's own levers (a return, a burned nonce, a
   short expiry) no longer void a spend the receiver accepted. The verdict is a typed enum,
   not a bool, so a UI states *why*. Locked by `cross_platform_dtn_certs.json`,
   which drives this function over recorded bytes to recorded verdicts. *Residual
   risk:* the fixtures cover the enumerated scenarios, not the whole input space;
-  the in-crate matrix tests (good / at-cap boundary / duplicated-history dedup /
-  overspend / hidden-history / cert-expired / proposal-expired / future-dated /
-  expires-before-certificate / spend-limit / non-debit /
+  the in-crate matrix tests (good / at and past the cap / cert-expired /
+  proposal-expired / future-dated / expires-before-certificate / non-debit /
   wrong-receiver / bad-proposal-signature / forged station sig / member-mismatch /
-  malformed cert or proposal / tampered-history / not-referenced) widen it.
+  malformed cert or proposal / not-referenced) widen it.
 - **The clock is testimony, and the receiver's is the best available (ADR-0022).**
   *Threat:* offline, there is no admission clock; a wrong device clock makes the
   receiver accept a just-expired certificate or decline a still-valid one.
@@ -3967,15 +3964,17 @@ carried through the DTN/cert signers.
   admitted, and the cap bounds the exposure either way.
   *Residual risk:* a receiver whose clock is badly wrong; inherent to offline
   verification, stated plainly.
-- **Hidden history is bounded, not prevented (ADR-0021 §3, §6).** *Threat:* a
-  spender withholds earlier cert spends from a new receiver, so `offline_spend_verify`
-  returns `Ok` for a spend that the station will ultimately refuse as an overspend.
-  *Mitigation:* this is accepted by design — the cap bounds the community's loss and
-  the overspend is provable equivocation the station refuses and records; the FFI's `Ok` is explicitly documented as "verifies against
-  *presented* history", not "will be admitted". A receiver who needs more can demand
-  the spender's outbox-chain segment since issuance, where a suppressed entry shows
-  as a gap. *Residual risk:* the once-per-member deliberate burn ADR-0021 §6 prices
-  out; unchanged here.
+- **Earlier spends are bounded, not seen (ADR-0021 §3, §6).** *Threat:* a
+  spender has used the certificate already, and `offline_spend_verify` returns
+  `Ok` for a spend that the station will refuse. *Mitigation:* this is accepted by
+  design — a receiver who accepts no more than the cap from one certificate in
+  all can lose no more than that to it (the check judges each spend alone and does
+  not add up what this receiver already holds), and an overspend is provable
+  equivocation the station refuses and records; the FFI's `Ok` carries the cap,
+  never a remainder, and is documented as no promise of admission. *Residual
+  risk:* the once-per-member deliberate burn ADR-0021 §6 prices out. A spend past
+  the per-certificate count is refused with nothing recorded, so a modified wallet
+  can repeat that against new receivers.
 - **Receipts and certificates are only trusted from the paired station.** *Threat:*
   an attacker forges a delivery receipt ("your spend was admitted") or a certificate
   and feeds it to the app. *Mitigation:* `receipt_parse` and `certificate_parse`
@@ -4757,7 +4756,7 @@ payload.
 function the FFI's `offline_spend_verify` calls, and `show` runs it only with
 both `--station` and `--receiver`; without them it prints the structural and
 signature lines, `"verdict": null` and `verified: false`. Like the phone's
-check, it sees only the history the payer presents (ADR-0021 §3).
+check, it sees this spend only, not the payer's earlier ones (ADR-0021 §3).
 
 ### Reticulum transport sidecar (station, ADR-0013 / ADR-0026)
 
@@ -5810,10 +5809,9 @@ entry citing its ADR or the section that owns it.
 
 ### Resilience surface (standing, opened by Phase 2)
 
-- **Hidden certificate history.** An offline receiver's verdict is only as good
-  as the spend history the spender presents; the cap bounds the loss and the
-  overspend is later provable (ADR-0021 Consequences; `rrn-mobile-ffi`
-  `offline_spend_verify`).
+- **Unseen certificate spends.** An offline receiver's verdict does not see the
+  spender's earlier spends; the cap bounds the loss and an overspend is later
+  provable (ADR-0021 Consequences; `rrn-mobile-ffi` `offline_spend_verify`).
 - **The station is the liveness single point of failure** (ADR-0020
   Consequences). Nothing settles, no window runs, and no tally closes while it
   is unreachable; members' outboxes preserve everything signed, and recovery is
@@ -5825,8 +5823,6 @@ entry citing its ADR or the section that owns it.
   members cannot otherwise read of each other outside a dispute or a case
   (`rrn-protocol` Information disclosure; `docs/spec/sms-carrier.md` §6).
   Sealing is backlog.
-- **A spend voucher shows the payer's earlier spends** against the same
-  certificate, to whomever else they paid, with memos.
 - **Radio exposes traffic timing and the transmitter's location**, jamming is
   unmitigable at the transport layer, and spectrum compliance is the operator's
   per geography, with no transmit limit unless they set one
