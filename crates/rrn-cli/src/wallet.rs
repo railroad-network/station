@@ -319,7 +319,9 @@ pub enum WalletCmd {
         carrier: Carrier,
         /// Also write `rrnspend:` voucher lines for offline verification. Handing
         /// the voucher over is paying: the receiver can deliver the payment, and
-        /// your time to dispute it starts then, even while you are offline.
+        /// your time to dispute it starts then, even while you are offline. The
+        /// voucher is not encrypted: whoever reads it sees this payment, with its
+        /// amount and note.
         #[arg(long)]
         voucher_out: Option<PathBuf>,
     },

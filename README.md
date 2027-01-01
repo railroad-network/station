@@ -148,6 +148,11 @@ here:
 - **A replica holds the writer's records; it is not a second balance oracle, nor
   an exact copy.** Station-signed records are pinned to the writer's key on replay, so a
   replica's derived balances read zero. The pilot runs a single writer.
+- **Nothing carried is encrypted by the station.** A bundle or a voucher, on
+  paper, in a file or in a text message, shows who paid whom, how much and the
+  note to whoever holds it, although members cannot otherwise read each other's payments
+  unless one is disputed or is evidence in a case. Over Reticulum only its own
+  link encryption covers them.
 - **No per-member rate limiting** on any surface. Accepted at pilot scale
   behind the pairing gate.
 - **Android only, sideloaded. No iOS. No release binaries or crates.io
@@ -293,7 +298,7 @@ open-source posture, all audit reports are public.
 | `docs/design/` | The design overview, updated in place with dated notes. |
 | `docs/spec/` | Wire formats: QR payloads, DTN bundles, SMS carrier, the ceremony fingerprint, the pairing handshake. |
 | `docs/threat-model.md` | The living STRIDE threat model. |
-| `docs/security/` | The August 2026 audit and the Phase 2 red-team checklist. |
+| `docs/security/` | The August and October 2026 audits and the Phase 2 red-team checklist. |
 | `tests/`, `fuzz/` | Cross-crate integration tests and the nightly cargo-fuzz workspace. |
 
 Layered dependencies: `rrn-crypto` → `rrn-storage` → `rrn-identity` →

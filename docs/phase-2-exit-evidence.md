@@ -202,6 +202,9 @@ should weigh before calling the phase done:
 2. **Cleartext carriage.** Bundles, receipts, and sheets are readable by whoever
    carries them; SMS exposes metadata to the phone network; radio exposes
    location. Content is community-public; the residual is metadata.
+   *(2027-01-01: members' balances and payments are now private between members,
+   so what a carrier can read is a residual too: threat model, "Reading another
+   member's money".)*
 3. **Unseen certificate spends** — an offline receiver sees one spend and its
    certificate, not the payer's earlier ones; the cap bounds the loss (ADR-0021).
 4. **The station is the liveness single point of failure** (ADR-0020);

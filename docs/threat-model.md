@@ -148,8 +148,9 @@ Deferred to Phase 3 (multi-community federation) and beyond:
 ## Phase 2 summary — the resilience surface
 
 Phase 2 made one community keep working with no internet: members sign records
-on their phones and those records travel to the station later, over whatever
-carrier still works. Everything below is the consequence of three locked
+on their own devices (today the `rrn wallet` command line; the phone app signs
+only while it is connected) and those records travel to the station later, over
+whatever carrier still works. Everything below is the consequence of three locked
 decisions, and an auditor who holds them in mind can predict most of this
 section: **one log, one writer** (ADR-0020 — the station remains the sole
 admission point; resilience is delayed *submission*, never a second ledger);
@@ -189,12 +190,15 @@ new surface, STRIDE by STRIDE:
   state that leaves the already-applied penalty standing, never to a verdict no
   juror signed.
 - **Information disclosure.** This is where Phase 2 traded most. Bundles,
-  receipts, and sheets are **cleartext to whoever carries them**; SMS is
-  cleartext to the carrier and exposes which numbers talk to the station; radio
-  exposes traffic timing and the transmitter's location. The content is already
-  community-public, so the residual is *metadata* — who transacted with whom,
-  when, where — and it is accepted, with the degradation ladder itself as the
-  mitigation (a community under surveillance uses paper). In the other
+  receipts, vouchers, and sheets are **not encrypted**. Their records are signed.
+  Whoever holds a bundle or a voucher reads who paid whom, how much, and the
+  note, although members' payments are otherwise private from each other. A receipt carries
+  record hashes and outcomes, with no names or amounts. SMS is cleartext to the
+  phone network and exposes which numbers talk to the station. Reticulum
+  encrypts between two stations' adapters, so radio exposes traffic timing and
+  the transmitter's location to a listener. The residual is accepted, with
+  sealed envelopes, a chosen courier, and the degradation ladder as the
+  mitigations (a community under surveillance uses paper). In the other
   direction Phase 2 closed the oldest disclosure residual: the optional
   **encrypted at-rest profile** makes a powered-off station a member-keyed brick
   with no wrapped key and no holder list on the device. A running station is
@@ -733,11 +737,12 @@ or leaks the key).
   the holder themselves malicious) can decrypt their own shard — that is inherent
   to entrusting them a shard, and is bounded by the `K`-of-`N` threshold (an
   attacker needs `K` compromised/colluding holders). Choosing trustworthy holders
-  and a sound `K` is the user's responsibility; refresh/revocation
-  (`flow::refresh`) lets a user re-split to a new holder set if a relationship
-  sours. Reuse of the long-term Ed25519 identity key for ECDH is an accepted
-  simplification (holders are identified by one key); the ephemeral-static
-  construction still gives per-shard key separation.
+  and a sound `K` is the user's responsibility. `flow::refresh` re-splits the
+  same key to a new holder set and **revokes nothing**: old and new shards cannot
+  be mixed, but `K` old shards still rebuild the key. Reuse of the long-term
+  Ed25519 identity key for ECDH is an accepted simplification (holders are
+  identified by one key); the ephemeral-static construction still gives per-shard
+  key separation.
 
 #### Side channels — GF(256) table-lookup cache timing
 
@@ -1637,7 +1642,13 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
   jury and each juror's live ballot (`equivocation_cases`, `equivocation_case`),
   so a juror who has not voted sees how the others voted. This is the audience
   of the `disputes`/`dispute` reads. Both are the open part of RRN-A-040 (the
-  2026-10 internal review), with no date.
+  2026-10 internal review), with no date. The evidence is open to the same
+  audience: `signed_record` serves an `rrn.credit.equivocation` record in full.
+  For a certificate it embeds the conflicting spends with their memos. For an
+  outbox fork it embeds both conflicting entries with the records they carry, of
+  any kind: a vote or a dispute as much as a payment, including a payment proposal
+  that another member signed and the accused was carrying. An honest restored or
+  copied wallet can cause a fork.
 - *Known limitation:* the per-`(member, certificate)` / per-`(member, fork
   position)` dedup is first-wins, so after a case is **overturned** a *later*
   genuine overspend on the same certificate is refused by the engine (no ledger
@@ -1777,17 +1788,23 @@ ingest path against oversized carriage.
 
 #### Information disclosure
 
-- *Threat:* bundles carried by outside couriers expose the community's
-  transaction graph (who paid whom, memos) in cleartext.
-- *Mitigation:* the carried records were already log-public *within the
-  community*, so a bundle leaks nothing new to a community member. Bundles
-  **and delivery receipts** are cleartext on every carrier (paper, SMS, radio,
-  a courier's phone); sealing them to the station/author key (ADR-0008 sealed
-  envelopes) is a recorded future upgrade (`dtn-bundles.md` §6) that no Phase 2
-  ticket took up.
-- *Residual risk (accepted for Phase 2):* an outside courier holding a bundle
-  or receipt sees who transacted with whom, memos, and each record's fate. The
-  SMS carrier additionally exposes this to the phone network (see [SMS as a DTN
+- *Threat:* a courier, or anyone who finds or photographs what one carries,
+  reads the records in a bundle: who paid whom, how much, and the memo, plus any
+  vote or dispute in it. Over the member channel a payment is private to its two
+  parties unless it is disputed or is evidence in a case (see **Reading another
+  member's money**).
+- *Mitigation:* none in the format. Bundles and delivery receipts are not
+  encrypted on paper, SMS, or a courier's drive. Sealing them to the
+  station or author key (ADR-0008 sealed envelopes) is a recorded future upgrade
+  (`dtn-bundles.md` §6), not built. The runbook advises a sealed envelope and a
+  courier the member is content to show the sheet to. Over Reticulum the link
+  between the two stations' adapters is encrypted (see [DTN transport over a
+  constrained carrier](#dtn-transport-over-a-constrained-carrier-station-adr-00130026)).
+- *Residual risk (accepted for Phase 2):* the holder of a bundle reads its
+  records. The holder of a receipt reads record hashes, outcomes, and refusal
+  reasons, with no names or amounts; `debt-floor` says a member was at their
+  credit limit to whoever knows whose receipt it is. The SMS carrier exposes all
+  of this to the phone network (see [SMS as a DTN
   carrier](#sms-as-a-dtn-carrier-station)).
 
 #### Denial of service
@@ -1900,8 +1917,8 @@ reorder, and duplication.
   test carriers (a seeded inline PRNG), not a network surface.
 
 **Residual / out of scope:** transport-level authentication and encryption of the
-carrier itself (the sealed-envelope boundary above it is the security guarantee;
-the Reticulum sidecar is analyzed below), the federation surface (Phase 3), and
+carrier itself (the per-record signatures above it are the integrity guarantee,
+and nothing above it encrypts; the Reticulum sidecar is analyzed below), the federation surface (Phase 3), and
 per-member ingest rate-limiting (a known limitation). The retransmit loop
 (`DtnSyncer`'s `RRNC` request-missing/ack over `missing()`) and the airtime
 budget (`rrn_protocol::airtime`, consuming `sustained_bytes_per_sec`) are built
@@ -1960,12 +1977,14 @@ malicious oversized single-QR string.
   and bare-address forms) and reports anything else as `Unknown`, never guessing.
 
 *Residual / out of scope:* QR image rendering, PDF layout, and camera scanning
-(the paper CLI; mobile repo for phones); sealed/private paper forms (a `rrnspend:`
-voucher is readable by whoever holds it — a photographed sheet shows one
-payment's payer, receiver, amount and note). A voucher holds that one payment and
-its certificate, never the payer's other spends, which would show its receiver
-whom the payer paid before (ADR-0021). The spend's nonce, as `rrn wallet` sets
-it, still shows how many spends came before it.
+(the paper CLI; mobile repo for phones); sealed/private paper forms.
+
+*Residual (disclosure):* a `rrnspend:` voucher is not encrypted. It carries one
+spend and its certificate, so whoever receives, finds or photographs it reads
+that payment's payer, receiver, amount and memo. It never carries the payer's
+other spends against the certificate, which would show its receiver whom else
+the payer paid (ADR-0021). The spend's nonce, as `rrn wallet` sets it, still
+shows how many spends came before it.
 
 #### CLI member wallet (`rrn wallet`, ADR-0028)
 
@@ -2136,8 +2155,8 @@ cursors); the wallet's trust anchor (the pinned station address).
   `recover_keeps_the_old_home_when_the_passphrase_is_refused`). The secret is
   zeroized on drop (`WalletContents`). *Residual:* no `mlock` — the decrypted key can reach swap or
   a core dump; full-disk encryption is the member's responsibility, as stated in
-  the operator runbook. QR sheets and DTN bundles carry the same
-  community-public metadata a bundle does (§Information-disclosure).
+  the operator runbook. QR sheets and DTN bundles are not
+  encrypted (§Information-disclosure).
 - *Elevation / wrong home.* A pre-unlock guard refuses a home that looks like a
   station data directory (`station.db`/`config.toml`/`wallet.rrnwallet`/
   `station.sock`) or whose `wallet_meta.role ≠ member`, before any passphrase is
@@ -4363,7 +4382,7 @@ pipeline enforces.
   | `reputation_band`, listing cards, search | the band, and the score rounded down to a half point ([Reading a score](#reading-a-score-over-the-mobile-channel)) |
   | listings | the provider's address, the offer and its asking price, its requirements, the vouches the provider has received; for goods with a stock count, the units left, so a fall shows a sale and, at the asking price, about what it paid; for a sold-out listing, when the last sale settled |
   | `disputes`, `dispute`, and `signed_record` while disputed | **open**: both parties, the amount and note, the reason and responses, the jurors and each juror's verdict |
-  | `equivocation_cases`, `equivocation_case`, `signed_record` of the case | **open**: the member accused, their conflicting payments with amounts and notes, the jurors and each ballot |
+  | `equivocation_cases`, `equivocation_case`, `signed_record` of the case | **open**: the member accused, the jurors, each ballot, and the evidence in full: conflicting payments with amounts and notes, or, for an outbox fork, whatever two records the entries carry |
   | proposals, tallies, the charter, `whoami` | no money; `whoami` counts the established members |
 
   The two rows marked open are not scoped, and no date is set for it. The
@@ -4605,14 +4624,14 @@ receipt discloses.
   an entry that passed `outbox::validate` (author == outer signer; a
   bad-signature entry gets a refusal and *no* row), so a courier can never seed a
   spoofed receipt into a victim's queue, and every disclosed outcome is a fact
-  about a record its author genuinely signed. For admitted/known records the
-  outcome is also derivable from the log every member replicates; a receipt is a
-  station signature over facts, not a secret. The courier is a dumb carrier by
+  about a record its author genuinely signed. The courier is a dumb carrier by
   design (ADR-0008/0013) — it moves bytes it cannot forge or alter (the station
   signature covers the receipt; ADR-0002). *Residual:* receipts are **not
-  sealed** to the author, so a courier learns who transacted with whom at the
-  hash level; sealed/encrypted receipts are tracked as backlog (no Phase 2
-  ticket took them up). At 20-member pilot scale this is the accepted posture.
+  sealed** to the author, so a courier learns the record hashes, their outcomes,
+  and the refusal reasons. A receipt names no member and shows no amount, but a
+  courier who knows whose it is learns, for example, that a `debt-floor` refusal
+  put that member at their credit limit. Sealed receipts are backlog. At
+  20-member pilot scale this is the accepted posture.
 - *Repudiation — a malicious courier drops a receipt it carried.* A courier that
   fetches a receipt and never delivers it, or discards it, cannot suppress it:
   the delivery row stays **unconfirmed** (only the author's own authenticated
@@ -4719,12 +4738,12 @@ core against malformed scanned input; the invariant that the CLI remains a
   helpers, `paper` imports nothing from the wallet (a build-time test,
   `paper_module_stays_keyless`, pins this). Offline *signing* on a phone stays in
   `rrn-mobile-ffi` (ADR-0006).
-- *Disclosure — a lost sheet.* Sheets are **public information**: a bundle, a
-  receipt, or a headroom certificate carries no secret (the same posture as the
-  DTN receipt disclosure note above — a certificate reserves the member's *own*
-  headroom and is station-signed public data). A credential card is the member's
-  bare address, already public. Loss discloses who transacted at the hash level,
-  the same residual as courier-carried receipts.
+- *Disclosure — a lost or photographed sheet.* A sheet is not
+  encrypted. A bundle or a spend voucher shows who paid whom, how much, and the
+  memo; a receipt shows record hashes, outcomes, and refusal reasons; a
+  certificate card shows the member's address and cap; a credential card shows
+  an address, and a name if one was given. A lost sheet costs no funds. The runbook advises a sealed envelope
+  and a courier the member is content to show it to.
 
 **Rendering surface.** The PNG (stored/uncompressed DEFLATE) and PDF writers are
 hand-rolled over the raw QR module matrix, so **no imaging or compression
@@ -4750,9 +4769,9 @@ appliance-style managed child — version-pinned, output captured to `tracing`,
 restarted with backoff, killed cleanly (SIGTERM→SIGKILL) on shutdown — and mirrors
 its posture into the `status` connectivity block. The foundational
 property, restated so nothing downstream forgets it: **Reticulum is a dumb
-carrier**. It moves opaque bytes that are already sealed and signed at the app
-layer (ADR-0002/0008/0020); it is never the identity, integrity, or encryption
-boundary (ADR-0013 non-goals). The spike that ratified this path is
+carrier**. It moves records that are signed at the app layer (ADR-0002/0020) and
+not encrypted there; it is never the identity, integrity, or encryption boundary
+(ADR-0013 non-goals). The spike that ratified this path is
 `crates/rrn-station/tests/it/reticulum_spike.rs`.
 
 **Assets:** the availability and clean lifecycle of the daemon (a failed or
@@ -4766,21 +4785,24 @@ now runs a second, unaudited runtime and process.
 - *Threat:* an attacker compromises the `rnsd` process (a bug in the unaudited
   transport, a supply-chained `rns`/`lxmf` wheel, or host-level access) and hopes
   to forge, alter, or attribute community records, or to pivot into the station.
-- *Mitigation (what they cannot do):* `rnsd` never holds an RRN key and never sees
-  plaintext of anything that matters — the bundles it carries are signed per-entry
-  and (on the sealed channels) encrypted at the app layer, so a carrier compromise
+- *Mitigation (what they cannot do):* neither `rnsd` nor the adapter holds an RRN
+  key. The bundles they carry are signed per entry, so a carrier compromise
   **cannot forge a record, alter one undetectably, or impersonate a signer**; a
   tampered byte stream fails `rrn_protocol::outbox::validate` and the engine's
   re-verification at the one front door (see *DTN bundle ingest* above), exactly as
   a hostile courier's bundle does. The station and `rnsd` are separate processes:
   the station drives `rnsd`, never the reverse, and `rnsd` has no RPC into the
   station.
+- *Disclosure:* the adapter handles each bundle unencrypted and Reticulum encrypts
+  it there, so a compromised adapter or `rns`/`lxmf` package reads what is sent
+  and received.
 - *Residual (what they can do):* a carrier compromise is a **carrier** compromise
   only when the sidecar runs as a different OS user; as the same user it can reach
   the station passphrase and the wallet file (see the caveat below). As a
-  different user it can drop, delay, reorder, duplicate, or *observe the metadata
-  of* traffic (who is talking to whom, when, and how much), and consume host
-  resources. This is the same residual as a hostile LAN or a malicious courier,
+  different user it can drop, delay, reorder, duplicate, and consume host
+  resources. A compromised `rnsd` *observes the metadata of* traffic (who is
+  talking to whom, when, and how much); a compromised adapter also reads the
+  contents. This is the same residual as a hostile LAN or a malicious courier,
   and the same mitigation bounds it: availability degrades to a connectivity
   event, never a correctness one. Owning `rnsd` also means owning its Reticulum identity/destinations, but
   those are disposable reachability handles bound under — never collapsed into —
@@ -4876,9 +4898,13 @@ now runs a second, unaudited runtime and process.
   which RRN already does (ADR-0013). Truncated-hash addressing has a finite
   collision space; fine at community scale, noted here as a residual to revisit if
   a federation ever grows into a regime where destination-hash collisions become
-  plausible. The outer Reticulum link encryption (Ed25519/X25519, AES-256-CBC +
-  HMAC) is treated as a *bonus* layer only; the confidentiality guarantee is the
-  app-layer XChaCha20-Poly1305 seal, never Reticulum's unaudited crypto.
+  plausible. The adapter's announcements are not encrypted and carry the name
+  `rrn-station`, so a listener learns that the endpoint is one of these stations.
+  Bundles and receipts have no app-layer seal: on this carrier their
+  confidentiality rests on Reticulum's link encryption between the two adapters
+  (Ed25519/X25519, AES-256-CBC + HMAC). That keeps a listener or a relay node
+  from reading them, but this project has not audited it and does not count it as
+  a boundary (ADR-0013). The operators of both stations read what is sent.
 
 #### The physical radio interface — spectrum misuse and RF exposure
 
@@ -4887,18 +4913,17 @@ now runs a second, unaudited runtime and process.
   or above the legal radiated-power cap for the operator's region (a regulatory and
   interference hazard); a wrong region/power can also self-jam the very link it is
   meant to carry. RF is inherently broadcast, so an attacker within radio range can
-  intercept the (opaque, app-sealed) byte stream, jam the channel, or direction-find
-  a transmitting station's physical location.
+  record the (link-encrypted) byte stream, jam the channel, or direction-find a
+  transmitting station's physical location.
 - *Mitigation:* the radio is **off unless deliberately configured** — `[lora.rnode]`
   is absent by default, and `frequency_hz`/`tx_power_dbm` carry **no defaults**, so a
   half-specified radio is a loud config error and an unconfigured station never keys
   up (the generated Reticulum config carries only a *commented* example plus a
   pointer to the bring-up runbook and its regional compliance table). App-layer
-  integrity and confidentiality are unchanged by the carrier being a radio: bundles
-  are signed per-entry at the app layer (ADR-0002/0020), so RF interception yields
-  metadata and the carried records, which are signed but not encrypted at the
-  application layer (bundles and receipts are cleartext); the outer Reticulum link
-  encryption is a bonus layer only.
+  integrity is unchanged by the carrier being a radio: bundles are signed
+  per-entry at the app layer (ADR-0002/0020). RF interception yields metadata:
+  Reticulum encrypts bundles and receipts between the two stations' adapters, and
+  that link encryption is their only confidentiality on the air.
 - *Mitigation — airtime:* by default nothing limits how long the radio is on
   air (ADR-0013 Clarification). The station paces the frames it hands to
   Reticulum, by default at half of what the channel carries with the replies
@@ -4959,9 +4984,9 @@ correlation + the binding directory in the outbound work.* The `DtnSyncer` moves
 (`rrn-station::reticulum`) in production — pacing outbound frames through a
 token-bucket airtime budgeter and reassembling inbound ones, with a small
 `RRNC`-framed reliability layer (request-missing / ack). It is still a **dumb
-carrier**: integrity and authenticity ride on the per-record signatures and the
-sealed envelopes the bundles carry (see *DTN bundle ingest*), never on the
-transport, the control frames, or the airtime layer.
+carrier**: integrity and authenticity ride on the per-record signatures the
+bundles carry (see *DTN bundle ingest*), never on the transport, the control
+frames, or the airtime layer.
 
 **Assets:** the app-layer integrity guarantee holding over a lossy, adversarial
 carrier; the availability of *economic* traffic (money must move even when the
@@ -4985,9 +5010,9 @@ correctness of identity→destination routing.
   own signature, re-verified at the ingest front door. A `TransportBinding` is
   **self-signed by the bound identity** (`binding::validate` requires signer ==
   bound address): an attacker cannot bind someone else's `rrn1…` to its
-  destination, and redirecting to a wrong destination only *denies* delivery — the
-  misrouted bundle is still sealed/signed and cannot be read or forged by whoever
-  receives it. (The daemon wiring that appends and reads bindings from the log
+  destination. A bundle pushed to a wrong destination is not delivered, and
+  whoever receives it cannot forge it but can read it: Reticulum encrypts to the
+  destination. (The daemon wiring that appends and reads bindings from the log
   landed with the **outbound origination work**: a `rrn.net.binding` is admitted through the same DTN front
   door as any record — self-signed by the bound identity, else a per-record
   `Rejected` refusal — and the routing directory is derived by log replay,
@@ -5182,9 +5207,10 @@ correctness of identity→destination routing.
 ### SMS as a DTN carrier (station)
 
 *Implemented (the codec, seam, relay engine, and daemon bridge; the real
-modem/gateway backend is a future gateway task).* A paired phone with cellular text but no data
-encodes its outbox into GSM-7-safe `rrnp:` chunks (`rrn_protocol::paper`, sized to
-`[sms] max_parts_per_message`) and texts them to the station's number; the
+modem/gateway backend is a future gateway task).* The design is for a paired
+phone with cellular text but no data to encode its outbox into GSM-7-safe `rrnp:`
+chunks (`rrn_protocol::paper`, sized to `[sms] max_parts_per_message`) and text
+them to the station's number; the phone app does not do this yet. The
 `rrn_station::sms::SmsRelay` reassembles per sender, ingests each completed bundle
 through the **same** DTN front door as every other carrier (see *DTN bundle
 ingest*), and texts the signed delivery receipt back, paced money-first. Like paper
@@ -5204,8 +5230,8 @@ communication-metadata privacy.
   not authentication** — it processes inbound only from numbers a `rrn.net.sms_binding`
   record names, but the **security boundary is the per-record signature** re-verified
   at the ingest front door. A spoofed sender can at most deliver records that already
-  carry valid member signatures (i.e. re-carry someone's real, already-public bundle,
-  which is idempotent and harmless) or junk that is refused. A binding itself is
+  carry valid member signatures (i.e. re-carry a real bundle the attacker got hold
+  of, which is idempotent and harmless) or junk that is refused. A binding itself is
   **self-signed by the bound identity** (`binding::validate_sms_binding` requires
   signer == the bound address): an attacker cannot bind a victim's `rrn1…` to a number
   it controls. Impersonating the station *toward* a member likewise forges nothing —
@@ -5243,11 +5269,12 @@ communication-metadata privacy.
 
 - **Metadata and content are cleartext to the carrier.** SMS is unencrypted at the
   transport: the carrier (and anyone who compels or taps it) sees *who* texts the
-  station, *when*, and the *payload bytes*. The payloads are already
-  community-public signed records, so their content leaks nothing the community does
-  not already hold — but the **metadata** (a phone number's association with a
-  Railroad community, and its activity pattern) is a genuine surveillance residual
-  with no transport-layer fix. Stated plainly: SMS trades privacy for reach. Where
+  station, *when*, and the *payload bytes*. The records in them are signed
+  and nothing is encrypted: a bundle shows who paid whom, how much, and the memo, which members
+  cannot otherwise read of each other outside a dispute or a case. The
+  **metadata** (a phone number's association with a Railroad community, and its
+  activity pattern) is a surveillance residual too. Neither has a transport-layer
+  fix. Stated plainly: SMS trades privacy for reach. Where
   that trade is unacceptable, the mitigation is a different rung of the degradation
   ladder — LoRa (no carrier) or paper (no electronic trace). This is the §13
   sensitivity of the design overview, kept factual: a community under surveillance
@@ -5589,8 +5616,9 @@ assumption:
   any `K-1` reveal nothing (Shamir is information-theoretically secure).
 
 Compromise of any key is **non-recoverable by cryptography alone** — there is no
-revocation list in Phase 0. Re-keying means creating a new identity (and, for
-recovery, `flow::refresh` to re-split to a new holder set).
+revocation list in Phase 0. Re-keying means creating a new identity, with its own
+recovery split. Re-splitting the compromised key with `flow::refresh` does not
+help: `K` of the old shards still rebuild it.
 
 ## Trust boundaries
 
@@ -5789,10 +5817,12 @@ entry citing its ADR or the section that owns it.
   is unreachable; members' outboxes preserve everything signed, and recovery is
   ADR-0016 restore plus outbox replay (or the ADR-0024 ceremony). Multi-station
   availability is Phase 3.
-- **Bundles, receipts, and sheets are cleartext to whoever carries them**; SMS
-  is cleartext to the phone network and exposes which numbers talk to the
-  station. Content is community-public; the residual is metadata (`rrn-protocol`
-  Information disclosure; `docs/spec/sms-carrier.md` §6). Sealing is backlog.
+- **Bundles, receipts, vouchers, and sheets are readable by whoever holds
+  them**; SMS is cleartext to the phone network and exposes which numbers talk to
+  the station. A bundle or a voucher shows payments with amounts and memos that
+  members cannot otherwise read of each other outside a dispute or a case
+  (`rrn-protocol` Information disclosure; `docs/spec/sms-carrier.md` §6).
+  Sealing is backlog.
 - **Radio exposes traffic timing and the transmitter's location**, jamming is
   unmitigable at the transport layer, and spectrum compliance is the operator's
   per geography, with no transmit limit unless they set one
@@ -5879,10 +5909,10 @@ above; this is the index. Anticipated mitigations from the design overview
 - **Courier suppression / forgery** → per-device outbox chains (gaps are
   visible), station-signed delivery receipts, idempotent ingest (ADR-0020).
 - **Carrier compromise (sidecar, SMS, radio, paper)** → dumb-carrier posture
-  (ADR-0013): no key (for the sidecar, only when it runs as another OS user),
-  no plaintext of consequence, no authority; bounded
-  reassembly; the airtime budget sends money first; a lost carrier is a
-  connectivity event.
+  (ADR-0013): no key (for the sidecar, only when it runs as another OS user) and
+  no authority. This is not secrecy: SMS, paper, and the radio adapter read what
+  they carry (see **Known limitations**). Bounded reassembly; the airtime budget
+  sends money first; a lost carrier is a connectivity event.
 - **Governance capture in a crisis** → ADR-0023/0027: supermajority
   declaration, no lowered bar, raised quorum, frozen amendment path, pinned
   electorate, enforced measure expiry, duty-cycle caps, first-crossing

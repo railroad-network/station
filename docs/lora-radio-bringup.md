@@ -48,26 +48,29 @@ Reticulum talks to LoRa through its `RNodeInterface`, which drives a board runni
 3. match your **regional LoRa band** — 868 MHz (EU) or 915 MHz (US) — agreed on
    both ends of the link.
 
-**Definitive check (about five minutes, no code):**
+**Check the board list (about five minutes, no code).** The command below writes
+nothing until you answer its device question, so you can stop there:
 
 ```sh
 rnodeconf --autoinstall
 ```
 
-`rnodeconf` detects the connected board and offers firmware **only if it is
-supported** — that is the authoritative yes/no. A device currently running
-Meshtastic is a good sign that it is a LoRa board; a supported one can be reflashed
-to RNode firmware (the two firmwares are mutually exclusive — you are converting the
+`rnodeconf` does not identify an unflashed board. It probes for RNode firmware,
+and if the device is not already provisioned it asks you **what kind of device it
+is**. Read the model off the board or its listing and pick that entry. The
+choices are the boards `rnodeconf` can flash, plus homebrew builds; if yours is
+not among them, do not pick a similar one. A device currently running Meshtastic
+is a good sign that it is a LoRa board; a supported one can be reflashed to RNode
+firmware (the two firmwares are mutually exclusive — you are converting the
 device, not dual-booting it).
 
 You need **two** radios to test an over-the-air hop: one on the station and one on a
 peer. A single radio only proves the station-to-radio USB path, not a link.
 
 > **Handheld all-in-one radios (e.g. ThinkNode M1):** confirm the LoRa chip and MCU
-> from the spec sheet, or from `rnodeconf`'s detection, before committing to a
-> fleet. If `--autoinstall` does not recognize the board, it is not an RNode target,
-> and you should test with a known-good RNode instead (a LilyGO T-Beam or RAK4631 is
-> a safe reference).
+> from the spec sheet before committing to a fleet. `rnodeconf` 1.5.2 does not
+> list the ThinkNode M1. For a board it does not list, test with a listed one
+> instead (a LilyGO T-Beam or RAK4631 is a safe reference).
 
 ## 2. Flash and verify the radio
 
@@ -75,7 +78,7 @@ peer. A single radio only proves the station-to-radio USB path, not a link.
 # 1. Flash RNode firmware (interactive; pick your board when prompted).
 rnodeconf --autoinstall
 
-# 2. Inspect the flashed device — confirms firmware, EEPROM, and region.
+# 2. Inspect the flashed device — shows firmware, EEPROM, and frequency range.
 rnodeconf -i /dev/ttyACM0     # nRF52840 boards are usually ACM;
                               # many ESP32 boards are /dev/ttyUSB0.
                               # Run `ls /dev/tty*` before and after plugging in.
@@ -316,8 +319,9 @@ are minute-scale because radio is slow.
 - **No carrier / no path to B.** Both radios must share frequency, bandwidth, and
   spreading factor exactly; confirm with `rnstatus` on each. Give `rnpath` a
   minute: Reticulum does not send the same path request again within 45 seconds.
-- **Wrong region on the flashed board.** Re-check with `rnodeconf -i <port>`; the
-  EEPROM region must match your configured frequency.
+- **Wrong band on the board.** Re-check with `rnodeconf -i <port>`; the frequency
+  range it shows must contain your configured frequency. The range is the
+  hardware's, not your region's legal band.
 - **The station runs but no radio interface appears.** Confirm `[lora.rnode]` is set
   (not just `[lora]`) and that `[sidecar] enabled = true`; the station only
   templates the RNode stanza when `[lora.rnode]` is present. If the station had
@@ -334,7 +338,8 @@ CI-verified via `field-test-lora.sh --dry-run`). **Pass** = every stage of
 and its receipt returned — with no manual intervention. (This is a bundle and
 its receipt, not a payment settled over radio; see the scope note in §4.)
 
-- [ ] `rnodeconf -i` confirms RNode firmware and the correct region on both units.
+- [ ] `rnodeconf -i` confirms RNode firmware on both units, with a frequency range that
+      contains the configured frequency.
 - [ ] `rnstatus` shows the RNode interface up on both.
 - [ ] `rnpath` resolves a path between A and B over LoRa (not TCP).
 - [ ] `rnprobe` returns RSSI/SNR at the intended separation (on the bench, then in

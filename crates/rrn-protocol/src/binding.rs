@@ -26,7 +26,7 @@
 //! What a binding is **not**: it is not authorization, not reputation, not a key.
 //! It says only "you can currently reach me here," signed so it cannot be forged.
 //! The integrity of anything *carried* to that destination still rides on the
-//! app-layer sealed/signed envelope, never on this binding or on Reticulum.
+//! app-layer signatures, never on this binding or on Reticulum.
 
 use dcbor::prelude::*;
 use rrn_crypto::keypair::{PublicKey, Signature};
