@@ -554,6 +554,8 @@ Tell each member this before they join.
 
 - **A balance and a payment history are private between members.** The station
   answers each paired member about their own money only.
+- **A stock count is not private.** Every member can see how many units a goods
+  listing has left, so they can see when one sells.
 - **A disputed payment is not private.** Every member can see who paid whom,
   the amount, the note, what each side said, who the jurors are and how each has
   voted. The same goes for a case against a member for spending the same money

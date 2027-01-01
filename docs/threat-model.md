@@ -4285,9 +4285,8 @@ pipeline enforces.
   any paired member while it is disputed, since a juror or an appeal voter
   signs over its id. *Residual:* any paired member may read a disputed payment,
   a governance proposal or an equivocation record (see **Reading another
-  member's money**). The phone app does not yet consume the
-  read. An outbox-fork record's evidence names, for each entry, the record it
-  carries (`record_kind`, `record_signer`), whose signature the opener checks.
+  member's money**). An outbox-fork record's evidence names, for each entry,
+  the record it carries (`record_kind`, `record_signer`), whose signature the opener checks.
 - **Unsigned refusals.** *Threat:* a refusal from `/rpc`, `/subscribe` or a
   pairing route is plain text over plain HTTP, so whoever answers at the saved
   address writes it, and a client that shows it lends it the app's voice. The
@@ -4361,7 +4360,7 @@ pipeline enforces.
   | contracts and inquiries | nothing, unless the reader is a party |
   | vouches and vouch counts, own standing, outbox chain, receipts, certificates | nothing: the signer's own |
   | `reputation_band`, listing cards, search | the band, and the score rounded down to a half point ([Reading a score](#reading-a-score-over-the-mobile-channel)) |
-  | listings | the provider's address, the offer and its asking price, its requirements, the vouches the provider has received |
+  | listings | the provider's address, the offer and its asking price, its requirements, the vouches the provider has received; for goods with a stock count, the units left, so a fall shows a sale and, at the asking price, about what it paid; for a sold-out listing, when the last sale settled |
   | `disputes`, `dispute`, and `signed_record` while disputed | **open**: both parties, the amount and note, the reason and responses, the jurors and each juror's verdict |
   | `equivocation_cases`, `equivocation_case`, `signed_record` of the case | **open**: the member accused, their conflicting payments with amounts and notes, the jurors and each ballot |
   | proposals, tallies, the charter, `whoami` | no money; `whoami` counts the established members |
@@ -4371,7 +4370,11 @@ pipeline enforces.
   copy the database read **everything**: every balance, payment and note is on
   the log in the clear. The encrypted profile protects the disk from someone
   who takes the machine, not from the operator.
-  *Residual:* a member learns what follows from their own dealings. A contract
+  A read-replica never sees the writer's settlements and cancellations, so a
+  payment that was ever disputed stays served there to every paired member.
+  *Residual:* a member who holds a payment's id learns its state, though no
+  amount or party, from how a confirmation or dispute of their own is refused.
+  A member also learns what follows from their own dealings. A contract
   party sees which periods were charged, and an uncharged one says the buyer
   was at the debt floor. A member who carries another's signed payment to the
   station is told whether it was admitted, and if not, the refusal, which may
