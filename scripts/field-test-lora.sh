@@ -100,8 +100,9 @@ else
   esac
 fi
 
-# Radio is slow (single-digit bytes/second once the duty cycle bites), so a
-# cross-node exchange can take minutes. Poll gently; budget generously.
+# Radio is slow (tens of bytes a second, and far fewer at a high spreading factor
+# or under a duty cycle), so a cross-node exchange can take minutes. Poll gently;
+# budget generously.
 DELIVERY_TIMEOUT=600       # max seconds to wait for a bundle + its receipt
 POLL_SECONDS=5
 
@@ -315,7 +316,7 @@ cat <<'EOF'
   docs/lora-radio-bringup.md §5:
     - airtime per frame (1-hour reading after minus before, 1 % is 36 s, less
       the idle change, divided by the frames the bundle took);
-    - what the radio does at its airtime limit.
+    - how much two stations can send in an hour side by side.
 EOF
 
 banner "Result"

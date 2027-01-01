@@ -1,7 +1,7 @@
 //! Airtime budgeting for constrained carriers (ADR-0013).
 //!
-//! LoRa is honest about its ceiling: ~250 raw bytes/second, and duty-cycle rules
-//! in some regions cut *sustained* throughput to single-digit bytes/second
+//! LoRa is honest about its ceiling: a few hundred bytes a second at best, and
+//! far fewer at a high spreading factor or under a duty cycle an operator sets
 //! (design overview §10.3). Reticulum's own announces and path requests share
 //! that channel with our ledger and gossip traffic (ADR-0013's announce-budget
 //! consequence). So a station that carries traffic over such a link must **pace**

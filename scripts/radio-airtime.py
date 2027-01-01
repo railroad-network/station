@@ -146,4 +146,7 @@ def print_rates():
 
 
 if __name__ == "__main__":
-    print_rates() if sys.argv[1:] == ["--rates"] else main()
+    if sys.argv[1:] == ["--rates"]:
+        print_rates()
+    else:
+        main()

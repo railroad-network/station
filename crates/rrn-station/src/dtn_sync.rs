@@ -200,7 +200,7 @@ pub const MAX_REQUESTS_PER_PAYLOAD: u32 = 8;
 /// The ceiling on the doubling retry interval for requests and pokes.
 pub const MAX_REQUEST_BACKOFF_SECS: i64 = 1_800;
 /// How long a partial received over the live carrier is kept: 6 h is about
-/// 54 KB at the 2.5 B/s LoRa default, more than any radio-sized bundle.
+/// 40 KB at SF8 held to a 1 % duty cycle, more than any radio-sized bundle.
 /// Courier and paper reassembly keep [`ReassemblerConfig::default`]'s 7 days.
 pub const LIVE_PARTIAL_TTL_SECS: i64 = 21_600;
 /// The most partials tracked at once over the live carrier.
@@ -558,10 +558,10 @@ impl<T: FrameTransport> DtnSyncer<T> {
             .pump(now, |to, frame| outgoing.push((to, frame)));
         for (to, frame) in outgoing {
             self.forget_in_flight(&to, &frame);
-            if let Some(pid) = framing::frame_payload_id(&frame) {
-                if let Some(cached) = self.outbound.get_mut(&(to.clone(), pid)) {
-                    cached.last_poke_at = now;
-                }
+            if let Some(cached) = framing::frame_payload_id(&frame)
+                .and_then(|pid| self.outbound.get_mut(&(to.clone(), pid)))
+            {
+                cached.last_poke_at = now;
             }
             let _ = self.transport.send(&to, frame);
         }
@@ -1211,8 +1211,9 @@ mod tests {
             }
         }
 
-        let (poke, _) = arrived[5..][0];
-        let (last, _) = arrived[4];
+        let [(last, _), (poke, _)] = arrived[4..6] else {
+            panic!("no poke: {arrived:?}");
+        };
         assert!(poke - last >= 30, "{arrived:?}");
     }
 
@@ -1240,15 +1241,24 @@ mod tests {
         assert_eq!(PayloadKind::from_tag(0xFF), None);
     }
 
+    /// The 2.5 B/s of a radio held to a 1 % duty cycle, where a flood hurts most.
+    fn scarce_lora() -> LoraSection {
+        LoraSection {
+            raw_bytes_per_sec: Some(250.0),
+            duty_cycle_percent: Some(1.0),
+            ..LoraSection::default()
+        }
+    }
+
     fn lora_station(cfg: SyncConfig) -> (DtnSyncer<LoopbackTransport>, LoopbackNet) {
-        let lora = LoraSection::default();
+        let lora = scarce_lora();
         let net = LoopbackNet::new(lora.frame_bytes);
         let station = DtnSyncer::new(net.endpoint("station"), lora.budget(), cfg, 0);
         (station, net)
     }
 
     fn chunks_of_20kb(n: u8) -> Vec<Vec<u8>> {
-        framing::chunk(&[n; 20_000], LoraSection::default().frame_bytes).unwrap()
+        framing::chunk(&[n; 20_000], scarce_lora().frame_bytes).unwrap()
     }
 
     fn requests_received(at: &LoopbackTransport) -> usize {
@@ -1269,7 +1279,7 @@ mod tests {
         let (mut station, net) = lora_station(SyncConfig::default());
         let mut peer = DtnSyncer::new(
             net.endpoint("peer"),
-            LoraSection::default().budget(),
+            scarce_lora().budget(),
             SyncConfig::default(),
             0,
         );
@@ -1437,7 +1447,7 @@ mod tests {
         let evil = net.endpoint("evil");
         let honest = net.endpoint("honest");
         let to_station = Endpoint::new("station");
-        let chunks = framing::chunk(&[5; 1_200], LoraSection::default().frame_bytes).unwrap();
+        let chunks = framing::chunk(&[5; 1_200], scarce_lora().frame_bytes).unwrap();
         assert!(chunks.len() >= 3);
         honest.send(&to_station, chunks[0].clone()).unwrap();
         let mut during = 0;
@@ -1455,7 +1465,7 @@ mod tests {
     }
 
     fn one_chunk_payload(n: i64) -> Vec<u8> {
-        framing::chunk(&n.to_be_bytes(), LoraSection::default().frame_bytes)
+        framing::chunk(&n.to_be_bytes(), scarce_lora().frame_bytes)
             .unwrap()
             .swap_remove(0)
     }
@@ -1464,7 +1474,7 @@ mod tests {
         flood: impl Fn(i64) -> Option<Vec<u8>>,
     ) -> (Option<i64>, Option<i64>) {
         let (mut station, net) = lora_station(SyncConfig::default());
-        let lora = LoraSection::default();
+        let lora = scarce_lora();
         let mut honest = DtnSyncer::new(
             net.endpoint("honest"),
             lora.budget(),
@@ -1522,7 +1532,7 @@ mod tests {
         let (mut station, net) = lora_station(SyncConfig::default());
         let mut honest = DtnSyncer::new(
             net.endpoint("honest"),
-            LoraSection::default().budget(),
+            scarce_lora().budget(),
             SyncConfig::default(),
             0,
         );
@@ -1539,7 +1549,7 @@ mod tests {
         for now in 1..=3_600 {
             if period.is_some_and(|p| now % p == 0) {
                 let three_chunks = now.to_be_bytes().repeat(150);
-                let forged = framing::chunk(&three_chunks, LoraSection::default().frame_bytes)
+                let forged = framing::chunk(&three_chunks, scarce_lora().frame_bytes)
                     .unwrap()
                     .swap_remove(0);
                 evil.send(&to_station, forged).unwrap();
@@ -1571,7 +1581,7 @@ mod tests {
     fn one_chunk_bundle(n: i64) -> Vec<u8> {
         let mut tagged = vec![PayloadKind::Bundle.tag()];
         tagged.extend_from_slice(&n.to_be_bytes().repeat(8));
-        framing::chunk(&tagged, LoraSection::default().frame_bytes)
+        framing::chunk(&tagged, scarce_lora().frame_bytes)
             .unwrap()
             .swap_remove(0)
     }
@@ -1596,7 +1606,7 @@ mod tests {
                 self.inner.poll_recv()
             }
         }
-        let lora = LoraSection::default();
+        let lora = scarce_lora();
         let net = LoopbackNet::new(lora.frame_bytes);
         let gate = Gate {
             inner: net.endpoint("station"),
@@ -1658,7 +1668,7 @@ mod tests {
     fn a_completed_payload_flood_does_not_starve_a_reply_receipt() {
         let (_, quiet) = honest_ack_and_receipt_under(|_| None);
         let quiet = quiet.expect("unflooded receipt");
-        let lora = LoraSection::default();
+        let lora = scarce_lora();
         let one_frame_secs =
             (lora.frame_bytes as f64 / lora.budget().sustained_bytes_per_sec).ceil();
         for flood_every in [1, 5] {
@@ -1676,7 +1686,7 @@ mod tests {
     fn a_reply_earning_flood_from_one_peer_does_not_starve_an_honest_peer() {
         let (quiet_ack, quiet) = honest_ack_and_receipt_under(|_| None);
         let (quiet_ack, quiet) = (quiet_ack.unwrap(), quiet.unwrap());
-        let lora = LoraSection::default();
+        let lora = scarce_lora();
         let one_frame_secs =
             (lora.frame_bytes as f64 / lora.budget().sustained_bytes_per_sec).ceil() as i64;
         for flood_every in [1, 5] {
@@ -1767,12 +1777,12 @@ mod tests {
         let (mut station, net) = lora_station(SyncConfig::default());
         let mut peer = DtnSyncer::new(
             net.endpoint("peer"),
-            LoraSection::default().budget(),
+            scarce_lora().budget(),
             SyncConfig::default(),
             0,
         );
         let evil = net.endpoint("evil");
-        let done = framing::chunk(&[9; 10], LoraSection::default().frame_bytes)
+        let done = framing::chunk(&[9; 10], scarce_lora().frame_bytes)
             .unwrap()
             .swap_remove(0);
         let ballot = vec![0x6b; 1_000];
@@ -1830,7 +1840,7 @@ mod tests {
     #[test]
     fn an_adapter_drop_notice_refunds_the_budget() {
         fn first_arrival_at_peer(ghost_traffic: bool) -> i64 {
-            let lora = LoraSection::default();
+            let lora = scarce_lora();
             let net = LoopbackNet::new(lora.frame_bytes);
             let transport = DropsGhost {
                 inner: net.endpoint("station"),
@@ -1876,7 +1886,7 @@ mod tests {
 
     #[test]
     fn requests_the_carrier_keeps_dropping_stop_at_the_give_back_cap() {
-        let lora = LoraSection::default();
+        let lora = scarce_lora();
         let net = LoopbackNet::new(lora.frame_bytes);
         let transport = DropsGhost {
             inner: net.endpoint("station"),
