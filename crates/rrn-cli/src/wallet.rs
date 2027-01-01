@@ -298,7 +298,8 @@ pub enum WalletCmd {
     /// that at most one of the two is admitted. After a `--cert` spend:
     /// nothing. After your confirmation of their payment request: only another
     /// confirmation of that request. `rrn wallet sync` asks the station whether
-    /// the refused one still can be.
+    /// the refused one still can be; a `--cert` spend has to be delivered again
+    /// first, with `rrn wallet submit` or by courier.
     Pay {
         /// The receiver's `rrn1…` address.
         receiver: String,
@@ -3147,11 +3148,19 @@ impl Wallet {
                 first_read.push((key, position));
             }
         }
-        let dropped =
-            self.note_carried_refused(&rows, &carried, &old_news, &signed.payload.outcomes)?;
+        self.note_carried_refused(&rows, &carried, &old_news, &signed.payload.outcomes)?;
         let confirms: std::collections::HashMap<[u8; 32], String> = rows
             .iter()
             .filter_map(|r| Some((r.record_hash, confirmed_id(r)?)))
+            .collect();
+        // Payments this receipt shows as dead, whether or not it was read before.
+        let unpaid: BTreeSet<String> = signed
+            .payload
+            .outcomes
+            .iter()
+            .filter(|o| refused::delivery(&o.disposition) == Delivery::NotPaid)
+            .filter_map(|o| carried.get(&o.record_hash.to_bytes()))
+            .map(|p| hex(&p.id.to_bytes()))
             .collect();
         let kind_of: std::collections::HashMap<[u8; 32], String> = rows
             .into_iter()
@@ -3266,17 +3275,17 @@ impl Wallet {
                                 reason: RefusalReason::OutboxFork
                             }
                         );
-                        let live = forked && !dropped.contains(&record_hash);
-                        if let Some(tx_id) = confirms.get(&record_hash).filter(|_| live) {
+                        let confirmed = confirms.get(&record_hash).filter(|_| forked);
+                        if let Some(tx_id) = confirmed.filter(|id| !unpaid.contains(*id)) {
                             eprintln!(
                                 "{}: the station did not take this confirmation (outbox-fork): \
                                  another copy of your key signed at its position, and the station \
                                  records that against you. Stop signing from more than one copy. \
                                  Run `rrn wallet sync` and do what it says. Once this wallet can \
                                  sign, run `rrn wallet confirm {tx_id}`. If the station does not \
-                                 have the payment, confirm with `--from` and the file you used, \
-                                 or ask the payer to deliver it first. If this wallet cannot \
-                                 sign, confirm from the other copy.",
+                                 have the payment, confirm with `--from` and the file you used. \
+                                 If that is refused again, ask the payer to deliver the payment \
+                                 first. If this wallet cannot sign, confirm from the other copy.",
                                 short_hex(&record_hash)
                             );
                         }
@@ -3328,18 +3337,16 @@ impl Wallet {
 
     /// Tells a receiver when the station refuses for good a payment they
     /// deliver, and drops their confirmation where it can never be paid
-    /// (ADR-0042). Called before any row is acknowledged. Returns the
-    /// confirmations it dropped.
+    /// (ADR-0042). Called before any row is acknowledged.
     fn note_carried_refused(
         &self,
         rows: &[OutboxRow],
         carried: &std::collections::HashMap<[u8; 32], TransactionProposal>,
         old_news: &std::collections::HashSet<[u8; 32]>,
         outcomes: &[receipt::Outcome],
-    ) -> Result<std::collections::HashSet<[u8; 32]>> {
+    ) -> Result<()> {
         let author = self.author()?;
         let mut store = OutboxStore::new(&self.db);
-        let mut abandoned = std::collections::HashSet::new();
         for outcome in outcomes {
             let Disposition::Refused { reason } = outcome.disposition else {
                 continue;
@@ -3365,10 +3372,7 @@ impl Wallet {
             let mut dropped = false;
             if not_paid {
                 for row in &confirmations {
-                    if store.abandon(&author, &row.record_hash)? {
-                        abandoned.insert(row.record_hash);
-                        dropped = true;
-                    }
+                    dropped |= store.abandon(&author, &row.record_hash)?;
                 }
             }
             let news = dropped
@@ -3415,7 +3419,7 @@ impl Wallet {
             }
             eprintln!("{said}");
         }
-        Ok(abandoned)
+        Ok(())
     }
 
     /// Reassembles receipt payloads from scanned QR text or raw hex/bytes.
@@ -3744,7 +3748,11 @@ impl Wallet {
 // ---------------------------------------------------------------------------
 
 /// Fails if a file cannot be written at `path`, leaving what is there as it was.
+/// A pipe or device is not opened: closing a pipe ends its reader.
 fn check_writable(path: &Path) -> Result<()> {
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+        return Ok(());
+    }
     let existed = path.symlink_metadata().is_ok();
     std::fs::OpenOptions::new()
         .append(true)
@@ -4624,6 +4632,21 @@ mod tests {
                 "local {local:?}, station {station:?}, guard {guard:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_is_not_opened_to_check_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (done, checked) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || done.send(check_writable(&pipe).is_ok()));
+
+        let waited = std::time::Duration::from_secs(5);
+        assert_eq!(checked.recv_timeout(waited), Ok(true));
     }
 
     #[test]

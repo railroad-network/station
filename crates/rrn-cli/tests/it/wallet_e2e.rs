@@ -4804,8 +4804,11 @@ async fn a_forked_payment_is_carried_anew_only_after_a_re_anchor() {
     o.confirm(&voucher).await;
     let said = wsaid(&o.receiver, &["submit"]).await;
     assert!(said.contains("rrn wallet sync"), "got: {said}");
-    // The station has no payment to confirm by id: only the voucher works.
-    assert!(said.contains("confirm with `--from`"), "got: {said}");
+    // The station has no payment to confirm by id: only the voucher works, and
+    // only after a re-anchor.
+    for needed in ["with `--from`", "refused again", "ask the payer"] {
+        assert!(said.contains(needed), "no {needed:?} in: {said}");
+    }
     let recorded = equivocations(&o.h);
 
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
@@ -4832,10 +4835,28 @@ async fn a_forked_payment_is_carried_anew_only_after_a_re_anchor() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forked_confirmation_of_a_dead_payment_is_not_said_to_confirm_again() {
     let o = Offline::new().await;
+    // A confirmation still waiting for its payment keeps the later rows listed.
+    let earlier = wjson(&o.payer, &["pay", &o.receiver_addr, "1.00"]).await;
+    let carried = o.dir.path().join("carried");
+    wjson(
+        &o.payer,
+        &["export", "bundle", "--out", carried.to_str().unwrap()],
+    )
+    .await;
+    wjson(
+        &o.receiver,
+        &[
+            "confirm",
+            earlier["tx_id"].as_str().unwrap(),
+            "--from",
+            carried.join("payload.bundle").to_str().unwrap(),
+        ],
+    )
+    .await;
     let (_, voucher, _) = o.pay("2.00").await;
     o.confirm(&voucher).await;
     // Another copy signed at the confirmation's position, not the payment's.
-    seed_outbox_chain(&o.h, &member_key(&o.receiver), 1..2).await;
+    seed_outbox_chain(&o.h, &member_key(&o.receiver), 2..3).await;
     let now = o.h.station.clock().now();
     o.h.station.clock().set(now + 60 * 86_400);
     let receipt = paper_receipt(&o.h, &o.receiver).await;
@@ -4844,6 +4865,11 @@ async fn a_forked_confirmation_of_a_dead_payment_is_not_said_to_confirm_again() 
     let said = wsaid(&o.receiver, &apply).await;
 
     assert!(said.contains("have not been paid"), "got: {said}");
+    assert!(!said.contains("rrn wallet confirm"), "got: {said}");
+
+    // Confirming again puts both back, and the same receipt is read again.
+    o.confirm(&voucher).await;
+    let said = wsaid(&o.receiver, &apply).await;
     assert!(!said.contains("rrn wallet confirm"), "got: {said}");
     o.h.shutdown().await;
 }
