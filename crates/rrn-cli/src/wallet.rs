@@ -3353,7 +3353,14 @@ impl Wallet {
                 } else if unnumbered {
                     may_still_land(*reason) && oversize.is_none() && !(dead_entry && request)
                 } else {
-                    !reason.is_final() && !is_proposal && kind_of.contains_key(&record_hash)
+                    // Copies that sign in the same second sign the same bytes,
+                    // so this may refuse another copy's entry. Resending one
+                    // the station did refuse adds no evidence. One it has not
+                    // seen can still fork, which `sync` warns of first.
+                    let may_be_anothers = forked && !dead_entry;
+                    (!reason.is_final() || may_be_anothers)
+                        && !is_proposal
+                        && kind_of.contains_key(&record_hash)
                 };
                 if stays {
                     // Remember why it is still pending (`show`, `status`). A row
@@ -3395,6 +3402,21 @@ impl Wallet {
                             "another copy of your key signed at this position: run `rrn wallet \
                              sync`, and if it re-anchors, confirm from the voucher again"
                                 .to_string()
+                        } else if forked {
+                            let again = match confirms.get(&record_hash) {
+                                Some(tx_id) => format!("confirm {tx_id} again"),
+                                None => "sign it again".to_string(),
+                            };
+                            format!(
+                                "either another copy of your key signed at its position, which \
+                                 the station records against you, or this answers that copy's \
+                                 entry of the same record. It stays pending: run `rrn wallet \
+                                 sync`. If that warns of another copy or lists this record, run \
+                                 `rrn wallet abandon {short}` and {again}, from the other copy \
+                                 if this one cannot sign; if it warns of nothing, `rrn wallet \
+                                 submit` settles which. If you cannot reach the station, `rrn \
+                                 wallet abandon {short}` stops carrying it."
+                            )
                         } else if awaiting_carried.contains(&record_hash) {
                             "it stays pending and is retried on the next submit".to_string()
                         } else {

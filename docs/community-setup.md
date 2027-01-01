@@ -446,7 +446,11 @@ payer's, or the copy its receiver carries) or the confirmation of a payment
 request stays pending. An `outbox-fork` refusal means another copy of the key
 signed at that position. When `rrn wallet submit` is told so, a confirmation is
 closed and has to be signed again, and a receiver's carried copy is kept but not
-sent again. The wallet says what to do. See the note on refused
+sent again. A fetched or carried receipt cannot say whose entry was refused, so
+it leaves a confirmation pending. If `rrn wallet sync` then warns of another copy
+or lists that record, abandon it and confirm again; otherwise `rrn wallet submit`
+settles it. A member who only uses couriers ends it with `rrn wallet abandon
+<hash>`. The wallet says what to do. See the note on refused
 payments in §6.2.
 If a confirmation can never succeed — say the member confirmed a payment whose
 sender lost their laptop before sending it —
