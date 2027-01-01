@@ -481,9 +481,7 @@ impl CaseRecords {
 
 /// A round's calling order. Fixed once the round opens, and the costly part of a
 /// panel: the pool is a scoring replay of the log prefix the round anchors at.
-struct Draw {
-    order: Vec<Address>,
-}
+type Draw = Vec<Address>;
 
 /// The rounds a case has opened, in order, as of `now`, each with its draw —
 /// round 0 at the opening record, then one per *valid* [`EquivocationReseat`]
@@ -531,7 +529,7 @@ fn rounds(
         if admitted.created_at < cur.closes_at(params) {
             continue;
         }
-        let panel = seat(case, records, cur, cur_draw, params, admitted.created_at);
+        let panel = panel_at(case, records, cur, cur_draw, params, admitted.created_at);
         if decision(&panel).is_some() {
             continue;
         }
@@ -596,9 +594,9 @@ fn draw(
 ) -> Result<Draw> {
     // The pool's electorate, ties and weights are bounded to the round's own
     // anchoring admission position (ADR-0022 §5 / ADR-0025 §2), so a juror
-    // established, or a weight lifted, by
-    // evidence admitted after this round opened cannot enter the round's panel,
-    // whatever timestamp that evidence back-dates to.
+    // established, or a weight lifted, by evidence admitted after this round
+    // opened cannot enter the round's panel, whatever timestamp that evidence
+    // back-dates to.
     let pool = eligible_pool_excluding(
         db,
         founders,
@@ -609,15 +607,13 @@ fn draw(
         station,
     )?;
     let digest = AppendLog::new(db).digest_through(round.anchor_seq)?;
-    Ok(Draw {
-        order: pool.calling_order(case.seed(&digest, anchor)),
-    })
+    Ok(pool.calling_order(case.seed(&digest, anchor)))
 }
 
 /// The panel called for `round` as of `now`: its draw, with every ballot
 /// admitted in that round — the derivation the ballot gate and every view key
 /// off.
-fn seat(
+fn panel_at(
     case: &EquivCase,
     records: &CaseRecords,
     round: &Round,
@@ -632,7 +628,7 @@ fn seat(
     };
     // A ballot counts only before the round closes.
     let until = round.closes_at(params).saturating_sub(1);
-    resolve_panel(&draw.order, &ballots, start, until, params, now)
+    resolve_panel(draw, &ballots, start, until, params, now)
 }
 
 /// The decision a panel has reached, if a majority has formed — mapping the
@@ -770,7 +766,7 @@ fn status_of(
     let (cur, draw) = rounds(db, founders, case, records, params, anchor, now, station)?
         .pop()
         .expect("round 0 is always present");
-    let panel = seat(case, records, &cur, &draw, params, now);
+    let panel = panel_at(case, records, &cur, &draw, params, now);
     let round_closes_at = cur.closes_at(params);
     let resolution = match terminal_of(snapshot, case).or_else(|| decision(&panel)) {
         Some(VerdictDecision::Overturn) => EquivResolution::Overturned,
@@ -783,7 +779,7 @@ fn status_of(
         round_opened_at: cur.opened_at,
         round_closes_at,
         panel,
-        eligible_pool_size: draw.order.len(),
+        eligible_pool_size: draw.len(),
         resolution,
     })
 }
@@ -918,7 +914,7 @@ pub fn append_equivocation_ballot(
     // Call the jury as of the ballot's **admission** instant (`admitted_at`), never
     // its asserted `cast_at` (ADR-0022), which is retained on the record as
     // testimony: beyond the future-dating bound above it enters no arithmetic.
-    let panel = seat(&case, &records, round_anchor, draw, params, admitted_at);
+    let panel = panel_at(&case, &records, round_anchor, draw, params, admitted_at);
     if !panel.may_rule(&juror) {
         return Err(Error::NotSeated);
     }

@@ -1,6 +1,6 @@
-//! End-to-end tests for the sortition jury: deterministic draw, recusal, verdict
-//! gating, majority enactment (uphold voids / reject settles), no-show redraw, and
-//! the fail-open lapse.
+//! End-to-end tests for the sortition jury: deterministic draw, ties, verdict
+//! gating, majority enactment (uphold voids / reject settles), reserves for silent
+//! jurors, and the fail-open lapse.
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{Keypair, SecretKey};
@@ -535,8 +535,8 @@ fn a_non_juror_verdict_is_refused() {
     let p = params();
     let seq = sequence(&db, &tx);
 
-    // seq[3] is in the redraw queue, not on the initial panel, so before any
-    // no-show it holds no live seat.
+    // seq[3] is a reserve, not one of the first three, so before anyone's time
+    // runs out it has not been called.
     let err = append_verdict(
         &db,
         &[],
@@ -1154,7 +1154,7 @@ fn grace_still_recuses_a_party_who_is_a_founder() {
 
 // --- Position-bounded pool, electorate, and weights (ADR-0022 §5) --------------
 //
-// The jury pool, its recusal graph, and every draw weight are computed over the log
+// The jury pool, its ties, and every draw weight are computed over the log
 // prefix ending at the dispute's admission seq, never the whole log filtered by
 // time. Nothing admitted after the dispute opened — whatever timestamp it back-dates
 // to (ADR-0022 §3 makes arbitrarily-old testimony legal) — may enter the pool,

@@ -290,10 +290,9 @@ impl<'a> AppendLog<'a> {
 
     /// Blake3 over the `content_hash` of every entry in `[1, seq]`, in log
     /// order: one value that changes with any record admitted up to `seq`.
-    /// Reads that column alone.
     ///
-    /// Only this log repeats it. A replica links entries in the order it
-    /// received them and can hold a different set (see
+    /// A replica links entries in the order it received them and can hold a
+    /// different set, so its digest can differ (see
     /// [`append_raw`](Self::append_raw)).
     pub fn digest_through(&self, seq: u64) -> Result<Hash> {
         let to = i64::try_from(seq).unwrap_or(i64::MAX);

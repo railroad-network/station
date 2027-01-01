@@ -181,10 +181,10 @@ pub fn resolve_panel(
 
     // The next called juror whose time has not yet been judged. Calls are made
     // in the order their predecessors' times run out, so one pass serves.
-    let mut due = 0;
+    let mut unjudged = 0;
     let mut call_reserves = |panel: &mut Panel, before: i64| {
         while panel.decision.is_none() {
-            let Some(juror) = panel.called.get(due).copied() else {
+            let Some(juror) = panel.called.get(unjudged).copied() else {
                 break;
             };
             let deadline = juror
@@ -198,7 +198,7 @@ pub fn resolve_panel(
                     .called
                     .extend(queue.next().map(|next| call(next, deadline)));
             }
-            due += 1;
+            unjudged += 1;
         }
     };
 

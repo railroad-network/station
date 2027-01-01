@@ -58,7 +58,7 @@ pub struct DisputedInfo {
     /// [`DisputeRecord`]: rrn_ledger::dispute::DisputeRecord
     pub opened_at: i64,
     /// The **admission log position** (`seq`) of the dispute entry — the prefix the
-    /// jury pool, its recusal graph, and every draw weight are bounded to (ADR-0022
+    /// jury pool, its ties, and every draw weight are bounded to (ADR-0022
     /// §5). Nothing admitted after this seq may enter the pool or shift a weight,
     /// whatever timestamp it claims, so a vouch or settlement back-dated past the
     /// dispute's open cannot pack the jury. Paired with [`opened_at`](Self::opened_at)
@@ -154,9 +154,10 @@ pub fn sortition_seed(tx_id: &TransactionId, log_digest: &Hash, anchor: &[u8]) -
 /// (ADR-0043 §2), each member with their draw weight.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pool {
-    /// The electorate's members with no tie to a party.
+    /// The electorate's members with no tie to a principal: a party, or an
+    /// equivocation case's subject.
     pub untied: Vec<(Address, u64)>,
-    /// The electorate's members with a tie to a party.
+    /// The electorate's members with a tie to a principal.
     pub tied: Vec<(Address, u64)>,
     /// Enrolled founders outside the electorate against whom no proven
     /// equivocation stands.
@@ -246,8 +247,7 @@ pub fn eligible_pool(
 /// injured payees). A tie to one of the `principals` (the parties, or the
 /// subject) moves a member into a later group. Weights are raw standing as of
 /// `at_time`, floored at 1 so a zero-standing founder stays selectable. The pool
-/// may be smaller than a panel; the caller treats an unseatable jury as a case
-/// that will lapse.
+/// may be smaller than a panel.
 ///
 /// The electorate, the ties and the weights are all computed over only the log
 /// prefix `[1, max_seq]` (ADR-0022 §5), so nothing admitted after the case opened
@@ -286,8 +286,7 @@ pub fn eligible_pool_excluding(
         };
         group.push(weigh(member));
     }
-    // A founder the charter lists twice is still one founder.
-    let reserves: HashSet<&Address> = founders
+    pool.founders = founders
         .iter()
         .filter(|f| {
             !electorate.contains(f)
@@ -295,13 +294,13 @@ pub fn eligible_pool_excluding(
                 && ctx.is_enrolled(f)
                 && !ctx.has_standing_equivocation(f, at_time)
         })
+        .map(weigh)
         .collect();
-    pool.founders = reserves.into_iter().map(weigh).collect();
     Ok(pool)
 }
 
-/// The order a dispute's jury is called in, fixed by the log through the
-/// dispute's own entry.
+/// The order a dispute's jury is called in: drawn over the pool as of the
+/// dispute's own entry, with the `anchor` and `founders` the caller supplies.
 pub fn calling_order(
     db: &Database,
     founders: &[Address],

@@ -65,8 +65,7 @@ use rrn_storage::log::AppendLog;
 pub const PANEL_SIZE: usize = 3;
 
 /// How long after being called a juror has to rule before one more member is
-/// called as well (ADR-0043 §4). The late juror may still rule. Must be shorter
-/// than the overall resolution window so reserves can be called inside it.
+/// called as well (ADR-0043 §4). The late juror may still rule.
 pub const DEFAULT_JUROR_RESPONSE_SECONDS: i64 = 3 * 24 * 3600;
 
 /// How long the jury waits for the other party's answer before it starts without

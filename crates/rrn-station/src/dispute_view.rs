@@ -204,9 +204,6 @@ pub fn dispute_view(
         })
         .collect();
 
-    // The jury exactly as resolution derives it — keyed on the admitted dispute
-    // time, never the party's signed `opened_at` (ADR-0022), so this view cannot
-    // drift from the resolution path.
     let info = disputed_info_from_snapshot(&snapshot, tx_id)?;
     let jury = jury(db, founders, tx_id, &info, params, anchor, now, station)?;
     let panel = jury.panel.sitting().map(dispute_seat).collect();
@@ -394,8 +391,8 @@ pub struct EquivocationCaseView {
     pub round_opened_at: i64,
     /// Unix seconds the current round's window closes.
     pub round_closes_at: i64,
-    /// The current round's jurors, as in [`DisputeDetail::panel`]. A verdict is
-    /// `overturn`,
+    /// The current round's jurors, as in [`DisputeDetail::panel`]. A verdict
+    /// is `overturn`,
     /// `confirm`, or `awaiting`.
     pub panel: Vec<PanelSeatView>,
     /// How many members were eligible for the current round's draw.

@@ -511,7 +511,7 @@ enum DisputeCmd {
         #[arg(long)]
         evidence: Option<String>,
     },
-    /// Cast the station wallet's juror verdict (it must have been called).
+    /// Cast the station wallet's juror verdict (the wallet must have been called).
     Rule {
         /// The hex id of the disputed transaction.
         tx_id: String,
@@ -561,8 +561,8 @@ enum EquivocationCmd {
         /// The hex id of any equivocation record attached to the case.
         case_id: String,
     },
-    /// Cast the station wallet's ballot in the case's current round (must hold
-    /// a live seat).
+    /// Cast the station wallet's ballot in the case's current round (the wallet
+    /// must have been called).
     Rule {
         /// The hex id of any equivocation record attached to the case.
         case_id: String,

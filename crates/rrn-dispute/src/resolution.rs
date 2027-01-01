@@ -79,8 +79,7 @@ pub struct Jury {
     pub pool_size: usize,
 }
 
-/// The [`Jury`] of a dispute as of `now` — the one derivation the write gates,
-/// the resolve sweep and the views share.
+/// The [`Jury`] of a dispute as of `now`.
 ///
 /// The jury is first called when the other party's answer is admitted, or
 /// [`answer_seconds`](DisputeParams::answer_seconds) after the dispute, whichever
