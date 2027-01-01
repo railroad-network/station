@@ -847,13 +847,13 @@ IDENTITY LAYER
 > | Full internet / LAN | Phones ↔ station over the sealed channel on the local network; couriers' phones submit carried bundles. | No inter-community sync (Phase 3). |
 > | Partial / regional | Reticulum over TCP links via the supervised `rnsd` sidecar (ADR-0026); station-originated bundle push with receipt correlation; airtime-budgeted, money first. | Propagation-node (LXMF `PROPAGATED`) store-and-forward with neither endpoint online is not exercised. |
 > | Local network only | Wi-Fi to the station. | Bluetooth mesh is not built. |
-> | LoRa | RNode radio templated from `[lora.rnode]`; bench-verified over the air (2026-09-11); sustained ≈ 2.5 B/s at the EU 1 % duty cycle, paced economic-first. | Human field sign-off pending; the member-side outbox export the round-trip needed now exists (`rrn wallet export`, ADR-0028), so a full payment round-trip is software-provable — only the field sign-off remains. |
+> | LoRa | RNode radio templated from `[lora.rnode]`; bench-verified over the air (2026-09-11); by default no airtime limit (ADR-0013 Clarification), paced at about 74 bytes a second at SF8, economic-first. | Human field sign-off pending; the member-side outbox export the round-trip needed now exists (`rrn wallet export`, ADR-0028), so a full payment round-trip is software-provable — only the field sign-off remains. |
 > | Complete isolation | Paper/QR end to end (bundles, receipts, certificates, credential cards); SMS codec, sender registry, and relay against a mock gateway. | The SMS modem gateway is not built. Conductors as *inter*-community carriers are Phase 3. |
 >
 > The automated proof that a community reconciles after a 72-hour loss over
 > courier, paper, and a lossy radio model is `docs/phase-2-exit-evidence.md`.
 
-**LoRa (Long Range radio)** achieves 5-15km range at very low power. The raw ~250 bytes per second is further reduced by legal duty-cycle limits (e.g. 1% on EU 868 MHz — sustained throughput closer to single-digit bytes/second, budgeted honestly in the Phase 2 plan), which is still enough for credit transactions, governance votes, and identity attestations — the economic backbone of the system. Communities stay economically connected when the internet is entirely gone.
+**LoRa (Long Range radio)** achieves 5-15km range at very low power. Of the raw ~250 bytes per second, a station by default takes about 74 of its own frames, half of what is left once the radio protocol and replies are counted, and far fewer at a higher spreading factor or under a duty cycle an operator sets. That is still enough for credit transactions, governance votes, and identity attestations — the economic backbone of the system. Communities stay economically connected when the internet is entirely gone.
 
 ### 10.4 Consensus Layer
 

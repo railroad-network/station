@@ -4761,26 +4761,23 @@ now runs a second, unaudited runtime and process.
   `restarting`. The adapter announces when it starts, once more 20 seconds
   later (Reticulum 1.5.2 can drop the first announcement it sees from a
   destination), and then every ten minutes, give or take one. The station's
-  airtime budget does not see Reticulum's own traffic; the radio's limit does
-  (see the physical radio interface below). By formula, not yet measured on a
-  radio, an idle station at SF8 and 125 kHz transmits 0.15 % of an hour alone
-  in its first hour and 0.11 % after it, and at most 0.71 % however many others
-  it hears (`docs/lora-radio-bringup.md`). It repeats announcements that reach
-  it, by radio relay or TCP link, so a station with both a radio and TCP
-  interfaces puts the TCP side's announcements on the air. The generated
-  config's `announce_cap` holds those repeats, other than answers to path
-  requests, to half the duty cycle as a share of the bit rate, so they cannot
-  use up the radio's hour. `rnsd`'s output is read the same way as the
+  pacer does not see Reticulum's own traffic. It repeats announcements that
+  reach it, by radio relay or TCP link, so a station with both a radio and TCP
+  interfaces puts the TCP side's announcements on the air; Reticulum's own cap
+  holds those repeats, other than answers to path requests, to 2 % of the bit
+  rate, or to half the duty cycle if that is lower and one is set. By formula,
+  not yet measured on a radio, an idle station at SF8 and 125 kHz transmits
+  0.11 % of an hour alone, and about 2.4 % however many others it hears
+  (`docs/lora-radio-bringup.md`). `rnsd`'s output is read the same way as the
   adapter's: 512 bytes of a line, 20 lines in 10 seconds for each stream,
   control characters escaped.
 - *Residual:* the same sender can fill `rnsd`'s rate limit, so its own
   diagnostics, including why a radio did not come up, can be among the lines not
-  recorded. Anyone sending a few dozen new identities an hour can fill the
-  repeat cap and stop honest stations further off from being repeated at all;
-  stations in radio range are still heard. At SF10 in the first hour, and at
-  SF12 always, idle announcements pass 1 % by formula, and the radio holds what
-  is over. A station whose Reticulum config predates `announce_cap` keeps
-  Reticulum's default of 2 % of the bit rate, above a 1 % limit.
+  recorded. Anyone sending more than about 120 new identities an hour (SF8, by
+  Reticulum's cap) can fill the repeat cap and stop honest stations further off
+  from being repeated at all; stations in radio range are still heard. A
+  Reticulum config is never rewritten, so an `announce_cap` or airtime limit
+  written into it stays until the operator removes it.
 
 #### Denial of service — a station that stops hearing its adapter
 
@@ -4844,35 +4841,35 @@ now runs a second, unaudited runtime and process.
   metadata and the carried records, which are signed but not encrypted at the
   application layer (bundles and receipts are cleartext); the outer Reticulum link
   encryption is a bonus layer only.
-- *Mitigation — airtime:* the generated radio stanza sets the radio's own
-  long-term airtime limit from `[lora] duty_cycle_percent` (1 % unless the
-  operator sets another) and a 15-second limit of 33 %, or the long-term figure
-  if that is higher. It also sets `announce_cap` to half that duty cycle (at
-  most 2). A radio configured with a duty cycle below 0.01 % (which the radio
-  reads as no limit) or above 100 % (which Reticulum refuses) stops the station
-  at start. ESP32 and nRF52 boards count everything they transmit, Reticulum's
-  traffic included, and stop starting transmissions at a limit.
-- *Residual — what the limit does not do (read from Reticulum 1.5.2 and RNode
-  firmware 1.86, not observed on a radio):* nothing checks that the radio
-  applied it, and older AVR boards enforce none. An existing Reticulum config is
-  never rewritten, so a station whose config predates the limit has none until
-  the operator adds it. The queue goes out in one go once the limit clears, so
-  an hour can end over by about one queue (6 kB, some 17 seconds at SF8). While
-  held, the radio keeps about one queue and discards the rest without telling
-  the station, whose pushes stay `queued`. At the default pacing budget a
-  station with a full queue of traffic asks about 1.5 % at SF8, so this is the
-  ordinary busy case, not a fault. A stranger who makes the station answer, with
-  messages it replies to or with path requests, can use up its hour, after which
-  it sends nothing until the limit clears. On ESP32 boards the counts start from
-  zero when the radio is restarted.
+- *Mitigation — airtime:* by default nothing limits how long the radio is on
+  air (ADR-0013 Clarification). The station paces the frames it hands to
+  Reticulum, by default at half of what the channel carries with the replies
+  counted, worked out from the radio settings (about 74 frame bytes a second at
+  SF8 and 125 kHz). That keeps the radio's queue from overflowing and leaves
+  room for hearing replies and for a second busy station. An operator who sets
+  `[lora] duty_cycle_percent` also has the generated radio stanza carry the
+  radio's own long-term limit, a 15-second limit of 33 % (or the long-term
+  figure if higher) and `announce_cap` at half the duty cycle (at most 2); a
+  radio configured with a duty cycle below 0.01 % (which the radio reads as no
+  limit) or above 100 % (which Reticulum refuses) stops the station at start.
+- *Residual — what pacing does not do (read from Reticulum 1.5.2 and RNode
+  firmware 1.86, not observed on a radio):* the radio holds about 6 kB unsent
+  and discards the rest without telling the station, whose pushes stay
+  `queued`. The pacer counts only the station's own frames, its airtime figures
+  are a formula, and it does not know how many other stations are busy. Where a
+  limit is set, nothing checks that the radio applied it, older AVR boards
+  enforce none, a station whose Reticulum config has no limit lines gets none
+  until the operator adds them, and the station does not say when the radio is
+  holding back. A radio that never stops transmitting is easier to
+  direction-find.
 - *Residual risk:* **spectrum compliance is the operator's responsibility per
-  geography**. Frequency and power cannot be enforced in code, and the duty cycle
-  is only as right as the configured figure — the runbook carries the regional
-  table and citations, and ADR-0017 flagged this as the long pole. RF metadata
-  exposure and physical location disclosure via direction-finding are inherent to
-  radio and are not mitigated; a community under a physical-seizure or RF-hunting
-  threat should weigh whether to transmit at all (paper/courier remain the fallback).
-  Jamming degrades to a connectivity event, never a correctness one.
+  geography**. Frequency and power cannot be enforced in code — the runbook
+  carries the regional table and citations — and no transmit rule is applied
+  unless the operator sets a duty cycle. RF metadata exposure and physical
+  location disclosure via direction-finding are inherent to radio and are not
+  mitigated; a community under a physical-seizure or RF-hunting threat should
+  weigh whether to transmit at all (paper/courier remain the fallback). Jamming
+  degrades to a connectivity event, never a correctness one.
 
 **Distribution posture (open-source check, ADR-0013 → ADR-0026).** `rnsd` is a
 **separately operator-installed** runtime dependency
@@ -4988,15 +4985,14 @@ correctness of identity→destination routing.
 #### Denial of service — announce storms, jamming, and backpressure
 
 - *Threat:* Reticulum's own announces/path-requests, or a flood of low-value
-  traffic, crowd the ~250 B/s channel and starve ledger traffic; or a radio jammer
-  denies the link outright.
+  traffic, crowd a channel of a few hundred bytes a second and starve ledger
+  traffic; or a radio jammer denies the link outright.
 - *Mitigation:* the airtime budgeter drains **strict priority** — economic
   (tx/cert/receipt) before governance before bulk — so money keeps moving under
   load; economic frames are never dropped (backpressure is surfaced to the caller,
   not swallowed), while bulk yields (oldest-dropped, starvable) *by design*.
-  Reticulum's own control traffic shares the channel outside that budget; the
-  radio's airtime limit covers it, and **measuring its real cost on a live LoRa
-  link is a field-test item**. Radio jamming is an availability residual with no
+  Reticulum's own control traffic shares the channel outside that budget, and
+  **measuring its real cost on a live LoRa link is a field-test item**. Radio jamming is an availability residual with no
   transport-layer fix: the mitigation is the lower rung of the degradation ladder — **paper
   fallback** (paper), which no jammer reaches.
 - *Mitigation — forged partials and receipts cannot pin the airtime:* reply
@@ -5009,20 +5005,33 @@ correctness of identity→destination routing.
   starve another peer's receipt or ack. A receipt lost to an outage is
   re-obtained: once the reply's 1 h lifetime ends, a re-sent bundle is rebuilt
   and answered again. A stalled
-  partial is re-requested with exponential backoff (at most every 30 minutes) and
-  at most eight times; live radio partials expire after 6 h (at most 32 tracked),
+  partial is re-requested once 30 s pass without a new chunk, then with
+  exponential backoff (at most every 30 minutes) and at most eight times; live radio partials expire after 6 h (at most 32 tracked),
   and at the cap the source holding the most partials loses its oldest, so one
   identity's forged partials cannot evict a sender that holds fewer.
   The outbound retransmit cache is capped (256 payloads in total, 16 per peer),
   and a reply receipt is dropped 1 h after the peer last asked for it, or after
   eight unanswered pokes. A frame the
-  adapter drops before transmission (an unknown destination identity) is reported
-  back and refunds its airtime.
+  adapter drops before transmission (an unknown destination identity, or a copy
+  of a frame LXMF has not finished sending) is reported back and refunds its
+  airtime.
+- *Two or three busy stations:* nothing coordinates their pace. In a simulation
+  of one shared SF8 channel over real `rnsd` and this adapter, without
+  collisions, with ten 1.7 kB bundles from each, one station was done in 5
+  minutes, two in 8 and three in 19; all arrived. With three, each bundle cost
+  about 60 % more channel time than with two, most of it on repeated requests.
+  Collisions on a real channel would add to that. While others keep the channel
+  busier than this, frames the pacer has handed over wait in the adapter, and
+  Reticulum starts the waiting ones in no set order, so money-before-bulk holds
+  only among frames still in the pacer.
 - *Residual:* LXMF stamps are off (`enforce_stamps=False`; ADR-0026 §7 is open),
   so an identified sender still pays nothing per message.
   `RNS.Transport.request_path` traffic, which the adapter sends for a message
-  from an unrecalled identity, is outside the station's budget; the radio's
-  limit covers it. The adapter bounds it at one request per unknown sender per
+  from an unrecalled identity, is outside the station's budget. With no duty
+  cycle set there is also no hourly ceiling: every reply, request and re-send
+  above is bounded in number, but a stranger who keeps asking can keep an
+  otherwise idle station transmitting at its default pace. The adapter bounds
+  path requests at one request per unknown sender per
   10 minutes and six a minute across all senders, so forged messages cannot set
   its rate, but they can spend the shared six. The request is what makes a
   ten-minute announcement safe: a station that has forgotten a sender (restarted
@@ -5052,7 +5061,7 @@ correctness of identity→destination routing.
   re-obtained by re-sending the bundle once the flood ends. For receipts this is
   a regression from the earlier pacer (1ae010c): of the 12 cases measured, the
   honest receipt came later in 8, sooner in 2, and never in either version in
-  the other 2. In simulation, an honest peer sent a 1200 B bundle, re-sent it
+  the other 2. In simulation at a 2.5 B/s budget (a 1 % duty cycle), an honest peer sent a 1200 B bundle, re-sent it
   hourly, and waited for a receipt of the size shown, while a flood sent a
   one-chunk bundle that earns a reply every N seconds, each from a new identity.
   Each cell is the second the honest receipt arrived within a 12 h horizon:
@@ -5728,7 +5737,8 @@ entry citing its ADR or the section that owns it.
   Information disclosure; `docs/spec/sms-carrier.md` §6). Sealing is backlog.
 - **Radio exposes traffic timing and the transmitter's location**, jamming is
   unmitigable at the transport layer, and spectrum compliance is the operator's
-  per geography (`docs/lora-radio-bringup.md`). Bulk traffic may starve under
+  per geography, with no transmit limit unless they set one
+  (`docs/lora-radio-bringup.md`). Bulk traffic may starve under
   sustained economic load by design.
 - **Encrypted at-rest storage is opt-in, Linux-only, and defends a powered-off
   node only.** The default plaintext profile leaves the ledger, memos, and vouch

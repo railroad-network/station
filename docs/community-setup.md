@@ -1364,9 +1364,11 @@ Two electronic carriers sit between "Wi-Fi to the station" and "paper":
 - **LoRa radio via Reticulum** — the station supervises a Reticulum daemon and,
   with an RNode-class radio attached, can push bundles to and receive them from
   another station or a member's radio, kilometres away with no infrastructure.
-  Bring-up, spectrum compliance (your responsibility, per region), and the field
+  Bring-up, frequency and power (your responsibility, per region), and the field
   acceptance checklist are in [the LoRa radio bring-up
   guide](lora-radio-bringup.md). Watch a push cross with `rrn dtn status`.
+  The station limits no airtime by default; if you have to follow a local
+  transmit rule, set `[lora] duty_cycle_percent` (`1.0` for the EU 868 MHz band).
   The radio is **off unless you configure it** (`[lora.rnode]` has no default
   frequency or power, on purpose).
 - **SMS** — a phone with cellular text but no data can text its records to the
