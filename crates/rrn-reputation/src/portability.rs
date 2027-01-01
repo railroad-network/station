@@ -560,7 +560,9 @@ mod tests {
     use super::*;
     use rrn_crypto::serialize::from_canonical_bytes_if_kind;
     use rrn_crypto::serialize::to_canonical_bytes;
+    use rrn_ledger::dispute::DisputeRecord;
     use rrn_ledger::enrollment::EnrollmentBasis;
+    use rrn_ledger::state::{CancelReason, CancellationRecord};
     use rrn_storage::log::StoredPayload;
 
     use crate::testutil::{establish_members, settle_trade, vouch, WEEK};
@@ -629,6 +631,60 @@ mod tests {
             expected.attestation_accuracy > 0.0,
             "the fixture must score"
         );
+    }
+
+    /// A payer disputes a payment the member confirmed, and the dispute is upheld
+    /// (ADR-0046). The member's own history has to carry that penalty.
+    #[test]
+    fn a_history_carries_the_disputes_its_member_lost() {
+        let (member, payer, station) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let db = fresh_db();
+        enroll(&db, &station, &member);
+        enroll(&db, &station, &payer);
+        // Few enough that the unanchored cap of 1.0 hides nothing.
+        for w in 0..2 {
+            settle_trade(&db, &station, &payer, &member, w, (w as i64 + 1) * WEEK);
+        }
+
+        let mut log = AppendLog::new(&db);
+        let proposal =
+            TransactionProposal::new(addr(&payer), addr(&member), 300, None, 2, 1, i64::MAX / 2);
+        let pid = proposal.id;
+        log.append(SignedPayload::sign(proposal, &payer), 0)
+            .unwrap();
+        let confirmation = TransactionConfirmation {
+            proposal_id: pid,
+            confirmer: addr(&member),
+            confirmed_at: 5 * WEEK,
+        };
+        log.append(SignedPayload::sign(confirmation, &member), 0)
+            .unwrap();
+        let dispute = DisputeRecord {
+            proposal_id: pid,
+            raiser: addr(&payer),
+            reason: "goods never arrived".into(),
+            evidence_hash: None,
+            opened_at: 5 * WEEK,
+        };
+        log.append(SignedPayload::sign(dispute, &payer), 0).unwrap();
+        let cancellation = CancellationRecord {
+            proposal_id: pid,
+            reason: CancelReason::DisputeUpheld,
+            cancelled_at: 5 * WEEK,
+        };
+        log.append(SignedPayload::sign(cancellation, &station), 0)
+            .unwrap();
+
+        let now = 5 * WEEK;
+        let at_the_station = ScoringContext::unbounded(&db, &station.public_key())
+            .unwrap()
+            .score(&addr(&member), now);
+        let history = export_history_at(&db, &addr(&member), &station, now).unwrap();
+        assert_eq!(verify_history(&history).unwrap(), at_the_station);
     }
 
     #[test]
