@@ -218,6 +218,7 @@ jobs:
       - run: cargo fuzz run wallet_decrypt      -- -max_total_time=60
       - run: cargo fuzz run address_parse       -- -max_total_time=60
       - run: cargo fuzz run sealed_delivery     -- -max_total_time=60
+      - run: cargo fuzz run dtn_receipt         -- -max_total_time=60
 
   reticulum-spike:
     name: reticulum-spike

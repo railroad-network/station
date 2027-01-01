@@ -3414,6 +3414,88 @@ async fn a_damaged_confirmation_of_a_request_is_not_exported() {
     h.shutdown().await;
 }
 
+/// A receipt file for `home`, signed by `h`'s station as a later station might
+/// sign one: it refuses `record_hash` for a reason this version does not know.
+fn refused_for_a_later_reason(h: &Harness, home: &Path, record_hash: &str, at: i64) -> PathBuf {
+    let station = h._dir.path().join(rrn_station::station::WALLET_FILE);
+    let station = WalletContents::load_from_file(&station, STATION_PASS).unwrap();
+    let station = Keypair::from_secret(station.secret_key.clone());
+
+    let mut outcome = dcbor::Map::new();
+    let record_hash = rrn_station::core::unhex(record_hash).unwrap();
+    outcome.insert("record_hash", dcbor::CBOR::to_byte_string(record_hash));
+    outcome.insert("outcome", "refused");
+    outcome.insert("reason", "some-later-reason");
+    let mut body = dcbor::Map::new();
+    body.insert("kind", "rrn.dtn.receipt");
+    body.insert("station", Address::from_public_key(station.public_key()));
+    body.insert("outcomes", vec![dcbor::CBOR::from(outcome)]);
+    body.insert("received_at", at);
+    let body = dcbor::CBOR::from(body).to_cbor_data();
+
+    let mut envelope = dcbor::Map::new();
+    let signer = station.public_key().to_bytes();
+    envelope.insert("signer", dcbor::CBOR::to_byte_string(signer));
+    let signature = station.sign(&body).to_bytes();
+    envelope.insert("sig", dcbor::CBOR::to_byte_string(signature));
+    envelope.insert("body", dcbor::CBOR::to_byte_string(body));
+    let envelope = dcbor::CBOR::from(envelope).to_cbor_data();
+
+    let file = home.join(format!("later-{at}.txt"));
+    std::fs::write(&file, sealed_to(home, &hex(&envelope))).unwrap();
+    file
+}
+
+/// A payment refused for a reason the wallet does not know stays queued and
+/// guarded, and keeps its number, however often the receipt is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reason_the_wallet_does_not_know_keeps_the_payment() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    let (_, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &seller, "1.00"]).await;
+    let tx = pending_hashes(&home).await.remove(0);
+    let receipt = refused_for_a_later_reason(&h, &home, &tx, now_secs());
+    let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
+
+    for reading in 1..=2 {
+        let said = wsaid(&home, &apply).await;
+        assert!(said.contains("does not know"), "{reading}: {said}");
+        assert_eq!(pending_rows(&home, &member), 1, "{reading}");
+        assert_eq!(refused_on_record(&home).await, 1, "{reading}");
+        let status = wjson(&home, &["status"]).await;
+        assert_eq!(status["nonce_cursor"], 1, "{reading}: {status}");
+        let again = wfail(&home, Some(PASS), &["pay", &seller, "1.00"]).await;
+        assert!(again.contains("not signed"), "{reading}: {again}");
+    }
+
+    // The station takes it by another way, and `sync` hears of it from the
+    // listing alone. The old answers, read after that, change nothing.
+    let (_, delivery) = exported(&home, &dir.path().join("sheets")).await;
+    courier_submits(&h, &delivery).await;
+    wjson(&home, &["sync", "--no-receipts"]).await;
+    let settled = wjson(&home, &["status"]).await;
+    assert_eq!(
+        settled["refused_payments"][0]["admitted"], true,
+        "`sync` settles it: {settled}"
+    );
+    let later = refused_for_a_later_reason(&h, &home, &tx, now_secs() + 1);
+    for file in [&receipt, &later] {
+        let apply = ["receipts", "apply", "--in", file.to_str().unwrap()];
+        wjson(&home, &apply).await;
+        let status = wjson(&home, &["status"]).await;
+        assert_eq!(status["nonce_cursor"], settled["nonce_cursor"], "{status}");
+        assert_eq!(
+            status["refused_payments"], settled["refused_payments"],
+            "{status}"
+        );
+    }
+    h.shutdown().await;
+}
+
 /// A `sync` that cannot add the station's position to the outbox says so in the
 /// member's words, changes nothing, and works once the fault is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

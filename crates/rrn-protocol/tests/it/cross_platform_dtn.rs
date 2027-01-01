@@ -1,17 +1,14 @@
 //! Cross-platform DTN wire fixtures.
 //!
 //! One fully-populated, byte-stable vector for each of the three wire records —
-//! an outbox entry, a carriage bundle, and a station delivery receipt — so the
-//! mobile repo can verify it produces **byte-identical** canonical dCBOR and
-//! signatures (ADR-0002/ADR-0020). Deterministic (blake3-derived seeds + RFC
-//! 8032 Ed25519), reproducible bit-for-bit.
+//! an outbox entry, a carriage bundle, and a station delivery receipt — so that
+//! another implementation can verify it produces **byte-identical** canonical
+//! dCBOR and signatures (ADR-0002/ADR-0020), and the envelopes a receipt reader
+//! must take or refuse (ADR-0053). Deterministic (blake3-derived seeds + RFC
+//! 8032 Ed25519), reproducible bit-for-bit. The mobile repo holds no copy.
 //!
-//! This mirrors the repo's established `cross_platform_*.json` fixture
-//! convention (regen + committed-in-sync check) rather than the ticket's loose
-//! `.hex`-file sketch, so the mobile side reads one JSON the same way it reads
-//! the ledger's `cross_platform_signed_payload.json`. Regenerate with:
+//! Regenerate with:
 //!   RRN_REGEN=1 cargo test -p rrn-protocol --test it cross_platform_dtn
-//! then copy `tests/fixtures/cross_platform_dtn.json` into the mobile repo.
 
 use std::path::PathBuf;
 
@@ -101,6 +98,7 @@ struct Fixture {
     outbox_entry: OutboxVector,
     bundle: BundleVector,
     receipt: ReceiptVector,
+    receipt_reading: Vec<ReadingVector>,
 }
 
 /// A signed outbox entry for `device` at `position`, wrapping a demo record the
@@ -221,7 +219,79 @@ fn build_fixture() -> Fixture {
         outbox_entry: build_outbox_vector().0,
         bundle: build_bundle_vector(),
         receipt: build_receipt_vector(),
+        receipt_reading: build_reading_vectors(),
     }
+}
+
+/// Receipt envelopes a reader must take or refuse (ADR-0053), all signed by the
+/// receipt vector's station.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct ReadingVector {
+    case: String,
+    envelope_hex: String,
+    /// `true` when a reader takes it: the signature verifies over the body.
+    accepted: bool,
+}
+
+fn build_reading_vectors() -> Vec<ReadingVector> {
+    let station = keypair("rrn-dtn-fixture:v1:station:", 0);
+    let body = to_canonical_bytes(build_receipt());
+    let envelope = |body: &[u8], beside: bool| {
+        let mut m = Map::new();
+        m.insert(
+            "signer",
+            CBOR::to_byte_string(station.public_key().to_bytes()),
+        );
+        m.insert("sig", CBOR::to_byte_string(station.sign(body).to_bytes()));
+        m.insert("body", CBOR::to_byte_string(body));
+        if beside {
+            m.insert("note", "unsigned");
+        }
+        CBOR::from(m).to_cbor_data()
+    };
+    let edited = |edit: &dyn Fn(&mut Map)| {
+        let CBORCase::Map(mut map) = CBOR::try_from_data(&body).unwrap().into_case() else {
+            panic!("a receipt body is a map");
+        };
+        edit(&mut map);
+        CBOR::from(map).to_cbor_data()
+    };
+    let later_key = edited(&|map| map.insert("later_key", 1));
+    let later_slug = edited(&|map| {
+        let mut outcome = Map::new();
+        outcome.insert("record_hash", CBOR::to_byte_string([7u8; 32]));
+        outcome.insert("outcome", "refused");
+        outcome.insert("reason", "some-later-reason");
+        map.insert("outcomes", vec![CBOR::from(outcome)]);
+    });
+    // Nothing may follow the one item a body is.
+    let mut trailing = body.clone();
+    trailing.push(0);
+    [
+        (
+            "a key the reader does not know",
+            envelope(&later_key, false),
+            true,
+        ),
+        (
+            "a slug the reader does not know",
+            envelope(&later_slug, false),
+            true,
+        ),
+        (
+            "a body with a byte after it",
+            envelope(&trailing, false),
+            false,
+        ),
+        ("a key beside the signed body", envelope(&body, true), false),
+    ]
+    .into_iter()
+    .map(|(case, bytes, accepted)| ReadingVector {
+        case: case.to_string(),
+        envelope_hex: hex::encode(bytes),
+        accepted,
+    })
+    .collect()
 }
 
 fn fixture_path() -> PathBuf {
@@ -250,7 +320,7 @@ fn committed_fixture_is_in_sync() {
     assert_eq!(
         committed, generated,
         "fixture drift — regenerate with RRN_REGEN=1 cargo test -p rrn-protocol \
-         --test it cross_platform_dtn, then copy the JSON into the mobile repo"
+         --test it cross_platform_dtn"
     );
 }
 
@@ -328,4 +398,11 @@ fn committed_bytes_match_the_typed_encoders() {
         hex::encode(receipt::encode_signed(&signed_receipt)),
         fx.receipt.envelope_hex
     );
+
+    for vector in &fx.receipt_reading {
+        let bytes = hex::decode(&vector.envelope_hex).unwrap();
+        let taken = receipt::decode_signed(&bytes)
+            .is_ok_and(|r| *r.signer() == station.public_key() && r.verify().is_ok());
+        assert_eq!(taken, vector.accepted, "{}", vector.case);
+    }
 }

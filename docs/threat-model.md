@@ -2078,8 +2078,18 @@ ingest path against oversized carriage.
 - *Mitigation:* `Bundle::decode` enforces documented bounds — `MAX_BUNDLE_BYTES`
   (4 MiB, checked before the CBOR is walked) and `MAX_BUNDLE_ENTRIES` (512) —
   and refuses non-canonical CBOR (dCBOR rejects non-shortest integers,
-  indefinite lengths, unsorted keys). A receipt's refusal reason is a closed set
-  of bounded slugs (`RefusalReason`), never attacker-controlled free text.
+  indefinite lengths, unsorted keys). A receipt's refusal reason is a slug of at
+  most 64 bytes of `a-z`, `0-9` and `-`, never free text, and one the reader does
+  not know is shown as no more than that.
+- *Threat: a receipt altered after the station signed it, through a reader that
+  reads less than was signed* (ADR-0053).
+- *Mitigation:* a reader checks the signature over the body bytes it received,
+  which must be canonical dCBOR, in an envelope of exactly signer, signature and
+  body. The keys it ignores are signed by the station, so only the station can
+  put one there.
+- *Residual risk:* a later station could give an added key a meaning an older
+  reader does not act on. The rule is that an added key is advisory, and nothing
+  enforces it but review.
 - *Residual risk:* a carrier can still present many separate in-bound bundles;
   per-member rate-limiting at the ingest edge was not built in Phase 2 and is a
   [known limitation](#known-limitations), not this pure-data layer's concern.

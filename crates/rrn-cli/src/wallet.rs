@@ -3803,7 +3803,13 @@ impl Wallet {
                 // is still good at the one that issued it.
                 let elsewhere =
                     *reason == RefusalReason::CertUnknown && !self.previous_stations()?.is_empty();
-                let stays = if elsewhere {
+                // A reason this version does not know settles nothing, not even
+                // for an ordinary proposal: nothing says its number is free or
+                // used, or that it paid nothing.
+                let unknown = *reason == RefusalReason::Unrecognized;
+                let stays = if unknown {
+                    oversize.is_none()
+                } else if elsewhere {
                     true
                 } else if carried.contains_key(&record_hash) {
                     refused::delivery(&outcome.disposition) == Delivery::Retry
@@ -3841,7 +3847,11 @@ impl Wallet {
                             }
                         }
                         let short = short_hex(&record_hash);
-                        let next = if elsewhere {
+                        let next = if unknown {
+                            "the station gave a reason this version of `rrn` does not know. It \
+                             stays pending, so do not pay or sign it again; update `rrn`"
+                                .to_string()
+                        } else if elsewhere {
                             "this station did not issue its certificate, so it stays in your \
                              outbox for the one that did"
                                 .to_string()
@@ -5152,6 +5162,9 @@ fn blocked_message(blocker: &Refused, remedy: &str, now: i64) -> String {
     };
     let why = match blocker.reason.as_str() {
         refused::UNANSWERED => refused::UNANSWERED.to_string(),
+        slug if slug == RefusalReason::Unrecognized.as_slug() => {
+            "refused for a reason this version does not know".to_string()
+        }
         reason => format!("refused {reason}"),
     };
     format!(

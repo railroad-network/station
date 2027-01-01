@@ -291,8 +291,13 @@ impl Numbering {
             self.refused
                 .sort_by_key(|r| (r.signed.number(), r.signed.record_hash));
             // A final reason here judges only the carriage, and may name a
-            // record the log already holds, so `sync` sets the cursor.
-            if !reason.is_final() && *reason != RefusalReason::NonceGap {
+            // record the log already holds, so `sync` sets the cursor. So it
+            // does for a reason this version does not know.
+            let leaves_the_number = matches!(
+                reason,
+                RefusalReason::NonceGap | RefusalReason::Unrecognized
+            );
+            if !reason.is_final() && !leaves_the_number {
                 if let Some(number) = signed.number() {
                     self.free(number);
                 }
