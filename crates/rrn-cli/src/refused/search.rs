@@ -678,6 +678,14 @@ impl Search {
             asked_at: self.scene.time(s.phase),
         });
         self.mark_admitted(&mut n, &settled);
+        // The wallet stops carrying what `sync` finds dead.
+        for (refused, outcome) in &settled {
+            for (i, p) in n.signed.iter().enumerate() {
+                if *outcome == Outcome::Dead && self.facts(*p) == refused.signed {
+                    n.shown[i] = Shown::Refused;
+                }
+            }
+        }
         next.push(n);
     }
 

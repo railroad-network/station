@@ -208,8 +208,12 @@ the same request, since a transaction is confirmed once. It is settled when the
 station admits a confirmation of it, lists the transaction as other than
 `pending`, or the request's expiry has passed as decision 3 counts it, or when
 the station refuses the confirmation for good. `tx-closed` is the exception: it
-does not say whether the request was paid, so `sync` decides. `rrn wallet
-abandon` stops carrying the confirmation and lifts nothing.
+does not say whether the request was paid, since another confirmation of it may
+have, so the wallet keeps the record even on a first answer and `sync` decides.
+`rrn wallet abandon` stops carrying the confirmation and lifts nothing. When
+`sync` finds that the request can no longer be confirmed, the wallet stops
+carrying the confirmation itself: the station can go on refusing it for a reason
+that can change (`not-proposed`, `tier2-stake`).
 
 **A record outlives its outbox row until it is finished.** This replaces "The
 record goes with the row" in decision 3: it goes with the row only once the

@@ -240,11 +240,11 @@ impl Numbering {
             let Disposition::Refused { reason } = disposition else {
                 continue;
             };
-            if !may_still_land(*reason) {
-                // `tx-closed` does not say the request went unpaid: `sync` does.
-                if *reason != RefusalReason::TransactionClosed {
-                    dead.insert(signed.record_hash);
-                }
+            // `tx-closed` does not say the request went unpaid, since another
+            // confirmation of it may have paid: `sync` says.
+            let closed = *reason == RefusalReason::TransactionClosed;
+            if !may_still_land(*reason) && !closed {
+                dead.insert(signed.record_hash);
                 continue;
             }
             let on_record_as_held = self
@@ -253,7 +253,7 @@ impl Numbering {
                 .any(|r| r.signed.record_hash == signed.record_hash && r.held.is_some());
             if on_record_as_held
                 || uses_number_of(signed)
-                || admitted.iter().any(|a| signed.same_request(a))
+                || (!closed && admitted.iter().any(|a| signed.same_request(a)))
             {
                 continue;
             }
@@ -734,6 +734,33 @@ mod tests {
             assert_eq!(numbering.refused.len(), left, "{reason:?}");
             assert_eq!(numbering.cursor, 2, "it holds no number");
         }
+    }
+
+    #[test]
+    fn a_confirmation_refused_as_closed_is_kept_until_the_station_says_if_it_paid() {
+        let request = Kind::Request {
+            expires_at: EXPIRES,
+        };
+        let signed = |n: u8| Signed {
+            record_hash: [n; 32],
+            ..of_kind(request).signed
+        };
+        let closed = Disposition::Refused {
+            reason: RefusalReason::TransactionClosed,
+        };
+        let mut alone = Numbering::default();
+        alone.receipt(&[signed(2)], &[([2; 32], closed)]);
+        assert!(alone.blocker("seller", Attempt::Certificate).is_some());
+
+        let mut beside_the_one_that_paid = Numbering::default();
+        beside_the_one_that_paid.receipt(
+            &[signed(1), signed(2)],
+            &[([1; 32], Disposition::Known { seq: 4 }), ([2; 32], closed)],
+        );
+        assert_eq!(
+            beside_the_one_that_paid.refused[0].held,
+            Some(Held::Admitted)
+        );
     }
 
     #[test]

@@ -1611,6 +1611,14 @@ impl Wallet {
                 from_writer,
                 asked_at,
             });
+            // The station can go on refusing a dead confirmation for a reason
+            // that can change, which would put it back on record.
+            let mut store = OutboxStore::new(&self.db);
+            for (r, outcome) in &settled {
+                if *outcome == Outcome::Dead {
+                    store.abandon(&author, &r.signed.record_hash)?;
+                }
+            }
             self.store_numbering(&numbering)?;
             report_settled(&settled);
         }
