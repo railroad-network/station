@@ -411,6 +411,8 @@ pub enum WalletCmd {
         cmd: WalletEquivocationCmd,
     },
     /// Export pending outbox entries as QR sheets or a raw bundle (offline path).
+    /// A payment you carry for its payer is left out once a `submit` is told
+    /// `outbox-fork`.
     ///
     /// The encoding is a positional argument (`qr` or `bundle`): the global
     /// `--format json|text` already owns `--format`, so this cannot reuse it.
@@ -425,7 +427,9 @@ pub enum WalletCmd {
         #[arg(long)]
         max_entries: Option<usize>,
     },
-    /// Submit pending entries online: bundle → channel → apply receipts.
+    /// Submit pending entries online: bundle → channel → apply receipts. A
+    /// payment you carry for its payer is left out once a `submit` is told
+    /// `outbox-fork`.
     Submit {
         /// Cap the number of pending entries submitted in one bundle.
         #[arg(long)]
@@ -2249,6 +2253,7 @@ impl Wallet {
     fn carry(&self, keypair: &Keypair, proposal: &SignedProposal, now: i64) -> Result<u64> {
         let author = self.author()?;
         let record_hash = proposal.payload.id.to_bytes();
+        self.unmark_forked_entry(&record_hash)?;
         let mut store = OutboxStore::new(&self.db);
         let rows = store.all_rows(&author)?;
         if let Some(row) = rows.iter().find(|r| r.record_hash == record_hash) {
@@ -2822,7 +2827,7 @@ impl Wallet {
     ) -> Result<()> {
         let (bundle_bytes, count) = self.pending_bundle(max_entries)?;
         if count == 0 {
-            bail!("nothing pending to export");
+            return Err(self.nothing_to_send("export")?);
         }
         std::fs::create_dir_all(out).context("create export directory")?;
         if self.station_proof()?.is_none() {
@@ -2871,7 +2876,7 @@ impl Wallet {
         let keypair = self.unlock()?;
         let (bundle_bytes, count) = self.pending_bundle(max_entries)?;
         if count == 0 {
-            bail!("nothing pending to submit");
+            return Err(self.nothing_to_send("submit")?);
         }
         let client = self.client()?;
         // Call the raw client here (not the anyhow-mapping helper) so the typed
@@ -2905,6 +2910,7 @@ impl Wallet {
         let applied = self.apply_receipt_bytes(
             &rrn_station::core::unhex(receipt_hex)
                 .ok_or_else(|| anyhow!("station returned a non-hex receipt"))?,
+            Answers::OwnSubmit,
         )?;
         crate::emit(
             fmt,
@@ -2920,7 +2926,7 @@ impl Wallet {
     fn cmd_receipts_apply(&self, fmt: Format, files: &[PathBuf]) -> Result<()> {
         let mut applied = 0usize;
         for bytes in self.read_receipt_payloads(files)? {
-            applied += self.apply_receipt_bytes(&bytes)?;
+            applied += self.apply_receipt_bytes(&bytes, Answers::Unknown)?;
         }
         crate::emit(fmt, &json!({ "applied": applied }), |_| {
             Ok(format!("{applied} receipt outcome(s) applied"))
@@ -3006,9 +3012,8 @@ impl Wallet {
                 (Some(AckOutcome::Refused), None) => "refused".to_string(),
                 (Some(AckOutcome::Abandoned), _) => "abandoned".to_string(),
             };
-            // A pending row that was refused for now says why, so a member can
-            // spot one that will never succeed and abandon it.
             let shown = match (&r.acked_outcome, &r.last_refusal_reason) {
+                (None, Some(why)) if self.is_forked_entry(r)? => format!("not sent again ({why})"),
                 (None, Some(why)) => format!(
                     "refused for now ({why}, last {})",
                     r.last_refused_at.unwrap_or_default()
@@ -3123,7 +3128,7 @@ impl Wallet {
             for item in arr {
                 if let Some(h) = item.as_str() {
                     if let Some(bytes) = rrn_station::core::unhex(h) {
-                        applied += self.apply_receipt_bytes(&bytes)?;
+                        applied += self.apply_receipt_bytes(&bytes, Answers::Unknown)?;
                     }
                 }
             }
@@ -3133,7 +3138,7 @@ impl Wallet {
 
     /// Verifies a station receipt against the pin and applies each outcome to the
     /// outbox. Mirrors the mobile FFI's `receipt_parse` pin check exactly.
-    fn apply_receipt_bytes(&self, bytes: &[u8]) -> Result<usize> {
+    fn apply_receipt_bytes(&self, bytes: &[u8], answers: Answers) -> Result<usize> {
         let pin = self.pin_address()?;
         let signed =
             receipt::decode_signed(bytes).map_err(|_| anyhow!("malformed delivery receipt"))?;
@@ -3233,6 +3238,8 @@ impl Wallet {
             .filter_map(|o| carried.get(&o.record_hash.to_bytes()))
             .map(|p| hex(&p.id.to_bytes()))
             .collect();
+        let positions: std::collections::HashMap<[u8; 32], u64> =
+            rows.iter().map(|r| (r.record_hash, r.position)).collect();
         let kind_of: std::collections::HashMap<[u8; 32], String> = rows
             .into_iter()
             .map(|r| (r.record_hash, r.record_kind))
@@ -3275,14 +3282,18 @@ impl Wallet {
             // pending, so the next submit carries the same bytes again and the
             // station re-evaluates them (ADR-0020 Clarification, receipt
             // idempotency). An ordinary proposal is always acked: its nonce and
-            // the cursor reset that follows a refusal depend on it. A nonce-free
-            // payment also stays through a refusal of its carriage, which the
-            // next submit replaces with an answer about the record.
+            // the cursor reset that follows a refusal depend on it.
             if let Disposition::Refused { reason } = &outcome.disposition {
                 let payment = payments
                     .iter()
                     .find(|p| p.signed.record_hash == record_hash);
                 let unnumbered = payment.is_some_and(|p| p.signed.number().is_none());
+                let request =
+                    payment.is_some_and(|p| matches!(p.signed.kind, Kind::Request { .. }));
+                let forked = *reason == RefusalReason::OutboxFork;
+                // A receipt names a record, not an entry. Any other one may be
+                // about another entry that holds the same record.
+                let dead_entry = forked && answers == Answers::OwnSubmit;
                 // A station named since does not know the certificate. The record
                 // is still good at the one that issued it.
                 let elsewhere =
@@ -3292,7 +3303,7 @@ impl Wallet {
                 } else if carried.contains_key(&record_hash) {
                     refused::delivery(&outcome.disposition) == Delivery::Retry
                 } else if unnumbered {
-                    may_still_land(*reason) && oversize.is_none()
+                    may_still_land(*reason) && oversize.is_none() && !(dead_entry && request)
                 } else {
                     !reason.is_final() && !is_proposal && kind_of.contains_key(&record_hash)
                 };
@@ -3311,6 +3322,11 @@ impl Wallet {
                             if self.meta(&key)?.is_none() {
                                 self.set_meta(&key, &now().to_string())?;
                             }
+                            if let Some(position) =
+                                positions.get(&record_hash).filter(|_| dead_entry)
+                            {
+                                self.mark_forked_entry(&record_hash, *position)?;
+                            }
                         }
                         let short = short_hex(&record_hash);
                         let next = if elsewhere {
@@ -3321,9 +3337,13 @@ impl Wallet {
                             "it may still go through, so do not pay it again. It stays pending \
                              and is retried on the next submit"
                                 .to_string()
-                        } else if carried.contains_key(&record_hash)
-                            && *reason == RefusalReason::OutboxFork
-                        {
+                        } else if carried.contains_key(&record_hash) && dead_entry {
+                            "another copy of your key signed at this position, so this entry is \
+                             not sent again. The payment is kept: run `rrn wallet sync`, and if \
+                             it re-anchors, confirm from the voucher again. If it does not, ask \
+                             the payer to deliver the payment"
+                                .to_string()
+                        } else if carried.contains_key(&record_hash) && forked {
                             "another copy of your key signed at this position: run `rrn wallet \
                              sync`, and if it re-anchors, confirm from the voucher again"
                                 .to_string()
@@ -3358,15 +3378,33 @@ impl Wallet {
                         );
                         let confirmed = confirms.get(&record_hash).filter(|_| forked);
                         if let Some(tx_id) = confirmed.filter(|id| !unpaid.contains(*id)) {
+                            let request = payments.iter().any(|p| {
+                                p.signed.record_hash == record_hash
+                                    && matches!(p.signed.kind, Kind::Request { .. })
+                            });
+                            let again = if request {
+                                format!(
+                                    "run `rrn wallet confirm {tx_id} --accept-debit`. If the \
+                                     station does not have the request, add `--from` and the file \
+                                     you used. Do not pay the requester any other way."
+                                )
+                            } else {
+                                format!(
+                                    "run `rrn wallet confirm {tx_id}`. If the station does not \
+                                     have the payment, confirm with `--from` and the file you \
+                                     used. If that is refused again, ask the payer to deliver the \
+                                     payment first."
+                                )
+                            };
                             eprintln!(
                                 "{}: the station did not take this confirmation (outbox-fork): \
                                  another copy of your key signed at its position, and the station \
                                  records that against you. Stop signing from more than one copy. \
-                                 Run `rrn wallet sync` and do what it says. Once this wallet can \
-                                 sign, run `rrn wallet confirm {tx_id}`. If the station does not \
-                                 have the payment, confirm with `--from` and the file you used. \
-                                 If that is refused again, ask the payer to deliver the payment \
-                                 first. If this wallet cannot sign, confirm from the other copy.",
+                                 Run `rrn wallet sync` and do what it says. Then look at `rrn \
+                                 wallet transactions`: if it shows {tx_id} as anything but \
+                                 pending, do not confirm it again. Otherwise, once this wallet can \
+                                 sign, {again} If this wallet cannot sign, confirm from the other \
+                                 copy.",
                                 short_hex(&record_hash)
                             );
                         }
@@ -3642,7 +3680,45 @@ impl Wallet {
         Ok(())
     }
 
-    /// Builds a bundle from the pending outbox entries, capped at
+    fn forked_entry_key(&self, record_hash: &[u8; 32]) -> Result<String> {
+        Ok(format!(
+            "forked_entry:{}:{}",
+            self.pin_address()?,
+            hex(record_hash)
+        ))
+    }
+
+    fn mark_forked_entry(&self, record_hash: &[u8; 32], position: u64) -> Result<()> {
+        let key = self.forked_entry_key(record_hash)?;
+        self.set_meta(&key, &position.to_string())
+    }
+
+    fn unmark_forked_entry(&self, record_hash: &[u8; 32]) -> Result<()> {
+        let key = self.forked_entry_key(record_hash)?;
+        Ok(WalletMeta::new(&self.db).delete(&key)?)
+    }
+
+    fn is_forked_entry(&self, row: &OutboxRow) -> Result<bool> {
+        let marked = self.meta(&self.forked_entry_key(&row.record_hash)?)?;
+        Ok(marked.is_some_and(|position| position == row.position.to_string()))
+    }
+
+    fn nothing_to_send(&self, verb: &str) -> Result<anyhow::Error> {
+        let author = self.author()?;
+        let held = !OutboxStore::new(&self.db)
+            .pending(&author, Some(1))?
+            .is_empty();
+        Ok(if held {
+            anyhow!(
+                "nothing to {verb}: what is still pending was refused `outbox-fork` and is not \
+                 sent again; see `rrn wallet show --pending`"
+            )
+        } else {
+            anyhow!("nothing pending to {verb}")
+        })
+    }
+
+    /// Builds a bundle from the pending outbox entries still sent, capped at
     /// `max_entries` (and always the wire caps). Round-trips through
     /// `Bundle::decode` so an over-size export never diverges from an online
     /// submit. Returns the encoded bytes and the entry count.
@@ -3652,7 +3728,12 @@ impl Wallet {
             .unwrap_or(MAX_BUNDLE_ENTRIES)
             .min(MAX_BUNDLE_ENTRIES);
         let store = OutboxStore::new(&self.db);
-        let rows = store.pending(&author, Some(cap))?;
+        let mut rows = Vec::new();
+        for row in store.pending(&author, None)? {
+            if rows.len() < cap && !self.is_forked_entry(&row)? {
+                rows.push(row);
+            }
+        }
         let mut entries = Vec::with_capacity(rows.len());
         for r in &rows {
             let env: EntryEnvelope = rrn_crypto::serialize::from_canonical_bytes(&r.envelope)
@@ -4100,6 +4181,16 @@ fn signed_record_envelope<T: Clone + Into<CBOR>>(signed: &SignedPayload<T>) -> V
         CBOR::to_byte_string(to_canonical_bytes(signed.payload.clone())),
     );
     CBOR::from(m).to_cbor_data()
+}
+
+/// Which presentation a receipt answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answers {
+    /// The bundle this wallet has just submitted.
+    OwnSubmit,
+    /// A fetched or carried receipt, possibly of an older entry or another
+    /// copy's.
+    Unknown,
 }
 
 struct Payment {

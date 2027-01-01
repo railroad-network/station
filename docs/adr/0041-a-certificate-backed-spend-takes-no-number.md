@@ -252,6 +252,17 @@ Consequences above about a second payment:
 A member who has lost or restored a wallet asks the receiver before paying
 again.
 
+## Clarification (2027-01-01) — a confirmation refused `outbox-fork`
+
+The confirmation of a payment request is admitted at a forked position only if
+the member signs it again: the station goes on refusing the entry it was sent
+in. When the reply to its own submit says `outbox-fork`, `rrn wallet` stops
+carrying that confirmation, says what to do, and keeps the record of the refused
+payment and its block as above. A receipt fetched or carried to the wallet may
+answer another presentation of the record, so it leaves the confirmation
+pending. A certificate-backed spend is unchanged, since the same signed record is
+its only safe retry.
+
 ## Amended by ADR-0042 (Accepted, 2026-12-31)
 
 [ADR-0042](0042-a-receiver-delivers-the-certificate-backed-spend-it-confirms.md) closes the residual above about a payer who never delivers the spend,
