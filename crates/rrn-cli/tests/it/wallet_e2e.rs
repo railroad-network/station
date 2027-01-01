@@ -4983,7 +4983,8 @@ async fn refused_then_confirmed(h: &Harness, dir: &Path) -> (PathBuf, Transactio
     wjson(&home, &["pay", &h.station_addr, "3.00"]).await;
     let copy = last_record(&home).await;
     wjson(&home, &["submit"]).await;
-    socket_call(&h.client(), "enroll", who).await;
+    let again = serde_json::json!({ "address": member, "enroll_again": true });
+    socket_call(&h.client(), "enroll", again).await;
     courier_delivers(h, &copy).await;
     let id = *station_ledger(h).iter().next().unwrap().0;
     let params = serde_json::json!({ "tx_id": hex(&id.to_bytes()) });

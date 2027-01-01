@@ -374,6 +374,9 @@ pub struct EnrollmentEvent {
     /// The record's station-signed time. Unlike its entry's admission time it
     /// survives a portable replay, so a score may be taken at it (ADR-0050).
     pub recorded_at: i64,
+    /// Whether a revocation stated that the key is not a real, separate person
+    /// (ADR-0049).
+    pub fake: bool,
 }
 
 /// Who was enrolled at each log position (ADR-0038 §1): the enrollment part of
@@ -428,6 +431,20 @@ impl Enrollments {
             Some(EnrollmentAction::Retire) => ending == EnrollmentAction::Revoke,
             Some(EnrollmentAction::Revoke) | None => false,
         }
+    }
+
+    /// The `recorded_at` for the next record the writer appends about `member`
+    /// at `now`: the first second from `now` that no record of theirs carries,
+    /// so that no two are alike. A log that replays entries, on a replica or in
+    /// a history verifier, holds two alike as one (ADR-0049). Not one past the
+    /// latest: a record from a clock that was ahead would date every later one,
+    /// and standing is judged at this time (ADR-0050).
+    pub fn next_recorded_at(&self, member: &Address, now: i64) -> i64 {
+        let mut at = now;
+        while self.events(member).iter().any(|e| e.recorded_at == at) {
+            at = at.saturating_add(1);
+        }
+        at
     }
 
     fn last_event_before(&self, member: &Address, p: u64) -> Option<&EnrollmentEvent> {
@@ -1305,6 +1322,7 @@ impl LedgerSnapshot {
                 action: record.action,
                 basis: record.basis,
                 recorded_at: record.recorded_at,
+                fake: record.fake,
             });
         }
         Ok(())

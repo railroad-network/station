@@ -17,10 +17,6 @@
 //! The record is **station-only**: no member device signs or verifies it, and it
 //! is not a delay-tolerant routable kind, so a carried one is refused at the door
 //! and a member-signed one that reaches a log by any other path fails the pin.
-//!
-//! `recorded_at` is the writer's admission clock when it appended the record —
-//! display only. Every derivation reads the entry's log position instead
-//! (ADR-0022).
 
 use dcbor::prelude::*;
 use rrn_crypto::keypair::Keypair;
@@ -134,8 +130,11 @@ pub struct EnrollmentRecord {
     /// The ceremony behind it; a revocation or retirement always carries
     /// [`EnrollmentBasis::Operator`].
     pub basis: EnrollmentBasis,
-    /// The writer's admission clock when it appended the record — display only;
-    /// derivation reads the entry's log position.
+    /// The writer's admission clock when it appended the record, or the first
+    /// second after it that no record of this key carries
+    /// ([`Enrollments::next_recorded_at`](crate::state::Enrollments::next_recorded_at)).
+    /// Derivation reads the entry's log position (ADR-0022); standing reads this
+    /// only as a scoring instant (ADR-0050).
     pub recorded_at: i64,
     /// The operator states that the key is not a real, separate person. Only a
     /// revocation can say it, and a revocation without it says nothing about why

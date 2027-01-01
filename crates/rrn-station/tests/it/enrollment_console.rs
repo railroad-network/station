@@ -76,3 +76,41 @@ fn an_enrollment_is_ended_only_by_name_and_only_once_agreed() {
     assert!(ok, "{said}");
     assert!(!said.contains("[y/N]"), "{said}");
 }
+
+#[test]
+fn an_ended_key_is_enrolled_again_only_once_agreed() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("station");
+    Station::init(&dir, crate::data_dir_lock::PASSPHRASE).unwrap();
+    write_config(&dir, 0);
+    let _daemon = start(&dir);
+    let member = Address::from_public_key(Keypair::generate().public_key()).to_string();
+    assert!(enroll(&dir, &[&member], "").0);
+    assert!(enroll(&dir, &[&member, "--revoke-fake", "--yes"], "").0);
+    let listed = || enroll(&dir, &["--list"], "").1;
+    let pair = |args: &[&str], answer: &str| {
+        let mut all = vec!["pair-mobile", &member, "--code", "AAAAA-AAAAA"];
+        all.extend_from_slice(args);
+        let out = answered(station(&dir, &all), answer);
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    };
+    for answer in ["n\n", ""] {
+        let (ok, _, said) = enroll(&dir, &[&member], answer);
+        assert!(!ok, "{said}");
+        assert!(
+            said.contains("was revoked as not a real, separate person less than a day ago"),
+            "{said}"
+        );
+        assert!(said.contains("nothing was changed"), "{said}");
+        let (ok, said) = pair(&[], answer);
+        assert!(!ok && said.contains("nothing was changed"), "{said}");
+        assert!(!said.contains("no pending pairing"), "{said}");
+    }
+    assert!(!listed().contains(&member));
+
+    let (ok, said) = pair(&["--yes"], "");
+    assert!(!ok && said.contains("no pending pairing request"), "{said}");
+    let (ok, _, said) = enroll(&dir, &[&member], "y\n");
+    assert!(ok, "{said}");
+    assert!(listed().contains(&member));
+}

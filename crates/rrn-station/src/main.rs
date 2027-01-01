@@ -62,6 +62,10 @@ enum Command {
         /// from the device's screen.
         #[arg(long, requires = "address")]
         code: Option<String>,
+        /// Do not ask before enrolling a key whose enrollment was ended; for
+        /// scripts.
+        #[arg(long, requires = "code")]
+        yes: bool,
     },
     /// List the mobiles currently paired with this station.
     ListMobiles,
@@ -86,6 +90,9 @@ enum Command {
     /// issued to it are still honored. Votes and juries already open, an
     /// emergency's electorate, and a charter founder's seat while the founders
     /// hold the vote are unchanged. Both show what would change and ask first.
+    ///
+    /// Enrolling an ended key again, here or by pairing it, lets every copy of
+    /// it back in, so both commands say how and when it was ended and ask.
     #[command(group(clap::ArgGroup::new("enroll_mode").args(["address", "list"]).required(true)))]
     #[command(group(
         clap::ArgGroup::new("ending")
@@ -106,8 +113,9 @@ enum Command {
         revoke_fake: bool,
         #[arg(long, hide = true)]
         revoke: bool,
-        /// End the enrollment without asking, for scripts.
-        #[arg(long, requires = "ending")]
+        /// Do not ask before ending an enrollment, or before enrolling an ended
+        /// key again; for scripts.
+        #[arg(long, conflicts_with = "list")]
         yes: bool,
         /// List the enrolled members, who is established, and whose vouch
         /// anchors each.
@@ -252,7 +260,9 @@ fn main() -> Result<()> {
         Command::Peers { cmd } => match cmd {
             PeersCmd::List => cmd_peers_list(&data_dir),
         },
-        Command::PairMobile { address, code } => cmd_pair_mobile(&data_dir, address, code),
+        Command::PairMobile { address, code, yes } => {
+            cmd_pair_mobile(&data_dir, address, code, yes)
+        }
         Command::ListMobiles => cmd_list_mobiles(&data_dir),
         Command::Unpair { address } => cmd_unpair(&data_dir, address),
         Command::Enroll {
@@ -281,7 +291,7 @@ fn main() -> Result<()> {
                 (Some(ending), Some(address)) => {
                     cmd_end_enrollment(&data_dir, &address, ending, yes)
                 }
-                (_, address) => cmd_enroll(&data_dir, address, list),
+                (_, address) => cmd_enroll(&data_dir, address, list, yes),
             }
         }
         Command::Backup { out } => cmd_backup(&data_dir, out),
@@ -731,6 +741,7 @@ fn cmd_pair_mobile(
     data_dir: &std::path::Path,
     address: Option<String>,
     code: Option<String>,
+    yes: bool,
 ) -> Result<()> {
     match (address, code) {
         (None, _) | (_, None) => {
@@ -749,6 +760,14 @@ fn cmd_pair_mobile(
                 let code = entry["code"].as_str().unwrap_or("?");
                 let age = entry["age_secs"].as_i64().unwrap_or(0);
                 println!("  {code}   {addr}   ({age}s ago)");
+                if let Some(how) = entry["ended"]["how"].as_str() {
+                    let at = entry["ended"]["at"].as_i64().unwrap_or(0);
+                    let since = result["now"].as_i64().unwrap_or(0) - at;
+                    eprintln!(
+                        "                this key {}; pairing it asks first",
+                        was_ended(how, since)
+                    );
+                }
             }
             let total = result["total"].as_u64().unwrap_or(0);
             if total > pending.len() as u64 {
@@ -760,10 +779,11 @@ fn cmd_pair_mobile(
             }
         }
         (Some(addr), Some(code)) => {
+            let enroll_again = agreed_to_enroll_again(data_dir, &addr, yes)?;
             let result = socket_call(
                 data_dir,
                 "pair_confirm",
-                json!({ "address": addr, "code": code }),
+                json!({ "address": addr, "code": code, "enroll_again": enroll_again }),
             )?;
             let confirmed = result["address"].as_str().unwrap_or(&addr);
             println!("{confirmed}");
@@ -806,7 +826,12 @@ fn cmd_unpair(data_dir: &std::path::Path, address: String) -> Result<()> {
 }
 
 /// `station enroll <address>` and `station enroll --list` (ADR-0038).
-fn cmd_enroll(data_dir: &std::path::Path, address: Option<String>, list: bool) -> Result<()> {
+fn cmd_enroll(
+    data_dir: &std::path::Path,
+    address: Option<String>,
+    list: bool,
+    yes: bool,
+) -> Result<()> {
     if list {
         let result = socket_call(data_dir, "list_enrolled", json!({}))?;
         let members = result["members"].as_array().cloned().unwrap_or_default();
@@ -835,12 +860,73 @@ fn cmd_enroll(data_dir: &std::path::Path, address: Option<String>, list: bool) -
         return Ok(());
     }
     let address = address.context("an address is required")?;
-    let result = socket_call(data_dir, "enroll", json!({ "address": address }))?;
+    let enroll_again = agreed_to_enroll_again(data_dir, &address, yes)?;
+    let result = socket_call(
+        data_dir,
+        "enroll",
+        json!({ "address": address, "enroll_again": enroll_again }),
+    )?;
     let basis = result["basis"].as_str().unwrap_or("?");
     if result["appended"].as_bool().unwrap_or(false) {
         eprintln!("Enrolled {address}.");
     } else {
         eprintln!("{address} was already enrolled ({basis}).");
+    }
+    Ok(())
+}
+
+/// Asks before a key whose enrollment was ended is enrolled again, unless
+/// `yes`. Returns whether it was ended, so the station can be told it was
+/// agreed to; an answer of no ends the command.
+fn agreed_to_enroll_again(data_dir: &std::path::Path, address: &str, yes: bool) -> Result<bool> {
+    let reply = socket_call(data_dir, "enroll_ended", json!({ "address": address }))?;
+    let Some(how) = reply["ended"]["how"].as_str() else {
+        return Ok(false);
+    };
+    let since = reply["now"].as_i64().unwrap_or(0) - reply["ended"]["at"].as_i64().unwrap_or(0);
+    eprintln!(
+        "{} {}.\n\
+         Enrolling it again lets every copy of the key back in, a thief's included: it can\n\
+         spend, and vouch and vote once it has the standing. A new key is the safe way.",
+        reply["address"].as_str().unwrap_or(address),
+        was_ended(how, since)
+    );
+    if !yes {
+        ask("Enroll it again?")?;
+    }
+    Ok(true)
+}
+
+/// How an ended enrollment reads to the operator, `since` seconds after.
+fn was_ended(how: &str, since: i64) -> String {
+    let what = match how {
+        "retired" => "was retired",
+        "revoked_fake" => "was revoked as not a real, separate person",
+        _ => "was revoked",
+    };
+    format!("{what} {} ago", age(since))
+}
+
+fn age(seconds: i64) -> String {
+    match seconds.max(0) / 86_400 {
+        0 => "less than a day".to_string(),
+        1 => "1 day".to_string(),
+        n => format!("{n} days"),
+    }
+}
+
+/// Asks the operator `question`, and ends the command unless they say yes.
+fn ask(question: &str) -> Result<()> {
+    use std::io::BufRead;
+    eprint!("\n{question} [y/N] ");
+    let mut answer = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut answer)
+        .context("read the answer")?;
+    if !["y", "yes"].contains(&answer.trim().to_ascii_lowercase().as_str()) {
+        eprintln!();
+        anyhow::bail!("nothing was changed");
     }
     Ok(())
 }
@@ -861,17 +947,7 @@ fn cmd_end_enrollment(
     let address = preview["address"].as_str().unwrap_or(address);
     print_ending_preview(address, ending, &preview);
     if !yes {
-        use std::io::BufRead;
-        eprint!("\nEnd this enrollment? [y/N] ");
-        let mut answer = String::new();
-        std::io::stdin()
-            .lock()
-            .read_line(&mut answer)
-            .context("read the answer")?;
-        if !["y", "yes"].contains(&answer.trim().to_ascii_lowercase().as_str()) {
-            eprintln!();
-            anyhow::bail!("nothing was changed");
-        }
+        ask("End this enrollment?")?;
     }
     let method = format!("enroll_{}", ending.as_str());
     socket_call(data_dir, &method, json!({ "address": address }))?;
@@ -888,11 +964,6 @@ fn cmd_end_enrollment(
 fn print_ending_preview(address: &str, ending: Ending, preview: &serde_json::Value) {
     let list = |key: &str| preview[key].as_array().cloned().unwrap_or_default();
     let number = |key: &str| preview[key].as_i64().unwrap_or(0);
-    let days = |seconds: i64| match seconds / 86_400 {
-        0 => "less than a day".to_string(),
-        1 => "1 day".to_string(),
-        n => format!("{n} days"),
-    };
 
     let (verb, kind) = match ending {
         Ending::Retire => ("Retiring", "a real person's finished key"),
@@ -913,7 +984,7 @@ fn print_ending_preview(address: &str, ending: Ending, preview: &serde_json::Val
         eprintln!(
             "  {}   {} ago",
             vouch["subject_address"].as_str().unwrap_or("?"),
-            days(number("now") - vouch["admitted_at"].as_i64().unwrap_or(0))
+            age(number("now") - vouch["admitted_at"].as_i64().unwrap_or(0))
         );
     }
     if vouches.is_empty() {
@@ -984,7 +1055,7 @@ fn print_ending_preview(address: &str, ending: Ending, preview: &serde_json::Val
         eprintln!(
             "  \"{}\"   closes in {}{}",
             proposal["title"].as_str().unwrap_or("?").escape_debug(),
-            days(closes),
+            age(closes),
             if proposal["voted"] == true {
                 "; its ballot is already counted"
             } else {

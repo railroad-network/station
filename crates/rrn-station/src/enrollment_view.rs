@@ -15,6 +15,7 @@ use rrn_identity::vouch::{Vouch, VOUCH_KIND_TAG};
 use rrn_ledger::enrollment::{
     sign_enrollment, sign_fake_revocation, EnrollmentAction, EnrollmentBasis, SignedEnrollment,
 };
+use rrn_ledger::state::Enrollments;
 use rrn_reputation::context::{ScoringContext, VouchEffect};
 use rrn_reputation::staking::BOOTSTRAP_GRACE_THRESHOLD;
 use rrn_storage::db::Database;
@@ -69,6 +70,31 @@ impl Ending {
             Ending::RevokeFake => sign_fake_revocation(station, member, now),
         }
     }
+}
+
+/// An enrollment that is ended now: how, and when.
+#[derive(Debug, Clone, Serialize)]
+pub struct Ended {
+    /// `retired`, `revoked_fake` for a key stated to be no real, separate
+    /// person, or `revoked` for a revocation that states nothing.
+    pub how: &'static str,
+    /// The ending record's `recorded_at`.
+    pub at: i64,
+}
+
+/// How `member`'s enrollment was ended, if it is ended now.
+pub fn ended(enrollments: &Enrollments, member: &Address) -> Option<Ended> {
+    let last = enrollments.events(member).last()?;
+    let how = match last.action {
+        EnrollmentAction::Enroll => return None,
+        EnrollmentAction::Retire => "retired",
+        EnrollmentAction::Revoke if last.fake => "revoked_fake",
+        EnrollmentAction::Revoke => "revoked",
+    };
+    Some(Ended {
+        how,
+        at: last.recorded_at,
+    })
 }
 
 /// What one ending would do, read before it is recorded.

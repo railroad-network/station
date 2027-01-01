@@ -866,7 +866,8 @@ enrollment. A `retire` record ends it as a `revoke` does, but voids no anchoring
 edge: the vouches the key gave still carry their subjects. §5 and §11 are
 unchanged for a revocation, and a retired key can still be revoked. A revocation
 the operator records because the key is not a real, separate person now says so
-(`fake: true`).
+(`fake: true`). A later clarification there has no two records of a key carry
+the same `recorded_at`.
 
 ## Amended by ADR-0050 (Accepted, 2027-01-01)
 
