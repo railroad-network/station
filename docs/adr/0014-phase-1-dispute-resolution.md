@@ -288,3 +288,14 @@ later pass rather than widening this milestone.
 party's *vouchees* are recused along with its vouchers. Vouchee recusal is in
 the same soft tier, and §5 relaxes the two together. Party recusal is still
 never relaxed (ADR-0038 §11).
+
+## Amended by ADR-0043 (Accepted, 2027-01-01)
+
+[ADR-0043](0043-a-jury-nobody-chooses-and-that-can-finish.md) changes how the
+jury is drawn and seated. The §2 seed also covers the log through the dispute,
+and members tied to a party are called after the rest instead of recused, so §5's
+relaxation is gone. Nobody is called until the other side has answered or two
+days have passed. §4's redraw is replaced: a late juror keeps the right to rule
+while one more member is called, and the first three rulings are the jury. §5's
+escalation for a pool exhausted by no-shows is not offered. What a failed appeal
+does and the §6 penalty are unchanged.

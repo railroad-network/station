@@ -250,3 +250,13 @@ records alone. Its case identity is `(member, cert-return, cert_id)` under §1,
 and it feeds the reputation input and the issuance gate (§7) like the other two
 bases. Mechanics 6's evidence bound rises from 16 to 17 items so the return fits
 beside the 15 admitted spends a certificate allows. That limit is unchanged.
+
+## Amended by ADR-0043 (Accepted, 2027-01-01)
+
+[ADR-0043](0043-a-jury-nobody-chooses-and-that-can-finish.md) changes the draw
+and the jury these cases share with disputes. The §2 seed also covers the log
+through the record that opened the round. The §3 vouchers and vouchees are
+called after the other members instead of recused, with ADR-0043 §2's exception
+for the accused's own vouch. Mechanics 2's redraw is replaced: a late juror
+keeps the right to rule while one more member is called, and the first three
+ballots are the jury. The 14-day round, the lapse and the re-seat are unchanged.

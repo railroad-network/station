@@ -166,7 +166,10 @@ read-only *replica*: a warm second copy of the writer's records, useful for a li
 off-site backup or an audit workstation. A replica pulls the writer's log and
 re-derives from it, but **admits nothing** — every attempt to write to it (a
 payment, a vouch, a courier bundle) is refused with a "this station is a
-read-replica" message, so it can never accidentally fork the community. On the
+read-replica" message, so it can never accidentally fork the community. Do not
+host one with a member who trades: they can read every record, and so can try
+wordings of a dispute until the jury suits them (Part 5, "A disputed payment").
+On the
 **writer**, bind the station-to-station port to the LAN address the replica will
 dial (the loopback default only serves the same machine) **and** list the
 replica's IP address under `replicas` — the writer serves its chain only to
@@ -1237,6 +1240,34 @@ peer. When an adapter is configured, a `radio adapter` line reads `waiting` (for
 the sidecar), `running`, or `restarting` with the reason: the station restarts an
 adapter that exits or that it can no longer hear.
 
+### A disputed payment
+
+A member contests a confirmed payment within 24 hours (48 for a Tier-2 amount),
+and the payment freezes. Then (ADR-0043):
+
+- **The other side has two days to answer.** The jury is called when they answer,
+  or after the two days.
+- **Three members are called**, in an order drawn by lot. For each one who has not
+  ruled after three days, one more is called. A late juror can still rule.
+- **The first three rulings are the jury**, and two that agree decide. The losing
+  side then has two days to appeal to all established members.
+- **After 14 days with no two rulings that agree**, the case lapses and the
+  payment stands. There is no community vote in its place.
+
+Members with no tie to either side are called first, then those with a tie, then
+founders who are not established members. A member is tied if they vouched for a
+side, or if a side vouched for them before they were established and they are not
+a founder.
+
+**Expect disputes to lapse for now.** Nothing tells a member they were called,
+and neither the phone app nor `rrn wallet` lets them find the case and rule on
+it. `rrn dispute show <tx>` shows you who has been called, and `rrn dispute rule`
+casts only the station wallet's ruling.
+
+You, and anyone hosting a read-replica, can read every record, so you can try
+wordings of a dispute before you send one and see which jury each would call.
+Members cannot.
+
 ### When a member reports a problem
 
 Every error the app hits is recorded on the phone, surviving restarts. Ask
@@ -1357,26 +1388,28 @@ the voucher, even for the first time, and warns that the station may refuse it:
 the receiver is not paid until a station receipt says so. The phone app cannot confirm from a voucher: a
 phone member who accepts one is paid only once the payer delivers it.
 
-**How a juror rules from a laptop wallet.** An equivocation case seats three
-jurors from the jury pool, and two matching ballots decide it. A juror who uses
+**How a juror rules from a laptop wallet.** An equivocation case calls three
+members from the jury pool, and one more for each who has not ruled after three
+days. The first three ballots are the jury, and two that match decide it
+(ADR-0025, ADR-0043). A juror who uses
 `rrn wallet` signs their own ballot with their own key and sends it to the
 station over their paired connection:
 
 ```sh
 rrn wallet equivocation list                        # every case and where it stands
-rrn wallet equivocation show <case>                 # the evidence, the round, who holds a seat
-rrn wallet equivocation rule <case> overturn        # or `confirm`; the station checks the seat
+rrn wallet equivocation show <case>                 # the evidence, the round, who has been called
+rrn wallet equivocation rule <case> overturn        # or `confirm`; the station checks you were called
 rrn wallet equivocation reseat <case>               # open the next round of a lapsed case
 ```
 
 `confirm` means the evidence stands and so does the penalty; `overturn` lifts
-it. The station refuses a ballot from a wallet that holds no seat in the
-current round, and says so. If a round's 14-day window closes with no
+it. The station refuses a ballot from a wallet that has not been called in the
+current round, or once three ballots are in, and says so. If a round's 14-day window closes with no
 majority, the case lapses and the penalty stays; any established member other
 than the accused can then open the next round with `reseat`. These commands
 need the station reachable: a ballot is never carried on paper. Your
 `rrn dispute equivocation rule` casts only the station wallet's ballot, and
-only when the station wallet holds a seat, so a ruling needs jurors who rule
+only when the station wallet has been called, so a ruling needs jurors who rule
 from their own wallets. The phone app cannot cast this ballot yet.
 
 ### 6.2 The courier workflow
