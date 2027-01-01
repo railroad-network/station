@@ -457,6 +457,11 @@ or lists that record, abandon it and confirm again; otherwise `rrn wallet submit
 settles it. A member who only uses couriers ends it with `rrn wallet abandon
 <hash>`. The wallet says what to do. See the note on refused
 payments in §6.2.
+`rrn wallet pay` warns when an earlier payment to the same member has no
+confirmation it knows of, naming the amount, memo and date, and signs all the
+same: buying twice from one person is normal. A member who uses more than one
+copy of their key runs `sync` first, and it still cannot show a payment signed on
+a copy that never reached the station.
 If a confirmation can never succeed — say the member confirmed a payment whose
 sender lost their laptop before sending it —
 `rrn wallet abandon <hash>` stops carrying it.

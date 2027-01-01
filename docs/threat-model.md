@@ -2214,6 +2214,15 @@ trusting the payer. *Residual:* a note is a member-signed proposal, so whoever
 holds it can deliver it. The payment also stays signed when the receiver declines
 the note: a payer who then pays another way, or pays again after losing the
 wallet, can pay twice if the receiver confirms both.
+- *Threat: a member pays the same person twice without meaning to,* on one copy
+  of their wallet or on two.
+- *Mitigation:* `rrn wallet pay` names each earlier payment to that receiver with
+  no confirmation it knows of: what this home signed, and after a `sync` what the
+  writer lists as unconfirmed, which takes in other copies. It blocks nothing
+  more than the refused-payment guard does.
+- *Residual:* a payment signed on a copy that has not reached the station is not
+  seen. One confirmed since the last `sync` is still named. A script that drops
+  standard error sees no warning.
 
 #### CLI member wallet (`rrn wallet`, ADR-0028)
 

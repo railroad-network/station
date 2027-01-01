@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 mod display;
+mod open_payments;
 mod paper;
 mod proof;
 mod refused;

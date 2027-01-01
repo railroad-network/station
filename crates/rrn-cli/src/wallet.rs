@@ -86,6 +86,7 @@ use rrn_storage::wallet_meta::WalletMeta;
 use zeroize::Zeroizing;
 
 use crate::display;
+use crate::open_payments::{self, Open};
 use crate::proof::{self, Proof};
 use crate::refused::{
     self, may_still_land, Attempt, Delivery, Held, Kind, Listed, Numbering, Outcome, Refused,
@@ -120,6 +121,7 @@ const K_PAIRED: &str = "paired";
 const K_TRANSPORT_NONCE: &str = "transport_nonce";
 const K_NONCE_CURSOR: &str = "nonce_cursor";
 const K_REFUSED: &str = "refused_payments";
+const K_OPEN_PAYMENTS: &str = "open_payments";
 const K_CHAIN_STATE: &str = "chain_state";
 const K_LAST_SYNC_AT: &str = "last_sync_at";
 const K_INSTANCE_BINDING: &str = "instance_binding";
@@ -323,6 +325,12 @@ pub enum WalletCmd {
     /// confirmation of that request. `rrn wallet sync` asks the station whether
     /// the refused one still can be; a `--cert` spend has to be delivered again
     /// first, with `rrn wallet submit` or by courier.
+    ///
+    /// A payment you already made to the same receiver, with no confirmation
+    /// this wallet knows of, is named in a warning on standard error. The new
+    /// one is signed all the same. Run `rrn wallet sync` first to include what
+    /// another copy of your key delivered; a payment signed on a copy that has
+    /// not reached the station cannot be seen.
     Pay {
         /// The receiver's `rrn1…` address.
         receiver: String,
@@ -1716,20 +1724,32 @@ impl Wallet {
             self.mark_signable(state)?;
         }
 
-        // 4. Refused payments the station can now settle. Asked after the next
-        // number, as `StationWord` requires.
-        if !numbering.refused.is_empty() {
-            let asked_at = now();
-            let v = self
-                .call(
-                    &client,
-                    &keypair,
-                    "transactions",
-                    &json!({ "address": address.to_string() }),
+        // 4. What the station lists of this member's payments: those still
+        // unconfirmed, for `pay` to mention, and the refused ones it can now
+        // settle. Asked after the next number, as `StationWord` requires.
+        let asked_at = now();
+        let listed = self
+            .call(
+                &client,
+                &keypair,
+                "transactions",
+                &json!({ "address": address.to_string() }),
+            )
+            .await
+            .and_then(|v| {
+                serde_json::from_value::<Vec<rrn_station::rpc::TransactionRow>>(
+                    v["transactions"].clone(),
                 )
-                .await?;
-            let rows: Vec<rrn_station::rpc::TransactionRow> =
-                serde_json::from_value(v["transactions"].clone()).context("decode transactions")?;
+                .context("decode transactions")
+            });
+        // A replica derives nobody's payments, so its empty list says nothing.
+        if let (true, Ok(rows)) = (from_writer, &listed) {
+            let kept = self.open_payments(&numbering, asked_at)?;
+            let open = open_payments::synced(kept, rows, &self.undelivered_payments()?);
+            self.set_meta(K_OPEN_PAYMENTS, &serde_json::to_string(&open)?)?;
+        }
+        if !numbering.refused.is_empty() {
+            let rows = listed?;
             let settled = numbering.resolve(&StationWord {
                 next: station_next,
                 listed: &|tx_id| {
@@ -2152,14 +2172,34 @@ impl Wallet {
 
         let signed = SignedProposal::sign(proposal.clone(), &keypair);
         let prop_env = signed_record_envelope(&signed);
-        let history_committed_with_spend = match &cert_state {
+        let open = self.open_payments(&numbering, now)?;
+        let mut history_committed_with_spend = match &cert_state {
             Some(c) => vec![(
                 Self::cert_history_key(&c.payload.cert_id),
                 self.cert_history_with(&c.payload.cert_id, &prop_env)?,
             )],
             None => Vec::new(),
         };
+        if amount_centi > 0 {
+            let mut listed = open.clone();
+            listed.push(Open {
+                tx_id: tx_id.clone(),
+                receiver: receiver_text.clone(),
+                amount_centi,
+                memo: proposal.memo.clone(),
+                signed_at: now,
+                expires_at,
+                at_station: false,
+            });
+            history_committed_with_spend
+                .push((K_OPEN_PAYMENTS.to_string(), serde_json::to_string(&listed)?));
+        }
         self.append_record(&keypair, &signed, now, &history_committed_with_spend)?;
+        if amount_centi > 0 {
+            for earlier in open.iter().filter(|o| o.receiver == receiver_text) {
+                eprintln!("{}", earlier.warning());
+            }
+        }
         // Only after a successful append does the cursor advance (ADR-0028 §3.4).
         if cert_state.is_none() {
             numbering.signed(nonce);
@@ -3834,6 +3874,36 @@ impl Wallet {
             .filter_map(proposal_of)
             .filter(|p| p.cert_id.is_none())
             .map(|p| p.nonce)
+            .collect())
+    }
+
+    /// The payments still to be confirmed, as far as this home knows, without
+    /// those it was told the station refused. The refused-payment guard speaks
+    /// for those.
+    fn open_payments(&self, numbering: &Numbering, now: i64) -> Result<Vec<Open>> {
+        let Some(json) = self.meta(K_OPEN_PAYMENTS)? else {
+            return Ok(Vec::new());
+        };
+        let mut open: Vec<Open> =
+            serde_json::from_str(&json).context("read the stored open payments")?;
+        open.retain(|o| {
+            o.is_live(now)
+                && !numbering
+                    .refused
+                    .iter()
+                    .any(|r| r.held.is_none() && r.signed.tx_id == o.tx_id)
+        });
+        Ok(open)
+    }
+
+    /// The transaction ids of the proposals no station has answered.
+    fn undelivered_payments(&self) -> Result<BTreeSet<String>> {
+        let author = self.author()?;
+        Ok(OutboxStore::new(&self.db)
+            .pending(&author, None)?
+            .iter()
+            .filter_map(proposal_of)
+            .map(|p| hex(&p.id.to_bytes()))
             .collect())
     }
 
