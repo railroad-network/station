@@ -28,7 +28,14 @@ fn receipt_from_key(station: &Address) -> String {
 }
 
 fn previous_station_key(station: &Address) -> String {
-    format!("previous_station:{station}")
+    format!("{PREVIOUS_STATION}{station}")
+}
+
+const PREVIOUS_STATION: &str = "previous_station:";
+
+/// The refused payments on record when the wallet stopped naming `station`.
+fn refused_at_key(station: &Address) -> String {
+    format!("refused_at:{station}")
 }
 
 impl Wallet {
@@ -59,6 +66,29 @@ impl Wallet {
         Ok(&cert.signer == self.pin_address()?.public_key() && cert.verify().is_ok())
     }
 
+    /// The stations this wallet named before.
+    pub(super) fn previous_stations(&self) -> Result<Vec<String>> {
+        Ok(WalletMeta::new(&self.db)
+            .all()?
+            .into_iter()
+            .filter_map(|(k, _)| k.strip_prefix(PREVIOUS_STATION).map(str::to_string))
+            .collect())
+    }
+
+    /// What a member about to continue a chain must check where the station
+    /// they name cannot know all of it.
+    pub(super) fn previous_station_warning(&self) -> Result<String> {
+        let previous = self.previous_stations()?;
+        if previous.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(format!(
+            " Anything this key signed that reached {} counts too: if this home may be older \
+             than that, name that station again and `sync` with it first.",
+            previous.join(" or ")
+        ))
+    }
+
     pub(super) fn note_receipt_from_pin(&self) -> Result<()> {
         self.set_meta(&receipt_from_key(&self.pin_address()?), "yes")
     }
@@ -85,18 +115,25 @@ impl Wallet {
         let payments = self.payments(&rows)?;
         for outcome in &signed.payload.outcomes {
             let hash = outcome.record_hash.to_bytes();
-            let Some(p) = payments.iter().find(|p| p.signed.record_hash == hash) else {
-                continue;
+            let own = payments.iter().find(|p| p.signed.record_hash == hash);
+            let carried = rows
+                .iter()
+                .find(|r| r.record_hash == hash)
+                .and_then(carried_proposal);
+            let what = match (own, carried) {
+                (Some(p), _) => format!(
+                    "{} to {}",
+                    fmt_commons(p.signed.amount_centi),
+                    p.signed.receiver
+                ),
+                (None, Some(p)) => format!("{} from {}", fmt_commons(p.amount_centi), p.sender),
+                (None, None) => continue,
             };
             let did = match outcome.disposition {
                 Disposition::Admitted { .. } | Disposition::Known { .. } => "admitted".to_string(),
                 Disposition::Refused { reason } => format!("refused ({})", reason.as_slug()),
             };
-            eprintln!(
-                "  {} to {}: it {did}",
-                fmt_commons(p.signed.amount_centi),
-                p.signed.receiver
-            );
+            eprintln!("  {what}: it {did}");
         }
         Ok(true)
     }
@@ -170,8 +207,8 @@ impl Wallet {
         if !payments.is_empty() {
             eprintln!(
                 "{current} may have admitted these payments, and this wallet cannot find out \
-                 once it names another station. Do not pay one again without asking the \
-                 receiver:"
+                 while it names another station. It may also have admitted earlier ones the \
+                 wallet no longer lists. Do not pay one again without asking the receiver:"
             );
             for line in payments {
                 eprintln!("  {line}");
@@ -257,8 +294,18 @@ impl Wallet {
         if self.head_is_trusted()? {
             self.mark_unknown(UnknownReason::StationChanged)?;
         }
-        // Numbers are counted by a station, and `sync` reads the new one's.
         let mut numbering = self.numbering()?;
+        // Only a station's own word settles what it refused.
+        self.set_meta(
+            &refused_at_key(current),
+            &serde_json::to_string(&numbering.refused)?,
+        )?;
+        if let Some(theirs) = self.meta(&refused_at_key(new))? {
+            numbering.restore(
+                serde_json::from_str(&theirs).context("read the stored refused payments")?,
+            );
+        }
+        // Numbers are counted by a station, and `sync` reads the new one's.
         numbering.cursor = 0;
         self.store_numbering(&numbering)?;
         let mut meta = WalletMeta::new(&self.db);

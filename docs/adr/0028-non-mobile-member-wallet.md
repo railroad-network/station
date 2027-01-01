@@ -666,11 +666,16 @@ delivered. Until the address is proved, `export` says so and prints it.
 
 What the change does with what the wallet holds:
 
-- **Outbox.** Kept, with its positions. Pending records go to the station named
-  now, and `export` works at once because it signs nothing. A chain position is
-  never reused, since a successor holds the earlier ones.
-- **Pairing.** The URL and the pairing are forgotten. Nothing is signed until the
-  member pairs again and a `sync` with the writer has compared the chain.
+- **Outbox.** Kept, with its positions, and the chain continues above them.
+  Pending records go to the station named now, and `export` works at once because
+  it signs nothing. A successor holds the earlier positions. A station with a new
+  ledger does not, so a home restored from an old backup could sign again at a
+  position the previous station saw; before `--start-new-chain`, `sync` names the
+  previous stations and says to `sync` with one first.
+- **Pairing.** The URL and the pairing are forgotten. Nothing is signed into the
+  outbox until the member pairs again and a `sync` with the writer has compared
+  the chain and stored its next number. Records that never enter the outbox, such
+  as a vouch or a certificate request, are as before.
 - **Chain state.** A wallet that could sign becomes `unknown`
   (`station-changed`). Its head and its certificate histories are as complete as
   before, so the `sync` treats the chain as a signable one: a station with no
@@ -681,11 +686,14 @@ What the change does with what the wallet holds:
   zero and `sync` takes the new station's. A queued ordinary proposal keeps its
   number. A station that counts differently refuses it (`nonce-gap`), and it is
   then a refused payment like any other (ADR-0041).
-- **Refused payments.** Kept, and they block as before until the station named
-  now says otherwise. Its word is about its own ledger only.
+- **Refused payments.** Kept, and they block at the station named now until its
+  word lifts them. That word is about its own ledger only, so the list held on
+  leaving a station is put back when it is named again.
 - **Certificates.** Kept, with their histories. `pay` does not spend one the
-  pinned station did not sign. A return can still be signed. This is stricter
-  than a succession needs (ADR-0035 keeps the old writer's certificates valid),
+  pinned station did not sign. A return can still be signed. A station that
+  never issued a certificate refuses a record naming it (`cert-unknown`); a
+  wallet that has named another station keeps that record pending for it. This is
+  stricter than a succession needs (ADR-0035 keeps the old writer's certificates valid),
   because the wallet cannot check a lineage.
 - **Receipts.** Only the pinned station's are applied. One from a station named
   before is read out, so the member learns what it admitted, and applied to
@@ -694,10 +702,11 @@ What the change does with what the wallet holds:
 - **Anchor and the second-copy guard.** Unchanged. Both record the chain, which
   belongs to the key and not to a station.
 - **Payments the previous station may have admitted.** The wallet cannot ask it
-  any more, so it lists them before the member answers. Delivering one record to
-  a station that has it is answered `known`. A station with a new ledger can
-  admit it again on that ledger, and a second payment signed for the same bill
-  can be admitted beside the first.
+  while it names another, so it lists those it still holds before the member
+  answers. Delivering one record to a station that has it is answered `known`. A
+  station with a new ledger can admit any unexpired record the previous one saw,
+  queued here or not, and a second payment signed for the same bill can be
+  admitted beside the first.
 
 `sync` does not yet recognise a succession (ADR-0035 §6). A member is told to run
 this command by a person.

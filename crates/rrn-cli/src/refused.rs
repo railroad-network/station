@@ -190,6 +190,18 @@ impl Numbering {
             .find(|r| r.held.is_none() && r.signed.receiver == receiver && !r.signed.excludes(next))
     }
 
+    /// Puts back what was on record with a station being named again, over
+    /// anything another station has since said of the same records.
+    pub fn restore(&mut self, theirs: Vec<Refused>) {
+        for refused in theirs {
+            self.refused
+                .retain(|r| r.signed.record_hash != refused.signed.record_hash);
+            self.refused.push(refused);
+        }
+        self.refused
+            .sort_by_key(|r| (r.signed.number(), r.signed.record_hash));
+    }
+
     /// Records that an ordinary record was signed at `number`.
     pub fn signed(&mut self, number: u64) {
         self.cursor = number.saturating_add(1);

@@ -36,6 +36,9 @@
 //! - `last_sync_at` — admission/edge-clock reading of the last successful sync.
 //! - `receipt_from:<station rrn1>` — set once a receipt that station signed has
 //!   been read; one of the things that proves the pinned address.
+//! - `refused_at:<station rrn1>` — JSON array of the refused payments on record
+//!   when the wallet stopped naming that station, put back when it is named
+//!   again.
 //! - `previous_station:<station rrn1>` — set for each station the wallet named
 //!   before, whose receipts are read but not applied.
 //! - `cert:<cert_id_hex>` — a held certificate envelope, hex.

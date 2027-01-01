@@ -1510,6 +1510,9 @@ impl Wallet {
             );
         }
         let mut reanchored = false;
+        // Applied once the next number is stored, so a `sync` cut off before
+        // then leaves the wallet unable to sign.
+        let mut becomes = None;
         // A message that means "do not sign": set when the station's view and the
         // local chain cannot be reconciled without a self-fork (ADR-0028 §7).
         let mut blocked: Option<String> = None;
@@ -1540,19 +1543,20 @@ impl Wallet {
                     seen_hash.ok_or_else(|| anyhow!("station returned a position with no hash"))?;
                 OutboxStore::new(&self.db).anchor(&author, pos, &bytes, now())?;
                 reanchored = true;
-                self.mark_signable(Signable::Anchored)?;
+                becomes = Some(Signable::Anchored);
             }
             // No local chain and the station has no record of this key.
             (None, None) => {
                 if start_new_chain || station_changed {
-                    self.mark_signable(Signable::Fresh)?;
+                    becomes = Some(Signable::Fresh);
                 } else if was_unknown {
                     blocked = Some(
                         "the writer has no outbox record for this key. If this key has only \
                          signed on a phone (the phone signs online, without an outbox) or never \
                          signed, and nothing you signed elsewhere is still being carried to the \
                          station on paper, radio or SMS, run `rrn wallet sync --start-new-chain`."
-                            .into(),
+                            .to_string()
+                            + &self.previous_station_warning()?,
                     );
                 }
                 // A non-restored fresh key with no history stays `fresh` (position
@@ -1569,7 +1573,7 @@ impl Wallet {
                         if behind_another_device {
                             reanchored_over_other_device_at = Some(pos);
                         }
-                        self.mark_signable(Signable::Anchored)?;
+                        becomes = Some(Signable::Anchored);
                     } else {
                         blocked = Some(format!(
                             "your local outbox ends at position {}, but the station has seen up \
@@ -1595,13 +1599,13 @@ impl Wallet {
                     // The station is at or behind our head with matching hashes:
                     // we are level with it or ahead with pending, unsubmitted
                     // entries. Anchored to real history.
-                    self.mark_signable(Signable::Anchored)?;
+                    becomes = Some(Signable::Anchored);
                 }
             }
             // A local chain the station has not seen at all.
-            (Some(_), None) if station_changed => self.mark_signable(Signable::Fresh)?,
+            (Some(_), None) if station_changed => becomes = Some(Signable::Fresh),
             (Some(_), None) if !was_unknown => {}
-            (Some(_), None) if start_new_chain => self.mark_signable(Signable::Fresh)?,
+            (Some(_), None) if start_new_chain => becomes = Some(Signable::Fresh),
             (Some(_), None) if !nothing_to_deliver => bail!(
                 "this wallet home has an outbox chain the station has no record of; deliver its \
                  pending records first (`rrn wallet submit` to the writer, or export and carry \
@@ -1615,7 +1619,8 @@ impl Wallet {
                      its backup was taken, is still being carried to the station on paper, \
                      radio or SMS, run `rrn wallet sync --start-new-chain`; the chain continues \
                      above this home's last position."
-                        .into(),
+                        .to_string()
+                        + &self.previous_station_warning()?,
                 );
             }
         }
@@ -1641,6 +1646,9 @@ impl Wallet {
         numbering.synced(station_next, !self.pending_ordinary_numbers()?.is_empty());
         self.store_numbering(&numbering)?;
         let new_cursor = numbering.cursor;
+        if let Some(state) = becomes {
+            self.mark_signable(state)?;
+        }
 
         // 4. Refused payments the station can now settle. Asked after the next
         // number, as `StationWord` requires.
@@ -1736,8 +1744,9 @@ impl Wallet {
             text.push_str(&format!(
                 "\nWARNING: the station is missing part of your outbox chain below the head at \
                  position {to} (positions {from}..{to} are not all present — each missing one is a \
-                 record still being carried to the station, one lost on the way, or one that was \
-                 abandoned); do not attempt to fill the gap. New records still admit."
+                 record still being carried to the station, one lost on the way, one that was \
+                 abandoned, or one that went to a station this wallet named before); do not \
+                 attempt to fill the gap. New records still admit."
             ));
         }
         if let Some(msg) = &blocked {
@@ -3265,7 +3274,13 @@ impl Wallet {
                     .iter()
                     .find(|p| p.signed.record_hash == record_hash);
                 let unnumbered = payment.is_some_and(|p| p.signed.number().is_none());
-                let stays = if carried.contains_key(&record_hash) {
+                // A station named since does not know the certificate. The record
+                // is still good at the one that issued it.
+                let elsewhere =
+                    *reason == RefusalReason::CertUnknown && !self.previous_stations()?.is_empty();
+                let stays = if elsewhere {
+                    true
+                } else if carried.contains_key(&record_hash) {
                     refused::delivery(&outcome.disposition) == Delivery::Retry
                 } else if unnumbered {
                     may_still_land(*reason) && oversize.is_none()
@@ -3289,7 +3304,11 @@ impl Wallet {
                             }
                         }
                         let short = short_hex(&record_hash);
-                        let next = if unnumbered {
+                        let next = if elsewhere {
+                            "this station did not issue its certificate, so it stays in your \
+                             outbox for the one that did"
+                                .to_string()
+                        } else if unnumbered {
                             "it may still go through, so do not pay it again. It stays pending \
                              and is retried on the next submit"
                                 .to_string()
@@ -4347,7 +4366,10 @@ fn report_settled(settled: &[(Refused, Outcome)]) {
                  confirmed in time, so it paid nothing; you can pay it again."
             ),
             Outcome::Dead => {
-                eprintln!("{short}: your refused payment of {what} can no longer be admitted.")
+                eprintln!(
+                    "{short}: your refused payment of {what} can no longer be admitted by your \
+                     station."
+                )
             }
         }
     }

@@ -430,16 +430,6 @@ A script can read it without echo first — `read -rs RRN_WALLET_PASSPHRASE`
 `station pair-mobile` lists, then
 `station pair-mobile <their-rrn1-address> --code <the-code-the-wallet-printed>`.
 As with a phone, confirming the pair enrolls them.
-
-**If the address is wrong, or the community moves to a new station,** the member
-does not need a new wallet. `rrn wallet station` shows the address and whether a
-pairing, certificate or receipt has proved it. `rrn wallet station
-rrn1<the-right-address>` changes it: it shows both, lists the payments the old
-one may have admitted, and asks. The outbox is kept and `rrn wallet export` works
-at once; the member pairs again and runs `rrn wallet sync` before signing. Read
-the new address to them in person, as the first time: whoever holds its key
-answers as their station. Certificates the old station issued are not spent at
-the new one.
 The member then runs `rrn wallet sync` to pull their nonce, balance, and any
 receipts. To pay offline they `rrn wallet pay …` and `rrn wallet export qr
 --out <dir>` (or `rrn wallet export bundle --out <dir>` for a raw bundle a
@@ -557,6 +547,16 @@ station enroll <their-rrn1-address>
 
 Until then they can receive, and spend what they have received, but not go
 below zero.
+
+**If the address is wrong, or the community moves to a new station,** the member
+does not need a new wallet. `rrn wallet station` shows the address and whether a
+pairing, certificate or receipt has proved it. `rrn wallet station
+rrn1<the-right-address>` changes it: it shows both, lists the payments the old
+one may have admitted, and asks. The outbox is kept and `rrn wallet export` works
+at once; the member pairs again and runs `rrn wallet sync` before signing. Read
+the new address to them in person, as the first time: whoever holds its key
+answers as their station. Certificates the old station issued are not spent at
+the new one.
 
 ### 2.5 What members can see of each other — tell them
 
