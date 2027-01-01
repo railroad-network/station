@@ -117,9 +117,7 @@ struct VerdictVector {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     amount_centi: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    remaining_centi: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    available_centi: Option<String>,
+    cap_centi: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     attempted_centi: Option<String>,
 }
@@ -132,7 +130,6 @@ struct OfflineSpendVector {
     now: String,
     cert_envelope_hex: String,
     proposal_envelope_hex: String,
-    history_hex: Vec<String>,
     verdict: VerdictVector,
 }
 
@@ -367,13 +364,8 @@ fn build_offline_spend() -> Vec<OfflineSpendVector> {
     let receiver_addr = receiver.to_string();
     let cert_hex = envelope_hex(&cert_signed);
 
-    // Good spend: 300 history + 200 spend against a 1000 cap → Ok, 500 left.
-    let history = cert_spend(&member, &receiver, cert.cert_id, 300, 0);
     let good = cert_spend(&member, &receiver, cert.cert_id, 200, 1);
-
-    // Overspend: 800 history + 300 spend → available 200, attempted 300.
-    let over_history = cert_spend(&member, &receiver, cert.cert_id, 800, 0);
-    let over = cert_spend(&member, &receiver, cert.cert_id, 300, 1);
+    let over = cert_spend(&member, &receiver, cert.cert_id, 1_100, 1);
 
     vec![
         OfflineSpendVector {
@@ -383,29 +375,25 @@ fn build_offline_spend() -> Vec<OfflineSpendVector> {
             now: "1000".to_string(),
             cert_envelope_hex: cert_hex.clone(),
             proposal_envelope_hex: envelope_hex(&good),
-            history_hex: vec![envelope_hex(&history)],
             verdict: VerdictVector {
                 kind: "ok".to_string(),
                 amount_centi: Some("200".to_string()),
-                remaining_centi: Some("500".to_string()),
-                available_centi: None,
+                cap_centi: Some("1000".to_string()),
                 attempted_centi: None,
             },
         },
         OfflineSpendVector {
-            name: "overspends-presented-history".to_string(),
+            name: "over-the-cap".to_string(),
             station_pubkey: station_pk.clone(),
             receiver_address: receiver_addr.clone(),
             now: "1000".to_string(),
             cert_envelope_hex: cert_hex.clone(),
             proposal_envelope_hex: envelope_hex(&over),
-            history_hex: vec![envelope_hex(&over_history)],
             verdict: VerdictVector {
                 kind: "overspent".to_string(),
                 amount_centi: None,
-                remaining_centi: None,
-                available_centi: Some("200".to_string()),
-                attempted_centi: Some("300".to_string()),
+                cap_centi: Some("1000".to_string()),
+                attempted_centi: Some("1100".to_string()),
             },
         },
         OfflineSpendVector {
@@ -415,12 +403,10 @@ fn build_offline_spend() -> Vec<OfflineSpendVector> {
             now: "5301".to_string(), // past cert expires_at (5000) and the skew, proposal still open
             cert_envelope_hex: cert_hex,
             proposal_envelope_hex: envelope_hex(&good),
-            history_hex: vec![],
             verdict: VerdictVector {
                 kind: "cert_expired".to_string(),
                 amount_centi: None,
-                remaining_centi: None,
-                available_centi: None,
+                cap_centi: None,
                 attempted_centi: None,
             },
         },
@@ -546,15 +532,9 @@ fn ffi_offline_spend_verify_matches_the_fixture() {
     for v in &fx.offline_spend {
         let cert = hex::decode(&v.cert_envelope_hex).unwrap();
         let proposal = hex::decode(&v.proposal_envelope_hex).unwrap();
-        let history: Vec<Vec<u8>> = v
-            .history_hex
-            .iter()
-            .map(|h| hex::decode(h).unwrap())
-            .collect();
         let verdict = offline_spend_verify(
             cert,
             proposal,
-            history,
             v.receiver_address.clone(),
             pubkey_bytes(&v.station_pubkey),
             v.now.parse().unwrap(),
@@ -569,25 +549,24 @@ fn describe(v: &OfflineSpendVerdict) -> VerdictVector {
     let mut out = VerdictVector {
         kind: String::new(),
         amount_centi: None,
-        remaining_centi: None,
-        available_centi: None,
+        cap_centi: None,
         attempted_centi: None,
     };
     match v {
         OfflineSpendVerdict::Ok {
             amount_centi,
-            remaining_centi,
+            cap_centi,
         } => {
             out.kind = "ok".to_string();
             out.amount_centi = Some(amount_centi.to_string());
-            out.remaining_centi = Some(remaining_centi.to_string());
+            out.cap_centi = Some(cap_centi.to_string());
         }
         OfflineSpendVerdict::Overspent {
-            available_centi,
+            cap_centi,
             attempted_centi,
         } => {
             out.kind = "overspent".to_string();
-            out.available_centi = Some(available_centi.to_string());
+            out.cap_centi = Some(cap_centi.to_string());
             out.attempted_centi = Some(attempted_centi.to_string());
         }
         OfflineSpendVerdict::CertExpired => out.kind = "cert_expired".to_string(),
@@ -609,8 +588,6 @@ fn describe(v: &OfflineSpendVerdict) -> VerdictVector {
             out.kind = "proposal_expires_before_certificate".to_string()
         }
         OfflineSpendVerdict::ProposalInadmissible => out.kind = "proposal_inadmissible".to_string(),
-        OfflineSpendVerdict::MalformedHistory => out.kind = "malformed_history".to_string(),
-        OfflineSpendVerdict::SpendLimitReached => out.kind = "spend_limit_reached".to_string(),
     }
     out
 }

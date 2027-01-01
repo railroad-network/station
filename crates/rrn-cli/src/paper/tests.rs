@@ -299,41 +299,60 @@ fn voucher_verdicts_come_from_the_shared_verifier() {
         .unwrap()
         .payload
         .cert_id;
-    let voucher = |proposal: Vec<u8>, history: Vec<Vec<u8>>| {
+    let voucher = |proposal: Vec<u8>| {
         SpendVoucher {
             proposal,
             cert: cert.clone(),
-            history,
         }
         .encode()
     };
     let both = pinned(Some(&station), Some(&receiver));
 
-    // ok, with what would remain.
-    let v = voucher(
-        proposal_bytes(&spend(&member, &receiver, cert_id, 200, 1)),
-        vec![proposal_bytes(&spend(&member, &receiver, cert_id, 300, 0))],
-    );
+    let v = voucher(proposal_bytes(&spend(&member, &receiver, cert_id, 200, 1)));
     let insp = inspect_spend_voucher(&v, &both, 1_000);
     assert_eq!(insp.json["verdict"], "ok");
     assert_eq!(insp.json["verified"], true);
-    assert_eq!(insp.json["remaining_centi"], 500);
+    assert_eq!(insp.json["cap_centi"], 1_000);
+    for needed in [
+        "limit is 10.00",
+        "may have spent from it already",
+        "at most 10.00",
+        "past the 15th",
+    ] {
+        assert!(insp.text.contains(needed), "{}", insp.text);
+    }
+
+    let earlier = spend(&member, &Keypair::generate(), cert_id, 987, 0);
+    let mut old = dcbor::Map::new();
+    old.insert("v", 1u64);
+    old.insert(
+        "proposal",
+        dcbor::CBOR::to_byte_string(proposal_bytes(&spend(&member, &receiver, cert_id, 200, 1))),
+    );
+    old.insert("cert", dcbor::CBOR::to_byte_string(cert.clone()));
+    old.insert(
+        "history",
+        vec![dcbor::CBOR::to_byte_string(proposal_bytes(&earlier))],
+    );
+    let old = dcbor::CBOR::from(old).to_cbor_data();
+    let insp = inspect_spend_voucher(&old, &both, 1_000);
+    assert_eq!(insp.json["verdict"], "ok");
+    let shown = format!("{}{}{}", insp.text, insp.summary, insp.json);
+    assert!(
+        !shown.contains("9.87") && !shown.contains("history"),
+        "{shown}"
+    );
 
     // wrong-receiver: the voucher pays someone else.
     let stranger = Keypair::generate();
-    let v = voucher(
-        proposal_bytes(&spend(&member, &stranger, cert_id, 200, 1)),
-        vec![],
-    );
+    let v = voucher(proposal_bytes(&spend(&member, &stranger, cert_id, 200, 1)));
     let insp = inspect_spend_voucher(&v, &both, 1_000);
     assert_eq!(insp.json["verdict"], "wrong-receiver");
     assert_eq!(insp.json["verified"], false);
 
-    // overspent against the presented history.
-    let v = voucher(
-        proposal_bytes(&spend(&member, &receiver, cert_id, 300, 1)),
-        vec![proposal_bytes(&spend(&member, &receiver, cert_id, 800, 0))],
-    );
+    let v = voucher(proposal_bytes(&spend(
+        &member, &receiver, cert_id, 1_100, 1,
+    )));
     let insp = inspect_spend_voucher(&v, &both, 1_000);
     assert_eq!(insp.json["verdict"], "overspent");
     assert_eq!(insp.json["verified"], false);
@@ -343,16 +362,13 @@ fn voucher_verdicts_come_from_the_shared_verifier() {
     let impostor = Keypair::generate();
     forged.signer = impostor.public_key();
     forged.signature = impostor.sign(&to_canonical_bytes(forged.payload.clone()));
-    let v = voucher(proposal_bytes(&forged), vec![]);
+    let v = voucher(proposal_bytes(&forged));
     let insp = inspect_spend_voucher(&v, &both, 1_000);
     assert_eq!(insp.json["verdict"], "bad-proposal-signature");
     assert_eq!(insp.json["verified"], false);
 
     // A missing pin: no verdict, never verified — even for a good voucher.
-    let good = voucher(
-        proposal_bytes(&spend(&member, &receiver, cert_id, 200, 1)),
-        vec![],
-    );
+    let good = voucher(proposal_bytes(&spend(&member, &receiver, cert_id, 200, 1)));
     for pins in [
         ShowPins::default(),
         pinned(Some(&station), None),

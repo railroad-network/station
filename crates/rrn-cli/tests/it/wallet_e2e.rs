@@ -5052,7 +5052,6 @@ fn voucher_from_the_past(
     let voucher = SpendVoucher {
         proposal: CBOR::from(envelope).to_cbor_data(),
         cert: encode_certificate_envelope(&cert),
-        history: Vec::new(),
     };
     let lines = paper::encode_chunks(PaperKind::SpendVoucher, &voucher.encode()).unwrap();
     std::fs::write(path, lines.join("\n") + "\n").unwrap();

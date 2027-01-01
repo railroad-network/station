@@ -128,27 +128,19 @@ fn fixture_voucher() -> SpendVoucher {
         cert: (0..90u32)
             .map(|i| (i.wrapping_mul(9).wrapping_add(2)) as u8)
             .collect(),
-        history: vec![(0..80u32).map(|i| (i.wrapping_mul(3)) as u8).collect()],
     }
 }
 
 /// The deterministic large voucher behind `voucher_multipart.txt` — a long
-/// history pushes it past the single-QR budget so it rides as `rrnp:s/…` chunks,
+/// proposal pushes it past the single-QR budget so it rides as `rrnp:s/…` chunks,
 /// exercising the kind-`s` route end-to-end for the mobile parser.
 fn fixture_large_voucher() -> SpendVoucher {
     SpendVoucher {
-        proposal: (0..300u32)
+        proposal: (0..1_500u32)
             .map(|i| (i.wrapping_mul(5).wrapping_add(1)) as u8)
             .collect(),
         cert: (0..285u32)
             .map(|i| (i.wrapping_mul(9).wrapping_add(2)) as u8)
-            .collect(),
-        history: (0..6u32)
-            .map(|h| {
-                (0..300u32)
-                    .map(|i| (i.wrapping_mul(7).wrapping_add(h)) as u8)
-                    .collect()
-            })
             .collect(),
     }
 }
@@ -195,11 +187,22 @@ fn golden_spend_voucher() {
     assert_eq!(decode_spend_voucher(&stored[0]).unwrap(), voucher);
 }
 
+/// A version 1 voucher, as printed before version 2, still reads. Its bytes are
+/// not regenerated.
+#[test]
+fn a_printed_version_1_voucher_still_decodes() {
+    let stored = std::fs::read_to_string(fixture_path("spend_voucher_v1.txt")).unwrap();
+    assert_eq!(
+        decode_spend_voucher(stored.trim()).unwrap(),
+        fixture_voucher()
+    );
+}
+
 #[test]
 fn golden_multipart_spend_voucher() {
     let voucher = fixture_large_voucher();
     let strings = encode_spend_voucher(&voucher).unwrap();
-    // A long history overflows to `rrnp:s/…` chunks.
+    // A long proposal overflows to `rrnp:s/…` chunks.
     assert!(
         strings.len() > 1,
         "expected multi-part, got {}",

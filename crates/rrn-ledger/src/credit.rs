@@ -95,8 +95,7 @@ pub const DEFAULT_CERT_DELIVERY_GRACE_SECS: i64 = 14 * 24 * 60 * 60;
 /// The default cap on the number of certificates still reserving headroom that
 /// one member may hold: 4 (ADR-0021 §1).
 ///
-/// Bounds per-member idle-escrow sprawl and the receipt-verification effort an
-/// offline receiver faces when checking a spender's presented history.
+/// Bounds per-member idle-escrow sprawl.
 /// Overridable via `[credit] cert_max_outstanding`.
 pub const DEFAULT_CERT_MAX_OUTSTANDING: u32 = 4;
 

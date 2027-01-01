@@ -21,10 +21,10 @@
 //! - **Certificates** — a station-signed `HeadroomCertificate` (`rrn_ledger`) envelope
 //!   is small and rides in a single QR under [`CERT_PREFIX`] (`rrncert:`).
 //! - **Spend vouchers** — the offline point-of-sale form: a [`SpendVoucher`]
-//!   bundling the cert-backed proposal, its certificate, and the payer's presented
-//!   spend history (exactly the inputs of the mobile FFI's `offline_spend_verify`,
-//!   ADR-0021 §3) under [`SPEND_PREFIX`] (`rrnspend:`), single-QR when it fits and
-//!   [`MULTIPART_PREFIX`] chunks (kind letter `s`) when it does not.
+//!   bundling one cert-backed proposal and its certificate (the carried inputs of
+//!   the mobile FFI's `offline_spend_verify`, ADR-0021 §3) under [`SPEND_PREFIX`]
+//!   (`rrnspend:`), single-QR when it fits and [`MULTIPART_PREFIX`] chunks (kind
+//!   letter `s`) when it does not.
 //!
 //! # The chunk header is human-sortable plumbing, not a security boundary
 //!
@@ -173,10 +173,9 @@ pub fn sms_chunk_budget_bytes(max_parts_per_message: usize) -> usize {
 pub const PAYLOAD_ID8_LEN: usize = 8;
 
 /// [`SpendVoucher`] container version, carried in its `v` field.
-pub const SPEND_VOUCHER_VERSION: u64 = 1;
-
-/// Maximum presented-history entries in a [`SpendVoucher`] — a decode DoS bound.
-pub const MAX_VOUCHER_HISTORY: usize = 64;
+/// [`SpendVoucher::decode`] also reads version 1, which carried the payer's
+/// earlier spends in a `history` field, and drops that field.
+pub const SPEND_VOUCHER_VERSION: u64 = 2;
 
 /// An error encoding or decoding a paper payload.
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
@@ -624,12 +623,12 @@ pub fn decode_certificate(s: &str) -> Result<Vec<u8>, PaperError> {
     decode_single_qr(s, CERT_PREFIX)
 }
 
-/// The offline point-of-sale voucher: the inputs a receiver needs to verify a
-/// cert-backed spend entirely offline (ADR-0021 §3), carried on paper.
+/// The offline point-of-sale voucher: one cert-backed spend and its certificate,
+/// for a receiver to verify entirely offline (ADR-0021 §3), carried on paper.
 ///
 /// It is **not** a signed record — it is a container of already-signed envelope
 /// byte-blobs (the `{signer, sig, body}` framing the DTN and FFI surfaces use),
-/// exactly the arguments of the mobile FFI's `offline_spend_verify`. This module
+/// as the mobile FFI's `offline_spend_verify` takes them. This module
 /// treats each blob as opaque bytes; the receiver's verifier decodes and checks
 /// the signatures inside.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -640,42 +639,32 @@ pub struct SpendVoucher {
     /// The signed `HeadroomCertificate` (`rrn_ledger`) envelope bytes the spend is
     /// backed by.
     pub cert: Vec<u8>,
-    /// The payer's presented spend history against the certificate — each a signed
-    /// cert-backed proposal envelope. Bounded by [`MAX_VOUCHER_HISTORY`] on decode.
-    pub history: Vec<Vec<u8>>,
 }
 
 impl SpendVoucher {
     /// Encodes the voucher to canonical dCBOR container bytes: a
-    /// `{v, proposal, cert, history}` map (ADR-0002).
+    /// `{v, proposal, cert}` map (ADR-0002).
     pub fn encode(&self) -> Vec<u8> {
         let mut m = Map::new();
         m.insert("v", SPEND_VOUCHER_VERSION);
         m.insert("proposal", CBOR::to_byte_string(self.proposal.clone()));
         m.insert("cert", CBOR::to_byte_string(self.cert.clone()));
-        let history: Vec<CBOR> = self
-            .history
-            .iter()
-            .map(|h| CBOR::to_byte_string(h.clone()))
-            .collect();
-        m.insert("history", history);
         CBOR::from(m).to_cbor_data()
     }
 
     /// Decodes canonical dCBOR container bytes (see [`encode`](Self::encode)) back
-    /// into a voucher. Refuses a wrong version, a mis-shaped map, or a history over
-    /// [`MAX_VOUCHER_HISTORY`] entries.
+    /// into a voucher. Refuses a version other than 1 or
+    /// [`SPEND_VOUCHER_VERSION`], or a mis-shaped map.
     pub fn decode(bytes: &[u8]) -> Result<Self, PaperError> {
         let cbor = checked_from_data(bytes).map_err(|e| PaperError::Cbor(e.to_string()))?;
         let map = match cbor.into_case() {
             CBORCase::Map(map) => map,
             _ => return Err(PaperError::Cbor("voucher is not a CBOR map".into())),
         };
-        if map
+        let version = map
             .extract::<&str, u64>("v")
-            .map_err(|e| PaperError::Cbor(e.to_string()))?
-            != SPEND_VOUCHER_VERSION
-        {
+            .map_err(|e| PaperError::Cbor(e.to_string()))?;
+        if !(1..=SPEND_VOUCHER_VERSION).contains(&version) {
             return Err(PaperError::Cbor("unsupported voucher version".into()));
         }
         let byte_field = |name: &'static str| -> Result<Vec<u8>, PaperError> {
@@ -689,31 +678,7 @@ impl SpendVoucher {
         };
         let proposal = byte_field("proposal")?;
         let cert = byte_field("cert")?;
-        let raw_history = match map
-            .extract::<&str, CBOR>("history")
-            .map_err(|e| PaperError::Cbor(e.to_string()))?
-            .into_case()
-        {
-            CBORCase::Array(items) => items,
-            _ => return Err(PaperError::Cbor("history is not an array".into())),
-        };
-        if raw_history.len() > MAX_VOUCHER_HISTORY {
-            return Err(PaperError::Cbor("history over the cap".into()));
-        }
-        let mut history = Vec::with_capacity(raw_history.len());
-        for item in raw_history {
-            history.push(
-                item.try_into_byte_string()
-                    .map_err(|e| PaperError::Cbor(e.to_string()))?
-                    .as_slice()
-                    .to_vec(),
-            );
-        }
-        Ok(SpendVoucher {
-            proposal,
-            cert,
-            history,
-        })
+        Ok(SpendVoucher { proposal, cert })
     }
 }
 
@@ -1003,25 +968,23 @@ mod tests {
         );
     }
 
-    fn sample_voucher(history: usize) -> SpendVoucher {
+    fn sample_voucher(proposal_len: usize) -> SpendVoucher {
         SpendVoucher {
-            proposal: vec![0x11; 120],
+            proposal: vec![0x11; proposal_len],
             cert: vec![0x22; 90],
-            history: (0..history).map(|i| vec![i as u8; 100]).collect(),
         }
     }
 
     #[test]
     fn spend_voucher_container_roundtrips() {
-        let v = sample_voucher(2);
+        let v = sample_voucher(120);
         let bytes = v.encode();
         assert_eq!(SpendVoucher::decode(&bytes).unwrap(), v);
     }
 
     #[test]
     fn spend_voucher_single_qr_when_small() {
-        // Small voucher (no history) fits one QR.
-        let v = sample_voucher(0);
+        let v = sample_voucher(120);
         let strings = encode_spend_voucher(&v).unwrap();
         assert_eq!(strings.len(), 1);
         assert!(strings[0].starts_with("rrnspend:"));
@@ -1030,9 +993,9 @@ mod tests {
 
     #[test]
     fn spend_voucher_chunks_when_large() {
-        // A big history pushes the container past the single-QR budget, so it is
+        // A long proposal pushes the container past the single-QR budget, so it is
         // carried as rrnp: kind-`s` chunks and reassembles to the same voucher.
-        let v = sample_voucher(20);
+        let v = sample_voucher(1_500);
         let strings = encode_spend_voucher(&v).unwrap();
         assert!(
             strings.len() > 1,
@@ -1056,10 +1019,9 @@ mod tests {
     fn spend_voucher_decode_rejects_bad_version_and_shape() {
         // Wrong version.
         let mut m = Map::new();
-        m.insert("v", 2u64);
+        m.insert("v", SPEND_VOUCHER_VERSION + 1);
         m.insert("proposal", CBOR::to_byte_string(vec![1u8]));
         m.insert("cert", CBOR::to_byte_string(vec![2u8]));
-        m.insert("history", Vec::<CBOR>::new());
         let bytes = CBOR::from(m).to_cbor_data();
         assert!(matches!(
             SpendVoucher::decode(&bytes),
@@ -1085,37 +1047,21 @@ mod tests {
     }
 
     #[test]
-    fn spend_voucher_decode_rejects_oversized_history_and_bad_items() {
-        // History over the cap.
-        let over: Vec<CBOR> = (0..(MAX_VOUCHER_HISTORY + 1))
-            .map(|_| CBOR::to_byte_string(vec![0u8; 4]))
-            .collect();
+    fn a_version_1_voucher_decodes_without_its_history() {
         let mut m = Map::new();
-        m.insert("v", SPEND_VOUCHER_VERSION);
-        m.insert("proposal", CBOR::to_byte_string(vec![1u8]));
-        m.insert("cert", CBOR::to_byte_string(vec![2u8]));
-        m.insert("history", over);
-        assert!(matches!(
-            SpendVoucher::decode(&CBOR::from(m).to_cbor_data()),
-            Err(PaperError::Cbor(_))
-        ));
+        m.insert("v", 1u64);
+        m.insert("proposal", CBOR::to_byte_string(vec![0x11u8; 120]));
+        m.insert("cert", CBOR::to_byte_string(vec![0x22u8; 90]));
+        m.insert("history", vec![CBOR::to_byte_string(vec![0x33u8; 100])]);
+        let decoded = SpendVoucher::decode(&CBOR::from(m).to_cbor_data()).unwrap();
+        assert_eq!(decoded, sample_voucher(120));
+    }
 
-        // A history entry that is not a byte string.
+    #[test]
+    fn spend_voucher_decode_requires_the_certificate() {
         let mut m = Map::new();
         m.insert("v", SPEND_VOUCHER_VERSION);
         m.insert("proposal", CBOR::to_byte_string(vec![1u8]));
-        m.insert("cert", CBOR::to_byte_string(vec![2u8]));
-        m.insert("history", vec![CBOR::from(7u64)]);
-        assert!(matches!(
-            SpendVoucher::decode(&CBOR::from(m).to_cbor_data()),
-            Err(PaperError::Cbor(_))
-        ));
-
-        // A missing required field (`cert`).
-        let mut m = Map::new();
-        m.insert("v", SPEND_VOUCHER_VERSION);
-        m.insert("proposal", CBOR::to_byte_string(vec![1u8]));
-        m.insert("history", Vec::<CBOR>::new());
         assert!(matches!(
             SpendVoucher::decode(&CBOR::from(m).to_cbor_data()),
             Err(PaperError::Cbor(_))
@@ -1146,7 +1092,7 @@ mod tests {
         // bound, like the chunk strings.
         let cert = encode_certificate(&vec![0u8; SINGLE_QR_MAX_BYTES]);
         assert!(cert.len() <= 1100, "cert {} chars", cert.len());
-        let strings = encode_spend_voucher(&sample_voucher(0)).unwrap();
+        let strings = encode_spend_voucher(&sample_voucher(120)).unwrap();
         assert_eq!(strings.len(), 1);
         assert!(
             strings[0].len() <= 1100,

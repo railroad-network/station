@@ -233,21 +233,21 @@ rrnspend:<base64url of a SpendVoucher CBOR container>
 ```
 
 `SpendVoucher` is a **container, not a signed record** — canonical dCBOR of a
-`{v, proposal, cert, history}` map:
+`{v, proposal, cert}` map:
 
-- `v` — container version, `1`.
+- `v` — container version, `2`.
 - `proposal` — the signed cert-backed `TransactionProposal` envelope bytes.
 - `cert` — the signed `HeadroomCertificate` envelope bytes it is backed by.
-- `history` — an array of the payer's presented cert-backed spend envelopes
-  (bounded to 64 on decode).
 
-These are exactly the inputs to `offline_spend_verify`; the codec treats each as
-opaque bytes and the receiver's verifier checks the signatures inside. base64url
-without padding. When the container exceeds the single-QR budget (a long history),
-it is carried instead as §5 `rrnp:` chunks with `kind` letter `s` and reassembled
-before decoding. A decoder tolerates unknown extra map keys (forward-compatible
-within version `1`) but requires `v`, `proposal`, `cert`, and `history` present
-and well-typed, and caps `history` at 64 entries.
+These are the carried inputs to `offline_spend_verify`; the codec treats each as
+opaque bytes and the receiver's verifier checks the signatures inside. A voucher
+holds one payment: the payer's other spends against the certificate are not in it
+(ADR-0021 Clarification of 2027-01-01). base64url without padding. When the
+container exceeds the single-QR budget (a long note), it is carried instead as §5
+`rrnp:` chunks with `kind` letter `s` and reassembled before decoding. A decoder
+tolerates unknown extra map keys but requires `v`, `proposal` and `cert` present
+and well-typed. It also accepts `v` = `1`, which had a `history` array of the
+payer's earlier spends, and ignores that array.
 
 Rust reference: `rrn_protocol::paper` (`SpendVoucher`, `encode_spend_voucher`,
 `decode_spend_voucher`).
@@ -261,4 +261,5 @@ codecs in `rrn_protocol::paper` are canonical; the mobile parser must produce
 byte-identical strings, verified against the committed vectors in
 `crates/rrn-protocol/tests/fixtures/paper/` (`multipart_bundle.txt`,
 `certificate.txt`, `spend_voucher.txt`, and `voucher_multipart.txt` — the
-`kind` `s` multipart voucher route).
+`kind` `s` multipart voucher route). `spend_voucher_v1.txt` is a version `1`
+voucher that a parser must still read.

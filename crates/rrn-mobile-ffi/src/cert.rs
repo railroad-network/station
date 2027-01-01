@@ -173,21 +173,22 @@ pub fn proposal_sign_with_certificate(
 /// The receiver's verdict on an offline cert-backed spend ([`offline_spend_verify`]).
 ///
 /// Exactly one variant is returned. [`Ok`](OfflineSpendVerdict::Ok) carries the
-/// allowance that would remain *after* this spend
-/// (`cap − presented-history − this amount`); every other variant is a typed
-/// refusal reason a receiver UI can act on.
+/// amount and the certificate's cap; every other variant is a typed refusal
+/// reason a receiver UI can act on.
 pub enum OfflineSpendVerdict {
     /// The spend verifies. `amount_centi` is what this spend debits (what the
-    /// receiver is being asked to accept); `remaining_centi` is the allowance
-    /// left after it, against the presented history (`cap − Σ history − amount`),
-    /// so a receiver can gauge how much more the spender could still commit.
+    /// receiver is being asked to accept); `cap_centi` is the certificate's
+    /// limit for all spends against it, not what is left. A receiver UI says
+    /// that the spender may have used the certificate already, that the receiver
+    /// can lose at most the cap, that overspending it is recorded, and that the
+    /// station refuses spends past the 15th on one certificate with no record.
     Ok {
         /// The amount this spend debits, in centicommons — what to display as the
         /// value being accepted (read off the verified proposal, so the app need
         /// not decode it).
         amount_centi: i64,
-        /// Allowance remaining after this spend, in centicommons.
-        remaining_centi: i64,
+        /// The certificate's cap, in centicommons.
+        cap_centi: i64,
     },
     /// The certificate envelope was not well-formed.
     MalformedCertificate,
@@ -230,32 +231,23 @@ pub enum OfflineSpendVerdict {
     /// (`proposed_at > expires_at`), an over-long memo, or an oracle tier above
     /// what the phase serves. The cap does not rescue it.
     ProposalInadmissible,
-    /// The spend exceeds the allowance left against the presented history.
+    /// The spend alone exceeds the certificate's cap.
     Overspent {
-        /// Allowance available before this spend (`cap − Σ history`).
-        available_centi: i64,
+        /// The certificate's cap, in centicommons.
+        cap_centi: i64,
         /// The amount this spend attempted.
         attempted_centi: i64,
     },
-    /// A presented-history entry was malformed, unsigned by the member, did not
-    /// reference this certificate, or was not a positive debit.
-    MalformedHistory,
-    /// The presented history already holds as many spends as the station admits
-    /// against one certificate, so it would refuse this one, with no
-    /// equivocation record.
-    SpendLimitReached,
 }
 
 /// Verifies a counterparty's certificate and a cert-backed spend against it,
 /// entirely offline — the ADR-0021 §3 receiver ritual, in one call.
 ///
 /// Given the counterparty's certificate (`cert_envelope`), the spend they are
-/// asking the receiver to accept (`proposal_envelope`), the spends they present
-/// as their history against this certificate (`presented_history`, each a
-/// cert-backed proposal envelope), the verifying `receiver_address` (the
-/// receiver's own `rrn1…` address), the paired `station_pubkey`, and the
-/// receiver's current time `now`, this checks, in order: the station signature on
-/// the certificate; the proposal's signature and that its signer is its sender;
+/// asking the receiver to accept (`proposal_envelope`), the verifying
+/// `receiver_address` (the receiver's own `rrn1…` address), the paired
+/// `station_pubkey`, and the receiver's current time `now`, this checks, in
+/// order: the station signature on the certificate; the proposal's signature and that its signer is its sender;
 /// that the certificate is for the sender; that the proposal references this
 /// certificate; that the spend is addressed to *this* receiver; that the amount
 /// is a positive debit; that the proposal would not be refused for a payload
@@ -263,12 +255,8 @@ pub enum OfflineSpendVerdict {
 /// tier); that the proposal is not dated past `now` plus the station's skew
 /// tolerance; that the proposal does not expire before the certificate; that the
 /// proposal and the certificate are both unexpired at `now`, allowing the
-/// station's clock-skew tolerance; that
-/// every history entry verifies, is the member's, and references this
-/// certificate; that the amount fits the allowance left (`cap − Σ history`); and
-/// that the history leaves room for one more spend under the station's
-/// per-certificate limit.
-/// On success it returns the spend amount and the allowance remaining after it.
+/// station's clock-skew tolerance; and that the amount is no more than the cap.
+/// On success it returns the spend amount and the cap.
 ///
 /// The checks are `rrn_ledger::offline_spend::verify_offline_spend` — the one
 /// verifier `rrn paper show` and `rrn wallet confirm` also call; this function
@@ -286,22 +274,15 @@ pub enum OfflineSpendVerdict {
 /// verification; the certificate's expiry and the cap bound the exposure either
 /// way (§3, §6).
 ///
-/// # Hidden history is bounded, not prevented (ADR-0021 §3)
+/// # Earlier spends are not seen (ADR-0021 §3)
 ///
-/// A dishonest spender can withhold earlier cert spends from a new receiver, so a
-/// verdict of `Ok` is *not* a guarantee the spend will be admitted — the spender
-/// may have committed the same headroom elsewhere. The cap still bounds the
-/// community's loss and the overspend is provable equivocation the station will
-/// refuse and record: the station-side admission re-checks the
-/// cumulative cap over *all* admitted spends, not just the presented ones, and
-/// refuses the excess (see `rrn-ledger`'s `check_cert_backed` and the
-/// `cert_backed_spends` admission tests). Receivers who need more assurance can
-/// demand the spender's outbox-chain segment since issuance, where a gap is
-/// visible.
+/// A verdict of `Ok` is *not* a guarantee the spend will be admitted: the spender
+/// may have used the certificate already. The station checks the cumulative cap
+/// over all admitted spends and records an overspend as provable equivocation.
+/// A spend past the per-certificate count it refuses with no record.
 pub fn offline_spend_verify(
     cert_envelope: Vec<u8>,
     proposal_envelope: Vec<u8>,
-    presented_history: Vec<Vec<u8>>,
     receiver_address: String,
     station_pubkey: Vec<u8>,
     now: i64,
@@ -326,26 +307,17 @@ pub fn offline_spend_verify(
             OfflineSpendVerdict::BadCertificateSignature
         };
     };
-    // An undecodable history item is `None`: the shared verifier reports it as
-    // malformed history at the history step, after every earlier check.
-    let history: Vec<_> = presented_history
-        .iter()
-        .map(|item| decode_proposal(item))
-        .collect();
-
     let verdict = match receiver_address.parse::<Address>() {
-        Ok(receiver) => offline_spend::verify_offline_spend(
-            &cert, &proposal, &history, &receiver, &station, now,
-        ),
+        Ok(receiver) => {
+            offline_spend::verify_offline_spend(&cert, &proposal, &receiver, &station, now)
+        }
         // A malformed self-address cannot be matched, so it is a wrong receiver —
         // reported at the receiver step: run the verifier as if the address
         // matched, keep any verdict from the steps before it, and otherwise
         // report the mismatch.
         Err(_) => {
             let receiver = proposal.payload.receiver;
-            match offline_spend::verify_offline_spend(
-                &cert, &proposal, &history, &receiver, &station, now,
-            ) {
+            match offline_spend::verify_offline_spend(&cert, &proposal, &receiver, &station, now) {
                 v @ (V::BadCertificateSignature
                 | V::BadProposalSignature
                 | V::CertMemberMismatch
@@ -357,10 +329,10 @@ pub fn offline_spend_verify(
     match verdict {
         V::Ok {
             amount_centi,
-            remaining_centi,
+            cap_centi,
         } => OfflineSpendVerdict::Ok {
             amount_centi,
-            remaining_centi,
+            cap_centi,
         },
         V::BadCertificateSignature => OfflineSpendVerdict::BadCertificateSignature,
         V::BadProposalSignature => OfflineSpendVerdict::BadProposalSignature,
@@ -376,14 +348,12 @@ pub fn offline_spend_verify(
         V::ProposalExpired => OfflineSpendVerdict::ProposalExpired,
         V::ProposalInadmissible => OfflineSpendVerdict::ProposalInadmissible,
         V::Overspent {
-            available_centi,
+            cap_centi,
             attempted_centi,
         } => OfflineSpendVerdict::Overspent {
-            available_centi,
+            cap_centi,
             attempted_centi,
         },
-        V::MalformedHistory => OfflineSpendVerdict::MalformedHistory,
-        V::SpendLimitReached => OfflineSpendVerdict::SpendLimitReached,
     }
 }
 
@@ -571,13 +541,10 @@ mod tests {
     #[test]
     fn a_good_spend_within_the_cap_verifies() {
         let s = scene();
-        // History: 300 already spent; this spend is 200; cap 1000.
-        let history = vec![spend(&s.member, &s.receiver, &s.cert.cert_id, 300, 0)];
         let proposal = spend(&s.member, &s.receiver, &s.cert.cert_id, 200, 1);
         let verdict = offline_spend_verify(
             s.cert_bytes.clone(),
             proposal,
-            history,
             s.receiver.to_string(),
             s.station_pk(),
             1_000,
@@ -586,106 +553,29 @@ mod tests {
             verdict,
             OfflineSpendVerdict::Ok {
                 amount_centi: 200,
-                remaining_centi: 500
+                cap_centi: 1_000
             }
         ));
     }
 
     #[test]
-    fn a_spend_exactly_at_the_available_boundary_verifies() {
+    fn a_spend_exactly_at_the_cap_verifies_and_one_past_it_does_not() {
         let s = scene();
-        // 800 presented + a 200 spend = 1000 == cap → the last admissible spend.
-        let history = vec![spend(&s.member, &s.receiver, &s.cert.cert_id, 800, 0)];
-        let proposal = spend(&s.member, &s.receiver, &s.cert.cert_id, 200, 1);
-        let verdict = offline_spend_verify(
-            s.cert_bytes.clone(),
-            proposal,
-            history,
-            s.receiver.to_string(),
-            s.station_pk(),
-            1_000,
-        );
+        let verify = |amount| {
+            offline_spend_verify(
+                s.cert_bytes.clone(),
+                spend(&s.member, &s.receiver, &s.cert.cert_id, amount, 0),
+                s.receiver.to_string(),
+                s.station_pk(),
+                1_000,
+            )
+        };
+        assert!(matches!(verify(1_000), OfflineSpendVerdict::Ok { .. }));
         assert!(matches!(
-            verdict,
-            OfflineSpendVerdict::Ok {
-                amount_centi: 200,
-                remaining_centi: 0
-            }
-        ));
-    }
-
-    #[test]
-    fn a_duplicated_history_entry_is_not_counted_twice() {
-        let s = scene();
-        // The same 800-spend presented twice must consume 800, not 1600, so a
-        // 200 spend still fits (remaining 0) rather than overspending.
-        let one = spend(&s.member, &s.receiver, &s.cert.cert_id, 800, 0);
-        let proposal = spend(&s.member, &s.receiver, &s.cert.cert_id, 200, 1);
-        let verdict = offline_spend_verify(
-            s.cert_bytes.clone(),
-            proposal,
-            vec![one.clone(), one],
-            s.receiver.to_string(),
-            s.station_pk(),
-            1_000,
-        );
-        assert!(matches!(
-            verdict,
-            OfflineSpendVerdict::Ok {
-                amount_centi: 200,
-                remaining_centi: 0
-            }
-        ));
-    }
-
-    #[test]
-    fn a_spend_overspending_the_presented_history_is_refused() {
-        let s = scene();
-        // 800 presented + a 300 spend = 1100 > cap 1000.
-        let history = vec![spend(&s.member, &s.receiver, &s.cert.cert_id, 800, 0)];
-        let proposal = spend(&s.member, &s.receiver, &s.cert.cert_id, 300, 1);
-        let verdict = offline_spend_verify(
-            s.cert_bytes.clone(),
-            proposal,
-            history,
-            s.receiver.to_string(),
-            s.station_pk(),
-            1_000,
-        );
-        assert!(matches!(
-            verdict,
+            verify(1_001),
             OfflineSpendVerdict::Overspent {
-                available_centi: 200,
-                attempted_centi: 300,
-            }
-        ));
-    }
-
-    #[test]
-    fn hidden_history_verifies_but_the_station_cap_still_bounds_it() {
-        // A spender hides an earlier 900 spend from a new receiver and presents an
-        // empty history for a 300 spend against a 1000 cap: the offline check
-        // passes (the receiver cannot see what was withheld). This is the ADR-0021
-        // §3 residual — the cap still bounds the damage and the station refuses the
-        // overspend. `rrn-ledger/tests/it/cert_backed_spends.rs`
-        // (`overspend_past_cap_is_refused`) proves the excess spend is refused with
-        // `CertificateOverspent`; the station's appending of an `EquivocationRecord`
-        // for it is proven in `rrn-ledger/src/engine.rs`'s equivocation tests.
-        let s = scene();
-        let proposal = spend(&s.member, &s.receiver, &s.cert.cert_id, 300, 5);
-        let verdict = offline_spend_verify(
-            s.cert_bytes.clone(),
-            proposal,
-            vec![], // history withheld
-            s.receiver.to_string(),
-            s.station_pk(),
-            1_000,
-        );
-        assert!(matches!(
-            verdict,
-            OfflineSpendVerdict::Ok {
-                amount_centi: 300,
-                remaining_centi: 700
+                cap_centi: 1_000,
+                attempted_centi: 1_001,
             }
         ));
     }
@@ -700,7 +590,6 @@ mod tests {
         let verdict = offline_spend_verify(
             s.cert_bytes.clone(),
             proposal,
-            vec![],
             stranger.to_string(),
             s.station_pk(),
             1_000,
@@ -727,7 +616,6 @@ mod tests {
         let verdict = offline_spend_verify(
             s.cert_bytes.clone(),
             proposal,
-            vec![],
             s.receiver.to_string(),
             s.station_pk(),
             5_000 + CLOCK_SKEW_TOLERANCE_SECS + 1,
@@ -745,7 +633,6 @@ mod tests {
         let verdict = offline_spend_verify(
             s.cert_bytes.clone(),
             proposal,
-            vec![],
             s.receiver.to_string(),
             s.station_pk(),
             9_000 + CLOCK_SKEW_TOLERANCE_SECS + 1,
@@ -774,7 +661,6 @@ mod tests {
             offline_spend_verify(
                 self.cert_bytes.clone(),
                 proposal,
-                vec![],
                 self.receiver.to_string(),
                 self.station_pk(),
                 now,
@@ -816,7 +702,6 @@ mod tests {
         let verdict = offline_spend_verify(
             s.cert_bytes.clone(),
             proposal,
-            vec![],
             s.receiver.to_string(),
             s.station_pk(),
             1_000,
@@ -836,7 +721,6 @@ mod tests {
         let verdict = offline_spend_verify(
             s.cert_bytes.clone(),
             forged,
-            vec![],
             s.receiver.to_string(),
             s.station_pk(),
             1_000,
@@ -853,7 +737,6 @@ mod tests {
             offline_spend_verify(
                 vec![0xff, 0x00, 0x13],
                 good_proposal.clone(),
-                vec![],
                 s.receiver.to_string(),
                 s.station_pk(),
                 1_000,
@@ -865,7 +748,6 @@ mod tests {
             offline_spend_verify(
                 s.cert_bytes.clone(),
                 vec![0xff, 0x00, 0x13],
-                vec![],
                 s.receiver.to_string(),
                 s.station_pk(),
                 1_000,
@@ -883,7 +765,6 @@ mod tests {
         let verdict = offline_spend_verify(
             s.cert_bytes.clone(),
             proposal,
-            vec![],
             s.receiver.to_string(),
             attacker.public_key().to_bytes().to_vec(),
             1_000,
@@ -906,36 +787,11 @@ mod tests {
         let verdict = offline_spend_verify(
             cert_bytes,
             proposal,
-            vec![],
             receiver.to_string(),
             station.public_key().to_bytes().to_vec(),
             1_000,
         );
         assert!(matches!(verdict, OfflineSpendVerdict::CertMemberMismatch));
-    }
-
-    #[test]
-    fn a_tampered_history_entry_is_refused() {
-        let s = scene();
-        // A history entry whose body byte is flipped: its signature no longer
-        // verifies, so the whole verification refuses rather than trusting it.
-        let mut tampered = spend(&s.member, &s.receiver, &s.cert.cert_id, 300, 0);
-        let dec = envelope::decode(&tampered).unwrap();
-        let mut body = dec.body.clone();
-        let last = body.len() - 1;
-        body[last] ^= 0x01;
-        tampered = envelope::encode(&dec.signer, &dec.signature, body);
-
-        let proposal = spend(&s.member, &s.receiver, &s.cert.cert_id, 200, 1);
-        let verdict = offline_spend_verify(
-            s.cert_bytes.clone(),
-            proposal,
-            vec![tampered],
-            s.receiver.to_string(),
-            s.station_pk(),
-            1_000,
-        );
-        assert!(matches!(verdict, OfflineSpendVerdict::MalformedHistory));
     }
 
     #[test]
@@ -947,7 +803,6 @@ mod tests {
         let verdict = offline_spend_verify(
             s.cert_bytes.clone(),
             proposal,
-            vec![],
             s.receiver.to_string(),
             s.station_pk(),
             1_000,

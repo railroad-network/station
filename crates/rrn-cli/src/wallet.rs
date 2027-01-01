@@ -2319,24 +2319,9 @@ impl Wallet {
         let cert = escrow::decode_certificate_envelope(&v.cert).ok_or_else(|| {
             anyhow!("refused (malformed-certificate): the voucher's certificate is undecodable")
         })?;
-        let history: Vec<Option<SignedProposal>> = v
-            .history
-            .iter()
-            .map(|h| {
-                let (signer, signature, body) = decode_envelope(h)?;
-                let payload =
-                    rrn_crypto::serialize::from_canonical_bytes::<TransactionProposal>(&body)
-                        .ok()?;
-                Some(SignedPayload {
-                    payload,
-                    signer,
-                    signature,
-                })
-            })
-            .collect();
         let pin = self.pin_address()?;
-        let expired = check_voucher(&cert, &proposal, &history, own, pin.public_key(), now)
-            .map_err(|verdict| {
+        let expired =
+            check_voucher(&cert, &proposal, own, pin.public_key(), now).map_err(|verdict| {
                 anyhow!(
                     "refused ({}): this voucher does not pass the receiver's offline check",
                     verdict.slug()
@@ -2349,6 +2334,9 @@ impl Wallet {
                  this one. You are not paid until a station receipt says so.",
                 refused::utc(cert.payload.expires_at)
             );
+        }
+        for line in crate::paper::certificate_limit_note(cert.payload.cap_centi) {
+            eprintln!("{line}");
         }
         Ok(proposal)
     }
@@ -3723,17 +3711,9 @@ impl Wallet {
             .load_cert_by_id(&hex(&id.0.to_bytes()))?
             .ok_or_else(|| anyhow!("certificate not held"))?;
         let cert_env = escrow::encode_certificate_envelope(&cert);
-        // History = prior spends against this cert (excludes the one just made,
-        // which is `proposal`).
-        let history: Vec<Vec<u8>> = self
-            .cert_history(id)?
-            .into_iter()
-            .filter_map(|h| rrn_station::core::unhex(&h))
-            .collect();
         let voucher = SpendVoucher {
             proposal: proposal_envelope.to_vec(),
             cert: cert_env,
-            history,
         };
         let lines = paper::encode_chunks(PaperKind::SpendVoucher, &voucher.encode())
             .map_err(|e| anyhow!("chunk voucher: {e}"))?;
@@ -4112,18 +4092,17 @@ fn below_anchor(row: &OutboxRow, rows: &[OutboxRow]) -> bool {
 fn check_voucher(
     cert: &SignedHeadroomCertificate,
     proposal: &SignedProposal,
-    history: &[Option<SignedProposal>],
     own: &Address,
     station: &PublicKey,
     now: i64,
 ) -> std::result::Result<bool, OfflineSpendVerdict> {
     use OfflineSpendVerdict::{CertExpired, ProposalExpired};
-    let check = |at| verify_offline_spend(cert, proposal, history, own, station, at);
+    let check = |at| verify_offline_spend(cert, proposal, own, station, at);
     let mut verdict = check(now);
     let expired = matches!(verdict, ProposalExpired | CertExpired);
     if expired {
-        // The history and cap checks come after the expiry ones, so run them
-        // as of the expiry.
+        // The cap check comes after the expiry ones, so run it as of the
+        // expiry.
         verdict = check(cert.payload.expires_at);
     }
     match verdict {

@@ -8,9 +8,7 @@
 //! between a phone and a laptop.
 //!
 //! Decoding is the caller's job: this module takes typed, *unverified*
-//! [`SignedPayload`]s and checks every signature itself. A history item the
-//! caller could not decode is passed as `None` and is reported at the history
-//! step, so a decode failure there never pre-empts an earlier verdict.
+//! [`SignedPayload`]s and checks every signature itself.
 //!
 //! # The clock is testimony (ADR-0022)
 //!
@@ -21,36 +19,35 @@
 //! tolerance may decline one still valid at the station. The certificate's expiry
 //! and cap bound the exposure either way (ADR-0021 §3, §6).
 //!
-//! # Hidden history is bounded, not prevented (ADR-0021 §3)
+//! # Earlier spends are not seen (ADR-0021 §3)
 //!
-//! A spender can withhold earlier spends from a new receiver, so
-//! [`OfflineSpendVerdict::Ok`] is not a guarantee of admission. The station
-//! re-checks the cumulative cap over every admitted spend and records an
-//! overspend as provable equivocation (ADR-0025).
-
-use std::collections::BTreeSet;
+//! The check reads this spend and its certificate. The spender may have used the
+//! certificate already, so [`OfflineSpendVerdict::Ok`] is not a guarantee of
+//! admission. The station checks the cumulative cap over every admitted spend and
+//! records an overspend as provable equivocation (ADR-0025). A spend past
+//! [`MAX_CERT_BACKED_SPENDS`](crate::escrow::MAX_CERT_BACKED_SPENDS) it refuses
+//! with no record.
 
 use rrn_crypto::keypair::PublicKey;
 use rrn_identity::address::Address;
 
-use crate::escrow::{SignedHeadroomCertificate, MAX_CERT_BACKED_SPENDS};
-use crate::transaction::{SignedProposal, TransactionId};
+use crate::escrow::SignedHeadroomCertificate;
+use crate::transaction::SignedProposal;
 
 /// The receiver's verdict on an offline certificate-backed spend.
 ///
 /// Exactly one variant is returned. [`Ok`](Self::Ok) carries the spend amount
-/// and the allowance left after it; every other variant is a typed refusal a
+/// and the certificate's cap; every other variant is a typed refusal a
 /// receiver can act on. [`slug`](Self::slug) names each one in machine output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OfflineSpendVerdict {
-    /// The spend verifies. `amount_centi` is what this spend debits;
-    /// `remaining_centi` is the allowance left after it against the presented
-    /// history (`cap − Σ history − amount`).
+    /// The spend verifies. `amount_centi` is what this spend debits, and
+    /// `cap_centi` is the certificate's limit for all spends against it.
     Ok {
         /// The amount this spend debits, in centicommons.
         amount_centi: i64,
-        /// Allowance remaining after this spend, in centicommons.
-        remaining_centi: i64,
+        /// The certificate's cap, in centicommons.
+        cap_centi: i64,
     },
     /// The certificate's signature did not verify, or was not by the station.
     BadCertificateSignature,
@@ -85,20 +82,13 @@ pub enum OfflineSpendVerdict {
     /// the certificate: an inverted window, an over-long memo, or an oracle tier
     /// above what the phase serves.
     ProposalInadmissible,
-    /// The spend exceeds the allowance left against the presented history.
+    /// The spend alone exceeds the certificate's cap.
     Overspent {
-        /// Allowance available before this spend (`cap − Σ history`).
-        available_centi: i64,
+        /// The certificate's cap, in centicommons.
+        cap_centi: i64,
         /// The amount this spend attempted.
         attempted_centi: i64,
     },
-    /// A presented-history entry was undecodable, not signed by the member, did
-    /// not reference this certificate, or was not a positive debit.
-    MalformedHistory,
-    /// The presented history already holds as many spends as the station admits
-    /// against one certificate ([`MAX_CERT_BACKED_SPENDS`]), so it would refuse
-    /// this one, with no equivocation record.
-    SpendLimitReached,
 }
 
 impl OfflineSpendVerdict {
@@ -119,8 +109,6 @@ impl OfflineSpendVerdict {
             Self::ProposalExpired => "proposal-expired",
             Self::ProposalInadmissible => "proposal-inadmissible",
             Self::Overspent { .. } => "overspent",
-            Self::MalformedHistory => "malformed-history",
-            Self::SpendLimitReached => "spend-limit-reached",
         }
     }
 }
@@ -142,16 +130,11 @@ pub fn certificate_signed_by(cert: &SignedHeadroomCertificate, station: &PublicK
 /// the station judges before the certificate carve-out (window, memo, tier); the
 /// proposal is not dated past `now` plus the engine's skew tolerance; the
 /// proposal does not expire before the certificate; the proposal and then the
-/// certificate are unexpired at `now`, with the same skew tolerance; every history entry
-/// decoded (`Some`), is signed by the member, references this certificate and is
-/// a positive debit; the amount fits the allowance left (`cap − Σ` distinct
-/// history); and the distinct history holds fewer than
-/// [`MAX_CERT_BACKED_SPENDS`] spends. A copy of the current proposal in the
-/// history is not counted against itself.
+/// certificate are unexpired at `now`, with the same skew tolerance; and the
+/// amount is no more than the cap.
 pub fn verify_offline_spend(
     cert: &SignedHeadroomCertificate,
     proposal: &SignedProposal,
-    history: &[Option<SignedProposal>],
     receiver: &Address,
     station: &PublicKey,
     now: i64,
@@ -212,43 +195,22 @@ pub fn verify_offline_spend(
         return CertExpired;
     }
 
-    let mut prior_spends: BTreeSet<TransactionId> = BTreeSet::new();
-    let mut spent: i64 = 0;
-    for item in history {
-        let Some(h) = item else {
-            return MalformedHistory;
-        };
-        if &h.signer != h.payload.sender.public_key() || h.verify().is_err() {
-            return MalformedHistory;
-        }
-        let hp = &h.payload;
-        if hp.sender != c.member || hp.cert_id != Some(c.cert_id) || hp.amount_centi <= 0 {
-            return MalformedHistory;
-        }
-        // A repeated presentation of the same spend is not new consumption.
-        if hp.id != p.id && prior_spends.insert(hp.id) {
-            spent = spent.saturating_add(hp.amount_centi);
-        }
-    }
-
-    let available = c.cap_centi.saturating_sub(spent);
-    if p.amount_centi > available {
+    if p.amount_centi > c.cap_centi {
         return Overspent {
-            available_centi: available,
+            cap_centi: c.cap_centi,
             attempted_centi: p.amount_centi,
         };
     }
-    if prior_spends.len() >= MAX_CERT_BACKED_SPENDS {
-        return SpendLimitReached;
-    }
     Ok {
         amount_centi: p.amount_centi,
-        remaining_centi: available.saturating_sub(p.amount_centi),
+        cap_centi: c.cap_centi,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::escrow::{CertId, HeadroomCertificate, RequestId};
     use crate::transaction::TransactionProposal;
@@ -302,16 +264,10 @@ mod tests {
             SignedPayload::sign(p, &self.member)
         }
 
-        fn verify(
-            &self,
-            p: &SignedProposal,
-            history: &[Option<SignedProposal>],
-            now: i64,
-        ) -> OfflineSpendVerdict {
+        fn verify(&self, p: &SignedProposal, now: i64) -> OfflineSpendVerdict {
             verify_offline_spend(
                 &self.cert,
                 p,
-                history,
                 &self.receiver,
                 &self.station.public_key(),
                 now,
@@ -320,14 +276,14 @@ mod tests {
     }
 
     #[test]
-    fn ok_reports_amount_and_remaining() {
+    fn ok_reports_amount_and_cap() {
         let s = scene();
-        let v = s.verify(&s.spend(200, 1), &[Some(s.spend(300, 0))], 1_000);
+        let v = s.verify(&s.spend(200, 1), 1_000);
         assert_eq!(
             v,
             OfflineSpendVerdict::Ok {
                 amount_centi: 200,
-                remaining_centi: 500
+                cap_centi: 1_000
             }
         );
         assert_eq!(v.slug(), "ok");
@@ -340,7 +296,6 @@ mod tests {
         let v = verify_offline_spend(
             &s.cert,
             &s.spend(200, 0),
-            &[],
             &stranger,
             &s.station.public_key(),
             1_000,
@@ -352,12 +307,12 @@ mod tests {
     #[test]
     fn overspent() {
         let s = scene();
-        let v = s.verify(&s.spend(300, 1), &[Some(s.spend(800, 0))], 1_000);
+        let v = s.verify(&s.spend(1_001, 1), 1_000);
         assert_eq!(
             v,
             OfflineSpendVerdict::Overspent {
-                available_centi: 200,
-                attempted_centi: 300
+                cap_centi: 1_000,
+                attempted_centi: 1_001
             }
         );
         assert_eq!(v.slug(), "overspent");
@@ -370,7 +325,6 @@ mod tests {
         let v = verify_offline_spend(
             &s.cert,
             &s.spend(200, 0),
-            &[],
             &s.receiver,
             &attacker.public_key(),
             1_000,
@@ -380,53 +334,16 @@ mod tests {
     }
 
     #[test]
-    fn an_undecodable_history_item_does_not_preempt_an_earlier_verdict() {
-        // The certificate expires at 5_000; at 6_000 the cert-expiry step comes
-        // before the history step, so a `None` item is never reached.
-        let s = scene();
-        let v = s.verify(&s.spend(200, 1), &[None], 6_000);
-        assert_eq!(v, OfflineSpendVerdict::CertExpired);
-        assert_eq!(v.slug(), "cert-expired");
-    }
-
-    #[test]
     fn expiry_allows_the_clock_difference_the_station_allows() {
         let s = scene();
         let spend = s.spend(200, 1);
         let last = s.cert.payload.expires_at + crate::engine::CLOCK_SKEW_TOLERANCE_SECS;
         assert!(matches!(
-            s.verify(&spend, &[], last),
+            s.verify(&spend, last),
             OfflineSpendVerdict::Ok { .. }
         ));
         assert!(!matches!(
-            s.verify(&spend, &[], last + 1),
-            OfflineSpendVerdict::Ok { .. }
-        ));
-    }
-
-    #[test]
-    fn an_undecodable_history_item_is_malformed_history() {
-        let s = scene();
-        let v = s.verify(&s.spend(200, 1), &[Some(s.spend(100, 0)), None], 1_000);
-        assert_eq!(v, OfflineSpendVerdict::MalformedHistory);
-        assert_eq!(v.slug(), "malformed-history");
-    }
-
-    #[test]
-    fn a_history_at_the_spend_limit_leaves_no_room_for_another() {
-        let s = scene();
-        let history: Vec<_> = (0..MAX_CERT_BACKED_SPENDS as u64)
-            .map(|n| Some(s.spend(1, n)))
-            .collect();
-        let next = s.spend(1, MAX_CERT_BACKED_SPENDS as u64);
-        let v = s.verify(&next, &history, 1_000);
-        assert_eq!(v, OfflineSpendVerdict::SpendLimitReached);
-        assert_eq!(v.slug(), "spend-limit-reached");
-        let mut repeated = history[1..].to_vec();
-        repeated.push(history[1].clone());
-        repeated.push(Some(next.clone()));
-        assert!(matches!(
-            s.verify(&next, &repeated, 1_000),
+            s.verify(&spend, last + 1),
             OfflineSpendVerdict::Ok { .. }
         ));
     }
@@ -436,7 +353,7 @@ mod tests {
         let all = [
             OfflineSpendVerdict::Ok {
                 amount_centi: 0,
-                remaining_centi: 0,
+                cap_centi: 0,
             },
             OfflineSpendVerdict::BadCertificateSignature,
             OfflineSpendVerdict::BadProposalSignature,
@@ -450,11 +367,9 @@ mod tests {
             OfflineSpendVerdict::ProposalExpired,
             OfflineSpendVerdict::ProposalInadmissible,
             OfflineSpendVerdict::Overspent {
-                available_centi: 0,
+                cap_centi: 0,
                 attempted_centi: 0,
             },
-            OfflineSpendVerdict::MalformedHistory,
-            OfflineSpendVerdict::SpendLimitReached,
         ];
         let slugs: BTreeSet<&str> = all.iter().map(|v| v.slug()).collect();
         assert_eq!(slugs.len(), all.len());

@@ -1274,21 +1274,23 @@ rrn paper cert --cert-id <hex> --out cards/   # print it as a wallet card (Part 
 ```
 
 What a receiver checks offline, before handing over goods: the certificate is
-station-signed, it belongs to the payer, the payment fits the remaining cap, and
-it has not expired (the `rrnspend:` voucher the payer's wallet writes with
+station-signed, it belongs to the payer, the payment fits the certificate's
+limit, and it has not expired (the `rrnspend:` voucher the payer's wallet writes with
 `--voucher-out` carries what is needed). Check it with `rrn paper show --in
 voucher.txt --station <the station's rrn1…> --receiver <your rrn1…>`, or confirm
 straight from it with `rrn wallet confirm --from voucher.txt`; without both
 addresses `paper show` only checks that the signatures are self-consistent and
-says `verified: false`. The
-receiver also sees the payer's earlier spends against that certificate — but
-only the ones the payer *presents*. A
-payer can hide earlier spends; the cap still bounds what the community can lose
-per certificate, and the double-spend is refused and recorded as **provable
-equivocation** when the records reach the station: the member's standing drops
-to nothing, they can issue no new certificates, and a jury case opens
-(ADR-0025). Tell members this plainly. It is the one fraud the system cannot
-prevent offline, only price.
+says `verified: false`.
+
+The voucher holds this payment only, so a receiver does not see what the payer
+paid anyone else, or what is left of the certificate. **Tell members: the payer
+may have spent from the certificate already.** Each seller can lose at most the
+certificate's limit this way. A payment that goes over the limit is refused and
+recorded as **provable equivocation** when it reaches the station: the member's
+standing drops to nothing, they can issue no new certificates, and a jury case
+opens (ADR-0025). The station also refuses every payment past the 15th on one
+certificate, and records nothing for that. A payer's own `rrn wallet` refuses to
+sign either. This is the one fraud the system cannot prevent offline, only price.
 
 **Tell members: handing over a voucher is paying.** A receiver who confirms from
 it with `rrn wallet` delivers the payment and the confirmation together, whether
