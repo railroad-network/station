@@ -1249,26 +1249,51 @@ mod tests {
         );
     }
 
-    #[test]
-    fn lora_defaults_and_budget() {
-        let text = r#"
-            [network]
-            listen = "127.0.0.1:7411"
-        "#;
-        let cfg = StationConfig::parse(text, &p()).unwrap();
-        assert_eq!(cfg.lora.raw_bytes_per_sec, 250.0);
-        assert_eq!(cfg.lora.duty_cycle_percent, 1.0);
-        assert_eq!(cfg.lora.burst_bytes, 500);
-        assert_eq!(cfg.lora.frame_bytes, 480);
-        // 250 raw × 1% = 2.5 sustained B/s.
-        assert_eq!(cfg.lora.budget().sustained_bytes_per_sec, 2.5);
+    fn lora_pace(lora: &str) -> f64 {
+        let text = format!("[network]\nlisten = \"127.0.0.1:7411\"\n{lora}");
+        let cfg = StationConfig::parse(&text, &p()).unwrap();
+        cfg.lora.budget().sustained_bytes_per_sec
+    }
 
-        let overridden = StationConfig::parse(
-            "[network]\nlisten = \"127.0.0.1:7411\"\n[lora]\nduty_cycle_percent = 10.0\nraw_bytes_per_sec = 300.0\n",
-            &p(),
+    fn radio(spreading_factor: u8) -> String {
+        format!(
+            "[lora.rnode]\nport = \"/dev/ttyUSB0\"\nfrequency_hz = 915000000\n\
+             tx_power_dbm = 5\nspreading_factor = {spreading_factor}\n"
         )
-        .unwrap();
-        assert_eq!(overridden.lora.budget().sustained_bytes_per_sec, 30.0);
+    }
+
+    #[test]
+    fn by_default_the_station_paces_to_what_its_radio_settings_carry() {
+        // SF8 at 125 kHz carries a 480-byte frame in about 3.2 s with the
+        // replies; one station takes half of that.
+        let default = lora_pace("");
+        assert!((74.0..75.0).contains(&default), "{default}");
+        assert_eq!(lora_pace(&radio(8)), default);
+        let (fast, slow) = (lora_pace(&radio(7)), lora_pace(&radio(12)));
+        assert!((129.0..130.0).contains(&fast), "{fast}");
+        assert!((5.0..6.0).contains(&slow), "{slow}");
+    }
+
+    #[test]
+    fn a_duty_cycle_takes_its_share_of_the_radios_time() {
+        // One second of this station's own airtime carries about 187 bytes at
+        // SF8, so 1 % of the time carries about 1.87 a second.
+        let one_percent = lora_pace("[lora]\nduty_cycle_percent = 1.0\n");
+        assert!((1.86..1.88).contains(&one_percent), "{one_percent}");
+        // A limit never makes the station faster than it is without one.
+        assert_eq!(
+            lora_pace("[lora]\nduty_cycle_percent = 100.0\n"),
+            lora_pace("")
+        );
+    }
+
+    #[test]
+    fn the_operators_own_rate_wins() {
+        assert_eq!(lora_pace("[lora]\nraw_bytes_per_sec = 300.0\n"), 300.0);
+        assert_eq!(
+            lora_pace("[lora]\nduty_cycle_percent = 10.0\nraw_bytes_per_sec = 300.0\n"),
+            30.0
+        );
     }
 
     #[test]
