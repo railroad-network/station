@@ -20,7 +20,8 @@
 
 use dcbor::prelude::*;
 use rrn_crypto::hash::Hash;
-use rrn_crypto::serialize::from_canonical_bytes;
+use rrn_crypto::keypair::{PublicKey, Signature};
+use rrn_crypto::serialize::{from_canonical_bytes, from_canonical_bytes_if_kind};
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_storage::db::Database;
@@ -309,6 +310,93 @@ fn responses_from<'a>(
                 && Address::from_public_key(entry.payload.signer) == response.responder)
                 .then_some(Ok((entry, response)))
         })
+}
+
+/// Why [`open_statement`] refused a statement, in check order.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum OpenStatementError {
+    /// The body is not a canonical dispute or dispute response.
+    #[error("not a dispute statement")]
+    Malformed,
+    /// The signature does not verify over the body, or the key or signature is
+    /// not well-formed.
+    #[error("the statement's signature does not verify")]
+    BadSignature,
+    /// The statement is about another payment.
+    #[error("the statement is about another payment")]
+    OtherPayment,
+    /// The statement is not signed by the member it names as its author.
+    #[error("the statement is not signed by its author")]
+    SignerNotAuthor,
+}
+
+/// One side's checked words in a dispute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Statement {
+    /// The member who signed it.
+    pub author: Address,
+    /// What they wrote.
+    pub text: String,
+    /// The hash of their evidence, if they named any.
+    pub evidence_hash: Option<Hash>,
+    /// Their clock when they signed: testimony (ADR-0022).
+    pub signed_at: i64,
+}
+
+/// Opens one of the `statements` the station's `dispute` read serves: the
+/// dispute itself or a response to it. Checks, in order, that `body` is a
+/// canonical record of one of those kinds, that `signature` verifies over it
+/// under `signer`, that it is about the payment `tx_id`, and that `signer` is
+/// the member it names. Whether that member is a party to the payment is the
+/// caller's to check, against the payment it opened. The phone
+/// (`dispute_statement_open`) and `rrn wallet` both open statements here.
+pub fn open_statement(
+    body: &[u8],
+    signer: &[u8],
+    signature: &[u8],
+    tx_id: &[u8],
+) -> std::result::Result<Statement, OpenStatementError> {
+    use OpenStatementError::*;
+    let (about, statement) =
+        if let Ok(Some(d)) = from_canonical_bytes_if_kind::<DisputeRecord>(body, DISPUTE_KIND) {
+            let statement = Statement {
+                author: d.raiser,
+                text: d.reason,
+                evidence_hash: d.evidence_hash,
+                signed_at: d.opened_at,
+            };
+            (d.proposal_id, statement)
+        } else if let Ok(Some(r)) =
+            from_canonical_bytes_if_kind::<DisputeResponse>(body, DISPUTE_RESPONSE_KIND)
+        {
+            let statement = Statement {
+                author: r.responder,
+                text: r.statement,
+                evidence_hash: r.evidence_hash,
+                signed_at: r.responded_at,
+            };
+            (r.proposal_id, statement)
+        } else {
+            return Err(Malformed);
+        };
+    let signer = <[u8; 32]>::try_from(signer)
+        .ok()
+        .and_then(|b| PublicKey::from_bytes(b).ok())
+        .ok_or(BadSignature)?;
+    let signature = <[u8; 64]>::try_from(signature)
+        .ok()
+        .and_then(|b| Signature::from_bytes(b).ok())
+        .ok_or(BadSignature)?;
+    if signer.verify(body, &signature).is_err() {
+        return Err(BadSignature);
+    }
+    if about.0.to_bytes().as_slice() != tx_id {
+        return Err(OtherPayment);
+    }
+    if &signer != statement.author.public_key() {
+        return Err(SignerNotAuthor);
+    }
+    Ok(statement)
 }
 
 #[cfg(test)]

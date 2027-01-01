@@ -55,7 +55,7 @@ use rrn_identity::address::Address;
 use rrn_identity::recovery::ceremony::RecoverySession;
 use rrn_identity::vouch::{create_vouch, MAX_VOUCH_STATEMENT_BYTES};
 use rrn_identity::wallet::WalletContents;
-use rrn_ledger::dispute::{DisputeRecord, MAX_DISPUTE_REASON_BYTES};
+use rrn_ledger::dispute::{DisputeRecord, DisputeResponse, MAX_DISPUTE_REASON_BYTES};
 use rrn_ledger::engine::CLOCK_SKEW_TOLERANCE_SECS;
 use rrn_ledger::escrow::{
     self, CertId, CertificateRequest, CertificateReturn, EquivocationId, SignedCertificateRequest,
@@ -98,6 +98,10 @@ use crate::wallet_guard::{
     overlaps, planned_canonical, ChainHead, Guard, GuardDir, KeyLock, Recorded,
 };
 use crate::{ColorMode, Format};
+
+mod disputes;
+
+use disputes::WalletDisputeCmd;
 
 mod sheets;
 mod station;
@@ -420,16 +424,11 @@ pub enum WalletCmd {
         #[arg(value_enum)]
         choice: VoteChoiceArg,
     },
-    /// Contest a confirmed payment.
+    /// Disputes: contest a payment, give your side, rule as a juror, appeal and
+    /// vote (ADR-0014).
     Dispute {
-        /// The hex transaction id.
-        tx_id: String,
-        /// A bounded free-text statement of the grievance.
-        #[arg(long)]
-        reason: String,
-        /// Optional content hash of out-of-band evidence (hex).
-        #[arg(long)]
-        evidence_hash: Option<String>,
+        #[command(subcommand)]
+        cmd: WalletDisputeCmd,
     },
     /// Vouch for another member (online only — needs the station reachable).
     Vouch {
@@ -685,11 +684,7 @@ pub async fn cmd_wallet(
             proposal_id,
             choice,
         } => wallet.cmd_vote(fmt, &proposal_id, choice.into()),
-        WalletCmd::Dispute {
-            tx_id,
-            reason,
-            evidence_hash,
-        } => wallet.cmd_dispute(fmt, &tx_id, &reason, evidence_hash.as_deref()),
+        WalletCmd::Dispute { cmd } => wallet.cmd_dispute(fmt, cmd).await,
         WalletCmd::Vouch {
             address,
             statement,
@@ -1877,9 +1872,31 @@ impl Wallet {
                 listed.join("; ")
             ));
         }
+        // 6. The cases that ask something of this member. A replica derives
+        // none.
+        let read = match from_writer {
+            true => self.waiting_cases(&client, &keypair).await.ok(),
+            false => None,
+        };
+        // `null`, not an empty list, where nobody could say.
+        let waiting = read.map(|(cards, lines)| {
+            text.push_str(&lines);
+            cards
+        });
+        if waiting.is_none() {
+            text.push_str(if from_writer {
+                "\nnote: the cases that need you could not be read; ask with `rrn wallet dispute \
+                 list`."
+            } else {
+                "\nnote: this answer did not come from your community's writer, which alone \
+                 knows the cases that need you."
+            });
+        }
+
         crate::emit(
             fmt,
             &json!({
+                "waiting": waiting,
                 "station_address": self.pin_address()?.to_string(),
                 "chain_state": self.chain_state()?,
                 "unknown_reason": self.meta(K_UNKNOWN_REASON)?,
@@ -2557,34 +2574,6 @@ impl Wallet {
             &json!({ "proposal_id": proposal_id, "state": "pending" }),
             |_| Ok(format!("voted on {proposal_id} (pending)")),
         )
-    }
-
-    fn cmd_dispute(
-        &self,
-        fmt: Format,
-        tx_id: &str,
-        reason: &str,
-        evidence_hash: Option<&str>,
-    ) -> Result<()> {
-        self.require_signable()?;
-        let keypair = self.unlock()?;
-        let now = now();
-        let evidence = match evidence_hash {
-            Some(h) => Some(Hash::from_bytes(parse_hash(h)?)),
-            None => None,
-        };
-        let record = DisputeRecord {
-            proposal_id: TransactionId(Hash::from_bytes(parse_hash(tx_id)?)),
-            raiser: Address::from_public_key(keypair.public_key()),
-            reason: reason.to_string(),
-            evidence_hash: evidence,
-            opened_at: now,
-        };
-        let signed = SignedPayload::sign(record, &keypair);
-        self.append_record(&keypair, &signed, now, &[])?;
-        crate::emit(fmt, &json!({ "tx_id": tx_id, "state": "pending" }), |_| {
-            Ok(format!("dispute raised on {tx_id} (pending)"))
-        })
     }
 
     async fn cmd_vouch(
@@ -4698,6 +4687,12 @@ fn size_refusal(record: &[u8]) -> Option<String> {
             .filter(|d| !d.reason_within_bound())
             .map(|d| ("reason", d.reason.len(), MAX_DISPUTE_REASON_BYTES))
     };
+    let statement = || {
+        from_canonical_bytes::<DisputeResponse>(record)
+            .ok()
+            .filter(|r| !r.statement_within_bound())
+            .map(|r| ("statement", r.statement.len(), MAX_DISPUTE_REASON_BYTES))
+    };
     let whole = || {
         (record.len() > MAX_MEMBER_RECORD_BYTES).then_some((
             "record",
@@ -4705,7 +4700,7 @@ fn size_refusal(record: &[u8]) -> Option<String> {
             MAX_MEMBER_RECORD_BYTES,
         ))
     };
-    let (what, len, max) = memo.or_else(reason).or_else(whole)?;
+    let (what, len, max) = memo.or_else(reason).or_else(statement).or_else(whole)?;
     Some(format!("the {what} is {len} bytes; the limit is {max}"))
 }
 

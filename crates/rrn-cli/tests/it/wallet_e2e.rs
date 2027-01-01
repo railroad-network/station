@@ -632,7 +632,7 @@ async fn a_record_over_its_limit_is_named_and_never_signed() {
     )
     .await;
     assert!(stderr.contains("memo is 3000 bytes"), "got: {stderr}");
-    let stderr = wfail(&home, Some(PASS), &["dispute", &tx, "--reason", &long]).await;
+    let stderr = wfail(&home, Some(PASS), &["dispute", "raise", &tx, &long]).await;
     assert!(stderr.contains("reason is 3000 bytes"), "got: {stderr}");
     let statement = "a".repeat(1025);
     let stderr = wfail(
@@ -6618,6 +6618,28 @@ fn one_request_relay(url: String) -> String {
     relay
 }
 
+/// A relay to `url` that carries `requests` requests and drops the reply to the
+/// last, which the station has by then acted on.
+fn loses_last_reply(url: String, requests: usize) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for nth in 1..=requests {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut station = std::net::TcpStream::connect(&url).unwrap();
+            let mut up = (client.try_clone().unwrap(), station.try_clone().unwrap());
+            std::thread::spawn(move || std::io::copy(&mut up.0, &mut up.1));
+            if nth < requests {
+                std::io::copy(&mut station, &mut client).ok();
+            } else {
+                std::io::copy(&mut station, &mut std::io::sink()).ok();
+            }
+            client.shutdown(std::net::Shutdown::Both).ok();
+        }
+    });
+    relay
+}
+
 /// `sync` cut off before it has the station's next number leaves the wallet as
 /// unable to sign as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6717,4 +6739,168 @@ async fn a_restored_home_with_a_queued_record_is_told_too() {
     assert!(said.contains(&a.station_addr), "got: {said}");
     a.shutdown().await;
     b.shutdown().await;
+}
+
+/// The state the station's log gives a payment.
+fn payment_state(h: &Harness, tx: &str) -> TransactionState {
+    let id = TransactionId(Hash::from_bytes(
+        rrn_station::core::unhex(tx).unwrap().try_into().unwrap(),
+    ));
+    station_ledger(h)
+        .get(&id)
+        .cloned()
+        .expect("a known payment")
+}
+
+/// The card `home` is sent for case `id`.
+async fn card(home: &Path, id: &str) -> serde_json::Value {
+    wjson(home, &["dispute", "list"]).await["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|card| card["case_id"] == id)
+        .cloned()
+        .unwrap_or(serde_json::Value::Null)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disputes_are_answered_judged_appealed_and_voted_from_wallets() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (j1, j1_addr) = init_wallet(dir.path(), "j1", &h.station_addr).await;
+    let (j2, j2_addr) = init_wallet(dir.path(), "j2", &h.station_addr).await;
+    let (j3, j3_addr) = init_wallet(dir.path(), "j3", &h.station_addr).await;
+    let (payer, payer_addr) = init_wallet(dir.path(), "p", &h.station_addr).await;
+    let (payee, payee_addr) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    charter_with_founders(&h, &[&j1, &j2, &j3]).await;
+    for (home, addr) in [
+        (&j1, &j1_addr),
+        (&j2, &j2_addr),
+        (&j3, &j3_addr),
+        (&payer, &payer_addr),
+        (&payee, &payee_addr),
+    ] {
+        pair_and_confirm(&h, home, addr).await;
+        wjson(home, &["sync"]).await;
+    }
+
+    // Two confirmed payments, both contested by the payer.
+    let mut txs = Vec::new();
+    for (amount, memo) in [("2.00", "firewood"), ("3.00", "eggs")] {
+        wjson(&payer, &["pay", &payee_addr, amount, "--memo", memo]).await;
+        let tx = pending_hashes(&payer).await.remove(0);
+        wjson(&payer, &["submit"]).await;
+        wjson(&payee, &["confirm", &tx]).await;
+        wjson(&payee, &["submit"]).await;
+        txs.push(tx);
+    }
+    let [firewood, eggs] = <[String; 2]>::try_from(txs).unwrap();
+    for (tx, reason) in [(&firewood, "never arrived"), (&eggs, "half were broken")] {
+        wjson(&payer, &["dispute", "raise", tx, reason]).await;
+    }
+    wjson(&payer, &["submit"]).await;
+
+    let synced = wjson(&payee, &["sync"]).await;
+    let asked: Vec<_> = synced["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| (w["case_id"].clone(), w["your_move"].clone()))
+        .collect();
+    for tx in [&firewood, &eggs] {
+        assert!(
+            asked.contains(&(tx.as_str().into(), "answer".into())),
+            "{synced}"
+        );
+        let long = "x".repeat(3000);
+        let refused = wfail(&payee, Some(PASS), &["dispute", "respond", tx, &long]).await;
+        assert!(refused.contains("the limit is 2048"), "got: {refused}");
+        wjson(&payee, &["dispute", "respond", tx, "it was delivered"]).await;
+    }
+    wjson(&payee, &["submit"]).await;
+
+    assert_eq!(card(&j1, &firewood).await["your_move"], "rule");
+    let shown = wjson(&j1, &["dispute", "show", &firewood]).await;
+    assert_eq!(shown["payment"]["memo"], "firewood", "{shown}");
+    assert_eq!(shown["payment"]["amount_centi"], 200, "{shown}");
+    assert_eq!(shown["statements"][0]["text"], "never arrived", "{shown}");
+    assert_eq!(
+        shown["statements"][1]["text"], "it was delivered",
+        "{shown}"
+    );
+    assert_eq!(shown["votes_hidden"], true, "{shown}");
+    for other in [&j2_addr, &j3_addr] {
+        assert!(!shown.to_string().contains(other.as_str()), "{shown}");
+    }
+
+    let said = wsaid(&j1, &["dispute", "rule", &firewood, "cancel"]).await;
+    for part in [
+        "2.00 Commons",
+        "firewood",
+        "never arrived",
+        "it was delivered",
+    ] {
+        assert!(said.contains(part), "no {part:?} in: {said}");
+    }
+    let again = wfail(&j1, Some(PASS), &["dispute", "rule", &firewood, "cancel"]).await;
+    assert!(again.contains("already ruled"), "got: {again}");
+    let party = wfail(&payee, Some(PASS), &["dispute", "rule", &firewood, "stand"]).await;
+    assert!(party.contains("not been called"), "got: {party}");
+    // A ruling whose reply is lost is not reported as unsent. It reads the
+    // dispute, the payment and the cases, then sends: the fourth reply is lost.
+    // The protocol's word is taken too.
+    set_wallet_meta(&j2, "station_url", &loses_last_reply(h.url.clone(), 4));
+    let lost = wfail(&j2, Some(PASS), &["dispute", "rule", &firewood, "uphold"]).await;
+    assert!(lost.contains("may or may not have arrived"), "got: {lost}");
+    set_wallet_meta(&j2, "station_url", &h.url);
+    let arrived = wjson(&j2, &["dispute", "show", &firewood]).await;
+    assert_eq!(arrived["your_ruling"], "cancel", "{arrived}");
+    wjson(&j1, &["dispute", "rule", &eggs, "cancel"]).await;
+    wjson(&j2, &["dispute", "rule", &eggs, "cancel"]).await;
+
+    // The jury ruled the payer's way, so their appeal could only lose them that.
+    let won = wfail(&payer, Some(PASS), &["dispute", "appeal", &eggs]).await;
+    assert!(won.contains("ruled your way"), "got: {won}");
+    let early = wfail(&j3, Some(PASS), &["dispute", "vote", &eggs, "stand"]).await;
+    assert!(early.contains("no community vote is open"), "got: {early}");
+
+    // The payee appeals one ruling, and the community votes the appeal down.
+    assert_eq!(card(&payee, &eggs).await["your_move"], "appeal");
+    wjson(&payee, &["dispute", "appeal", &eggs]).await;
+    for juror in [&j1, &j2] {
+        assert_eq!(card(juror, &eggs).await["your_move"], "vote");
+        wjson(juror, &["dispute", "vote", &eggs, "cancel"]).await;
+    }
+    let side = wfail(&payee, Some(PASS), &["dispute", "vote", &eggs, "stand"]).await;
+    assert!(side.contains("does not vote"), "got: {side}");
+    let voted = wjson(&j1, &["dispute", "show", &eggs]).await;
+    assert_eq!(voted["your_ballot"], "cancel", "{voted}");
+
+    let stranger = wfail(&j3, Some(PASS), &["dispute", "show", &"ab".repeat(32)]).await;
+    assert!(stranger.contains("no dispute"), "got: {stranger}");
+
+    let start = h.station.clock().now();
+    h.station.clock().set(start + 8 * 86_400);
+    socket_call(&h.client(), "dispute_resolve", serde_json::json!({})).await;
+    h.station.clock().set(start);
+
+    for tx in [&firewood, &eggs] {
+        assert!(
+            matches!(payment_state(&h, tx), TransactionState::Cancelled { .. }),
+            "{:?}",
+            payment_state(&h, tx)
+        );
+    }
+    let closed = wjson(&payer, &["dispute", "show", &eggs]).await;
+    assert_eq!(closed["outcome"], "cancelled", "{closed}");
+    let late = wfail(&payee, Some(PASS), &["dispute", "appeal", &firewood]).await;
+    assert!(late.contains("has closed"), "got: {late}");
+    h.shutdown().await;
+
+    for live in [["rule", "cancel"], ["vote", "cancel"]] {
+        let said = wfail(&j1, Some(PASS), &["dispute", live[0], &eggs, live[1]]).await;
+        assert!(said.contains("cannot be reached"), "got: {said}");
+    }
+    let said = wfail(&payee, Some(PASS), &["dispute", "appeal", &eggs]).await;
+    assert!(said.contains("cannot be reached"), "got: {said}");
 }

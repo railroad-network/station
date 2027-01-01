@@ -18,10 +18,10 @@
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{PublicKey, Signature};
-use rrn_crypto::serialize::{from_canonical_bytes, from_canonical_bytes_if_kind};
+use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_governance::proposal::{Proposal, ProposalKind};
 use rrn_identity::address::Address;
-use rrn_ledger::dispute::{DisputeRecord, DisputeResponse, DISPUTE_KIND, DISPUTE_RESPONSE_KIND};
+use rrn_ledger::dispute::{open_statement, OpenStatementError};
 use rrn_ledger::equivocation_proof::{self, OpenEquivocationError, OpenedEquivocation};
 use rrn_ledger::escrow::{CertificateReturn, EquivocationBasis, EQUIVOCATION_KIND};
 use rrn_ledger::transaction::{
@@ -83,6 +83,17 @@ impl From<OpenEquivocationError> for RecordError {
             OpenEquivocationError::BadSignature => RecordError::BadSignature,
             OpenEquivocationError::SignerNotStation => RecordError::SignerNotStation,
             OpenEquivocationError::BadEvidence => RecordError::BadEvidence,
+        }
+    }
+}
+
+impl From<OpenStatementError> for StatementError {
+    fn from(e: OpenStatementError) -> Self {
+        match e {
+            OpenStatementError::Malformed => StatementError::Malformed,
+            OpenStatementError::BadSignature => StatementError::BadSignature,
+            OpenStatementError::OtherPayment => StatementError::OtherPayment,
+            OpenStatementError::SignerNotAuthor => StatementError::SignerNotAuthor,
         }
     }
 }
@@ -225,50 +236,12 @@ pub fn dispute_statement_open(
     signature: Vec<u8>,
     tx_id: Vec<u8>,
 ) -> Result<DisputeStatement, StatementError> {
-    let (about, author, text, evidence_hash, signed_at) =
-        if let Ok(Some(d)) = from_canonical_bytes_if_kind::<DisputeRecord>(&body, DISPUTE_KIND) {
-            (
-                d.proposal_id,
-                d.raiser,
-                d.reason,
-                d.evidence_hash,
-                d.opened_at,
-            )
-        } else if let Ok(Some(r)) =
-            from_canonical_bytes_if_kind::<DisputeResponse>(&body, DISPUTE_RESPONSE_KIND)
-        {
-            (
-                r.proposal_id,
-                r.responder,
-                r.statement,
-                r.evidence_hash,
-                r.responded_at,
-            )
-        } else {
-            return Err(StatementError::Malformed);
-        };
-    let signer = <[u8; 32]>::try_from(signer.as_slice())
-        .ok()
-        .and_then(|b| PublicKey::from_bytes(b).ok())
-        .ok_or(StatementError::BadSignature)?;
-    let signature = <[u8; 64]>::try_from(signature.as_slice())
-        .ok()
-        .and_then(|b| Signature::from_bytes(b).ok())
-        .ok_or(StatementError::BadSignature)?;
-    if signer.verify(&body, &signature).is_err() {
-        return Err(StatementError::BadSignature);
-    }
-    if about.0.to_bytes().as_slice() != tx_id {
-        return Err(StatementError::OtherPayment);
-    }
-    if &signer != author.public_key() {
-        return Err(StatementError::SignerNotAuthor);
-    }
+    let statement = open_statement(&body, &signer, &signature, &tx_id)?;
     Ok(DisputeStatement {
-        author: author.to_string(),
-        text,
-        evidence_hash: evidence_hash.map(|h| hex::encode(h.to_bytes())),
-        signed_at,
+        author: statement.author.to_string(),
+        text: statement.text,
+        evidence_hash: statement.evidence_hash.map(|h| hex::encode(h.to_bytes())),
+        signed_at: statement.signed_at,
     })
 }
 
