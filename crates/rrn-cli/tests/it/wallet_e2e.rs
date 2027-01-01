@@ -5332,6 +5332,49 @@ async fn status_lists_a_sheet_until_its_records_are_answered() {
     o.h.shutdown().await;
 }
 
+/// A record the station has refused for now goes out again on a later sheet,
+/// which is listed until an answer to that sheet is read. Reading the older
+/// answer again changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_sheet_of_a_refused_record_is_listed_until_it_is_answered() {
+    let o = Offline::new().await;
+    let paid = wjson(&o.payer, &["pay", &o.receiver_addr, "1.00"]).await;
+    let tx_id = paid["tx_id"].as_str().unwrap();
+    let note = note_from(&o.payer, tx_id, &o.dir.path().join("note.txt")).await;
+    wjson(&o.receiver, &["confirm", "--from", &note, "--unbacked"]).await;
+    let (first, bundle) = exported(&o.receiver, &o.dir.path().join("first")).await;
+    // The payer has not delivered, so the confirmation is refused for now.
+    let reply = courier_submits(&o.h, &bundle).await;
+    let early = answer_file(&reply, &o.dir.path().join("early.txt"));
+    let apply_early = ["receipts", "apply", "--in", &early];
+    wjson(&o.receiver, &apply_early).await;
+    let listed = || async {
+        wjson(&o.receiver, &["status"]).await["unanswered_sheets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["sheet"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed().await, Vec::<String>::new(), "{first} was answered");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    let (second, bundle) = exported(&o.receiver, &o.dir.path().join("second")).await;
+    // The same bytes if written within one second, listed once; else another.
+    let (again, _) = exported(&o.receiver, &o.dir.path().join("second-again")).await;
+    wjson(&o.receiver, &apply_early).await;
+    let mut written = vec![second.clone(), again.clone()];
+    written.dedup();
+    assert_eq!(listed().await, written);
+
+    let reply = courier_submits(&o.h, &bundle).await;
+    let late = answer_file(&reply, &o.dir.path().join("late.txt"));
+    wjson(&o.receiver, &["receipts", "apply", "--in", &late]).await;
+    written.retain(|sheet| *sheet != second);
+    assert_eq!(listed().await, written);
+    o.h.shutdown().await;
+}
+
 /// A receipt is the same one however it arrives: sealed, sealed again, or over
 /// the paired channel.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

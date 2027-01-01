@@ -28,6 +28,8 @@ use clap::builder::PossibleValuesParser;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
+use rrn_crypto::hash::Hash;
+use rrn_protocol::delivery::SealedAnswer;
 use rrn_station::dispute_view::{DisputeDetail, DisputeSummary};
 use rrn_station::governance_view::{CharterView, ProposalDetail, ProposalSummary, StatuteSummary};
 use rrn_station::history::fmt_commons;
@@ -1326,8 +1328,12 @@ async fn cmd_dtn(client: &UnixClient, fmt: Format, cmd: DtnCmd) -> Result<()> {
                         "answered" => "answered, not checked",
                         other => other,
                     };
+                    let sheet = rrn_station::core::unhex(&p.push_id_hex)
+                        .and_then(|id| <[u8; 32]>::try_from(id).ok())
+                        .map(|id| rrn_protocol::paper::hash_id8(&Hash::from_bytes(id)))
+                        .unwrap_or_default();
                     lines.push(format!(
-                        "{}  {}  {} record{}  {} attempt{}  → {}",
+                        "{}  sheet {sheet}  {}  {} record{}  {} attempt{}  → {}",
                         &p.push_id_hex[..p.push_id_hex.len().min(12)],
                         state,
                         p.records,
@@ -1343,23 +1349,30 @@ async fn cmd_dtn(client: &UnixClient, fmt: Format, cmd: DtnCmd) -> Result<()> {
         DtnCmd::Answers { out } => {
             let v = client.call("dtn_answers", json!({})).await?;
             let r: DtnAnswersResult = parse(&v)?;
-            let mut lines = Vec::new();
-            for answer in &r.answers_hex {
-                let bytes = rrn_station::core::unhex(answer).context("answer is not hex")?;
-                lines.extend(rrn_protocol::paper::encode_chunks(
-                    rrn_protocol::paper::PaperKind::Receipt,
-                    &bytes,
-                )?);
-            }
+            let (lines, answers) = answer_sheets(&r.answers_hex)?;
             if !lines.is_empty() {
                 paper::write_lines_and_render(&out, "answers", &lines)?;
             }
-            let raw = json!({ "answers": r.answers_hex.len() });
+            let written = answers.iter().filter(|a| a.written).count();
+            let raw = json!({
+                "answers": written,
+                "sheets": answers
+                    .iter()
+                    .map(|a| json!({ "sheet": a.sheet, "written": a.written }))
+                    .collect::<Vec<_>>(),
+            });
             emit(fmt, &raw, |_| {
-                Ok(match r.answers_hex.len() {
-                    0 => "no answers have come back".to_string(),
-                    n => format!("wrote {n} answer(s) to {}", out.display()),
-                })
+                if answers.is_empty() {
+                    return Ok("no answers have come back".to_string());
+                }
+                let mut text = format!("wrote {written} answer(s) to {}", out.display());
+                for answer in &answers {
+                    text.push_str(&format!("\n  sheet {}", answer.sheet));
+                    if !answer.written {
+                        text.push_str("  too large for paper, left out");
+                    }
+                }
+                Ok(text)
             })
         }
         DtnCmd::Bind { destination } => {
@@ -2914,9 +2927,50 @@ fn default_socket() -> PathBuf {
     home.join(".railroad").join("station").join("station.sock")
 }
 
+/// The sheet a push's answer names, and whether it was written out.
+struct AnswerSheet {
+    sheet: String,
+    written: bool,
+}
+
+/// The QR lines for the answers that came back, and the sheet each names. A peer
+/// can send one too large for paper, which is left out so that it does not keep
+/// back the rest.
+fn answer_sheets(answers_hex: &[String]) -> Result<(Vec<String>, Vec<AnswerSheet>)> {
+    let mut lines = Vec::new();
+    let mut answers = Vec::new();
+    for answer in answers_hex {
+        let bytes = rrn_station::core::unhex(answer).context("answer is not hex")?;
+        let sheet = SealedAnswer::parse(bytes.clone())
+            .ok()
+            .and_then(|a| a.delivery_id())
+            .map_or_else(|| "-".to_string(), |id| rrn_protocol::paper::hash_id8(&id));
+        let chunks =
+            rrn_protocol::paper::encode_chunks(rrn_protocol::paper::PaperKind::Receipt, &bytes);
+        answers.push(AnswerSheet {
+            sheet,
+            written: chunks.is_ok(),
+        });
+        lines.extend(chunks.unwrap_or_default());
+    }
+    Ok((lines, answers))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_too_large_for_paper_does_not_keep_back_the_rest() {
+        // The form byte, then a delivery id and a box of the same byte.
+        let answers = [50_000, 403].map(|len| "02".repeat(len));
+        let (lines, named) = answer_sheets(&answers).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            named.iter().map(|a| a.written).collect::<Vec<_>>(),
+            [false, true]
+        );
+    }
 
     #[test]
     fn an_equivocation_case_renders_as_a_row_and_in_full() {

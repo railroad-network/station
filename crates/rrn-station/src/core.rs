@@ -1658,6 +1658,13 @@ impl Core {
             let signed = env
                 .to_signed()
                 .map_err(|e| invalid_params(format!("bundle entry is malformed: {e}")))?;
+            // One answer is kept for a push, and entries that do not verify get
+            // none, so neither would ever tell its member anything.
+            if outbox::validate(&signed).is_err() || env.signer != bundle.entries[0].signer {
+                return Err(invalid_params(
+                    "a push carries one member's entries, each with a good signature",
+                ));
+            }
             record_hashes.extend_from_slice(&signed.payload.record_hash().to_bytes());
         }
         let push_id = Hash::of(&bundle_bytes).to_bytes();
@@ -18217,6 +18224,30 @@ mod tests {
             }),
         );
         assert_eq!(err.code, rpc::INVALID_PARAMS);
+    }
+
+    /// A push gets one answer back and no reason for a refusal of the whole, so
+    /// it carries one member's entries, each of which verifies.
+    #[test]
+    fn dtn_push_takes_one_members_verified_entries() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let mut core = test_core().with_dtn_outbound(tx);
+        let alice = Keypair::generate();
+        let bob = Keypair::generate();
+        let mut entries = one_record_bundle(&alice, &bob);
+        let mut unsigned = entries[0].clone();
+        unsigned.signer = bob.public_key();
+        entries.extend(one_record_bundle(&bob, &alice));
+        for refused in [entries, vec![unsigned]] {
+            let params = serde_json::json!({
+                "bundle_hex": encode_bundle(&refused, 1000),
+                "endpoint_hex": "deadbeef",
+            });
+            assert_eq!(
+                call_err(&mut core, "dtn_push", params).code,
+                rpc::INVALID_PARAMS
+            );
+        }
     }
 
     #[test]

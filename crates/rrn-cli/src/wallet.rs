@@ -3004,12 +3004,16 @@ impl Wallet {
                 };
                 self.note_unknown_delivery(&answer, &receipt.receipt)?;
                 applied += self.apply_receipt_bytes(&receipt.receipt_bytes, Answers::Unknown)?;
+                if let Some(delivery) = answer.delivery_id() {
+                    self.sheet_answered(&delivery, &receipt.receipt)?;
+                }
             }
         }
         if for_another_member > 0 {
             eprintln!(
-                "{for_another_member} receipt(s) here are for another member. Ask them whether \
-                 your payment was admitted."
+                "{for_another_member} receipt(s) here are for another member. If a seller \
+                 delivered a payment of yours, `rrn wallet sync` says whether the station \
+                 admitted it; until then, do not pay it again."
             );
         }
         crate::emit(

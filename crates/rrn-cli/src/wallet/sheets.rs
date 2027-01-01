@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use rrn_crypto::hash::Hash;
 use rrn_protocol::bundle::Bundle;
 use rrn_protocol::paper;
+use rrn_protocol::receipt::SignedReceipt;
 use rrn_storage::outbox::OutboxStore;
 
 use super::{hex, now, parse_hash, Wallet};
@@ -24,13 +25,13 @@ struct Sheet {
     records: Vec<String>,
 }
 
-/// A sheet the station has said nothing about, in whole or in part.
+/// A sheet with no answer read, in whole or in part.
 #[derive(serde::Serialize)]
 pub(super) struct Unanswered {
     /// The id its pages print.
     pub sheet: String,
     pub written_at: i64,
-    /// How many of its records have had no answer.
+    /// How many of its records are still waiting.
     pub records: usize,
 }
 
@@ -45,7 +46,7 @@ impl Wallet {
     /// Remembers that this wallet made the delivery `bundle`. `carried` is true
     /// when a courier takes it, so that it is listed until it is answered.
     pub(super) fn remember_delivery(&self, bundle: &[u8], carried: bool) -> Result<()> {
-        let records = if carried {
+        let records: Vec<String> = if carried {
             Bundle::decode(bundle)
                 .context("read the bundle just written")?
                 .entries
@@ -55,13 +56,23 @@ impl Wallet {
         } else {
             Vec::new()
         };
+        let unfinished = self.unfinished_records()?;
         let mut sheets = self.sheets()?;
-        sheets.push(Sheet {
-            id: hex(&Hash::of(bundle).to_bytes()),
-            written_at: now(),
-            records,
-        });
-        self.set_meta(K_SHEETS, &serde_json::to_string(&sheets)?)
+        for sheet in &mut sheets {
+            sheet.records.retain(|r| unfinished.contains(r));
+        }
+        let id = hex(&Hash::of(bundle).to_bytes());
+        // The same bytes written again within a second are the same delivery.
+        match sheets.iter_mut().find(|s| s.id == id) {
+            Some(made) if made.records.is_empty() => made.records = records,
+            Some(_) => {}
+            None => sheets.push(Sheet {
+                id,
+                written_at: now(),
+                records,
+            }),
+        }
+        self.store_sheets(&sheets)
     }
 
     pub(super) fn made_delivery(&self, id: &Hash) -> Result<bool> {
@@ -69,21 +80,35 @@ impl Wallet {
         Ok(self.sheets()?.iter().any(|s| s.id == id))
     }
 
-    /// The sheets with records still waiting for the station's first word.
-    pub(super) fn unanswered_sheets(&self) -> Result<Vec<Unanswered>> {
-        let waiting: HashSet<String> = OutboxStore::new(&self.db)
-            .all_rows(&self.author()?)?
+    /// Takes off the sheet an answer names the records the answer speaks of.
+    /// Nothing signs that name, so this changes what `status` lists and nothing
+    /// else.
+    pub(super) fn sheet_answered(&self, id: &Hash, receipt: &SignedReceipt) -> Result<()> {
+        let id = hex(&id.to_bytes());
+        let answered: HashSet<String> = receipt
+            .payload
+            .outcomes
             .iter()
-            .filter(|r| r.acked_outcome.is_none() && r.last_refusal_reason.is_none())
-            .map(|r| hex(&r.record_hash))
+            .map(|o| hex(&o.record_hash.to_bytes()))
             .collect();
+        let mut sheets = self.sheets()?;
+        for sheet in sheets.iter_mut().filter(|s| s.id == id) {
+            sheet.records.retain(|r| !answered.contains(r));
+        }
+        self.store_sheets(&sheets)
+    }
+
+    /// The sheets still waiting for an answer: no answer to them has been read,
+    /// and some of their records are still pending.
+    pub(super) fn unanswered_sheets(&self) -> Result<Vec<Unanswered>> {
+        let unfinished = self.unfinished_records()?;
         self.sheets()?
             .into_iter()
             .filter_map(|sheet| {
                 let records = sheet
                     .records
                     .iter()
-                    .filter(|r| waiting.contains(*r))
+                    .filter(|r| unfinished.contains(*r))
                     .count();
                 (records > 0).then(|| {
                     Ok(Unanswered {
@@ -94,5 +119,19 @@ impl Wallet {
                 })
             })
             .collect()
+    }
+
+    /// The records of this wallet's outbox with no final answer.
+    fn unfinished_records(&self) -> Result<HashSet<String>> {
+        Ok(OutboxStore::new(&self.db)
+            .all_rows(&self.author()?)?
+            .iter()
+            .filter(|r| r.acked_outcome.is_none())
+            .map(|r| hex(&r.record_hash))
+            .collect())
+    }
+
+    fn store_sheets(&self, sheets: &[Sheet]) -> Result<()> {
+        self.set_meta(K_SHEETS, &serde_json::to_string(sheets)?)
     }
 }
