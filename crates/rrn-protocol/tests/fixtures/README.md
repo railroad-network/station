@@ -3,8 +3,9 @@
 ## `cross_platform_dtn.json` — DTN wire parity
 
 Locks the canonical dCBOR and Ed25519 signatures of the three ADR-0020
-delay-tolerant-submission wire records, so the mobile repo can prove it produces
-**byte-identical** encodings (ADR-0002). One fully-populated vector each:
+delay-tolerant-submission wire records, so that another implementation can prove it
+produces **byte-identical** encodings (ADR-0002). The mobile repo holds no copy.
+One fully-populated vector each:
 
 - `outbox_entry` — a mid-chain `SignedPayload<OutboxEntry>` (position 3, real
   `prev_hash`) whose author, embedded record signer, and outer signer are one
@@ -16,6 +17,9 @@ delay-tolerant-submission wire records, so the mobile repo can prove it produces
 - `receipt` — a station-signed `DeliveryReceipt` with one admitted, one known,
   and one refused (`debt-floor`) outcome; records the receipt body
   `canonical_hex` and the station `signature_hex`.
+- `receipt_reading` — envelopes a reader must take or refuse (ADR-0053): a key
+  and a slug it does not know are taken; a byte after the body, and a key beside
+  it, are not.
 
 Numeric values are decimal **strings** to survive the JSON hop into JavaScript's
 doubles. Generated and verified by
@@ -26,8 +30,6 @@ recorded seeds and fails on any encoding or field-order change. Deterministic
 
 ```sh
 RRN_REGEN=1 cargo test -p rrn-protocol --test it cross_platform_dtn
-# then copy crates/rrn-protocol/tests/fixtures/cross_platform_dtn.json into the
-# mobile repo alongside the other cross_platform_* fixtures.
 ```
 
 ## `cross_platform_sealed_delivery.json` — sealed deliveries and answers

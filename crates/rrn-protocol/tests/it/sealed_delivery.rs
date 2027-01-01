@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{Keypair, SecretKey};
+use rrn_crypto::serialize::to_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_identity::sealed;
@@ -308,7 +309,7 @@ fn an_answer_opens_for_its_author_and_names_its_delivery() {
     let answer = seal(Some(delivery));
     assert!(!contains(
         answer.as_bytes(),
-        &signed.payload.outcomes[0].record_hash.to_bytes()
+        &signed.payload().outcomes[0].record_hash.to_bytes()
     ));
     assert!(!contains(
         answer.as_bytes(),
@@ -360,13 +361,24 @@ fn an_answer_not_signed_by_the_station_is_refused() {
         DeliveryError::NotFromStation
     );
 
-    let mut names_station = receipt(&station, &admitted).payload;
+    let mut names_station = receipt(&station, &admitted).into_payload();
     names_station.station = address(&forger);
     let misnamed = SignedReceipt::sign(names_station, &station);
     assert_eq!(open(&misnamed), DeliveryError::NotFromStation);
 
-    let mut altered = receipt(&station, &admitted);
-    altered.payload.received_at += 1;
+    // The station's signature on one body, carried with another.
+    let honest = receipt(&station, &admitted);
+    let mut later = honest.payload().clone();
+    later.received_at += 1;
+    let mut envelope = match CBOR::try_from_data(receipt::encode_signed(&honest))
+        .unwrap()
+        .into_case()
+    {
+        CBORCase::Map(map) => map,
+        _ => panic!("a receipt envelope is a map"),
+    };
+    envelope.insert("body", CBOR::to_byte_string(to_canonical_bytes(later)));
+    let altered = receipt::decode_signed(&CBOR::from(envelope).to_cbor_data()).unwrap();
     assert_eq!(open(&altered), DeliveryError::NotFromStation);
 }
 

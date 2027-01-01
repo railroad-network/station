@@ -352,3 +352,9 @@ carried bundle to its reader, and a sealed delivery holds one member's entries.
 §3's "entries from one or more devices" then holds only on the station's own
 operator socket and paired channel, and on federation's direct TCP method. The
 carriers do not seal yet.
+
+## Amended by ADR-0053 (Accepted, 2027-01-01)
+
+[ADR-0053](0053-a-receipt-is-read-as-the-station-signed-it.md) says how §3's
+delivery receipt is read: the signature over the body as received, keys a reader
+does not know ignored, and a refusal slug it does not know taken as not final.

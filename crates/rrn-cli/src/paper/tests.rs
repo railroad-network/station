@@ -221,7 +221,7 @@ use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::Keypair;
 use rrn_crypto::serialize::to_canonical_bytes;
 use rrn_ledger::escrow::{CertId, RequestId};
-use rrn_protocol::receipt::{DeliveryReceipt, Outcome};
+use rrn_protocol::receipt::{DeliveryReceipt, Outcome, SignedReceipt};
 
 fn addr_of(kp: &Keypair) -> Address {
     Address::from_public_key(kp.public_key())
@@ -319,7 +319,7 @@ fn a_carried_receipt_shows_only_the_sheet_it_answers() {
     let station = Keypair::generate();
     let member = Keypair::generate();
     let record = Hash::of(b"record");
-    let receipt = SignedPayload::sign(
+    let receipt = SignedReceipt::sign(
         DeliveryReceipt {
             station: addr_of(&station),
             outcomes: vec![Outcome {

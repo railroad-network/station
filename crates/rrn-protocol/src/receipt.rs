@@ -22,9 +22,8 @@
 
 use dcbor::prelude::*;
 use rrn_crypto::hash::Hash;
-use rrn_crypto::keypair::{PublicKey, Signature};
+use rrn_crypto::keypair::{Keypair, PublicKey, Signature, VerifyError};
 use rrn_crypto::serialize::{checked_from_data, from_canonical_bytes, to_canonical_bytes};
-use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use serde::{Deserialize, Serialize};
 
@@ -117,7 +116,14 @@ pub enum RefusalReason {
     /// (a state-machine or plausibility fault). A machine-stable catch-all so the
     /// closed set need not grow a variant per ledger error.
     Rejected,
+    /// A slug this reader does not know, from a station that has one more
+    /// (ADR-0053). No station sends it. It is not final: a reader keeps the
+    /// record pending and guarded.
+    Unrecognized,
 }
+
+/// The longest slug a reader takes, known or not.
+const MAX_SLUG_BYTES: usize = 64;
 
 impl RefusalReason {
     /// The wire slug for this reason.
@@ -145,12 +151,21 @@ impl RefusalReason {
             RefusalReason::DeclarationExpired => "declaration-expired",
             RefusalReason::AlreadyActivated => "already-activated",
             RefusalReason::Rejected => "rejected",
+            RefusalReason::Unrecognized => "unrecognized",
         }
     }
 
-    /// Parses a wire slug back into a [`RefusalReason`], or `None` for any
-    /// unrecognised slug. The set is closed, so this is also the length bound:
-    /// every accepted slug is one of the short constants below.
+    /// Reads the slug of a received outcome: one this reader knows, or else
+    /// [`Unrecognized`](Self::Unrecognized) for anything shaped like a slug (at
+    /// most 64 of `a-z`, `0-9` and `-`), so that no slug is free text.
+    fn from_wire(s: &str) -> Option<Self> {
+        let shaped = (1..=MAX_SLUG_BYTES).contains(&s.len())
+            && s.bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'));
+        Self::from_slug(s).or_else(|| shaped.then_some(RefusalReason::Unrecognized))
+    }
+
+    /// The [`RefusalReason`] whose [`as_slug`](Self::as_slug) is `s`, or `None`.
     pub fn from_slug(s: &str) -> Option<Self> {
         match s {
             "bad-signature" => Some(RefusalReason::BadSignature),
@@ -175,6 +190,7 @@ impl RefusalReason {
             "declaration-expired" => Some(RefusalReason::DeclarationExpired),
             "already-activated" => Some(RefusalReason::AlreadyActivated),
             "rejected" => Some(RefusalReason::Rejected),
+            "unrecognized" => Some(RefusalReason::Unrecognized),
             _ => None,
         }
     }
@@ -215,7 +231,8 @@ impl RefusalReason {
             | RefusalReason::NotEnrolled
             | RefusalReason::NotProposed
             | RefusalReason::Tier2Stake
-            | RefusalReason::Rejected => false,
+            | RefusalReason::Rejected
+            | RefusalReason::Unrecognized => false,
         }
     }
 }
@@ -334,15 +351,15 @@ impl TryFrom<CBOR> for Outcome {
         let disposition = match map.extract::<&str, String>("outcome")?.as_str() {
             "admitted" | "known" if has_reason => return Err(dcbor::Error::WrongType),
             "admitted" => Disposition::Admitted {
-                seq: map.extract::<&str, u64>("seq")?,
+                seq: sequence(map.extract::<&str, CBOR>("seq")?)?,
             },
             "known" => Disposition::Known {
-                seq: map.extract::<&str, u64>("seq")?,
+                seq: sequence(map.extract::<&str, CBOR>("seq")?)?,
             },
             "refused" if has_seq => return Err(dcbor::Error::WrongType),
             "refused" => {
                 let slug = map.extract::<&str, String>("reason")?;
-                let reason = RefusalReason::from_slug(&slug).ok_or(dcbor::Error::WrongType)?;
+                let reason = RefusalReason::from_wire(&slug).ok_or(dcbor::Error::WrongType)?;
                 Disposition::Refused { reason }
             }
             _ => return Err(dcbor::Error::WrongType),
@@ -351,6 +368,14 @@ impl TryFrom<CBOR> for Outcome {
             record_hash,
             disposition,
         })
+    }
+}
+
+/// A log sequence: an unsigned integer and nothing dCBOR would convert to one.
+fn sequence(value: CBOR) -> std::result::Result<u64, dcbor::Error> {
+    match value.into_case() {
+        CBORCase::Unsigned(n) => Ok(n),
+        _ => Err(dcbor::Error::WrongType),
     }
 }
 
@@ -405,8 +430,92 @@ impl TryFrom<CBOR> for DeliveryReceipt {
     }
 }
 
-/// A [`DeliveryReceipt`] signed by the issuing station.
-pub type SignedReceipt = SignedPayload<DeliveryReceipt>;
+/// A [`DeliveryReceipt`] signed by the issuing station, with the body bytes the
+/// signature covers.
+///
+/// A reader checks the signature over those bytes as they arrived, not over a
+/// re-encoding of what it read from them, so a receipt that carries a key the
+/// reader does not know still verifies (ADR-0053). The bytes are canonical
+/// dCBOR either way: [`decode_signed`] takes no other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedReceipt {
+    payload: DeliveryReceipt,
+    signer: PublicKey,
+    signature: Signature,
+    body: Vec<u8>,
+}
+
+impl SignedReceipt {
+    /// Signs `payload` with the station's `keypair`.
+    pub fn sign(payload: DeliveryReceipt, keypair: &Keypair) -> Self {
+        let body = to_canonical_bytes(payload.clone());
+        Self {
+            signature: keypair.sign(&body),
+            signer: keypair.public_key(),
+            payload,
+            body,
+        }
+    }
+
+    /// Verifies the signature by [`signer`](Self::signer) over the body as it
+    /// stands. The caller checks that the signer is the station it expects.
+    pub fn verify(&self) -> std::result::Result<(), VerifyError> {
+        self.signer.verify(&self.body, &self.signature)
+    }
+
+    /// This receipt with only the outcomes `keep` marks, in order, signed by
+    /// `keypair`. Every other part of the body stays as it was, whether or not
+    /// this version knows it.
+    pub fn keeping(&self, keep: &[bool], keypair: &Keypair) -> Result<Self> {
+        let cbor = |e: dcbor::Error| Error::Cbor(e.to_string());
+        let CBORCase::Map(mut map) = checked_from_data(&self.body)
+            .map_err(|e| Error::Cbor(e.to_string()))?
+            .into_case()
+        else {
+            return Err(Error::Cbor("receipt body is not a map".into()));
+        };
+        let CBORCase::Array(outcomes) = map
+            .extract::<&str, CBOR>("outcomes")
+            .map_err(cbor)?
+            .into_case()
+        else {
+            return Err(Error::Cbor("receipt outcomes are not an array".into()));
+        };
+        let kept: Vec<CBOR> = outcomes
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(outcome, &keep)| keep.then_some(outcome))
+            .collect();
+        map.insert("outcomes", kept);
+        let body = CBOR::from(map).to_cbor_data();
+        Ok(Self {
+            signature: keypair.sign(&body),
+            signer: keypair.public_key(),
+            payload: from_canonical_bytes(&body)?,
+            body,
+        })
+    }
+
+    /// What the body says.
+    pub fn payload(&self) -> &DeliveryReceipt {
+        &self.payload
+    }
+
+    /// [`payload`](Self::payload), owned.
+    pub fn into_payload(self) -> DeliveryReceipt {
+        self.payload
+    }
+
+    /// The key that signed.
+    pub fn signer(&self) -> &PublicKey {
+        &self.signer
+    }
+
+    /// The signature.
+    pub fn signature(&self) -> &Signature {
+        &self.signature
+    }
+}
 
 /// Encodes a signed receipt as portable **receipt-envelope bytes**: the
 /// `{signer, sig, body}` triple as canonical dCBOR, where `body` is the
@@ -423,26 +532,30 @@ pub fn encode_signed(signed: &SignedReceipt) -> Vec<u8> {
     let mut m = Map::new();
     m.insert("signer", CBOR::to_byte_string(signed.signer.to_bytes()));
     m.insert("sig", CBOR::to_byte_string(signed.signature.to_bytes()));
-    m.insert(
-        "body",
-        CBOR::to_byte_string(to_canonical_bytes(signed.payload.clone())),
-    );
+    m.insert("body", CBOR::to_byte_string(signed.body.as_slice()));
     CBOR::from(m).to_cbor_data()
 }
 
 /// Decodes portable receipt-envelope bytes (see [`encode_signed`]) back into a
 /// [`SignedReceipt`].
 ///
-/// This does **not** verify the station signature — call [`SignedPayload::verify`]
+/// This does **not** verify the station signature — call [`SignedReceipt::verify`]
 /// on the result. It only reconstructs the typed envelope, failing if the bytes
-/// are not a canonical `{signer, sig, body}` map whose `body` is a canonical
-/// [`DeliveryReceipt`].
+/// are not a canonical dCBOR map of exactly `signer`, `sig` and `body`, whose
+/// `body` is canonical dCBOR holding a [`DeliveryReceipt`]. Keys of the body
+/// that this version does not know are ignored; nothing unsigned rides beside
+/// it (ADR-0053).
 pub fn decode_signed(bytes: &[u8]) -> Result<SignedReceipt> {
     let cbor = checked_from_data(bytes).map_err(|e| Error::Cbor(e.to_string()))?;
     let map = match cbor.into_case() {
         CBORCase::Map(map) => map,
         _ => return Err(Error::Cbor("receipt envelope is not a CBOR map".into())),
     };
+    if map.len() != 3 {
+        return Err(Error::Cbor(
+            "receipt envelope holds more than signer, sig and body".into(),
+        ));
+    }
     let signer_bytes: [u8; 32] = map
         .extract::<&str, CBOR>("signer")
         .map_err(|e| Error::Cbor(e.to_string()))?
@@ -464,19 +577,25 @@ pub fn decode_signed(bytes: &[u8]) -> Result<SignedReceipt> {
         .map_err(|e| Error::Cbor(e.to_string()))?
         .try_into_byte_string()
         .map_err(|e| Error::Cbor(e.to_string()))?;
-    let payload: DeliveryReceipt = from_canonical_bytes(body.as_slice())?;
-    Ok(SignedPayload {
+    // dCBOR takes some whole-number floats for the integers they equal, so a
+    // body is canonical only if it is what its own reading writes back.
+    let tree = checked_from_data(body.as_slice()).map_err(|e| Error::Cbor(e.to_string()))?;
+    if tree.to_cbor_data() != body.as_slice() {
+        return Err(Error::Cbor("receipt body is not canonical".into()));
+    }
+    let payload = DeliveryReceipt::try_from(tree).map_err(|e| Error::Cbor(e.to_string()))?;
+    Ok(SignedReceipt {
         payload,
         signer: PublicKey::from_bytes(signer_bytes)
             .map_err(|_| Error::Cbor("bad signer".into()))?,
         signature: Signature::from_bytes(sig_bytes).map_err(|_| Error::Cbor("bad sig".into()))?,
+        body: body.as_slice().to_vec(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rrn_crypto::keypair::Keypair;
     use rrn_crypto::serialize::{from_canonical_bytes, to_canonical_bytes};
 
     fn station() -> Address {

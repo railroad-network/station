@@ -42,7 +42,7 @@ use rrn_protocol::delivery::{
 };
 use rrn_protocol::outbox::OutboxEntry;
 use rrn_protocol::paper::{self, PaperKind, PaperReassembler, SpendVoucher};
-use rrn_protocol::receipt::{self, DeliveryReceipt, Disposition, Outcome};
+use rrn_protocol::receipt::{self, DeliveryReceipt, Disposition, Outcome, SignedReceipt};
 use rrn_station::rpc_client::UnixClient;
 use rrn_station::station::{Station, StationParams, WALLET_FILE};
 use rrn_station::Clock;
@@ -366,7 +366,7 @@ async fn forged_receipt_is_rejected() {
     let record_hash = Hash::from_bytes([7u8; 32]);
     // (a) signed by a random key.
     let imposter = Keypair::generate();
-    let forged = SignedPayload::sign(
+    let forged = SignedReceipt::sign(
         DeliveryReceipt {
             station: Address::from_public_key(imposter.public_key()),
             outcomes: vec![Outcome {
@@ -1349,7 +1349,7 @@ async fn bundle_export_matches_ingest() {
     let receipt_hex = res["receipt_hex"].as_str().unwrap();
     let signed = receipt::decode_signed(&rrn_station::core::unhex(receipt_hex).unwrap()).unwrap();
     assert!(matches!(
-        signed.payload.outcomes[0].disposition,
+        signed.payload().outcomes[0].disposition,
         Disposition::Admitted { .. }
     ));
     h.shutdown().await;
@@ -3411,6 +3411,225 @@ async fn a_damaged_confirmation_of_a_request_is_not_exported() {
         payment_state(&h, &request),
         TransactionState::Confirmed { .. }
     ));
+    h.shutdown().await;
+}
+
+/// A receipt file for `home`, signed by `h`'s station as a later station might
+/// sign one: it refuses `record_hash` for a reason this version does not know.
+fn refused_for_a_later_reason(h: &Harness, home: &Path, record_hash: &str, at: i64) -> PathBuf {
+    station_refusal(h, home, record_hash, "some-later-reason", at)
+}
+
+/// A receipt file for `home`, signed by `h`'s station, refusing `record_hash`
+/// for `slug`.
+fn station_refusal(h: &Harness, home: &Path, record_hash: &str, slug: &str, at: i64) -> PathBuf {
+    let station = h._dir.path().join(rrn_station::station::WALLET_FILE);
+    let station = WalletContents::load_from_file(&station, STATION_PASS).unwrap();
+    let station = Keypair::from_secret(station.secret_key.clone());
+
+    let mut outcome = dcbor::Map::new();
+    let record_hash = rrn_station::core::unhex(record_hash).unwrap();
+    outcome.insert("record_hash", dcbor::CBOR::to_byte_string(record_hash));
+    outcome.insert("outcome", "refused");
+    outcome.insert("reason", slug);
+    let mut body = dcbor::Map::new();
+    body.insert("kind", "rrn.dtn.receipt");
+    body.insert("station", Address::from_public_key(station.public_key()));
+    body.insert("outcomes", vec![dcbor::CBOR::from(outcome)]);
+    body.insert("received_at", at);
+    let body = dcbor::CBOR::from(body).to_cbor_data();
+
+    let mut envelope = dcbor::Map::new();
+    let signer = station.public_key().to_bytes();
+    envelope.insert("signer", dcbor::CBOR::to_byte_string(signer));
+    let signature = station.sign(&body).to_bytes();
+    envelope.insert("sig", dcbor::CBOR::to_byte_string(signature));
+    envelope.insert("body", dcbor::CBOR::to_byte_string(body));
+    let envelope = dcbor::CBOR::from(envelope).to_cbor_data();
+
+    let file = home.join(format!("later-{at}.txt"));
+    std::fs::write(&file, sealed_to(home, &hex(&envelope))).unwrap();
+    file
+}
+
+/// A payment refused for a reason the wallet does not know stays queued and
+/// guarded, and keeps its number, however often the receipt is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reason_the_wallet_does_not_know_keeps_the_payment() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    let (_, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &seller, "1.00"]).await;
+    let tx = pending_hashes(&home).await.remove(0);
+    let receipt = refused_for_a_later_reason(&h, &home, &tx, now_secs());
+    let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
+
+    for reading in 1..=2 {
+        let said = wsaid(&home, &apply).await;
+        assert!(said.contains("does not know"), "{reading}: {said}");
+        assert_eq!(pending_rows(&home, &member), 1, "{reading}");
+        assert_eq!(refused_on_record(&home).await, 1, "{reading}");
+        let status = wjson(&home, &["status"]).await;
+        assert_eq!(status["nonce_cursor"], 1, "{reading}: {status}");
+        let again = wfail(&home, Some(PASS), &["pay", &seller, "1.00"]).await;
+        assert!(again.contains("not signed"), "{reading}: {again}");
+    }
+
+    // The station takes it by another way, and `sync` hears of it from the
+    // listing alone. The old answers, read after that, change nothing.
+    let (_, delivery) = exported(&home, &dir.path().join("sheets")).await;
+    courier_submits(&h, &delivery).await;
+    wjson(&home, &["sync", "--no-receipts"]).await;
+    let settled = wjson(&home, &["status"]).await;
+    assert_eq!(
+        settled["refused_payments"][0]["admitted"], true,
+        "`sync` settles it: {settled}"
+    );
+    let later = refused_for_a_later_reason(&h, &home, &tx, now_secs() + 1);
+    for file in [&receipt, &later] {
+        let apply = ["receipts", "apply", "--in", file.to_str().unwrap()];
+        wjson(&home, &apply).await;
+        let status = wjson(&home, &["status"]).await;
+        assert_eq!(status["nonce_cursor"], settled["nonce_cursor"], "{status}");
+        assert_eq!(
+            status["refused_payments"], settled["refused_payments"],
+            "{status}"
+        );
+    }
+    h.shutdown().await;
+}
+
+/// An expired payment kept for a reason the wallet does not know is ended by
+/// `sync`, which leaves its number free, and reading the old answer again does
+/// not bring it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_payment_that_expires_is_ended_for_good() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    let (_, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &seller, "1.00", "--expires-in=-650"]).await;
+    let tx = pending_hashes(&home).await.remove(0);
+    let receipt = refused_for_a_later_reason(&h, &home, &tx, now_secs());
+    let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
+    wjson(&home, &apply).await;
+
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["nonce_cursor"], 0, "{synced}");
+    wjson(&home, &apply).await;
+
+    wjson(&home, &["pay", &seller, "1.00"]).await;
+    let sent = wjson(&home, &["submit"]).await;
+    assert_eq!(sent["applied"], 1, "{sent}");
+    assert_eq!(refused_on_record(&home).await, 0);
+    h.shutdown().await;
+}
+
+/// With a second payment still waiting, ending a kept one frees its number all
+/// the same, and a payment refused for the gap behind a kept one is to be paid
+/// again, not waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_payment_does_not_strand_the_ones_signed_after_it() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    let (_, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    let (_, other) = init_wallet(dir.path(), "o", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &seller, "1.00", "--expires-in=-650"]).await;
+    wjson(&home, &["pay", &other, "1.00"]).await;
+    let txs = pending_hashes(&home).await;
+    let receipt = refused_for_a_later_reason(&h, &home, &txs[0], now_secs());
+    wjson(
+        &home,
+        &["receipts", "apply", "--in", receipt.to_str().unwrap()],
+    )
+    .await;
+
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["nonce_cursor"], 0, "{synced}");
+
+    // A kept payment, and the one behind it refused for the gap.
+    wjson(&home, &["pay", &seller, "2.00"]).await;
+    let kept = pending_hashes(&home).await;
+    let kept = kept.iter().find(|tx| !txs.contains(tx)).unwrap();
+    let receipt = refused_for_a_later_reason(&h, &home, kept, now_secs() + 1);
+    wjson(
+        &home,
+        &["receipts", "apply", "--in", receipt.to_str().unwrap()],
+    )
+    .await;
+    let gap = station_refusal(&h, &home, &txs[1], "nonce-gap", now_secs() + 2);
+    let said = wsaid(&home, &["receipts", "apply", "--in", gap.to_str().unwrap()]).await;
+    assert!(said.contains("pay them again"), "{said}");
+    h.shutdown().await;
+}
+
+/// What the wallet says around a record kept for a reason it does not know
+/// names the remedy, and the way out where there is one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_record_is_described_with_what_to_do() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    let (_, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &seller, "1.00"]).await;
+    let payment = pending_hashes(&home).await.remove(0);
+    let receipt = refused_for_a_later_reason(&h, &home, &payment, now_secs());
+    let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
+
+    let said = wsaid(&home, &apply).await;
+    assert!(
+        said.contains("signed after it") && said.contains("rrn wallet submit"),
+        "{said}"
+    );
+    let kept = wfail(&home, Some(PASS), &["abandon", &payment]).await;
+    assert!(kept.contains("update `rrn`"), "{kept}");
+    let blocked = wfail(&home, Some(PASS), &["pay", &seller, "1.00"]).await;
+    assert!(blocked.contains("Update `rrn`"), "{blocked}");
+
+    // A request's confirmation can be abandoned, so the way out is not one
+    // that needs it in the queue.
+    let (seller_home, asking) = init_wallet(dir.path(), "a", &h.station_addr).await;
+    pair_and_confirm(&h, &seller_home, &asking).await;
+    let request = submit_hand_signed(&h, &seller_home, &member, -500).await;
+    wjson(&home, &["confirm", &request, "--accept-debit"]).await;
+    let rows = wjson(&home, &["show", "--pending"]).await["rows"].clone();
+    let confirmation = rows[1]["record_hash"].as_str().unwrap().to_string();
+    let receipt = refused_for_a_later_reason(&h, &home, &confirmation, now_secs() + 3);
+    wjson(
+        &home,
+        &["receipts", "apply", "--in", receipt.to_str().unwrap()],
+    )
+    .await;
+    wjson(&home, &["abandon", &confirmation]).await;
+    let blocked = wfail(&home, Some(PASS), &["pay", &asking, "5.00"]).await;
+    assert!(
+        blocked.contains("rrn wallet sync") && !blocked.contains("rrn wallet submit"),
+        "{blocked}"
+    );
+
+    wjson(&home, &["vote", &"ab".repeat(32), "yes"]).await;
+    let rows = wjson(&home, &["show", "--pending"]).await["rows"].clone();
+    let vote = rows[1]["record_hash"].as_str().unwrap().to_string();
+    let receipt = refused_for_a_later_reason(&h, &home, &vote, now_secs() + 1);
+    let said = wsaid(
+        &home,
+        &["receipts", "apply", "--in", receipt.to_str().unwrap()],
+    )
+    .await;
+    assert!(
+        said.contains("rrn wallet abandon") && !said.contains("pay"),
+        "{said}"
+    );
     h.shutdown().await;
 }
 
@@ -6036,7 +6255,7 @@ async fn another_stations_answer_does_not_hold_back_the_rest() {
     let reply = courier_submits(&o.h, &delivery).await;
 
     let elsewhere = Keypair::generate();
-    let receipt = SignedPayload::sign(
+    let receipt = SignedReceipt::sign(
         DeliveryReceipt {
             station: Address::from_public_key(elsewhere.public_key()),
             outcomes: Vec::new(),

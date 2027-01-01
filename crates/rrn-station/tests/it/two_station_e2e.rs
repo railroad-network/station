@@ -264,7 +264,7 @@ async fn writer_admits_and_settles_while_a_replica_copies_the_chain() {
     )
     .await;
     assert!(matches!(
-        r.payload.outcomes[0].disposition,
+        r.payload().outcomes[0].disposition,
         Disposition::Admitted { .. }
     ));
 

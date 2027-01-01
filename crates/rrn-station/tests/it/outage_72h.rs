@@ -512,18 +512,18 @@ impl Harness {
     /// The outcomes of `receipts`, in order, as one receipt the harness signs
     /// with the station's key for `reconcile`.
     fn together(&self, receipts: &[SignedReceipt]) -> SignedReceipt {
-        let mut whole = receipts[0].payload.clone();
+        let mut whole = receipts[0].payload().clone();
         whole.outcomes = receipts
             .iter()
-            .flat_map(|r| r.payload.outcomes.clone())
+            .flat_map(|r| r.payload().outcomes.clone())
             .collect();
-        SignedPayload::sign(whole, self.cast.key(0))
+        SignedReceipt::sign(whole, self.cast.key(0))
     }
 
     /// Asserts each outcome of `receipt` matches `expects` positionally and folds
     /// it into the reconciliation tally.
     fn reconcile(&mut self, label: &str, receipt: &SignedReceipt, expects: &[Expect]) {
-        let outcomes = &receipt.payload.outcomes;
+        let outcomes = &receipt.payload().outcomes;
         assert_eq!(
             outcomes.len(),
             expects.len(),

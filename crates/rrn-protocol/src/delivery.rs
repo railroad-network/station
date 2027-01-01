@@ -241,14 +241,8 @@ impl SealedAnswer {
     ) -> Result<OpenedAnswer, DeliveryError> {
         let receipt_bytes = open_box(&self.0[33..], member, ANSWER_CONTEXT)?;
         let receipt = receipt::decode_signed(&receipt_bytes).map_err(DeliveryError::Receipt)?;
-        // Other bytes that decode to the same receipt would give it another id.
-        if receipt::encode_signed(&receipt) != receipt_bytes {
-            return Err(DeliveryError::Receipt(crate::Error::Cbor(
-                "not in canonical form".into(),
-            )));
-        }
-        if &receipt.signer != station
-            || receipt.payload.station.public_key() != station
+        if receipt.signer() != station
+            || receipt.payload().station.public_key() != station
             || receipt.verify().is_err()
         {
             return Err(DeliveryError::NotFromStation);

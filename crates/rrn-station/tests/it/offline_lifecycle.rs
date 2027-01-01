@@ -268,7 +268,7 @@ async fn run() {
     )
     .await;
     assert!(matches!(
-        r.payload.outcomes[0].disposition,
+        r.payload().outcomes[0].disposition,
         Disposition::Admitted { .. }
     ));
 
@@ -344,16 +344,16 @@ async fn run() {
     ];
     let r = submit_bundle(&client, &entries, clock.now()).await;
     assert!(matches!(
-        r.payload.outcomes[0].disposition,
+        r.payload().outcomes[0].disposition,
         Disposition::Admitted { .. }
     ));
     assert!(matches!(
-        r.payload.outcomes[1].disposition,
+        r.payload().outcomes[1].disposition,
         Disposition::Admitted { .. }
     ));
 
     // The operator acks its own spend's delivery receipt (author path); idempotent.
-    let spend_hash = hex(r.payload.outcomes[0].record_hash.to_bytes().as_slice());
+    let spend_hash = hex(r.payload().outcomes[0].record_hash.to_bytes().as_slice());
     let acked = client
         .call(
             "receipts_ack",

@@ -80,7 +80,7 @@ impl Wallet {
     pub(super) fn sheet_answered(&self, id: &Hash, receipt: &SignedReceipt) -> Result<()> {
         let id = hex(&id.to_bytes());
         let answered: HashSet<String> = receipt
-            .payload
+            .payload()
             .outcomes
             .iter()
             .map(|o| hex(&o.record_hash.to_bytes()))

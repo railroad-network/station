@@ -158,6 +158,13 @@ their own entries' outcomes alone, signed by the station with the same
 derives theirs from it; signing is deterministic, so every path hands out the
 same bytes.
 
+**Reading a receipt** (ADR-0053). The envelope is a canonical dCBOR map of
+exactly `signer`, `sig` and `body`. The signature is checked over the `body`
+bytes **as received**, which must themselves be canonical dCBOR. A reader
+ignores body and outcome keys it does not know; such a key is advisory. An
+`outcome` value it does not know, or a `kind` that is not a receipt's, refuses
+the receipt.
+
 `DeliveryReceipt` body:
 
 | CBOR key | type | meaning |
@@ -204,8 +211,11 @@ delivery progress.
 
 ### Refusal-slug registry
 
-A closed set (`RefusalReason`), never free text — the decoder rejects any slug
-outside this table, so the set is also the length bound.
+The station sends only the slugs in this table (`RefusalReason`), never free
+text. A reader takes any other slug of 1 to 64 bytes of `a-z`, `0-9` and `-` as a
+refusal that is **not final**: the record stays pending, stays guarded against
+being paid again, and no payment number is freed. Anything else in its place
+refuses the receipt (ADR-0053).
 
 **Final?** says whether re-presenting the same entry envelopes can change the
 answer. A *final* refusal is a fact about the presented bytes or about a
@@ -245,15 +255,12 @@ station records its chain position. It can never be admitted. Later entries of
 the same chain are processed as usual; as after any refused proposal, a payment
 signed for the nonce after a refused one answers `nonce-gap`.
 
-A reader that does not recognise a slug treats the outcome as an unknown refusal
-(the decoder rejects an unknown slug rather than guessing).
-
 `rrn.member.enrollment` (ADR-0038 §1) is a station-only record: the writer appends
 it at an in-person ceremony, so a carried one is refused `unroutable-kind`, and a
 member-signed one that reaches a log by any other path is inert under the
 station-signer pin. `not-enrolled` was added with ADR-0038, and `tx-closed` with
 the ADR-0020 receipt-idempotency Clarification; a receipt decoder built before
-either rejects a receipt carrying that slug.
+ADR-0053 rejects a receipt carrying any slug it does not know.
 
 ---
 
@@ -283,8 +290,8 @@ either rejects a receipt carrying that slug.
 - Outbox store in `rrn-storage` (persist a device's outbox chain).
 - Station bundle ingest + signed delivery-receipt issuance; the
   local receipt table.
-- Mobile FFI over these types; the mobile repo verifies
-  `cross_platform_dtn.json` byte-identically.
+- Mobile FFI over these types. The mobile repo holds no copy of
+  `cross_platform_dtn.json`.
 - Paper/QR encodings of bundles and certificates.
 
 ## 7. Constrained-carrier transport (ADR-0013, ADR-0026)

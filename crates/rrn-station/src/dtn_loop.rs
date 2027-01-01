@@ -410,7 +410,7 @@ mod tests {
             .open(sender.secret_key(), &station_b)
             .unwrap();
         assert!(matches!(
-            opened.receipt.payload.outcomes[0].disposition,
+            opened.receipt.payload().outcomes[0].disposition,
             Disposition::Admitted { .. }
         ));
 
