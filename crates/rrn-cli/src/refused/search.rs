@@ -1,11 +1,12 @@
 //! An exhaustive search for a bill paid twice (ADR-0041 decision 3).
 //!
-//! One payer's 3.00 payment is refused for a reason that can change. From then
-//! on the member pays bills, anyone delivers any signed copy at any time, the
-//! wallet reads each receipt late or never, syncs, and time passes. Every
-//! reachable state is visited. The station is the real ledger engine and the
-//! wallet's decisions are [`Numbering`]'s; the search stands in only for the
-//! wallet's store.
+//! One payer's 3.00 payment is refused for a reason that can change: an
+//! ordinary proposal, a cert-backed spend, or the confirmation of a payment
+//! request. From then on the member pays bills, anyone delivers any signed copy
+//! at any time, the wallet reads each receipt late or never, syncs, and time
+//! passes. Every reachable state is visited. The station is the real ledger
+//! engine and the wallet's decisions are [`Numbering`]'s; the search stands in
+//! only for the wallet's store.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -15,29 +16,31 @@ use rrn_identity::address::Address;
 use rrn_ledger::credit::CreditConfig;
 use rrn_ledger::engine::Engine;
 use rrn_ledger::enrollment::{append_enrollment, EnrollmentAction, EnrollmentBasis};
-use rrn_ledger::escrow::{CertId, CertificateRequest};
+use rrn_ledger::escrow::{spend_admissible_until, CertId, CertificateRequest};
 use rrn_ledger::state::LedgerSnapshot;
-use rrn_ledger::transaction::{SignedProposal, TransactionProposal};
+use rrn_ledger::transaction::{
+    SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionProposal,
+};
 use rrn_ledger::Error;
 use rrn_protocol::receipt::{Disposition, RefusalReason};
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 use rrn_storage::migrations;
 
-use super::{Numbering, Outcome, Refused, Signed, StationWord};
+use super::{
+    may_still_land, Attempt, Kind, Listed, Numbering, Outcome, Refused, Signed, StationWord,
+};
 
 const T0: i64 = 1_000_000;
-/// An ordinary payment signed before the last phase expires here.
+/// An ordinary payment or request signed before the last phase expires here.
 const EXPIRES: i64 = T0 + 100_000;
 const NEVER: i64 = T0 + 50_000_000;
+const CERT_EXPIRES: i64 = T0 + 604_800;
 
 /// Who bills are owed to. Bill 0 is the refused 3.00 one; the gap scene's
 /// undelivered payment is bill 2.
 const AMOUNTS: [i64; 3] = [300, 100, 100];
 
-/// The station's time in each phase: the floor is exhausted, then free again,
-/// then every earlier ordinary payment is past its expiry.
-const PHASE_TIMES: [i64; 3] = [T0 + 100, T0 + 2_000, T0 + 200_000];
 const LAST: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -48,6 +51,33 @@ enum Scene {
     /// An earlier 1.00 payment is undelivered, so the 3.00 one is refused
     /// `nonce-gap` until it lands.
     Gap,
+    /// The station's clock is behind, so the 3.00 cert-backed spend is refused
+    /// `rejected` (future-dated) until it is put right.
+    SlowClock,
+    /// The 3.00 bill is the payee's payment request, and confirming it is
+    /// refused `debt-floor` like the floor scene.
+    Request,
+}
+
+impl Scene {
+    /// The station's time in each phase: what refuses the first payment holds,
+    /// then it does not, then the first payment can never be admitted.
+    fn time(self, phase: u8) -> i64 {
+        let times = match self {
+            Scene::Floor | Scene::Gap | Scene::Request => [T0 + 100, T0 + 2_000, T0 + 200_000],
+            Scene::SlowClock => [T0 - 2_000, T0 + 2_000, T0 + 3_000_000],
+        };
+        times[usize::from(phase)]
+    }
+
+    /// Enough for two 3.00 spends where one is retried, so that the cap is not
+    /// what stops the second.
+    fn cap(self) -> i64 {
+        match self {
+            Scene::SlowClock => 2 * AMOUNTS[0],
+            _ => AMOUNTS[0],
+        }
+    }
 }
 
 /// How the wallet under search differs from the real one.
@@ -58,13 +88,28 @@ enum Flaw {
     NoGuard,
     /// Also drops a refused payment once its own clock passes the expiry.
     DropsOnOwnClock,
+    /// Keeps no record of a refused cert-backed spend.
+    ForgetsCertificateSpends,
+    /// Keeps no record of a refused confirmation of a payment request.
+    ForgetsConfirmations,
+    /// Signs an ordinary payment beside a refused cert-backed spend.
+    OrdinaryBesideCertificate,
+    /// Signs a second cert-backed spend beside a refused one.
+    CertificateBesideCertificate,
+}
+
+/// Which record pays.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum How {
+    Ordinary { number: u64 },
+    Certificate { nonce: u64 },
+    Confirmation,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Payment {
     bill: usize,
-    cert_backed: bool,
-    number: u64,
+    how: How,
     signed_phase: u8,
     /// Its position among the payments signed, which dates it.
     order: u8,
@@ -75,10 +120,41 @@ struct Payment {
 enum Shown {
     Pending,
     Admitted,
+    /// Refused for now, its row still pending: every submit carries it again.
+    Retrying,
+    /// Refused, its row closed.
     Refused,
 }
 
-/// Admitted payments in log order, with the phase of admission.
+impl Payment {
+    fn numbered(self) -> bool {
+        matches!(self.how, How::Ordinary { .. })
+    }
+
+    /// Whether the wallet's outbox row still awaits an answer.
+    fn open(self, shown: Shown) -> bool {
+        shown == Shown::Pending || shown == Shown::Retrying
+    }
+
+    /// How its row stands once the wallet reads `answer`.
+    fn read(self, shown: Shown, answer: Answer) -> Shown {
+        if !self.open(shown) {
+            return shown;
+        }
+        match Disposition::from(answer) {
+            Disposition::Refused { reason } if reason != RefusalReason::Duplicate => {
+                if !self.numbered() && may_still_land(reason) {
+                    Shown::Retrying
+                } else {
+                    Shown::Refused
+                }
+            }
+            _ => Shown::Admitted,
+        }
+    }
+}
+
+/// Admitted paying records in log order, with the phase of admission.
 type Log = Vec<(Payment, u8)>;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -102,6 +178,9 @@ enum Answer {
     NonceGap,
     DebtFloor,
     Expired,
+    Rejected,
+    CertExpired,
+    TransactionClosed,
 }
 
 impl From<Answer> for Disposition {
@@ -113,6 +192,9 @@ impl From<Answer> for Disposition {
             Answer::NonceGap => refused(RefusalReason::NonceGap),
             Answer::DebtFloor => refused(RefusalReason::DebtFloor),
             Answer::Expired => refused(RefusalReason::Expired),
+            Answer::Rejected => refused(RefusalReason::Rejected),
+            Answer::CertExpired => refused(RefusalReason::CertExpired),
+            Answer::TransactionClosed => refused(RefusalReason::TransactionClosed),
         }
     }
 }
@@ -125,6 +207,8 @@ struct Search {
     payer: Keypair,
     payees: [Keypair; 3],
     cert: CertId,
+    /// The payee of bill 0's payment request, on the log from the start.
+    request: TransactionProposal,
     answered: HashMap<(Log, u8, Payment), Answer>,
     next_numbers: HashMap<Log, u64>,
 }
@@ -134,8 +218,9 @@ struct Search {
 struct Seen {
     states: usize,
     refused_to_sign: usize,
-    bill_paid_by_certificate: bool,
-    bill_paid_by_replacement: bool,
+    /// How bill 0 came to be paid, and whether by a record signed after its
+    /// first payment was refused.
+    bill_paid: HashSet<(&'static str, bool)>,
 }
 
 fn address(kp: &Keypair) -> Address {
@@ -144,14 +229,26 @@ fn address(kp: &Keypair) -> Address {
 
 impl Search {
     fn new(scene: Scene, flaw: Flaw, most_payments: usize) -> Self {
+        let payer = Keypair::generate();
+        let payees: [Keypair; 3] = std::array::from_fn(|_| Keypair::generate());
+        let request = TransactionProposal::new(
+            address(&payees[0]),
+            address(&payer),
+            -AMOUNTS[0],
+            None,
+            0,
+            T0,
+            EXPIRES,
+        );
         let mut search = Self {
             scene,
             flaw,
             most_payments,
             station: Keypair::generate(),
-            payer: Keypair::generate(),
-            payees: std::array::from_fn(|_| Keypair::generate()),
+            payer,
+            payees,
             cert: CertId(rrn_crypto::hash::Hash::from_bytes([0; 32])),
+            request,
             answered: HashMap::new(),
             next_numbers: HashMap::new(),
         };
@@ -163,8 +260,9 @@ impl Search {
         Engine::new(db, self.station.clone()).with_credit_config(CreditConfig::default())
     }
 
-    /// A fresh station: the payer holds a 3.00 certificate (number 0) and, in
-    /// the floor scene, has a 15.00 payment pending (number 1).
+    /// A fresh station: the payer holds a certificate (number 0) and, where the
+    /// floor refuses the first payment, has a 15.00 payment pending (number 1).
+    /// The request scene also has the payee's request.
     fn world(&self) -> (Database, CertId) {
         let db = Database::open_in_memory().unwrap();
         migrations::run(&db).unwrap();
@@ -179,14 +277,18 @@ impl Search {
             )
             .unwrap();
         }
-        let request = CertificateRequest::new(address(&self.payer), 300, 0, T0);
-        let cert = self
+        let request = CertificateRequest::new(address(&self.payer), self.scene.cap(), 0, T0);
+        let certificate = self
             .engine(&db)
             .submit_certificate_request(SignedPayload::sign(request, &self.payer), T0)
             .unwrap()
-            .payload
-            .cert_id;
-        if self.scene == Scene::Floor {
+            .payload;
+        // The last phase of the slow-clock scene is past the spend's boundary.
+        assert!(
+            Scene::SlowClock.time(LAST)
+                > spend_admissible_until(&certificate, &CreditConfig::default())
+        );
+        if matches!(self.scene, Scene::Floor | Scene::Request) {
             let held = TransactionProposal::new(
                 address(&self.payer),
                 address(&self.payees[1]),
@@ -200,59 +302,107 @@ impl Search {
                 .submit_proposal(SignedProposal::sign(held, &self.payer), T0)
                 .unwrap();
         }
-        (db, cert)
+        if self.scene == Scene::Request {
+            self.engine(&db)
+                .submit_proposal(
+                    SignedProposal::sign(self.request.clone(), &self.payees[0]),
+                    T0,
+                )
+                .unwrap();
+        }
+        (db, certificate.cert_id)
     }
 
     fn proposal(&self, p: Payment) -> TransactionProposal {
-        let (proposed_at, expires_at) = if p.signed_phase < LAST {
+        let (proposed_at, mut expires_at) = if p.signed_phase < LAST {
             (T0 + i64::from(p.order), EXPIRES)
         } else {
-            (PHASE_TIMES[2] - 10 + i64::from(p.order), NEVER)
+            (self.scene.time(LAST) - 10 + i64::from(p.order), NEVER)
+        };
+        let number = match p.how {
+            How::Ordinary { number } => number,
+            How::Certificate { nonce } => {
+                expires_at = CERT_EXPIRES;
+                nonce
+            }
+            How::Confirmation => return self.request.clone(),
         };
         let proposal = TransactionProposal::new(
             address(&self.payer),
             address(&self.payees[p.bill]),
             AMOUNTS[p.bill],
             None,
-            p.number,
+            number,
             proposed_at,
-            if p.cert_backed {
-                T0 + 604_800
-            } else {
-                expires_at
-            },
+            expires_at,
         );
-        if p.cert_backed {
-            proposal.with_certificate(self.cert)
-        } else {
-            proposal
+        match p.how {
+            How::Certificate { .. } => proposal.with_certificate(self.cert),
+            _ => proposal,
+        }
+    }
+
+    fn confirmation(&self, p: Payment) -> TransactionConfirmation {
+        TransactionConfirmation {
+            proposal_id: self.request.id,
+            confirmer: address(&self.payer),
+            confirmed_at: T0 + i64::from(p.order),
         }
     }
 
     /// The facts the wallet keeps of `p`.
     fn facts(&self, p: Payment) -> Signed {
         let proposal = self.proposal(p);
+        let tx_id = rrn_station::core::hex(&proposal.id.0.to_bytes());
+        let (record_hash, kind) = match p.how {
+            How::Ordinary { number } => (
+                proposal.id.0.to_bytes(),
+                Kind::Ordinary {
+                    number,
+                    expires_at: proposal.expires_at,
+                },
+            ),
+            How::Certificate { .. } => (proposal.id.0.to_bytes(), Kind::Certificate {}),
+            How::Confirmation => {
+                let mut hash = proposal.id.0.to_bytes();
+                hash[0] ^= 1;
+                hash[1] = p.order;
+                (
+                    hash,
+                    Kind::Request {
+                        expires_at: proposal.expires_at,
+                    },
+                )
+            }
+        };
         Signed {
-            tx_id: rrn_station::core::hex(&proposal.id.0.to_bytes()),
-            record_hash: proposal.id.0.to_bytes(),
-            number: proposal.nonce,
-            receiver: proposal.receiver.to_string(),
-            amount_centi: proposal.amount_centi,
-            expires_at: proposal.expires_at,
+            tx_id,
+            record_hash,
+            receiver: address(&self.payees[p.bill]).to_string(),
+            amount_centi: AMOUNTS[p.bill],
+            kind,
         }
     }
 
     fn submit(&self, db: &Database, p: Payment, phase: u8) -> Answer {
-        let signed = SignedProposal::sign(self.proposal(p), &self.payer);
-        match self
-            .engine(db)
-            .submit_proposal(signed, PHASE_TIMES[usize::from(phase)])
-        {
+        let now = self.scene.time(phase);
+        let mut engine = self.engine(db);
+        let result = match p.how {
+            How::Confirmation => engine.submit_confirmation(
+                SignedConfirmation::sign(self.confirmation(p), &self.payer),
+                now,
+            ),
+            _ => engine.submit_proposal(SignedProposal::sign(self.proposal(p), &self.payer), now),
+        };
+        match result {
             Ok(()) => Answer::Admitted,
             Err(Error::DuplicateProposal) => Answer::Known,
             Err(Error::BadNonce { .. }) => Answer::NonceGap,
             Err(Error::DebtFloorExceeded { .. }) => Answer::DebtFloor,
             Err(Error::Expired) => Answer::Expired,
+            Err(Error::FutureDated) => Answer::Rejected,
+            Err(Error::CertificateExpired) => Answer::CertExpired,
+            Err(Error::AlreadyConfirmed) => Answer::TransactionClosed,
             Err(other) => panic!("unexpected refusal: {other:?}"),
         }
     }
@@ -292,23 +442,30 @@ impl Search {
         if self.scene == Scene::Gap {
             signed.push(Payment {
                 bill: 2,
-                cert_backed: false,
-                number: 1,
+                how: How::Ordinary { number: 1 },
                 signed_phase: 0,
                 order: 0,
             });
         }
+        let how = match self.scene {
+            Scene::Floor | Scene::Gap => How::Ordinary { number: 2 },
+            Scene::SlowClock => How::Certificate { nonce: 0 },
+            Scene::Request => How::Confirmation,
+        };
         signed.push(Payment {
             bill: 0,
-            cert_backed: false,
-            number: 2,
+            how,
             signed_phase: 0,
             order: signed.len() as u8,
         });
         State {
             phase: 0,
             wallet: Numbering {
-                cursor: 3,
+                cursor: match self.scene {
+                    Scene::Floor | Scene::Gap => 3,
+                    Scene::SlowClock => 1,
+                    Scene::Request => 2,
+                },
                 refused: Vec::new(),
             },
             shown: vec![Shown::Pending; signed.len()],
@@ -323,8 +480,11 @@ impl Search {
         s.signed
             .iter()
             .zip(&s.shown)
-            .filter(|(p, shown)| !p.cert_backed && **shown == Shown::Pending)
-            .map(|(p, _)| p.number)
+            .filter(|(_, shown)| **shown == Shown::Pending)
+            .filter_map(|(p, _)| match p.how {
+                How::Ordinary { number } => Some(number),
+                _ => None,
+            })
             .collect()
     }
 
@@ -338,6 +498,30 @@ impl Search {
                 }
             }
         }
+    }
+
+    /// Whether the wallet signs `how` as a payment to bill `bill`.
+    fn signs(&self, wallet: &Numbering, bill: usize, how: How) -> bool {
+        let tx_id = rrn_station::core::hex(&self.request.id.0.to_bytes());
+        let attempt = match how {
+            How::Ordinary { number } => Attempt::Ordinary { number },
+            How::Certificate { .. } => Attempt::Certificate,
+            How::Confirmation => Attempt::Request { tx_id: &tx_id },
+        };
+        let mut wallet = wallet.clone();
+        let overlooked = match (self.flaw, how) {
+            (Flaw::NoGuard, _) => return true,
+            (Flaw::OrdinaryBesideCertificate, How::Ordinary { .. })
+            | (Flaw::CertificateBesideCertificate, How::Certificate { .. }) => true,
+            _ => false,
+        };
+        if overlooked {
+            wallet
+                .refused
+                .retain(|r| r.signed.kind != Kind::Certificate {});
+        }
+        let receiver = address(&self.payees[bill]).to_string();
+        wallet.blocker(&receiver, attempt).is_none()
     }
 
     /// The member pays a bill: the 1.00 one once, and any bill again once every
@@ -355,40 +539,44 @@ impl Search {
                 .map(|(_, shown)| *shown)
                 .peekable();
             let first = earlier.peek().is_none();
-            if (first && bill != 1) || !earlier.all(|shown| shown == Shown::Refused) {
+            if (first && bill != 1)
+                || !earlier.all(|shown| matches!(shown, Shown::Refused | Shown::Retrying))
+            {
                 continue;
             }
-            for cert_backed in [false, true] {
-                let cert_used = s.signed.iter().any(|p| p.cert_backed);
-                if cert_backed && (bill != 0 || cert_used) {
-                    continue;
-                }
-                let number = if cert_backed {
-                    0
-                } else {
-                    s.wallet.next_number(&Self::pending_numbers(s))
-                };
-                let receiver = address(&self.payees[bill]).to_string();
-                if self.flaw != Flaw::NoGuard
-                    && s.wallet
-                        .blocker(&receiver, (!cert_backed).then_some(number))
-                        .is_some()
-                {
+            let spends = s
+                .signed
+                .iter()
+                .filter(|p| matches!(p.how, How::Certificate { .. }))
+                .count();
+            let cert_usable = bill == 0
+                && spends < (self.scene.cap() / AMOUNTS[0]) as usize
+                && self.scene.time(s.phase) <= CERT_EXPIRES;
+            let ways = [
+                Some(How::Ordinary {
+                    number: s.wallet.next_number(&Self::pending_numbers(s)),
+                }),
+                cert_usable.then_some(How::Certificate {
+                    nonce: spends as u64,
+                }),
+                (bill == 0 && self.scene == Scene::Request).then_some(How::Confirmation),
+            ];
+            for how in ways.into_iter().flatten() {
+                if !self.signs(&s.wallet, bill, how) {
                     seen.refused_to_sign += 1;
                     continue;
                 }
                 let mut n = s.clone();
                 n.signed.push(Payment {
                     bill,
-                    cert_backed,
-                    number,
+                    how,
                     signed_phase: n.phase,
                     order: n.signed.len() as u8,
                 });
                 n.shown.push(Shown::Pending);
                 n.answers.push(None);
                 n.tried.push(false);
-                if !cert_backed {
+                if let How::Ordinary { number } = how {
                     n.wallet.signed(number);
                 }
                 next.push(n);
@@ -415,49 +603,48 @@ impl Search {
         }
     }
 
-    /// A receipt reaches the wallet, however late or often.
-    fn receipts(&self, s: &State, next: &mut Vec<State>) {
-        let pending: Vec<Signed> = s
-            .signed
+    /// The records the wallet hands a receipt: those whose row is open, less
+    /// the sort a flawed wallet keeps no record of.
+    fn waiting(&self, s: &State) -> Vec<Signed> {
+        s.signed
             .iter()
             .zip(&s.shown)
-            .filter(|(p, shown)| !p.cert_backed && **shown == Shown::Pending)
+            .filter(|(p, shown)| p.open(**shown))
+            .filter(|(p, _)| {
+                !matches!(
+                    (self.flaw, p.how),
+                    (Flaw::ForgetsCertificateSpends, How::Certificate { .. })
+                        | (Flaw::ForgetsConfirmations, How::Confirmation)
+                )
+            })
             .map(|(p, _)| self.facts(*p))
-            .collect();
+            .collect()
+    }
+
+    /// A receipt reaches the wallet, however late or often.
+    fn receipts(&self, s: &State, next: &mut Vec<State>) {
+        let waiting = self.waiting(s);
         for (i, p) in s.signed.iter().enumerate() {
             // Whoever carries a copy can carry it badly, and hand the wallet
             // the station's refusal of the carriage. Searched in one scene,
             // where it takes the space from thousands of states to tens of them.
-            if self.scene == Scene::Floor && !p.cert_backed && s.shown[i] == Shown::Pending {
+            if self.scene == Scene::Floor && p.numbered() && s.shown[i] == Shown::Pending {
                 let forked = Disposition::Refused {
                     reason: RefusalReason::OutboxFork,
                 };
                 let mut n = s.clone();
                 n.shown[i] = Shown::Refused;
                 let outcome = (self.facts(*p).record_hash, forked);
-                let settled = n.wallet.receipt(&pending, &[outcome]);
+                let settled = n.wallet.receipt(&waiting, &[outcome]);
                 self.mark_admitted(&mut n, &settled);
                 next.push(n);
             }
             let Some(answer) = s.answers[i] else { continue };
-            let admitted = matches!(answer, Answer::Admitted | Answer::Known);
-            // A refused cert-backed spend is not kept on record yet.
-            if p.cert_backed && !admitted {
-                continue;
-            }
             let mut n = s.clone();
-            if s.shown[i] == Shown::Pending {
-                n.shown[i] = if admitted {
-                    Shown::Admitted
-                } else {
-                    Shown::Refused
-                };
-            }
-            if !p.cert_backed {
-                let outcome = (self.facts(*p).record_hash, answer.into());
-                let settled = n.wallet.receipt(&pending, &[outcome]);
-                self.mark_admitted(&mut n, &settled);
-            }
+            n.shown[i] = p.read(s.shown[i], answer);
+            let outcome = (self.facts(*p).record_hash, answer.into());
+            let settled = n.wallet.receipt(&waiting, &[outcome]);
+            self.mark_admitted(&mut n, &settled);
             if n != *s {
                 next.push(n);
             }
@@ -466,18 +653,39 @@ impl Search {
 
     fn sync(&mut self, s: &State, next: &mut Vec<State>) {
         let station_next = self.station_next(&s.log);
-        let listed: HashSet<String> = s.log.iter().map(|(p, _)| self.facts(*p).tx_id).collect();
+        let request = rrn_station::core::hex(&self.request.id.0.to_bytes());
+        // The receiver confirms whatever proposal is admitted.
+        let mut listed: HashMap<String, &str> = s
+            .log
+            .iter()
+            .map(|(p, _)| (self.facts(*p).tx_id, "confirmed"))
+            .collect();
+        if self.scene == Scene::Request {
+            listed.entry(request).or_insert("pending");
+        }
         let mut n = s.clone();
         n.wallet
             .synced(station_next, !Self::pending_numbers(s).is_empty());
         let settled = n.wallet.resolve(&StationWord {
             next: station_next,
-            // The receiver confirms whatever is admitted.
-            state: &|tx_id| listed.contains(tx_id).then(|| "confirmed".to_string()),
+            listed: &|tx_id| {
+                listed.get(tx_id).map(|state| Listed {
+                    state: state.to_string(),
+                    confirmable_until: None,
+                })
+            },
             from_writer: true,
-            asked_at: PHASE_TIMES[usize::from(s.phase)],
+            asked_at: self.scene.time(s.phase),
         });
         self.mark_admitted(&mut n, &settled);
+        // The wallet stops carrying what `sync` finds dead.
+        for (refused, outcome) in &settled {
+            for (i, p) in n.signed.iter().enumerate() {
+                if *outcome == Outcome::Dead && self.facts(*p) == refused.signed {
+                    n.shown[i] = Shown::Refused;
+                }
+            }
+        }
         next.push(n);
     }
 
@@ -487,8 +695,8 @@ impl Search {
         }
         let mut n = s.clone();
         n.phase = match self.scene {
-            Scene::Floor => s.phase + 1,
             Scene::Gap => LAST,
+            _ => s.phase + 1,
         };
         n.tried.fill(false);
         if n.phase == LAST && self.flaw == Flaw::DropsOnOwnClock {
@@ -526,9 +734,12 @@ impl Search {
                         return Err(paid);
                     }
                     if let (0, [p]) = (bill, paid.as_slice()) {
-                        seen.bill_paid_by_certificate |= p.cert_backed;
-                        seen.bill_paid_by_replacement |= !p.cert_backed && p.number != 2;
-                        seen.bill_paid_by_replacement |= !p.cert_backed && p.signed_phase > 0;
+                        let how = match p.how {
+                            How::Ordinary { .. } => "ordinary",
+                            How::Certificate { .. } => "certificate",
+                            How::Confirmation => "confirmation",
+                        };
+                        seen.bill_paid.insert((how, p.order > 0));
                     }
                 }
                 queue.push_back(n);
@@ -539,14 +750,20 @@ impl Search {
     }
 }
 
-/// The wallet's decisions keep every bill at one payment, without blocking a
-/// bill for ever.
-fn holds(scene: Scene, most_payments: usize) {
+/// The wallet's decisions keep every bill at one payment. `paid` is the ways
+/// the first bill must still be payable, so that no block is for ever.
+fn holds(scene: Scene, most_payments: usize, paid: &[(&'static str, bool)]) {
     let seen = Search::new(scene, Flaw::None, most_payments)
         .run()
         .unwrap_or_else(|paid| panic!("one bill paid twice: {paid:?}"));
     assert!(seen.refused_to_sign > 0);
-    assert!(seen.bill_paid_by_certificate && seen.bill_paid_by_replacement);
+    for way in paid {
+        assert!(
+            seen.bill_paid.contains(way),
+            "{way:?} in {:?}",
+            seen.bill_paid
+        );
+    }
 }
 
 /// The deep lane (`PROPTEST_CASES`) searches the gap scene one payment further.
@@ -554,26 +771,78 @@ fn deeper() -> usize {
     usize::from(std::env::var_os("PROPTEST_CASES").is_some())
 }
 
+fn pays_twice(scene: Scene, flaw: Flaw, most_payments: usize) {
+    let found = Search::new(scene, flaw, most_payments).run();
+    assert!(found.is_err(), "{scene:?} {flaw:?}");
+}
+
 #[test]
 fn no_bill_is_paid_twice_after_a_refusal_at_the_floor() {
-    holds(Scene::Floor, 3);
+    holds(
+        Scene::Floor,
+        3,
+        &[("certificate", true), ("ordinary", true)],
+    );
 }
 
 #[test]
 fn no_bill_is_paid_twice_after_a_refusal_for_a_gap() {
-    holds(Scene::Gap, 4 + deeper());
+    holds(
+        Scene::Gap,
+        4 + deeper(),
+        &[("certificate", true), ("ordinary", true)],
+    );
+}
+
+/// The refused spend is retried as it is, and pays the bill once the station
+/// takes it. Once the station refuses it for good, the bill is paid afresh.
+#[test]
+fn no_bill_is_paid_twice_after_a_certificate_spend_is_refused() {
+    holds(
+        Scene::SlowClock,
+        3,
+        &[("certificate", false), ("ordinary", true)],
+    );
+}
+
+/// Confirming the same request again is safe, and so is paying afresh once the
+/// request can no longer be confirmed.
+#[test]
+fn no_bill_is_paid_twice_after_a_confirmation_is_refused() {
+    holds(
+        Scene::Request,
+        3,
+        &[("confirmation", true), ("ordinary", true)],
+    );
 }
 
 #[test]
 fn without_the_guard_the_search_finds_a_bill_paid_twice() {
-    for (scene, most_payments) in [(Scene::Floor, 3), (Scene::Gap, 4)] {
-        let found = Search::new(scene, Flaw::NoGuard, most_payments).run();
-        assert!(found.is_err(), "{scene:?}");
-    }
+    pays_twice(Scene::Floor, Flaw::NoGuard, 3);
+    pays_twice(Scene::Gap, Flaw::NoGuard, 4);
+    pays_twice(Scene::SlowClock, Flaw::NoGuard, 3);
+    pays_twice(Scene::Request, Flaw::NoGuard, 3);
+}
+
+#[test]
+fn a_refused_certificate_spend_has_to_be_kept() {
+    pays_twice(Scene::SlowClock, Flaw::ForgetsCertificateSpends, 3);
+}
+
+#[test]
+fn a_refused_confirmation_has_to_be_kept() {
+    pays_twice(Scene::Request, Flaw::ForgetsConfirmations, 3);
+}
+
+/// It has no number, so no other payment excludes it: neither an ordinary one
+/// nor a second spend against the certificate.
+#[test]
+fn nothing_new_is_safe_beside_a_refused_certificate_spend() {
+    pays_twice(Scene::SlowClock, Flaw::OrdinaryBesideCertificate, 3);
+    pays_twice(Scene::SlowClock, Flaw::CertificateBesideCertificate, 3);
 }
 
 #[test]
 fn dropping_on_the_wallets_clock_lets_a_bill_be_paid_twice() {
-    let found = Search::new(Scene::Floor, Flaw::DropsOnOwnClock, 3).run();
-    assert!(found.is_err());
+    pays_twice(Scene::Floor, Flaw::DropsOnOwnClock, 3);
 }

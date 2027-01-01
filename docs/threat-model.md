@@ -1329,18 +1329,21 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   `MAX_CERT_BACKED_SPENDS` bound replay. A cert-backed spend does not cancel a
   refused ordinary proposal, which a courier can deliver until it expires, so
   `rrn wallet` keeps each refused payment until the station shows it dead or
-  admitted (one it turns out to hold stays listed, blocking nothing, while its
-  outbox row does), and meanwhile signs a new payment to that receiver only as an
-  ordinary one with the same number (ADR-0041 decision 3; an exhaustive search,
+  admitted: an ordinary proposal, a cert-backed spend (which also stays pending
+  and is carried again) or the confirmation of a payment request. Meanwhile it
+  signs that receiver only what the station can never admit as well: after an
+  ordinary proposal, an ordinary one with the same number; after a confirmation,
+  a confirmation of the same request; after a cert-backed spend, nothing
+  (ADR-0041 decision 3 and its Clarification; an exhaustive search,
   `refused::search`, finds no order that pays a bill twice, and finds one with
-  the guard off). A courier that provokes `outbox-fork` or `bad-signature` by
-  wrapping the record badly does not lift the block, and a payment request from
-  that receiver is not confirmed meanwhile. *Residual:* the record is the
-  wallet's: a lost or copied wallet, a backup taken before the latest payment to
-  that receiver, and a second payment signed while the first still shows as
-  pending are not covered. *Residual:* a refused cert-backed spend, or a refused
-  confirmation of a payment request, is not yet kept, so paying that bill again
-  can pay it twice. *Residual:* a station clock
+  each guard off). One the station turns out to hold stays listed, blocking
+  nothing, until it is confirmed or paid nothing and its outbox row is gone. A
+  courier that provokes `outbox-fork` or `bad-signature` by wrapping the record
+  badly does not lift the block. *Residual:* the record is the wallet's: a lost
+  or copied wallet, a backup taken before the latest payment to that receiver,
+  and a second payment signed while the first still shows as pending are not
+  covered, nor is a payment request confirmed and abandoned before any answer.
+  *Residual:* a station clock
   far behind, or a station restored from an older backup, can admit a payment
   the wallet was told was dead. *Residual:* upgrading to this rule can lower a
   member's next nonce and revive refused payments that have not expired; the
@@ -2123,8 +2126,8 @@ cursors); the wallet's trust anchor (the pinned station address).
   `rrn wallet confirm` signs only a proposal it has verified: fetched by id over
   the channel's `signed_record` read, or read from a carried voucher (which must
   also pass the receiver's offline check against the pin) or bundle. It checks
-  id → decode → signature → sender → receiver → expiry before it unlocks to
-  sign, prints who pays whom, and refuses a payment request — which debits the
+  id → decode → signature → sender → receiver → expiry (with the station's
+  clock-skew tolerance) before it unlocks to sign, prints who pays whom, and refuses a payment request — which debits the
   confirmer, ADR-0018 — without `--accept-debit` (test:
   `confirm_shows_payment_request_and_requires_accept_debit`). Online, the wallet
   unlocks before the fetch, because the channel request is itself signed by the
@@ -3904,10 +3907,11 @@ carried through the DTN/cert signers.
 - **The clock is testimony, and the receiver's is the best available (ADR-0022).**
   *Threat:* offline, there is no admission clock; a wrong device clock makes the
   receiver accept a just-expired certificate or decline a still-valid one.
-  *Mitigation:* `offline_spend_verify` checks `now <= cert.expires_at` against the
-  receiver's own clock and documents this as the honest boundary; the station
-  applies a delivery grace beyond `expires_at`, so a spend the receiver accepts
-  slightly late can still be admitted, and the cap bounds the exposure either way.
+  *Mitigation:* `offline_spend_verify` checks `now` against `cert.expires_at` plus
+  the station's clock-skew tolerance (300 s), by the receiver's own clock, and
+  documents this as the honest boundary; the station applies a delivery grace
+  beyond `expires_at`, so a spend the receiver accepts slightly late can still be
+  admitted, and the cap bounds the exposure either way.
   *Residual risk:* a receiver whose clock is badly wrong; inherent to offline
   verification, stated plainly.
 - **Hidden history is bounded, not prevented (ADR-0021 §3, §6).** *Threat:* a

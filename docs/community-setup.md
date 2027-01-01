@@ -436,7 +436,9 @@ them, and the member applies the returned receipts with `rrn wallet receipts
 apply`. Online, `rrn wallet submit` does the whole round trip. A record the
 station refuses *for now* (a confirmation that arrived before its payment) stays
 pending and is retried on the next submit; `rrn wallet show --pending` says why.
-A refused payment is closed instead; see the note on refused payments in §6.2.
+A refused ordinary payment is closed instead; a certificate payment or the
+confirmation of a payment request stays pending. See the note on refused
+payments in §6.2.
 If a confirmation can never succeed — say the member confirmed a payment whose
 sender lost their laptop before sending it —
 `rrn wallet abandon <hash>` stops carrying it.
@@ -1304,16 +1306,27 @@ A laptop member who reaches the station's Wi-Fi again submits their own outbox
 with `rrn wallet submit`; you do not need to do anything at the console.
 
 A refused payment is not always dead: unless the reason is about the payment
-itself (`expired`, `tier-unsupported`), a signed copy may still be admitted
-until it expires. So `rrn wallet` remembers it, and `rrn wallet status` lists
-it. Until the station shows it dead or admitted, the wallet pays that receiver
-only without `--cert` and at the same number, or not at all, and confirms no
-payment request from them; `rrn wallet sync` asks the station. One the station
-turns out to hold shows in `rrn wallet show` as admitted after all: do not pay
-it again unless it says it paid nothing. Some cases it
-cannot see, and the member asks the receiver before paying again: a lost wallet,
-one restored from a backup, a certificate payment that was refused, or a payment
-request they confirmed that was refused (ADR-0041).
+itself (`expired`, `tier-unsupported`, `cert-expired`, `cert-overspent`,
+`cert-returned`), a signed copy may still be admitted. So `rrn wallet` remembers
+it, and `rrn wallet status` lists it. Until the station shows it dead or
+admitted, what the wallet will sign to that receiver depends on what was
+refused:
+
+| Refused | Still signed to that receiver | To clear it |
+|---|---|---|
+| A payment without `--cert` | one without `--cert` that gets the same number | `rrn wallet sync` |
+| A certificate payment (`pay --cert`) | nothing | `rrn wallet submit` (or carry it again), then `sync` |
+| Confirming their payment request | confirming that same request again | `rrn wallet sync` |
+
+There is no override. A refused certificate payment or confirmation stays
+pending and is carried again, so the member does not sign it again and does not
+pay it again. Abandoning the confirmation stops carrying it, revokes nothing and
+does not lift the block. One the station turns out to hold shows in
+`rrn wallet show` as admitted after all: do not pay it again unless it says it
+paid nothing. Some cases the wallet cannot see, and the member asks the receiver
+before paying again: a lost wallet, one restored from a backup, a second copy of
+one wallet, a payment that still shows as pending, and a payment request they
+confirmed and abandoned before the station answered (ADR-0041).
 
 Rules of thumb for members: **a receipt is proof; the absence of a receipt is
 not proof of anything.** Keep re-sending until the receipt comes back. Two

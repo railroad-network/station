@@ -178,3 +178,76 @@ asks the station for its next nonce before each signature.
   cert-backed spends.
 - [ADR-0020](0020-single-writer-log-dtn-submission.md) — the outbox and
   delay-tolerant submission.
+
+## Clarification (2026-12-31) — every refused payment
+
+Decision 3 covers a refused ordinary proposal, and the Consequences list two
+kinds of refused payment it does not: a certificate-backed spend, and the
+confirmation of a payment request. Both are now covered by the same rule: while
+a refused payment to a receiver may still be admitted, `rrn wallet` signs to
+them only what the station can never admit as well. Only the station's word
+lifts that, and there is no override.
+
+**A certificate-backed spend has no number, so nothing excludes it.** The only
+safe retry is the same signed record. The wallet keeps its outbox row pending
+through every refusal that can still change, including `outbox-fork` and
+`bad-signature`, and carries it again at each submit. It tells the member the
+payment may still go through and not to pay again. Until it is settled the
+wallet signs that receiver nothing new: no ordinary proposal, no spend against
+any certificate, no confirmation of their request. It is settled when the
+station admits it, refuses the record for good (`cert-expired`,
+`cert-overspent`, `cert-returned` and the other final reasons), or lists it.
+For a pending one the listing gives the station's admissibility boundary, past
+which it paid nothing. A spend the station does not list is never dropped for
+its age: the wallet does not know the station's delivery grace.
+
+**A confirmation of a payment request pays under the requester's number.** The
+wallet records what it paid when it signs it, and on a refusal keeps it as
+above. The one thing still signed to that receiver is another confirmation of
+the same request, since a transaction is confirmed once. It is settled when the
+station admits a confirmation of it, lists the transaction as other than
+`pending`, or the request's expiry has passed as decision 3 counts it, or when
+the station refuses the confirmation for good. `tx-closed` is the exception: it
+does not say whether the request was paid, since another confirmation of it may
+have, so the wallet keeps the record even on a first answer and `sync` decides.
+`rrn wallet abandon` stops carrying the confirmation and lifts nothing. When
+`sync` finds that the request can no longer be confirmed, the wallet stops
+carrying the confirmation itself: the station can go on refusing it for a reason
+that can change (`not-proposed`, `tier2-stake`).
+
+**A record outlives its outbox row until it is finished.** This replaces "The
+record goes with the row" in decision 3: it goes with the row only once the
+payment is confirmed or paid nothing. One still waiting stays listed until
+`sync` settles it.
+
+**Expiry allows the station's clock difference.** `rrn wallet confirm` and the
+receiver's offline check (ADR-0021 §3) call a proposal or a certificate expired
+only past its expiry plus the 300 seconds the station allows. The station's own
+rules are unchanged.
+
+The wallet also refuses to sign a payment to its own address, which the station
+never admits.
+
+Consequences:
+
+- A member whose certificate payment is refused for now cannot pay that receiver
+  at all until it is settled. While the station can be reached, the next submit
+  settles it or gets the same answer. At the longest, that lasts the
+  certificate's validity plus the delivery grace (21 days by default).
+- A wallet whose chain really did fork at that spend's position is answered
+  `outbox-fork` every time, so the block on that receiver stays.
+- A wallet that never pairs cannot `sync`, so a record that only `sync` settles
+  stays, and its block with it, until the member pairs.
+
+What the wallet still cannot see, replacing the three *Residual* entries of the
+Consequences above about a second payment:
+
+- a wallet restored from a backup taken before its latest payment to that
+  receiver, a lost wallet, and a second copy of one wallet;
+- paying again while the first payment has had no answer, including after
+  abandoning a confirmation the station never answered;
+- a station clock far behind, or a station restored from an older backup, which
+  can admit a payment the wallet was told was dead.
+
+A member who has lost or restored a wallet asks the receiver before paying
+again.

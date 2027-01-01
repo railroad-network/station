@@ -2,7 +2,8 @@
 //!
 //! Under the old rule a certificate-backed spend took a number in the sender's
 //! sequence, so later records carry nonces the current engine would not ask
-//! for. Replay must still hold everything such a log recorded.
+//! for. Replay must still hold everything such a log recorded, including the
+//! payment requests the member confirmed alongside them.
 
 use std::collections::BTreeMap;
 
@@ -18,6 +19,7 @@ use rrn_ledger::state::{CancelReason, LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::{
     SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionId, TransactionProposal,
 };
+use rrn_ledger::Error;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 use rrn_storage::migrations;
@@ -31,6 +33,8 @@ enum Op {
     Request(i64),
     CertSpend(usize, i64),
     Pay(i64),
+    /// The payee asks the member for an amount.
+    Bill(i64),
     Confirm(usize),
     Cancel(usize),
     Return(usize),
@@ -42,6 +46,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         2 => (1i64..=400).prop_map(Op::Request),
         4 => (0usize..4, 1i64..=150).prop_map(|(i, a)| Op::CertSpend(i, a)),
         3 => (1i64..=150).prop_map(Op::Pay),
+        2 => (1i64..=150).prop_map(Op::Bill),
         2 => (0usize..12).prop_map(Op::Confirm),
         1 => (0usize..12).prop_map(Op::Cancel),
         1 => (0usize..4).prop_map(Op::Return),
@@ -83,6 +88,7 @@ proptest! {
 
         let mut now = 1_000i64;
         let (mut old_rule_next, mut new_rule_next) = (0u64, 0u64);
+        let mut payee_next = 0u64;
         let mut txs: BTreeMap<TransactionId, (Status, i64)> = BTreeMap::new();
         let mut certs: BTreeMap<CertId, ExpectedCert> = BTreeMap::new();
         let nth = |len: usize, i: usize| (len > 0).then(|| i % len);
@@ -123,6 +129,13 @@ proptest! {
                     old_rule_next += 1;
                     new_rule_next = old_rule_next;
                 }
+                Op::Bill(amount) => {
+                    let p = TransactionProposal::new(payee, member, -amount, None, payee_next, now, NEVER_EXPIRES);
+                    let id = p.id;
+                    engine.submit_proposal(SignedProposal::sign(p, &bob), now).unwrap();
+                    txs.insert(id, (Status::Proposed, -amount));
+                    payee_next += 1;
+                }
                 Op::Confirm(i) | Op::Cancel(i) => {
                     let open: Vec<TransactionId> = txs
                         .iter()
@@ -132,13 +145,21 @@ proptest! {
                     let Some(n) = nth(open.len(), i) else { continue };
                     let id = open[n];
                     let status = if matches!(op, Op::Confirm(_)) {
+                        // A negative amount is a request, confirmed by the
+                        // member, and only within the debt floor.
+                        let request = txs[&id].1 < 0;
+                        let (confirmer, key) =
+                            if request { (member, &alice) } else { (payee, &bob) };
                         let c = TransactionConfirmation {
                             proposal_id: id,
-                            confirmer: payee,
+                            confirmer,
                             confirmed_at: now,
                         };
-                        engine.submit_confirmation(SignedConfirmation::sign(c, &bob), now).unwrap();
-                        Status::Confirmed
+                        match engine.submit_confirmation(SignedConfirmation::sign(c, key), now) {
+                            Ok(()) => Status::Confirmed,
+                            Err(Error::DebtFloorExceeded { .. }) if request => continue,
+                            Err(other) => panic!("unexpected refusal: {other:?}"),
+                        }
                     } else {
                         engine.cancel_proposal(&id, CancelReason::RejectedByReceiver, now).unwrap();
                         Status::Cancelled
@@ -195,12 +216,19 @@ proptest! {
             prop_assert_eq!(state.consumed_centi, cert.consumed);
         }
 
+        // Either sort of record moves the amount from the member to the payee.
         let with = |wanted: &[Status]| -> i64 {
             txs.values()
                 .filter(|(status, _)| wanted.contains(status))
-                .map(|(_, amount)| amount)
+                .map(|(_, amount)| amount.abs())
                 .sum()
         };
+        // A request nobody confirmed commits the member to nothing.
+        let proposed_by_member: i64 = txs
+            .values()
+            .filter(|(status, amount)| *status == Status::Proposed && *amount > 0)
+            .map(|(_, amount)| amount)
+            .sum();
         let reserved: i64 = certs
             .values()
             .filter(|c| !c.returned)
@@ -208,7 +236,7 @@ proptest! {
             .sum();
         prop_assert_eq!(
             committed_debits_centi(&snap, &member, now, &cfg),
-            with(&[Status::Proposed, Status::Confirmed]) + reserved
+            proposed_by_member + with(&[Status::Confirmed]) + reserved
         );
         prop_assert_eq!(snap.balance_of(&member), -with(&[Status::Settled]));
         prop_assert_eq!(snap.balance_of(&payee), with(&[Status::Settled]));
