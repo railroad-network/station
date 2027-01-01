@@ -39,6 +39,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dcbor::CBOR;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -47,7 +48,9 @@ use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_protocol::bundle::{Bundle, EntryEnvelope};
 use rrn_protocol::outbox::OutboxEntry;
+use rrn_protocol::transport::{Endpoint, FrameTransport};
 use rrn_station::gossip::ConnectivityState;
+use rrn_station::reticulum::{AdapterConfig, ReticulumTransport};
 use rrn_station::rpc_client::UnixClient;
 use rrn_station::sidecar::{self, SidecarConfig};
 use rrn_station::station::{Station, StationParams};
@@ -140,7 +143,7 @@ fn boot_rnsd(config_dir: PathBuf) -> Node {
         restart_backoff: Duration::from_secs(1),
         tcp_listen: None, // config is pre-written; supervisor must not regenerate
         tcp_peers: vec![],
-        rnode: None,
+        lora: Default::default(),
         shutdown_grace: Duration::from_secs(5),
         env: sidecar::ChildEnv::inherit(),
     };
@@ -505,6 +508,248 @@ async fn originate_receipt_round_trip_over_two_real_rnsd() {
         delivered,
         "A's push must flip to delivered once B's receipt returns over Reticulum"
     );
+}
+
+const LINK_SETTLE: Duration = Duration::from_secs(8);
+
+struct Link {
+    dir_a: PathBuf,
+    dir_b: PathBuf,
+    rnsd_a: Node,
+    rnsd_b: Node,
+}
+
+async fn link(work: &Path, tag: &str) -> Link {
+    let (dir_a, dir_b) = (work.join("a"), work.join("b"));
+    let [port, shared_a, control_a, shared_b, control_b] = free_ports();
+    write_spike_config(
+        &dir_a,
+        &format!("{tag}-a"),
+        &format!(
+            "  [[Spike TCP Server]]\n    type = TCPServerInterface\n    \
+             interface_enabled = True\n    listen_ip = 127.0.0.1\n    listen_port = {port}",
+        ),
+        [shared_a, control_a],
+    );
+    write_spike_config(
+        &dir_b,
+        &format!("{tag}-b"),
+        &format!(
+            "  [[Spike TCP Client]]\n    type = TCPClientInterface\n    \
+             interface_enabled = True\n    target_host = 127.0.0.1\n    target_port = {port}",
+        ),
+        [shared_b, control_b],
+    );
+    let rnsd_a = boot_rnsd(dir_a.clone());
+    let rnsd_b = boot_rnsd(dir_b.clone());
+    await_running(&rnsd_a, "a").await;
+    await_running(&rnsd_b, "b").await;
+    // Past `b`'s 5 s reconnect, in case it dialled before `a` was listening.
+    tokio::time::sleep(LINK_SETTLE).await;
+    Link {
+        dir_a,
+        dir_b,
+        rnsd_a,
+        rnsd_b,
+    }
+}
+
+/// Started together, one side's path request can reach the other's `rnsd` before
+/// it has its own adapter's announcement, and go unanswered.
+async fn station_then_peer(link: &Link, peer_script: PathBuf) -> [ReticulumTransport; 2] {
+    let station = start_adapter(&link.dir_a, adapter_script());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    [station, start_adapter(&link.dir_b, peer_script)]
+}
+
+async fn stop_rnsd(node: Node) {
+    let _ = node.shutdown.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(15), node.task).await;
+}
+
+fn start_adapter(config_dir: &Path, script: PathBuf) -> ReticulumTransport {
+    ReticulumTransport::spawn(AdapterConfig {
+        python: PathBuf::from(python_bin()),
+        script,
+        config_dir: config_dir.to_path_buf(),
+        identity_path: config_dir.join("adapter.identity"),
+        max_frame_bytes: 480,
+        sustained_bytes_per_sec: None,
+        env: sidecar::ChildEnv::inherit(),
+    })
+    .expect("spawn the adapter")
+}
+
+fn adapter_announcing_at_start_only(dir: &Path) -> PathBuf {
+    let source = std::fs::read_to_string(adapter_script()).unwrap();
+    let interval = "ANNOUNCE_INTERVAL_SECS = 10 * 60";
+    assert!(source.contains(interval), "the adapter names its interval");
+    let path = dir.join("adapter_announcing_at_start_only.py");
+    std::fs::write(
+        &path,
+        source.replace(interval, "ANNOUNCE_INTERVAL_SECS = 10**9"),
+    )
+    .unwrap();
+    path
+}
+
+async fn new_adapter_identity(config_dir: &Path) -> Endpoint {
+    let identity = config_dir.join("adapter.identity");
+    let out = run_helper(&["hash", "--identity", identity.to_str().unwrap()]).await;
+    assert!(
+        out.status.success(),
+        "hash role failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Endpoint::new(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+/// The station's first retransmission delay.
+const RESEND_EVERY: Duration = Duration::from_secs(30);
+
+async fn send_until_heard(
+    from: &ReticulumTransport,
+    from_is: &Endpoint,
+    at: &ReticulumTransport,
+    to: &Endpoint,
+    within: Duration,
+) -> Option<Duration> {
+    let start = std::time::Instant::now();
+    let mut sends = 0u32;
+    while start.elapsed() < within {
+        if start.elapsed() >= RESEND_EVERY * sends {
+            from.send(to, format!("frame {sends}").into_bytes())
+                .expect("send a frame");
+            sends += 1;
+        }
+        if at
+            .poll_recv()
+            .unwrap()
+            .iter()
+            .any(|(source, _)| source == from_is)
+        {
+            return Some(start.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "non-hermetic: needs pinned rnsd + lxmf; run in the reticulum-spike CI lane"]
+async fn a_peer_is_heard_within_about_a_minute_of_a_station_restart() {
+    let work = tempfile::tempdir().unwrap();
+    let mut link = link(work.path(), "restart").await;
+    let (a, b) = (
+        new_adapter_identity(&link.dir_a).await,
+        new_adapter_identity(&link.dir_b).await,
+    );
+    let [station, peer] =
+        station_then_peer(&link, adapter_announcing_at_start_only(work.path())).await;
+    send_until_heard(&peer, &b, &station, &a, Duration::from_secs(75))
+        .await
+        .expect("first contact");
+
+    station.shutdown();
+    stop_rnsd(link.rnsd_a).await;
+    lose_unsaved_state(&link.dir_a);
+    link.rnsd_a = boot_rnsd(link.dir_a.clone());
+    await_running(&link.rnsd_a, "a again").await;
+    tokio::time::sleep(LINK_SETTLE).await;
+    let station = start_adapter(&link.dir_a, adapter_script());
+
+    let after = send_until_heard(&peer, &b, &station, &a, Duration::from_secs(75)).await;
+    station.shutdown();
+    peer.shutdown();
+    stop_rnsd(link.rnsd_a).await;
+    stop_rnsd(link.rnsd_b).await;
+    let after = after.expect("the peer was not heard after the restart");
+    println!("heard {after:?} after the restart");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "non-hermetic: needs pinned rnsd + lxmf; run in the reticulum-spike CI lane"]
+async fn a_peer_that_was_silent_for_a_long_time_is_heard_when_it_sends() {
+    let silent = Duration::from_secs(
+        std::env::var("RRN_SPIKE_SILENT_SECS")
+            .ok()
+            .and_then(|secs| secs.parse().ok())
+            .unwrap_or(60),
+    );
+    let work = tempfile::tempdir().unwrap();
+    let link = link(work.path(), "silent").await;
+    let (a, b) = (
+        new_adapter_identity(&link.dir_a).await,
+        new_adapter_identity(&link.dir_b).await,
+    );
+    let [station, peer] =
+        station_then_peer(&link, adapter_announcing_at_start_only(work.path())).await;
+    send_until_heard(&peer, &b, &station, &a, Duration::from_secs(75))
+        .await
+        .expect("first contact");
+
+    tokio::time::sleep(silent).await;
+    station.poll_recv().unwrap();
+    let before_a_resend = RESEND_EVERY - Duration::from_secs(5);
+    let after = send_until_heard(&peer, &b, &station, &a, before_a_resend).await;
+    station.shutdown();
+    peer.shutdown();
+    stop_rnsd(link.rnsd_a).await;
+    stop_rnsd(link.rnsd_b).await;
+    let after = after.expect("the peer's first frame after the silence was lost");
+    println!("heard {after:?} after {silent:?} of silence");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "non-hermetic: needs pinned rnsd + lxmf; run in the reticulum-spike CI lane"]
+async fn a_new_sender_is_heard_while_forged_senders_flood_the_station() {
+    let work = tempfile::tempdir().unwrap();
+    let link = link(work.path(), "forged").await;
+    let (a, b) = (
+        new_adapter_identity(&link.dir_a).await,
+        new_adapter_identity(&link.dir_b).await,
+    );
+    let station = start_adapter(&link.dir_a, adapter_script());
+
+    let shared_rnsd = &link.dir_b;
+    let mut forger = Command::new(python_bin())
+        .arg(helper_script())
+        .args(["forge", "--peer", &a.0, "--timeout", "150", "--config"])
+        .arg(shared_rnsd)
+        .arg("--storage")
+        .arg(shared_rnsd.join("forger"))
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn forger");
+    let mut lines = BufReader::new(forger.stdout.take().unwrap()).lines();
+    let more_than_the_path_requests_a_minute = 10;
+    let mut forged = 0;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while forged < more_than_the_path_requests_a_minute {
+            let line = lines.next_line().await.unwrap().expect("forger stopped");
+            forged += u32::from(line == "LXMF-FORGED-DELIVERED");
+        }
+    })
+    .await
+    .expect("the forged messages never reached the station");
+    let flood = tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+
+    let sender = start_adapter(shared_rnsd, adapter_script());
+    let after = send_until_heard(&sender, &b, &station, &a, Duration::from_secs(75)).await;
+    let _ = forger.kill().await;
+    flood.abort();
+    station.shutdown();
+    sender.shutdown();
+    stop_rnsd(link.rnsd_a).await;
+    stop_rnsd(link.rnsd_b).await;
+    let after = after.expect("the new sender was not heard during the flood");
+    println!("heard {after:?} after it started, during the flood");
+}
+
+/// What a power cut loses when it comes before Reticulum has saved.
+fn lose_unsaved_state(config_dir: &Path) {
+    std::fs::remove_dir_all(config_dir.join("storage")).unwrap();
 }
 
 /// Lowercase hex of a byte slice.

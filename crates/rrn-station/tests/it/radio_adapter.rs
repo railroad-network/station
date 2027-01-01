@@ -127,6 +127,91 @@ async fn an_adapter_that_keeps_failing_is_restarted_more_slowly() {
     station.shutdown().await;
 }
 
+async fn open_radio_station(dir: &Path, lora: &str) -> anyhow::Result<Station> {
+    const PASSPHRASE: &str = "radio-passphrase";
+    let rnsd = dir.join("rnsd");
+    std::fs::write(&rnsd, RNSD).unwrap();
+    std::fs::set_permissions(&rnsd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let data = dir.join("data");
+    Station::init(&data, PASSPHRASE).unwrap();
+    std::fs::write(
+        data.join("config.toml"),
+        format!(
+            "[network]\nlisten = \"127.0.0.1:0\"\n\n\
+             [mobile]\nlisten = \"127.0.0.1:0\"\nadvertise = false\n\n\
+             [sidecar]\nenabled = true\nrnsd_path = \"{rnsd}\"\n\n\
+             [lora]\n{lora}\n\n\
+             [lora.rnode]\nport = \"/dev/null\"\nfrequency_hz = 867200000\ntx_power_dbm = 7\n",
+            rnsd = rnsd.display(),
+        ),
+    )
+    .unwrap();
+    Station::open(StationParams {
+        data_dir: data,
+        passphrase: PASSPHRASE.into(),
+        clock: Clock::system(),
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_generated_radio_carries_the_airtime_limit_of_the_configured_region() {
+    for (lora, long, announce_cap) in [
+        ("", "1", "0.5"),
+        ("duty_cycle_percent = 10.0", "10", "2"),
+        ("duty_cycle_percent = 0.1", "0.1", "0.05"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let station = open_radio_station(dir.path(), lora).await.unwrap();
+        let path = dir.path().join("data/reticulum/config");
+        let start = std::time::Instant::now();
+        let config = loop {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            if text.contains("codingrate = 5\n") && text.ends_with("\n\n") {
+                break text;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "no radio config was written: {text}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        station.shutdown().await;
+        let line = |key: &str| {
+            config
+                .lines()
+                .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix(" = "))
+        };
+        assert_eq!(line("airtime_limit_long"), Some(long), "{lora:?}: {config}");
+        assert_eq!(
+            line("airtime_limit_short"),
+            Some("33"),
+            "{lora:?}: {config}"
+        );
+        assert_eq!(
+            line("announce_cap"),
+            Some(announce_cap),
+            "{lora:?}: {config}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_radio_is_refused_a_duty_cycle_it_would_not_enforce() {
+    for duty in ["0.005", "101.0", "nan"] {
+        let dir = tempfile::tempdir().unwrap();
+        let opened = open_radio_station(dir.path(), &format!("duty_cycle_percent = {duty}")).await;
+        let error = match opened {
+            Ok(station) => {
+                station.shutdown().await;
+                panic!("a radio station opened with duty_cycle_percent = {duty}");
+            }
+            Err(e) => e.to_string(),
+        };
+        assert!(error.contains("duty_cycle_percent"), "{error}");
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

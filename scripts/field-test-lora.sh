@@ -163,6 +163,16 @@ require_radio_up() {
   rnstatus "${RNSTATUS_ARGS[@]}" 2>/dev/null | grep -qi "rnode"
 }
 
+show_airtime() {
+  if [ "$DRY_RUN" = 1 ]; then
+    progress "[dry-run] would print the radio airtime $1 the run"
+    return 0
+  fi
+  progress "radio airtime $1 the run:"
+  rnstatus "${RNSTATUS_ARGS[@]}" 2>/dev/null | grep -E "Airtime|Ch\. Load" \
+    || progress "rnstatus reported no airtime"
+}
+
 # Push a bundle to the peer over the DTN transport; echo the push id (or empty).
 push_bundle() {
   if [ "$DRY_RUN" = 1 ]; then
@@ -258,6 +268,7 @@ EOF
 banner "Stage 1 — health checks"
 if require_station_up; then pass "the station daemon is up"; else fail "the station daemon is not answering"; fi
 if require_radio_up; then pass "the radio interface is up"; else fail "the radio interface is not up"; fi
+show_airtime before
 
 if [ "$ROLE" = "receiver" ]; then
   # --- Receiver: announce, then wait for the inbound bundle + auto-receipt. ---
@@ -296,6 +307,16 @@ else
 fi
 
 # --- summary ----------------------------------------------------------------
+
+show_airtime after
+cat <<'EOF'
+
+  The run does not judge these. Measure and record both, per
+  docs/lora-radio-bringup.md §5:
+    - airtime per frame (1-hour reading after minus before, 1 % is 36 s, less
+      the idle change, divided by the frames the bundle took);
+    - what the radio does at its airtime limit.
+EOF
 
 banner "Result"
 if [ "$STAGES_FAILED" -eq 0 ]; then

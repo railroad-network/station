@@ -113,18 +113,53 @@ def role_send(args):
     sys.exit(0 if DELIVERED else 4)
 
 
+def unannounced_source():
+    return RNS.Destination(
+        RNS.Identity(), RNS.Destination.IN, RNS.Destination.SINGLE, "lxmf", "delivery"
+    )
+
+
+def role_forge(args):
+    RNS.Reticulum(args.config, require_shared_instance=True)
+    router = LXMF.LXMRouter(storagepath=args.storage, enforce_stamps=False)
+    peer = bytes.fromhex(args.peer)
+    deadline = time.time() + args.timeout
+    while RNS.Identity.recall(peer) is None:
+        if time.time() > deadline:
+            sys.exit(3)
+        RNS.Transport.request_path(peer)
+        time.sleep(1)
+    dest = RNS.Destination(
+        RNS.Identity.recall(peer), RNS.Destination.OUT, RNS.Destination.SINGLE, "lxmf", "delivery"
+    )
+
+    def on_delivered(message):
+        sys.stdout.write("LXMF-FORGED-DELIVERED\n")
+        sys.stdout.flush()
+
+    while time.time() < deadline:
+        source = unannounced_source()
+        lxm = LXMF.LXMessage(dest, source, os.urandom(64), desired_method=LXMF.LXMessage.DIRECT)
+        lxm.register_delivery_callback(on_delivered)
+        router.handle_outbound(lxm)
+        RNS.Transport.deregister_destination(source)
+        time.sleep(1)
+
+
 def main():
     p = argparse.ArgumentParser(description="LXMF spike helper")
-    p.add_argument("role", choices=["hash", "recv", "send"])
+    p.add_argument("role", choices=["hash", "recv", "send", "forge"])
     p.add_argument("--config")
     p.add_argument("--storage")
-    p.add_argument("--identity", required=True)
+    p.add_argument("--identity")
     p.add_argument("--out")
     p.add_argument("--payload")
     p.add_argument("--peer")
     p.add_argument("--timeout", type=float, default=60.0)
     args = p.parse_args()
-    {"hash": role_hash, "recv": role_recv, "send": role_send}[args.role](args)
+    {"hash": role_hash, "recv": role_recv, "send": role_send, "forge": role_forge}[
+        args.role
+    ](args)
 
 
 if __name__ == "__main__":

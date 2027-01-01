@@ -49,6 +49,7 @@ pub mod history;
 pub mod inquiry_view;
 pub mod ledger_view;
 pub mod limits;
+mod log_drain;
 pub mod marketplace_view;
 pub mod mdns;
 pub mod mobile_server;
