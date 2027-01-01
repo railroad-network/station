@@ -498,7 +498,7 @@ pub type SignedContractTermination = SignedPayload<ContractTermination>;
 pub struct ContractRecords {
     /// The signing record.
     pub contract: ServiceContract,
-    /// The listing as it read when the contract was validated — carried so the
+    /// The listing as it read when the cited inquiry was opened — carried so the
     /// provider and price are on hand without a second scan.
     pub listing: Listing,
     /// The termination, if one has landed.
