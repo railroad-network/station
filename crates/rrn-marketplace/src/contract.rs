@@ -1534,6 +1534,76 @@ mod tests {
         }
     }
 
+    fn taken_back(provider: &Keypair, inquiry_id: InquiryId) -> SignedInquiryClosed {
+        SignedPayload::sign(
+            InquiryClosed {
+                inquiry_id,
+                outcome: InquiryOutcome::DeclinedBySeller,
+                closed_at: OPENED_AT + 20,
+            },
+            provider,
+        )
+    }
+
+    #[test]
+    fn a_contract_and_a_take_back_replay_by_which_came_first() {
+        let db = open_log_db();
+        let mut log = AppendLog::new(&db);
+        let provider = Keypair::generate();
+        let (late, early) = (Keypair::generate(), Keypair::generate());
+        let station = Keypair::generate();
+        let station_pk = station.public_key();
+        let listing = publish(&mut log, &provider);
+        let withdrawn = agree_inquiry(&mut log, &late, &provider, &station, &listing);
+        let committed = agree_inquiry(&mut log, &early, &provider, &station, &listing);
+
+        // Neither record comes through a door.
+        log.append(taken_back(&provider, withdrawn), NOW).unwrap();
+        let signed = contract_of(&late, &provider, withdrawn, &listing, terms(PRICE));
+        log.append(signed, NOW).unwrap();
+        let signed = contract_of(&early, &provider, committed, &listing, terms(PRICE));
+        let kept = signed.payload.contract_id;
+        log.append(signed, NOW).unwrap();
+        log.append(taken_back(&provider, committed), NOW).unwrap();
+
+        let contracts = all_contract_records(&log, &station_pk).unwrap();
+        assert_eq!(contracts.keys().collect::<Vec<_>>(), [&kept]);
+        let inquiries = all_inquiry_records(&log, &station_pk).unwrap();
+        let outcome = |id| inquiries[&id].closed.unwrap().outcome;
+        assert_eq!(outcome(withdrawn), InquiryOutcome::DeclinedBySeller);
+        assert_eq!(
+            outcome(committed),
+            InquiryOutcome::Agreed {
+                final_price_centi: PRICE
+            }
+        );
+        let one = inquiry_records(&log, &committed, &station_pk).unwrap();
+        assert_eq!(
+            format!("{:?}", one),
+            format!("{:?}", inquiries.get(&committed))
+        );
+    }
+
+    #[test]
+    fn replay_keeps_a_contract_however_long_after_the_yes_it_was_admitted() {
+        let db = open_log_db();
+        let mut log = AppendLog::new(&db);
+        let provider = Keypair::generate();
+        let buyer = Keypair::generate();
+        let station = Keypair::generate();
+        let listing = publish(&mut log, &provider);
+        let inquiry_id = agree_inquiry(&mut log, &buyer, &provider, &station, &listing);
+
+        // A replica stamps its own admission times (ADR-0022), so the two can
+        // read any distance apart there.
+        let signed = contract_of(&buyer, &provider, inquiry_id, &listing, terms(PRICE));
+        let contract_id = signed.payload.contract_id;
+        log.append(signed, NOW + 52 * WEEK).unwrap();
+
+        let records = contract_records(&log, &contract_id, &station.public_key()).unwrap();
+        assert!(records.is_some());
+    }
+
     #[test]
     fn only_the_buyer_signs_the_contract() {
         let db = open_log_db();
