@@ -2412,7 +2412,6 @@ mod tests {
             &Address::from_public_key(subject.public_key()),
             "blue_ridge_collective",
             "Known them for years.",
-            100,
         );
 
         assert_eq!(touched_listing(&to_canonical_bytes(vouch.payload)), None);

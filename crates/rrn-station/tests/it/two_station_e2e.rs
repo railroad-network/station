@@ -219,7 +219,7 @@ async fn writer_admits_and_settles_while_a_replica_copies_the_chain() {
         client_w
             .call(
                 "vouch",
-                serde_json::json!({ "subject": bob, "statement": "known good", "stake_centi": 0 }),
+                serde_json::json!({ "subject": bob, "statement": "known good" }),
             )
             .await
             .unwrap(),

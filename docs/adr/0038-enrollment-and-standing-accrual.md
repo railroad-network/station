@@ -877,3 +877,8 @@ now waits, and forms its edge at the first later entry at which its voucher is
 anchored and at the bar. A formed edge is still never judged again, which is
 what keeps the decay that the rejected alternative "Judge each voucher at the
 scoring instant" would have brought.
+
+## Amended by ADR-0051 (Accepted, 2027-01-01)
+
+[ADR-0051](0051-vouching-for-a-fake-costs-standing.md) adds one condition to §8: while a key is ended as a fake, a
+vouch for it earns its giver nothing and costs them standing.

@@ -66,7 +66,7 @@ pub fn member_vouch_counts(db: &Database, member: &Address) -> rrn_storage::Resu
 }
 
 /// One vouch as the browser lists it: both parties' addresses plus the
-/// attestation's community, statement, stake, and issue time. Unlike the
+/// attestation's community, statement, and issue time. Unlike the
 /// push-only [`crate::events::VouchRow`] — which carries only the voucher, since
 /// the subject is the notification's recipient — a list row names *both* sides,
 /// so the mobile renders the "made" and "received" lists from one shape.
@@ -82,8 +82,6 @@ pub struct VouchListRow {
     pub community: String,
     /// The voucher's free-text statement about the subject.
     pub statement: String,
-    /// Reputation staked, in centipoints.
-    pub stake_centi: u64,
     /// Unix seconds when the vouch was issued.
     pub issued_at: i64,
     /// What the vouch does for its subject (ADR-0050). Said to its giver only,
@@ -110,7 +108,7 @@ pub struct VouchLists {
 /// `given` = the member is the entry's signer (the voucher); `received` = the
 /// member is the attestation's subject. Unlike [`member_vouch_counts`], which
 /// dedups to distinct people, this keeps **one row per log entry** — each vouch
-/// is a distinct attestation with its own statement, stake, and date, so a
+/// is a distinct attestation with its own statement and date, so a
 /// re-vouch for the same person appears as a separate row.
 ///
 /// `offset` then `limit` window each list independently after ordering.
@@ -143,7 +141,6 @@ pub fn member_vouches(
             subject_address: vouch.subject.to_string(),
             community: vouch.body.community,
             statement: vouch.body.statement,
-            stake_centi: vouch.body.reputation_stake_centi,
             issued_at: vouch.issued_at,
             effect: None,
             seq: entry.seq,
@@ -190,7 +187,7 @@ mod tests {
     }
 
     fn vouch(db: &Database, voucher: &Keypair, subject: &Address) {
-        let signed = create_vouch(voucher, subject, "demo", "I know them", 0);
+        let signed = create_vouch(voucher, subject, "demo", "I know them");
         let mut log = AppendLog::new(db);
         append_vouch(&mut log, signed, 0).unwrap();
     }
@@ -325,7 +322,7 @@ mod tests {
     /// Like [`vouch`] but returns the content-address the browser will show,
     /// computed the same way `submit_vouch` does (`payload_hash`).
     fn vouch_returning_id(db: &Database, voucher: &Keypair, subject: &Address) -> String {
-        let signed = create_vouch(voucher, subject, "demo", "I know them", 0);
+        let signed = create_vouch(voucher, subject, "demo", "I know them");
         let id = hex(&signed.payload_hash().to_bytes());
         let mut log = AppendLog::new(db);
         append_vouch(&mut log, signed, 0).unwrap();

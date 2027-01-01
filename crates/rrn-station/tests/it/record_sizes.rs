@@ -60,7 +60,6 @@ fn every_record_a_phone_or_wallet_signs_fits() {
         &me,
         &text(MAX_VOUCH_COMMUNITY_BYTES),
         &text(MAX_VOUCH_STATEMENT_BYTES),
-        u64::MAX,
         now,
     );
 

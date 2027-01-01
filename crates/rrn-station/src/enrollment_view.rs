@@ -16,8 +16,8 @@ use rrn_ledger::enrollment::{
     sign_enrollment, sign_fake_revocation, EnrollmentAction, EnrollmentBasis, SignedEnrollment,
 };
 use rrn_ledger::state::Enrollments;
-use rrn_reputation::context::{ScoringContext, VouchEffect};
-use rrn_reputation::staking::BOOTSTRAP_GRACE_THRESHOLD;
+use rrn_reputation::context::{ScoringContext, VouchEffect, FAKE_VOUCH_PENALTY};
+use rrn_reputation::staking::{composite_to_centi, BOOTSTRAP_GRACE_THRESHOLD};
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
@@ -117,6 +117,13 @@ pub struct EndingPreview {
     pub established_after: usize,
     /// Whether the founders would hold the electorate afterwards (ADR-0015).
     pub founders_govern_after: bool,
+    /// Enrolled members who would lose standing for having vouched for the
+    /// member, if it is ended as a fake: those with a vouch for it that earned
+    /// credit (ADR-0051). Empty for a retirement. Those who would stop being
+    /// established are in [`unseated`](Self::unseated) too.
+    pub charged: Vec<String>,
+    /// What each of them loses, in centipoints of attestation accuracy.
+    pub fake_cost_centi: u64,
     /// Whether the root founder charter names the member, whose seat while the
     /// founders govern no ending removes.
     pub charter_founder: bool,
@@ -191,6 +198,15 @@ pub fn ending_preview(
     });
 
     let governance = GovernanceState::derive(db, &station_key)?;
+    let charged = match ending {
+        Ending::RevokeFake => before
+            .vouchers_of(&member)
+            .into_iter()
+            .filter(|v| before.is_enrolled(v))
+            .collect(),
+        Ending::Retire => Vec::new(),
+    };
+
     let mut open_proposals = Vec::new();
     for (proposal, voted) in governance.open_to(&member, now)? {
         open_proposals.push(OpenProposal {
@@ -238,6 +254,8 @@ pub fn ending_preview(
         established_now: established_before.len(),
         established_after: established_after.len(),
         founders_govern_after: established_after.len() < BOOTSTRAP_GRACE_THRESHOLD,
+        charged: sorted(charged.iter()),
+        fake_cost_centi: composite_to_centi(FAKE_VOUCH_PENALTY),
         charter_founder,
         open_proposals,
         emergency_vote: governance.holds_emergency_vote(&member, now)?,

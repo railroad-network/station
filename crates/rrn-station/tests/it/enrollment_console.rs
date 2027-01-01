@@ -101,6 +101,10 @@ fn an_ended_key_is_enrolled_again_only_once_agreed() {
             said.contains("was revoked as not a real, separate person less than a day ago"),
             "{said}"
         );
+        assert!(
+            said.contains("Whoever vouched for it stops losing standing for it."),
+            "{said}"
+        );
         assert!(said.contains("nothing was changed"), "{said}");
         let (ok, said) = pair(&[], answer);
         assert!(!ok && said.contains("nothing was changed"), "{said}");

@@ -343,7 +343,8 @@ is dated in `fuzz/rust-toolchain.toml`.
 - **Common / centicommons** — the universal mutual-credit unit; ledger amounts are signed
   integer centicommons.
 - **Vouch** — a signed attestation that a pubkey belongs to a real, known individual
-  (`rrn-identity::vouch`); carries a reputation stake and feeds identity anchoring.
+  (`rrn-identity::vouch`); feeds identity anchoring, and costs its
+  giver standing if the key is later ended as a fake (ADR-0051).
 - **Settlement window** — delay between confirmation and balance movement (Tier 1: 24h,
   Tier 2: 48h; uniform override for demos/tests); doubles as the dispute window. Runs from
   the confirmation's *admission* (ADR-0022).

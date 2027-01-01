@@ -10,7 +10,9 @@ use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_identity::attestation::Attestation;
 use rrn_identity::vouch::{VouchBody, VouchKind};
-use rrn_ledger::enrollment::{append_enrollment, EnrollmentAction, EnrollmentBasis};
+use rrn_ledger::enrollment::{
+    append_enrollment, sign_fake_revocation, EnrollmentAction, EnrollmentBasis,
+};
 use rrn_ledger::settlement::SettlementRecord;
 use rrn_ledger::transaction::{TransactionConfirmation, TransactionProposal};
 use rrn_storage::db::Database;
@@ -42,6 +44,15 @@ pub fn enroll(db: &Database, station: &Keypair, member: &Address, basis: Enrollm
 /// Appends the operator's revocation of `member` (ADR-0038 §5).
 pub fn revoke(db: &Database, station: &Keypair, member: &Address, at: i64) {
     end(db, station, member, EnrollmentAction::Revoke, at);
+}
+
+/// Appends the operator's revocation of `member` as not a real, separate person
+/// (ADR-0049), which charges whoever vouched for them (ADR-0051).
+pub fn revoke_fake(db: &Database, station: &Keypair, member: &Address, at: i64) {
+    let record = sign_fake_revocation(station, *member, at).expect("sign revocation");
+    AppendLog::new(db)
+        .append(record, at)
+        .expect("append the revocation");
 }
 
 /// Appends the operator's retirement of `member`'s key (ADR-0049).

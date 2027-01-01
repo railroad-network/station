@@ -87,6 +87,7 @@ use rrn_marketplace::search::{SearchIndex, SearchQuery};
 use rrn_reason::HasReason;
 use rrn_reputation::context::ScoringContext;
 use rrn_reputation::model::public_composite;
+use rrn_reputation::staking::composite_to_centi;
 use rrn_storage::db::Database;
 use rrn_storage::dtn::{DtnStore, NoteOutcome, PushStore, StoredReceipt};
 use rrn_storage::log::{AppendLog, StoredPayload};
@@ -1829,14 +1830,7 @@ impl Core {
         // Stamped with the station's injected clock, so the instant it stamps is
         // the instant the bound below checks (ADR-0038 §9).
         let now = self.clock.now();
-        let vouch = create_vouch_at(
-            &station,
-            &subject,
-            VOUCH_COMMUNITY,
-            &params.statement,
-            params.stake_centi,
-            now,
-        );
+        let vouch = create_vouch_at(&station, &subject, VOUCH_COMMUNITY, &params.statement, now);
         check_issued_at(vouch.payload.issued_at, now, CLOCK_SKEW_TOLERANCE_SECS)
             .map_err(|_| invalid_params(VOUCH_ISSUED_AT_REFUSAL))?;
         let vouch_id = hex(&vouch.payload_hash().to_bytes());
@@ -1849,6 +1843,7 @@ impl Core {
         ok(&rpc::VouchResult {
             vouch_id,
             effect: effect.as_str().to_string(),
+            fake_cost_centi: composite_to_centi(standing.fake_cost(entry.seq)),
         })
     }
 
@@ -7072,7 +7067,11 @@ impl Core {
         let standing =
             ScoringContext::unbounded(&self.db, &self.station_pubkey()).map_err(internal)?;
         let effect = standing.vouch_effect(&voucher, &subject, entry.seq, now);
-        Ok(serde_json::json!({ "vouch_id": vouch_id, "effect": effect.as_str() }))
+        Ok(serde_json::json!({
+            "vouch_id": vouch_id,
+            "effect": effect.as_str(),
+            "fake_cost_centi": composite_to_centi(standing.fake_cost(entry.seq)),
+        }))
     }
 
     /// `submit_listing` — accept a mobile-signed [`SignedListing`] and publish it.
@@ -9414,7 +9413,7 @@ mod tests {
     fn wire_vouch(corrupt: bool) -> WireEntry {
         let kp = Keypair::generate();
         let subject = Address::from_public_key(Keypair::generate().public_key());
-        let vouch = create_vouch(&kp, &subject, "c", "hi", 0);
+        let vouch = create_vouch(&kp, &subject, "c", "hi");
         let mut signature = vouch.signature.to_bytes().to_vec();
         if corrupt {
             signature[0] ^= 0xff; // break the signature
@@ -11763,7 +11762,7 @@ mod tests {
         // M vouches for the three keys (each an eligible attestation for M, and
         // nothing more: M is not anchored, so its vouches anchor no one).
         for s in &sybils {
-            let v = create_vouch_at(&m, &kaddr(s), VOUCH_COMMUNITY, "ok", 0, now);
+            let v = create_vouch_at(&m, &kaddr(s), VOUCH_COMMUNITY, "ok", now);
             append_vouch(&mut AppendLog::new(&core.db), v, now).unwrap();
         }
         assert!(
@@ -11780,7 +11779,7 @@ mod tests {
         let voucher = Keypair::generate();
         let subject = kaddr(&Keypair::generate());
         let issued_at = core.clock.now();
-        let v = create_vouch_at(&voucher, &subject, VOUCH_COMMUNITY, "known", 0, issued_at);
+        let v = create_vouch_at(&voucher, &subject, VOUCH_COMMUNITY, "known", issued_at);
         let frame = rpc_envelope::frame_signed_record(
             &to_canonical_bytes(v.payload.clone()),
             &v.signer,
@@ -11808,7 +11807,7 @@ mod tests {
         let voucher = Keypair::generate();
         let subject = kaddr(&Keypair::generate());
         let submit = |core: &mut Core, issued_at: i64| {
-            let v = create_vouch_at(&voucher, &subject, VOUCH_COMMUNITY, "known", 0, issued_at);
+            let v = create_vouch_at(&voucher, &subject, VOUCH_COMMUNITY, "known", issued_at);
             let frame = rpc_envelope::frame_signed_record(
                 &to_canonical_bytes(v.payload.clone()),
                 &v.signer,
@@ -11851,7 +11850,7 @@ mod tests {
         call(
             &mut core,
             "vouch",
-            serde_json::json!({ "subject": subject.to_string(), "statement": "known", "stake_centi": 0 }),
+            serde_json::json!({ "subject": subject.to_string(), "statement": "known" }),
         );
         let entry = AppendLog::new(&core.db).tail().unwrap().unwrap();
         let vouch: SignedVouch = SignedPayload {
@@ -12839,7 +12838,6 @@ mod tests {
                 &Address::from_public_key(subject.public_key()),
                 "c",
                 "known in person",
-                0,
                 at,
             );
             AppendLog::new(&core.db).append(vouch, at).unwrap();
@@ -13590,7 +13588,6 @@ mod tests {
             &Address::from_public_key(bob.public_key()),
             "c",
             "hi",
-            0,
         );
         let unroutable_entry = outbox_entry(&dave, 0, zero(), &vouch, 900);
 
@@ -14270,11 +14267,11 @@ mod tests {
         // about outbox positions, not admission. Correctly linked so each entry
         // validates.
         let subj = Address::from_public_key(Keypair::generate().public_key());
-        let v0 = create_vouch(&alice, &subj, "c", "a", 0);
+        let v0 = create_vouch(&alice, &subj, "c", "a");
         let e0 = outbox_entry(&alice, 0, zero(), &v0, 900);
-        let v1 = create_vouch(&alice, &subj, "c", "b", 1);
+        let v1 = create_vouch(&alice, &subj, "c", "b");
         let e1 = outbox_entry(&alice, 1, e0.payload.entry_hash(), &v1, 901);
-        let v2 = create_vouch(&alice, &subj, "c", "d", 2);
+        let v2 = create_vouch(&alice, &subj, "c", "d");
         let e2 = outbox_entry(&alice, 2, e1.payload.entry_hash(), &v2, 902);
 
         let author = alice.public_key().to_bytes();
@@ -20635,7 +20632,7 @@ mod tests {
 
         #[test]
         fn the_preview_of_an_ending_is_what_the_ending_does(
-            vouches in proptest::collection::vec((0usize..8, 0usize..8), 2..16),
+            given in proptest::collection::vec((0usize..8, 0usize..8), 2..16),
             endings in proptest::collection::vec((0usize..8, proptest::bool::ANY), 1..4),
         ) {
             use rrn_reputation::testutil::{earn_standing, enroll, vouch};
@@ -20653,7 +20650,7 @@ mod tests {
                 members.push(newcomer);
             }
             enroll(&core.db, &station, &addr_of(&partner), EnrollmentBasis::Pairing, now);
-            for (voucher, subject) in vouches {
+            for &(voucher, subject) in &given {
                 if voucher != subject {
                     vouch(&core.db, &members[voucher], &addr_of(&members[subject]), now);
                 }
@@ -20669,6 +20666,14 @@ mod tests {
                     continue;
                 }
                 let (established, anchored) = standing_of(&core, &members);
+                let enrolled = snapshot_of(&core);
+                let charged: BTreeSet<String> = given
+                    .iter()
+                    .filter(|&&(voucher, subject)| fake && subject == gone && voucher != subject)
+                    .map(|&(voucher, _)| addr_of(&members[voucher]))
+                    .filter(|voucher| enrolled.is_enrolled(voucher))
+                    .map(|voucher| voucher.to_string())
+                    .collect();
                 let recorded = log_len(&core);
                 let said = preview(&mut core, &members[gone], ending);
                 proptest::prop_assert_eq!(log_len(&core), recorded);
@@ -20686,6 +20691,7 @@ mod tests {
                     .difference(&established)
                     .cloned()
                     .collect();
+                proptest::prop_assert_eq!(strings(&said["charged"]), charged);
                 proptest::prop_assert_eq!(strings(&said["unseated"]), unseated);
                 proptest::prop_assert_eq!(strings(&said["unanchored"]), unanchored);
                 proptest::prop_assert_eq!(&said["established_now"], established.len());
@@ -20855,6 +20861,54 @@ mod tests {
         assert_eq!(said["address"], address);
     }
 
+    /// A phone resends a vouch whose reply it lost. An ending since then changes
+    /// the effect, not what the vouch can cost.
+    #[test]
+    fn a_resent_vouch_still_says_what_it_can_cost() {
+        use rrn_reputation::testutil::enroll;
+        let (mut core, founders, now) = founded_core();
+        let station = core.station_keypair();
+        let newcomer = Keypair::generate();
+        let subject = addr_of(&newcomer);
+        enroll(&core.db, &station, &subject, EnrollmentBasis::Pairing, now);
+        let signed = create_vouch_at(&founders[0], &subject, VOUCH_COMMUNITY, "", now);
+        let env = envelope(
+            &founders[0],
+            "submit_vouch",
+            serde_json::json!({ "signed_vouch": record_hex(signed.payload, &founders[0]) }),
+        );
+        core.route_channel_method(&env).unwrap();
+        call(&mut core, "enroll_retire", address_of(&newcomer));
+        let reply = core.route_channel_method(&env).unwrap();
+        assert_eq!(reply["effect"], "not_enrolled");
+        assert_eq!(reply["fake_cost_centi"], 50);
+    }
+
+    #[test]
+    fn a_vouch_with_the_station_on_either_side_costs_nothing() {
+        use rrn_reputation::testutil::enroll;
+        let (mut core, founders, now) = founded_core();
+        let station = core.station_keypair();
+        let newcomer = addr_of(&Keypair::generate());
+        enroll(&core.db, &station, &newcomer, EnrollmentBasis::Pairing, now);
+        let given = call(
+            &mut core,
+            "vouch",
+            serde_json::json!({ "subject": newcomer.to_string(), "statement": "" }),
+        );
+        let signed = create_vouch_at(&founders[0], &addr_of(&station), VOUCH_COMMUNITY, "", now);
+        let env = envelope(
+            &founders[0],
+            "submit_vouch",
+            serde_json::json!({ "signed_vouch": record_hex(signed.payload, &founders[0]) }),
+        );
+        let received = core.route_channel_method(&env).unwrap();
+        for reply in [given, received] {
+            assert_eq!(reply["effect"], "never");
+            assert_eq!(reply["fake_cost_centi"], 0, "{reply}");
+        }
+    }
+
     #[test]
     fn only_the_giver_of_a_vouch_is_told_what_it_does() {
         use rrn_reputation::testutil::{enroll, vouch};
@@ -20873,17 +20927,20 @@ mod tests {
         vouch(&core.db, &founders[0], &addr_of(&giver), now);
 
         let mut submit = |by: &Keypair, subject: &Keypair| {
-            let signed = create_vouch_at(by, &addr_of(subject), VOUCH_COMMUNITY, "", 0, now);
+            let signed = create_vouch_at(by, &addr_of(subject), VOUCH_COMMUNITY, "", now);
             let env = envelope(
                 by,
                 "submit_vouch",
                 serde_json::json!({ "signed_vouch": record_hex(signed.payload, by) }),
             );
-            core.route_channel_method(&env).unwrap()["effect"].clone()
+            let reply = core.route_channel_method(&env).unwrap();
+            let cost = reply["fake_cost_centi"].as_u64().unwrap();
+            (reply["effect"].as_str().unwrap().to_string(), cost)
         };
-        assert_eq!(submit(&giver, &newcomer), "waiting");
-        assert_eq!(submit(&founders[0], &newcomer), "counts");
-        assert_eq!(submit(&giver, &Keypair::generate()), "not_enrolled");
+        assert_eq!(submit(&giver, &newcomer), ("waiting".into(), 50));
+        assert_eq!(submit(&founders[0], &newcomer), ("counts".into(), 50));
+        let stranger = Keypair::generate();
+        assert_eq!(submit(&giver, &stranger), ("not_enrolled".into(), 0));
 
         let mut list = |who: &Keypair| {
             let env = envelope(who, "list_vouches", serde_json::json!({}));
@@ -21088,7 +21145,7 @@ mod tests {
 
     fn channel_vouch(voucher: &Keypair, community: &str, statement: &str) -> RequestEnvelope {
         let subject = kaddr(&Keypair::generate());
-        let vouch = create_vouch_at(voucher, &subject, community, statement, 0, NOW);
+        let vouch = create_vouch_at(voucher, &subject, community, statement, NOW);
         let frame = rpc_envelope::frame_signed_record(
             &to_canonical_bytes(vouch.payload.clone()),
             &vouch.signer,
@@ -21192,7 +21249,6 @@ mod tests {
             serde_json::json!({
                 "subject": kaddr(&Keypair::generate()).to_string(),
                 "statement": over,
-                "stake_centi": 0,
             }),
         );
         assert!(refused.message.contains("1024"), "{}", refused.message);
@@ -21374,7 +21430,7 @@ mod tests {
         let station = core.station_keypair();
         let subject = kaddr(&Keypair::generate());
         let statement = "a".repeat(200_000);
-        let vouch = create_vouch_at(&founder, &subject, VOUCH_COMMUNITY, &statement, 0, NOW);
+        let vouch = create_vouch_at(&founder, &subject, VOUCH_COMMUNITY, &statement, NOW);
         let binding = SignedPayload::sign(
             TransportBinding::new(kaddr(&founder), "z".repeat(200_000), NOW),
             &founder,

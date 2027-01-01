@@ -96,6 +96,7 @@ scheme (ADR-0017 renumbered: Phase 2 is now single-community resilience).
 | [0048](0048-a-member-can-ask-which-cases-need-them.md) | A member can ask which cases need them | Accepted |
 | [0049](0049-a-lost-key-is-retired-not-revoked.md) | A lost key is retired, not revoked | Accepted |
 | [0050](0050-a-vouch-given-early-counts-once-its-giver-is-established.md) | A vouch given early starts to count once its giver is established | Accepted |
+| [0051](0051-vouching-for-a-fake-costs-standing.md) | Vouching for a fake costs standing | Accepted |
 | [0053](0053-a-receipt-is-read-as-the-station-signed-it.md) | A receipt is read as the station signed it, and a refusal says why | Accepted |
 
 See also [`docs/threat-model.md`](../threat-model.md) for the project's living

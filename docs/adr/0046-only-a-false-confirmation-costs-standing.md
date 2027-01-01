@@ -102,3 +102,8 @@ data changes.
 - [ADR-0038](0038-enrollment-and-standing-accrual.md) — event times and the
   credit cap.
 - Threat model — "Oracle tiering and the reputation stake".
+
+## Amended by ADR-0051 (Accepted, 2027-01-01)
+
+[ADR-0051](0051-vouching-for-a-fake-costs-standing.md) adds a second thing that costs standing: having vouched for
+a key the operator ends as a fake. It costs what one upheld dispute does.

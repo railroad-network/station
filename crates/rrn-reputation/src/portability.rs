@@ -32,13 +32,13 @@
 //! It scores at the root's `computed_at`, not at the verifier's clock, so decay
 //! lands where the exporter left it and the comparison is exact.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dcbor::prelude::*;
 use rrn_crypto::hash::{Hash, Hasher};
 use rrn_crypto::keypair::{Keypair, PublicKey};
-use rrn_crypto::serialize::{decode_kinded, from_canonical_bytes_if_kind, KindedCbor};
+use rrn_crypto::serialize::{decode_kinded, KindedCbor};
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_identity::vouch::{Vouch, VOUCH_KIND_TAG};
@@ -265,6 +265,11 @@ fn replay_into_profile(
 /// - **Eligibility (ADR-0038 §8)** is judged from enrollment records, so the
 ///   records of every party, voucher and subject in the selection travel too.
 ///   Eligibility is judged by log order, which the bundle preserves.
+/// - **The cost of vouching for a fake (ADR-0051)** lowers a giver's standing,
+///   and with it what their vouches anchor. So the bundle also carries the
+///   vouches that anyone who vouched for one of `people` gave to a key which was
+///   ended as a fake afterwards. That ending voids them, so they anchor nothing.
+///   A later vouch for the same key was never paid for and stays out.
 /// - **Anchoring (ADR-0038 §11)** is a chain of edges from a founder root, each
 ///   formed over the shorter prefix at its vouch or at a later entry (ADR-0050).
 ///   So the bundle carries the evidence of each voucher on the chain, and — for
@@ -305,9 +310,9 @@ fn exportable_entries(
 
 /// Every log entry bearing on any of `people`: the transactions one of them is a
 /// party to — with the confirmation, settlement or cancellation that completed
-/// them — the vouches one of them wrote or received, and every station-signed
-/// enrollment record naming any party, voucher or subject of those entries. In
-/// log order.
+/// them — the vouches one of them wrote or received, what their vouchers paid
+/// for fakes, and every station-signed enrollment record naming any party,
+/// voucher or subject of those entries. In log order.
 ///
 /// Transaction records are pulled in by proposal id rather than by signer,
 /// because a settlement is signed by the station and a confirmation by the
@@ -321,18 +326,45 @@ fn entries_concerning(
     let log = AppendLog::new(db);
 
     let mut transactions: HashSet<TransactionId> = HashSet::new();
+    let mut givers: HashSet<Address> = HashSet::new();
+    // Where each key ever ended as a fake was last ended as one.
+    let mut fakes: HashMap<Address, u64> = HashMap::new();
     for entry in log.iter_from(1) {
         let entry = entry?;
-        // Only proposals name the parties; dispatch on kind so a non-proposal
-        // entry is skipped without trial-decoding it as a proposal first.
-        if let Ok(Some(proposal)) =
-            from_canonical_bytes_if_kind::<TransactionProposal>(&entry.payload.bytes, PROPOSAL_KIND)
-        {
-            if people.contains(&proposal.sender) || people.contains(&proposal.receiver) {
-                transactions.insert(proposal.id);
+        let Ok(KindedCbor {
+            kind: Some(kind),
+            cbor,
+        }) = decode_kinded(&entry.payload.bytes)
+        else {
+            continue;
+        };
+        match kind.as_str() {
+            // Only proposals name the parties of a transaction.
+            PROPOSAL_KIND => {
+                if let Ok(proposal) = TransactionProposal::try_from(cbor) {
+                    if people.contains(&proposal.sender) || people.contains(&proposal.receiver) {
+                        transactions.insert(proposal.id);
+                    }
+                }
             }
+            VOUCH_KIND_TAG => {
+                if Vouch::try_from(cbor).is_ok_and(|v| people.contains(&v.subject)) {
+                    givers.insert(Address::from_public_key(entry.payload.signer));
+                }
+            }
+            ENROLLMENT_KIND if entry.payload.signer == *station => {
+                if let Ok(record) = EnrollmentRecord::try_from(cbor) {
+                    if record.fake {
+                        fakes.insert(record.member, entry.seq);
+                    }
+                }
+            }
+            _ => {}
         }
     }
+    let paid_for = |voucher: &Address, subject: &Address, seq: u64| {
+        givers.contains(voucher) && fakes.get(subject).is_some_and(|&ended| seq < ended)
+    };
 
     // Everyone the selection names: an event's eligibility turns on each of
     // their enrollments.
@@ -341,7 +373,7 @@ fn entries_concerning(
     let mut enrollments = Vec::new();
     for entry in log.iter_from(1) {
         let entry = entry?;
-        match concerns(&entry, people, &transactions, station) {
+        match concerns(&entry, people, &transactions, paid_for, station) {
             Some(Concern::Names(addresses)) => {
                 named.extend(addresses);
                 selected.push(entry);
@@ -378,6 +410,7 @@ fn concerns(
     entry: &LogEntry,
     people: &HashSet<Address>,
     transactions: &HashSet<TransactionId>,
+    paid_for: impl Fn(&Address, &Address, u64) -> bool,
     station: &PublicKey,
 ) -> Option<Concern> {
     // Parse once and dispatch on the `kind` discriminator. A malformed or
@@ -413,8 +446,10 @@ fn concerns(
         // station needs in order to judge how it was anchored.
         VOUCH_KIND_TAG => Vouch::try_from(cbor).ok().and_then(|v| {
             let voucher = Address::from_public_key(entry.payload.signer);
-            (people.contains(&v.subject) || people.contains(&voucher))
-                .then(|| vec![voucher, v.subject])
+            (people.contains(&v.subject)
+                || people.contains(&voucher)
+                || paid_for(&voucher, &v.subject, entry.seq))
+            .then(|| vec![voucher, v.subject])
         }),
         ENROLLMENT_KIND => {
             return EnrollmentRecord::try_from(cbor)
@@ -523,6 +558,7 @@ fn now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rrn_crypto::serialize::from_canonical_bytes_if_kind;
     use rrn_crypto::serialize::to_canonical_bytes;
     use rrn_ledger::enrollment::EnrollmentBasis;
     use rrn_storage::log::StoredPayload;

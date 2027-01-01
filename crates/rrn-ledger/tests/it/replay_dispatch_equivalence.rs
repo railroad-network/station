@@ -504,7 +504,6 @@ pub(crate) fn build_log(
                     &addr(&members[*subject]),
                     "commons",
                     "trustworthy",
-                    0,
                 );
                 AppendLog::new(db).append(vouch, 0).unwrap();
             }

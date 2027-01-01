@@ -310,9 +310,6 @@ pub struct VouchParams {
     /// The voucher's free-text statement.
     #[serde(default)]
     pub statement: String,
-    /// Reputation staked, in centipoints.
-    #[serde(default)]
-    pub stake_centi: u64,
 }
 
 /// `vouch` result.
@@ -323,6 +320,9 @@ pub struct VouchResult {
     /// What the vouch does for its subject: `counts`, `waiting`,
     /// `not_enrolled` or `never` (ADR-0050).
     pub effect: String,
+    /// What the voucher loses, in centipoints of attestation accuracy, if the
+    /// operator ends the subject's key as a fake (ADR-0051).
+    pub fake_cost_centi: u64,
 }
 
 /// `backup_export` params.

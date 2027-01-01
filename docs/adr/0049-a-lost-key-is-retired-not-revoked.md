@@ -192,3 +192,8 @@ is empty either way (§2), so it shows nobody enrolled, anchored or established.
    second, from the admission clock ADR-0038 §1 names, that no record of that
    key already carries. A log that replays entries, on a replica or in a history
    verifier, holds two alike as one.
+
+## Amended by ADR-0051 (Accepted, 2027-01-01)
+
+[ADR-0051](0051-vouching-for-a-fake-costs-standing.md) charges whoever vouched for a key revoked as a fake, until
+the key is enrolled again. The preview of §7 lists them.

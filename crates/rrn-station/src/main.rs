@@ -108,7 +108,8 @@ enum Command {
         #[arg(long)]
         retire_key: bool,
         /// Revoke a key that is not a real, separate person. Its vouches are
-        /// void, so the people it brought in lose their place too.
+        /// void, so the people it brought in lose their place too, and whoever
+        /// vouched for it loses standing.
         #[arg(long)]
         revoke_fake: bool,
         #[arg(long, hide = true)]
@@ -891,6 +892,9 @@ fn agreed_to_enroll_again(data_dir: &std::path::Path, address: &str, yes: bool) 
         reply["address"].as_str().unwrap_or(address),
         was_ended(how, since)
     );
+    if how == "revoked_fake" {
+        eprintln!("Whoever vouched for it stops losing standing for it.");
+    }
     if !yes {
         ask("Enroll it again?")?;
     }
@@ -1023,6 +1027,27 @@ fn print_ending_preview(address: &str, ending: Ending, preview: &serde_json::Val
             "  {}   will be held to the newcomer limit again",
             member.as_str().unwrap_or("?")
         );
+    }
+    let charged = list("charged");
+    if !charged.is_empty() {
+        eprintln!(
+            "\nThese vouched for it. Until the key is enrolled again, each loses what that earned\n\
+             them and {:.2} of attestation accuracy besides:",
+            number("fake_cost_centi") as f64 / 100.0
+        );
+        let unseated = list("unseated");
+        for member in &charged {
+            eprintln!(
+                "  {}{}",
+                member.as_str().unwrap_or("?"),
+                if unseated.contains(member) {
+                    "   (and stops being established)"
+                } else {
+                    ""
+                }
+            );
+        }
+        eprintln!();
     }
     eprintln!(
         "Established members: {} now, {} after.",

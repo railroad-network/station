@@ -654,9 +654,9 @@ authenticity of vouches (a forged vouch is a fake social relationship).
 - *Mitigation:* this crate grants no authority on its own — it produces and
   verifies signatures and stores attestations. Authority derived from vouches
   (reputation, membership) lives in `rrn-ledger` and later governance layers;
-  `reputation_stake_centi` is recorded but deliberately *not* enforced in Phase 0
-  (no reputation system yet). Privilege therefore follows verified signatures,
-  not anything mintable here.
+  `reputation_stake_centi` is read by nothing and signed as 0: what a vouch costs
+  its giver is fixed (ADR-0051). Privilege therefore follows verified
+  signatures, not anything mintable here.
 
 ### `rrn-identity::recovery` (Shamir social recovery)
 
@@ -1274,9 +1274,11 @@ could mint credit by generating throwaway keys, each taken to the floor
   among the fakes, turn a nine-member electorate into nineteen with ten fakes.
   Members get no notice. *Mitigation:* `station enroll --list` shows who is
   established and whose vouch anchors them; `--revoke-fake` on each fake ends
-  them, and on the voucher it takes everyone they brought in. *Residual:* the operator is the only one who can see this
-  list or remove a fake, nothing raises it unasked, and an operator who takes
-  part in it is not stopped.
+  them, and on the voucher it takes everyone they brought in. Each fake costs
+  its voucher (ADR-0051), so ten of them leave the voucher no attestation
+  accuracy. *Residual:* the operator is the only one who can see this list or
+  remove a fake, nothing raises it unasked, and an operator who takes part in it
+  is not stopped.
 - *Elevation of privilege — removed people still vote.* Electorates are fixed
   when a proposal opens (ADR-0022), so a fake revoked while a vote runs keeps
   its ballot, and one not yet cast can still be carried in. The same holds for
@@ -1308,6 +1310,44 @@ could mint credit by generating throwaway keys, each taken to the floor
   the record and treats the key as enrolled, with credit and a vote. It never
   reads it as another ending. *Residual:* nothing stops an older build from
   running on a newer log.
+
+#### Vouching for a fake (ADR-0051)
+
+When the operator ends an enrollment as a fake, every member who vouched for the
+key loses what one upheld dispute costs, and what the vouches earned. It is
+lifted if the same key is enrolled again.
+
+- *Assets:* the standing of members who vouched, and with it their vote, their
+  jury seat, their Tier-2 confirmations and the vouches they have waiting.
+- *Denial of service — the operator takes standing from members.* One person,
+  alone, can declare any enrolled key a fake and so cost everyone who vouched for
+  it. In a young community most members have vouched for most others, so one
+  record can take the vote from several members and founders, usually for a week
+  or two, and drop the community back under its founders. A proposal or an
+  escalation vote opened meanwhile fixes its voters without them, and a jury
+  drawn meanwhile leaves them out. *Mitigation:* neither ending is the default;
+  the command lists who will lose standing and who will stop being established,
+  and asks; only the direct voucher pays, once for each fake. The record is on
+  the log. *Residual:* accepted. The operator need not be right, and an operator
+  running altered software need not show anything.
+- *Denial of service — a member asks to be declared a fake.* A member collects
+  vouches, then says they were never a real, separate person, and their vouchers
+  pay. *Mitigation:* a request changes nothing by itself. The runbook says a
+  member who wants to leave is retired, which costs nobody, and that
+  `--revoke-fake` states what the operator believes. *Residual:* accepted. An
+  operator who takes the member's word charges their vouchers, and can lift it.
+- *Elevation of privilege — a thief vouches with a stolen phone.* The vouch is
+  signed by the member's key, so if its subject is later ended as a fake the
+  member pays, retired key or not. *Mitigation:* the runbook says to unpair
+  first. *Residual:* the operator can only lift it by enrolling the fake again.
+- *Repudiation.* *What the log shows:* a station-signed enrollment record, action
+  `revoke`, `fake: true`, with its time. It names the key, gives no reason and no
+  evidence, and does not name the vouchers, who follow from the vouch records.
+- *What members can do:* ask the operator, who can enroll the key again; that
+  ends the cost, and the voided vouches have to be given afresh. There is no
+  appeal in the protocol, no jury and no vote on it, and no member is told that
+  they were charged. Anything more is between the community and whoever runs its
+  station.
 
 #### Elevation of privilege — offline overspend and reserved headroom (ADR-0021)
 
@@ -1960,7 +2000,9 @@ it.
   penalty is the same whatever the amount and never ages.
 - *Mitigation:* only a false confirmation costs standing, and one proposer can
   cost a confirmer at most one penalty a week (ADR-0046). A member who disputes
-  their own confirmation and wins loses nothing.
+  their own confirmation and wins loses nothing. The one other penalty of this
+  size is the operator's to cause (see [Vouching for a
+  fake](#vouching-for-a-fake-adr-0051)).
 - *Residual risk:* several members acting together, or one person with several
   identities the confirmer dealt with, can each cost one penalty a week. A seller
   who cheats through a payment request confirmed nothing, so they lose the money
@@ -3504,11 +3546,14 @@ inherited standing.
   (`rrn-reputation::portability`): the entries of every voucher on the chain to a
   root, the chain that anchored each voucher when its edge formed, and the
   enrollment records of everyone those entries name, since the verifier must form
-  each edge itself. That exposes several members' trade histories inside another
+  each edge itself. It also carries the vouches anyone who vouched for one of
+  them gave to a key before it was ended as a fake (ADR-0051), so it can show
+  that a key now enrolled was once ended as one. That exposes several members' trade histories inside another
   member's bundle. A succinct proof of a voucher's standing is the later
   improvement.
-- *Residual risk (portable penalties):* an exported history carries no
-  equivocation records, and upheld-dispute cancellations only for the selected
+- *Residual risk (portable penalties):* an exported history carries what the
+  member, their anchor chain and whoever vouched for either paid for vouching
+  for a fake (ADR-0051), as of the export. It carries no equivocation records, and upheld-dispute cancellations only for the selected
   transactions, so a verifier can read an identity whose history is only partly
   selected higher than the exporter does — a convicted equivocator, or a voucher
   off the anchor chain whose penalties came from other trades — and can then
@@ -5791,14 +5836,14 @@ label for a person; the correctness of the community a vouch is stamped into.
   `classify_vouch` (`rrn-station::events`) delivers a `vouch_received` event to the
   *subject only*, never a broadcast, so the channel cannot be used to walk another
   member's graph (the same directional-relevance property the ledger push has).
-  *Residual risk:* the vouch records (voucher, subject, statement, stake) are
+  *Residual risk:* the vouch records (voucher, subject, statement) are
   plaintext in the station log like all other log content — exposed to a local
   attacker or seized station media, the accepted whole-DB-plaintext limitation.
   *Residual risk (narrows the member-scoping claim above):* the
   `marketplace_listing` detail view returns `provider_vouches_received`, a *count*
   of vouches naming another member, so that a buyer weighing an offer can see
   whether the provider is socially attested. It is deliberately a scalar and not a
-  list: no voucher identity, statement, or stake leaves the station this way, so
+  list: no voucher identity or statement leaves the station this way, so
   the graph itself still cannot be walked. But it is the first read that answers a
   question about somebody else's vouches, and it is only reachable for a member who
   has *published a listing* — a member choosing to trade publicly. The
@@ -5828,16 +5873,14 @@ label for a person; the correctness of the community a vouch is stamped into.
   planned), and the append-only log grows unbounded (shared Phase-0 limitation).
 - **Manufacturing standing via vouches (elevation of privilege).** *Threat:*
   colluding identities vouch for each other to mint reputation or membership
-  standing. *Mitigation:* a vouch grants **no authority on its own** —
-  `reputation_stake_centi` is recorded but deliberately **not enforced** (there is
-  no reputation system yet), and the `community` a vouch is stamped into is
-  read from the station's `whoami` at vouch time (authoritative), not chosen by the
-  phone. Reputation weighting by vouch-graph position, counterparty diversity, and
-  time decay is the *planned* `rrn-reputation` mitigation, consistent with the
-  `rrn-reputation` *Attestation farming* entry above. *Residual risk:* Sybil clusters
-  of mutually-vouching keys are cryptographically valid — [No Sybil
-  resistance](#known-limitations); their standing is bounded only once reputation
-  lands.
+  standing. *Mitigation:* a vouch grants **no authority on its own**. It anchors
+  only as [Sybil clusters and manufactured
+  standing](#sybil-clusters-and-manufactured-standing) describes, a vouch for a
+  key later ended as a fake costs its giver (ADR-0051), and the `community` a
+  vouch is stamped into is read from the station's `whoami` at vouch time
+  (authoritative), not chosen by the phone. *Residual risk:* Sybil clusters of
+  mutually-vouching keys are cryptographically valid, and nothing finds them but
+  the operator ([partial Sybil resistance](#known-limitations)).
 
 Vouches are only ever created in the interactive foreground flow — there is no
 background vouch path — so the opt-in background-signing credential

@@ -46,7 +46,9 @@ use rrn_ledger::cache::ledger;
 use rrn_ledger::contract::{ContractCharge, ContractRef};
 use rrn_ledger::dispute::{dispute_responses, DisputeRecord, DisputeResponse};
 use rrn_ledger::engine::Engine;
-use rrn_ledger::enrollment::{append_enrollment, EnrollmentAction, EnrollmentBasis};
+use rrn_ledger::enrollment::{
+    append_enrollment, sign_fake_revocation, EnrollmentAction, EnrollmentBasis,
+};
 use rrn_ledger::escrow::{
     CertificateRequest, EquivocationBasis, EquivocationRecord, EvidenceItem, VerdictDecision,
 };
@@ -513,16 +515,21 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
 
     match step.op {
         Op::Enrollment => {
+            let signer = if step.c.is_multiple_of(5) {
+                member
+            } else {
+                station
+            };
+            if !step.flag && step.b % 3 == 2 {
+                let out = sign_fake_revocation(signer, addr(member), now).unwrap();
+                log.append(out, now).unwrap();
+                return "revoked as a fake".into();
+            }
             let (action, basis) = match (step.flag, step.b % 3) {
                 (true, 0) => (EnrollmentAction::Enroll, EnrollmentBasis::Founder),
                 (true, _) => (EnrollmentAction::Enroll, EnrollmentBasis::Pairing),
                 (false, 0) => (EnrollmentAction::Revoke, EnrollmentBasis::Operator),
                 (false, _) => (EnrollmentAction::Retire, EnrollmentBasis::Operator),
-            };
-            let signer = if step.c.is_multiple_of(5) {
-                member
-            } else {
-                station
             };
             let out = append_enrollment(&mut log, signer, addr(member), action, basis, now);
             format!("{:?}", out.map(|_| ()))
@@ -703,7 +710,6 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
                 &addr(other),
                 "commons",
                 "known in person",
-                0,
                 now,
             );
             log.append(out, now).unwrap();
@@ -1936,7 +1942,6 @@ fn open_community(db: &Database, cast: &Cast) -> Script {
             &subject,
             "commons",
             "known in person",
-            0,
             START,
         );
         AppendLog::new(db).append(vouch, START).unwrap();
@@ -2045,7 +2050,8 @@ fn cached_reads_equal_fresh_reads_of_upheld_disputes() {
 }
 
 /// The random script seldom ends an enrollment in a given way, so a founder who
-/// has vouched is retired here and then revoked (ADR-0049).
+/// has vouched is retired here, revoked, enrolled again and revoked as a fake
+/// (ADR-0049, ADR-0051).
 #[test]
 fn cached_reads_equal_fresh_reads_as_an_enrollment_ends() {
     let mut cached = Database::open_in_memory().unwrap();
@@ -2062,14 +2068,17 @@ fn cached_reads_equal_fresh_reads_as_an_enrollment_ends() {
         answers(&plain, &cast, &same, &[u64::MAX, opening])
     );
 
-    // `b` picks the ending of member 0: a retirement, then a revocation.
-    for b in [1, 0] {
+    const RETIRE: (u8, bool) = (1, false);
+    const REVOKE: (u8, bool) = (0, false);
+    const ENROLL: (u8, bool) = (1, true);
+    const REVOKE_FAKE: (u8, bool) = (2, false);
+    for (b, flag) in [RETIRE, REVOKE, ENROLL, REVOKE_FAKE] {
         let step = Step {
             op: Op::Enrollment,
             a: 0,
             b,
             c: 1,
-            flag: false,
+            flag,
             gap: 0,
         };
         let answered = apply(&cached, &cast, &mut script, &step);
@@ -2082,7 +2091,8 @@ fn cached_reads_equal_fresh_reads_as_an_enrollment_ends() {
     }
     let books = ledger(&plain, &cast.station.public_key()).unwrap();
     let events = books.enrollment_events(&addr(&cast.members[0]));
-    assert_eq!(events.len(), 3, "enrolled, retired, revoked: {events:?}");
+    assert_eq!(events.len(), 5, "all four applied: {events:?}");
+    assert!(events[4].fake);
 }
 
 #[test]
@@ -2168,7 +2178,6 @@ fn cached_reads_equal_fresh_reads_at_every_prefix() {
                             &addr(&ghost),
                             "commons",
                             "never happened",
-                            0,
                             script.now,
                         );
                         batch.append(vouch, script.now).unwrap();

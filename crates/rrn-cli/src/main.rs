@@ -144,16 +144,17 @@ enum Command {
         #[arg(long)]
         limit: Option<u64>,
     },
-    /// Vouch for another identity.
+    /// Vouch for another identity with the station's own key.
+    ///
+    /// The station's vouch never counts and costs nothing. Members vouch from
+    /// their phone or with `rrn wallet vouch`, and lose standing if the
+    /// operator ends a key they vouched for as a fake (ADR-0051).
     Vouch {
         /// The `rrn1…` address being vouched for.
         subject: String,
         /// A free-text statement.
         #[arg(long)]
         statement: Option<String>,
-        /// Reputation to stake, in points, e.g. `1.50`.
-        #[arg(long)]
-        stake: Option<String>,
     },
     /// Export a social-recovery package sealed to a set of holders.
     Backup {
@@ -925,22 +926,13 @@ async fn run(cli: Cli) -> Result<()> {
                 Ok(render_transactions(&r.transactions, color))
             })
         }
-        Command::Vouch {
-            subject,
-            statement,
-            stake,
-        } => {
-            let stake_centi = match stake {
-                Some(s) => parse_amount(&s)?,
-                None => 0,
-            };
+        Command::Vouch { subject, statement } => {
             let params = json!({
                 "subject": subject,
                 "statement": statement.unwrap_or_default(),
-                "stake_centi": stake_centi as u64,
             });
             let v = client.call("vouch", params).await?;
-            say_why_a_vouch_does_not_count(fmt, &v);
+            say_what_a_vouch_does(fmt, &v);
             emit(fmt, &v, |v| {
                 let r: VouchResult = parse(v)?;
                 Ok(r.vouch_id)
@@ -1937,9 +1929,7 @@ fn cmd_init() -> Result<()> {
     Ok(())
 }
 
-/// Tells the voucher, on standard error so that standard output stays the
-/// vouch's id, why the vouch a reply answers for does not count (ADR-0050).
-fn say_why_a_vouch_does_not_count(fmt: Format, reply: &serde_json::Value) {
+fn say_what_a_vouch_does(fmt: Format, reply: &serde_json::Value) {
     if matches!(fmt, Format::Json) {
         return;
     }
@@ -1957,9 +1947,19 @@ fn say_why_a_vouch_does_not_count(fmt: Format, reply: &serde_json::Value) {
             "This vouch never counts. The station's own key cannot vouch, nobody vouches\n\
              for themselves, and a revocation voids the vouches before it."
         }
-        _ => return,
+        _ => "",
     };
-    eprintln!("{why}");
+    if !why.is_empty() {
+        eprintln!("{why}");
+    }
+    let cost = reply.get("fake_cost_centi").and_then(|c| c.as_u64());
+    if let Some(cost) = cost.filter(|&cost| cost > 0) {
+        eprintln!(
+            "If the operator ends this key as a fake, you lose what this vouch earned you and\n\
+             {:.2} of attestation accuracy besides.",
+            cost as f64 / 100.0
+        );
+    }
 }
 
 /// Prints either the raw JSON result (json mode) or the text rendering.

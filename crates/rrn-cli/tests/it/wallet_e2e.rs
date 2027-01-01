@@ -550,14 +550,7 @@ async fn vouch_is_online_only() {
     let stderr = wfail(
         &home,
         Some(PASS),
-        &[
-            "vouch",
-            &subject,
-            "--statement",
-            "I know them",
-            "--stake",
-            "0.50",
-        ],
+        &["vouch", &subject, "--statement", "I know them"],
     )
     .await;
     assert!(stderr.contains("reachable"), "got: {stderr}");
@@ -570,20 +563,10 @@ async fn vouch_is_online_only() {
     // Online: returns a vouch id.
     pair_and_confirm(&h, &home, &member).await;
     wjson(&home, &["sync"]).await;
-    let voucher = wjson(
-        &home,
-        &[
-            "vouch",
-            &subject,
-            "--statement",
-            "I know them",
-            "--stake",
-            "0.50",
-        ],
-    )
-    .await;
+    let voucher = wjson(&home, &["vouch", &subject, "--statement", "I know them"]).await;
     assert_eq!(voucher["vouch_id"].as_str().unwrap().len(), 64);
     assert_eq!(voucher["effect"], "not_enrolled");
+    assert_eq!(voucher["fake_cost_centi"], 0);
     assert_eq!(pending_rows(&home, &member), 0, "still no outbox row");
     h.shutdown().await;
 }
@@ -641,14 +624,7 @@ async fn a_record_over_its_limit_is_named_and_never_signed() {
     let stderr = wfail(
         &home,
         Some(PASS),
-        &[
-            "vouch",
-            &h.station_addr,
-            "--statement",
-            &statement,
-            "--stake",
-            "0",
-        ],
+        &["vouch", &h.station_addr, "--statement", &statement],
     )
     .await;
     assert!(stderr.contains("1025 bytes"), "got: {stderr}");

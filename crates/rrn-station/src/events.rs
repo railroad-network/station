@@ -91,7 +91,7 @@ pub struct Event {
 }
 
 /// The display payload of a `vouch_received` event: who vouched, in which
-/// community, with what statement and stake. Mirrors what `submit_vouch`
+/// community, with what statement. Mirrors what `submit_vouch`
 /// recorded; the `vouch_id` is the same content address it returned.
 #[derive(Debug, Clone, Serialize)]
 pub struct VouchRow {
@@ -103,8 +103,6 @@ pub struct VouchRow {
     pub community: String,
     /// The voucher's free-text statement about the subject.
     pub statement: String,
-    /// Reputation staked, in centipoints.
-    pub stake_centi: u64,
     /// Unix seconds when the vouch was issued.
     pub issued_at: i64,
 }
@@ -276,7 +274,6 @@ fn classify_vouch(bytes: &[u8], signer: &PublicKey, member: &Address) -> Option<
         voucher_address: Address::from_public_key(*signer).to_string(),
         community: vouch.body.community,
         statement: vouch.body.statement,
-        stake_centi: vouch.body.reputation_stake_centi,
         issued_at: vouch.issued_at,
     })
 }
@@ -674,7 +671,6 @@ mod tests {
             &addr(&bob),
             "rrn-phase0",
             "I know Bob in person",
-            150,
         );
         let expected_id = vouch.payload_hash().to_hex();
         rrn_identity::vouch::append_vouch(&mut AppendLog::new(&db), vouch, 0).unwrap();
@@ -687,7 +683,6 @@ mod tests {
         assert_eq!(row.voucher_address, addr(&alice).to_string());
         assert_eq!(row.community, "rrn-phase0");
         assert_eq!(row.statement, "I know Bob in person");
-        assert_eq!(row.stake_centi, 150);
 
         // The voucher already knows they vouched; they are not notified.
         assert!(events_since(
@@ -708,7 +703,7 @@ mod tests {
             Keypair::generate(),
             Keypair::generate(),
         );
-        let vouch = rrn_identity::vouch::create_vouch(&alice, &addr(&bob), "rrn-phase0", "", 0);
+        let vouch = rrn_identity::vouch::create_vouch(&alice, &addr(&bob), "rrn-phase0", "");
         rrn_identity::vouch::append_vouch(&mut AppendLog::new(&db), vouch, 0).unwrap();
 
         assert!(events_since(
