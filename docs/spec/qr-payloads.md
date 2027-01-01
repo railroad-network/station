@@ -146,15 +146,16 @@ The scanner routes by prefix, so every prefix is a reserved namespace. Allocated
 
 ## 5. Multi-part paper payload — prefix `rrnp:`
 
-Bundles (`rrn_protocol::bundle::Bundle`) and receipt envelopes
-(`rrn_protocol::receipt::encode_signed`) exceed one QR's practical capacity, so
+Bundles (`rrn_protocol::bundle::Bundle`) and sealed answers
+(`rrn_protocol::delivery::SealedAnswer`) exceed one QR's practical capacity, so
 on paper they are split into ordered **paper chunks**, one per QR:
 
 ```
 rrnp:<kind>/<payload_id8>/<index>/<count>/<data>
 ```
 
-- `kind` — one letter: `b` (bundle) · `r` (receipt envelope) · `s` (spend
+- `kind` — one letter: `b` (bundle) · `r` (sealed answer, a receipt only its
+  member can open, [`sealed-delivery.md`](sealed-delivery.md#4-answer)) · `s` (spend
   voucher too large for a single §7 QR) · `n` (payment note too large for a
   single §8 QR).
 - `payload_id8` — the first **8 base64url characters** of `Blake3(payload)`. A

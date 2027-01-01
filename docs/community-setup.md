@@ -438,7 +438,12 @@ receipts. To pay offline they `rrn wallet pay …` and `rrn wallet export qr
 --out <dir>` (or `rrn wallet export bundle --out <dir>` for a raw bundle a
 radio can carry); a courier carries the sheets to you, you `rrn paper ingest`
 them, and the member applies the returned receipts with `rrn wallet receipts
-apply`. Online, `rrn wallet submit` does the whole round trip. A record the
+apply`. Each receipt is sealed to its member (ADR-0047), so this asks for their
+passphrase. `rrn wallet status` lists each sheet, by the id its pages print, that
+still has a record waiting and whose carried answer has not been applied. An
+answer that came by `sync` or `submit` names no sheet, so such a sheet stays
+listed until its records are finished. Online, `rrn wallet
+submit` does the whole round trip. A record the
 station refuses *for now* (a confirmation that arrived before its payment) stays
 pending and is retried on the next submit; `rrn wallet show --pending` says why.
 A refused ordinary payment is closed instead; a certificate payment (the
@@ -1167,14 +1172,17 @@ The operator commands (all under `rrn paper`):
 # Ingest a carried sheet: scan its QRs to text (one payload per line), then
 rrn paper ingest --in scanned.txt --out carryback/
 #   → prints each carried record's outcome (admitted / known / refused) and
-#     writes the station's delivery receipts to carryback/ for the return trip.
+#     writes the station's delivery receipts to carryback/ for the return trip,
+#     each sealed to its member.
 
 # Inspect a sheet without ingesting (works with the daemon stopped). Pass your
-# station's address: a certificate or receipt is reported verified only when the
-# station signed it — without --station, show says the signer was not checked:
+# station's address: a certificate is reported verified only when the station
+# signed it — without --station, show says the signer was not checked. A receipt
+# is sealed to its member, so show says only which sheet it answers:
 rrn paper show --station rrn1… --in scanned.txt
 
-# Export pending receipts for a member to carry home:
+# Export pending receipts for a member to carry home. Your screen lists the sheet
+# and member each one answers; the printed receipts name neither member:
 rrn paper export-receipts --author rrn1… --out receipts/
 
 # Print a member credential card (their address QR):
@@ -1193,17 +1201,16 @@ Each `--out` directory gets individual `chunk_NN_of_MM.png` files, a captioned
 `sheet.pdf` (every QR labelled with its payload id and index, so a dropped page
 is identifiable by eye), and a `*.txt` of the raw strings (the no-printer path).
 
-**Courier handling.** A sheet is not encrypted. Whoever carries, finds or
-photographs one can read it:
+**Courier handling.** A sheet of records is not encrypted. Whoever carries, finds
+or photographs one can read it. A receipt is sealed to its member:
 
 - A **bundle**, a **voucher** or a **payment note** shows who paid whom, how
   much, and the memo. A bundle also shows every other record in it, such as a
   vote or a dispute. A voucher holds one payment and its certificate, and a
   payment note one payment (§6.1).
-- A **receipt** names no member and shows no amount. It lists a hash for each
-  record, whether the station admitted it, and why it refused one. Someone who
-  knows whose sheet it is can learn from a `debt-floor` refusal that the member
-  was at their credit limit.
+- A **receipt** can be read only by the member it answers. Others see which sheet
+  it answers (the id printed on that sheet) and its size. Write the member's name
+  on each sheet of records you take, so its receipt finds its way back.
 - A **certificate** card shows the member's address and the cap.
 - A **credential** card shows a member's address, and their name if you gave
   one with `--name`.
@@ -1507,8 +1514,9 @@ The three kinds of thing a courier carries:
   a USB stick) or `rrn wallet export qr` (a printed sheet).
 - **Delivery receipts**: the station's signed answer, going *back* to each
   author, saying per record whether it was admitted, was already known, or was
-  refused and why. A member whose phone has not seen a receipt simply re-sends;
-  re-sending is always safe.
+  refused and why. Each is sealed to its author, and names the sheet it answers.
+  A wallet given another member's says so; a buyer whose payment a seller
+  delivered looks for it in `rrn wallet transactions`. A member whose phone has not seen a receipt simply re-sends; re-sending is always safe.
 - **Certificates and credential cards**: printed once (Part 5), carried by
   their owner.
 
@@ -1782,6 +1790,7 @@ rrn cert request <commons> | list [<addr>]                # headroom certificate
 rrn wallet note | voucher <tx_id> --out <file>            # one payment for its receiver (§2.4)
 rrn paper ingest --in <txt> --out <dir>                   # courier arrival (§6.2, Part 5)
 rrn paper export-receipts --author <addr> --out <dir>     # receipts to carry back
+rrn dtn answers --out <dir>                               # answers to your radio pushes, sealed
 rrn dtn push --peer <hex|addr> --bundle <file> | status | bind --destination <32-hex>
 rrn governance emergency-declare <reason> <scope> [--duration-secs N]
 rrn governance emergency-cosign <hash> | emergency-lapse <hash>

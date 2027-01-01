@@ -150,9 +150,9 @@ here:
 - **A replica holds the writer's records; it is not a second balance oracle, nor
   an exact copy.** Station-signed records are pinned to the writer's key on replay, so a
   replica's derived balances read zero. The pilot runs a single writer.
-- **Nothing carried is encrypted by the station.** A bundle, a voucher or a
-  payment note, on paper, in a file or in a text message, shows who paid whom,
-  how much and the memo to whoever holds it, although members cannot otherwise read each other's payments
+- **Only receipts are sealed in carriage.** A bundle, a voucher or a payment
+  note, on paper, in a file or in a text message, shows who paid whom, how much
+  and the memo to whoever holds it, although members cannot otherwise read each other's payments
   unless one is disputed or is evidence in a case. Over Reticulum only its own
   link encryption covers them.
 - **No per-member rate limiting** on any surface. Accepted at pilot scale

@@ -35,6 +35,7 @@ use rrn_ledger::settlement::SettlementConfig;
 use rrn_ledger::state::{LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::{SignedProposal, TransactionId, TransactionProposal};
 use rrn_protocol::bundle::{Bundle, EntryEnvelope, MAX_BUNDLE_BYTES};
+use rrn_protocol::delivery::SealedAnswer;
 use rrn_protocol::outbox::OutboxEntry;
 use rrn_protocol::paper::{self, PaperKind, SpendVoucher};
 use rrn_protocol::receipt::{self, DeliveryReceipt, Disposition, Outcome};
@@ -373,7 +374,8 @@ async fn forged_receipt_is_rejected() {
         &imposter,
     );
     let forged_path = home.join("forged.txt");
-    std::fs::write(&forged_path, hex(&receipt::encode_signed(&forged))).unwrap();
+    let said = sealed_to(&home, &hex(&receipt::encode_signed(&forged)));
+    std::fs::write(&forged_path, said).unwrap();
     let stderr = wfail(
         &home,
         Some(PASS),
@@ -741,6 +743,18 @@ async fn last_record(home: &Path) -> OutboxEntry {
     bundle.entries.last().unwrap().to_signed().unwrap().payload
 }
 
+/// `receipt_hex` sealed to the wallet at `home`, as hex. The station seals a
+/// receipt only to the author of the entries it answers, so this is how a test
+/// shows a wallet what the station said of a record another key delivered.
+fn sealed_to(home: &Path, receipt_hex: &str) -> String {
+    let bytes = rrn_station::core::unhex(receipt_hex).unwrap();
+    let signed = receipt::decode_signed(&bytes).unwrap();
+    let member = member_key(home).public_key();
+    hex(SealedAnswer::seal(&signed, &member, None)
+        .unwrap()
+        .as_bytes())
+}
+
 /// Delivers the record in `entry`, and nothing before it, in a courier's own
 /// chain: an entry's author need not be its record's signer (ADR-0020).
 async fn courier_delivers(h: &Harness, entry: &OutboxEntry) -> String {
@@ -939,7 +953,8 @@ async fn a_refusal_of_the_carriage_alone_keeps_the_payment_on_record() {
     socket_call(&h.client(), "bundle_submit", carried(filler)).await;
     let reply = socket_call(&h.client(), "bundle_submit", carried(entry)).await;
     let receipt = home.join("receipt.txt");
-    std::fs::write(&receipt, reply["receipt_hex"].as_str().unwrap()).unwrap();
+    let said = sealed_to(&home, reply["receipt_hex"].as_str().unwrap());
+    std::fs::write(&receipt, said).unwrap();
     wjson(
         &home,
         &["receipts", "apply", "--in", receipt.to_str().unwrap()],
@@ -1115,7 +1130,8 @@ async fn a_payment_the_station_holds_stays_listed_after_its_row_is_pruned() {
     wjson(&r.home, &["cert", "return", &r.cert_id]).await;
     wjson(&r.home, &["submit"]).await;
     let receipt = r.dir.path().join("scanned-again.txt");
-    std::fs::write(&receipt, courier_delivers(&r.h, &r.copy).await).unwrap();
+    let said = courier_delivers(&r.h, &r.copy).await;
+    std::fs::write(&receipt, sealed_to(&r.home, &said)).unwrap();
     let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
     wjson(&r.home, &apply).await;
 
@@ -1297,7 +1313,7 @@ async fn paper_receipt(h: &Harness, home: &Path) -> PathBuf {
     )
     .await;
     let receipt = out.join("receipt.txt");
-    std::fs::write(&receipt, reply["receipt_hex"].as_str().unwrap()).unwrap();
+    std::fs::write(&receipt, reply["answers_hex"][0].as_str().unwrap()).unwrap();
     receipt
 }
 
@@ -5209,6 +5225,204 @@ async fn a_refusal_already_read_does_not_undo_confirming_again() {
     o.h.shutdown().await;
 }
 
+/// Writes `home`'s pending records to a folder, as `export` does; returns the
+/// sheet id and the bundle bytes.
+async fn exported(home: &Path, folder: &Path) -> (String, Vec<u8>) {
+    let out = folder.to_str().unwrap();
+    wjson(home, &["export", "bundle", "--out", out]).await;
+    let bytes = std::fs::read(folder.join("payload.bundle")).unwrap();
+    (paper::payload_id8(&bytes), bytes)
+}
+
+/// The station ingests `bundle` and answers; returns its reply.
+async fn courier_submits(h: &Harness, bundle: &[u8]) -> serde_json::Value {
+    let params = serde_json::json!({ "bundle_hex": hex(bundle) });
+    socket_call(&h.client(), "bundle_submit", params).await
+}
+
+/// The first sealed answer in a station's reply, written to `file`.
+fn answer_file(reply: &serde_json::Value, file: &Path) -> String {
+    std::fs::write(file, reply["answers_hex"][0].as_str().unwrap()).unwrap();
+    file.to_str().unwrap().to_string()
+}
+
+/// A carried receipt names no record to whoever carries it, and only the member
+/// it answers can apply it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_carried_receipt_opens_only_for_its_member() {
+    let o = Offline::new().await;
+    let paid = wjson(&o.payer, &["pay", &o.receiver_addr, "1.00"]).await;
+    let record = paid["tx_id"].as_str().unwrap().to_string();
+    let (sheet, bundle) = exported(&o.payer, &o.dir.path().join("sheets")).await;
+    let bundle_file = o.dir.path().join("sheets").join("payload.bundle");
+    let lines = paper::encode_chunks(PaperKind::Bundle, &bundle).unwrap();
+    std::fs::write(&bundle_file, lines.join("\n")).unwrap();
+    let back = o.dir.path().join("back");
+    let socket = o.h.socket.to_str().unwrap();
+    run_paper(
+        socket,
+        &[
+            "ingest",
+            "--in",
+            bundle_file.to_str().unwrap(),
+            "--out",
+            back.to_str().unwrap(),
+        ],
+    );
+    let receipts = back.join("receipts.txt");
+    let receipts = receipts.to_str().unwrap();
+
+    let carried = voucher_bytes(receipts);
+    let needle = rrn_station::core::unhex(&record).unwrap();
+    assert!(!carried.windows(32).any(|w| w == needle));
+    let shown = run_paper("unused", &["show", "--in", receipts]);
+    assert_eq!(shown["payloads"][0]["kind"], "sealed-receipt", "{shown}");
+    assert_eq!(shown["payloads"][0]["answers_sheet"], sheet, "{shown}");
+    assert!(shown["payloads"][0].get("outcomes").is_none(), "{shown}");
+
+    let apply = ["receipts", "apply", "--in", receipts];
+    let said = wsaid(&o.receiver, &apply).await;
+    assert!(said.contains("for another member"), "got: {said}");
+    assert_eq!(wjson(&o.receiver, &apply).await["applied"], 0);
+    assert_eq!(wjson(&o.payer, &apply).await["applied"], 1);
+    o.h.shutdown().await;
+}
+
+/// A plain receipt is refused, and the record it answers stays pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_receipt_is_not_applied() {
+    let o = Offline::new().await;
+    wjson(&o.payer, &["pay", &o.receiver_addr, "1.00"]).await;
+    let (_, bundle) = exported(&o.payer, &o.dir.path().join("sheets")).await;
+    let reply = courier_submits(&o.h, &bundle).await;
+    let file = o.dir.path().join("plain.txt");
+    std::fs::write(&file, reply["receipt_hex"].as_str().unwrap()).unwrap();
+
+    let args = ["receipts", "apply", "--in", file.to_str().unwrap()];
+    let refused = wfail(&o.payer, Some(PASS), &args).await;
+
+    assert!(refused.contains("not sealed"), "got: {refused}");
+    assert_eq!(pending_rows(&o.payer, &o.payer_addr), 1);
+    o.h.shutdown().await;
+}
+
+/// A member whose sheets never arrived is told which have had no answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_lists_a_sheet_until_its_records_are_answered() {
+    let o = Offline::new().await;
+    wjson(&o.payer, &["pay", &o.receiver_addr, "1.00"]).await;
+    let (sheet, bundle) = exported(&o.payer, &o.dir.path().join("sheets")).await;
+
+    let listed = wjson(&o.payer, &["status"]).await["unanswered_sheets"].clone();
+    assert_eq!(listed[0]["sheet"], sheet, "{listed}");
+    assert_eq!(listed[0]["records"], 1, "{listed}");
+    assert!(listed[0]["written_at"].as_i64().is_some(), "{listed}");
+
+    let reply = courier_submits(&o.h, &bundle).await;
+    let answer = answer_file(&reply, &o.dir.path().join("answer.txt"));
+    wjson(&o.payer, &["receipts", "apply", "--in", &answer]).await;
+
+    let listed = wjson(&o.payer, &["status"]).await["unanswered_sheets"].clone();
+    assert_eq!(listed, serde_json::json!([]));
+    o.h.shutdown().await;
+}
+
+/// A record the station has refused for now goes out again on a later sheet,
+/// which is listed until an answer to that sheet is read. Reading the older
+/// answer again changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_sheet_of_a_refused_record_is_listed_until_it_is_answered() {
+    let o = Offline::new().await;
+    let paid = wjson(&o.payer, &["pay", &o.receiver_addr, "1.00"]).await;
+    let tx_id = paid["tx_id"].as_str().unwrap();
+    let note = note_from(&o.payer, tx_id, &o.dir.path().join("note.txt")).await;
+    wjson(&o.receiver, &["confirm", "--from", &note, "--unbacked"]).await;
+    let (first, bundle) = exported(&o.receiver, &o.dir.path().join("first")).await;
+    // The payer has not delivered, so the confirmation is refused for now.
+    let reply = courier_submits(&o.h, &bundle).await;
+    let early = answer_file(&reply, &o.dir.path().join("early.txt"));
+    let apply_early = ["receipts", "apply", "--in", &early];
+    wjson(&o.receiver, &apply_early).await;
+    let listed = || async {
+        wjson(&o.receiver, &["status"]).await["unanswered_sheets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["sheet"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed().await, Vec::<String>::new(), "{first} was answered");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    let (second, bundle) = exported(&o.receiver, &o.dir.path().join("second")).await;
+    // The same bytes if written within one second, listed once; else another.
+    let (again, _) = exported(&o.receiver, &o.dir.path().join("second-again")).await;
+    wjson(&o.receiver, &apply_early).await;
+    let mut written = vec![second.clone(), again.clone()];
+    written.dedup();
+    assert_eq!(listed().await, written);
+
+    let reply = courier_submits(&o.h, &bundle).await;
+    let late = answer_file(&reply, &o.dir.path().join("late.txt"));
+    wjson(&o.receiver, &["receipts", "apply", "--in", &late]).await;
+    written.retain(|sheet| *sheet != second);
+    assert_eq!(listed().await, written);
+    o.h.shutdown().await;
+}
+
+/// A receipt is the same one however it arrives: sealed, sealed again, or over
+/// the paired channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_read_sealed_twice_and_over_the_channel_is_read_once() {
+    let o = Offline::new().await;
+    let (_, voucher, _) = o.pay("2.00").await;
+    o.confirm(&voucher).await;
+    let now = o.h.station.clock().now();
+    o.h.station.clock().set(now + 60 * 86_400);
+    let (_, bundle) = exported(&o.receiver, &o.dir.path().join("sheets")).await;
+    let first = courier_submits(&o.h, &bundle).await;
+    let second = courier_submits(&o.h, &bundle).await;
+    assert_eq!(first["receipt_hex"], second["receipt_hex"]);
+    assert_ne!(first["answers_hex"][0], second["answers_hex"][0]);
+    let first = answer_file(&first, &o.dir.path().join("first.txt"));
+    let second = answer_file(&second, &o.dir.path().join("second.txt"));
+    let said = wsaid(&o.receiver, &["receipts", "apply", "--in", &first]).await;
+    assert!(said.contains("window closed"), "got: {said}");
+    o.h.station.clock().set(now);
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    o.confirm(&voucher).await;
+
+    let said = wsaid(&o.receiver, &["receipts", "apply", "--in", &second]).await;
+    assert_eq!(said, "");
+    let said = wsaid(&o.receiver, &["sync"]).await;
+    assert!(!said.contains("not been paid"), "got: {said}");
+    assert_eq!(o.pending(), 2);
+    o.h.shutdown().await;
+}
+
+/// An answer to a delivery this wallet did not write may be about another
+/// copy's records. The wallet says so, and does with it what it always does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_answering_an_unknown_delivery_says_so() {
+    let o = Offline::new().await;
+    wjson(&o.payer, &["pay", &o.receiver_addr, "30.00"]).await;
+    let (_, bundle) = exported(&o.payer, &o.dir.path().join("sheets")).await;
+    let mut other = Bundle::decode(&bundle).unwrap();
+    other.assembled_at += 1;
+    let own = courier_submits(&o.h, &bundle).await;
+    let own = answer_file(&own, &o.dir.path().join("own.txt"));
+    let stray = courier_submits(&o.h, &other.encode()).await;
+    let stray = answer_file(&stray, &o.dir.path().join("stray.txt"));
+
+    let said = wsaid(&o.payer, &["receipts", "apply", "--in", &stray]).await;
+    assert!(said.contains("no record of writing"), "got: {said}");
+    assert_eq!(pending_rows(&o.payer, &o.payer_addr), 0, "still applied");
+
+    let said = wsaid(&o.payer, &["receipts", "apply", "--in", &own]).await;
+    assert!(!said.contains("no record of writing"), "got: {said}");
+    o.h.shutdown().await;
+}
+
 /// A refusal read after the station took the payment does not drop its
 /// confirmation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5518,7 +5732,7 @@ async fn a_late_fork_refusal_of_an_old_entry_does_not_stop_the_new_one() {
     )
     .await;
     let receipt = slow.join("receipt.txt");
-    std::fs::write(&receipt, late["receipt_hex"].as_str().unwrap()).unwrap();
+    std::fs::write(&receipt, late["answers_hex"][0].as_str().unwrap()).unwrap();
     wjson(
         &o.receiver,
         &["receipts", "apply", "--in", receipt.to_str().unwrap()],
@@ -5592,7 +5806,7 @@ async fn a_fork_refusal_of_an_identical_confirmation_does_not_stop_this_one() {
     )
     .await;
     let receipt = o.dir.path().join("the-other-copys.txt");
-    std::fs::write(&receipt, answered["receipt_hex"].as_str().unwrap()).unwrap();
+    std::fs::write(&receipt, answered["answers_hex"][0].as_str().unwrap()).unwrap();
     wjson(
         &o.receiver,
         &["receipts", "apply", "--in", receipt.to_str().unwrap()],
@@ -5634,7 +5848,7 @@ impl ForkedByCourier {
         )
         .await;
         let receipt = o.dir.path().join("carried-back.txt");
-        std::fs::write(&receipt, answered["receipt_hex"].as_str().unwrap()).unwrap();
+        std::fs::write(&receipt, answered["answers_hex"][0].as_str().unwrap()).unwrap();
         let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
         let said = wsaid(&o.receiver, &apply).await;
         Self {

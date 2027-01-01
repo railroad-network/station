@@ -141,7 +141,16 @@ losing side per record (`outbox-fork`, or `known` for a duplicate).
 
 When the station ingests a bundle it answers with a **station-signed**
 `SignedPayload<DeliveryReceipt>` enumerating, per presented record, what it did.
-Receipts travel back by the same carriers.
+Receipts travel back by the same carriers, each **sealed to the author** it
+answers ([`sealed-delivery.md`](sealed-delivery.md#4-answer), ADR-0047). Over a
+member's paired channel and the station's operator socket they travel as they
+are.
+
+Where one bundle holds entries of several authors, each is given a receipt of
+their own entries' outcomes alone, signed by the station with the same
+`received_at`. The station stores the one receipt of the whole presentation and
+derives theirs from it; signing is deterministic, so every path hands out the
+same bytes.
 
 `DeliveryReceipt` body:
 
@@ -274,15 +283,13 @@ either rejects a receipt carrying that slug.
 
 ## 6. Future (out of scope here)
 
-- **Sealed carriage.** The records in a bundle are signed, as is a receipt, and
-  neither is encrypted. A bundle shows every record it carries to whoever holds it, including who paid
+- **Sealed deliveries.** The records in a bundle are signed and not encrypted.
+  A bundle shows every record it carries to whoever holds it, including who paid
   whom, how much and the note, which the station otherwise shows only to the two
-  parties unless the payment is disputed or is evidence in a case. A receipt
-  shows a hash and an outcome for each record, with no names or amounts. Paper,
-  SMS and a courier add no encryption. Reticulum encrypts the link between two
-  stations' adapters, which this project does not count as a protection boundary
-  (ADR-0013). The form that seals a bundle to its reader and the receipt to the
-  bundle's author is specified in
+  parties unless the payment is disputed or is evidence in a case. Paper, SMS and
+  a courier add no encryption. Reticulum encrypts the link between
+  two stations' adapters, which this project does not count as a protection
+  boundary (ADR-0013). The form that seals a bundle to its reader is specified in
   [`sealed-delivery.md`](sealed-delivery.md) (ADR-0047). No carrier writes or
   reads it yet.
 
@@ -304,7 +311,7 @@ routes a reassembled payload without decoding it:
 | Tag | Payload |
 |----|---------|
 | `0x01` | a carriage **Bundle** to ingest |
-| `0x02` | a signed **DeliveryReceipt** (proof a bundle landed) |
+| `0x02` | a **sealed answer** (a signed receipt only its member can open, [`sealed-delivery.md`](sealed-delivery.md#4-answer)) |
 
 ### 7.2 Reliability control frames — `RRNC`
 

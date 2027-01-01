@@ -2,10 +2,10 @@
 //!
 //! The *inbound* half over Reticulum was wired earlier: the daemon receives a
 //! [`PayloadKind::Bundle`](crate::dtn_sync::PayloadKind::Bundle), ingests it on
-//! the single-writer core, and sends back its signed receipt. This module closes
+//! the single-writer core, and sends back sealed answers. This module closes
 //! the loop — it lets a station **originate** an outbound bundle push to a named
-//! peer, track it durably, and correlate the peer's returned receipt back to the
-//! push so it can be marked delivered.
+//! peer, track it durably, and match the peer's answer back to the push so it
+//! can be marked answered.
 //!
 //! # Where the moving parts live
 //!
@@ -22,7 +22,7 @@
 //!   [`step`](DtnLoop::step), (1) on first call re-sends all pending pushes from
 //!   the store, (2) drains the [`DtnOutbound`] wake channel for freshly-queued
 //!   pushes, (3) ticks the syncer and routes completed payloads — ingesting a
-//!   received bundle and replying with a receipt, correlating a received receipt
+//!   received bundle and replying with its answers, matching a received answer
 //!   to a tracked push — and (4) periodically re-scans the store for pending
 //!   pushes to re-send.
 //!
@@ -58,7 +58,7 @@ pub enum DtnOutbound {
 /// from the `dtn_pushes` table (a loop start / wake, or a periodic re-scan).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushToSend {
-    /// The push id (the bundle's record-list hash: Blake3 over its ordered record hashes).
+    /// The push id: the delivery id, Blake3 of the bundle's bytes.
     pub push_id: [u8; 32],
     /// The carrier destination to send to.
     pub to: Endpoint,
@@ -153,18 +153,18 @@ impl<T: FrameTransport> DtnLoop<T> {
                 for c in completed {
                     match c.kind {
                         PayloadKind::Bundle => {
-                            if let Some(receipt) = core.ingest_bundle_bytes(c.bytes).await {
+                            for answer in core.ingest_bundle_bytes(c.bytes).await {
                                 self.syncer.send_reply(
                                     &c.source,
                                     PayloadKind::Receipt,
-                                    &receipt,
+                                    &answer,
                                     now,
                                 );
                             }
                         }
                         PayloadKind::Receipt => {
-                            // Correlate the receipt to one of our tracked pushes and
-                            // mark it delivered (the new outbound half).
+                            // Match the answer to one of our tracked pushes and
+                            // mark it answered.
                             core.dtn_receipt(c.bytes, c.source).await;
                         }
                     }
@@ -222,7 +222,9 @@ mod tests {
     use rrn_ledger::transaction::TransactionProposal;
     use rrn_marketplace::search::SearchIndex;
     use rrn_protocol::bundle::{Bundle, EntryEnvelope};
+    use rrn_protocol::delivery::SealedAnswer;
     use rrn_protocol::outbox::OutboxEntry;
+    use rrn_protocol::receipt::Disposition;
     use rrn_protocol::transport::mock::{
         FaultConfig, FaultTransport, LoopbackNet, LoopbackTransport,
     };
@@ -230,7 +232,7 @@ mod tests {
     use rrn_storage::migrations;
 
     use crate::clock::Clock;
-    use crate::core::{hex, Core, CoreHandle};
+    use crate::core::{hex, unhex, Core, CoreHandle};
     use crate::paired::PairedMobiles;
     use crate::rpc;
 
@@ -257,9 +259,9 @@ mod tests {
     }
 
     /// A real one-record proposal bundle (encoded bytes + its push id + the
-    /// sender's address), which the receiver admits — once it has enrolled the
+    /// sender's key), which the receiver admits — once it has enrolled the
     /// sender (ADR-0038) — so delivery reflects a genuine log append.
-    fn proposal_bundle() -> (Vec<u8>, [u8; 32], Address) {
+    fn proposal_bundle() -> (Vec<u8>, [u8; 32], Keypair) {
         let alice = Keypair::generate();
         let bob = Keypair::generate();
         let alice_addr = Address::from_public_key(alice.public_key());
@@ -269,9 +271,9 @@ mod tests {
         let signed = SignedPayload::sign(proposal, &alice);
         let entry = OutboxEntry::wrapping(alice_addr, 0, Hash::from_bytes([0u8; 32]), &signed, 900);
         let soe = SignedPayload::sign(entry, &alice);
-        let push_id = Hash::of(&soe.payload.record_hash().to_bytes()).to_bytes();
-        let bundle = Bundle::new(vec![EntryEnvelope::from_signed(&soe)], 1000);
-        (bundle.encode(), push_id, alice_addr)
+        let bundle = Bundle::new(vec![EntryEnvelope::from_signed(&soe)], 1000).encode();
+        let push_id = Hash::of(&bundle).to_bytes();
+        (bundle, push_id, alice)
     }
 
     fn mock_pair(now: i64, drop_prob: f64) -> (DtnLoop<Mock>, DtnLoop<Mock>, LoopbackNet) {
@@ -324,9 +326,9 @@ mod tests {
     }
 
     /// The core new coverage: A originates a bundle push over a lossy ~2 B/s mock
-    /// carrier through the real [`DtnLoop`], B ingests it and returns a receipt, A
-    /// correlates it and marks the row delivered — exactly once — and a forged or
-    /// duplicate receipt afterward does not disturb it.
+    /// carrier through the real [`DtnLoop`], B ingests it and returns an answer,
+    /// A matches it and marks the row answered — exactly once — and the same
+    /// answer afterward does not disturb it.
     #[tokio::test]
     async fn hermetic_originate_ingest_receipt_delivered_under_loss() {
         let clock = Clock::manual(1000);
@@ -342,7 +344,9 @@ mod tests {
             .call(rpc::Request {
                 id: "0".into(),
                 method: "enroll".into(),
-                params: serde_json::json!({ "address": sender.to_string() }),
+                params: serde_json::json!({
+                    "address": Address::from_public_key(sender.public_key()).to_string()
+                }),
             })
             .await
             .unwrap();
@@ -367,41 +371,41 @@ mod tests {
             clock.set(now);
             a.step(now, &core_a, &mut rx_a).await;
             b.step(now, &core_b, &mut rx_b).await;
-            if push_state(&core_a, &push_id).await.as_deref() == Some("delivered") {
+            if push_state(&core_a, &push_id).await.as_deref() == Some("answered") {
                 delivered = true;
                 break;
             }
         }
         assert!(delivered, "the push must be delivered within the sim bound");
 
-        // B admitted the record — the delivered receipt summarizes one admission,
-        // so B's log contains the pushed record (not merely a receipt round-trip).
-        let result = core_a
-            .call(rpc::Request {
-                id: "1".into(),
-                method: "dtn_pushes".into(),
-                params: serde_json::json!({}),
-            })
-            .await
-            .unwrap();
-        assert_eq!(result["pushes"][0]["receipt_summary"], "1 admitted");
-
-        // A forged receipt (wrong signer) does not disturb the delivered row, and a
-        // duplicate genuine receipt is a no-op.
-        let forged = {
-            use rrn_protocol::receipt::{self, DeliveryReceipt};
-            let bogus = DeliveryReceipt {
-                station: Address::from_public_key(Keypair::generate().public_key()),
-                outcomes: vec![],
-                received_at: 1000,
-            };
-            receipt::encode_signed(&SignedPayload::sign(bogus, &Keypair::generate()))
+        // B admitted the record: the answer A holds for its member says so.
+        let ask = |method: &str| rpc::Request {
+            id: "1".into(),
+            method: method.into(),
+            params: serde_json::json!({}),
         };
-        assert!(!core_a.dtn_receipt(forged, Endpoint::new("b")).await);
+        let held = core_a.call(ask("dtn_answers")).await.unwrap();
+        let answer = unhex(held["answers_hex"][0].as_str().unwrap()).unwrap();
+        let station_b: Address = core_b.call(ask("whoami")).await.unwrap()["address"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let opened = SealedAnswer::parse(answer.clone())
+            .unwrap()
+            .open(sender.secret_key(), station_b.public_key())
+            .unwrap();
+        assert!(matches!(
+            opened.receipt.payload.outcomes[0].disposition,
+            Disposition::Admitted { .. }
+        ));
+
+        // The same answer again does not disturb the answered row.
+        assert!(!core_a.dtn_receipt(answer, Endpoint::new("b")).await);
         assert_eq!(
             push_state(&core_a, &push_id).await.as_deref(),
-            Some("delivered"),
-            "still delivered exactly once"
+            Some("answered"),
+            "still answered exactly once"
         );
     }
 
@@ -459,8 +463,8 @@ mod tests {
         }
         assert_ne!(
             push_state(&core_a, &push_id).await.as_deref(),
-            Some("delivered"),
-            "not delivered before the restart"
+            Some("answered"),
+            "not answered before the restart"
         );
 
         // A fresh loop (empty cache) re-sends the pending row from the table.
@@ -476,7 +480,7 @@ mod tests {
             clock.set(now);
             a2.step(now, &core_a, &mut rx_a).await;
             b.step(now, &core_b, &mut rx_b).await;
-            if push_state(&core_a, &push_id).await.as_deref() == Some("delivered") {
+            if push_state(&core_a, &push_id).await.as_deref() == Some("answered") {
                 delivered = true;
                 break;
             }

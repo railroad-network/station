@@ -14,8 +14,8 @@
 //! Four families of signed bytes cross on paper, each with its own prefix so one
 //! scanner entry point ([`classify`]) can route a scanned string without guessing:
 //!
-//! - **Multi-part payloads** — [`crate::bundle::Bundle`]s and receipt envelopes
-//!   ([`crate::receipt::encode_signed`]) exceed one QR's practical capacity, so
+//! - **Multi-part payloads** — [`crate::bundle::Bundle`]s and sealed receipts
+//!   ([`crate::delivery::SealedAnswer`]) exceed one QR's practical capacity, so
 //!   they are split into ordered **paper chunks** under the [`MULTIPART_PREFIX`]
 //!   (`rrnp:`) and rebuilt by a [`PaperReassembler`].
 //! - **Certificates** — a station-signed `HeadroomCertificate` (`rrn_ledger`) envelope
@@ -261,7 +261,7 @@ pub enum PaperError {
 pub enum PaperKind {
     /// A [`crate::bundle::Bundle`] — kind letter `b`.
     Bundle,
-    /// A receipt envelope ([`crate::receipt::encode_signed`]) — kind letter `r`.
+    /// A sealed receipt ([`crate::delivery::SealedAnswer`]) — kind letter `r`.
     Receipt,
     /// A [`SpendVoucher`] too large for a single QR — kind letter `s`.
     SpendVoucher,
@@ -379,7 +379,13 @@ fn decode_single_qr(s: &str, prefix: &str) -> Result<Vec<u8>, PaperError> {
 /// base64url characters of its 32-byte Blake3 hash. Not an integrity proof — see
 /// the module docs.
 pub fn payload_id8(payload: &[u8]) -> String {
-    let full = b64u_encode(&Hash::of(payload).to_bytes());
+    hash_id8(&Hash::of(payload))
+}
+
+/// [`payload_id8`] of the payload `hash` names: how a sheet is referred to when
+/// only its hash is at hand, as in an answer's delivery id.
+pub fn hash_id8(hash: &Hash) -> String {
+    let full = b64u_encode(&hash.to_bytes());
     // Blake3 is 32 bytes ⇒ 43 base64url chars, always ≥ PAYLOAD_ID8_LEN; the chars
     // are ASCII so byte-slicing is char-safe.
     full[..PAYLOAD_ID8_LEN].to_string()

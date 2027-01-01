@@ -89,6 +89,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "receipt_deliveries_by_receipt",
         sql: include_str!("../migrations/0013_receipt_deliveries_by_receipt.sql"),
     },
+    Migration {
+        version: 14,
+        name: "receipt_owners",
+        sql: include_str!("../migrations/0014_receipt_owners.sql"),
+    },
 ];
 
 /// Applies every migration that has not yet been recorded, in order.

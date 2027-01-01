@@ -361,11 +361,11 @@ source "$HOME/rrn-field.env"; export A="$HOME/rrn-sender"
 "$FIELD" --role sender --data-dir "$A" \
     --peer <receiver-destination-hex> \
     --bundle "$HOME/rrn-out/payload.bundle"
-"$RRN" --socket "$A/station.sock" dtn status    # the push moves queued → delivered, receipt correlated
+"$RRN" --socket "$A/station.sock" dtn status    # the push moves pending → answered
 ```
 
 When the script prints `ALL STAGES PASSED`, note the **new** push id and the wall-clock from
-push to `delivered`. Go to §F.
+push to `answered`. Go to §F.
 
 ---
 
@@ -383,7 +383,7 @@ retransmit counts.
 Move Machine A (radio) to real separation.
 
 ⚠️ **You MUST sign and export a FRESH bundle for the field run.** `dtn push` is idempotent on
-the bundle's content hash: re-pushing the *same* `payload.bundle` returns the old `delivered`
+the bundle's content hash: re-pushing the *same* `payload.bundle` returns the old `answered`
 row instantly, so the sender would print a false PASS with nothing crossing the radio while the
 receiver times out. So on Machine A, before the field push:
 
@@ -427,7 +427,7 @@ Fill this table and give it to the human to paste into the tracking issue.
 | `field-test-lora.sh` result | PASS / FAIL | PASS / FAIL |
 | New push id on the sender (not a re-push) | | |
 | Bundle ingested on B (Stage 3 green) | yes / no | yes / no |
-| Receipt returned to A (`dtn status` delivered) | yes / no | yes / no |
+| Answer returned to A (`dtn status` answered) | yes / no | yes / no |
 | Optional: settlement observed on writer (§R5) | yes / no / n/a | yes / no / n/a |
 | `raw_bytes_per_sec`, if set from F3 | | |
 | Soak: money-bearing record loss (F4) | none / __ | none / __ |
@@ -436,10 +436,10 @@ Fill this table and give it to the human to paste into the tracking issue.
 
 ## Scope reminder (do not overreach)
 
-- The acceptance bar is the **DTN bundle-push + receipt** path. The receipt returns to the
-  *member* the normal way (`rrn wallet sync` over LAN, or a courier carrying
-  `rrn paper export-receipts`), **not** from `rrn dtn status` (which shows only a one-line
-  summary). A full settlement (§R5) is optional and observed on the writer with `rrn balance`.
+- The acceptance bar is the **DTN bundle-push + receipt** path. The answer is sealed to the
+  *member*, who gets their receipt by `rrn wallet sync` over LAN, a courier carrying
+  `rrn paper export-receipts`, or `rrn dtn answers` on A. `rrn dtn status` says only that an
+  answer came. A full settlement (§R5) is optional and observed on the writer with `rrn balance`.
 - Region/spectrum compliance is the human's responsibility. Never invent a transmit frequency
   or power; both are §1 STOP gates.
 - Not in scope: multi-hop mesh, antenna/RF tuning, mobile-to-station radio (phones use

@@ -149,7 +149,7 @@ say "Operator exports the delivery receipt for the member to carry back"
 "$RRN" --socket "$OP_SOCK" paper export-receipts --author "$PHONE_ADDR" --out "$BACK"
 
 say "The courier carries the receipt back; the phone reads it"
-"$PHONE" read-receipt "$BACK/receipts.txt"
+"$PHONE" read-receipt "$PHONE_KEY" "$OP_ADDR" "$BACK/receipts.txt"
 
 # --- 5. credential + certificate cards --------------------------------------
 

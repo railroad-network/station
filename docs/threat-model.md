@@ -190,10 +190,11 @@ new surface, STRIDE by STRIDE:
   state that leaves the already-applied penalty standing, never to a verdict no
   juror signed.
 - **Information disclosure.** This is where Phase 2 traded most. Bundles,
-  receipts, vouchers, and sheets are **not encrypted**. Their records are signed.
+  vouchers, and the sheets that carry them are **not encrypted**. Their records
+  are signed.
   Whoever holds a bundle or a voucher reads who paid whom, how much, and the
-  note, although members' payments are otherwise private from each other. A receipt carries
-  record hashes and outcomes, with no names or amounts. SMS is cleartext to the
+  note, although members' payments are otherwise private from each other. A carried
+  receipt is sealed to its author (ADR-0047). SMS is cleartext to the
   phone network and exposes which numbers talk to the station. Reticulum
   encrypts between two stations' adapters, so radio exposes traffic timing and
   the transmitter's location to a listener. The residual is accepted, with
@@ -1967,18 +1968,16 @@ ingest path against oversized carriage.
   vote or dispute in it. Over the member channel a payment is private to its two
   parties unless it is disputed or is evidence in a case (see **Reading another
   member's money**).
-- *Mitigation:* none yet. Bundles and delivery receipts are not encrypted on
-  paper, SMS, or a courier's drive. The sealed form is specified and built (see
-  [Sealed delivery and answer](#sealed-delivery-and-answer-adr-0047)), and no
-  carrier uses it. The runbook advises a sealed envelope and a
+- *Mitigation:* none yet for bundles, which are not encrypted on paper, SMS, or a
+  courier's drive. Their sealed form is specified and built (see [Sealed delivery
+  and answer](#sealed-delivery-and-answer-adr-0047)), and no carrier uses it.
+  Delivery receipts are carried sealed. The runbook advises a sealed envelope and a
   courier the member is content to show the sheet to. Over Reticulum the link
   between the two stations' adapters is encrypted (see [DTN transport over a
   constrained carrier](#dtn-transport-over-a-constrained-carrier-station-adr-00130026)).
 - *Residual risk (accepted for Phase 2):* the holder of a bundle reads its
-  records. The holder of a receipt reads record hashes, outcomes, and refusal
-  reasons, with no names or amounts; `debt-floor` says a member was at their
-  credit limit to whoever knows whose receipt it is. The SMS carrier exposes all
-  of this to the phone network (see [SMS as a DTN
+  records. The holder of a carried receipt sees which delivery it names and its
+  length. The SMS carrier exposes all of this to the phone network (see [SMS as a DTN
   carrier](#sms-as-a-dtn-carrier-station)).
 
 #### Denial of service
@@ -2006,8 +2005,8 @@ ingest path against oversized carriage.
 #### Sealed delivery and answer (ADR-0047)
 
 *The format is built ([`delivery`](../crates/rrn-protocol/src/delivery.rs),
-`docs/spec/sealed-delivery.md`); no carrier writes or reads it yet, so nothing
-carried is protected by it today.*
+`docs/spec/sealed-delivery.md`). Carried receipts are sealed. Bundles are not
+yet, so what a bundle says is not protected.*
 
 **Assets:** what a bundle and a receipt say, against whoever only carries them.
 
@@ -4856,8 +4855,8 @@ station queues one **receipt-delivery** row per reported record
 (`receipt_deliveries`, migration 0007), keyed by record hash and pointing at the
 already-stored `issued_receipts` row. Two fetch surfaces then let those receipts
 travel home: a **courier fetch** — the operator/Unix-socket `receipts_fetch`, or
-a bulk empty-`authors` fetch — hands out pending receipts for records authored by
-*anyone*, so a device syncing at the station can carry another member's receipt
+a bulk empty-`authors` fetch — hands out pending receipts, each sealed to its
+author, for records authored by *anyone*, so a device syncing at the station can carry another member's receipt
 back to the valley; and an **author fetch** — the paired mobile's sealed-channel
 `receipts_fetch`, scoped to the authenticated signer, and the operator's own
 `receipts_ack` — which additionally *confirms* delivery. A confirmed row is
@@ -4872,20 +4871,19 @@ single-threaded core under fetch traffic; the confidentiality boundary of what a
 receipt discloses.
 
 - *Disclosure — an anonymous courier reads receipts for others.* A courier fetch
-  returns full receipts for records it did not author (record hashes + admitted/
-  known/refused outcomes). A delivery row is only ever queued for a record whose
+  returns each receipt sealed to its author (ADR-0047), holding that author's
+  outcomes alone: where one bundle had several authors, the station signs a
+  receipt for each. A paired member who carries others' records gets the same
+  sealed answers, and no receipt of theirs. A delivery row is only ever queued for a record whose
   author is **cryptographically attested** — the ingest queues a row solely for
   an entry that passed `outbox::validate` (author == outer signer; a
   bad-signature entry gets a refusal and *no* row), so a courier can never seed a
   spoofed receipt into a victim's queue, and every disclosed outcome is a fact
   about a record its author genuinely signed. The courier is a dumb carrier by
-  design (ADR-0008/0013) — it moves bytes it cannot forge or alter (the station
-  signature covers the receipt; ADR-0002). *Residual:* receipts are **not
-  sealed** to the author, so a courier learns the record hashes, their outcomes,
-  and the refusal reasons. A receipt names no member and shows no amount, but a
-  courier who knows whose it is learns, for example, that a `debt-floor` refusal
-  put that member at their credit limit. Sealed receipts are backlog. At
-  20-member pilot scale this is the accepted posture.
+  design (ADR-0008/0013) — it moves bytes it cannot read, and cannot alter
+  without the station signature inside failing. *Residual:* the courier sees
+  which delivery an answer names and how long it is, and the operator's screen
+  shows which member each is for.
 - *Repudiation — a malicious courier drops a receipt it carried.* A courier that
   fetches a receipt and never delivers it, or discards it, cannot suppress it:
   the delivery row stays **unconfirmed** (only the author's own authenticated
@@ -4951,11 +4949,12 @@ core against malformed scanned input; the invariant that the CLI remains a
   every DTN bundle, so a tampered entry is refused `BadSignature` exactly as on
   the radio path — paper adds no bypass. `show` verifies every signature it can
   offline (`outbox::validate` per bundle entry; `SignedPayload::verify` for
-  receipts and certificates) before printing a word, and flags any entry whose
-  signature does not hold. A station-signed artifact (certificate, receipt, a
-  voucher's certificate) is reported `verified` only when its signer is the
-  station given with `--station`, and a receipt must also name that station; a
-  spend voucher's verdict is the shared receiver check
+  certificates) before printing a word, and flags any entry whose signature does
+  not hold. A station-signed artifact (a certificate, a voucher's certificate) is
+  reported `verified` only when its signer is the station given with
+  `--station`. A carried receipt is sealed to its member, so `show` reports only
+  the delivery it names; the member's wallet checks the station's signature
+  (ADR-0047). A spend voucher's verdict is the shared receiver check
   (`rrn_ledger::offline_spend::verify_offline_spend`, the one the FFI's
   `offline_spend_verify` calls), run only with both `--station` and `--receiver`.
   A payment note is checked for its sender's signature, its expiry and, with
@@ -4997,8 +4996,8 @@ core against malformed scanned input; the invariant that the CLI remains a
   `rrn-mobile-ffi` (ADR-0006).
 - *Disclosure — a lost or photographed sheet.* A sheet is not
   encrypted. A bundle, a spend voucher or a payment note shows who paid whom,
-  how much, and the memo; a receipt shows record hashes, outcomes, and refusal reasons; a
-  certificate card shows the member's address and cap; a credential card shows
+  how much, and the memo; a receipt shows only the sheet it answers and its size
+  (ADR-0047); a certificate card shows the member's address and cap; a credential card shows
   an address, and a name if one was given. A lost sheet costs no funds. The runbook advises a sealed envelope
   and a courier the member is content to show it to.
 
@@ -5157,11 +5156,12 @@ now runs a second, unaudited runtime and process.
   a federation ever grows into a regime where destination-hash collisions become
   plausible. The adapter's announcements are not encrypted and carry the name
   `rrn-station`, so a listener learns that the endpoint is one of these stations.
-  Bundles and receipts have no app-layer seal: on this carrier their
-  confidentiality rests on Reticulum's link encryption between the two adapters
+  Bundles have no app-layer seal: on this carrier their confidentiality rests on
+  Reticulum's link encryption between the two adapters
   (Ed25519/X25519, AES-256-CBC + HMAC). That keeps a listener or a relay node
   from reading them, but this project has not audited it and does not count it as
-  a boundary (ADR-0013). The operators of both stations read what is sent.
+  a boundary (ADR-0013). The operators of both stations read a bundle sent this
+  way; a receipt is sealed to its member (ADR-0047).
 
 #### The physical radio interface — spectrum misuse and RF exposure
 
@@ -5180,7 +5180,8 @@ now runs a second, unaudited runtime and process.
   integrity is unchanged by the carrier being a radio: bundles are signed
   per-entry at the app layer (ADR-0002/0020). RF interception yields metadata:
   Reticulum encrypts bundles and receipts between the two stations' adapters, and
-  that link encryption is their only confidentiality on the air.
+  that link encryption is a bundle's only confidentiality on the air; a receipt is
+  also sealed to its member.
 - *Mitigation — airtime:* by default nothing limits how long the radio is on
   air (ADR-0013 Clarification). The station paces the frames it hands to
   Reticulum, by default at half of what the channel carries with the replies
@@ -5290,21 +5291,20 @@ correctness of identity→destination routing.
   retrying and the payment is silently lost; or it induces the sender's outbound
   queue to exhaust memory / amplify traffic.
 - *Mitigation:* a station that *originates* a push tracks it in a local, unsigned
-  `dtn_pushes` row and marks it delivered only when a returned receipt clears
-  **every** check: the receipt must verify, be signed by the very station it names
-  (`signer == payload.station`), enumerate the **exact presented record set** (its
-  record-list hash — a pure function of the ordered record hashes — is the push
-  id, so a receipt for a different record set correlates to nothing; it is
-  deliberately not the receiver's envelope-keyed receipt-cache key, which a
-  receipt cannot reproduce), arrive from
-  the **peer we pushed to** (`Completed.source`), and — when the push was addressed
-  by `rrn_address` — be signed by the **expected station** resolved from the
-  binding directory. Any mismatch is logged and ignored (dumb carrier; ADR-0013).
-  Correlation is idempotent: a re-sent receipt after a lost ack, or a duplicate, is
-  a no-op, never a second state change. Outbound-queue exhaustion is bounded — the
+  `dtn_pushes` row and marks it answered only when a sealed answer naming that
+  push's delivery id (the hash of the bytes sent) arrives from the **peer we
+  pushed to** (`Completed.source`). Anything else is logged and ignored (dumb
+  carrier; ADR-0013). Correlation is idempotent: an answer sent again after a lost
+  ack is a no-op, never a second state change. Outbound-queue exhaustion is bounded — the
   wake channel is a fixed-size best-effort signal (a full channel drops the signal,
   never blocks; the durable row is re-scanned), and a re-presented bundle costs the
   receiver only `known` outcomes (ADR-0020 §3), never a second admission.
+- *Residual — a forged answer:* the answer is sealed to the member, so the
+  sending station **cannot check it** (ADR-0047). The peer, or a radio helper that
+  has been taken over, can make up an answer to a push it received; the row then
+  reads "answered" and is no longer re-sent. `rrn dtn status` says "not checked",
+  and the member learns the truth from their own receipt or `sync`: nothing they
+  hold changes until a receipt signed by the station reaches them.
 - *Residual — a peer that ingests but withholds a receipt:* an availability
   residual, not an integrity one. The push row stays `pending`, is re-sent on every
   loop start and on the periodic re-scan (`[lora] push_rescan_secs`), and after
@@ -6078,12 +6078,12 @@ entry citing its ADR or the section that owns it.
   is unreachable; members' outboxes preserve everything signed, and recovery is
   ADR-0016 restore plus outbox replay (or the ADR-0024 ceremony). Multi-station
   availability is Phase 3.
-- **Bundles, receipts, vouchers, and sheets are readable by whoever holds
-  them**; SMS is cleartext to the phone network and exposes which numbers talk to
+- **Bundles, vouchers, and the sheets that carry them are readable by whoever
+  holds them**; SMS is cleartext to the phone network and exposes which numbers talk to
   the station. A bundle or a voucher shows payments with amounts and memos that
   members cannot otherwise read of each other outside a dispute or a case
   (`rrn-protocol` Information disclosure; `docs/spec/sms-carrier.md` §6).
-  Sealing is backlog.
+  Receipts are sealed (ADR-0047); sealing bundles is not built.
 - **Radio exposes traffic timing and the transmitter's location**, jamming is
   unmitigable at the transport layer, and spectrum compliance is the operator's
   per geography, with no transmit limit unless they set one

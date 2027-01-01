@@ -6,8 +6,8 @@
 //!    one-station community where a **cert-backed offline spend** reaches the
 //!    station *only* over SMS (chunked through the [`SmsRelay`] + a lossy
 //!    [`MockSmsGateway`], never the socket `bundle_submit`), is ingested, settles
-//!    after the window, and whose signed delivery receipt makes the return trip over
-//!    SMS and reassembles on the member side.
+//!    after the window, and whose sealed answers make the return trip over SMS and
+//!    open on the member side.
 //! 2. [`sms_binding_admits_via_ingest_and_flips_the_registry`] — a member-signed
 //!    `rrn.net.sms_binding` admitted through the normal DTN front door flips the
 //!    station's log-derived sender registry, and a binding signed by the wrong key
@@ -35,11 +35,12 @@ use rrn_ledger::transaction::{
 use rrn_protocol::airtime::Priority;
 use rrn_protocol::binding::SmsBinding;
 use rrn_protocol::bundle::{Bundle, EntryEnvelope};
+use rrn_protocol::delivery::SealedAnswer;
 use rrn_protocol::outbox::{OutboxEntry, SignedOutboxEntry};
 use rrn_protocol::paper::{
     encode_chunks_with_budget, sms_chunk_budget_bytes, PaperKind, PaperReassembler,
 };
-use rrn_protocol::receipt::{self, Disposition};
+use rrn_protocol::receipt::{Disposition, SignedReceipt};
 use rrn_station::rpc::{BalanceResult, CertRequestResult};
 use rrn_station::rpc_client::UnixClient;
 use rrn_station::sms::{
@@ -53,6 +54,33 @@ const PASSPHRASE: &str = "sms-carrier-passphrase";
 const START: i64 = 1_000_000;
 const WINDOW: u64 = 60;
 const MEMBER: &str = "+15550100200";
+
+/// The receipt in a sealed answer, opened by the member it answers.
+fn opened(answer: Vec<u8>, member: &Keypair, station: &Keypair) -> SignedReceipt {
+    SealedAnswer::parse(answer)
+        .unwrap()
+        .open(member.secret_key(), &station.public_key())
+        .unwrap()
+        .receipt
+}
+
+/// Opens `answer` for whichever of `members` it answers and keeps the receipt,
+/// once. Panics if it opens for none.
+fn collect_answer(
+    held: &mut Vec<SignedReceipt>,
+    answer: Vec<u8>,
+    members: &[&Keypair],
+    station: &Keypair,
+) {
+    let answer = SealedAnswer::parse(answer).unwrap();
+    let opened = members
+        .iter()
+        .find_map(|m| answer.open(m.secret_key(), &station.public_key()).ok())
+        .expect("an answer opens for its author");
+    if !held.contains(&opened.receipt) {
+        held.push(opened.receipt);
+    }
+}
 
 fn addr(k: &Keypair) -> Address {
     Address::from_public_key(k.public_key())
@@ -205,30 +233,28 @@ async fn run_cert_spend_over_sms() {
     );
     let bound = BoundSenders::new(); // open mode
 
-    // Drive re-send rounds until the station-signed receipt reassembles on the
-    // member side. SMS has no ack: the member re-texts the bundle each round; the
-    // station re-ingests idempotently and re-queues the (cached) receipt, which the
-    // carrier eventually carries back intact. A persistent member-side reassembler
+    // Drive re-send rounds until both sealed answers reassemble on the member
+    // side. SMS has no ack: the member re-texts the bundle each round; the
+    // station re-ingests idempotently and queues the same receipts, sealed again,
+    // which the carrier eventually carries back intact. A persistent member-side reassembler
     // fed the *new* texts each round gets the HashMismatch-reset recovery a real
     // receiver has.
     let now = clock.now();
     let mut member_re = PaperReassembler::new();
     let mut consumed = 0usize;
-    let mut receipt_bytes = None;
+    let mut receipts: Vec<SignedReceipt> = Vec::new();
     for _round in 0..600 {
         for text in &chunks {
             relay.gateway().push_inbound(&member, text, now);
         }
         for c in relay.poll(now, &bound).unwrap() {
             assert_eq!(c.kind, PaperKind::Bundle);
-            let receipt = station
-                .core()
-                .ingest_bundle_bytes(c.bytes)
-                .await
-                .expect("bundle ingests to a receipt");
-            relay
-                .queue_payload(&member, PaperKind::Receipt, &receipt, Priority::Economic)
-                .unwrap();
+            // One sealed answer for each of the two authors.
+            for answer in station.core().ingest_bundle_bytes(c.bytes).await {
+                relay
+                    .queue_payload(&member, PaperKind::Receipt, &answer, Priority::Economic)
+                    .unwrap();
+            }
         }
         relay.pump(now);
         // Feed only the newly-arrived station→member texts into the reassembler.
@@ -236,23 +262,25 @@ async fn run_cert_spend_over_sms() {
         for line in sent.iter().skip(consumed) {
             if let Ok(Some((kind, bytes))) = member_re.accept(line) {
                 if kind == PaperKind::Receipt {
-                    receipt_bytes = Some(bytes);
+                    collect_answer(&mut receipts, bytes, &[&operator, &b], &operator);
                 }
             }
         }
         consumed = sent.len();
-        if receipt_bytes.is_some() {
+        if receipts.len() == 2 {
             break;
         }
     }
 
-    // The receipt returned over SMS, verifies, and reports both records admitted.
-    let signed = receipt::decode_signed(&receipt_bytes.expect("receipt returns over SMS")).unwrap();
-    assert!(signed.verify().is_ok(), "the returned receipt must verify");
-    assert_eq!(signed.payload.outcomes.len(), 2);
-    for o in &signed.payload.outcomes {
+    // Each author's answer returned over SMS and reports their record admitted.
+    assert_eq!(receipts.len(), 2, "both answers return over SMS");
+    for signed in &receipts {
+        assert_eq!(signed.payload.outcomes.len(), 1);
         assert!(
-            matches!(o.disposition, Disposition::Admitted { .. }),
+            matches!(
+                signed.payload.outcomes[0].disposition,
+                Disposition::Admitted { .. }
+            ),
             "each record admitted over the SMS carrier"
         );
     }
@@ -269,7 +297,7 @@ async fn run_cert_spend_over_sms() {
 #[tokio::test]
 async fn sms_binding_admits_via_ingest_and_flips_the_registry() {
     let dir = tempfile::tempdir().unwrap();
-    let (station, _operator, client) = spawn_station(dir.path()).await;
+    let (station, operator, client) = spawn_station(dir.path()).await;
     let now = station.clock().now();
     let member = Msisdn::parse(MEMBER).unwrap();
 
@@ -307,12 +335,8 @@ async fn sms_binding_admits_via_ingest_and_flips_the_registry() {
         now,
     )
     .encode();
-    let receipt = station
-        .core()
-        .ingest_bundle_bytes(forged_bundle)
-        .await
-        .unwrap();
-    let signed = receipt::decode_signed(&receipt).unwrap();
+    let answers = station.core().ingest_bundle_bytes(forged_bundle).await;
+    let signed = opened(answers[0].clone(), &mallory, &operator);
     assert!(
         matches!(
             signed.payload.outcomes[0].disposition,
@@ -335,8 +359,9 @@ async fn sms_binding_admits_via_ingest_and_flips_the_registry() {
         now,
     )
     .encode();
-    let first_receipt = station.core().ingest_bundle_bytes(bundle).await.unwrap();
-    let signed = receipt::decode_signed(&first_receipt).unwrap();
+    let answers = station.core().ingest_bundle_bytes(bundle).await;
+    let signed = opened(answers[0].clone(), &b, &operator);
+    let first_receipt = signed.clone();
     assert!(
         matches!(
             signed.payload.outcomes[0].disposition,
@@ -365,9 +390,10 @@ async fn sms_binding_admits_via_ingest_and_flips_the_registry() {
         now,
     )
     .encode();
-    let replay = station.core().ingest_bundle_bytes(again).await.unwrap();
+    let replay = station.core().ingest_bundle_bytes(again).await;
     assert_eq!(
-        replay, first_receipt,
+        opened(replay[0].clone(), &b, &operator),
+        first_receipt,
         "a byte-identical re-ingest replays the cached receipt verbatim"
     );
     assert_eq!(station.core().sms_bound_senders().await.len(), 1);
@@ -392,12 +418,8 @@ async fn sms_binding_admits_via_ingest_and_flips_the_registry() {
         now + 10,
     )
     .encode();
-    let receipt = station
-        .core()
-        .ingest_bundle_bytes(rebind_bundle)
-        .await
-        .unwrap();
-    let signed = receipt::decode_signed(&receipt).unwrap();
+    let answers = station.core().ingest_bundle_bytes(rebind_bundle).await;
+    let signed = opened(answers[0].clone(), &b, &operator);
     assert!(
         matches!(
             signed.payload.outcomes[0].disposition,
@@ -511,18 +533,19 @@ async fn run_gateway_loop_bridge() {
         sd_rx,
     ));
 
-    // The loop should ingest and text the receipt back within a few 1s ticks.
-    let mut receipt = None;
+    // The loop should ingest and text both answers back within a few 1s ticks.
+    let mut receipts: Vec<SignedReceipt> = Vec::new();
     for _ in 0..80 {
+        receipts.clear();
         let mut re = PaperReassembler::new();
         for line in gateway.sent_to(&member) {
             if let Ok(Some((kind, bytes))) = re.accept(&line) {
                 if kind == PaperKind::Receipt {
-                    receipt = Some(bytes);
+                    collect_answer(&mut receipts, bytes, &[&operator, &b], &operator);
                 }
             }
         }
-        if receipt.is_some() {
+        if receipts.len() == 2 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -530,10 +553,8 @@ async fn run_gateway_loop_bridge() {
     let _ = sd_tx.send(true);
     let _ = handle.await;
 
-    let signed = receipt::decode_signed(&receipt.expect("the loop texts a receipt back")).unwrap();
-    assert!(signed.verify().is_ok());
-    assert_eq!(signed.payload.outcomes.len(), 2);
-    for o in &signed.payload.outcomes {
+    assert_eq!(receipts.len(), 2, "the loop texts both answers back");
+    for o in receipts.iter().flat_map(|r| &r.payload.outcomes) {
         assert!(matches!(o.disposition, Disposition::Admitted { .. }));
     }
 

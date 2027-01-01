@@ -243,10 +243,11 @@ Alongside the Reticulum tools, the station reports its own view:
 - `rrn status` — the daemon's health, including the connectivity block: whether the
   sidecar is running, whether the station currently believes it has a path out,
   and whether the radio adapter is running or `restarting` (with the reason).
-- `rrn dtn status` — every tracked outbound push: peer, record count, state
-  (`queued` / `delivered` / `abandoned`), attempt count, and the correlated
-  delivery receipt's outcome. This is where you watch a record you pushed cross the
-  radio and its receipt come back.
+- `rrn dtn status` — every tracked outbound push: peer, sheet id, record count,
+  state (`pending` / `answered, not checked` / `abandoned`) and attempt count. This
+  is where you watch a record you pushed cross the radio and an answer come back.
+  The answer is sealed to the member who wrote the bundle; `rrn dtn answers
+  --out <dir>` writes it out for them.
 
 ### The scripted acceptance run
 
@@ -278,8 +279,8 @@ Run the **receiver** first: its Stage 2 prints this station's LXMF destination h
 (derived from `<data_dir>/reticulum/adapter.identity`, the value the adapter
 announces on the air). Copy that hex to the sender's `--peer`. The sender then
 pushes the bundle (`rrn dtn push`) and polls `rrn dtn status` until the push shows
-**delivered** with a correlated receipt; the receiver waits for the bundle to
-arrive and ingest (the station returns its signed receipt automatically). Timeouts
+**answered**; the receiver waits for the bundle to arrive and ingest (the station
+returns its answer automatically). Timeouts
 are minute-scale because radio is slow.
 
 > Passing an `rrn1…` address to `--peer` instead of the hex only works once the
@@ -301,13 +302,14 @@ are minute-scale because radio is slow.
 > resulting `payload.bundle` with `rrn dtn push --peer <hex> --bundle
 > payload.bundle`. The receiving member confirms with their own `rrn wallet`.
 >
-> **Carrying the receipt back.** `rrn dtn status` on the sender shows only a
-> one-line `receipt_summary` for a delivered push, not the receipt bytes, so the
-> member does *not* apply a receipt from `dtn status`. The receiving member gets
-> its station-signed receipt the normal way — `rrn wallet sync` when it can reach
-> the writer's LAN, or a courier carrying `rrn paper export-receipts` output from
-> the writer, applied with `rrn wallet receipts apply`. Settlement is observed on
-> the writer (`rrn balance`). The human field sign-off is still what remains.
+> **Carrying the receipt back.** The answer that comes back is sealed to the
+> member who wrote the bundle (ADR-0047). The sender's station cannot read it, so
+> `rrn dtn status` says only that an answer came, and has not checked it.
+> `rrn dtn answers --out <dir>` writes the answers as sheets for their members,
+> who apply them with `rrn wallet receipts apply`. A member can also get the
+> receipt from the writer: `rrn wallet sync` on its LAN, or a courier carrying
+> `rrn paper export-receipts` output. Settlement is observed on the writer
+> (`rrn balance`). The human field sign-off is still what remains.
 
 ### Troubleshooting
 
@@ -348,7 +350,7 @@ its receipt, not a payment settled over radio; see the scope note in §4.)
       (b) real range ≥ 1 km if feasible; record RSSI/SNR (from `rnstatus`),
       wall-clock sync latency, and any retransmit counts.
 - [ ] A real signed record batch crosses from A to B over LoRa, byte-identical, and
-      its receipt returns (`rrn dtn status` shows it delivered).
+      its answer returns (`rrn dtn status` shows it answered).
 - [ ] Measure **airtime per frame**. With both stations running and idle, note the
       1-hour `Airtime` in the sender's `rnstatus`, push one bundle, wait for the
       receipt and read it again. Each 1 % of difference is 36 seconds on air.
@@ -364,7 +366,7 @@ its receipt, not a payment settled over radio; see the scope note in §4.)
       both in range, have each push fresh bundles to the other as fast as they are
       delivered, for an hour. Record the bundles delivered each way, each
       station's 1-hour `Airtime` and `Ch. Load` from `rnstatus`, and any push that
-      did not end `delivered`.
+      did not end `answered`.
 - [ ] Soak test: a multi-hour run at field distance with periodic record batches,
       confirming no money-bearing record is lost (couriers and paper remain the
       fallback if the link drops).

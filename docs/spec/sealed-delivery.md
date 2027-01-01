@@ -1,7 +1,8 @@
 # Sealed deliveries and answers
 
-**Status:** the format is implemented in `rrn_protocol::delivery`. **No carrier
-writes or reads it yet**: bundles and receipts still travel unsealed, as
+**Status:** implemented in `rrn_protocol::delivery`. **Answers** are carried
+sealed on paper, in files, by text message and over the radio. **Deliveries are
+not yet**: bundles still travel unsealed, as
 [`dtn-bundles.md`](dtn-bundles.md) describes. · **ADR:**
 [0047](../adr/0047-a-delivery-and-its-answer-open-only-to-their-reader.md)
 
@@ -92,9 +93,10 @@ answer = 0x02 ‖ delivery id(32) ‖ box( signed receipt bytes ‖ padding )
 travels as (`receipt::encode_signed`). The station's signature on it is the
 **only** signature an answer has.
 
-- **`delivery id`** names the delivery answered, or is 32 zero bytes when the
-  receipt answers none (one fetched or exported for records that did not arrive
-  sealed). It is outside the box and **nothing signs it**. It is a hint for
+- **`delivery id`** names the delivery answered: Blake3 of the bytes that were
+  carried, a sealed delivery or, until deliveries are sealed, the bundle itself.
+  It is 32 zero bytes when the receipt answers none. It is outside the box and
+  **nothing signs it**. It is a hint for
   whoever carries or relays the answer, never proof that a delivery was
   answered: an older genuine answer for the same records can be relabelled. A
   reader goes by the signed receipt, its record hashes and its `received_at`.

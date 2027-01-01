@@ -67,11 +67,12 @@ use rrn_ledger::transaction::{
     TransactionProposal, MAX_MEMO_BYTES,
 };
 use rrn_protocol::bundle::{Bundle, EntryEnvelope, MAX_BUNDLE_BYTES, MAX_BUNDLE_ENTRIES};
+use rrn_protocol::delivery::{DeliveryError, OpenedAnswer, SealedAnswer};
 use rrn_protocol::outbox::OutboxEntry;
 use rrn_protocol::paper::{
     self, classify, PaperKind, PaperPayloadKind, PaperReassembler, SpendVoucher,
 };
-use rrn_protocol::receipt::{self, Disposition, RefusalReason};
+use rrn_protocol::receipt::{self, Disposition, RefusalReason, SignedReceipt};
 use rrn_station::channel_client::{ChannelClient, ChannelClientError};
 use rrn_station::dispute_view::{EquivocationCaseView, EquivocationResolutionView};
 use rrn_station::history::fmt_commons;
@@ -94,6 +95,7 @@ use crate::wallet_guard::{
 };
 use crate::{ColorMode, Format};
 
+mod sheets;
 mod station;
 
 /// The wallet's on-disk metadata schema version.
@@ -563,7 +565,8 @@ pub enum WalletEquivocationCmd {
 /// `rrn wallet receipts …`.
 #[derive(Subcommand)]
 pub enum WalletReceiptsCmd {
-    /// Apply station-signed receipts from scanned QR text or raw bytes.
+    /// Apply the station's receipts, sealed to you, from scanned QR text or hex
+    /// lines. Needs the passphrase, to open them.
     Apply {
         /// One or more files of receipt lines.
         #[arg(long = "in", required = true, num_args = 1..)]
@@ -1963,6 +1966,18 @@ impl Wallet {
             text.push('\n');
             text.push_str(&refused_line(r, now()));
         }
+        let unanswered = self.unanswered_sheets()?;
+        if !unanswered.is_empty() {
+            text.push_str("\nsheets with no carried answer read:");
+        }
+        for sheet in &unanswered {
+            text.push_str(&format!(
+                "\n  {}  written {}  {} record(s)",
+                sheet.sheet,
+                refused::utc(sheet.written_at),
+                sheet.records
+            ));
+        }
         crate::emit(
             fmt,
             &json!({
@@ -1979,6 +1994,7 @@ impl Wallet {
                 "certificates_held": certs,
                 "last_sync_at": last_sync,
                 "refused_payments": refused_json(&refused),
+                "unanswered_sheets": unanswered,
             }),
             |_| Ok(text),
         )
@@ -2890,6 +2906,7 @@ impl Wallet {
             ExportFormat::Bundle => {
                 let path = out.join("payload.bundle");
                 std::fs::write(&path, &bundle_bytes).context("write payload.bundle")?;
+                self.remember_delivery(&bundle_bytes, true)?;
                 crate::emit(
                     fmt,
                     &json!({ "entries": count, "path": path.to_string_lossy() }),
@@ -2905,6 +2922,7 @@ impl Wallet {
                 let lines = paper::encode_chunks(PaperKind::Bundle, &bundle_bytes)
                     .map_err(|e| anyhow!("chunk bundle: {e}"))?;
                 crate::paper::write_lines_and_render(out, "bundle", &lines)?;
+                self.remember_delivery(&bundle_bytes, true)?;
                 crate::emit(
                     fmt,
                     &json!({ "entries": count, "chunks": lines.len(), "out": out.to_string_lossy() }),
@@ -2927,6 +2945,8 @@ impl Wallet {
             return Err(self.nothing_to_send("submit")?);
         }
         let client = self.client()?;
+        // The receipt of this submit may also come back sealed, by courier.
+        self.remember_delivery(&bundle_bytes, false)?;
         // Call the raw client here (not the anyhow-mapping helper) so the typed
         // READ_REPLICA method error can be recognized and re-couriered.
         let nonce = self.next_transport_nonce(now_millis())?;
@@ -2972,13 +2992,80 @@ impl Wallet {
     }
 
     fn cmd_receipts_apply(&self, fmt: Format, files: &[PathBuf]) -> Result<()> {
+        let answers = self.read_answers(files)?;
         let mut applied = 0usize;
-        for bytes in self.read_receipt_payloads(files)? {
-            applied += self.apply_receipt_bytes(&bytes, Answers::Unknown)?;
+        let mut for_another_member = 0usize;
+        if !answers.is_empty() {
+            let keypair = self.unlock()?;
+            for answer in answers {
+                let Some(receipt) = self.open_answer(&answer, &keypair)? else {
+                    for_another_member += 1;
+                    continue;
+                };
+                self.note_unknown_delivery(&answer, &receipt.receipt)?;
+                applied += self.apply_receipt_bytes(&receipt.receipt_bytes, Answers::Unknown)?;
+                if let Some(delivery) = answer.delivery_id() {
+                    self.sheet_answered(&delivery, &receipt.receipt)?;
+                }
+            }
         }
-        crate::emit(fmt, &json!({ "applied": applied }), |_| {
-            Ok(format!("{applied} receipt outcome(s) applied"))
-        })
+        if for_another_member > 0 {
+            eprintln!(
+                "{for_another_member} receipt(s) here are for another member. If a seller \
+                 delivered a payment of yours, `rrn wallet transactions` shows whether the \
+                 station has it; until then, do not pay it again."
+            );
+        }
+        crate::emit(
+            fmt,
+            &json!({ "applied": applied, "for_another_member": for_another_member }),
+            |_| Ok(format!("{applied} receipt outcome(s) applied")),
+        )
+    }
+
+    /// What a carried answer holds, if it is sealed to this member, checked
+    /// against the station this wallet names or one it named before.
+    fn open_answer(&self, answer: &SealedAnswer, key: &Keypair) -> Result<Option<OpenedAnswer>> {
+        let mut stations = vec![self.pin_address()?];
+        for previous in self.previous_stations()? {
+            stations.push(previous.parse().context("read a previous station")?);
+        }
+        for station in &stations {
+            match answer.open(key.secret_key(), station.public_key()) {
+                Ok(opened) => return Ok(Some(opened)),
+                Err(DeliveryError::NotForThisKey) => return Ok(None),
+                Err(DeliveryError::NotFromStation) => {}
+                Err(e) => bail!("malformed delivery receipt: {e}"),
+            }
+        }
+        bail!("receipt is not signed by the pinned station")
+    }
+
+    /// Says so when a refusal of one of this wallet's records answers a delivery
+    /// it did not make, which may have carried another copy's. It only says it:
+    /// what the wallet does with the receipt is the same.
+    fn note_unknown_delivery(&self, answer: &SealedAnswer, receipt: &SignedReceipt) -> Result<()> {
+        let Some(delivery) = answer.delivery_id() else {
+            return Ok(());
+        };
+        if self.made_delivery(&delivery)? {
+            return Ok(());
+        }
+        let rows = OutboxStore::new(&self.db).all_rows(&self.author()?)?;
+        let refuses_ours = receipt.payload.outcomes.iter().any(|o| {
+            matches!(o.disposition, Disposition::Refused { .. })
+                && rows
+                    .iter()
+                    .any(|r| r.record_hash == o.record_hash.to_bytes())
+        });
+        if refuses_ours {
+            eprintln!(
+                "This receipt answers a delivery this wallet has no record of writing (sheet {}), \
+                 so a refusal in it may be about records another copy of your key sent.",
+                paper::hash_id8(&delivery)
+            );
+        }
+        Ok(())
     }
 
     /// Marks one pending, non-proposal outbox row abandoned (local only).
@@ -3611,34 +3698,34 @@ impl Wallet {
         Ok(())
     }
 
-    /// Reassembles receipt payloads from scanned QR text or raw hex/bytes.
-    fn read_receipt_payloads(&self, files: &[PathBuf]) -> Result<Vec<Vec<u8>>> {
+    /// Reads the sealed answers in scanned QR text or hex lines, skipping any
+    /// other line. A receipt that is not sealed is refused: no carrier takes one
+    /// (ADR-0047).
+    fn read_answers(&self, files: &[PathBuf]) -> Result<Vec<SealedAnswer>> {
         let mut out = Vec::new();
         let mut reass = PaperReassembler::new();
         for file in files {
             let text = std::fs::read_to_string(file)
                 .with_context(|| format!("read {}", file.display()))?;
-            for raw in text.lines() {
-                let line = raw.trim();
-                if line.is_empty() {
+            for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                let carried = match classify(line) {
+                    PaperPayloadKind::Multipart => match reass.accept(line) {
+                        Ok(Some((PaperKind::Receipt, bytes))) => Some(bytes),
+                        _ => None,
+                    },
+                    _ => rrn_station::core::unhex(line),
+                };
+                let Some(bytes) = carried else {
                     continue;
-                }
-                match classify(line) {
-                    PaperPayloadKind::Multipart => {
-                        if let Ok(Some((kind, bytes))) = reass.accept(line) {
-                            if kind == PaperKind::Receipt {
-                                out.push(bytes);
-                            }
-                        }
-                    }
-                    _ => {
-                        // A bare hex line of raw `encode_signed` receipt bytes.
-                        if let Some(bytes) = rrn_station::core::unhex(line) {
-                            if receipt::decode_signed(&bytes).is_ok() {
-                                out.push(bytes);
-                            }
-                        }
-                    }
+                };
+                match SealedAnswer::parse(bytes) {
+                    Ok(answer) => out.push(answer),
+                    Err(DeliveryError::NotSealed) => bail!(
+                        "{} holds a receipt that is not sealed, from a station older than this \
+                         wallet. Ask for the receipt again.",
+                        file.display()
+                    ),
+                    Err(_) => {}
                 }
             }
         }

@@ -690,7 +690,7 @@ impl Station {
             // Reticulum DTN transport (ADR-0026 §3): when an adapter
             // script is configured, spawn the supervised Python LXMF adapter and
             // run the DtnSyncer over it — receiving bundles, ingesting them, and
-            // returning signed receipts, paced to the [lora] airtime budget. Only
+            // returning sealed answers, paced to the [lora] airtime budget. Only
             // with a live `rnsd` + adapter does this carry traffic; failure to
             // spawn is a connectivity event, never fatal.
             if let Some(script) = config.lora.adapter_script.clone() {
@@ -951,7 +951,7 @@ impl Station {
 /// The SMS gateway bridge: drives an [`crate::sms::SmsRelay`] over a real
 /// [`crate::sms::SmsGateway`] the way [`run_dtn_syncer`] drives the Reticulum
 /// carrier. Each second it polls inbound texts, ingests each completed bundle
-/// through the core's front door, and queues the signed delivery receipt back over
+/// through the core's front door, and queues the sealed answers back over
 /// SMS — paced money-first. Ingest stays the core's job (ADR-0020 single writer);
 /// this only carries bytes. Never fatal to the daemon.
 ///
@@ -997,11 +997,11 @@ pub async fn sms_gateway_loop<G: crate::sms::SmsGateway + 'static>(
                     Ok(completed) => {
                         for c in completed {
                             if c.kind == PaperKind::Bundle {
-                                if let Some(receipt) = core.ingest_bundle_bytes(c.bytes).await {
+                                for answer in core.ingest_bundle_bytes(c.bytes).await {
                                     let _ = relay.queue_payload(
                                         &c.from,
                                         PaperKind::Receipt,
-                                        &receipt,
+                                        &answer,
                                         Priority::Economic,
                                     );
                                 }
@@ -1029,7 +1029,7 @@ pub async fn sms_gateway_loop<G: crate::sms::SmsGateway + 'static>(
 /// Manages the Reticulum DTN transport: waits for the sidecar to be
 /// `Running`, spawns the LXMF adapter, then each second pumps the paced sender
 /// onto the carrier and drains arrivals — ingesting each completed bundle through
-/// the core's front door and sending its signed receipt back. An adapter that
+/// the core's front door and sending its answers back. An adapter that
 /// exits, or that the station can no longer hear, is re-spawned with backoff; on
 /// shutdown the adapter is torn down cleanly. Never fatal to the daemon.
 #[allow(clippy::too_many_arguments)]

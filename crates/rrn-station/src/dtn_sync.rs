@@ -45,8 +45,8 @@ pub enum PayloadKind {
     /// A carriage [`Bundle`](rrn_protocol::bundle::Bundle) of signed records to
     /// ingest. Tag byte `0x01`.
     Bundle,
-    /// A signed [`DeliveryReceipt`](rrn_protocol::receipt::DeliveryReceipt) — proof
-    /// the sender's bundle landed. Tag byte `0x02`.
+    /// A [`SealedAnswer`](rrn_protocol::delivery::SealedAnswer) to a bundle, which
+    /// the sending station cannot open or check. Tag byte `0x02`.
     Receipt,
 }
 
@@ -182,8 +182,8 @@ impl ControlFrame {
 }
 
 /// A payload that finished reassembling this tick, for the caller to act on: a
-/// [`PayloadKind::Bundle`] to ingest (and reply to with a receipt) or a
-/// [`PayloadKind::Receipt`] confirming one of our own sends landed.
+/// [`PayloadKind::Bundle`] to ingest (and reply to with its answers) or a
+/// [`PayloadKind::Receipt`] answering one of our own sends.
 #[derive(Clone, Debug)]
 pub struct Completed {
     /// The peer the payload arrived from.

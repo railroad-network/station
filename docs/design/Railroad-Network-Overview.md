@@ -832,10 +832,10 @@ IDENTITY LAYER
 > conductor pattern as a protocol primitive. All application payloads stay
 > signed and sealed with our own primitives regardless of carrier.
 >
-> **Updated 2027-01-01.** Carried bundles and receipts are not sealed. Their
-> records are signed and not encrypted by the station: paper, SMS and a
-> courier's drive show them to whoever holds them, and over Reticulum only its
-> own link encryption covers them.
+> **Updated 2027-01-01.** Carried receipts are sealed to the member they answer
+> (ADR-0047). Bundles are not sealed: their records are signed and not encrypted
+> by the station, so paper, SMS and a courier's drive show them to whoever holds
+> them, and over Reticulum only its own link encryption covers them.
 
 | Connectivity Level | Available Transport |
 |---|---|

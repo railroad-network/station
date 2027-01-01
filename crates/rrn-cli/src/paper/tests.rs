@@ -246,47 +246,32 @@ fn certificate_signed_by_throwaway_key_is_not_verified() {
 }
 
 #[test]
-fn self_named_receipt_is_not_verified_against_the_pin() {
+fn a_carried_receipt_shows_only_the_sheet_it_answers() {
     let station = Keypair::generate();
-    let forger = Keypair::generate();
-    // A receipt that names its own signer — self-consistent, and not the station.
-    let receipt = |signer: &Keypair, names: &Keypair| {
-        let r = DeliveryReceipt {
-            station: addr_of(names),
+    let member = Keypair::generate();
+    let record = Hash::of(b"record");
+    let receipt = SignedPayload::sign(
+        DeliveryReceipt {
+            station: addr_of(&station),
             outcomes: vec![Outcome {
-                record_hash: Hash::of(b"record"),
+                record_hash: record,
                 disposition: Disposition::Admitted { seq: 7 },
             }],
             received_at: 1_000,
-        };
-        receipt::encode_signed(&SignedPayload::sign(r, signer))
-    };
-    let forged = receipt(&forger, &forger);
-
-    let insp = inspect_receipt(&forged, &ShowPins::default());
-    assert_eq!(insp.json["verified"], false);
-    assert_eq!(insp.json["signer_checked"], false);
-    assert!(insp.text.contains("UNKNOWN key"), "{}", insp.text);
-
-    let insp = inspect_receipt(&forged, &pinned(Some(&station), None));
-    assert_eq!(insp.json["verified"], false);
-    assert!(insp.text.contains("SIGNED BY ANOTHER KEY"), "{}", insp.text);
-
-    // Signed by the station but naming another: not verified either.
-    let misnamed = receipt(&station, &forger);
-    let insp = inspect_receipt(&misnamed, &pinned(Some(&station), None));
-    assert_eq!(insp.json["verified"], false);
-    assert!(insp.text.contains("NAMES ANOTHER STATION"), "{}", insp.text);
-    assert!(!insp.text.contains("signature ok"), "{}", insp.text);
-
-    let genuine = receipt(&station, &station);
-    let insp = inspect_receipt(&genuine, &pinned(Some(&station), None));
-    assert_eq!(insp.json["verified"], true);
-    assert!(
-        insp.text.contains("station signature ok (pinned"),
-        "{}",
-        insp.text
+        },
+        &station,
     );
+    let sheet = Hash::of(b"sheet");
+    let sealed = SealedAnswer::seal(&receipt, &member.public_key(), Some(sheet)).unwrap();
+
+    let insp = inspect_receipt(sealed.as_bytes());
+    assert_eq!(insp.json["kind"], "sealed-receipt");
+    assert_eq!(insp.json["answers_sheet"], paper::hash_id8(&sheet));
+    assert!(insp.json.get("outcomes").is_none(), "{}", insp.json);
+    assert!(!insp.text.contains("admitted"), "{}", insp.text);
+
+    let plain = inspect_receipt(&receipt::encode_signed(&receipt));
+    assert!(plain.text.contains("not sealed"), "{}", plain.text);
 }
 
 #[test]

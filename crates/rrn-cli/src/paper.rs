@@ -34,6 +34,7 @@ use serde_json::{json, Value};
 
 use dcbor::prelude::*;
 
+use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{PublicKey, Signature};
 use rrn_crypto::serialize::{checked_from_data, from_canonical_bytes};
 use rrn_crypto::signed::SignedPayload;
@@ -43,6 +44,7 @@ use rrn_ledger::escrow::{self, HeadroomCertificate};
 use rrn_ledger::offline_spend::{verify_offline_spend, OfflineSpendVerdict};
 use rrn_ledger::transaction::{SignedProposal, TransactionProposal};
 use rrn_protocol::bundle::Bundle;
+use rrn_protocol::delivery::SealedAnswer;
 use rrn_protocol::outbox;
 use rrn_protocol::paper::{
     self, classify, decode_certificate, decode_payment_note, decode_spend_voucher,
@@ -50,7 +52,9 @@ use rrn_protocol::paper::{
 };
 use rrn_protocol::receipt::{self, Disposition};
 use rrn_station::core::{hex, unhex};
-use rrn_station::rpc::{CertExportResult, CertRequestResult, ReceiptsFetchResult, WhoamiResult};
+use rrn_station::rpc::{
+    BundleSubmitResult, CertExportResult, CertRequestResult, ReceiptsFetchResult, WhoamiResult,
+};
 use rrn_station::rpc_client::UnixClient;
 
 use crate::display;
@@ -68,11 +72,12 @@ pub enum PaperCmd {
     /// the courier's inspection path. Verifies every signature it can and reports
     /// missing chunks for incomplete multi-part groups. Needs no station.
     ///
-    /// A station-signed artifact (certificate, receipt, a voucher's certificate)
-    /// is reported verified only when its signer is the station given with
+    /// A station-signed artifact (a certificate, a voucher's certificate) is
+    /// reported verified only when its signer is the station given with
     /// `--station`; without it, the output says the signer was not checked. A
     /// spend voucher gets the receiver's full offline verdict only with both
-    /// `--station` and `--receiver`.
+    /// `--station` and `--receiver`. A receipt is sealed to its member, so only
+    /// the sheet it answers is shown.
     Show {
         /// Files of QR-text lines (one payload string per line). Repeatable.
         #[arg(long = "in", required = true)]
@@ -92,8 +97,8 @@ pub enum PaperCmd {
         /// Files of QR-text lines (one payload string per line). Repeatable.
         #[arg(long = "in", required = true)]
         input: Vec<PathBuf>,
-        /// Write the station's delivery receipts here (as `receipts.txt` + QR
-        /// sheet) for the carry-back leg.
+        /// Write the station's answers here (as `receipts.txt` + QR sheet), each
+        /// sealed to its member, for the carry-back leg.
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -396,8 +401,7 @@ struct Inspection {
 }
 
 /// The addresses `show` checks against: the station that must have signed a
-/// certificate or receipt, and the receiver a spend voucher or payment note must
-/// name.
+/// certificate, and the receiver a spend voucher or payment note must name.
 #[derive(Default)]
 struct ShowPins {
     station: Option<Address>,
@@ -407,8 +411,8 @@ struct ShowPins {
 /// Inspects a completed payload, verifying every signature it can offline.
 ///
 /// A self-consistent signature only proves the bytes were not altered after
-/// signing (ADR-0002); anyone can sign a well-formed certificate or receipt with
-/// a throwaway key. So a station-signed artifact is `verified` only when its
+/// signing (ADR-0002); anyone can sign a well-formed certificate with a
+/// throwaway key. So a station-signed artifact is `verified` only when its
 /// signer is the pinned station (`pins.station`), and the output says when no
 /// pin was given. A spend voucher's verdict is the shared receiver check
 /// ([`rrn_ledger::offline_spend::verify_offline_spend`]) and needs both pins.
@@ -416,7 +420,7 @@ struct ShowPins {
 fn inspect(p: &Payload, pins: &ShowPins, now: i64) -> Inspection {
     match (p.kind, &p.bytes) {
         (PayloadKind::Bundle, Some(b)) => inspect_bundle(b),
-        (PayloadKind::Receipt, Some(b)) => inspect_receipt(b, pins),
+        (PayloadKind::Receipt, Some(b)) => inspect_receipt(b),
         (PayloadKind::Certificate, Some(b)) => inspect_certificate(b, pins, now),
         (PayloadKind::SpendVoucher, Some(b)) => inspect_spend_voucher(b, pins, now),
         (PayloadKind::PaymentNote, Some(b)) => inspect_payment_note(b, pins, now),
@@ -538,67 +542,26 @@ fn signer_line(signature_valid: bool, signer: &Address, pin: Option<&Address>) -
     }
 }
 
-fn inspect_receipt(bytes: &[u8], pins: &ShowPins) -> Inspection {
-    let signed = match receipt::decode_signed(bytes) {
-        Ok(s) => s,
-        Err(e) => return undecodable("receipt", &e.to_string()),
+/// A carried receipt is sealed to the member it answers, so all a courier can
+/// be told is which sheet it says it answers.
+fn inspect_receipt(bytes: &[u8]) -> Inspection {
+    let answer = match SealedAnswer::parse(bytes.to_vec()) {
+        Ok(answer) => answer,
+        Err(e) => return undecodable("sealed-receipt", &e.to_string()),
     };
-    let signature_valid = signed.verify().is_ok();
-    let signer = Address::from_public_key(signed.signer);
-    let r = &signed.payload;
-    let pin = pins.station.as_ref();
-    // A receipt must be signed by the pinned station *and* name it — a receipt
-    // that names the key that signed it proves nothing about which station.
-    let verified = signature_valid && pin == Some(&signer) && pin == Some(&r.station);
-    // Signed by the pinned station but naming another: not verified, and the
-    // line must not read "ok".
-    let misnamed = signature_valid && pin == Some(&signer) && pin != Some(&r.station);
-    let signer_text = if misnamed {
-        format!(
-            "signed by the pinned station but NAMES ANOTHER STATION {} — not verified",
-            short_addr(&r.station)
-        )
-    } else {
-        signer_line(signature_valid, &signer, pin)
+    let sheet = answer.delivery_id().map(|id| paper::hash_id8(&id));
+    let summary = match &sheet {
+        Some(sheet) => format!("sealed receipt · answers sheet {sheet}"),
+        None => "sealed receipt".to_string(),
     };
-    let mut lines = vec![format!(
-        "receipt from {}: {} outcome(s), received @ {} — {}",
-        short_addr(&r.station),
-        r.outcomes.len(),
-        r.received_at,
-        signer_text,
-    )];
-    let mut outcomes = Vec::new();
-    for o in &r.outcomes {
-        let (disp, seq) = disposition_text(&o.disposition);
-        lines.push(format!(
-            "  {} → {}",
-            short_hash(&hex(&o.record_hash.to_bytes())),
-            disp
-        ));
-        outcomes.push(json!({
-            "record_hash": hex(&o.record_hash.to_bytes()),
-            "disposition": disp,
-            "seq": seq,
-        }));
-    }
+    let lines = [
+        summary.clone(),
+        "  only the member it answers can open it, with `rrn wallet receipts apply`".to_string(),
+    ];
     Inspection {
-        json: json!({
-            "kind": "receipt",
-            "station": r.station.to_string(),
-            "received_at": r.received_at,
-            "outcomes": outcomes,
-            "signer": signer.to_string(),
-            "signature_valid": signature_valid,
-            "signer_checked": pin.is_some(),
-            "verified": verified,
-        }),
+        json: json!({ "kind": "sealed-receipt", "answers_sheet": sheet }),
         text: display::rows(&lines),
-        summary: format!(
-            "receipt · {} outcome(s) from {}",
-            r.outcomes.len(),
-            short_addr(&r.station)
-        ),
+        summary,
     }
 }
 
@@ -1082,6 +1045,11 @@ async fn cmd_ingest(
                     unhex(receipt_hex).ok_or_else(|| anyhow!("receipt_hex is not hex"))?;
                 let (verified, outcomes_json, outcomes_text) =
                     verify_and_render_receipt(&receipt_bytes, &station_addr)?;
+                let answers: BundleSubmitResult = parse(&v)?;
+                for answer in &answers.answers_hex {
+                    let answer = unhex(answer).ok_or_else(|| anyhow!("answer is not hex"))?;
+                    carry_back.extend(encode_chunks(PaperKind::Receipt, &answer)?);
+                }
                 text.push_str(&format!(
                     "[{}] bundle → {}\n{}\n",
                     display::one_line(&p.id8),
@@ -1092,7 +1060,6 @@ async fn cmd_ingest(
                     },
                     outcomes_text,
                 ));
-                carry_back.extend(encode_chunks(PaperKind::Receipt, &receipt_bytes)?);
                 results.push(json!({
                     "id8": p.id8,
                     "ingested": true,
@@ -1101,23 +1068,17 @@ async fn cmd_ingest(
                 }));
             }
             PayloadKind::Receipt => {
+                // Carried the wrong way: there is nothing here to ingest.
                 let bytes = p.bytes.as_ref().expect("complete receipt has bytes");
-                let (verified, outcomes_json, outcomes_text) =
-                    verify_and_render_receipt(bytes, &station_addr)?;
-                // No ack: the CLI is not the author. Only the author's own device
-                // confirms delivery (ADR-0020 §3); a courier just carries.
                 text.push_str(&format!(
-                    "[{}] receipt (carried, not acked — the author's device confirms): {}\n{}\n",
+                    "[{}] {}\n",
                     display::one_line(&p.id8),
-                    if verified { "verified" } else { "UNVERIFIED" },
-                    outcomes_text,
+                    inspect_receipt(bytes).text
                 ));
                 results.push(json!({
                     "id8": p.id8,
                     "ingested": false,
                     "reason": "receipt-display-only",
-                    "verified": verified,
-                    "outcomes": outcomes_json,
                 }));
             }
             other => {
@@ -1187,9 +1148,19 @@ async fn cmd_export_receipts(
     let res: ReceiptsFetchResult = parse(&v)?;
 
     let mut lines = Vec::new();
-    for hex_str in &res.receipts_hex {
-        let bytes = unhex(hex_str).ok_or_else(|| anyhow!("receipt_hex is not hex"))?;
+    // For the operator's screen, to hand sheets to a courier going the right
+    // way. Nothing carried names a member.
+    let mut owed = Vec::new();
+    for carried in &res.answers {
+        let bytes = unhex(&carried.answer_hex).ok_or_else(|| anyhow!("answer is not hex"))?;
         lines.extend(encode_chunks(PaperKind::Receipt, &bytes)?);
+        let sheet = carried
+            .delivery_id
+            .as_deref()
+            .and_then(unhex)
+            .and_then(|id| <[u8; 32]>::try_from(id).ok())
+            .map(|id| paper::hash_id8(&Hash::from_bytes(id)));
+        owed.push((sheet, carried.author.clone()));
     }
     if lines.is_empty() {
         return emit(
@@ -1200,7 +1171,11 @@ async fn cmd_export_receipts(
     }
     write_lines_and_render(out, "receipts", &lines)?;
     let raw = json!({
-        "receipts": res.receipts_hex.len(),
+        "receipts": res.answers.len(),
+        "answers": owed
+            .iter()
+            .map(|(sheet, author)| json!({ "sheet": sheet, "author": author }))
+            .collect::<Vec<_>>(),
         "chunks": lines.len(),
         "truncated": res.truncated,
         "out": out.display().to_string(),
@@ -1208,10 +1183,14 @@ async fn cmd_export_receipts(
     emit(fmt, &raw, |_| {
         let mut s = format!(
             "exported {} receipt(s) as {} QR chunk(s) to {}",
-            res.receipts_hex.len(),
+            res.answers.len(),
             lines.len(),
             out.display()
         );
+        for (sheet, author) in &owed {
+            let sheet = sheet.as_deref().unwrap_or("-");
+            s.push_str(&format!("\n  sheet {sheet}  {}", display::one_line(author)));
+        }
         if res.truncated {
             s.push_str("\n(truncated — more receipts remain; run again)");
         }

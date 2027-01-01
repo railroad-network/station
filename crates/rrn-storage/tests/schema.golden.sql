@@ -2,7 +2,7 @@ CREATE TABLE attestations ( id BLOB PRIMARY KEY, kind TEXT NOT NULL, payload BLO
 CREATE TABLE balances ( identity BLOB PRIMARY KEY, positive_increments BLOB NOT NULL, negative_increments BLOB NOT NULL ) STRICT
 CREATE TABLE dtn_pushes ( push_id BLOB NOT NULL PRIMARY KEY, peer TEXT NOT NULL, expected_station BLOB, bundle BLOB NOT NULL, record_hashes BLOB NOT NULL, priority INTEGER NOT NULL, queued_at INTEGER NOT NULL, last_sent_at INTEGER, attempts INTEGER NOT NULL DEFAULT 0, delivered_at INTEGER, receipt BLOB, abandoned_at INTEGER ) STRICT
 CREATE TABLE identities ( pubkey BLOB PRIMARY KEY, created_at INTEGER NOT NULL, metadata BLOB ) STRICT
-CREATE TABLE issued_receipts ( presentation_hash BLOB NOT NULL PRIMARY KEY, receipt_envelope BLOB NOT NULL, issued_at INTEGER NOT NULL ) STRICT
+CREATE TABLE issued_receipts ( presentation_hash BLOB NOT NULL PRIMARY KEY, receipt_envelope BLOB NOT NULL, issued_at INTEGER NOT NULL , outcome_authors BLOB NOT NULL DEFAULT x'', delivery_id BLOB) STRICT
 CREATE TABLE kv ( key TEXT PRIMARY KEY, value BLOB ) STRICT
 CREATE TABLE listings_index ( listing_id BLOB PRIMARY KEY, provider BLOB NOT NULL, surface TEXT NOT NULL, category TEXT NOT NULL, status TEXT NOT NULL, price_centi INTEGER NOT NULL, reputation_at_creation REAL NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER, listing_cbor BLOB NOT NULL ) STRICT
 CREATE TABLE log_entries ( seq INTEGER PRIMARY KEY AUTOINCREMENT, prev_hash BLOB NOT NULL, content_hash BLOB NOT NULL, payload BLOB NOT NULL, created_at INTEGER NOT NULL ) STRICT
