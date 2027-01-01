@@ -2602,7 +2602,7 @@ impl Wallet {
                     )
                     .await?;
                 let case = decode_case(v.clone())?;
-                answered_case_id(&case_id, &case)?;
+                named_record(&case_id, &case)?;
                 let proofs = self.case_proofs(&client, &keypair, &case).await?;
                 v["proof"] = serde_json::to_value(&proofs)?;
                 crate::emit(fmt, &v, |v| {
@@ -2719,7 +2719,7 @@ impl Wallet {
             )
             .await?;
         let case = decode_case(v)?;
-        Ok((answered_case_id(case_id, &case)?, case))
+        Ok((named_record(case_id, &case)?, case))
     }
 
     /// Each record that proves `case`, as far as this wallet can read and check
@@ -2769,9 +2769,9 @@ impl Wallet {
                         Proof::Private { record_id }
                     }
                 }
-                Err(ChannelClientError::Method { message, .. }) => Proof::Failed {
+                Err(ChannelClientError::Method { message, .. }) => Proof::Unfetched {
                     record_id: record.clone(),
-                    why: format!("the station could not give it: {message}"),
+                    station_said: message,
                 },
                 Err(e) => return Err(self.channel_error(e)),
             });
@@ -4940,27 +4940,24 @@ fn decode_case(reply: serde_json::Value) -> Result<EquivocationCaseView> {
     })
 }
 
-/// The id of the case the station answered with, once it is shown to be the
-/// case `requested` names. A station that answered a query for one case with
-/// another would otherwise get this member's decision signed on the wrong case.
-fn answered_case_id(requested: &str, case: &EquivocationCaseView) -> Result<EquivocationId> {
-    let id = Hash::from_hex(&case.case_id)
-        .map_err(|_| anyhow!("station returned a malformed case id {:?}", case.case_id))?;
-    let named = Hash::from_hex(requested).is_ok_and(|asked| {
-        asked == id
-            || case
-                .attached
-                .iter()
-                .any(|record| Hash::from_hex(record).is_ok_and(|record| record == asked))
+/// The record `requested` names, once the case the station answered with is
+/// shown to include it. A ballot or re-seat is signed over that record and never
+/// over an id the station chose, so a station that answers a query for one case
+/// with another cannot get this member's decision signed on the other.
+fn named_record(requested: &str, case: &EquivocationCaseView) -> Result<EquivocationId> {
+    let asked = Hash::from_hex(requested).ok().filter(|asked| {
+        std::iter::once(&case.case_id)
+            .chain(&case.attached)
+            .any(|record| Hash::from_hex(record).is_ok_and(|record| record == *asked))
     });
-    if !named {
+    let Some(asked) = asked else {
         bail!(
             "the station answered with case {}, which does not include record {requested}; \
              nothing was signed",
-            case.case_id
+            display::one_line(&case.case_id)
         );
-    }
-    Ok(EquivocationId(id))
+    };
+    Ok(EquivocationId(asked))
 }
 
 #[cfg(test)]
@@ -5019,15 +5016,19 @@ mod tests {
             next_reseat_round: None,
             votes_hidden: false,
         };
-        for named in [&opening, &attached, &attached.to_uppercase()] {
+        for (named, signed) in [
+            (&opening, &opening),
+            (&attached, &attached),
+            (&attached.to_uppercase(), &attached),
+        ] {
             assert_eq!(
-                answered_case_id(named, &case).unwrap().0.to_hex(),
-                opening,
-                "{named} names the case"
+                &named_record(named, &case).unwrap().0.to_hex(),
+                signed,
+                "{named} is what is signed"
             );
         }
         for stranger in [other.as_str(), "not hex"] {
-            let err = answered_case_id(stranger, &case).unwrap_err().to_string();
+            let err = named_record(stranger, &case).unwrap_err().to_string();
             assert!(err.contains("nothing was signed"), "{stranger}: {err}");
         }
     }

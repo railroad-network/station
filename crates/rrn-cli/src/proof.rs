@@ -51,7 +51,12 @@ pub(crate) enum Proof {
     Private { record_id: String },
     /// The station did not give the record to the accused or a juror.
     Withheld { record_id: String },
-    /// It could not be had, or did not check out.
+    /// The station answered with an error, so nothing was checked.
+    Unfetched {
+        record_id: String,
+        station_said: String,
+    },
+    /// It did not check out.
     Failed { record_id: String, why: String },
 }
 
@@ -176,7 +181,9 @@ fn checked(
         || cert_id.as_deref() != expected.cert_id
         || record.fork_position() != expected.position
     {
-        return Err("it proves another offence than the case you asked about".to_string());
+        return Err(
+            "it does not prove the offence the station says this case is about".to_string(),
+        );
     }
     Ok(opened)
 }
@@ -279,6 +286,14 @@ fn render_one(proof: &Proof) -> String {
              case.",
             display::one_line(record_id)
         ),
+        Proof::Unfetched {
+            record_id,
+            station_said,
+        } => format!(
+            "proof: record {} could not be fetched, so it was not checked. The station said: {}",
+            display::one_line(record_id),
+            quoted(station_said, TEXT_SHOWN)
+        ),
         Proof::Failed { record_id, why } => format!(
             "proof: record {} DOES NOT CHECK OUT: {}.",
             display::one_line(record_id),
@@ -299,7 +314,12 @@ fn render_one(proof: &Proof) -> String {
                 claim(basis, cert_id.as_deref(), *position, items)
             );
             for (number, item) in items.iter().enumerate() {
-                out.push_str(&format!("\n  {}. {}", number + 1, sentence(item, subject)));
+                out.push_str(&format!(
+                    "\n  {}. {}\n     record {}",
+                    number + 1,
+                    sentence(item, subject),
+                    item.id
+                ));
             }
             out
         }
@@ -439,17 +459,24 @@ fn sentence(item: &Item, subject: &str) -> String {
         ),
         Said::Unreadable { kind } => format!(
             "a record whose contents this wallet does not show, signed by {who}, which calls \
-             itself {}\n     record {}",
-            quoted(kind, KIND_SHOWN),
-            item.id
+             itself {}",
+            quoted(kind, KIND_SHOWN)
         ),
     }
 }
 
+/// Characters that take up room and show nothing, though not space by Unicode's
+/// count. Padding with them would push a member's words onto a line of their own.
+const BLANKS: [char; 5] = ['\u{2800}', '\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}'];
+
 /// `text` as its author wrote it, on one line between quotes it cannot close:
 /// runs of space collapsed, and no more than `limit` characters.
 fn quoted(text: &str, limit: usize) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = text
+        .split(|c: char| c.is_whitespace() || BLANKS.contains(&c))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut shown: String = flat.chars().take(limit).collect();
     let cut = shown.len() < flat.len();
     shown = shown.replace('\\', "\\\\").replace('"', "\\\"");
@@ -659,7 +686,7 @@ mod tests {
     #[test]
     fn a_memo_cannot_write_lines_or_close_its_quotes() {
         let (subject, station) = (Keypair::generate(), Keypair::generate());
-        let memo = "a\\\", dated never\n  3. forged\u{1b}[2J\u{202e}";
+        let memo = "a\\\", dated never\n\u{2800}\u{3164}\u{2800}3. forged\u{1b}[2J\u{202e}";
         let record = fork(
             &subject,
             [
@@ -745,6 +772,46 @@ mod tests {
     }
 
     #[test]
+    fn records_that_read_alike_are_told_apart() {
+        let (subject, station) = (Keypair::generate(), Keypair::generate());
+        let dispute = |evidence: &[u8]| {
+            to_canonical_bytes(DisputeRecord {
+                proposal_id: rrn_ledger::transaction::TransactionId(Hash::of(b"a payment")),
+                raiser: address(&subject),
+                reason: "never came".to_string(),
+                evidence_hash: Some(Hash::of(evidence)),
+                opened_at: 1_000,
+            })
+        };
+        let carried = [dispute(b"one"), dispute(b"two")];
+        let said = read(
+            &fork(&subject, carried.clone(), &subject),
+            &station,
+            &station,
+        );
+        for bytes in carried {
+            assert!(
+                said.contains(&format!("record {}", hex(Hash::of(&bytes)))),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_error_from_the_station_is_not_called_bad_evidence() {
+        let said = render(&[Proof::Unfetched {
+            record_id: "ab".repeat(32),
+            station_said: "disk \"busy\"".to_string(),
+        }]);
+        assert!(said.contains("was not checked"), "{said}");
+        assert!(
+            said.contains(r#"The station said: "disk \"busy\"""#),
+            "{said}"
+        );
+        assert!(!said.contains("DOES NOT CHECK OUT"), "{said}");
+    }
+
+    #[test]
     fn a_record_of_another_case_does_not_check_out() {
         let (subject, station) = (Keypair::generate(), Keypair::generate());
         let record = fork(
@@ -758,7 +825,7 @@ mod tests {
         let (subject, cert, _) = its_own_case(&record);
         let said = read_as(&record, &station, &station, (subject, cert, Some(1)));
         assert!(
-            said.contains("DOES NOT CHECK OUT: it proves another offence"),
+            said.contains("DOES NOT CHECK OUT: it does not prove the offence"),
             "{said}"
         );
     }
