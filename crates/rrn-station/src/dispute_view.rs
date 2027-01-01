@@ -4,9 +4,13 @@
 //! [`rrn_ledger`], and the sortition jury in [`rrn_dispute`] — was built, but
 //! exposed none of it to a reader. This module is that read path: it turns the log-derived dispute
 //! state into the flat, JSON-shaped views the `rrn dispute` CLI prints and the
-//! mobile renders, so a party can see a dispute's grievance and responses, and a
-//! juror (or anyone) can see who has been called, the verdicts so far, and where
-//! the dispute stands.
+//! mobile renders: a dispute's grievance and responses, who has been called, the
+//! verdicts so far, and where the dispute stands.
+//!
+//! These views are whole, as the operator reads them. A member with a part in a
+//! dispute reads [`member_dispute_view`], and any member reads of an
+//! equivocation case what [`EquivocationCaseView::redact_for`] leaves
+//! (ADR-0044).
 //!
 //! Everything here is derived from the log on demand — the eligible pool, the
 //! calling order, the called jury, and the tally are all *recomputed*, exactly
@@ -20,24 +24,25 @@
 use serde::{Deserialize, Serialize};
 
 use rrn_crypto::keypair::PublicKey;
+use rrn_dispute::case::Case;
 use rrn_dispute::equivocation::{
     case_for_record, equivocation_case_status, equivocation_case_statuses, EquivCase,
     EquivCaseStatus, EquivResolution,
 };
-use rrn_dispute::escalation::{
-    count_escalation, escalation_ballots, escalation_electorate, escalation_of, EscalationReason,
-};
+use rrn_dispute::escalation::{count_escalation, escalation_ballots, EscalationReason};
 use rrn_dispute::panel::CalledJuror;
-use rrn_dispute::resolution::{jury, preview, Resolution};
-use rrn_dispute::sortition::disputed_info_from_snapshot;
+use rrn_dispute::resolution::{preview, Resolution};
 use rrn_dispute::DisputeParams;
 use rrn_identity::address::Address;
 use rrn_ledger::cache::ledger;
-use rrn_ledger::dispute::dispute_responses;
+use rrn_ledger::dispute::dispute_response_entries;
 use rrn_ledger::escrow::{EquivocationBasis, EquivocationId};
 use rrn_ledger::state::{LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::TransactionId;
 use rrn_storage::db::Database;
+use rrn_storage::log::{AppendLog, LogEntry};
+
+use crate::core::hex;
 
 /// A dispute as a browse row: the contested transaction, its parties, the
 /// grievance, the window it is frozen for, and where it stands.
@@ -87,6 +92,44 @@ pub struct DisputeDetail {
     /// The escalation to the electorate, if a party has opened one (ADR-0014 §5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation: Option<EscalationView>,
+    /// Each side's signed record: the dispute, then the responses in the order
+    /// they were made. A client checks them itself instead of trusting `reason`
+    /// and `responses`.
+    #[serde(default)]
+    pub statements: Vec<SignedStatementView>,
+}
+
+/// A dispute or dispute response as its author signed it, byte for byte.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SignedStatementView {
+    /// The canonical body the signature covers.
+    pub body_hex: String,
+    /// Who signed it.
+    pub signer_hex: String,
+    /// The signature.
+    pub signature_hex: String,
+}
+
+impl From<&LogEntry> for SignedStatementView {
+    fn from(entry: &LogEntry) -> Self {
+        Self {
+            body_hex: hex(&entry.payload.bytes),
+            signer_hex: hex(&entry.payload.signer.to_bytes()),
+            signature_hex: hex(&entry.payload.signature.to_bytes()),
+        }
+    }
+}
+
+impl DisputeDetail {
+    fn redact_for(&mut self, member: &Address, ruled: bool) {
+        let member = member.to_string();
+        self.panel.retain(|seat| seat.juror == member);
+        if !ruled {
+            let tally = &mut self.summary.tally;
+            (tally.uphold, tally.reject, tally.awaiting) = (0, 0, 0);
+            tally.votes_hidden = true;
+        }
+    }
 }
 
 /// An open escalation vote: why it was opened, its window, and the electorate's
@@ -152,6 +195,9 @@ pub struct DisputeTallyView {
     pub awaiting: u32,
     /// The panel size a majority is measured against (3 in Phase 1).
     pub panel_size: u32,
+    /// The counts are withheld, not zero: the jury has not ruled yet.
+    #[serde(default)]
+    pub votes_hidden: bool,
 }
 
 /// Every disputed transaction as browse rows, most-recent-first (log order,
@@ -168,9 +214,11 @@ pub fn disputes_view(
     let mut rows = Vec::new();
     for (id, state) in snapshot.iter() {
         if let TransactionState::Disputed { .. } = state {
-            rows.push(summarize(
-                db, &snapshot, founders, id, params, anchor, now, station,
-            )?);
+            if let Some(case) = Case::load(db, founders, id, params, anchor, now, station)? {
+                rows.push(summarize(
+                    db, &snapshot, founders, id, &case, params, anchor, station,
+                )?);
+            }
         }
     }
     // Newest first, by open time.
@@ -188,65 +236,105 @@ pub fn dispute_view(
     now: i64,
     station: &PublicKey,
 ) -> rrn_dispute::Result<Option<DisputeDetail>> {
-    let snapshot = ledger(db, station)?;
-    let Some(TransactionState::Disputed { .. }) = snapshot.get(tx_id) else {
+    Case::load(db, founders, tx_id, params, anchor, now, station)?
+        .map(|case| detail(db, founders, tx_id, &case, params, anchor, station))
+        .transpose()
+}
+
+/// [`dispute_view`] as `member` may read it, or `None` if they have no part in a
+/// dispute over `tx_id`, whether or not there is one.
+#[allow(clippy::too_many_arguments)]
+pub fn member_dispute_view(
+    db: &Database,
+    founders: &[Address],
+    tx_id: &TransactionId,
+    member: &Address,
+    params: &DisputeParams,
+    anchor: &[u8],
+    now: i64,
+    station: &PublicKey,
+) -> rrn_dispute::Result<Option<DisputeDetail>> {
+    let Some(case) = Case::load(db, founders, tx_id, params, anchor, now, station)? else {
         return Ok(None);
     };
-    let summary = summarize(db, &snapshot, founders, tx_id, params, anchor, now, station)?;
+    if case.role_of(member).is_none() {
+        return Ok(None);
+    }
+    let mut view = detail(db, founders, tx_id, &case, params, anchor, station)?;
+    view.redact_for(member, case.jury.panel.decision.is_some());
+    Ok(Some(view))
+}
 
-    let responses = dispute_responses(db, tx_id)?
-        .into_iter()
-        .map(|r| ResponseView {
+fn detail(
+    db: &Database,
+    founders: &[Address],
+    tx_id: &TransactionId,
+    case: &Case,
+    params: &DisputeParams,
+    anchor: &[u8],
+    station: &PublicKey,
+) -> rrn_dispute::Result<DisputeDetail> {
+    let snapshot = ledger(db, station)?;
+    let summary = summarize(
+        db, &snapshot, founders, tx_id, case, params, anchor, station,
+    )?;
+
+    let grievance = AppendLog::new(db).get(case.info.opened_seq)?;
+    let mut statements: Vec<SignedStatementView> = grievance.iter().map(Into::into).collect();
+    let mut responses = Vec::new();
+    for (entry, r) in dispute_response_entries(db, tx_id)? {
+        statements.push((&entry).into());
+        responses.push(ResponseView {
             responder: r.responder.to_string(),
             statement: r.statement,
             evidence_hash: r.evidence_hash.map(|h| h.to_string()),
             responded_at: r.responded_at,
-        })
-        .collect();
+        });
+    }
 
-    let info = disputed_info_from_snapshot(&snapshot, tx_id)?;
-    let jury = jury(db, founders, tx_id, &info, params, anchor, now, station)?;
-    let panel = jury.panel.sitting().map(dispute_seat).collect();
+    let panel = case.jury.panel.sitting().map(dispute_seat).collect();
 
     // An open, applicable escalation, with its live electorate tally. Keyed on the
     // escalation's admission time, never the initiator's signed `opened_at`
     // (ADR-0022 §5), so this view matches the resolution path exactly.
-    let escalation = escalation_of(db, tx_id, info.opened_seq)?
-        .map(
-            |(esc, admitted_at, esc_seq)| -> rrn_dispute::Result<EscalationView> {
-                let closes_at = admitted_at
-                    .saturating_add(params.escalation_window_seconds)
-                    .min(info.opened_at.saturating_add(params.window_seconds));
-                let electorate =
-                    escalation_electorate(db, founders, &info, admitted_at, esc_seq, station)?;
-                let ballots = escalation_ballots(db, tx_id, esc_seq)?;
-                let t = count_escalation(&ballots, &electorate, params, admitted_at, closes_at);
-                Ok(EscalationView {
-                    reason: match esc.reason {
-                        EscalationReason::Appeal => "appeal",
-                        EscalationReason::CannotSeat => "cannot_seat",
-                    }
-                    .to_string(),
-                    initiator: esc.initiator.to_string(),
-                    opened_at: admitted_at,
-                    closes_at,
-                    uphold: t.uphold,
-                    reject: t.reject,
-                    eligible: t.eligible,
-                    quorum_met: t.quorum_met,
-                    approval_met: t.approval_met,
-                })
-            },
-        )
+    let escalation = case
+        .escalation
+        .as_ref()
+        .map(|esc| -> rrn_dispute::Result<EscalationView> {
+            let ballots = escalation_ballots(db, tx_id, esc.seq)?;
+            let t = count_escalation(
+                &ballots,
+                &esc.electorate,
+                params,
+                esc.admitted_at,
+                esc.closes_at,
+            );
+            Ok(EscalationView {
+                reason: match esc.record.reason {
+                    EscalationReason::Appeal => "appeal",
+                    EscalationReason::CannotSeat => "cannot_seat",
+                }
+                .to_string(),
+                initiator: esc.record.initiator.to_string(),
+                opened_at: esc.admitted_at,
+                closes_at: esc.closes_at,
+                uphold: t.uphold,
+                reject: t.reject,
+                eligible: t.eligible,
+                quorum_met: t.quorum_met,
+                approval_met: t.approval_met,
+            })
+        })
         .transpose()?;
 
-    Ok(Some(DisputeDetail {
+    Ok(DisputeDetail {
         summary,
         responses,
         panel,
-        eligible_pool_size: jury.pool_size as u32,
+        eligible_pool_size: case.jury.pool_size as u32,
         escalation,
-    }))
+        statements,
+    })
 }
 
 /// Builds a browse row for one disputed transaction: its grievance, window, live
@@ -257,9 +345,9 @@ fn summarize(
     snapshot: &LedgerSnapshot,
     founders: &[Address],
     tx_id: &TransactionId,
+    case: &Case,
     params: &DisputeParams,
     anchor: &[u8],
-    now: i64,
     station: &PublicKey,
 ) -> rrn_dispute::Result<DisputeSummary> {
     let Some(TransactionState::Disputed {
@@ -270,18 +358,14 @@ fn summarize(
     };
     let p = &proposal.payload;
     let d = &dispute.payload;
+    let panel = &case.jury.panel;
 
-    // Keyed on the admitted dispute time, never the party's signed `opened_at`
-    // (ADR-0022), so the summary matches the resolution path exactly. Reuses the
-    // caller's snapshot rather than replaying the log again.
-    let info = disputed_info_from_snapshot(snapshot, tx_id)?;
-    let panel = jury(db, founders, tx_id, &info, params, anchor, now, station)?.panel;
-
-    let window_ends_at = info.closes_at(params);
     // The full layered outcome — jury, appeal window, and any escalation — exactly
     // as a resolve pass would decide it, without enacting.
-    let resolution =
-        resolution_str(preview(db, founders, tx_id, params, anchor, now, station)?).to_string();
+    let resolution = resolution_str(preview(
+        db, founders, tx_id, params, anchor, case.now, station,
+    )?)
+    .to_string();
 
     Ok(DisputeSummary {
         tx_id: tx_id.0.to_string(),
@@ -290,13 +374,14 @@ fn summarize(
         raiser: d.raiser.to_string(),
         reason: d.reason.clone(),
         evidence_hash: d.evidence_hash.map(|h| h.to_string()),
-        opened_at: info.opened_at,
-        window_ends_at,
+        opened_at: case.info.opened_at,
+        window_ends_at: case.info.closes_at(params),
         tally: DisputeTallyView {
             uphold: panel.count(true) as u32,
             reject: panel.count(false) as u32,
             awaiting: panel.awaiting() as u32,
             panel_size: params.panel_size as u32,
+            votes_hidden: false,
         },
         resolution,
     })
@@ -402,6 +487,20 @@ pub struct EquivocationCaseView {
     /// The round a re-seat must name: `round + 1` while the case is lapsed,
     /// otherwise `None`.
     pub next_reseat_round: Option<u64>,
+    /// `panel` holds only the reader's own seat: how the others ruled is
+    /// withheld.
+    #[serde(default)]
+    pub votes_hidden: bool,
+}
+
+impl EquivocationCaseView {
+    /// Leaves what any member may read of a case — who, on what basis, and where
+    /// it stands — and `member`'s own seat. No other juror is named.
+    pub fn redact_for(&mut self, member: &Address) {
+        let member = member.to_string();
+        self.panel.retain(|seat| seat.juror == member);
+        self.votes_hidden = true;
+    }
 }
 
 /// Every equivocation case on the log, terminal ones included, in the order
@@ -458,6 +557,7 @@ fn equivocation_case_view(case: &EquivCase, status: EquivCaseStatus) -> Equivoca
         resolution: status.resolution.into(),
         next_reseat_round: (status.resolution == EquivResolution::Lapsed)
             .then_some(status.round + 1),
+        votes_hidden: false,
     }
 }
 

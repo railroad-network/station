@@ -406,6 +406,8 @@ pub enum WalletCmd {
     },
     /// Equivocation cases, online only (ADR-0025): list them, show one, rule
     /// as a seated juror, or re-seat a lapsed one.
+    ///
+    /// Of a case's jury you see only your own seat (ADR-0044).
     Equivocation {
         #[command(subcommand)]
         cmd: WalletEquivocationCmd,
@@ -4721,6 +4723,7 @@ mod tests {
             eligible_pool_size: 0,
             resolution: EquivocationResolutionView::Pending,
             next_reseat_round: None,
+            votes_hidden: false,
         };
         for named in [&opening, &attached, &attached.to_uppercase()] {
             assert_eq!(

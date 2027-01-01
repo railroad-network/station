@@ -25,6 +25,7 @@ use tokio::sync::{oneshot, watch};
 
 use rrn_crypto::keypair::Keypair;
 use rrn_crypto::serialize::{checked_from_data, from_canonical_bytes, to_canonical_bytes};
+use rrn_dispute::case::Case;
 use rrn_dispute::equivocation::{
     append_equivocation_ballot, append_equivocation_reseat, case_for_record,
     equivocation_case_status, equivocation_cases, resolve_equivocation, EquivCase, EquivCaseStatus,
@@ -4056,10 +4057,7 @@ impl Core {
         .map_err(dispute_err)?
         {
             Some(detail) => ok(&detail),
-            None => Err(invalid_params(format!(
-                "no live dispute for transaction {}",
-                params.tx_id
-            ))),
+            None => Err(no_live_dispute(&params.tx_id)),
         }
     }
 
@@ -4256,13 +4254,11 @@ impl Core {
         })
     }
 
-    /// `equivocation_cases` — every case as of the admission instant, the
-    /// instant the ballot and re-seat gates judge at (ADR-0022 §6), so the
-    /// round shown is the round a ballot signed now must name even after the
-    /// clock steps back. `equivocation_case` and the operator writes read it
-    /// the same way.
-    fn m_equivocation_cases(&self) -> Result<serde_json::Value, Refusal> {
-        let cases = dispute_view::equivocation_cases_view(
+    /// Every case as of the admission instant, the one the ballot and re-seat
+    /// gates judge at, so a listing never lags a gate after the clock steps
+    /// back. The other case reads and the operator writes use it too.
+    fn equivocation_case_views(&self) -> Result<Vec<dispute_view::EquivocationCaseView>, Refusal> {
+        dispute_view::equivocation_cases_view(
             &self.db,
             &self.dispute_founders()?,
             &self.dispute_params(),
@@ -4270,13 +4266,14 @@ impl Core {
             self.admission_instant().map_err(internal)?,
             &self.station_pubkey(),
         )
-        .map_err(dispute_err)?;
-        Ok(serde_json::json!({ "cases": cases }))
+        .map_err(dispute_err)
     }
 
-    fn m_equivocation_case(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
-        let params: rpc::EquivocationCaseParams = parse_params(req)?;
-        let id = parse_equivocation_id(&params.case_id)?;
+    fn equivocation_case_view(
+        &self,
+        case_id: &str,
+    ) -> Result<dispute_view::EquivocationCaseView, Refusal> {
+        let id = parse_equivocation_id(case_id)?;
         dispute_view::equivocation_case_view_for_record(
             &self.db,
             &self.dispute_founders()?,
@@ -4287,7 +4284,26 @@ impl Core {
             &self.station_pubkey(),
         )
         .map_err(dispute_err)?
-        .map_or_else(|| Err(no_equivocation_case(&params.case_id)), |v| ok(&v))
+        .ok_or_else(|| no_equivocation_case(case_id))
+    }
+
+    fn may_read_evidence(&self, id: &EquivocationId, member: &Address) -> Result<bool, Refusal> {
+        let Some(case) =
+            case_for_record(&self.db, id, &self.station_pubkey()).map_err(dispute_err)?
+        else {
+            return Ok(false);
+        };
+        let status = equivocation_case_status(
+            &self.db,
+            &self.dispute_founders()?,
+            &case,
+            &self.dispute_params(),
+            &self.dispute_anchor(),
+            self.admission_instant().map_err(internal)?,
+            &self.station_pubkey(),
+        )
+        .map_err(dispute_err)?;
+        Ok(rrn_dispute::case::may_read_evidence(&case, &status, member))
     }
 
     fn equivocation_case_at(
@@ -4310,6 +4326,15 @@ impl Core {
         )
         .map_err(dispute_err)?;
         Ok((case, status))
+    }
+
+    fn m_equivocation_cases(&self) -> Result<serde_json::Value, Refusal> {
+        Ok(serde_json::json!({ "cases": self.equivocation_case_views()? }))
+    }
+
+    fn m_equivocation_case(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
+        let params: rpc::EquivocationCaseParams = parse_params(req)?;
+        ok(&self.equivocation_case_view(&params.case_id)?)
     }
 
     /// `equivocation_rule` — cast the station wallet's ballot in the case's
@@ -4471,6 +4496,80 @@ impl Core {
         Ok(serde_json::json!({ "ok": true }))
     }
 
+    /// `member`'s part in the open dispute over `tx_id`, if they have one.
+    fn dispute_role(
+        &self,
+        tx_id: &TransactionId,
+        member: &Address,
+    ) -> Result<Option<rrn_dispute::case::Role>, Refusal> {
+        let case = Case::load(
+            &self.db,
+            &self.dispute_founders()?,
+            tx_id,
+            &self.dispute_params(),
+            &self.dispute_anchor(),
+            self.clock.now(),
+            &self.station_pubkey(),
+        )
+        .map_err(dispute_err)?;
+        Ok(case.and_then(|case| case.role_of(member)))
+    }
+
+    /// Refuses a `signer` with no part in a dispute over `tx_id` as ADR-0044
+    /// requires: with what a dispute write says of an unknown id.
+    fn require_dispute_role(
+        &self,
+        tx_id: &TransactionId,
+        signer: &PublicKey,
+    ) -> Result<(), Refusal> {
+        match self.dispute_role(tx_id, &Address::from_public_key(*signer))? {
+            Some(_) => Ok(()),
+            None => Err(dispute_err(rrn_dispute::Error::NotDisputed)),
+        }
+    }
+
+    /// `dispute` (member channel): the case as the signer may read it. One they
+    /// have no part in answers as a transaction that does not exist.
+    fn channel_dispute(&self, envelope: &RequestEnvelope) -> Result<serde_json::Value, Refusal> {
+        let params: rpc::DisputeShowParams = json_params(&envelope.params)?;
+        let tx_id = parse_tx_id(&params.tx_id)?;
+        dispute_view::member_dispute_view(
+            &self.db,
+            &self.dispute_founders()?,
+            &tx_id,
+            &Address::from_public_key(envelope.signer),
+            &self.dispute_params(),
+            &self.dispute_anchor(),
+            self.clock.now(),
+            &self.station_pubkey(),
+        )
+        .map_err(dispute_err)?
+        .map_or_else(|| Err(no_live_dispute(&params.tx_id)), |v| ok(&v))
+    }
+
+    /// `equivocation_cases` (member channel): every case, open to all members
+    /// since any established one may re-seat it, each with only the signer's
+    /// own seat.
+    fn channel_equivocation_cases(
+        &self,
+        envelope: &RequestEnvelope,
+    ) -> Result<serde_json::Value, Refusal> {
+        let member = Address::from_public_key(envelope.signer);
+        let mut cases = self.equivocation_case_views()?;
+        cases.iter_mut().for_each(|case| case.redact_for(&member));
+        Ok(serde_json::json!({ "cases": cases }))
+    }
+
+    fn channel_equivocation_case(
+        &self,
+        envelope: &RequestEnvelope,
+    ) -> Result<serde_json::Value, Refusal> {
+        let params: rpc::EquivocationCaseParams = json_params(&envelope.params)?;
+        let mut case = self.equivocation_case_view(&params.case_id)?;
+        case.redact_for(&Address::from_public_key(envelope.signer));
+        ok(&case)
+    }
+
     // --- dispute mobile writes -----------------------------------
 
     /// `submit_dispute` — accept a mobile-signed [`SignedDispute`] and raise it.
@@ -4529,6 +4628,7 @@ impl Core {
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("juror is not the authenticated mobile"));
         }
+        self.require_dispute_role(&signed.payload.proposal_id, &envelope.signer)?;
         let (tx_id, uphold) = (
             signed.payload.proposal_id.0.to_string(),
             signed.payload.uphold,
@@ -4561,6 +4661,7 @@ impl Core {
                 "escalation initiator is not the authenticated mobile",
             ));
         }
+        self.require_dispute_role(&signed.payload.proposal_id, &envelope.signer)?;
         let tx_id = signed.payload.proposal_id.0.to_string();
         let reason = match signed.payload.reason {
             EscalationReason::Appeal => "appeal",
@@ -4594,6 +4695,7 @@ impl Core {
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("voter is not the authenticated mobile"));
         }
+        self.require_dispute_role(&signed.payload.proposal_id, &envelope.signer)?;
         let (tx_id, uphold) = (
             signed.payload.proposal_id.0.to_string(),
             signed.payload.uphold,
@@ -4949,12 +5051,15 @@ impl Core {
     ///
     /// Serves only `rrn.tx.proposal`, `rrn.gov.proposal` and
     /// `rrn.credit.equivocation`. A payment proposal goes to its sender and its
-    /// receiver, and to any paired member while it is disputed, which is the
-    /// audience of the `dispute` read. The other two kinds go to any paired
-    /// member. An unknown id, a record of another kind and another member's
-    /// payment get the same answer, so the read is no oracle for which other ids
-    /// exist. No write, no cache row. A read: served on a replica, which holds the
-    /// pulled log.
+    /// receiver, and while it is disputed to whoever else has a part in the
+    /// dispute. An equivocation record, whose evidence holds payments, goes to
+    /// the accused, the members who were to be paid and the jurors of its current
+    /// round. A governance proposal goes to any paired member. An unknown id, a
+    /// record of another kind and one the signer may not read get the same
+    /// answer, so the read is no oracle for which other ids exist (ADR-0044). No
+    /// write, no cache row. A read: served on a replica, which holds the pulled
+    /// log but derives no membership, and so answers `read_replica` where it
+    /// does not serve a record.
     fn channel_signed_record(
         &mut self,
         envelope: &RequestEnvelope,
@@ -4964,7 +5069,14 @@ impl Core {
             KIND_GOV_PROPOSAL,
             rrn_ledger::escrow::EQUIVOCATION_KIND,
         ];
-        let not_servable = || invalid_params("no servable record with that id");
+        let replica = self.role == crate::config::StationRole::Replica;
+        let not_servable = || {
+            if replica {
+                replica_cannot_tell()
+            } else {
+                invalid_params("no servable record with that id")
+            }
+        };
         let bytes = hex_param(&envelope.params, "id")?;
         let id: [u8; 32] = bytes
             .as_slice()
@@ -4984,20 +5096,23 @@ impl Core {
             Some(k) if SERVED_KINDS.contains(&k.as_str()) => k,
             _ => return Err(not_servable()),
         };
-        if kind == rrn_ledger::transaction::PROPOSAL_KIND {
-            let proposal: TransactionProposal =
-                from_canonical_bytes(&entry.payload.bytes).map_err(internal)?;
-            let member = Address::from_public_key(envelope.signer);
-            if member != proposal.sender && member != proposal.receiver {
-                let ledger = self.ledger().map_err(internal)?;
-                let disputed = matches!(
-                    ledger.get(&proposal.id),
-                    Some(TransactionState::Disputed { .. })
-                );
-                if !disputed {
-                    return Err(not_servable());
-                }
+        let member = Address::from_public_key(envelope.signer);
+        let may_read = match kind.as_str() {
+            rrn_ledger::transaction::PROPOSAL_KIND => {
+                let proposal: TransactionProposal =
+                    from_canonical_bytes(&entry.payload.bytes).map_err(internal)?;
+                member == proposal.sender
+                    || member == proposal.receiver
+                    || (!replica && self.dispute_role(&proposal.id, &member)?.is_some())
             }
+            rrn_ledger::escrow::EQUIVOCATION_KIND => {
+                !replica
+                    && self.may_read_evidence(&EquivocationId(Hash::from_bytes(id)), &member)?
+            }
+            _ => true,
+        };
+        if !may_read {
+            return Err(not_servable());
         }
         Ok(serde_json::json!({
             "kind": kind,
@@ -6519,7 +6634,10 @@ impl Core {
         if self.role == crate::config::StationRole::Replica
             && !channel_method_is_replica_safe(&envelope.method)
         {
-            return Err(read_replica_refusal(&envelope.method));
+            return Err(match envelope.method.as_str() {
+                "dispute" | "equivocation_cases" | "equivocation_case" => replica_cannot_tell(),
+                method => read_replica_refusal(method),
+            });
         }
         match envelope.method.as_str() {
             "submit_proposal" => self.channel_submit_proposal(envelope),
@@ -6582,6 +6700,9 @@ impl Core {
             // certificate back. Issuance is a live round-trip (refused over DTN),
             // so this is a member's only door to a certificate.
             "cert_request" => self.channel_cert_request(envelope),
+            "dispute" => self.channel_dispute(envelope),
+            "equivocation_cases" => self.channel_equivocation_cases(envelope),
+            "equivocation_case" => self.channel_equivocation_case(envelope),
             "submit_dispute" => self.channel_submit_dispute(envelope),
             "submit_dispute_response" => self.channel_submit_dispute_response(envelope),
             "submit_verdict" => self.channel_submit_verdict(envelope),
@@ -6594,11 +6715,7 @@ impl Core {
             | "governance_pending_charter"
             | "governance_proposals"
             | "governance_proposal"
-            | "governance_statutes"
-            | "disputes"
-            | "dispute"
-            | "equivocation_cases"
-            | "equivocation_case" => {
+            | "governance_statutes" => {
                 let params = serde_json::from_str(&envelope.params)
                     .map_err(|e| invalid_params(format!("params not valid JSON: {e}")))?;
                 let req = rpc::Request {
@@ -8133,6 +8250,10 @@ fn parse_addr(s: &str) -> Result<Address, Refusal> {
         .map_err(|e| invalid_params(format!("invalid address {s:?}: {e}")))
 }
 
+fn json_params<T: serde::de::DeserializeOwned>(params: &str) -> Result<T, Refusal> {
+    serde_json::from_str(params).map_err(|e| invalid_params(format!("invalid params: {e}")))
+}
+
 /// Reads `last_seen_event_id` from a subscribe request's JSON `params`. A missing
 /// or malformed cursor means "from the start" (0) — the station simply returns
 /// everything the member has not acked, so a fresh subscriber sees its backlog.
@@ -8297,6 +8418,17 @@ fn read_replica_refusal(method: &str) -> Refusal {
     ))
 }
 
+fn replica_cannot_tell() -> Refusal {
+    Refusal::read_replica(
+        "this station is a read-replica and cannot tell who may see a case (ADR-0044); \
+         ask the community's writer",
+    )
+}
+
+fn no_live_dispute(tx_id: &str) -> Refusal {
+    invalid_params(format!("no live dispute for transaction {tx_id}"))
+}
+
 /// Whether an operator-socket `method` is safe to serve on a read-replica: the
 /// reads, pairing management (which touches no log — a phone may pair to a
 /// replica to browse), and receipt *reads*. Everything else is a write and is
@@ -8378,10 +8510,6 @@ fn channel_method_is_replica_safe(method: &str) -> bool {
             | "governance_proposals"
             | "governance_proposal"
             | "governance_statutes"
-            | "disputes"
-            | "dispute"
-            | "equivocation_cases"
-            | "equivocation_case"
             | "receipts_fetch"
             | "outbox_head"
             | "signed_record"
@@ -10259,7 +10387,7 @@ mod tests {
             Keypair::generate(),
             Keypair::generate(),
         );
-        let (alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
+        let (alice, _bob, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
         let env = envelope(&f2, "signed_record", serde_json::json!({ "id": case_id }));
         let r = core.route_channel_method(&env).unwrap();
         assert_eq!(r["kind"], "rrn.credit.equivocation");
@@ -10372,7 +10500,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_record_serves_a_payment_to_its_parties_and_to_others_while_disputed() {
+    fn signed_record_keeps_a_disputed_payment_from_a_stranger() {
         let mut core = test_core();
         let station = core.station_keypair();
         let (alice, bob, carol) = (
@@ -10419,8 +10547,538 @@ mod tests {
 
         assert_eq!(
             read(&mut core, &carol, id),
-            served,
-            "a juror or an appeal voter checks the bytes before signing"
+            unknown,
+            "a dispute opens the payment to those with a part in it, not to everyone"
+        );
+    }
+
+    struct Contested {
+        payer: Keypair,
+        seller: Keypair,
+        tx: TransactionId,
+        jurors: Vec<Keypair>,
+        uncalled: Vec<Keypair>,
+        outsider: Keypair,
+    }
+
+    fn framed<T: Clone + Into<dcbor::CBOR>>(signed: &SignedPayload<T>) -> String {
+        hex(&rpc_envelope::frame_signed_record(
+            &to_canonical_bytes(signed.payload.clone()),
+            &signed.signer,
+            &signed.signature,
+        ))
+    }
+
+    fn signed_verdict_hex(juror: &Keypair, tx: TransactionId, uphold: bool) -> String {
+        let verdict = JurorVerdict {
+            proposal_id: tx,
+            juror: addr_of(juror),
+            uphold,
+            cast_at: NOW,
+        };
+        framed(&SignedVerdict::sign(verdict, juror))
+    }
+
+    fn signed_response_hex(responder: &Keypair, tx: TransactionId) -> String {
+        let response = DisputeResponse {
+            proposal_id: tx,
+            responder: addr_of(responder),
+            statement: "it was left on the porch".into(),
+            evidence_hash: None,
+            responded_at: NOW,
+        };
+        framed(&SignedDisputeResponse::sign(response, responder))
+    }
+
+    fn signed_appeal_hex(initiator: &Keypair, tx: TransactionId) -> String {
+        let record = EscalationRecord {
+            proposal_id: tx,
+            initiator: addr_of(initiator),
+            reason: EscalationReason::Appeal,
+            opened_at: NOW,
+        };
+        framed(&SignedEscalation::sign(record, initiator))
+    }
+
+    fn signed_escalation_ballot_hex(voter: &Keypair, tx: TransactionId) -> String {
+        let ballot = EscalationBallot {
+            proposal_id: tx,
+            voter: addr_of(voter),
+            uphold: true,
+            cast_at: NOW,
+        };
+        framed(&SignedEscalationBallot::sign(ballot, voter))
+    }
+
+    fn five_founders(core: &mut Core) -> Vec<Keypair> {
+        let founders: Vec<Keypair> = (0..5).map(|_| Keypair::generate()).collect();
+        let secrets: Vec<String> = founders
+            .iter()
+            .map(|k| hex(&k.secret_key().to_bytes()))
+            .collect();
+        call(
+            core,
+            "governance_init_charter",
+            serde_json::json!({ "community_id": "commons", "founder_secrets_hex": secrets }),
+        );
+        founders
+    }
+
+    fn called_in(panel: &serde_json::Value, members: Vec<Keypair>) -> (Vec<Keypair>, Vec<Keypair>) {
+        let named: Vec<&str> = panel
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|seat| seat["juror"].as_str().unwrap())
+            .collect();
+        members
+            .into_iter()
+            .partition(|m| named.contains(&addr_of(m).to_string().as_str()))
+    }
+
+    fn contested(core: &mut Core) -> Contested {
+        let founders = five_founders(core);
+        let (payer, seller) = (Keypair::generate(), Keypair::generate());
+        enroll(core, &payer);
+        enroll(core, &seller);
+        let proposal = member_proposal(&payer, &seller, 100, 0, NOW, NOW + 86_400);
+        let tx = proposal.payload.id;
+        AppendLog::new(&core.db)
+            .append(proposal.clone(), NOW)
+            .unwrap();
+        let mut engine = Engine::new(&core.db, core.station_keypair());
+        engine
+            .submit_confirmation(member_confirmation(&seller, &proposal, NOW), NOW)
+            .unwrap();
+        let dispute = DisputeRecord {
+            proposal_id: tx,
+            raiser: addr_of(&payer),
+            reason: "never delivered".into(),
+            evidence_hash: None,
+            opened_at: NOW,
+        };
+        engine
+            .raise_dispute(SignedDispute::sign(dispute, &payer), &core.settlement, NOW)
+            .unwrap();
+        ask(
+            core,
+            &seller,
+            "submit_dispute_response",
+            serde_json::json!({ "signed_response": signed_response_hex(&seller, tx) }),
+        )
+        .unwrap();
+        let detail = call(
+            core,
+            "dispute",
+            serde_json::json!({ "tx_id": tx.0.to_string() }),
+        );
+        let (jurors, uncalled) = called_in(&detail["panel"], founders);
+        assert_eq!((jurors.len(), uncalled.len()), (3, 2));
+        Contested {
+            payer,
+            seller,
+            tx,
+            jurors,
+            uncalled,
+            outsider: Keypair::generate(),
+        }
+    }
+
+    fn rule_over_channel(core: &mut Core, juror: &Keypair, tx: TransactionId, uphold: bool) {
+        ask(
+            core,
+            juror,
+            "submit_verdict",
+            serde_json::json!({ "signed_verdict": signed_verdict_hex(juror, tx, uphold) }),
+        )
+        .unwrap();
+    }
+
+    fn read_dispute(
+        core: &mut Core,
+        who: &Keypair,
+        tx: TransactionId,
+    ) -> Result<serde_json::Value, Refusal> {
+        ask(
+            core,
+            who,
+            "dispute",
+            serde_json::json!({ "tx_id": tx.0.to_string() }),
+        )
+    }
+
+    fn said(refusal: Refusal, id: TransactionId) -> (i32, String, Option<&'static str>) {
+        (
+            refusal.code(),
+            refusal.message().replace(&id.0.to_string(), "<id>"),
+            refusal.reason().map(|r| r.slug()),
+        )
+    }
+
+    fn assert_no_dispute(core: &mut Core, who: &Keypair, tx: TransactionId) {
+        let unknown = TransactionId(Hash::of(b"no such payment"));
+        let theirs = read_dispute(core, who, tx).expect_err("no part in this dispute");
+        let none = read_dispute(core, who, unknown).expect_err("an unknown id");
+        assert_eq!(said(theirs, tx), said(none, unknown));
+    }
+
+    #[test]
+    fn a_member_with_no_part_in_a_dispute_hears_only_what_an_unknown_id_says() {
+        let mut core = test_core();
+        let case = contested(&mut core);
+        let unknown = TransactionId(Hash::of(b"no such payment"));
+
+        for who in [&case.outsider, &case.uncalled[0]] {
+            assert_no_dispute(&mut core, who, case.tx);
+
+            let mut answers =
+                |tx: TransactionId| {
+                    let confirmation = TransactionConfirmation {
+                        proposal_id: tx,
+                        confirmer: addr_of(who),
+                        confirmed_at: NOW,
+                    };
+                    let dispute = DisputeRecord {
+                        proposal_id: tx,
+                        raiser: addr_of(who),
+                        reason: "mine".into(),
+                        evidence_hash: None,
+                        opened_at: NOW,
+                    };
+                    [
+                    ("signed_record", serde_json::json!({ "id": tx.0.to_string() })),
+                    (
+                        "submit_verdict",
+                        serde_json::json!({ "signed_verdict": signed_verdict_hex(who, tx, true) }),
+                    ),
+                    (
+                        "submit_dispute_response",
+                        serde_json::json!({ "signed_response": signed_response_hex(who, tx) }),
+                    ),
+                    (
+                        "submit_escalation",
+                        serde_json::json!({ "signed_escalation": signed_appeal_hex(who, tx) }),
+                    ),
+                    (
+                        "submit_escalation_ballot",
+                        serde_json::json!({
+                            "signed_ballot": signed_escalation_ballot_hex(who, tx)
+                        }),
+                    ),
+                    (
+                        "submit_dispute",
+                        serde_json::json!({
+                            "signed_dispute": framed(&SignedDispute::sign(dispute, who))
+                        }),
+                    ),
+                    (
+                        "submit_confirmation",
+                        serde_json::json!({
+                            "signed_confirmation":
+                                framed(&SignedConfirmation::sign(confirmation, who))
+                        }),
+                    ),
+                ]
+                .map(|(method, params)| {
+                    let refusal = ask(&mut core, who, method, params).expect_err(method);
+                    (method, said(refusal, tx))
+                })
+                };
+
+            assert_eq!(answers(case.tx), answers(unknown));
+        }
+
+        let refusal = ask(&mut core, &case.payer, "disputes", serde_json::json!({}))
+            .expect_err("no member lists disputes");
+        assert_eq!(refusal.code(), rpc::METHOD_NOT_FOUND);
+        assert_eq!(
+            call(&mut core, "disputes", serde_json::json!({}))["disputes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Count {
+        uphold: u64,
+        reject: u64,
+        awaiting: u64,
+        votes_hidden: bool,
+    }
+
+    fn shown(core: &mut Core, who: &Keypair, tx: TransactionId) -> (Vec<(String, String)>, Count) {
+        let detail = read_dispute(core, who, tx).unwrap();
+        let seats = detail["panel"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|seat| {
+                let field = |name: &str| seat[name].as_str().unwrap().to_string();
+                (field("juror"), field("verdict"))
+            })
+            .collect();
+        let tally = &detail["tally"];
+        let count = |name: &str| tally[name].as_u64().unwrap();
+        let shown = Count {
+            uphold: count("uphold"),
+            reject: count("reject"),
+            awaiting: count("awaiting"),
+            votes_hidden: tally["votes_hidden"].as_bool().unwrap(),
+        };
+        (seats, shown)
+    }
+
+    fn own_seat(juror: &Keypair, verdict: &str) -> Vec<(String, String)> {
+        vec![(addr_of(juror).to_string(), verdict.to_string())]
+    }
+
+    #[test]
+    fn while_the_jury_is_out_nobody_sees_how_another_ruled() {
+        let mut core = test_core();
+        let case = contested(&mut core);
+        rule_over_channel(&mut core, &case.jurors[0], case.tx, true);
+        let hidden = || Count {
+            uphold: 0,
+            reject: 0,
+            awaiting: 0,
+            votes_hidden: true,
+        };
+
+        assert_eq!(
+            shown(&mut core, &case.jurors[0], case.tx),
+            (own_seat(&case.jurors[0], "uphold"), hidden()),
+            "a juror reads their own ruling back"
+        );
+        assert_eq!(
+            shown(&mut core, &case.jurors[1], case.tx),
+            (own_seat(&case.jurors[1], "awaiting"), hidden())
+        );
+        for party in [&case.payer, &case.seller] {
+            assert_eq!(shown(&mut core, party, case.tx), (vec![], hidden()));
+        }
+
+        let operator = call(
+            &mut core,
+            "dispute",
+            serde_json::json!({ "tx_id": case.tx.0.to_string() }),
+        );
+        assert_eq!(operator["panel"].as_array().unwrap().len(), 3);
+        assert_eq!(operator["tally"]["uphold"], 1);
+    }
+
+    #[test]
+    fn once_the_jury_has_ruled_the_count_is_shown_and_no_juror_is_named() {
+        let mut core = test_core();
+        let case = contested(&mut core);
+        rule_over_channel(&mut core, &case.jurors[0], case.tx, true);
+        rule_over_channel(&mut core, &case.jurors[1], case.tx, true);
+        let count = || Count {
+            uphold: 2,
+            reject: 0,
+            awaiting: 1,
+            votes_hidden: false,
+        };
+
+        for party in [&case.payer, &case.seller] {
+            assert_eq!(shown(&mut core, party, case.tx), (vec![], count()));
+            let detail = read_dispute(&mut core, party, case.tx).unwrap();
+            assert_eq!(detail["resolution"], "awaiting_appeal");
+            for juror in &case.jurors {
+                assert!(!detail.to_string().contains(&addr_of(juror).to_string()));
+            }
+        }
+        assert_eq!(
+            shown(&mut core, &case.jurors[2], case.tx),
+            (own_seat(&case.jurors[2], "awaiting"), count())
+        );
+    }
+
+    #[test]
+    fn a_voter_sees_a_dispute_only_while_the_community_vote_is_open() {
+        let mut core = test_core();
+        let case = contested(&mut core);
+        let voter = &case.uncalled[0];
+        rule_over_channel(&mut core, &case.jurors[0], case.tx, false);
+        rule_over_channel(&mut core, &case.jurors[1], case.tx, false);
+        assert_no_dispute(&mut core, voter, case.tx);
+
+        ask(
+            &mut core,
+            &case.payer,
+            "submit_escalation",
+            serde_json::json!({ "signed_escalation": signed_appeal_hex(&case.payer, case.tx) }),
+        )
+        .unwrap();
+        let appealed = Count {
+            uphold: 0,
+            reject: 2,
+            awaiting: 1,
+            votes_hidden: false,
+        };
+        assert_eq!(shown(&mut core, voter, case.tx), (vec![], appealed));
+        assert_no_dispute(&mut core, &case.outsider, case.tx);
+        let ballot = serde_json::json!({
+            "signed_ballot": signed_escalation_ballot_hex(voter, case.tx)
+        });
+        ask(&mut core, voter, "submit_escalation_ballot", ballot).unwrap();
+        read_dispute(&mut core, voter, case.tx).expect("having voted, the vote is still theirs");
+
+        core.clock
+            .advance(rrn_dispute::DEFAULT_ESCALATION_WINDOW_SECONDS + 1);
+        assert_no_dispute(&mut core, voter, case.tx);
+        read_dispute(&mut core, &case.jurors[0], case.tx).expect("a juror keeps the case");
+    }
+
+    #[test]
+    fn a_dispute_carries_each_sides_statement_with_its_signature() {
+        let mut core = test_core();
+        let case = contested(&mut core);
+        let payment = serde_json::json!({ "id": case.tx.0.to_string() });
+        let record = ask(&mut core, &case.jurors[0], "signed_record", payment).unwrap();
+        assert_eq!(
+            record["kind"], "rrn.tx.proposal",
+            "a juror checks the payment"
+        );
+        let detail = read_dispute(&mut core, &case.jurors[0], case.tx).unwrap();
+        let statements = detail["statements"].as_array().expect("statements");
+
+        let authors: Vec<PublicKey> = statements
+            .iter()
+            .map(|s| {
+                let bytes = |name: &str| unhex(s[name].as_str().unwrap()).unwrap();
+                let signer =
+                    PublicKey::from_bytes(bytes("signer_hex").try_into().unwrap()).unwrap();
+                let signature = rrn_crypto::keypair::Signature::from_bytes(
+                    bytes("signature_hex").try_into().unwrap(),
+                )
+                .unwrap();
+                signer
+                    .verify(&bytes("body_hex"), &signature)
+                    .expect("signed by its author");
+                signer
+            })
+            .collect();
+        assert_eq!(
+            authors,
+            [case.payer.public_key(), case.seller.public_key()],
+            "the raiser's grievance, then the answer"
+        );
+    }
+
+    struct Accused {
+        alice: Keypair,
+        bob: Keypair,
+        case_id: String,
+        jurors: Vec<Keypair>,
+        uncalled: Vec<Keypair>,
+    }
+
+    fn overspend_before_five_founders(core: &mut Core) -> Accused {
+        let founders: Vec<Keypair> = (0..5).map(|_| Keypair::generate()).collect();
+        let (alice, bob, case_id) = overspend_case(core, &founders.iter().collect::<Vec<_>>());
+        let panel = call(
+            core,
+            "equivocation_case",
+            serde_json::json!({ "case_id": case_id }),
+        )["panel"]
+            .clone();
+        let (jurors, uncalled) = called_in(&panel, founders);
+        assert_eq!((jurors.len(), uncalled.len()), (3, 2));
+        Accused {
+            alice,
+            bob,
+            case_id,
+            jurors,
+            uncalled,
+        }
+    }
+
+    #[test]
+    fn equivocation_evidence_goes_only_to_those_with_a_part_in_the_case() {
+        let mut core = test_core();
+        let case = overspend_before_five_founders(&mut core);
+        let record = |core: &mut Core, who: &Keypair, id: &str| {
+            ask(core, who, "signed_record", serde_json::json!({ "id": id }))
+                .map(|r| r["kind"].clone())
+                .map_err(wire)
+        };
+        let served = Ok(serde_json::json!("rrn.credit.equivocation"));
+        for who in [&case.alice, &case.bob, &case.jurors[0]] {
+            assert_eq!(record(&mut core, who, &case.case_id), served);
+        }
+        for who in [&case.uncalled[0], &Keypair::generate()] {
+            let unknown = record(&mut core, who, &hex(&[0x42; 32]));
+            assert!(unknown.is_err());
+            assert_eq!(record(&mut core, who, &case.case_id), unknown);
+        }
+    }
+
+    #[test]
+    fn every_member_reads_an_equivocation_case_and_only_their_own_seat() {
+        let mut core = test_core();
+        let case = overspend_before_five_founders(&mut core);
+        let ballot = overturn_ballot_hex(&case.jurors[0], &case.case_id, 0);
+        ask(
+            &mut core,
+            &case.jurors[0],
+            "submit_equivocation_ballot",
+            serde_json::json!({ "signed_ballot": ballot }),
+        )
+        .unwrap();
+        let one = serde_json::json!({ "case_id": case.case_id });
+        for who in [
+            &case.uncalled[0],
+            &case.alice,
+            &case.bob,
+            &case.jurors[0],
+            &case.jurors[1],
+        ] {
+            let listed = ask(&mut core, who, "equivocation_cases", serde_json::json!({})).unwrap();
+            let shown = ask(&mut core, who, "equivocation_case", one.clone()).unwrap();
+            assert_eq!(listed["cases"][0], shown);
+            assert_eq!(shown["subject"], addr_of(&case.alice).to_string());
+            assert_eq!(shown["basis"], "cert_overspend");
+            assert_eq!(shown["resolution"], "pending");
+            assert_eq!(shown["votes_hidden"], true);
+            let me = addr_of(who).to_string();
+            for seat in shown["panel"].as_array().unwrap() {
+                assert_eq!(seat["juror"], me.as_str(), "only the reader's own seat");
+            }
+        }
+        let own = ask(&mut core, &case.jurors[0], "equivocation_case", one).unwrap();
+        assert_eq!(own["panel"][0]["verdict"], "overturn");
+    }
+
+    #[test]
+    fn a_replica_says_it_cannot_tell_who_may_see_a_case() {
+        let mut core = test_core();
+        let case = contested(&mut core);
+        let mut core = core.with_role(crate::config::StationRole::Replica);
+        let tx = serde_json::json!({ "tx_id": case.tx.0.to_string() });
+        let record = serde_json::json!({ "id": case.tx.0.to_string() });
+        let unknown = serde_json::json!({ "id": hex(&[0x42; 32]) });
+
+        let reads = [
+            (&case.payer, "dispute", tx.clone()),
+            (&case.jurors[0], "dispute", tx),
+            (&case.outsider, "signed_record", record.clone()),
+            (&case.outsider, "signed_record", unknown),
+            (&case.outsider, "equivocation_cases", serde_json::json!({})),
+            (
+                &case.outsider,
+                "equivocation_case",
+                serde_json::json!({ "case_id": hex(&[0x42; 32]) }),
+            ),
+        ];
+        for (who, method, params) in reads {
+            let refusal = ask(&mut core, who, method, params).expect_err(method);
+            assert_eq!(refusal.code(), rpc::READ_REPLICA, "{method}");
+        }
+        assert!(
+            ask(&mut core, &case.payer, "signed_record", record).is_ok(),
+            "a party's own payment needs no membership"
         );
     }
 
@@ -12091,7 +12749,7 @@ mod tests {
         assert!(equivocations(&core).is_empty());
     }
 
-    fn overspend_case(core: &mut Core, founders: &[&Keypair]) -> (Keypair, String) {
+    fn overspend_case(core: &mut Core, founders: &[&Keypair]) -> (Keypair, Keypair, String) {
         let secrets: Vec<String> = founders
             .iter()
             .map(|k| hex(&k.secret_key().to_bytes()))
@@ -12113,7 +12771,7 @@ mod tests {
         submit_bundle(core, &[e0, e1], 1000);
         let cases = call(core, "equivocation_cases", serde_json::json!({}));
         let case_id = cases["cases"][0]["case_id"].as_str().unwrap().to_string();
-        (alice, case_id)
+        (alice, bob, case_id)
     }
 
     fn equivocation_id(case_id: &str) -> rrn_ledger::escrow::EquivocationId {
@@ -12176,7 +12834,7 @@ mod tests {
             Keypair::generate(),
             Keypair::generate(),
         );
-        let (alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
+        let (alice, _bob, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
 
         let cases = call(&mut core, "equivocation_cases", serde_json::json!({}));
         let cases = cases["cases"].as_array().unwrap();
@@ -12237,7 +12895,7 @@ mod tests {
             Keypair::generate(),
             Keypair::generate(),
         );
-        let (_alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
+        let (_alice, _bob, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
 
         core.clock
             .advance(DisputeParams::default().window_seconds + 1);
@@ -12280,7 +12938,7 @@ mod tests {
             Keypair::generate(),
             Keypair::generate(),
         );
-        let (_alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
+        let (_alice, _bob, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
         core.clock
             .advance(DisputeParams::default().window_seconds + 1);
         let env = envelope(
@@ -12339,7 +12997,7 @@ mod tests {
             Keypair::generate(),
             Keypair::generate(),
         );
-        let (_alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
+        let (_alice, _bob, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
 
         let env = envelope(
             &f2,
@@ -12370,7 +13028,7 @@ mod tests {
             Keypair::generate(),
             Keypair::generate(),
         );
-        let (_alice, case_id) = overspend_case(&mut core, &[&f1, &f2, &f3]);
+        let (_alice, _bob, case_id) = overspend_case(&mut core, &[&f1, &f2, &f3]);
 
         let err = call_err(
             &mut core,
@@ -12402,14 +13060,14 @@ mod tests {
     }
 
     #[test]
-    fn equivocation_reads_serve_and_writes_refuse_on_a_replica() {
+    fn a_replica_serves_equivocation_cases_to_the_operator_alone() {
         let mut core = test_core();
         let (station, f2, f3) = (
             core.station_keypair(),
             Keypair::generate(),
             Keypair::generate(),
         );
-        let (_alice, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
+        let (_alice, _bob, case_id) = overspend_case(&mut core, &[&station, &f2, &f3]);
         let mut core = core.with_role(crate::config::StationRole::Replica);
 
         let cases = call(&mut core, "equivocation_cases", serde_json::json!({}));
@@ -12419,10 +13077,13 @@ mod tests {
             call(&mut core, "equivocation_case", case.clone())["case_id"],
             case_id.as_str()
         );
-        let env = envelope(&f2, "equivocation_cases", serde_json::json!({}));
-        assert!(core.route_channel_method(&env).is_ok());
-        let env = envelope(&f2, "equivocation_case", case.clone());
-        assert!(core.route_channel_method(&env).is_ok());
+        for (method, params) in [
+            ("equivocation_cases", serde_json::json!({})),
+            ("equivocation_case", case.clone()),
+        ] {
+            let refusal = ask(&mut core, &f2, method, params).expect_err(method);
+            assert_eq!(refusal.code(), rpc::READ_REPLICA, "{method}");
+        }
 
         for method in ["equivocation_rule", "equivocation_reseat"] {
             let params = serde_json::json!({ "case_id": case_id, "decision": "overturn" });
