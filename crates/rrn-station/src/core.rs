@@ -89,7 +89,9 @@ use rrn_reputation::context::ScoringContext;
 use rrn_reputation::model::public_composite;
 use rrn_reputation::staking::composite_to_centi;
 use rrn_storage::db::Database;
-use rrn_storage::dtn::{DtnStore, NoteOutcome, PushStore, StoredReceipt};
+use rrn_storage::dtn::{
+    DeliveryKey, DtnStore, NoteOutcome, PendingReceipt, PushStore, StoredReceipt,
+};
 use rrn_storage::log::{AppendLog, StoredPayload};
 
 use rrn_protocol::airtime::Priority;
@@ -5007,17 +5009,19 @@ impl Core {
         stored: &StoredReceipt,
         author: &[u8; 32],
     ) -> Result<Vec<u8>, BundleIngestError> {
+        let internal = |e: rrn_protocol::Error| BundleIngestError::Internal(e.to_string());
+        let whole = receipt::decode_signed(&stored.envelope).map_err(internal)?;
+        let not_ours = || {
+            BundleIngestError::Internal("the stored receipt is not signed by this station".into())
+        };
+        whole.verify().map_err(|_| not_ours())?;
         let authors = &stored.outcome_authors;
         if authors.iter().all(|a| a == author || *a == UNATTESTED) {
             return Ok(stored.envelope.clone());
         }
-        let internal = |e: rrn_protocol::Error| BundleIngestError::Internal(e.to_string());
-        let whole = receipt::decode_signed(&stored.envelope).map_err(internal)?;
         // What is signed again must be what this station signed before.
-        if *whole.signer() != self.station_pubkey() || whole.verify().is_err() {
-            return Err(BundleIngestError::Internal(
-                "the stored receipt is not signed by this station".into(),
-            ));
+        if *whole.signer() != self.station_pubkey() {
+            return Err(not_ours());
         }
         let theirs: Vec<bool> = authors.iter().map(|a| a == author).collect();
         let part = whole
@@ -5073,22 +5077,17 @@ impl Core {
         let pending = dtn
             .pending_receipts_for(&authors, params.since, MAX_RECEIPTS_PER_FETCH)
             .map_err(internal)?;
-        let answers = pending
-            .receipts
-            .iter()
-            .map(|owed| {
-                let answer = self.sealed_answer(&owed.receipt, &owed.author)?;
-                let author = PublicKey::from_bytes(owed.author)
-                    .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
-                Ok(rpc::CourierAnswer {
-                    answer_hex: hex(&answer),
-                    author: Address::from_public_key(author).to_string(),
-                    delivery_id: owed.receipt.delivery_id.map(|id| hex(&id)),
-                })
+        let (answers, rows) = hand_over(pending.receipts, |owed| {
+            let answer = self.sealed_answer(&owed.receipt, &owed.author)?;
+            let author = PublicKey::from_bytes(owed.author)
+                .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
+            Ok(rpc::CourierAnswer {
+                answer_hex: hex(&answer),
+                author: Address::from_public_key(author).to_string(),
+                delivery_id: owed.receipt.delivery_id.map(|id| hex(&id)),
             })
-            .collect::<Result<_, BundleIngestError>>()
-            .map_err(BundleIngestError::refusal)?;
-        dtn.bump_fetched(&pending.rows, now).map_err(internal)?;
+        });
+        dtn.bump_fetched(&rows, now).map_err(internal)?;
         ok(&rpc::ReceiptsFetchResult {
             answers,
             truncated: pending.truncated,
@@ -5143,16 +5142,11 @@ impl Core {
         let pending = dtn
             .pending_receipts_for(&[author], since, MAX_RECEIPTS_PER_FETCH)
             .map_err(internal)?;
-        let receipts = pending
-            .receipts
-            .iter()
-            .map(|owed| {
-                self.receipt_for_author(&owed.receipt, &author)
-                    .map(|r| hex(&r))
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(BundleIngestError::refusal)?;
-        dtn.mark_confirmed(&pending.rows, now).map_err(internal)?;
+        let (receipts, rows) = hand_over(pending.receipts, |owed| {
+            self.receipt_for_author(&owed.receipt, &author)
+                .map(|r| hex(&r))
+        });
+        dtn.mark_confirmed(&rows, now).map_err(internal)?;
         Ok(serde_json::json!({
             "receipts_hex": receipts,
             "truncated": pending.truncated,
@@ -5747,6 +5741,9 @@ impl Core {
         let signer = entry.record_signer;
         let signature = entry.record_sig;
         let bytes = &entry.record_bytes;
+        // Whether the member presenting this entry signed its record: only
+        // then may a refusal say more about it (ADR-0053).
+        let own = signer == signed.signer;
         let mut engine = self.engine();
 
         // Decode the record's payload to its typed form (the `kind` inside the
@@ -5876,10 +5873,10 @@ impl Core {
                 return self.admit_gov_proposal(bytes, signer, signature, now)
             }
             MemberRecord::GovernanceCosign => {
-                return self.admit_gov_cosign(bytes, signer, signature, now)
+                return self.admit_gov_cosign(bytes, signer, signature, own, now)
             }
             MemberRecord::GovernanceVote => {
-                return self.admit_gov_vote(bytes, signer, signature, now)
+                return self.admit_gov_vote(bytes, signer, signature, own, now)
             }
             // Emergency-governance records (ADR-0023) ride DTN like any member
             // record: a declaration, its co-signature, or a lapse authored offline
@@ -5948,7 +5945,7 @@ impl Core {
                 if matches!(e, rrn_ledger::Error::Invalid(_)) {
                     tracing::error!(cause = %e, "the station failed a carried record");
                 }
-                Ok(refused_disposition(map_refusal(&e)))
+                Ok(refused_disposition(refusal_slug(&e, own, map_refusal(&e))))
             }
         }
     }
@@ -6204,20 +6201,24 @@ impl Core {
 
     /// The idempotent `known` disposition for a governance record already on the
     /// log: a benign re-carriage (ADR-0020), reported with its admission seq.
-    fn gov_known(&self, bytes: &[u8]) -> Result<Disposition, BundleIngestError> {
+    fn gov_known(
+        &self,
+        bytes: &[u8],
+        otherwise: RefusalReason,
+    ) -> Result<Disposition, BundleIngestError> {
         match AppendLog::new(&self.db)
             .admission_of(&Hash::of(bytes))
             .map_err(|e| BundleIngestError::Internal(e.to_string()))?
         {
             Some((seq, _)) => Ok(Disposition::Known { seq }),
-            None => Ok(refused_disposition(RefusalReason::Rejected)),
+            None => Ok(refused_disposition(otherwise)),
         }
     }
 
     /// Admits a DTN-carried governance [`Proposal`] through the same append guard
     /// the RPC uses, anchoring its window on this admission. Needs a
     /// published Charter for the window attestation; without one governance is not
-    /// yet operable, so the record is `unroutable-kind` rather than rejected.
+    /// yet operable, and the record is refused for now.
     fn admit_gov_proposal(
         &self,
         bytes: &[u8],
@@ -6237,15 +6238,16 @@ impl Core {
         let Some(charter) = effective_charter(&self.db, &station.public_key())
             .map_err(|e| BundleIngestError::Internal(e.to_string()))?
         else {
-            return Ok(refused_disposition(RefusalReason::UnroutableKind));
+            // Not final: the same record can be admitted once there is one.
+            return Ok(refused_disposition(RefusalReason::Rejected));
         };
         let mut log = AppendLog::new(&self.db);
         match append_proposal(&mut log, signed, &self.db, &station, &charter, now) {
             Ok(entry) => Ok(Disposition::Admitted { seq: entry.seq }),
             Err(rrn_governance::proposal::ProposalError::AlreadyProposed(_)) => {
-                self.gov_known(bytes)
+                self.gov_known(bytes, RefusalReason::Rejected)
             }
-            Err(e) => Ok(unadmitted(&e)),
+            Err(e) => Ok(refused_disposition(unadmitted(&e))),
         }
     }
 
@@ -6255,6 +6257,7 @@ impl Core {
         bytes: &[u8],
         signer: PublicKey,
         signature: Signature,
+        own: bool,
         now: i64,
     ) -> Result<Disposition, BundleIngestError> {
         let Ok(payload) = from_canonical_bytes::<ProposalCosign>(bytes) else {
@@ -6274,10 +6277,10 @@ impl Core {
             now,
         ) {
             Ok(entry) => Ok(Disposition::Admitted { seq: entry.seq }),
-            Err(rrn_governance::proposal::ProposalError::AlreadyCosigned { .. }) => {
-                self.gov_known(bytes)
+            Err(e @ rrn_governance::proposal::ProposalError::AlreadyCosigned { .. }) => {
+                self.gov_known(bytes, refusal_slug(&e, own, RefusalReason::Rejected))
             }
-            Err(e) => Ok(unadmitted(&e)),
+            Err(e) => Ok(refused_disposition(refusal_slug(&e, own, unadmitted(&e)))),
         }
     }
 
@@ -6288,6 +6291,7 @@ impl Core {
         bytes: &[u8],
         signer: PublicKey,
         signature: Signature,
+        own: bool,
         now: i64,
     ) -> Result<Disposition, BundleIngestError> {
         let Ok(payload) = from_canonical_bytes::<Vote>(bytes) else {
@@ -6307,8 +6311,10 @@ impl Core {
             now,
         ) {
             Ok(entry) => Ok(Disposition::Admitted { seq: entry.seq }),
-            Err(rrn_governance::vote::VoteError::AlreadyVoted { .. }) => self.gov_known(bytes),
-            Err(e) => Ok(unadmitted(&e)),
+            Err(e @ rrn_governance::vote::VoteError::AlreadyVoted { .. }) => {
+                self.gov_known(bytes, refusal_slug(&e, own, RefusalReason::Rejected))
+            }
+            Err(e) => Ok(refused_disposition(refusal_slug(&e, own, unadmitted(&e)))),
         }
     }
 
@@ -6334,8 +6340,10 @@ impl Core {
         let mut log = AppendLog::new(&self.db);
         match emergency::append_declaration(&mut log, signed, &self.db, &station, now) {
             Ok(entry) => Ok(Disposition::Admitted { seq: entry.seq }),
-            Err(emergency::EmergencyError::AlreadyPresent) => self.gov_known(bytes),
-            Err(e) => Ok(unadmitted(&e)),
+            Err(emergency::EmergencyError::AlreadyPresent) => {
+                self.gov_known(bytes, RefusalReason::Rejected)
+            }
+            Err(e) => Ok(refused_disposition(unadmitted(&e))),
         }
     }
 
@@ -6361,7 +6369,9 @@ impl Core {
         let mut log = AppendLog::new(&self.db);
         match emergency::append_cosign(&mut log, signed, &self.db, &station, now) {
             Ok(entry) => Ok(Disposition::Admitted { seq: entry.seq }),
-            Err(emergency::EmergencyError::AlreadyCosigned { .. }) => self.gov_known(bytes),
+            Err(emergency::EmergencyError::AlreadyCosigned { .. }) => {
+                self.gov_known(bytes, RefusalReason::Rejected)
+            }
             // ADR-0027 D3: a co-sign toward an inert declaration carries a typed
             // reason back to its offline author, not a generic `rejected`.
             Err(emergency::EmergencyError::DeclarationDead { .. }) => {
@@ -6373,7 +6383,7 @@ impl Core {
             Err(emergency::EmergencyError::AlreadyActivated { .. }) => {
                 Ok(refused_disposition(RefusalReason::AlreadyActivated))
             }
-            Err(e) => Ok(unadmitted(&e)),
+            Err(e) => Ok(refused_disposition(unadmitted(&e))),
         }
     }
 
@@ -6403,8 +6413,10 @@ impl Core {
             now,
         ) {
             Ok(entry) => Ok(Disposition::Admitted { seq: entry.seq }),
-            Err(emergency::EmergencyError::AlreadyPresent) => self.gov_known(bytes),
-            Err(e) => Ok(unadmitted(&e)),
+            Err(emergency::EmergencyError::AlreadyPresent) => {
+                self.gov_known(bytes, RefusalReason::Rejected)
+            }
+            Err(e) => Ok(refused_disposition(unadmitted(&e))),
         }
     }
 
@@ -6513,8 +6525,8 @@ impl Core {
                 proposal.payload.effective_tier()
             }
             // Nobody but its receiver can confirm, and nothing past `Proposed`
-            // can be confirmed: let the engine refuse it (carried as the final
-            // `tx-closed`) rather than answer the transient `tier2-stake`.
+            // can be confirmed: let the engine refuse it (carried as a final
+            // slug) rather than answer the transient `tier2-stake`.
             Some(_) => return Ok(None),
             // An unknown proposal falls through as Tier 1; the engine is what
             // rejects it authoritatively (UnknownTransaction).
@@ -8489,10 +8501,29 @@ const KIND_EMERGENCY_DECLARATION: &str = "rrn.gov.emergency_declaration";
 const KIND_EMERGENCY_COSIGN: &str = "rrn.gov.emergency_cosign";
 const KIND_EMERGENCY_LAPSE: &str = "rrn.gov.emergency_lapse";
 
+/// Every kind a bundle can carry; any other is `unroutable-kind`.
+const CARRIED_KINDS: &[&str] = &[
+    KIND_PROPOSAL,
+    KIND_CONFIRMATION,
+    KIND_DISPUTE,
+    KIND_DISPUTE_RESPONSE,
+    KIND_CERT_RETURN,
+    KIND_CERT_REQUEST,
+    KIND_SMS_BINDING,
+    KIND_TRANSPORT_BINDING,
+    KIND_GOV_PROPOSAL,
+    KIND_GOV_COSIGN,
+    KIND_GOV_VOTE,
+    KIND_EMERGENCY_DECLARATION,
+    KIND_EMERGENCY_COSIGN,
+    KIND_EMERGENCY_LAPSE,
+];
+
 /// The kind of member record a bundle entry carries, or `None` for one a
 /// bundle cannot carry.
 fn member_record(bytes: &[u8]) -> Option<MemberRecord> {
-    Some(match dtn_record_kind(bytes)?.as_str() {
+    let kind = dtn_record_kind(bytes).filter(|k| CARRIED_KINDS.contains(&k.as_str()))?;
+    Some(match kind.as_str() {
         KIND_PROPOSAL => MemberRecord::Payment,
         KIND_CONFIRMATION => MemberRecord::Confirmation,
         KIND_DISPUTE => MemberRecord::Dispute,
@@ -8649,11 +8680,41 @@ fn vouch_append_err(e: VouchAppendError) -> Refusal {
     }
 }
 
-fn unadmitted(e: &(dyn std::error::Error + 'static)) -> Disposition {
+fn unadmitted(e: &(dyn std::error::Error + 'static)) -> RefusalReason {
     if is_station_fault(e) {
         tracing::error!(cause = %e, "the station failed a carried record");
     }
-    refused_disposition(RefusalReason::Rejected)
+    RefusalReason::Rejected
+}
+
+/// The slug naming `e`'s reason code, for a record of the presenter's `own`
+/// where there is one, and `otherwise` (ADR-0053).
+fn refusal_slug(e: &impl HasReason, own: bool, otherwise: RefusalReason) -> RefusalReason {
+    e.reason()
+        .filter(|_| own)
+        .and_then(|reason| RefusalReason::for_code(reason.slug()))
+        .unwrap_or(otherwise)
+}
+
+/// What `hand` makes of each pending receipt, with the delivery rows of those
+/// it could. A stored receipt the station cannot read is logged and left
+/// pending, so that it does not hold back the others.
+fn hand_over<T>(
+    pending: Vec<PendingReceipt>,
+    hand: impl Fn(&PendingReceipt) -> Result<T, BundleIngestError>,
+) -> (Vec<T>, Vec<DeliveryKey>) {
+    let mut given = Vec::new();
+    let mut rows = Vec::new();
+    for owed in pending {
+        match hand(&owed) {
+            Ok(one) => {
+                given.push(one);
+                rows.extend(owed.rows);
+            }
+            Err(e) => tracing::error!(cause = %e, "the station cannot hand over a stored receipt"),
+        }
+    }
+    (given, rows)
 }
 
 fn log_short_batch(cause: &str) {
@@ -11969,6 +12030,483 @@ mod tests {
         SignedConfirmation::sign(c, receiver)
     }
 
+    // --- a carried refusal says why (ADR-0053) ---------------------------
+
+    /// One record refused both ways: live, on its signer's channel, and carried.
+    struct BothWays {
+        /// The reason code the live method answers with.
+        live: Option<String>,
+        /// The slug in the receipt.
+        slug: &'static str,
+        /// Whether presenting it again cannot change the answer.
+        is_final: bool,
+    }
+
+    /// The next entry `device` signs, at a position of its own so that no two
+    /// entries here share one.
+    fn next_entry<T: Clone + Into<dcbor::CBOR>>(
+        device: &Keypair,
+        record: &SignedPayload<T>,
+    ) -> SignedOutboxEntry {
+        static POSITION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let position = POSITION.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        outbox_entry(device, position, zero(), record, 1000)
+    }
+
+    fn carried_outcome(core: &mut Core, entry: SignedOutboxEntry) -> Disposition {
+        let now = core.clock.now();
+        submit_bundle(core, &[entry], now).payload().outcomes[0].disposition
+    }
+
+    fn admit<T: Clone + Into<dcbor::CBOR>>(
+        core: &mut Core,
+        by: &Keypair,
+        record: &SignedPayload<T>,
+    ) {
+        let disposition = carried_outcome(core, next_entry(by, record));
+        assert!(
+            matches!(disposition, Disposition::Admitted { .. }),
+            "{disposition:?}"
+        );
+    }
+
+    fn both_ways<T: Clone + Into<dcbor::CBOR>>(
+        core: &mut Core,
+        by: &Keypair,
+        method: &str,
+        param: &str,
+        record: &SignedPayload<T>,
+    ) -> BothWays {
+        let frame = rpc_envelope::frame_signed_record(
+            &to_canonical_bytes(record.payload.clone()),
+            &record.signer,
+            &record.signature,
+        );
+        let refusal = ask(core, by, method, serde_json::json!({ param: hex(&frame) }))
+            .expect_err("the live method refuses it");
+        let Disposition::Refused { reason } = carried_outcome(core, next_entry(by, record)) else {
+            panic!("carried, it is refused too");
+        };
+        BothWays {
+            live: refusal.reason().map(|r| r.slug().to_string()),
+            slug: reason.as_slug(),
+            is_final: reason.is_final(),
+        }
+    }
+
+    /// The receipt names the refusal by a slug that stands for the live code.
+    #[track_caller]
+    fn names_the_live_reason(told: BothWays, code: &str, slug: &str, is_final: bool) {
+        assert_eq!(told.live.as_deref(), Some(code), "live");
+        assert_eq!((told.slug, told.is_final), (slug, is_final), "carried");
+        assert_eq!(
+            RefusalReason::from_slug(told.slug).and_then(|r| r.code()),
+            Some(code)
+        );
+    }
+
+    fn slug_for_another(core: &mut Core, record_of: SignedOutboxEntry) -> &'static str {
+        match carried_outcome(core, record_of) {
+            Disposition::Refused { reason } => reason.as_slug(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn confirmation_at(receiver: &Keypair, of: &SignedProposal, at: i64) -> SignedConfirmation {
+        member_confirmation(receiver, of, at)
+    }
+
+    fn dispute_by(raiser: &Keypair, of: &SignedProposal, reason: &str) -> SignedDispute {
+        SignedPayload::sign(
+            DisputeRecord {
+                proposal_id: of.payload.id,
+                raiser: Address::from_public_key(raiser.public_key()),
+                reason: reason.into(),
+                evidence_hash: None,
+                opened_at: 1000,
+            },
+            raiser,
+        )
+    }
+
+    fn response_by(who: &Keypair, to: &SignedProposal, statement: &str) -> SignedDisputeResponse {
+        SignedPayload::sign(
+            DisputeResponse {
+                proposal_id: to.payload.id,
+                responder: Address::from_public_key(who.public_key()),
+                statement: statement.into(),
+                evidence_hash: None,
+                responded_at: 1000,
+            },
+            who,
+        )
+    }
+
+    #[test]
+    fn a_carried_payment_or_dispute_is_refused_with_the_live_reason() {
+        let mut core = test_core(); // clock = 1000
+        let (alice, bob, courier) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let mut number = 0;
+        let mut payment = |core: &mut Core| {
+            let p = member_proposal(&alice, &bob, 100, number, 900, 900 + 100_000_000);
+            number += 1;
+            admit(core, &alice, &p);
+            p
+        };
+
+        let pending = payment(&mut core);
+        let early = dispute_by(&bob, &pending, "never came");
+        let told = both_ways(&mut core, &bob, "submit_dispute", "signed_dispute", &early);
+        names_the_live_reason(told, "ledger.not_confirmed", "not-confirmed", false);
+
+        let confirmed = payment(&mut core);
+        admit(&mut core, &bob, &confirmation_at(&bob, &confirmed, 1000));
+        let again = confirmation_at(&bob, &confirmed, 1001);
+        let told = both_ways(
+            &mut core,
+            &bob,
+            "submit_confirmation",
+            "signed_confirmation",
+            &again,
+        );
+        names_the_live_reason(told, "ledger.already_confirmed", "tx-confirmed", true);
+        let long = dispute_by(&bob, &confirmed, &"x".repeat(3000));
+        let told = both_ways(&mut core, &bob, "submit_dispute", "signed_dispute", &long);
+        names_the_live_reason(
+            told,
+            "ledger.dispute_reason_too_long",
+            "text-too-long",
+            true,
+        );
+        let answer = response_by(&bob, &confirmed, "it did");
+        let told = both_ways(
+            &mut core,
+            &bob,
+            "submit_dispute_response",
+            "signed_response",
+            &answer,
+        );
+        names_the_live_reason(told, "ledger.not_disputed", "not-disputed", false);
+        // Carried by somebody else, it is told what it was before.
+        assert_eq!(
+            slug_for_another(&mut core, next_entry(&courier, &answer)),
+            "rejected"
+        );
+        assert_eq!(
+            slug_for_another(&mut core, next_entry(&courier, &again)),
+            "tx-closed"
+        );
+
+        let disputed = payment(&mut core);
+        admit(&mut core, &bob, &confirmation_at(&bob, &disputed, 1000));
+        admit(
+            &mut core,
+            &alice,
+            &dispute_by(&alice, &disputed, "never came"),
+        );
+        admit(&mut core, &bob, &response_by(&bob, &disputed, "it did"));
+        let second = response_by(&bob, &disputed, "it really did");
+        let told = both_ways(
+            &mut core,
+            &bob,
+            "submit_dispute_response",
+            "signed_response",
+            &second,
+        );
+        names_the_live_reason(told, "ledger.already_responded", "already-answered", true);
+
+        let late = payment(&mut core);
+        admit(&mut core, &bob, &confirmation_at(&bob, &late, 1000));
+        core.clock.advance(3 * 86_400);
+        let dispute = dispute_by(&bob, &late, "never came");
+        let told = both_ways(
+            &mut core,
+            &bob,
+            "submit_dispute",
+            "signed_dispute",
+            &dispute,
+        );
+        names_the_live_reason(told, "ledger.dispute_window_closed", "dispute-closed", true);
+        assert_eq!(
+            slug_for_another(&mut core, next_entry(&courier, &dispute)),
+            "rejected"
+        );
+    }
+
+    #[test]
+    fn a_carried_vote_or_cosign_is_refused_with_the_live_reason() {
+        let mut core = test_core(); // clock = 1000
+        let founders: Vec<Keypair> = (0..5).map(|_| Keypair::generate()).collect();
+        let (outsider, courier) = (Keypair::generate(), Keypair::generate());
+        call(
+            &mut core,
+            "governance_init_charter",
+            serde_json::json!({
+                "community_id": "commons",
+                "founder_secrets_hex": founders
+                    .iter()
+                    .map(|f| hex(&f.secret_key().to_bytes()))
+                    .collect::<Vec<_>>(),
+            }),
+        );
+        let [author, second, third, fourth, fifth] = [0, 1, 2, 3, 4].map(|i| &founders[i]);
+        let proposal = Proposal::new(
+            addr_of(author),
+            "Quiet hours".into(),
+            "No power tools after 9pm.".into(),
+            ProposalKind::Statute,
+            900,
+        )
+        .unwrap();
+        admit(
+            &mut core,
+            author,
+            &SignedPayload::sign(proposal.clone(), author),
+        );
+        let cosign = |by: &Keypair, at: i64| {
+            SignedPayload::sign(
+                ProposalCosign {
+                    proposal_id: proposal.proposal_id,
+                    cosigner: addr_of(by),
+                    cosigned_at: at,
+                },
+                by,
+            )
+        };
+        let vote = |by: &Keypair, choice: VoteChoice| {
+            SignedPayload::sign(
+                Vote {
+                    proposal_id: proposal.proposal_id,
+                    voter: addr_of(by),
+                    choice,
+                    cast_at: 1000,
+                },
+                by,
+            )
+        };
+        let (cosigning, voting) = ("governance_submit_cosign", "governance_submit_vote");
+
+        let told = both_ways(
+            &mut core,
+            &outsider,
+            cosigning,
+            "signed_cosign",
+            &cosign(&outsider, 1000),
+        );
+        names_the_live_reason(
+            told,
+            "governance.proposal.cosigner_not_established",
+            "not-a-cosigner",
+            true,
+        );
+        admit(&mut core, second, &cosign(second, 1000));
+        // The same member again, signed a second later: not the bytes on the log.
+        let told = both_ways(
+            &mut core,
+            second,
+            cosigning,
+            "signed_cosign",
+            &cosign(second, 1001),
+        );
+        names_the_live_reason(
+            told,
+            "governance.proposal.already_cosigned",
+            "already-cosigned",
+            true,
+        );
+
+        // Two more, and it opens for voting.
+        admit(&mut core, third, &cosign(third, 1000));
+        admit(&mut core, fourth, &cosign(fourth, 1000));
+        let told = both_ways(
+            &mut core,
+            &outsider,
+            voting,
+            "signed_vote",
+            &vote(&outsider, VoteChoice::Yes),
+        );
+        names_the_live_reason(
+            told,
+            "governance.vote.voter_not_established",
+            "not-a-voter",
+            true,
+        );
+        admit(&mut core, author, &vote(author, VoteChoice::Yes));
+        let changed = vote(author, VoteChoice::No);
+        let told = both_ways(&mut core, author, voting, "signed_vote", &changed);
+        names_the_live_reason(told, "governance.vote.already_voted", "already-voted", true);
+        assert_eq!(
+            slug_for_another(&mut core, next_entry(&courier, &changed)),
+            "rejected"
+        );
+
+        core.clock.advance(8 * 86_400);
+        let told = both_ways(
+            &mut core,
+            second,
+            voting,
+            "signed_vote",
+            &vote(second, VoteChoice::Yes),
+        );
+        names_the_live_reason(
+            told,
+            "governance.vote.outside_voting_window",
+            "voting-closed",
+            true,
+        );
+        let told = both_ways(
+            &mut core,
+            fifth,
+            cosigning,
+            "signed_cosign",
+            &cosign(fifth, 2000),
+        );
+        names_the_live_reason(
+            told,
+            "governance.proposal.window_closed",
+            "cosign-closed",
+            true,
+        );
+    }
+
+    /// A kind the station takes by courier needs a row here, saying which of its
+    /// refusals are told by name; the tests above drive each name.
+    #[test]
+    fn every_carried_kind_says_what_it_names() {
+        let named: &[(&str, &[&str])] = &[
+            (KIND_PROPOSAL, &[]),
+            (KIND_CONFIRMATION, &["tx-confirmed"]),
+            (
+                KIND_DISPUTE,
+                &["not-confirmed", "dispute-closed", "text-too-long"],
+            ),
+            (
+                KIND_DISPUTE_RESPONSE,
+                &["not-disputed", "already-answered", "text-too-long"],
+            ),
+            (KIND_CERT_RETURN, &[]),
+            (KIND_CERT_REQUEST, &[]),
+            (KIND_SMS_BINDING, &[]),
+            (KIND_TRANSPORT_BINDING, &[]),
+            (ENROLLMENT_KIND, &[]),
+            (KIND_GOV_PROPOSAL, &[]),
+            (
+                KIND_GOV_COSIGN,
+                &["cosign-closed", "not-a-cosigner", "already-cosigned"],
+            ),
+            (
+                KIND_GOV_VOTE,
+                &["voting-closed", "not-a-voter", "already-voted"],
+            ),
+            (KIND_EMERGENCY_DECLARATION, &[]),
+            (KIND_EMERGENCY_COSIGN, &[]),
+            (KIND_EMERGENCY_LAPSE, &[]),
+        ];
+        assert_eq!(
+            named.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+            CARRIED_KINDS
+        );
+        for (_, slugs) in named {
+            for slug in *slugs {
+                assert!(RefusalReason::from_slug(slug)
+                    .and_then(|r| r.code())
+                    .is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_proposal_carried_before_the_charter_is_tried_again() {
+        let mut core = test_core();
+        let founders: Vec<Keypair> = (0..3).map(|_| Keypair::generate()).collect();
+        let proposal = Proposal::new(
+            addr_of(&founders[0]),
+            "Quiet hours".into(),
+            "No power tools after 9pm.".into(),
+            ProposalKind::Statute,
+            900,
+        )
+        .unwrap();
+        let entry = next_entry(&founders[0], &SignedPayload::sign(proposal, &founders[0]));
+
+        let Disposition::Refused { reason } = carried_outcome(&mut core, entry.clone()) else {
+            panic!("there is no charter to propose under");
+        };
+        assert_eq!((reason.as_slug(), reason.is_final()), ("rejected", false));
+
+        call(
+            &mut core,
+            "governance_init_charter",
+            serde_json::json!({
+                "community_id": "commons",
+                "founder_secrets_hex": founders
+                    .iter()
+                    .map(|f| hex(&f.secret_key().to_bytes()))
+                    .collect::<Vec<_>>(),
+            }),
+        );
+        let disposition = carried_outcome(&mut core, entry);
+        assert!(
+            matches!(disposition, Disposition::Admitted { .. }),
+            "{disposition:?}"
+        );
+    }
+
+    #[test]
+    fn a_damaged_stored_receipt_does_not_hold_back_the_others() {
+        let (mut core, dir) = core_on_disk();
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let receipts: Vec<SignedReceipt> = (0..3)
+            .map(|nonce| {
+                let p = member_proposal(&alice, &bob, 100, nonce, 900, 900 + 100_000);
+                submit_bundle(&mut core, &[next_entry(&alice, &p)], 1000)
+            })
+            .collect();
+        // One is no receipt at all, and one no longer bears its signature.
+        let mut forged = receipt::encode_signed(&receipts[1]);
+        let signature = receipts[1].signature().to_bytes();
+        let at = forged
+            .windows(signature.len())
+            .position(|w| w == signature)
+            .expect("the envelope holds the signature");
+        forged[at] ^= 1;
+        for (whole, damaged) in [(&receipts[0], vec![0u8]), (&receipts[1], forged)] {
+            let changed = rusqlite::Connection::open(dir.path().join("station.db"))
+                .unwrap()
+                .execute(
+                    "UPDATE issued_receipts SET receipt_envelope = ?1 WHERE receipt_envelope = ?2",
+                    [damaged, receipt::encode_signed(whole)],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+        }
+
+        let carried = call(
+            &mut core,
+            "receipts_fetch",
+            serde_json::json!({ "authors": [] }),
+        );
+        assert_eq!(carried["answers"].as_array().unwrap().len(), 1);
+        let own = ask(&mut core, &alice, "receipts_fetch", serde_json::json!({})).unwrap();
+        assert_eq!(
+            own["receipts_hex"],
+            serde_json::json!([hex(&receipt::encode_signed(&receipts[2]))])
+        );
+        // Only what was handed over is confirmed.
+        let pending = DtnStore::new(&core.db)
+            .pending_receipts_for(&[alice.public_key().to_bytes()], None, 256)
+            .unwrap();
+        assert_eq!(pending.receipts.len(), 2);
+    }
+
     // --- standing accrual (ADR-0038 Part B) --------------------------
 
     fn kaddr(kp: &Keypair) -> Address {
@@ -14073,7 +14611,7 @@ mod tests {
             vec![receipt::encode_signed(&genuine)],
             "Alice gets the receipt of her own presentation"
         );
-        assert_eq!(pending.rows, vec![(record_hash, alice_key)]);
+        assert_eq!(pending.receipts[0].rows, vec![(record_hash, alice_key)]);
     }
 
     #[test]
@@ -14320,10 +14858,10 @@ mod tests {
         );
     }
 
-    /// A confirmation of a transaction that is no longer open — already
-    /// confirmed by another confirmation, or settled — is refused `tx-closed`, a
-    /// final answer: re-presenting it is served the stored receipt verbatim. A
-    /// confirmation whose proposal is merely absent stays `not-proposed`.
+    /// A confirmation of a transaction that is no longer open is refused for
+    /// good — `tx-confirmed` while it is confirmed, `tx-closed` once settled:
+    /// re-presenting it is served the stored receipt verbatim. A confirmation
+    /// whose proposal is merely absent stays `not-proposed`.
     #[test]
     fn a_confirmation_of_a_settled_transaction_is_refused_for_good() {
         let mut core = test_core(); // clock = 1000
@@ -14358,7 +14896,12 @@ mod tests {
             &[outbox_entry(&bob, 1, bob_head, &second, 960)],
             1000,
         );
-        assert_eq!(r.payload().outcomes[0].disposition, closed);
+        assert_eq!(
+            r.payload().outcomes[0].disposition,
+            Disposition::Refused {
+                reason: RefusalReason::AlreadyConfirmed
+            }
+        );
 
         // Settle it, then a third confirmation.
         core.clock.advance(86_400 + 10);

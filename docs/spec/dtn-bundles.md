@@ -241,12 +241,12 @@ compile until it does.
 | `debt-floor` | transient | admitting the record would commit its signer below the debt floor (ADR-0018) |
 | `not-enrolled` | transient | the signer is not enrolled in this community, so it may spend only what it holds and this record would take it below zero; or an unenrolled key presented an `rrn.net.binding` / `rrn.net.sms_binding` (ADR-0038 §3–§4). State-dependent: the record can be admitted after an inflow or after enrollment when presented again |
 | `expired` | final | the proposal had expired by the admission clock (ADR-0022 §4) |
-| `unroutable-kind` | final | the record's `kind` is not one the station admits over DTN (e.g. a certificate *request*, which needs a live signed reply — ADR-0021 §1; or an `rrn.member.enrollment`, which is station-only — ADR-0038 §1) |
+| `unroutable-kind` | final | the record's `kind` is not one the station admits over DTN (e.g. a certificate *request*, which needs a live signed reply — ADR-0021 §1; or an `rrn.member.enrollment`, which is station-only — ADR-0038 §1). A governance proposal carried before the community has a charter is `rejected`, since it can be admitted later |
 | `outbox-fork` | final | **not issued for a member's entry** (ADR-0052). A station from before that decision answers it, and it is kept for a partner station's chain (ADR-0029 §3) |
 | `duplicate` | final | a record content-identical to one already on the log was re-presented as a *new* admission (distinct from the benign `known` outcome) |
 | `tier-unsupported` | final | the record's oracle tier is above what this phase admits — blocked, never clamped (ADR-0011) |
 | `not-proposed` | transient | the referenced transaction is absent from the log — e.g. a confirmation whose proposal has not been admitted yet (couriers must keep outbox order, ADR-0020 §4); it may still arrive |
-| `tx-closed` | final | a confirmation names a transaction that exists but is no longer open to confirmation — already confirmed by another confirmation, settled, cancelled, or disputed; a transaction never returns to the proposed state (ADR-0020 Clarification, 2026-10-13) |
+| `tx-closed` | final | a confirmation names a transaction that exists but is no longer open to confirmation — settled, cancelled, or disputed, or already confirmed where the record is not the presenter's own (see `tx-confirmed` below); a transaction never returns to the proposed state (ADR-0020 Clarification, 2026-10-13) |
 | `tier2-stake` | transient | a Tier-2 confirmer does not clear the Member band past bootstrap grace |
 | `cert-misuse` | final | a cert-backed proposal is not a positive-amount spend — a payment request cannot ride an escrow (ADR-0021 §3–§4) |
 | `cert-unknown` | final | a cert-backed proposal (or return) names a certificate the station has not issued to its signer: none exists, or it is another member's (ADR-0021 §3) |
@@ -258,6 +258,31 @@ compile until it does.
 | `declaration-expired` | final | a co-signature targets an emergency declaration that did not cross within its TTL (ADR-0027 D2/D3) |
 | `already-activated` | final | a co-signature targets an emergency declaration that has already taken force (ADR-0027 D3) |
 | `rejected` | transient | a state-machine or plausibility fault with no more specific slug (machine-stable catch-all; it also carries future-dated testimony, which can become admissible) |
+
+**Slugs that name a reason code** (ADR-0053). Each stands for one
+[ADR-0037](../adr/0037-localization-codes-on-the-wire-readers-translate.md)
+code, so a reader says about it what it says about the same refusal from a live
+method. A station gives one only where the record's signer is the member who
+presented the entry; for another member's record the outcome is the slug of the
+table above (`rejected`, or `tx-closed` for a confirmation).
+
+| slug | reason code | Final? |
+|---|---|---|
+| `not-confirmed` | `ledger.not_confirmed` | transient |
+| `not-disputed` | `ledger.not_disputed` | transient |
+| `dispute-closed` | `ledger.dispute_window_closed` | final |
+| `text-too-long` | `ledger.dispute_reason_too_long` | final |
+| `already-answered` | `ledger.already_responded` | final |
+| `tx-confirmed` | `ledger.already_confirmed` | final |
+| `voting-closed` | `governance.vote.outside_voting_window` | final |
+| `not-a-voter` | `governance.vote.voter_not_established` | final |
+| `already-voted` | `governance.vote.already_voted` | final |
+| `cosign-closed` | `governance.proposal.window_closed` | final |
+| `not-a-cosigner` | `governance.proposal.cosigner_not_established` | final |
+| `already-cosigned` | `governance.proposal.already_cosigned` | final |
+
+A code's `params` are not carried. A payment that has already settled is not
+awaiting a dispute, so a late dispute of one is `not-confirmed`.
 
 A record whose `record_bytes` are over 128 KiB is refused `rejected` before the
 station records its chain position. It can never be admitted. Later entries of

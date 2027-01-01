@@ -294,9 +294,9 @@ impl Numbering {
             let Disposition::Refused { reason } = disposition else {
                 continue;
             };
-            // `tx-closed` does not say the request went unpaid, since another
-            // confirmation of it may have paid: `sync` says.
-            let closed = *reason == RefusalReason::TransactionClosed;
+            // Neither says the request went unpaid, since another confirmation
+            // of it may have paid: `sync` says.
+            let closed = says_closed(*reason);
             if !may_still_land(*reason) && !closed {
                 dead.insert(signed.record_hash);
                 continue;
@@ -456,6 +456,15 @@ pub fn may_still_land(reason: RefusalReason) -> bool {
             reason,
             RefusalReason::OutboxFork | RefusalReason::BadSignature
         )
+}
+
+/// Whether `reason` refuses a confirmation because its request was no longer
+/// open to one: `tx-closed`, or `tx-confirmed`.
+pub fn says_closed(reason: RefusalReason) -> bool {
+    matches!(
+        reason,
+        RefusalReason::TransactionClosed | RefusalReason::AlreadyConfirmed
+    )
 }
 
 /// What an answer tells a receiver about the certificate-backed payment they
@@ -853,22 +862,25 @@ mod tests {
             record_hash: [n; 32],
             ..of_kind(request).signed
         };
-        let closed = Disposition::Refused {
-            reason: RefusalReason::TransactionClosed,
-        };
-        let mut alone = Numbering::default();
-        alone.receipt(&[signed(2)], &[([2; 32], closed)]);
-        assert!(alone.blocker("seller", Attempt::Certificate).is_some());
+        for reason in [
+            RefusalReason::TransactionClosed,
+            RefusalReason::AlreadyConfirmed,
+        ] {
+            let closed = Disposition::Refused { reason };
+            let mut alone = Numbering::default();
+            alone.receipt(&[signed(2)], &[([2; 32], closed)]);
+            assert!(alone.blocker("seller", Attempt::Certificate).is_some());
 
-        let mut beside_the_one_that_paid = Numbering::default();
-        beside_the_one_that_paid.receipt(
-            &[signed(1), signed(2)],
-            &[([1; 32], Disposition::Known { seq: 4 }), ([2; 32], closed)],
-        );
-        assert_eq!(
-            beside_the_one_that_paid.refused[0].held,
-            Some(Held::Admitted)
-        );
+            let mut beside_the_one_that_paid = Numbering::default();
+            beside_the_one_that_paid.receipt(
+                &[signed(1), signed(2)],
+                &[([1; 32], Disposition::Known { seq: 4 }), ([2; 32], closed)],
+            );
+            assert_eq!(
+                beside_the_one_that_paid.refused[0].held,
+                Some(Held::Admitted)
+            );
+        }
     }
 
     #[test]

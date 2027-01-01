@@ -223,6 +223,22 @@ fn build_fixture() -> Fixture {
     }
 }
 
+/// The slugs that stand for an ADR-0037 reason code.
+const CODED_SLUGS: [&str; 12] = [
+    "not-confirmed",
+    "not-disputed",
+    "dispute-closed",
+    "text-too-long",
+    "already-answered",
+    "tx-confirmed",
+    "voting-closed",
+    "not-a-voter",
+    "already-voted",
+    "cosign-closed",
+    "not-a-cosigner",
+    "already-cosigned",
+];
+
 /// Receipt envelopes a reader must take or refuse (ADR-0053), all signed by the
 /// receipt vector's station.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -264,6 +280,17 @@ fn build_reading_vectors() -> Vec<ReadingVector> {
         outcome.insert("reason", "some-later-reason");
         map.insert("outcomes", vec![CBOR::from(outcome)]);
     });
+    let coded = edited(&|map| {
+        let refused = CODED_SLUGS.map(|slug| {
+            assert!(RefusalReason::from_slug(slug).is_some_and(|r| r.code().is_some()));
+            let mut outcome = Map::new();
+            outcome.insert("record_hash", CBOR::to_byte_string([7u8; 32]));
+            outcome.insert("outcome", "refused");
+            outcome.insert("reason", slug);
+            CBOR::from(outcome)
+        });
+        map.insert("outcomes", refused.to_vec());
+    });
     // Nothing may follow the one item a body is.
     let mut trailing = body.clone();
     trailing.push(0);
@@ -276,6 +303,11 @@ fn build_reading_vectors() -> Vec<ReadingVector> {
         (
             "a slug the reader does not know",
             envelope(&later_slug, false),
+            true,
+        ),
+        (
+            "each slug that names a reason code",
+            envelope(&coded, false),
             true,
         ),
         (

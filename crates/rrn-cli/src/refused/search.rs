@@ -211,7 +211,7 @@ enum Answer {
     Expired,
     Rejected,
     CertExpired,
-    TransactionClosed,
+    AlreadyConfirmed,
 }
 
 impl From<Answer> for Disposition {
@@ -225,7 +225,7 @@ impl From<Answer> for Disposition {
             Answer::Expired => refused(RefusalReason::Expired),
             Answer::Rejected => refused(RefusalReason::Rejected),
             Answer::CertExpired => refused(RefusalReason::CertExpired),
-            Answer::TransactionClosed => refused(RefusalReason::TransactionClosed),
+            Answer::AlreadyConfirmed => refused(RefusalReason::AlreadyConfirmed),
         }
     }
 }
@@ -455,7 +455,7 @@ impl Search {
             Err(Error::Expired) => Answer::Expired,
             Err(Error::FutureDated) => Answer::Rejected,
             Err(Error::CertificateExpired) => Answer::CertExpired,
-            Err(Error::AlreadyConfirmed) => Answer::TransactionClosed,
+            Err(Error::AlreadyConfirmed) => Answer::AlreadyConfirmed,
             Err(other) => panic!("unexpected refusal: {other:?}"),
         }
     }

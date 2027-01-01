@@ -18,8 +18,8 @@ One fully-populated vector each:
   and one refused (`debt-floor`) outcome; records the receipt body
   `canonical_hex` and the station `signature_hex`.
 - `receipt_reading` — envelopes a reader must take or refuse (ADR-0053): a key
-  and a slug it does not know are taken; a byte after the body, and a key beside
-  it, are not.
+  and a slug it does not know are taken, as is each slug that names a reason
+  code; a byte after the body, and a key beside it, are not.
 
 Numeric values are decimal **strings** to survive the JSON hop into JavaScript's
 doubles. Generated and verified by

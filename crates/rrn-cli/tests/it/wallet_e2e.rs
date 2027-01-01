@@ -1422,9 +1422,8 @@ async fn transient_refusal_of_a_confirmation_stays_pending_and_retries() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_confirmation_of_a_paid_transaction_is_refused_for_good() {
     // B confirms A's payment twice (two different confirmations of one id).
-    // The first is admitted; the transaction is then no longer open, so the
-    // second is refused `tx-closed` — a final answer the wallet acks at once
-    // instead of carrying it forever.
+    // The first is admitted, so the second is refused `tx-confirmed` — a final
+    // answer the wallet acks at once instead of carrying it forever.
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
     let (home_a, a) = init_wallet(dir.path(), "a", &h.station_addr).await;
@@ -1453,7 +1452,7 @@ async fn a_second_confirmation_of_a_paid_transaction_is_refused_for_good() {
     let rows = shown["rows"].as_array().unwrap();
     assert_eq!(
         rows.last().unwrap()["disposition"],
-        "refused (tx-closed)",
+        "refused (tx-confirmed)",
         "got: {shown}"
     );
     h.shutdown().await;
@@ -3297,6 +3296,58 @@ async fn a_damaged_confirmation_of_a_request_is_not_exported() {
         TransactionState::Confirmed { .. }
     ));
     h.shutdown().await;
+}
+
+/// Each refusal the station names by its reason is told in words, when the
+/// receipt is read and by `show`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_refusal_says_what_to_do_next() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+
+    let named = [
+        ("not-confirmed", "not confirmed yet, or has already settled"),
+        ("not-disputed", "no open dispute to answer"),
+        ("dispute-closed", "time to dispute this payment has passed"),
+        ("text-too-long", "send a shorter one"),
+        ("already-answered", "your first answer stands"),
+        ("tx-confirmed", "do not confirm it again"),
+        ("voting-closed", "voting on this proposal has closed"),
+        ("not-a-voter", "may vote on it"),
+        ("already-voted", "your first vote stands"),
+        ("cosign-closed", "time to co-sign this proposal has passed"),
+        ("not-a-cosigner", "may co-sign it"),
+        ("already-cosigned", "already co-signed this proposal"),
+    ];
+    for (i, (slug, words)) in named.iter().enumerate() {
+        // The wallet's words go by the slug, whatever was refused.
+        wjson(&home, &["vote", &format!("{i:02x}").repeat(32), "yes"]).await;
+        let record = pending_hashes(&home).await.pop().unwrap();
+        let receipt = station_refusal(&h, &home, &record, slug, now_secs() + i as i64);
+        let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
+        let said = wsaid(&home, &apply).await;
+        assert!(
+            said.contains(slug) && said.contains(words),
+            "{slug}: {said}"
+        );
+        let shown = wshow(&home).await;
+        assert!(shown.contains(words), "{slug}: {shown}");
+    }
+    h.shutdown().await;
+}
+
+/// What `show` prints for a reader.
+async fn wshow(home: &Path) -> String {
+    let mut cmd = wallet_command(home, "text", &["show"]);
+    cmd.env("RRN_WALLET_PASSPHRASE", PASS);
+    let (ok, stdout, stderr) = tokio::task::spawn_blocking(move || finish(cmd))
+        .await
+        .unwrap();
+    assert!(ok, "{stderr}");
+    stdout
 }
 
 /// A receipt file for `home`, signed by `h`'s station as a later station might
