@@ -273,7 +273,7 @@ fn hex_ids(mut cases: Cases) -> Cases {
 
 fn by_when(card: &Card) -> String {
     match (card.your_move, card.move_by) {
-        (Some(Move::Rule), Some(at)) if at < card.ends_at => format!(
+        (Some(Move::Rule), Some(at)) if at.saturating_add(1) < card.ends_at => format!(
             " by {} (you can still rule after that, but another juror may be called then)",
             utc(at)
         ),
@@ -994,5 +994,21 @@ mod tests {
             command(&kept[0]),
             format!("rrn wallet dispute show {}", "ab".repeat(32))
         );
+    }
+
+    #[test]
+    fn a_ruling_deadline_with_nothing_after_it_offers_nothing_after_it() {
+        let last = Card {
+            move_by: Some(99),
+            ends_at: 100,
+            ..card(&"ab".repeat(32))
+        };
+        let earlier = Card {
+            move_by: Some(50),
+            ..last.clone()
+        };
+
+        assert!(!by_when(&last).contains("still rule"), "{}", by_when(&last));
+        assert!(by_when(&earlier).contains("still rule"));
     }
 }
