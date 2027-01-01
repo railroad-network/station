@@ -634,6 +634,17 @@ impl Station {
             }
         }
 
+        // The duty cycle becomes the radio's own airtime limit, and the radio
+        // reads one below 0.01 % or above 100 % as no limit at all.
+        if config.lora.rnode.is_some() && !(0.01..=100.0).contains(&config.lora.duty_cycle_percent)
+        {
+            anyhow::bail!(
+                "config: [lora] duty_cycle_percent must be between 0.01 and 100 with a radio \
+                 configured (got {})",
+                config.lora.duty_cycle_percent
+            );
+        }
+
         // Supervised Reticulum sidecar (ADR-0013). Off unless the
         // operator opts in; when on, it runs `rnsd` as an appliance-style managed
         // child. A carrier only — its failures degrade to "sidecar unavailable"
@@ -653,7 +664,7 @@ impl Station {
                 restart_backoff: Duration::from_secs(config.sidecar.restart_backoff_secs.max(1)),
                 tcp_listen: config.sidecar.tcp_listen.clone(),
                 tcp_peers: config.sidecar.tcp_peers.clone(),
-                rnode: config.lora.rnode.clone(),
+                lora: config.lora.clone(),
                 shutdown_grace: Duration::from_secs(crate::sidecar::SHUTDOWN_GRACE_SECS),
                 env: crate::sidecar::ChildEnv::inherit(),
             };

@@ -29,6 +29,7 @@
 import argparse
 import collections
 import os
+import random
 import struct
 import sys
 import threading
@@ -49,6 +50,13 @@ import LXMF
 
 DROPPED_PREFIX = "!dropped:"
 DEST_HASH_BYTES = RNS.Reticulum.TRUNCATED_HASHLENGTH // 8
+
+# Every announcement spends radio airtime, its own and each neighbour's repeat of
+# it (docs/lora-radio-bringup.md has the figures). The spread keeps neighbours
+# from falling into step. Between announcements, the path request below is how
+# either side hears a peer it has forgotten or never heard.
+ANNOUNCE_INTERVAL_SECS = 10 * 60
+ANNOUNCE_SPREAD_SECS = 60
 
 # A path request for an unknown sender goes out on every rnsd interface, and
 # anyone can pose as an unknown sender.
@@ -168,10 +176,12 @@ def main():
 
     router.register_delivery_callback(on_delivery)
 
-    # Periodically re-announce so late peers can find us.
     def announce_loop():
         while True:
-            time.sleep(30)
+            time.sleep(
+                ANNOUNCE_INTERVAL_SECS
+                + random.uniform(-ANNOUNCE_SPREAD_SECS, ANNOUNCE_SPREAD_SECS)
+            )
             try:
                 router.announce(source.hash)
             except Exception:

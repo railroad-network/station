@@ -26,10 +26,11 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rrn_protocol::transport::{Endpoint, FrameTransport, TransportError, TransportProfile};
 
+use crate::log_drain::{LogDrain, LogSource};
 use crate::sidecar::{child_command, ChildEnv};
 
 type Inbox = Arc<Mutex<VecDeque<(Endpoint, Vec<u8>)>>>;
@@ -124,80 +125,20 @@ fn route_inbound(endpoint: String, frame: Vec<u8>) -> Inbound {
     }
 }
 
-const LOG_LINE_MAX_BYTES: usize = 512;
-/// The most adapter log lines the station records per [`LOG_WINDOW`]. A stranger
-/// on the radio can make Reticulum log, so the station's own log is rate limited.
-const LOG_LINES_PER_WINDOW: u32 = 20;
-const LOG_WINDOW: Duration = Duration::from_secs(10);
-
-struct LogRate {
-    window_start: Instant,
-    recorded: u32,
-    suppressed: u64,
-}
-
-impl LogRate {
-    fn new(now: Instant) -> Self {
-        Self {
-            window_start: now,
-            recorded: 0,
-            suppressed: 0,
-        }
-    }
-
-    fn record(&mut self, line: &[u8], now: Instant) {
-        if now.duration_since(self.window_start) >= LOG_WINDOW {
-            self.report_suppressed();
-            self.window_start = now;
-            self.recorded = 0;
-        }
-        if self.recorded == LOG_LINES_PER_WINDOW {
-            self.suppressed += 1;
-            return;
-        }
-        self.recorded += 1;
-        let line = String::from_utf8_lossy(line);
-        tracing::debug!(target: "lxmf_adapter", "{line:?}");
-    }
-
-    fn report_suppressed(&mut self) {
-        if self.suppressed > 0 {
-            tracing::debug!(
-                target: "lxmf_adapter",
-                suppressed = self.suppressed,
-                "adapter log lines not recorded"
-            );
-            self.suppressed = 0;
-        }
-    }
-}
-
 /// Reads the adapter's log stream to its end, whatever it holds, so the adapter
 /// never blocks writing to it.
 fn drain_log(mut stream: impl Read) {
     let mut chunk = [0u8; 4096];
-    let mut line = Vec::with_capacity(LOG_LINE_MAX_BYTES);
-    let mut rate = LogRate::new(Instant::now());
+    let mut log = LogDrain::new(LogSource::Adapter, Instant::now());
     loop {
-        let read = match stream.read(&mut chunk) {
+        match stream.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => n,
+            Ok(n) => log.feed(&chunk[..n], Instant::now()),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
-        };
-        for &byte in &chunk[..read] {
-            if byte == b'\n' {
-                rate.record(&line, Instant::now());
-                line.clear();
-            } else if line.len() < LOG_LINE_MAX_BYTES {
-                line.push(byte);
-            }
         }
     }
-    if !line.is_empty() {
-        rate.record(&line, Instant::now());
-    }
-    rate.report_suppressed();
+    log.finish(Instant::now());
 }
 
 /// The adapter supervisor's live state, mirrored into the `status` RPC's
@@ -440,8 +381,9 @@ impl FrameTransport for ReticulumTransport {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
+    use crate::log_drain::tests::{assert_bounded_and_escaped, captured_log, hostile_output};
 
     const MAX: usize = 4096;
 
@@ -875,58 +817,11 @@ class LXMRouter:
         .unwrap()
     }
 
-    pub(crate) fn captured_log(run: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl Write for Buf {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let writer = buf.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, run);
-        let bytes = buf.0.lock().unwrap().clone();
-        String::from_utf8(bytes).unwrap()
-    }
-
     #[test]
     fn adapter_log_text_is_escaped_cut_and_rate_limited() {
-        let mut stream = b"\x1b[2Jforged\rline\n".to_vec();
-        stream.extend(vec![b'a'; 100_000]);
-        stream.push(b'\n');
-        for _ in 0..1000 {
-            stream.extend_from_slice(b"again\n");
-        }
+        let stream = hostile_output();
         let log = captured_log(|| drain_log(std::io::Cursor::new(stream)));
-        assert!(log.contains(r"\u{1b}[2Jforged\rline"), "{log}");
-        assert!(!log.contains(['\x1b', '\r']));
-        assert_eq!(log.lines().count(), LOG_LINES_PER_WINDOW as usize + 1);
-        assert!(log.len() < 8192, "a long line is cut: {} bytes", log.len());
-        assert!(log.contains("suppressed=982"), "{log}");
-    }
-
-    #[test]
-    fn adapter_log_lines_are_recorded_again_in_the_next_window() {
-        let start = Instant::now();
-        let log = captured_log(|| {
-            let mut rate = LogRate::new(start);
-            for _ in 0..LOG_LINES_PER_WINDOW + 3 {
-                rate.record(b"early", start);
-            }
-            rate.record(b"later", start + LOG_WINDOW);
-        });
-        assert!(log.contains("suppressed=3"), "{log}");
-        assert!(log.contains("later"), "{log}");
+        assert_bounded_and_escaped(&log);
     }
 
     #[cfg(unix)]

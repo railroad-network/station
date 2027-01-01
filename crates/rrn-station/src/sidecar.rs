@@ -42,11 +42,13 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
+use crate::config::LoraSection;
 use crate::gossip::ConnectivityState;
+use crate::log_drain::{LogDrain, LogSource};
 
 /// The `rnsd` version this station is validated against by default, as a
 /// dotted-prefix pin (`"1.5"` accepts any `1.5.x`). Set from the version the
@@ -54,6 +56,11 @@ use crate::gossip::ConnectivityState;
 /// overridable per-station via
 /// [`[sidecar] pinned_version`](crate::config::SidecarSection::pinned_version).
 pub const DEFAULT_PINNED_RNSD_VERSION: &str = "1.5";
+
+/// The limit the radio itself puts on its airtime over about 15 seconds, the
+/// value in Reticulum's example config. A short limit near the long one would
+/// hold back a link handshake for the whole window, and the link would time out.
+const SHORT_AIRTIME_LIMIT_PERCENT: f64 = 33.0;
 
 /// The generated Reticulum config file name within the sidecar's config dir.
 /// (`rnsd --config <dir>` reads `<dir>/config`.)
@@ -147,10 +154,10 @@ pub struct SidecarConfig {
     pub tcp_listen: Option<String>,
     /// The TCP client interfaces (`host:port`) to template.
     pub tcp_peers: Vec<String>,
-    /// The physical RNode LoRa radio interface (`[lora.rnode]`) to template, if
-    /// configured. Absent → the generated config carries a commented example
-    /// instead of an active radio.
-    pub rnode: Option<crate::config::RNodeSection>,
+    /// `[lora]`: the radio interface (`rnode`) to template, if configured, and
+    /// the duty cycle that becomes its airtime limit. Without a radio the
+    /// generated config carries a commented example.
+    pub lora: LoraSection,
     /// Grace between SIGTERM and SIGKILL when stopping the child on shutdown
     /// (default [`SHUTDOWN_GRACE_SECS`]; small in tests).
     pub shutdown_grace: Duration,
@@ -247,7 +254,7 @@ pub async fn supervise(
         &cfg.config_dir,
         cfg.tcp_listen.as_deref(),
         &cfg.tcp_peers,
-        cfg.rnode.as_ref(),
+        &cfg.lora,
     ) {
         let reason = format!(
             "cannot write Reticulum config in {}: {e}",
@@ -394,20 +401,16 @@ fn capture_output(child: &mut Child) {
     }
 }
 
-/// Reads `reader` a line at a time into `tracing` at debug, tagged by `stream`.
-///
-/// Splits on raw bytes and lossy-decodes, so a non-UTF-8 byte in an `rnsd` log
-/// line (possible at `loglevel = 4`) is rendered with replacement characters
-/// rather than ending the drain — which would leave the pipe unread until it
-/// fills and blocks `rnsd` on `write`, with the liveness-only supervisor none the
-/// wiser. Ends only at EOF or a real I/O error.
-async fn drain<R: AsyncRead + Unpin>(reader: R, stream: &'static str) {
-    let mut segments = BufReader::new(reader).split(b'\n');
-    while let Ok(Some(segment)) = segments.next_segment().await {
-        let line = String::from_utf8_lossy(&segment);
-        let line = line.trim_end_matches('\r');
-        tracing::debug!(target: "rnsd", stream, "{line}");
+/// Reads `reader` to its end into [`LogDrain`], tagged by `stream`. Reading to
+/// the end, whatever the bytes, keeps `rnsd` from blocking on a full pipe with
+/// the liveness-only supervisor none the wiser.
+async fn drain<R: AsyncRead + Unpin>(mut reader: R, stream: &'static str) {
+    let mut chunk = [0u8; 4096];
+    let mut log = LogDrain::new(LogSource::Rnsd { stream }, Instant::now());
+    while let Ok(n @ 1..) = reader.read(&mut chunk).await {
+        log.feed(&chunk[..n], Instant::now());
     }
+    log.finish(Instant::now());
 }
 
 /// Stops the child: SIGTERM for a graceful exit, then SIGKILL if it outlasts the
@@ -518,21 +521,21 @@ pub fn write_config_if_absent(
     dir: &Path,
     tcp_listen: Option<&str>,
     tcp_peers: &[String],
-    rnode: Option<&crate::config::RNodeSection>,
+    lora: &LoraSection,
 ) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join(RETICULUM_CONFIG_FILE);
     if !path.exists() {
-        std::fs::write(&path, render_reticulum_config(tcp_listen, tcp_peers, rnode))?;
+        std::fs::write(&path, render_reticulum_config(tcp_listen, tcp_peers, lora))?;
     }
     Ok(path)
 }
 
 /// Renders a minimal Reticulum config (RNS ConfigObj format) with the TCP
 /// interfaces the station names — a server stanza for `tcp_listen` and one client
-/// stanza per `tcp_peers` entry — plus, when `rnode` is set, an active
-/// `RNodeInterface` stanza for the physical LoRa radio (ADR-0013). When `rnode` is
-/// absent the config carries a **commented** RNode example and a docs pointer
+/// stanza per `tcp_peers` entry — plus, when `[lora.rnode]` is set, an active
+/// `RNodeInterface` stanza for the physical LoRa radio (ADR-0013), whose airtime
+/// limit is `[lora] duty_cycle_percent`. When `rnode` is absent the config carries a **commented** RNode example and a docs pointer
 /// instead, so a station never transmits on a frequency or power nobody chose.
 ///
 /// Transport forwarding and a shared instance are enabled: a station is a relay
@@ -541,7 +544,7 @@ pub fn write_config_if_absent(
 pub fn render_reticulum_config(
     tcp_listen: Option<&str>,
     tcp_peers: &[String],
-    rnode: Option<&crate::config::RNodeSection>,
+    lora: &LoraSection,
 ) -> String {
     let mut s = String::new();
     s.push_str(
@@ -588,7 +591,7 @@ pub fn render_reticulum_config(
         }
     }
 
-    match rnode {
+    match &lora.rnode {
         Some(r) => {
             // Physical LoRa radio (ADR-0013). RNS RNodeInterface keys, verified
             // against the RNS 1.5 manual (interfaces.html, "RNode LoRa Interface").
@@ -603,13 +606,17 @@ pub fn render_reticulum_config(
                  bandwidth = {bw}\n    \
                  txpower = {txp}\n    \
                  spreadingfactor = {sf}\n    \
-                 codingrate = {cr}\n\n",
+                 codingrate = {cr}\n    \
+                 airtime_limit_long = {long}\n    \
+                 airtime_limit_short = {short}\n\n",
                 port = r.port,
                 freq = r.frequency_hz,
                 bw = r.bandwidth_hz,
                 txp = r.tx_power_dbm,
                 sf = r.spreading_factor,
                 cr = r.coding_rate,
+                long = lora.duty_cycle_percent,
+                short = lora.duty_cycle_percent.max(SHORT_AIRTIME_LIMIT_PERCENT),
             ));
         }
         None => {
@@ -632,7 +639,9 @@ pub fn render_reticulum_config(
                  #    bandwidth = 125000\n  \
                  #    txpower = 7\n  \
                  #    spreadingfactor = 8\n  \
-                 #    codingrate = 5\n\n",
+                 #    codingrate = 5\n  \
+                 #    airtime_limit_long = 1\n  \
+                 #    airtime_limit_short = 33\n\n",
             );
         }
     }
@@ -656,6 +665,7 @@ fn split_host_port(s: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::log_drain::tests::{assert_bounded_and_escaped, captured_log, hostile_output};
     use std::io::Write;
 
     // --- pure helpers ------------------------------------------------------
@@ -702,14 +712,17 @@ pub(crate) mod tests {
 
     // --- config template (step 2) -----------------------------------------
 
-    fn rnode_eu868() -> crate::config::RNodeSection {
-        crate::config::RNodeSection {
-            port: "/dev/ttyACM0".to_string(),
-            frequency_hz: 867_200_000,
-            tx_power_dbm: 7,
-            bandwidth_hz: 125_000,
-            spreading_factor: 8,
-            coding_rate: 5,
+    fn lora_eu868() -> LoraSection {
+        LoraSection {
+            rnode: Some(crate::config::RNodeSection {
+                port: "/dev/ttyACM0".to_string(),
+                frequency_hz: 867_200_000,
+                tx_power_dbm: 7,
+                bandwidth_hz: 125_000,
+                spreading_factor: 8,
+                coding_rate: 5,
+            }),
+            ..LoraSection::default()
         }
     }
 
@@ -721,7 +734,7 @@ pub(crate) mod tests {
                 "203.0.113.7:4242".to_string(),
                 "198.51.100.9:5000".to_string(),
             ],
-            None,
+            &LoraSection::default(),
         );
         // Section headers RNS expects.
         assert!(cfg.contains("[reticulum]"));
@@ -742,7 +755,7 @@ pub(crate) mod tests {
 
     #[test]
     fn config_template_omits_absent_interfaces() {
-        let cfg = render_reticulum_config(None, &[], None);
+        let cfg = render_reticulum_config(None, &[], &LoraSection::default());
         assert!(cfg.contains("[interfaces]"));
         assert!(!cfg.contains("TCPServerInterface"));
         assert!(!cfg.contains("TCPClientInterface"));
@@ -750,7 +763,7 @@ pub(crate) mod tests {
 
     #[test]
     fn config_template_renders_active_rnode_interface_when_configured() {
-        let cfg = render_reticulum_config(None, &[], Some(&rnode_eu868()));
+        let cfg = render_reticulum_config(None, &[], &lora_eu868());
         assert!(cfg.contains("[[RNode LoRa Interface]]"));
         assert!(cfg.contains("type = RNodeInterface"));
         assert!(cfg.contains("interface_enabled = True"));
@@ -766,7 +779,7 @@ pub(crate) mod tests {
 
     #[test]
     fn config_template_leaves_commented_rnode_example_when_absent() {
-        let cfg = render_reticulum_config(Some("0.0.0.0:4242"), &[], None);
+        let cfg = render_reticulum_config(Some("0.0.0.0:4242"), &[], &LoraSection::default());
         // No active radio: the RNodeInterface appears only inside a comment, with a
         // pointer to the bring-up runbook so the operator makes a deliberate choice.
         assert!(cfg.contains("docs/lora-radio-bringup.md"));
@@ -788,12 +801,16 @@ pub(crate) mod tests {
     fn write_config_is_idempotent_and_never_clobbers() {
         let dir = tempfile::tempdir().unwrap();
         let cfgdir = dir.path().join("reticulum");
-        let path = write_config_if_absent(&cfgdir, Some("0.0.0.0:4242"), &[], None).unwrap();
+        let path =
+            write_config_if_absent(&cfgdir, Some("0.0.0.0:4242"), &[], &LoraSection::default())
+                .unwrap();
         assert!(path.exists());
         assert_eq!(path.file_name().unwrap(), RETICULUM_CONFIG_FILE);
         // An operator edit survives a second call (absent-only write).
         std::fs::write(&path, "OPERATOR EDIT").unwrap();
-        let again = write_config_if_absent(&cfgdir, Some("0.0.0.0:4242"), &[], None).unwrap();
+        let again =
+            write_config_if_absent(&cfgdir, Some("0.0.0.0:4242"), &[], &LoraSection::default())
+                .unwrap();
         assert_eq!(again, path);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "OPERATOR EDIT");
     }
@@ -823,7 +840,7 @@ pub(crate) mod tests {
             restart_backoff: Duration::from_millis(20),
             tcp_listen: Some("127.0.0.1:4242".to_string()),
             tcp_peers: vec![],
-            rnode: None,
+            lora: LoraSection::default(),
             // Short grace so the SIGKILL-fallback path is fast to exercise.
             shutdown_grace: Duration::from_millis(500),
             env: ChildEnv::inherit(),
@@ -1176,27 +1193,12 @@ pub(crate) mod tests {
 
     #[test]
     fn rnsd_log_text_is_escaped_cut_and_rate_limited() {
-        let mut stream = b"\x1b[2Jforged\rline\n".to_vec();
-        stream.extend(vec![b'a'; 100_000]);
-        stream.push(b'\n');
-        for _ in 0..1000 {
-            stream.extend_from_slice(b"again\n");
-        }
+        let stream = hostile_output();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let log = crate::reticulum::tests::captured_log(|| {
-            runtime.block_on(drain(&stream[..], "stdout"))
-        });
-        assert!(
-            log.contains(r"\u{1b}[2Jforged\rline"),
-            "{:.400}",
-            log.escape_debug().to_string()
-        );
-        assert!(!log.contains(['\x1b', '\r']));
-        assert_eq!(log.lines().count(), 21, "20 lines and what was left out");
-        assert!(log.len() < 8192, "a long line is cut: {} bytes", log.len());
-        assert!(log.contains("suppressed=982"), "{log}");
+        let log = captured_log(|| runtime.block_on(drain(&stream[..], "stdout")));
+        assert_bounded_and_escaped(&log);
     }
 
     /// Polls `state`'s sidecar snapshot until `pred` holds or the timeout elapses.
