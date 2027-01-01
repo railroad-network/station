@@ -591,6 +591,8 @@ pub fn render_reticulum_config(
         }
     }
 
+    let long = lora.duty_cycle_percent;
+    let short = long.max(SHORT_AIRTIME_LIMIT_PERCENT);
     match &lora.rnode {
         Some(r) => {
             // Physical LoRa radio (ADR-0013). RNS RNodeInterface keys, verified
@@ -615,15 +617,13 @@ pub fn render_reticulum_config(
                 txp = r.tx_power_dbm,
                 sf = r.spreading_factor,
                 cr = r.coding_rate,
-                long = lora.duty_cycle_percent,
-                short = lora.duty_cycle_percent.max(SHORT_AIRTIME_LIMIT_PERCENT),
             ));
         }
         None => {
             // No radio configured: leave a commented example, never an active
             // interface. Frequency and TX power MUST be chosen for the operator's
             // region — see docs/lora-radio-bringup.md and its compliance table.
-            s.push_str(
+            s.push_str(&format!(
                 "  # No LoRa radio configured. To carry station traffic over a\n  \
                  # radio, set [lora.rnode] in the station config (frequency_hz and\n  \
                  # tx_power_dbm have NO defaults — you must choose values that are\n  \
@@ -640,9 +640,9 @@ pub fn render_reticulum_config(
                  #    txpower = 7\n  \
                  #    spreadingfactor = 8\n  \
                  #    codingrate = 5\n  \
-                 #    airtime_limit_long = 1\n  \
-                 #    airtime_limit_short = 33\n\n",
-            );
+                 #    airtime_limit_long = {long}\n  \
+                 #    airtime_limit_short = {short}\n\n",
+            ));
         }
     }
 
@@ -795,6 +795,17 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_commented_radio_example_carries_the_configured_duty_cycle() {
+        let lora = LoraSection {
+            duty_cycle_percent: 10.0,
+            ..LoraSection::default()
+        };
+        let cfg = render_reticulum_config(None, &[], &lora);
+        assert!(cfg.contains("#    airtime_limit_long = 10\n"), "{cfg}");
+        assert!(cfg.contains("#    airtime_limit_short = 33\n"), "{cfg}");
     }
 
     #[test]
