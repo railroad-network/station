@@ -204,6 +204,17 @@ fn a_wrong_page_read_first_gives_way_to_a_good_one() {
     assert!(found[0].bytes.is_some());
 }
 
+#[test]
+fn a_page_misread_as_another_kind_does_not_hide_the_good_scan() {
+    let page = encode_chunks(PaperKind::Bundle, &[1; 100])
+        .unwrap()
+        .remove(0);
+    let as_receipt = page.replacen(":b/", ":r/", 1);
+    let found = read(&[&as_receipt, &page, &page]);
+    let deliveries = found.iter().filter(|p| p.kind == PayloadKind::Delivery);
+    assert_eq!(deliveries.count(), 1);
+}
+
 // --- `show` pins station-signed artifacts to `--station` -------------------
 
 use rrn_crypto::hash::Hash;

@@ -246,9 +246,10 @@ fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
     let mut order: Vec<(char, String, usize)> = Vec::new();
     let mut groups: std::collections::HashMap<(char, String, usize), PaperReassembler> =
         std::collections::HashMap::new();
-    // id8s already completed — later duplicate chunks for them are dropped, so a
-    // re-scanned sheet does not resurrect a phantom "incomplete" group.
-    let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Already completed, by kind and id8 — later duplicate chunks for them are
+    // dropped, so a re-scanned sheet is not given twice. The id8 does not cover
+    // the kind, so a misread letter must not complete the sheet for the others.
+    let mut done: std::collections::HashSet<(char, String)> = std::collections::HashSet::new();
     let mut out: Vec<Payload> = Vec::new();
 
     for file in files {
@@ -270,7 +271,7 @@ fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
                         ));
                         continue;
                     };
-                    if done.contains(&id8) {
+                    if done.contains(&(letter, id8.clone())) {
                         continue; // already reassembled; ignore the re-scan
                     }
                     let key = (letter, id8.clone(), count);
@@ -289,7 +290,7 @@ fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
                                 note: None,
                             });
                             groups.remove(&key);
-                            done.insert(id8);
+                            done.insert((letter, id8));
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -326,7 +327,8 @@ fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
             });
         }
     }
-    Ok(one_report_per_sheet(out, &done))
+    let completed = done.into_iter().map(|(_, id8)| id8).collect();
+    Ok(one_report_per_sheet(out, &completed))
 }
 
 /// The kind a multi-part header says it carries.
