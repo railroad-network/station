@@ -88,6 +88,7 @@ scheme (ADR-0017 renumbered: Phase 2 is now single-community resilience).
 | [0040](0040-certificate-backed-spends-cannot-be-voided-by-their-signer.md) | A certificate-backed spend cannot be voided by its signer | Accepted |
 | [0041](0041-a-certificate-backed-spend-takes-no-number.md) | A certificate-backed spend takes no number in its sender's sequence | Accepted |
 | [0042](0042-a-receiver-delivers-the-certificate-backed-spend-it-confirms.md) | A receiver delivers the certificate-backed spend it confirms | Accepted |
+| [0043](0043-a-jury-nobody-chooses-and-that-can-finish.md) | A jury nobody can choose, and that can finish | Accepted |
 
 See also [`docs/threat-model.md`](../threat-model.md) for the project's living
 threat model, which references decisions recorded here, and the docs site's

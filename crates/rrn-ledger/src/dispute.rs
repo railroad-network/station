@@ -23,7 +23,7 @@ use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_storage::db::Database;
-use rrn_storage::log::AppendLog;
+use rrn_storage::log::{AppendLog, LogEntry};
 use serde::{Deserialize, Serialize};
 
 use crate::transaction::TransactionId;
@@ -258,22 +258,48 @@ pub fn dispute_responses(
     db: &Database,
     tx_id: &TransactionId,
 ) -> crate::Result<Vec<DisputeResponse>> {
-    let log = AppendLog::new(db);
-    let mut out = Vec::new();
-    for entry in log.iter_kinds(1, &[DISPUTE_RESPONSE_KIND]) {
-        let entry = entry?;
-        let Ok(response) = from_canonical_bytes::<DisputeResponse>(&entry.payload.bytes) else {
-            continue;
-        };
-        if response.proposal_id != *tx_id {
-            continue;
+    responses_from(db, tx_id, 1)
+        .map(|found| found.map(|(_, response)| response))
+        .collect()
+}
+
+/// The log position and admission time of `responder`'s first response to
+/// `tx_id` admitted after `after_seq` (the dispute's own position), if there is
+/// one (ADR-0022).
+pub fn response_admitted(
+    db: &Database,
+    tx_id: &TransactionId,
+    responder: &Address,
+    after_seq: u64,
+) -> crate::Result<Option<(u64, i64)>> {
+    for found in responses_from(db, tx_id, after_seq.saturating_add(1)) {
+        let (entry, response) = found?;
+        if response.responder == *responder {
+            return Ok(Some((entry.seq, entry.created_at)));
         }
-        if Address::from_public_key(entry.payload.signer) != response.responder {
-            continue;
-        }
-        out.push(response);
     }
-    Ok(out)
+    Ok(None)
+}
+
+/// The responses to `tx_id` from `from_seq` on, each signed by the responder it
+/// names, with the entry that admitted it.
+fn responses_from<'a>(
+    db: &'a Database,
+    tx_id: &'a TransactionId,
+    from_seq: u64,
+) -> impl Iterator<Item = crate::Result<(LogEntry, DisputeResponse)>> + 'a {
+    AppendLog::new(db)
+        .iter_kinds(from_seq, &[DISPUTE_RESPONSE_KIND])
+        .filter_map(move |entry| {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => return Some(Err(e.into())),
+            };
+            let response = from_canonical_bytes::<DisputeResponse>(&entry.payload.bytes).ok()?;
+            (response.proposal_id == *tx_id
+                && Address::from_public_key(entry.payload.signer) == response.responder)
+                .then_some(Ok((entry, response)))
+        })
 }
 
 #[cfg(test)]

@@ -24,6 +24,7 @@ mod data_dir_lock;
 #[cfg(unix)]
 mod field_test_lora_dryrun;
 mod ipc;
+mod jury_rules;
 mod offline_lifecycle;
 mod outage_72h;
 mod pairing;

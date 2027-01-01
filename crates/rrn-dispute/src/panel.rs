@@ -1,46 +1,51 @@
-//! Seating the drawn jury, redrawing around jurors who go silent, and tallying.
+//! Calling the jury, counting rulings, and tallying a majority (ADR-0043).
 //!
-//! The panel is *derived*, deterministically, from three inputs: the sortition
-//! order (who was drawn, in what sequence), the verdicts on the log with their
-//! admission times (ADR-0022 §5), and the clock. [`resolve_panel`] replays the seating forward from the dispute's open
-//! time — the first [`panel_size`](crate::DisputeParams::panel_size) candidates
-//! take their seats, and any who pass their response deadline without a valid
-//! verdict are redrawn around, their seat handed to the next candidate in the
-//! sequence (ADR-0014 §4). [`tally`] then reads the seated verdicts for a
-//! majority.
-
-use std::collections::HashMap;
+//! The panel is *derived*, deterministically, from the calling order (who is
+//! called, in what sequence), the rulings on the log in log order, and the
+//! admission clock (ADR-0022). [`resolve_panel`] replays it forward from the
+//! moment the jury is first called: the first
+//! [`panel_size`](crate::DisputeParams::panel_size) members are called at once,
+//! and one more for each called juror whose time to rule runs out. Being late
+//! loses nobody the right to rule. The first `panel_size` rulings from anyone
+//! called are the jury, and a majority of them decides.
 
 use rrn_identity::address::Address;
 
 use crate::DisputeParams;
 
-/// One occupant of a panel seat.
-#[derive(Clone, Debug)]
-pub struct SeatedJuror {
-    /// The juror in this seat.
+/// A juror's first ruling on a case, as the log admitted it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ruling {
+    /// Who signed it.
     pub juror: Address,
-    /// When they took the seat: the dispute's open time for the initial panel, or
-    /// the moment the juror they replaced timed out.
-    pub seated_at: i64,
-    /// Their verdict, if one was admitted within their window: `Some(true)` upholds,
-    /// `Some(false)` rejects, `None` means still awaiting (or past deadline).
-    pub verdict: Option<bool>,
+    /// `true` upholds, `false` rejects.
+    pub uphold: bool,
+    /// Its log position, which orders it among the rulings.
+    pub seq: u64,
+    /// Its admission time, never a juror-signed timestamp.
+    pub admitted_at: i64,
 }
 
-/// The seated jury as of a moment in time — the occupied seats only (a seat the
-/// sortition could not fill is simply absent).
-#[derive(Clone, Debug, Default)]
-pub struct Panel {
-    /// The occupied seats.
-    pub seats: Vec<SeatedJuror>,
+/// When a jury is first called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Start {
+    /// The admission-clock instant.
+    pub at: i64,
+    /// Only rulings after this log position count.
+    pub after_seq: u64,
 }
 
-impl Panel {
-    /// The seat `juror` currently occupies, if any.
-    pub fn seat_of(&self, juror: &Address) -> Option<&SeatedJuror> {
-        self.seats.iter().find(|s| &s.juror == juror)
-    }
+/// A member who has been called to a case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalledJuror {
+    /// The member.
+    pub juror: Address,
+    /// When they were called: when the jury started, or when the time of an
+    /// earlier juror ran out.
+    pub called_at: i64,
+    /// Their ruling, if it is one of the jury's: `Some(true)` upholds,
+    /// `Some(false)` rejects.
+    pub ruling: Option<bool>,
 }
 
 /// A terminal ruling.
@@ -54,148 +59,162 @@ pub enum DisputeOutcome {
     Rejected,
 }
 
-/// Derives the seated jury as of `now` from the sortition `sequence`, the
-/// `verdicts` keyed by juror as `(uphold, admitted_at)`, and the timing.
+/// The jury's ruling, once a majority agrees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Decision {
+    /// What the majority ruled.
+    pub outcome: DisputeOutcome,
+    /// The admission time of the ruling that made the majority: when the jury's
+    /// ruling becomes appealable and its appeal window starts (ADR-0014 §5).
+    pub at: i64,
+}
+
+/// A case's jury as of a moment in time.
+#[derive(Clone, Debug)]
+pub struct Panel {
+    /// Everyone called so far, in the order they were called.
+    pub called: Vec<CalledJuror>,
+    /// The ruling, if a majority has formed.
+    pub decision: Option<Decision>,
+    size: usize,
+}
+
+impl Panel {
+    /// Whether `juror` has been called, has not ruled, and the jury still has
+    /// room for their ruling.
+    pub fn may_rule(&self, juror: &Address) -> bool {
+        self.ruled() < self.size
+            && self
+                .called
+                .iter()
+                .any(|c| c.juror == *juror && c.ruling.is_none())
+    }
+
+    /// The jurors a reader lists: those who ruled and, while the jury has room,
+    /// those still awaited.
+    pub fn sitting(&self) -> impl Iterator<Item = &CalledJuror> {
+        let room = self.ruled() < self.size;
+        self.called
+            .iter()
+            .filter(move |c| room || c.ruling.is_some())
+    }
+
+    /// How many of the called jurors ruled `uphold`.
+    pub fn count(&self, uphold: bool) -> usize {
+        self.called
+            .iter()
+            .filter(|c| c.ruling == Some(uphold))
+            .count()
+    }
+
+    /// How many more rulings the jury can take from those called.
+    pub fn awaiting(&self) -> usize {
+        let silent = self.called.len() - self.ruled();
+        silent.min(self.size - self.ruled())
+    }
+
+    fn ruled(&self) -> usize {
+        self.count(true) + self.count(false)
+    }
+
+    /// Records `ruling` if its juror was called and has not ruled, and notes the
+    /// majority the first time one forms.
+    fn take(&mut self, ruling: &Ruling) {
+        let Some(juror) = self
+            .called
+            .iter_mut()
+            .find(|c| c.juror == ruling.juror && c.ruling.is_none())
+        else {
+            return;
+        };
+        juror.ruling = Some(ruling.uphold);
+        if self.decision.is_none() && self.count(ruling.uphold) > self.size / 2 {
+            self.decision = Some(Decision {
+                outcome: if ruling.uphold {
+                    DisputeOutcome::Upheld
+                } else {
+                    DisputeOutcome::Rejected
+                },
+                at: ruling.admitted_at,
+            });
+        }
+    }
+}
+
+/// Derives a case's jury as of `now` from its calling `order` and its `rulings`,
+/// which must be in log order, one per juror.
 ///
-/// A candidate takes a seat at a known instant; their verdict counts only if
-/// **admitted** within `[seated_at, seated_at + juror_response_seconds]`. The times
-/// in `verdicts` are admission times, never a juror-signed timestamp (ADR-0022 §5),
-/// so a juror cannot date a verdict back inside a seat that has already lapsed. A seat whose occupant
-/// lets that window close without a valid verdict is handed to the next unused
-/// candidate, seated at the missed deadline — cascading deterministically until
-/// the pool is exhausted or no more deadlines have passed as of `now`. Iterating
-/// seats in index order gives the shared redraw queue a stable priority, so the
-/// whole derivation is a pure function of its inputs.
+/// A ruling counts only if its juror had been called when it was admitted, it
+/// was admitted at or before `until` (the case's last instant), and the jury
+/// still had room. A juror's time runs out once their call is more than
+/// [`juror_response_seconds`](DisputeParams::juror_response_seconds) old, and
+/// the next member in `order` is called from that moment, until a majority forms
+/// or the order runs out.
 pub fn resolve_panel(
-    sequence: &[Address],
-    verdicts: &HashMap<Address, (bool, i64)>,
-    opened_at: i64,
+    order: &[Address],
+    rulings: &[Ruling],
+    start: Start,
+    until: i64,
     params: &DisputeParams,
     now: i64,
 ) -> Panel {
-    let rw = params.juror_response_seconds;
-    let mut seats: Vec<Option<SeatedJuror>> = Vec::with_capacity(params.panel_size);
-    let mut cursor = 0usize; // next unused candidate in `sequence`
-
-    // Seat the initial panel at the dispute's open time.
-    for _ in 0..params.panel_size {
-        if cursor < sequence.len() {
-            seats.push(Some(SeatedJuror {
-                juror: sequence[cursor],
-                seated_at: opened_at,
-                verdict: None,
-            }));
-            cursor += 1;
-        } else {
-            seats.push(None);
-        }
+    let mut panel = Panel {
+        called: Vec::new(),
+        decision: None,
+        size: params.panel_size,
+    };
+    let horizon = now.min(until);
+    if horizon < start.at {
+        return panel;
     }
+    let mut queue = order.iter().copied();
+    let call = |juror, called_at| CalledJuror {
+        juror,
+        called_at,
+        ruling: None,
+    };
+    panel.called = queue
+        .by_ref()
+        .take(params.panel_size)
+        .map(|juror| call(juror, start.at))
+        .collect();
 
-    // Resolve verdicts and redraw around no-shows until the panel is stable.
-    loop {
-        let mut changed = false;
-        // Index access is deliberate: each pass may reassign a whole seat slot
-        // (`seats[s] = ...`) and advance the shared redraw cursor, which an
-        // iterator over the elements cannot express.
-        #[allow(clippy::needless_range_loop)]
-        for s in 0..seats.len() {
-            let Some(occ) = seats[s].as_ref() else {
-                continue;
+    // The next called juror whose time has not yet been judged. Calls are made
+    // in the order their predecessors' times run out, so one pass serves.
+    let mut unjudged = 0;
+    let mut call_reserves = |panel: &mut Panel, before: i64| {
+        while panel.decision.is_none() {
+            let Some(juror) = panel.called.get(unjudged).copied() else {
+                break;
             };
-            if occ.verdict.is_some() {
-                continue; // a responder is locked in
+            let deadline = juror
+                .called_at
+                .saturating_add(params.juror_response_seconds);
+            if deadline >= before {
+                break;
             }
-            let (juror, seated_at) = (occ.juror, occ.seated_at);
-
-            // Count a verdict only if admitted inside this occupant's window and not
-            // after `now`.
-            if let Some((uphold, admitted_at)) = verdicts.get(&juror) {
-                if *admitted_at >= seated_at
-                    && *admitted_at <= seated_at + rw
-                    && *admitted_at <= now
-                {
-                    seats[s].as_mut().expect("seat occupied").verdict = Some(*uphold);
-                    changed = true;
-                    continue;
-                }
+            if juror.ruling.is_none() {
+                panel
+                    .called
+                    .extend(queue.next().map(|next| call(next, deadline)));
             }
-
-            // No valid verdict. Once the window has strictly closed, the seat is a
-            // no-show and is redrawn from the queue (or left empty if exhausted).
-            let deadline = seated_at + rw;
-            if now > deadline {
-                seats[s] = if cursor < sequence.len() {
-                    let replacement = SeatedJuror {
-                        juror: sequence[cursor],
-                        seated_at: deadline,
-                        verdict: None,
-                    };
-                    cursor += 1;
-                    Some(replacement)
-                } else {
-                    None
-                };
-                changed = true;
-            }
+            unjudged += 1;
         }
-        if !changed {
+    };
+
+    for ruling in rulings {
+        if ruling.seq <= start.after_seq
+            || ruling.admitted_at < start.at
+            || ruling.admitted_at > horizon
+        {
+            continue;
+        }
+        call_reserves(&mut panel, ruling.admitted_at);
+        if panel.ruled() == panel.size {
             break;
         }
+        panel.take(ruling);
     }
-
-    Panel {
-        seats: seats.into_iter().flatten().collect(),
-    }
-}
-
-/// The instant a terminal majority was reached: the admission time of the
-/// majority-th concurring verdict, ordered earliest-first — never a juror-signed
-/// timestamp, so jurors cannot date a ruling back to shorten its appeal window. `None` if the panel has
-/// not reached a majority. This is when a jury ruling becomes appealable and when
-/// its appeal window starts (ADR-0014 §5).
-pub fn ruling_reached_at(
-    panel: &Panel,
-    verdicts: &HashMap<Address, (bool, i64)>,
-    params: &DisputeParams,
-) -> Option<i64> {
-    let want = match tally(panel, params)? {
-        DisputeOutcome::Upheld => true,
-        DisputeOutcome::Rejected => false,
-    };
-    let mut times: Vec<i64> = panel
-        .seats
-        .iter()
-        .filter(|s| s.verdict == Some(want))
-        .filter_map(|s| verdicts.get(&s.juror).map(|(_, admitted_at)| *admitted_at))
-        .collect();
-    times.sort_unstable();
-    // A terminal tally guarantees at least `majority` concurring verdicts.
-    times.get(params.panel_size / 2).copied()
-}
-
-/// The panel's ruling, if a majority of the full panel size has been reached.
-/// `None` while the jury is still short of a majority — waiting on verdicts, or
-/// hung.
-///
-/// The threshold is a majority of `panel_size` (2 of 3), so it can never be met
-/// on both sides at once.
-pub fn tally(panel: &Panel, params: &DisputeParams) -> Option<DisputeOutcome> {
-    let uphold = panel
-        .seats
-        .iter()
-        .filter(|s| s.verdict == Some(true))
-        .count();
-    let reject = panel
-        .seats
-        .iter()
-        .filter(|s| s.verdict == Some(false))
-        .count();
-    let majority = params.panel_size / 2 + 1;
-    if uphold >= majority {
-        Some(DisputeOutcome::Upheld)
-    } else if reject >= majority {
-        Some(DisputeOutcome::Rejected)
-    } else {
-        None
-    }
+    call_reserves(&mut panel, horizon);
+    panel
 }

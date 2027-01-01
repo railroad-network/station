@@ -502,13 +502,13 @@ pub enum WalletCertCmd {
 pub enum WalletEquivocationCmd {
     /// List every equivocation case, terminal ones included.
     List,
-    /// Show one case: its evidence records, current round, and seated jury.
+    /// Show one case: its evidence records, current round, and jury.
     Show {
         /// The hex id of any equivocation record attached to the case.
         case_id: String,
     },
-    /// Cast this wallet's ballot in the case's current round (it must hold a
-    /// live seat).
+    /// Cast this wallet's ballot in the case's current round (it must have been
+    /// called).
     Rule {
         /// The hex id of any equivocation record attached to the case.
         case_id: String,

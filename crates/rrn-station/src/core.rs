@@ -4004,7 +4004,7 @@ impl Core {
     /// The dispute-resolution parameters this station runs: the freeze window, a
     /// juror's response deadline, and the panel size. Fixed at the Phase-1 defaults
     /// (ADR-0014 says these are not governance-tunable yet); every dispute call
-    /// reads them from here so the draw, the seating, and the resolution all agree.
+    /// reads them from here so the draw, the calls, and the resolution all agree.
     fn dispute_params(&self) -> DisputeParams {
         DisputeParams::default()
     }
@@ -4018,9 +4018,9 @@ impl Core {
     }
 
     /// The genesis founders of the effective Charter, or an empty set if none is
-    /// published. Threaded into every dispute call so the jury pool and escalation
-    /// electorate seat founders while the community is in bootstrap grace
-    /// (ADR-0015); once three members establish, the set is ignored.
+    /// published. Threaded into every dispute call: founders are in the jury pool
+    /// and escalation electorate while the community is in bootstrap grace
+    /// (ADR-0015), and afterwards are the jury's last reserves (ADR-0043).
     fn dispute_founders(&self) -> Result<Vec<Address>, Refusal> {
         Ok(
             effective_charter(&self.db, self.wallet.address.public_key())
@@ -4114,8 +4114,8 @@ impl Core {
     }
 
     /// `dispute_rule` — cast the station wallet's juror verdict on a dispute. The
-    /// wallet must hold a live seat on the derived panel, which
-    /// [`append_verdict`] enforces.
+    /// wallet must have been called to the case, which [`append_verdict`]
+    /// enforces.
     fn m_dispute_rule(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::DisputeRuleParams = parse_params(req)?;
         let tx_id = parse_tx_id(&params.tx_id)?;
@@ -4316,7 +4316,7 @@ impl Core {
 
     /// `equivocation_rule` — cast the station wallet's ballot in the case's
     /// current round. [`append_equivocation_ballot`] decides whether the wallet
-    /// holds a live seat.
+    /// has been called.
     fn m_equivocation_rule(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::EquivocationRuleParams = parse_params(req)?;
         let now = self.admission_instant().map_err(internal)?;
@@ -4519,9 +4519,9 @@ impl Core {
         Ok(serde_json::json!({ "tx_id": tx_id }))
     }
 
-    /// `submit_verdict` — accept a mobile-signed [`SignedVerdict`] from a seated
-    /// juror. The signer must be the authenticated mobile, and hold a live seat on
-    /// the derived panel (which [`append_verdict`] enforces).
+    /// `submit_verdict` — accept a mobile-signed [`SignedVerdict`] from a called
+    /// juror. The signer must be the authenticated mobile, and have been called
+    /// to the case (which [`append_verdict`] enforces).
     fn channel_submit_verdict(
         &mut self,
         envelope: &RequestEnvelope,
@@ -4712,13 +4712,14 @@ impl Core {
         let station = self.station_keypair();
         let params = self.dispute_params();
         let anchor = self.dispute_anchor();
-        // Founders seat the grace electorate; if the charter cannot be read the
-        // sweep still runs on the established set alone rather than stalling.
+        // Founders decide who is called (ADR-0043) and what this sweep enacts is
+        // permanent, so if the charter cannot be read it judges nothing and tries
+        // again at the next tick.
         let founders = match effective_charter(&self.db, &station.public_key()) {
             Ok(charter) => charter.map(|c| c.founders).unwrap_or_default(),
             Err(e) => {
                 tracing::warn!(error = %e, "dispute resolution sweep: reading founders failed");
-                Vec::new()
+                return 0;
             }
         };
         let ids = match find_disputed(&self.db, &self.station_pubkey()) {
@@ -14690,6 +14691,8 @@ mod tests {
         let (listing, inquiry_id) = seed_station_inquiry_until(core, &provider, Some(400), None);
         let tx = settle_and_confirm(core, &provider, &inquiry_id);
         dispute_as_station(core, tx);
+        // The provider has not answered, so the jury waits for them first.
+        core.clock.advance(rrn_dispute::DEFAULT_ANSWER_SECONDS);
         rule_as(core, &jurors[0], tx, uphold);
         rule_as(core, &jurors[1], tx, uphold);
         core.clock

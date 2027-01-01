@@ -63,7 +63,7 @@ Phase 1 extends the scope with:
 - **Governance** — a signed Charter, proposals, and one-established-member-one-vote
   balloting (`rrn-governance`)
 - **Dispute resolution** — a deterministic sortition jury with a governance
-  backstop (`rrn-dispute`, ADR-0014)
+  backstop (`rrn-dispute`, ADR-0014, ADR-0043)
 
 Phase 2 (single-community resilience, ADR-0017) extends it with — see the
 [Phase 2 summary](#phase-2-summary--the-resilience-surface) for the map:
@@ -1055,16 +1055,17 @@ transition; the derivability of all state from the log.
   `now` the record is appended at, so the two coincide. An initiator therefore
   cannot backdate an escalation to grind the electorate snapshot or move the vote
   window either. Regression coverage:
-  `jury.rs::party_opened_at_is_ignored_for_the_draw_and_window` (dispute draw and
+  `jury.rs::party_opened_at_is_ignored_for_the_pool_and_window` (dispute pool and
   window, signed `opened_at` diverging in both directions) and
   `jury.rs::escalation_opened_at_is_ignored_for_the_window_and_electorate` (a
   backdated escalation whose ballot lands outside the lie's window but inside the
   admitted one still counts). **Verdicts and ballots are anchored the same
   way.** A juror verdict and an escalation ballot count, seat, and time a ruling
   by their log entry's admission time; the signed `cast_at` is testimony, refused
-  only when future-dated beyond `CLOCK_SKEW_TOLERANCE_SECS`. A juror past their
-  response deadline is refused even if they date the verdict inside it, and the
-  appeal window runs from the majority verdict's admission. The write gates judge
+  only when future-dated beyond `CLOCK_SKEW_TOLERANCE_SECS`. A juror is judged by
+  admission too: once the jury has its three rulings, a verdict dated before them
+  is still refused, and the appeal window runs from the majority verdict's
+  admission. Rulings are ordered by log position (ADR-0043). The write gates judge
   at the instant the log will stamp (the monotone clamp of ADR-0022 §6) and replay
   reads the stamped value, so a gated record counts identically on replay; a
   verdict or ballot put on the log without the gate is judged by the same rule
@@ -1088,7 +1089,7 @@ transition; the derivability of all state from the log.
   `decide` ignores a non-party initiator, so the jury path still runs.
   The equivocation ballot carries the same future-dating bound and the
   round-window bound. Regression coverage:
-  `jury.rs::a_late_juror_cannot_backdate_a_verdict_into_their_lapsed_seat`,
+  `jury.rs::a_late_juror_cannot_backdate_a_verdict_ahead_of_the_jury`,
   `a_raw_appended_backdated_verdict_is_inert_on_replay`,
   `jurors_cannot_backdate_a_ruling_to_erase_the_appeal_window`,
   `a_late_voter_cannot_backdate_an_escalation_ballot`,
@@ -1103,7 +1104,7 @@ transition; the derivability of all state from the log.
   `late_ballots_in_a_reseated_round_are_refused`. Beyond the
   *time* anchor, the *membership*
   computations are now **prefix-bounded at the anchoring admission seq**: the jury
-  pool, its recusal (voucher) graph, and every draw weight are computed over the
+  pool, its ties to the parties, and every draw weight are computed over the
   log prefix ending at the dispute entry's seq; the escalation electorate over the
   escalation entry's seq; and each equivocation round's pool and re-seat
   eligibility over that round's own anchoring seq (`eligible_pool`/
@@ -1111,7 +1112,8 @@ transition; the derivability of all state from the log.
   `tier2_stake_centi_asof`, the position-bounded reputation forms). A vouch or
   settlement admitted *after* a round opened — however old the `issued_at`/
   `settled_at` it back-dates to (ADR-0022 §3 makes such testimony legal) — can no
-  longer pack a pool, recuse a candidate, or shift a weight (ADR-0022 §5),
+  longer pack a pool, move a candidate down the calling order, or shift a weight
+  (ADR-0022 §5),
   closing the back-dated-evidence packing vector for the jury draw, the
   escalation vote, and the equivocation re-seat that the governance path had
   already closed. The residual is now the same station-clock trust
@@ -1549,10 +1551,56 @@ The record kinds are `rrn.credit.equivocation` and
   receiver can *see* the proof (`equivocations_for_cert`), but making them whole is
   future work.
 
+#### Who is called to judge a case (ADR-0014, ADR-0043)
+
+A disputed payment and an equivocation case are judged by members called in a
+drawn order. The jury is the first three rulings from those called, and two that
+agree decide. **Assets:** that no party picks the jury; that both sides are heard
+first; that a silent juror cannot stop a ruling.
+
+- *Threat: a party writes the payment or the dispute until the draw suits them.*
+- *Mitigation:* the seed covers a digest of the whole log through the case's
+  opening, which a party who cannot read the log cannot compute.
+- *Residual:* the operator, and anyone who hosts a read-replica, knows every
+  earlier record and can still try wordings before sending one. So can anyone who
+  can guess every record on a very small log. Only the station's database or its
+  backup repeats a draw, since a replica stamps its own admission times. Do not
+  host a replica with a member who trades.
+- *Threat: a party vouches for the members it does not want, to move them out of
+  the way.*
+- *Mitigation:* a party's own vouch does not tie a founder or a member already
+  established when it was admitted. It still ties an identity the party brought
+  in, which is called after every member with no tie.
+- *Residual:* a party who vouches for members before they are established still
+  has them called after the others in its disputes. Vouching is free and
+  one-sided and establishment takes at least 49 days, so a party can tie every
+  newcomer but its friends in advance. A member who vouched for a party is called
+  after the untied ones, whether the vouch was deliberate or long forgotten. A
+  party's friends with no vouch between them are as likely to be called as anyone.
+- *Threat: the jury rules before the other side has spoken.*
+- *Mitigation:* nobody is called until the other side's response is admitted, or
+  two days have passed.
+- *Residual:* a party who never looks is judged without their words.
+- *Threat: silent jurors run out the window.*
+- *Mitigation:* three days without a ruling brings one more call, and the silent
+  juror keeps the right to rule. A member tied to a party and a founder outside
+  the electorate are reserves, not left out. The station's own identity is not a
+  reserve: it has no jury seat after bootstrap grace (ADR-0038 §1).
+- *Residual:* the first three rulings count, so a called juror who answers at
+  once counts ahead of a slower one, and a party's friends who watch for the call
+  have that edge. A late juror can also hold a ruling until just before day 14,
+  and the appeal, still cut off there, then has no time. What an appeal should do
+  is undecided. A pool with fewer than two willing members never rules: the
+  case lapses on day 14 and the payment stands, with no community vote in its
+  place. An operator who is a party and stops the station past that day gets the
+  same.
+- *Residual:* the parties, like every paired member, can read who has been called
+  and how each ruled while the case is open (RRN-A-040), and can lean on them.
+
 #### Equivocation jury (ADR-0025)
 
 A verified equivocation opens a sortition-jury case (`rrn-dispute::equivocation`)
-that reuses the ADR-0014 pool/draw/recusal primitives but has its own case
+that reuses the ADR-0014 pool and draw (ADR-0043) but has its own case
 derivation, seed, ballot kind, and enactment. Jurors cast a member-signed
 `EquivocationBallot` (`rrn.dispute.equivocation_ballot`); on a majority the station
 appends the terminal, station-signed `EquivocationVerdictRecord`; a `Lapsed` case
@@ -1564,20 +1612,12 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
   authors the evidence (both fork entries; the spend set and its ordering), so
   seeding the draw from the record's content address would let them re-mine their
   second commitment until the seed draws sympathisers.
-- *Mitigation:* the seed is `Blake3(case identity ‖ **admission log seq of the
-  round's opening record** ‖ community anchor)` — the same admission-time anchoring
-  ADR-0022 / PR #19 rely on. This removes the *content-grinding* lever: the accused
-  cannot re-mine the evidence (spend set/ordering, fork entries) to move the seed,
-  because the seed ignores content. *Residual:* the admission seq is a public
-  counter, and the equivocation record is appended by the station synchronously
-  when the accused's overspend is refused, so a determined accused could pad the
-  log with cheap records to shift their record's seq toward one that draws a
-  friendlier panel — a weaker, costlier lever than content-grinding (each attempt
-  is real appended records, and padding with vouches also perturbs the electorate
-  it is trying to predict), and no worse than the coarse-timing influence ADR-0014
-  already accepts for the transaction path. A fully unforgeable draw would need
-  station-held entropy or a VRF, out of scope here. The derivation is deterministic
-  across replicas (tested).
+- *Mitigation:* the seed is `Blake3(case identity ‖ **digest of the log through
+  the round's opening record** ‖ community anchor)` (ADR-0043). The accused can
+  neither re-mine their evidence nor pad the log to a chosen position: the digest
+  covers records they cannot read. *Residual:* the operator, or a friend hosting
+  a read-replica, reads them all. A fully unforgeable draw would need
+  station-held entropy or a VRF, out of scope here.
 - *Threat: a juror or the accused forges the terminal ruling.* The station operator
   wallet is itself an eligible juror, so a shared record kind for ballots and the
   terminal ruling would let one station-signed ballot masquerade as the jury
@@ -1606,12 +1646,11 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
   full window and yields one seed the requester cannot choose, strictly weaker than
   the station's pre-existing coarse-timing influence ADR-0014 already accepts. A
   `Confirmed`/`Overturned` case is final and refuses further re-seats.
-- *Threat: a late juror rules a lapsed case.* A seat redrawn near the end of a
-  round stays live for a full juror response window, past the round's close.
-- *Mitigation:* a ballot counts only when it is admitted inside its juror's
-  response window and before its round's window closes. The gate refuses a later
-  ballot and replay ignores one already on the log, so a case that reads `Lapsed`
-  stays lapsed until a re-seat.
+- *Threat: a late juror rules a lapsed case.* A called juror keeps the right to
+  rule, and one called near the end of a round has days left when it closes.
+- *Mitigation:* a ballot counts only when it is admitted before its round's window
+  closes. The gate refuses a later ballot and replay ignores one already on the
+  log, so a case that reads `Lapsed` stays lapsed until a re-seat.
 - *Threat: an equivocator with little reputation to lose shrugs off the penalty and
   keeps issuing offline credit.* Zeroing two already-low dimensions barely bites a
   newcomer.
@@ -1634,17 +1673,17 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
 - *Known limitation:* Jurors cast ballots and members re-seat lapsed cases over
   the sealed channel (`submit_equivocation_ballot`, `submit_equivocation_reseat`)
   and the operator socket (`rrn dispute equivocation rule | reseat`); neither
-  kind is routed over DTN. A ruling needs two of the three seated ballots, and
-  the operator CLI casts only the station wallet's, when that wallet is seated.
+  kind is routed over DTN. A ruling needs two ballots from called jurors, and
+  the operator CLI casts only the station wallet's, when that wallet is called.
   Member wallets sign and submit their own ballots and re-seats over the sealed
   channel (`rrn wallet equivocation rule | reseat`). The phone app has no
-  ballot screen until the mobile follow-up ships, so a seated juror who holds
-  only a phone cannot rule, and a case still lapses when fewer than two seated
+  ballot screen until the mobile follow-up ships, so a called juror who holds
+  only a phone cannot rule, and a case still lapses when fewer than two called
   jurors can.
   The two channel writes bind the record's signer to the authenticated mobile
-  before the gate runs, and the gates alone decide seating, round and
+  before the gate runs, and the gates alone decide who was called, round and
   eligibility; the operator writes take `round` from the case's derived state.
-  *Residual:* any paired member can list cases and read a case's round, seated
+  *Residual:* any paired member can list cases and read a case's round, called
   jury and each juror's live ballot (`equivocation_cases`, `equivocation_case`),
   so a juror who has not voted sees how the others voted. This is the audience
   of the `disputes`/`dispute` reads. Both are the open part of RRN-A-040 (the
@@ -2135,10 +2174,10 @@ cursors); the wallet's trust anchor (the pinned station address).
   own key, as on a phone.
   A fork recorded against an honest member is overturned by its equivocation
   jury (ADR-0025). The operator CLI casts the station wallet's ballot, one of
-  the two a ruling needs, and only when that wallet is seated. Other seated
+  the two a ruling needs, and only when that wallet is called. Other called
   jurors vote over the sealed channel with `rrn wallet equivocation rule`. The
   phone app has no ballot screen for it yet, so such a case lapses with its
-  penalty standing when fewer than two seated jurors can rule.
+  penalty standing when fewer than two called jurors can rule.
   *Residual:* after a `behind-station` re-anchor, a pending record below the
   anchor can still conflict with the other device's entry there. The wallet
   names it and the member can abandon it, but a pending proposal cannot be
@@ -3110,9 +3149,10 @@ inherited standing.
   and a revocation of either party voids it for good, cascading to everyone
   anchored only through it. The station identity is never anchored or
   established. A colluding pair of enrolled members no longer anchors itself.
-- *Mitigation (shipped):* **vouchee recusal (ADR-0038 §11, ADR-0014 §2).** A
-  dispute's jury recuses the parties' vouchees as well as their vouchers, in the
-  same soft tier, so a party cannot seat identities it vouched in.
+- *Mitigation (shipped):* **ties move a juror down (ADR-0038 §11, ADR-0043).**
+  A party's vouchers, and the identities a party vouched for before they were
+  established, are called after every member with no tie, so a party cannot seat
+  identities it brought in while others will serve.
 - *Residual risk:* **a founder is a root of trust.** Whoever the root founder
   charter names anchors others once they have standing. The operator cannot
   mint a root — no console form grants basis `founder` — but the operator is the
@@ -5823,8 +5863,12 @@ entry citing its ADR or the section that owns it.
   ballot, one of the two a ruling needs. Member wallets cast their own ballots
   and re-seats (`rrn wallet equivocation rule | reseat`), so two member jurors
   can decide a case. The phone app has no ballot screen until the mobile
-  follow-up ships, so a seated juror who holds only a phone cannot rule, and a
-  case still lapses when fewer than two seated jurors can.
+  follow-up ships, so a called juror who holds only a phone cannot rule, and a
+  case still lapses when fewer than two called jurors can.
+- **Whoever reads the whole log can try for a jury.** The draw is unknown to
+  members, not to the operator or a replica host (ADR-0043). A member called to a
+  disputed payment cannot yet find or rule on it from the phone app or `rrn
+  wallet`.
 - **Equivocation cases cost a scoring replay each.** One member can open one
   case per forked outbox position. Each case's jury is drawn from a scoring
   replay of its own log prefix, so the case list read and the hourly sweep are

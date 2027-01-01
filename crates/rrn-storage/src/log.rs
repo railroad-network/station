@@ -288,6 +288,27 @@ impl<'a> AppendLog<'a> {
         Ok(seq.unwrap_or(0) as u64)
     }
 
+    /// Blake3 over the `content_hash` of every entry in `[1, seq]`, in log
+    /// order: one value that changes with any record admitted up to `seq`.
+    ///
+    /// A replica links entries in the order it received them and can hold a
+    /// different set, so its digest can differ (see
+    /// [`append_raw`](Self::append_raw)).
+    pub fn digest_through(&self, seq: u64) -> Result<Hash> {
+        let to = i64::try_from(seq).unwrap_or(i64::MAX);
+        let mut stmt = self
+            .db
+            .conn()
+            .prepare_cached("SELECT content_hash FROM log_entries WHERE seq <= ?1 ORDER BY seq")?;
+        let mut rows = stmt.query([to])?;
+        let mut hashes = Vec::new();
+        while let Some(row) = rows.next()? {
+            let column: Vec<u8> = row.get(0)?;
+            hashes.extend_from_slice(&hash_from_col(&column, "content_hash")?.to_bytes());
+        }
+        Ok(Hash::of(&hashes))
+    }
+
     /// Fetches the entry at `seq`, if present.
     pub fn get(&self, seq: u64) -> Result<Option<LogEntry>> {
         let raw = self
@@ -788,6 +809,32 @@ mod tests {
         assert!(log.get(2).unwrap().unwrap().payload.verify().is_ok());
         assert_eq!(log.tail().unwrap().unwrap().seq, 3);
         assert_eq!(log.iter_from(2).count(), 2);
+    }
+
+    #[test]
+    fn a_digest_covers_the_entries_up_to_its_position() {
+        let kp = Keypair::generate();
+        let log_of = |notes: &[u64]| {
+            let db = fresh_log_db();
+            for &n in notes {
+                append_note(&mut AppendLog::new(&db), &kp, n);
+            }
+            db
+        };
+        let digest = |db: &Database, seq| AppendLog::new(db).digest_through(seq).unwrap();
+        let (a, b) = (log_of(&[1, 2, 3]), log_of(&[9, 2, 3]));
+
+        let first_two =
+            [1u64, 2].map(|seq| AppendLog::new(&a).get(seq).unwrap().unwrap().content_hash);
+        let joined: Vec<u8> = first_two.iter().flat_map(|h| h.to_bytes()).collect();
+        assert_eq!(digest(&a, 2), Hash::of(&joined));
+        // An earlier record changes it, though the later ones match.
+        assert_ne!(digest(&a, 3), digest(&b, 3));
+        assert_eq!(digest(&a, 3), digest(&a, u64::MAX));
+
+        let before = digest(&a, 3);
+        append_note(&mut AppendLog::new(&a), &kp, 4);
+        assert_eq!(digest(&a, 3), before);
     }
 
     /// A signed map carrying a record `kind`.

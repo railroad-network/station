@@ -850,3 +850,11 @@ quiet.
   `crates/rrn-reputation/src/context.rs`, `sybil.rs`, `portability.rs`;
   `crates/rrn-dispute/src/sortition.rs`; `crates/rrn-station/src/core.rs`
   (`route_dtn_record`, `m_pair_confirm`), `paired.rs`.
+
+## Amended by ADR-0043 (Accepted, 2027-01-01)
+
+[ADR-0043](0043-a-jury-nobody-chooses-and-that-can-finish.md) changes §11's jury
+recusal. A party's voucher or vouchee is no longer left out: they are called
+after the members with no tie. A party's own vouch does not tie a founder, or a
+member who was already established when the vouch was admitted. Anchoring is
+unchanged, and party recusal is still never relaxed.

@@ -5,27 +5,29 @@
 //! contests enters a real `Disputed` state and freezes, and the ledger exposes
 //! the two primitives that close it: settle it (dispute rejected or lapsed) or
 //! void it (dispute upheld). This crate is the machine that decides *which*, and
-//! it decides by **sortition**: a jury of [`PANEL_SIZE`] members drawn from the
-//! community by a deterministic, standing-weighted draw, majority rules, inside a
-//! bounded window that fails open.
+//! it decides by **sortition**: members are called in a deterministic,
+//! standing-weighted order, the first [`PANEL_SIZE`] rulings from those called
+//! are the jury, majority rules, inside a bounded window that fails open
+//! (ADR-0043).
 //!
 //! # Everything derives from the log
 //!
-//! Nothing here is stored as mutable state. The eligible pool, the drawn
-//! sequence, the seated panel, the tally, and the outcome are all *recomputed*
+//! Nothing here is stored as mutable state. The eligible pool, the calling
+//! order, who has been called, the tally, and the outcome are all *recomputed*
 //! from the log on demand, exactly like a `LedgerSnapshot` or a governance tally.
-//! The only new record a dispute writes is a juror's signed [`JurorVerdict`]; the
-//! panel that juror sits on is derived, not appointed, so anyone replaying the log
-//! recomputes the identical jury and can prove the station did not hand-pick it.
+//! The only new record a dispute writes is a juror's signed [`JurorVerdict`]; a
+//! juror is called by derivation, not appointed, so whoever holds the station's
+//! database recomputes the identical jury.
 //!
 //! # The pieces
 //!
-//! - [`sortition`] — the seed, the eligible pool (established members minus the
-//!   parties and their vouchers), and the deterministic weighted draw.
+//! - [`sortition`] — the seed, the eligible pool (the electorate and the
+//!   founders, minus the parties, in three groups), and the deterministic weighted
+//!   draw.
 //! - [`verdict`] — the signed juror verdict record and its replay.
-//! - [`panel`] — seating the drawn jury, redrawing around a juror who goes
-//!   silent past their deadline, and tallying a majority.
-//! - [`resolution`] — appending a verdict (gated on a live seat) and the
+//! - [`panel`] — calling the jury, calling one more for each juror whose time
+//!   runs out, and tallying a majority.
+//! - [`resolution`] — appending a verdict (gated on having been called) and the
 //!   [`resolve`](resolution::resolve) sweep that enacts a terminal outcome, or
 //!   lets an unresolved dispute lapse to the confirmed status quo.
 //!
@@ -36,15 +38,15 @@
 //!
 //! # Time is the admission clock
 //!
-//! Every window, seat, tally, and ruling time on these paths reads the **admission
+//! Every window, call, tally, and ruling time on these paths reads the **admission
 //! time** of the record it concerns — the log entry's `created_at`, stamped by the
 //! station when it appends the record (ADR-0022 §1, §5). A juror's or voter's signed
 //! `cast_at` and a party's signed `opened_at` are testimony: kept on the record and
 //! never fed into window arithmetic. A `cast_at` or `opened_at` is refused only when
 //! dated into the future beyond the clock-skew tolerance (ADR-0022 §3). The write
 //! gates and replay read the same value, so a record a gate admits counts
-//! identically on replay, and a late juror cannot date a verdict back inside a seat
-//! that has already lapsed.
+//! identically on replay. Rulings are ordered by log position, never by a time
+//! inside a record.
 
 pub mod equivocation;
 pub mod escalation;
@@ -58,14 +60,17 @@ pub use rrn_ledger::dispute::DEFAULT_DISPUTE_WINDOW_SECONDS;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
-/// The number of jurors on a panel: three, so a single bad or bought juror is
-/// outvoted and a clean 2–1 still terminates (ADR-0014 §3).
+/// The number of rulings that make a jury: three, so a single bad or bought juror
+/// is outvoted and a clean 2–1 still terminates (ADR-0014 §3).
 pub const PANEL_SIZE: usize = 3;
 
-/// How long a seated juror has to cast a verdict before they are a no-show and
-/// the sortition redraws around them (ADR-0014 §4). Must be shorter than the
-/// overall resolution window so several redraws can happen inside it.
+/// How long after being called a juror has to rule before one more member is
+/// called as well (ADR-0043 §4). The late juror may still rule.
 pub const DEFAULT_JUROR_RESPONSE_SECONDS: i64 = 3 * 24 * 3600;
+
+/// How long the jury waits for the other party's answer before it starts without
+/// it (ADR-0043 §3).
+pub const DEFAULT_ANSWER_SECONDS: i64 = 2 * 24 * 3600;
 
 /// How long a jury ruling's enactment is held so a party may appeal it to the
 /// electorate (ADR-0014 §5). A dispute nobody appeals waits this out, then enacts.
@@ -92,9 +97,12 @@ pub struct DisputeParams {
     /// unresolved dispute lapses and the transaction settles as confirmed. This is
     /// the hard outer bound: every appeal and escalation deadline is clamped to it.
     pub window_seconds: i64,
-    /// A single juror's response deadline, measured from when they were seated.
+    /// How long after being called a juror has before one more is called.
     pub juror_response_seconds: i64,
-    /// The number of jurors on a panel.
+    /// How long after a dispute the jury starts if the other party has not
+    /// answered.
+    pub answer_seconds: i64,
+    /// The number of rulings that make a jury.
     pub panel_size: usize,
     /// How long a jury ruling's enactment is held so a party may appeal it. Zero
     /// enacts a ruling immediately (the single-round test/demo behaviour).
@@ -114,6 +122,7 @@ impl Default for DisputeParams {
         Self {
             window_seconds: DEFAULT_DISPUTE_WINDOW_SECONDS,
             juror_response_seconds: DEFAULT_JUROR_RESPONSE_SECONDS,
+            answer_seconds: DEFAULT_ANSWER_SECONDS,
             panel_size: PANEL_SIZE,
             appeal_window_seconds: DEFAULT_APPEAL_WINDOW_SECONDS,
             escalation_window_seconds: DEFAULT_ESCALATION_WINDOW_SECONDS,
@@ -125,12 +134,13 @@ impl Default for DisputeParams {
 
 impl DisputeParams {
     /// A config whose juror deadline equals its overall window `secs`, panel size is
-    /// the default, and appeal/escalation windows are zero — the test/demo knob for
-    /// a single-round jury with no redraw and no appeal delay.
+    /// the default, and answer and appeal windows are zero — the test/demo knob
+    /// for a single-round jury with no reserves and no delay.
     pub fn uniform(secs: i64) -> Self {
         Self {
             window_seconds: secs,
             juror_response_seconds: secs,
+            answer_seconds: 0,
             panel_size: PANEL_SIZE,
             appeal_window_seconds: 0,
             escalation_window_seconds: secs,
@@ -166,10 +176,9 @@ pub enum Error {
     /// names.
     #[error("verdict signature is invalid or does not match the named juror")]
     BadVerdict,
-    /// The juror is not seated on the panel as of the verdict's or ballot's
-    /// admission — never drawn, already replaced as a no-show, or past their
-    /// response deadline — or an equivocation ballot names a round that does not
-    /// exist.
+    /// The juror cannot rule as of the verdict's or ballot's admission — not
+    /// called, or the jury already has its rulings — or an equivocation ballot
+    /// names a round that does not exist.
     #[error("juror does not hold a live seat on the panel")]
     NotSeated,
     /// The record was admitted outside the window for what it does: a verdict

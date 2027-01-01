@@ -84,7 +84,8 @@ in [`scripts/`](scripts/) or an integration test.
   hash (ADR-0012); bootstrap grace for young communities (ADR-0015).
 - **Disputes** (`rrn-dispute`): standing-weighted sortition juries of three,
   escalation and appeal to the electorate, every path failing open to the
-  status quo (ADR-0014).
+  status quo (ADR-0014, ADR-0043). No client lets a member find and rule on a
+  disputed payment yet.
 - **Pilot readiness**: encrypted station backup and restore, station key
   recovery through member-held shards (ADR-0016), a signed sideloadable
   Android release, and operator runbooks.

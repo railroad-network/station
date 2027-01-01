@@ -514,8 +514,11 @@ Dispute resolution is where the system gets tested. Everything works when people
 #### Layer 1 — Automated Resolution
 For small, clear-cut cases, resolution costs nothing: a transaction not confirmed within its window auto-cancels; a sender may withdraw and a receiver may reject an unconfirmed proposal with no reputation impact; and a dispute nobody resolves within its bounded window **lapses to the confirmed status quo** — the bilaterally-confirmed transaction settles as agreed, so a meritless dispute costs at most a delay, never an indefinite freeze.
 
-#### Layer 2 — Sortition Jury *(implemented — ADR-0014)*
-Raising a dispute freezes settlement for a bounded resolution window (default 14 days). A three-member jury is drawn from the established-member pool (minus the parties and their direct vouchers) by **deterministic, standing-weighted sortition** — the draw is a pure function of the log, so anyone can replay it and prove the panel was not hand-picked. Majority rules; a silent juror is deterministically redrawn around. A party may appeal to a full governance vote of the electorate, and every path fails open to the confirmed transaction. An upheld dispute voids the pending transfer and records the confirmer's attestation as **proven wrong**, which is how the Tier-2 reputation stake actually bites (see 7.4).
+#### Layer 2 — Sortition Jury *(implemented — ADR-0014, ADR-0043)*
+
+> **Updated 2027-01-01 (ADR-0043).** Who is called, and when, changed: see below.
+
+Raising a dispute freezes settlement for a bounded resolution window (default 14 days). Members are called by **deterministic, standing-weighted sortition**: those with no tie to a party first, then the tied, then founders outside the electorate (never the station's own identity). The draw covers the whole log through the dispute, so the parties cannot choose it by wording; the operator, or a replica host, still can. The jury starts when the other side has answered, or after two days. Three are called, one more for each silent after three days, and the first three rulings decide by majority. A party may appeal to a full governance vote of the electorate, and every path fails open to the confirmed transaction. An upheld dispute voids the pending transfer and records the confirmer's attestation as **proven wrong**, which is how the Tier-2 reputation stake actually bites (see 7.4).
 
 #### Layer 3 — Community Tribunal
 For larger stakes or appealed peer mediation. A formal panel of 7 members including at least one elected official. Structured evidence submission, longer deliberation window, **written reasoning required**. Written reasoning creates precedent — over time the community builds a body of case law.

@@ -1,10 +1,10 @@
 //! The one record a dispute writes: a juror's signed verdict.
 //!
-//! A seated juror casts a signed [`JurorVerdict`] — uphold the dispute or reject
-//! it — over the disputed transaction. The panel that juror sits on is *derived*
-//! (see [`crate::sortition`]), so a verdict is the only appended artifact; the
-//! tally recomputes seating from the log and counts only verdicts whose juror
-//! actually holds a seat, so a stray or gossiped verdict from a non-juror is inert.
+//! A called juror casts a signed [`JurorVerdict`] — uphold the dispute or reject
+//! it — over the disputed transaction. Who is called is *derived* (see
+//! [`crate::sortition`] and [`crate::panel`]), so a verdict is the only appended
+//! artifact; the tally recomputes the jury from the log and counts only verdicts
+//! whose juror had been called, so a stray or gossiped verdict is inert.
 
 use dcbor::prelude::*;
 use rrn_crypto::serialize::from_canonical_bytes;
@@ -13,8 +13,9 @@ use rrn_identity::address::Address;
 use rrn_ledger::transaction::TransactionId;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
-use std::collections::HashMap;
+use std::collections::HashSet;
 
+use crate::panel::Ruling;
 use crate::Result;
 
 /// Discriminant string carried in a verdict's canonical CBOR.
@@ -25,7 +26,7 @@ pub(crate) const VERDICT_KIND: &str = "rrn.dispute.verdict";
 pub struct JurorVerdict {
     /// The disputed transaction this verdict rules on.
     pub proposal_id: TransactionId,
-    /// The juror casting the verdict (must hold a live seat on the panel).
+    /// The juror casting the verdict (must have been called to the case).
     pub juror: Address,
     /// `true` to uphold the dispute (void the transfer), `false` to reject it
     /// (let the transaction settle as confirmed).
@@ -80,28 +81,23 @@ impl TryFrom<CBOR> for JurorVerdict {
     }
 }
 
-/// Every juror's verdict on `tx_id`, keyed by juror, as `(uphold, admitted_at)` —
-/// the map [`resolve_panel`](crate::panel::resolve_panel) consumes.
+/// Every juror's verdict on `tx_id`, in log order — the rulings
+/// [`resolve_panel`](crate::panel::resolve_panel) consumes.
 ///
-/// The time is the verdict's **admission** time (its log entry's `created_at`),
-/// never the juror-signed [`cast_at`](JurorVerdict::cast_at) (ADR-0022 §1, §5): a
-/// party-asserted timestamp must not enter seat-window or ruling-time arithmetic, or
-/// a juror past their deadline could date a verdict back inside their lapsed seat.
+/// Each carries its **admission** time (its log entry's `created_at`), never the
+/// juror-signed [`cast_at`](JurorVerdict::cast_at) (ADR-0022 §1, §5): a
+/// party-asserted timestamp must not enter window or ruling-time arithmetic.
 ///
 /// Replay derivation: scans the log after `after_seq` (pass the dispute's admission
 /// `seq`; a verdict cannot precede the dispute it rules on) for verdicts naming this
 /// transaction, from a signer who is the juror they name, keeping the **first**
 /// admitted per juror (a verdict is final — a later one from the same juror is
 /// ignored). This is a thin read; whether a verdict *counts* is decided by the
-/// panel, which only credits a verdict whose juror holds a seat within their
-/// response window.
-pub fn verdicts(
-    db: &Database,
-    tx_id: &TransactionId,
-    after_seq: u64,
-) -> Result<HashMap<Address, (bool, i64)>> {
+/// panel, which only credits a verdict whose juror had been called.
+pub fn verdicts(db: &Database, tx_id: &TransactionId, after_seq: u64) -> Result<Vec<Ruling>> {
     let log = AppendLog::new(db);
-    let mut out: HashMap<Address, (bool, i64)> = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
     for entry in log.iter_kinds(after_seq.saturating_add(1), &[VERDICT_KIND]) {
         let entry = entry?;
         let Ok(verdict) = from_canonical_bytes::<JurorVerdict>(&entry.payload.bytes) else {
@@ -114,8 +110,14 @@ pub fn verdicts(
         if Address::from_public_key(entry.payload.signer) != verdict.juror {
             continue;
         }
-        out.entry(verdict.juror)
-            .or_insert((verdict.uphold, entry.created_at));
+        if seen.insert(verdict.juror) {
+            out.push(Ruling {
+                juror: verdict.juror,
+                uphold: verdict.uphold,
+                seq: entry.seq,
+                admitted_at: entry.created_at,
+            });
+        }
     }
     Ok(out)
 }

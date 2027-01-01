@@ -1,13 +1,18 @@
-//! The sortition draw: who is eligible, and the deterministic weighted order the
-//! jury is seated from.
+//! The sortition draw: who may be called, and the deterministic weighted order
+//! they are called in.
 //!
 //! The draw is a **pure function of the log**, not a call to a random-number
-//! generator (ADR-0014 §2). A seed derived from the disputed transaction and a
-//! community anchor drives an integer, float-free, weighted selection over the
-//! eligible pool; anyone replaying the log recomputes the identical order and can
-//! prove the station did not choose the jury. Every juror's chance is
-//! proportional to their raw standing, so a heavier-staked member is more likely
-//! to be called, but never certain to be.
+//! generator (ADR-0014 §2). A seed derived from the disputed transaction, a
+//! digest of the log through the case's opening and a community anchor drives an
+//! integer, float-free, weighted selection (ADR-0043 §1). Whoever holds the
+//! station's database or its backup recomputes the identical order. Within a
+//! group, a member's chance is proportional to their raw standing, so a
+//! heavier-staked member is more likely to be called early, but never certain to
+//! be.
+//!
+//! The digest keeps the order unknown to anyone who cannot read the log. It does
+//! not bind the operator, or someone hosting a read-replica, who can try
+//! wordings of a dispute before sending one.
 
 use std::collections::HashSet;
 
@@ -28,7 +33,7 @@ use crate::{DisputeParams, Error, Result};
 
 /// Domain-separation tag mixed into the sortition seed so a dispute seed can never
 /// collide with any other Blake3 hash in the protocol.
-const SORTITION_DOMAIN: &[u8] = b"rrn.dispute.sortition.v1";
+const SORTITION_DOMAIN: &[u8] = b"rrn.dispute.sortition.v2";
 
 /// The parties to a disputed transaction and when the dispute opened — the inputs
 /// the draw and the resolution both need.
@@ -38,6 +43,8 @@ pub struct DisputedInfo {
     pub sender: Address,
     /// The transaction's receiver (also the confirmer under contest).
     pub receiver: Address,
+    /// The party who raised the dispute.
+    pub raiser: Address,
     /// The admission-clock reading (`created_at`) of the dispute record — the
     /// instant standing is judged at, and the start of the resolution window.
     ///
@@ -51,7 +58,7 @@ pub struct DisputedInfo {
     /// [`DisputeRecord`]: rrn_ledger::dispute::DisputeRecord
     pub opened_at: i64,
     /// The **admission log position** (`seq`) of the dispute entry — the prefix the
-    /// jury pool, its recusal graph, and every draw weight are bounded to (ADR-0022
+    /// jury pool, its ties, and every draw weight are bounded to (ADR-0022
     /// §5). Nothing admitted after this seq may enter the pool or shift a weight,
     /// whatever timestamp it claims, so a vouch or settlement back-dated past the
     /// dispute's open cannot pack the jury. Paired with [`opened_at`](Self::opened_at)
@@ -59,6 +66,22 @@ pub struct DisputedInfo {
     /// dispute-entry admission metadata as `opened_at`
     /// ([`AdmissionTimes::dispute_seq`](rrn_ledger::state::AdmissionTimes::dispute_seq)).
     pub opened_seq: u64,
+}
+
+impl DisputedInfo {
+    /// The party the dispute was raised against.
+    pub fn other_side(&self) -> Address {
+        if self.raiser == self.sender {
+            self.receiver
+        } else {
+            self.sender
+        }
+    }
+
+    /// The last instant of the resolution window.
+    pub fn closes_at(&self, params: &DisputeParams) -> i64 {
+        self.opened_at.saturating_add(params.window_seconds)
+    }
 }
 
 /// Reads the parties and admitted open time of a transaction that must currently
@@ -88,7 +111,9 @@ pub fn disputed_info_from_snapshot(
     tx_id: &TransactionId,
 ) -> Result<DisputedInfo> {
     match snapshot.get(tx_id) {
-        Some(TransactionState::Disputed { proposal, .. }) => {
+        Some(TransactionState::Disputed {
+            proposal, dispute, ..
+        }) => {
             // Both the admitted open time and the admitted open *position* come from
             // the same dispute-entry metadata (ADR-0022). A `Disputed` state exists
             // only because a dispute entry was admitted, which records both, so a
@@ -102,6 +127,7 @@ pub fn disputed_info_from_snapshot(
             Ok(DisputedInfo {
                 sender: proposal.payload.sender,
                 receiver: proposal.payload.receiver,
+                raiser: dispute.payload.raiser,
                 opened_at,
                 opened_seq,
             })
@@ -110,202 +136,191 @@ pub fn disputed_info_from_snapshot(
     }
 }
 
-/// The seed that drives a dispute's draw: `Blake3(domain ‖ tx_id ‖ anchor)`. The
-/// `anchor` is a stable community value (e.g. its genesis Charter hash) supplied
-/// by the caller, so the same transaction id in two communities draws two
-/// different juries; an empty anchor is fine for a single community.
-pub fn sortition_seed(tx_id: &TransactionId, anchor: &[u8]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(SORTITION_DOMAIN.len() + 32 + anchor.len());
+/// The seed that drives a dispute's draw:
+/// `Blake3(domain ‖ tx_id ‖ log_digest ‖ anchor)` (ADR-0043 §1). `log_digest` is
+/// [`AppendLog::digest_through`] the dispute's own entry. The `anchor` is a
+/// stable community value (e.g. its genesis Charter hash) supplied by the
+/// caller; an empty anchor is fine for a single community.
+pub fn sortition_seed(tx_id: &TransactionId, log_digest: &Hash, anchor: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(SORTITION_DOMAIN.len() + 64 + anchor.len());
     buf.extend_from_slice(SORTITION_DOMAIN);
     buf.extend_from_slice(&tx_id.to_bytes());
+    buf.extend_from_slice(&log_digest.to_bytes());
     buf.extend_from_slice(anchor);
     Hash::of(&buf).to_bytes()
 }
 
-/// The distinct members who have vouched for `subject` over the whole vouch graph on
-/// the log — the unbounded convenience wrapper over [`vouchers_of_until`]. These are
-/// recused from judging that party's dispute (the obvious collusion edge — ADR-0014
-/// §2). Both dispute paths now recuse over a bounded prefix (ADR-0022 §5), so this
-/// whole-graph form has no in-crate caller today; it stays as the natural public
-/// reader of the full graph.
-pub fn vouchers_of(db: &Database, subject: &Address) -> Result<HashSet<Address>> {
-    vouchers_of_until(db, subject, u64::MAX)
+/// The members a case may call, in three groups called one after another
+/// (ADR-0043 §2), each member with their draw weight.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pool {
+    /// The electorate's members with no tie to a principal: a party, or an
+    /// equivocation case's subject.
+    pub untied: Vec<(Address, u64)>,
+    /// The electorate's members with a tie to a principal.
+    pub tied: Vec<(Address, u64)>,
+    /// Enrolled founders outside the electorate against whom no proven
+    /// equivocation stands, other than the station's own identity.
+    pub founders: Vec<(Address, u64)>,
 }
 
-/// [`vouchers_of`] restricted to vouches admitted at log sequence `until_seq` or
-/// earlier — the vouch graph *as of an admission position*, not the present.
-///
-/// Both dispute paths recuse over the same admission prefix their pool is bounded to
-/// (ADR-0022 §5): the transaction jury passes the dispute entry's seq (via
-/// [`eligible_pool`]), and the equivocation jury the round's admission position
-/// (ADR-0025 §3), so a voucher cannot revoke to become seatable, nor a friend vouch
-/// to get recused, after a round's seed is fixed. Entries arrive in `seq` order, so
-/// the scan stops at the first entry past the bound.
-pub fn vouchers_of_until(
-    db: &Database,
-    subject: &Address,
-    until_seq: u64,
-) -> Result<HashSet<Address>> {
-    let log = AppendLog::new(db);
-    let mut vouchers = HashSet::new();
-    for entry in log.iter_kinds(1, &[VOUCH_KIND_TAG]) {
-        let entry = entry?;
-        if entry.seq > until_seq {
-            break;
-        }
-        if let Ok(vouch) = from_canonical_bytes::<Vouch>(&entry.payload.bytes) {
-            if vouch.subject == *subject {
-                vouchers.insert(Address::from_public_key(entry.payload.signer));
-            }
-        }
+impl Pool {
+    /// The three groups, in the order they are called.
+    fn groups(&self) -> [&[(Address, u64)]; 3] {
+        [&self.untied, &self.tied, &self.founders]
     }
-    Ok(vouchers)
+
+    /// Every member of the pool with their weight, group by group.
+    pub fn iter(&self) -> impl Iterator<Item = &(Address, u64)> {
+        self.groups().into_iter().flatten()
+    }
+
+    /// The order the members are called in: each group drawn from `seed` in
+    /// turn.
+    pub fn calling_order(&self, seed: [u8; 32]) -> Vec<Address> {
+        self.groups()
+            .into_iter()
+            .flat_map(|group| draw_sequence(group, seed))
+            .collect()
+    }
 }
 
-/// The distinct members `voucher` has vouched for, among vouches admitted at log
-/// sequence `until_seq` or earlier — its vouchees as of an admission position,
-/// prefix-bounded exactly as [`vouchers_of_until`]. Every vouch counts, eligible
-/// for standing or not (ADR-0038 §11): a party's vouchees are recused from its
-/// jury alongside its vouchers, so a party cannot seat identities it vouched in.
-pub fn vouchees_of_until(
+/// The members with a tie to any of `principals`, over the log prefix `context`
+/// was built for (ADR-0043 §2): everyone who vouched for a principal, and
+/// everyone a principal vouched for who was then neither a founder nor
+/// established. A principal's vouch cannot move an established member or a
+/// founder down the order.
+fn tied_to(
     db: &Database,
-    voucher: &Address,
-    until_seq: u64,
+    context: &ScoringContext,
+    founders: &[Address],
+    principals: &HashSet<Address>,
 ) -> Result<HashSet<Address>> {
-    let log = AppendLog::new(db);
-    let mut vouchees = HashSet::new();
-    for entry in log.iter_kinds(1, &[VOUCH_KIND_TAG]) {
+    let mut tied = HashSet::new();
+    for entry in AppendLog::new(db).iter_kinds(1, &[VOUCH_KIND_TAG]) {
         let entry = entry?;
-        if entry.seq > until_seq {
+        if entry.seq > context.max_seq() {
             break;
         }
-        if Address::from_public_key(entry.payload.signer) != *voucher {
+        let Ok(vouch) = from_canonical_bytes::<Vouch>(&entry.payload.bytes) else {
             continue;
+        };
+        let voucher = Address::from_public_key(entry.payload.signer);
+        if principals.contains(&vouch.subject) {
+            tied.insert(voucher);
         }
-        if let Ok(vouch) = from_canonical_bytes::<Vouch>(&entry.payload.bytes) {
-            vouchees.insert(vouch.subject);
+        if principals.contains(&voucher)
+            && !founders.contains(&vouch.subject)
+            && !context.was_established_before(&vouch.subject, entry.created_at, entry.seq)
+        {
+            tied.insert(vouch.subject);
         }
     }
-    Ok(vouchees)
+    Ok(tied)
 }
 
-/// The eligible jury pool for a dispute, each candidate paired with the
-/// raw-standing weight the draw uses, as of `at_time` (the dispute's open time) and
-/// the log prefix `[1, max_seq]` (the dispute's admission position — pass
-/// [`DisputedInfo::opened_seq`]).
+/// The jury pool for a dispute as of `at_time` (the dispute's open time) and the
+/// log prefix `[1, max_seq]` (the dispute's admission position — pass
+/// [`DisputedInfo::opened_seq`]). Both parties are excluded, and a tie to either
+/// puts a member in the later group.
 ///
-/// Eligibility is the governance electorate — established members (ADR-0038
-/// §12), plus the genesis `founders` while the community is in bootstrap grace
-/// (ADR-0015) — **minus both parties** (recusal) and **minus each party's direct
-/// vouchers and vouchees** (ADR-0014 §2, ADR-0038 §11). Per ADR-0014 §5 the
-/// voucher/vouchee recusal relaxes, as one tier, before the panel goes unseated:
-/// if the strict pool cannot fill a panel, that exclusion is dropped (the two
-/// parties are still never eligible). The returned pool may still be smaller than the panel — the caller
-/// treats an unseatable jury as a dispute that will lapse.
-///
-/// The electorate, the weights, **and** the recusal (voucher) graph are all bounded
-/// to the same `max_seq` prefix (ADR-0022 §5), so nothing admitted after the dispute
-/// opened — whatever timestamp it back-dates to — can enter the pool, recuse a
-/// candidate, or change a draw weight. Pool and recusal agree on one prefix.
-///
-/// `founders` is supplied by the caller (from the effective Charter); it is only
-/// consulted while the community is bootstrapping, matching
-/// [`rrn_reputation::staking::grace_electorate_asof`].
+/// `founders` is supplied by the caller (from the effective Charter). While the
+/// community is bootstrapping they are part of the electorate (ADR-0015); after
+/// that, the ones who are not are the last reserves.
 pub fn eligible_pool(
     db: &Database,
     founders: &[Address],
     info: &DisputedInfo,
     at_time: i64,
     max_seq: u64,
-    params: &DisputeParams,
     station: &PublicKey,
-) -> Result<Vec<(Address, u64)>> {
-    // The two parties are never eligible (hard recusal); their vouchers and
-    // vouchees are recused too but relax first if that is the only way to seat a
-    // panel. The vouch graph is read as of the same admission prefix as the
-    // electorate, so a vouch admitted after the dispute opened neither recuses
-    // nor seats anyone.
+) -> Result<Pool> {
     let parties: HashSet<Address> = [info.sender, info.receiver].into_iter().collect();
-    let mut soft = HashSet::new();
-    for party in &parties {
-        soft.extend(vouchers_of_until(db, party, max_seq)?);
-        soft.extend(vouchees_of_until(db, party, max_seq)?);
-    }
-    eligible_pool_excluding(
-        db, founders, at_time, max_seq, params, &parties, &soft, station,
-    )
+    eligible_pool_excluding(db, founders, at_time, max_seq, &parties, &parties, station)
 }
 
-/// The shared sortition pool with an explicit two-tier recusal set — the one rule
-/// both the transaction-dispute jury and the equivocation jury (ADR-0025 §2) draw
-/// from, so pool and draw stay identical across case kinds and only the *recusal
-/// set* varies.
+/// The one pool rule both the transaction-dispute jury and the equivocation jury
+/// (ADR-0025) draw from, so pool and draw stay identical across case kinds and
+/// only who is `excluded` and whose ties count vary.
 ///
-/// `hard_excluded` are never eligible (the parties, or an equivocation's subject
-/// and injured payees). `soft_excluded` (each party's vouchers and vouchees) are
-/// recused from the strict pool but dropped if the strict pool cannot fill a
-/// panel — the ADR-0014 §5 relaxation — so a small community can still seat
-/// jurors; the hard
-/// set is never relaxed. Weights are raw standing as of `at_time`, floored at 1 so
-/// a zero-standing founder seated during grace stays selectable. The returned pool
-/// may still be smaller than the panel; the caller treats an unseatable jury as a
-/// case that will lapse.
+/// `excluded` are never eligible (the parties, or an equivocation's subject and
+/// injured payees). A tie to one of the `principals` (the parties, or the
+/// subject) moves a member into a later group. Weights are raw standing as of
+/// `at_time`, floored at 1 so a zero-standing founder stays selectable. The pool
+/// may be smaller than a panel.
 ///
-/// The electorate and the weights are computed over only the log prefix
-/// `[1, max_seq]` (ADR-0022 §5): a member established, or a weight lifted, by
-/// evidence admitted after the case's anchoring seq is excluded whatever timestamp
-/// that evidence claims. Callers pass the anchoring admission position — the dispute
-/// entry's seq for a transaction jury, the round's anchoring seq for an equivocation
-/// round — so the recusal set (also bounded at `max_seq` by the caller) and the pool
-/// agree on one prefix.
-#[allow(clippy::too_many_arguments)]
+/// The electorate, the ties and the weights are all computed over only the log
+/// prefix `[1, max_seq]` (ADR-0022 §5), so nothing admitted after the case opened
+/// — whatever timestamp it back-dates to — can enter the pool, move a member
+/// between groups, or change a weight.
 pub fn eligible_pool_excluding(
     db: &Database,
     founders: &[Address],
     at_time: i64,
     max_seq: u64,
-    params: &DisputeParams,
-    hard_excluded: &HashSet<Address>,
-    soft_excluded: &HashSet<Address>,
+    excluded: &HashSet<Address>,
+    principals: &HashSet<Address>,
     station: &PublicKey,
-) -> Result<Vec<(Address, u64)>> {
-    // One replay of the prefix answers the electorate and every weight.
+) -> Result<Pool> {
+    // One replay of the prefix answers the electorate, the ties and every weight.
     let ctx = ScoringContext::new(db, station, max_seq)?;
     let electorate = ctx.grace_electorate(founders, at_time);
+    let tied = tied_to(db, &ctx, founders, principals)?;
 
     // Established members hold composite ≥ the Member band, so their raw
-    // standing is positive; a founder seated during grace may have none, so the
-    // `max(1)` floor — defensive against a zero weight stalling the draw — is
-    // what keeps such a founder selectable. The weight is the Tier-2 stake
-    // (`tier2_stake_centi_asof`) over the same prefix as the electorate, so a
-    // back-dated settlement cannot shift a draw weight.
+    // standing is positive; a founder may have none, so the `max(1)` floor is
+    // what keeps such a founder selectable. The weight is the Tier-2 stake over
+    // the same prefix as the electorate, so a back-dated settlement cannot shift
+    // a draw weight.
     let weigh = |addr: &Address| {
         let stake = composite_to_centi(ctx.score_raw(addr, at_time).composite());
         (*addr, stake.max(1))
     };
 
-    let strict: Vec<_> = electorate
+    // The station's own identity keeps the grace seat its charter gives it and
+    // has none afterwards (ADR-0038 §1), so it is never a reserve.
+    let station_address = Address::from_public_key(*station);
+    let mut pool = Pool::default();
+    for member in electorate.iter().filter(|a| !excluded.contains(a)) {
+        let group = if tied.contains(member) {
+            &mut pool.tied
+        } else {
+            &mut pool.untied
+        };
+        group.push(weigh(member));
+    }
+    pool.founders = founders
         .iter()
-        .filter(|a| !hard_excluded.contains(a) && !soft_excluded.contains(a))
+        .filter(|f| {
+            **f != station_address
+                && !electorate.contains(f)
+                && !excluded.contains(f)
+                && ctx.is_enrolled(f)
+                && !ctx.has_standing_equivocation(f, at_time)
+        })
         .map(weigh)
         .collect();
-    if strict.len() >= params.panel_size {
-        return Ok(strict);
-    }
-
-    // Relax: drop the soft recusal, keep the hard recusal, and try again.
-    Ok(electorate
-        .iter()
-        .filter(|a| !hard_excluded.contains(a))
-        .map(weigh)
-        .collect())
+    Ok(pool)
 }
 
-/// Orders the whole pool by a deterministic, standing-weighted draw: repeatedly
-/// selects a candidate with probability proportional to its weight, without
-/// replacement, until the pool is exhausted. The result is the seating order — the
-/// first [`panel_size`](DisputeParams::panel_size) are the initial jury, and the
-/// rest are the redraw queue for no-shows.
+/// The order a dispute's jury is called in: drawn over the pool as of the
+/// dispute's own entry, with the `anchor` and `founders` the caller supplies.
+pub fn calling_order(
+    db: &Database,
+    founders: &[Address],
+    tx_id: &TransactionId,
+    info: &DisputedInfo,
+    anchor: &[u8],
+    station: &PublicKey,
+) -> Result<Vec<Address>> {
+    let pool = eligible_pool(db, founders, info, info.opened_at, info.opened_seq, station)?;
+    let digest = AppendLog::new(db).digest_through(info.opened_seq)?;
+    Ok(pool.calling_order(sortition_seed(tx_id, &digest, anchor)))
+}
+
+/// Orders a group by a deterministic, standing-weighted draw: repeatedly selects
+/// a candidate with probability proportional to its weight, without replacement,
+/// until the group is exhausted.
 ///
 /// Integer arithmetic only (no floats), so every replica computes the identical
 /// order.
@@ -354,88 +369,32 @@ fn draw_u64(seed: &[u8; 32], round: u64) -> u64 {
 mod tests {
     use super::*;
     use rrn_crypto::keypair::Keypair;
-    use rrn_ledger::enrollment::EnrollmentBasis;
-    use rrn_reputation::testutil::{enroll, establish_members, vouch, WEEK};
+    use rrn_reputation::testutil::{establish_members, vouch, WEEK};
     use rrn_storage::migrations;
-
-    fn fresh_db() -> Database {
-        let db = Database::open_in_memory().unwrap();
-        migrations::run(&db).unwrap();
-        db
-    }
 
     fn addr(kp: &Keypair) -> Address {
         Address::from_public_key(kp.public_key())
     }
 
-    /// The pool for a dispute between `sender` and an enrolled outsider, opened
-    /// at the log tail as of `at`.
-    fn pool_for(db: &Database, station: &Keypair, sender: &Keypair, at: i64) -> HashSet<Address> {
-        let outsider = Keypair::generate();
-        enroll(db, station, &addr(&outsider), EnrollmentBasis::Pairing, at);
-        let info = DisputedInfo {
-            sender: addr(sender),
-            receiver: addr(&outsider),
-            opened_at: at,
-            opened_seq: AppendLog::new(db).tail().unwrap().unwrap().seq,
-        };
-        eligible_pool(
-            db,
-            &[],
-            &info,
-            at,
-            info.opened_seq,
-            &DisputeParams::default(),
-            &station.public_key(),
-        )
-        .unwrap()
-        .into_iter()
-        .map(|(a, _)| a)
-        .collect()
-    }
-
     #[test]
-    fn a_partys_vouchees_are_recused_softly() {
+    fn a_partys_later_vouch_ties_nobody() {
         let t = 20 * WEEK;
         let station = Keypair::generate();
-
-        // Six established members; the party (m0) vouched for m1 and m2. The
-        // strict pool (m3, m4, m5) seats a panel, so the vouchees are excluded.
-        let db = fresh_db();
-        let m = establish_members(&db, &station, 6, t);
-        vouch(&db, &m[0], &addr(&m[1]), t);
-        vouch(&db, &m[0], &addr(&m[2]), t);
-        let pool = pool_for(&db, &station, &m[0], t);
-        assert_eq!(pool, HashSet::from([addr(&m[3]), addr(&m[4]), addr(&m[5])]));
-
-        // Five established: the strict pool (m3, m4) cannot seat three, so the
-        // soft tier relaxes and the vouchees are readmitted; the party never is.
-        let db = fresh_db();
-        let m = establish_members(&db, &station, 5, t);
-        vouch(&db, &m[0], &addr(&m[1]), t);
-        vouch(&db, &m[0], &addr(&m[2]), t);
-        let pool = pool_for(&db, &station, &m[0], t);
-        assert_eq!(
-            pool,
-            HashSet::from([addr(&m[1]), addr(&m[2]), addr(&m[3]), addr(&m[4])])
-        );
-    }
-
-    #[test]
-    fn vouchees_are_read_as_of_the_admission_prefix() {
-        let t = 20 * WEEK;
-        let station = Keypair::generate();
-        let db = fresh_db();
-        let m = establish_members(&db, &station, 2, t);
+        let db = Database::open_in_memory().unwrap();
+        migrations::run(&db).unwrap();
+        let m = establish_members(&db, &station, 3, t);
         let subject = Keypair::generate();
         vouch(&db, &m[0], &addr(&subject), t);
         let bound = AppendLog::new(&db).tail().unwrap().unwrap().seq;
         // A later vouch, and a vouch by someone else, do not count.
         let later = Keypair::generate();
         vouch(&db, &m[0], &addr(&later), t);
-        vouch(&db, &m[1], &addr(&m[0]), t);
+        vouch(&db, &m[1], &addr(&m[2]), t);
+
+        let context = ScoringContext::new(&db, &station.public_key(), bound).unwrap();
+        let principals = HashSet::from([addr(&m[0])]);
         assert_eq!(
-            vouchees_of_until(&db, &addr(&m[0]), bound).unwrap(),
+            tied_to(&db, &context, &[], &principals).unwrap(),
             HashSet::from([addr(&subject)])
         );
     }
