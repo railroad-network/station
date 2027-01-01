@@ -274,16 +274,17 @@ either rejects a receipt carrying that slug.
 
 ## 6. Future (out of scope here)
 
-- **Sealed bundles.** The records in a bundle are signed, as is a receipt, and
+- **Sealed carriage.** The records in a bundle are signed, as is a receipt, and
   neither is encrypted. A bundle shows every record it carries to whoever holds it, including who paid
   whom, how much and the note, which the station otherwise shows only to the two
   parties unless the payment is disputed or is evidence in a case. A receipt
   shows a hash and an outcome for each record, with no names or amounts. Paper,
   SMS and a courier add no encryption. Reticulum encrypts the link between two
   stations' adapters, which this project does not count as a protection boundary
-  (ADR-0013). Sealing a
-  bundle to the station key (ADR-0008 sealed envelopes) is a later privacy
-  upgrade, not built in the bundle layer.
+  (ADR-0013). The form that seals a bundle to its reader and the receipt to the
+  bundle's author is specified in
+  [`sealed-delivery.md`](sealed-delivery.md) (ADR-0047). No carrier writes or
+  reads it yet.
 
 ---
 

@@ -1919,10 +1919,10 @@ ingest path against oversized carriage.
   vote or dispute in it. Over the member channel a payment is private to its two
   parties unless it is disputed or is evidence in a case (see **Reading another
   member's money**).
-- *Mitigation:* none in the format. Bundles and delivery receipts are not
-  encrypted on paper, SMS, or a courier's drive. Sealing them to the
-  station or author key (ADR-0008 sealed envelopes) is a recorded future upgrade
-  (`dtn-bundles.md` §6), not built. The runbook advises a sealed envelope and a
+- *Mitigation:* none yet. Bundles and delivery receipts are not encrypted on
+  paper, SMS, or a courier's drive. The sealed form is specified and built (see
+  [Sealed delivery and answer](#sealed-delivery-and-answer-adr-0047)), and no
+  carrier uses it. The runbook advises a sealed envelope and a
   courier the member is content to show the sheet to. Over Reticulum the link
   between the two stations' adapters is encrypted (see [DTN transport over a
   constrained carrier](#dtn-transport-over-a-constrained-carrier-station-adr-00130026)).
@@ -1954,6 +1954,40 @@ ingest path against oversized carriage.
   front-door checks is admitted, and only the station writes the log (ADR-0020).
   A delivery receipt is transport state, never appended to the community log, so
   it cannot be replayed into ledger state.
+
+#### Sealed delivery and answer (ADR-0047)
+
+*The format is built ([`delivery`](../crates/rrn-protocol/src/delivery.rs),
+`docs/spec/sealed-delivery.md`); no carrier writes or reads it yet, so nothing
+carried is protected by it today.*
+
+**Assets:** what a bundle and a receipt say, against whoever only carries them.
+
+- *Spoofing.* Anyone who knows a recipient's public key can seal to it. A
+  delivery's entries keep their own signatures, checked at ingest. An answer is
+  refused unless the expected station signed the receipt inside and it names that
+  station.
+- *Tampering.* The box is authenticated: a changed byte, another key or the
+  other purpose's context does not open it. An answer's delivery id is outside
+  the box and unsigned, so a carrier can change it, or put a new delivery's id
+  on an older genuine answer for the same records. It is only a hint: a reader
+  goes by the signed receipt, its record hashes and its `received_at`.
+- *Information disclosure.* Outside the box: the version, the length, an
+  answer's delivery id. *Residual:* a length shows roughly how many records or
+  outcomes there are. A one-outcome answer has one length for every reason but
+  `cert-wrong-member`, `declaration-expired` and `already-activated`; from about
+  five outcomes up, the length can also tell admissions from refusals.
+  *Residual:*
+  no forward secrecy — the recipient's key, taken later, opens everything sealed
+  to it that was kept. *Residual:* a relay cannot tell a genuine answer from a
+  forged one.
+- *Denial of service.* Size is capped before anything is decrypted (a delivery at
+  the largest bundle padded, an answer at 64 KiB) and the bundle limits apply
+  after. Junk not properly sealed fails at the box. *Residual:* anyone with the
+  public key can seal junk that opens, which costs the recipient a decryption of
+  up to 4 MiB, the padding check and a decode. The
+  `sealed_delivery` fuzz target opens arbitrary bytes and arbitrary content
+  inside a genuine box.
 
 #### Carrier framing and reassembly
 

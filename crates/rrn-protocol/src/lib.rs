@@ -26,6 +26,9 @@
 //!   reason. A receipt is transport state, not community state: it is never
 //!   appended to the community log.
 //!
+//! [`delivery`] seals a bundle to its reader, and the receipt to the bundle's
+//! author (ADR-0047). No carrier uses it yet.
+//!
 //! [`paper`] is the paper/QR *text* layer over these shapes: multi-part
 //! QR chunking for bundles and receipts, and single-QR forms for certificates and
 //! offline spend vouchers. It is a carriage encoding — the bytes it moves are the
@@ -57,6 +60,7 @@
 pub mod airtime;
 pub mod binding;
 pub mod bundle;
+pub mod delivery;
 pub mod framing;
 pub mod outbox;
 pub mod paper;

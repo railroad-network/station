@@ -30,6 +30,18 @@ RRN_REGEN=1 cargo test -p rrn-protocol --test it cross_platform_dtn
 # mobile repo alongside the other cross_platform_* fixtures.
 ```
 
+## `cross_platform_sealed_delivery.json` — sealed deliveries and answers
+
+A bundle and a signed receipt, each also in its sealed form (ADR-0047,
+`docs/spec/sealed-delivery.md`), with the recipients' seeds, the two box contexts
+and both ids. Sealing is randomized, so the two sealed samples are kept from the
+committed file; a parser checks them by opening them. Generated and verified by
+[`tests/it/sealed_delivery.rs`](../it/sealed_delivery.rs). Regenerate:
+
+```sh
+RRN_REGEN=1 cargo test -p rrn-protocol --test it sealed_delivery
+```
+
 ## `paper/*.txt` — paper/QR text-encoding vectors
 
 Exact emitted QR strings (one per line) for the paper-fallback forms of

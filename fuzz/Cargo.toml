@@ -18,6 +18,7 @@ rrn-crypto = { path = "../crates/rrn-crypto" }
 rrn-storage = { path = "../crates/rrn-storage" }
 rrn-identity = { path = "../crates/rrn-identity" }
 rrn-ledger = { path = "../crates/rrn-ledger" }
+rrn-protocol = { path = "../crates/rrn-protocol" }
 
 [profile.release]
 debug = 1
@@ -70,6 +71,13 @@ bench = false
 [[bin]]
 name = "wallet_decrypt"
 path = "fuzz_targets/wallet_decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed_delivery"
+path = "fuzz_targets/sealed_delivery.rs"
 test = false
 doc = false
 bench = false
