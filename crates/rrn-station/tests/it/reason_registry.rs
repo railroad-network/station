@@ -140,6 +140,8 @@ const ENTRIES: &[Entry] = &[
         "You’ve already voted."),
     entry("dispute.not_escalatable", &[ESCALATE],
         "This dispute can’t be escalated right now."),
+    entry("dispute.too_few_voters", &[ESCALATE],
+        "Too few members can vote yet to change anything. Ask again later, while the dispute is open."),
     entry("dispute.already_escalated", &[ESCALATE],
         "This dispute has already gone to the community."),
     entry("dispute.voter_not_established", &[ESCALATION_VOTE],

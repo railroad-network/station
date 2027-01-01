@@ -27,8 +27,9 @@ use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
 use crate::escalation::{
-    count_escalation, escalation_ballots, escalation_close, escalation_electorate, escalation_of,
-    standing, EscalationReason, EscalationRecord, SignedEscalation, SignedEscalationBallot,
+    count_escalation, enough_voters, escalation_ballots, escalation_close, escalation_electorate,
+    escalation_of, standing, EscalationReason, EscalationRecord, SignedEscalation,
+    SignedEscalationBallot,
 };
 use crate::panel::{resolve_panel, Decision, DisputeOutcome, Panel, Start};
 use crate::sortition::{calling_order, disputed_info, DisputedInfo};
@@ -203,9 +204,11 @@ pub fn append_verdict(
 /// ([`Error::AlreadyEscalated`]); an `opened_at` dated into the future beyond the
 /// clock-skew tolerance ([`Error::FutureDated`]); an appeal past its appeal
 /// window, or a cannot-seat escalation past the dispute's window
-/// ([`Error::WindowClosed`]); or a reason that does not
+/// ([`Error::WindowClosed`]); a reason that does not
 /// match the dispute's state — an appeal without a jury ruling, or a cannot-seat
-/// escalation when the pool can in fact seat a panel ([`Error::NotEscalatable`]).
+/// escalation when the pool can in fact seat a panel ([`Error::NotEscalatable`]);
+/// or a cannot-seat escalation while too few can vote for it to change anything
+/// ([`Error::TooFewVoters`]), which may be asked again (ADR-0045).
 pub fn open_escalation(
     db: &Database,
     founders: &[Address],
@@ -253,6 +256,16 @@ pub fn open_escalation(
         } else {
             Error::NotEscalatable
         });
+    }
+
+    // A dispute escalates once, so a vote nobody could win is not opened. The
+    // voters are fixed at the log position the record would take.
+    if record.reason == EscalationReason::CannotSeat {
+        let position = AppendLog::new(db).tail()?.map_or(0, |tail| tail.seq);
+        let voters = escalation_electorate(db, founders, &info, admitted_at, position, station)?;
+        if !enough_voters(voters.len() as u32) {
+            return Err(Error::TooFewVoters);
+        }
     }
 
     AppendLog::new(db).append(escalation, now)?;

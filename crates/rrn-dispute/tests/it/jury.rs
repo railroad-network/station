@@ -229,12 +229,14 @@ fn signed_ballot(
 const CANNOT_SEAT_TX_CENTI: i64 = 350;
 
 /// A dispute whose jury pool is too small to seat a panel: three established
-/// members, two of whom are the parties, leaving a single eligible member. Returns
-/// the parties, the lone eligible member, and the disputed transaction id.
+/// members, two of whom are the parties. Two more have been established since it
+/// was raised, who can vote but were never in the pool. Returns the parties, the
+/// one member who was, and the disputed transaction id.
 fn cannot_seat_setup(db: &Database) -> (Keypair, Keypair, Keypair, TransactionId) {
     let members = establish_members(db, &test_station(), 3, T);
     let [alice, bob, lone] = <[Keypair; 3]>::try_from(members).ok().unwrap();
     let tx = append_disputed(db, &alice, &bob, CANNOT_SEAT_TX_CENTI, T);
+    establish_members(db, &test_station(), 2, T);
     (alice, bob, lone, tx)
 }
 
@@ -627,13 +629,24 @@ fn cannot_seat_vote(
     }
 }
 
+/// A log written before such a vote was refused still replays, and the vote
+/// still cancels nothing.
 #[test]
-fn a_lone_voter_cannot_cancel_a_payment_no_jury_could_hear() {
+fn a_one_voter_vote_already_on_the_log_cancels_nothing() {
     let db = fresh_db();
-    let (alice, _bob, lone, tx) = cannot_seat_setup(&db);
+    let members = establish_members(&db, &test_station(), 3, T);
+    let [alice, bob, lone] = <[Keypair; 3]>::try_from(members).ok().unwrap();
+    let tx = append_disputed(&db, &alice, &bob, CANNOT_SEAT_TX_CENTI, T);
     let p = esc_params();
     let station = test_station();
-    cannot_seat_vote(&db, &tx, &alice, &[(&lone, true)]);
+    let mut log = AppendLog::new(&db);
+    log.append(
+        signed_escalation(&tx, &alice, EscalationReason::CannotSeat, T + 5),
+        T + 5,
+    )
+    .unwrap();
+    log.append(signed_ballot(&tx, &lone, true, T + 10), T + 10)
+        .unwrap();
 
     // While the escalation window is open, it is pending.
     assert_eq!(
@@ -649,7 +662,9 @@ fn a_lone_voter_cannot_cancel_a_payment_no_jury_could_hear() {
 #[test]
 fn members_established_since_can_cancel_what_no_jury_could_hear() {
     let db = fresh_db();
-    let (alice, _bob, lone, tx) = cannot_seat_setup(&db);
+    let members = establish_members(&db, &test_station(), 3, T);
+    let [alice, bob, lone] = <[Keypair; 3]>::try_from(members).ok().unwrap();
+    let tx = append_disputed(&db, &alice, &bob, CANNOT_SEAT_TX_CENTI, T);
     let p = esc_params();
     let station = test_station();
     let since = establish_members(&db, &test_station(), 2, T);
@@ -1466,7 +1481,7 @@ fn a_back_dated_vouch_cannot_pack_the_escalation_electorate() {
     let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
     let (_esc, esc_at, esc_seq) = escalation_of(&db, &tx, info.opened_seq).unwrap().unwrap();
 
-    // The electorate is the lone eligible member (both parties recused).
+    // The electorate is the three established members who are not parties.
     let before = escalation_electorate(
         &db,
         &[],
@@ -1477,7 +1492,7 @@ fn a_back_dated_vouch_cannot_pack_the_escalation_electorate() {
     )
     .unwrap();
     assert!(before.contains(&addr(&lone)));
-    assert_eq!(before.len(), 1);
+    assert_eq!(before.len(), 3);
 
     // A newcomer earns over-band raw standing, then is anchored by a back-dated vouch
     // admitted *after* the escalation opened.
@@ -1498,7 +1513,7 @@ fn a_back_dated_vouch_cannot_pack_the_escalation_electorate() {
     assert!(!after.contains(&addr(&newcomer)));
     assert_eq!(
         after.len(),
-        1,
+        3,
         "the electorate is bounded at the escalation seq"
     );
 
@@ -1977,6 +1992,7 @@ fn an_escalation_entry_before_the_dispute_does_not_count() {
         append_disputed(&db, &alice, &bob, CANNOT_SEAT_TX_CENTI, T),
         tx
     );
+    establish_members(&db, &test_station(), 2, T);
 
     let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
     assert!(escalation_of(&db, &tx, 0).unwrap().is_some());

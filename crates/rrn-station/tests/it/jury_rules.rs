@@ -796,6 +796,87 @@ fn an_appeal_after_two_days_is_too_late() {
 }
 
 #[test]
+fn a_vote_no_one_could_win_is_not_opened_and_can_be_asked_for_later() {
+    let c = Community::new(0);
+    let early = key("early");
+    let late = key("late");
+    establish(&c.db, &c.station, &[early.clone(), c.buyer.clone()], T);
+    let tx = c.dispute();
+
+    // One member can vote, and two must vote against the payment.
+    assert!(matches!(
+        c.escalate(&tx, EscalationReason::CannotSeat, T + DAY),
+        Err(rrn_dispute::Error::TooFewVoters)
+    ));
+    // Nor can it be asked after the jury's limit.
+    assert!(matches!(
+        c.escalate(&tx, EscalationReason::CannotSeat, T + 14 * DAY + 1),
+        Err(rrn_dispute::Error::WindowClosed)
+    ));
+
+    // The refusal used nothing up.
+    establish(&c.db, &c.station, &[late.clone(), key("other")], T);
+    c.escalate(&tx, EscalationReason::CannotSeat, T + 2 * DAY)
+        .unwrap();
+    c.vote(&tx, &early, true, T + 2 * DAY);
+    c.vote(&tx, &late, true, T + 2 * DAY);
+    assert!(c.cancelled_after_resolving(&tx, T + 8 * DAY));
+}
+
+#[test]
+fn a_founder_counts_as_a_voter_while_the_community_is_bootstrapping() {
+    let mut c = Community::new(0);
+    let founder = key("founder");
+    let other = key("other");
+    c.founders = vec![addr(&founder)];
+    let tx = c.dispute();
+    assert!(matches!(
+        c.escalate(&tx, EscalationReason::CannotSeat, T + DAY),
+        Err(rrn_dispute::Error::TooFewVoters)
+    ));
+
+    establish(&c.db, &c.station, &[other.clone(), c.buyer.clone()], T);
+    c.escalate(&tx, EscalationReason::CannotSeat, T + DAY)
+        .unwrap();
+    c.vote(&tx, &founder, true, T + DAY);
+    c.vote(&tx, &other, true, T + DAY);
+    assert!(c.cancelled_after_resolving(&tx, T + 7 * DAY));
+}
+
+#[test]
+fn an_appeal_opens_even_where_one_member_can_vote() {
+    // Past bootstrap grace, a founder who is not established can rule as a
+    // reserve and cannot vote.
+    let mut c = Community::new(0);
+    let member = key("member");
+    let founder = key("founder");
+    establish(
+        &c.db,
+        &c.station,
+        &[member.clone(), c.buyer.clone(), c.seller.clone()],
+        T,
+    );
+    enroll(
+        &c.db,
+        &c.station,
+        &addr(&founder),
+        EnrollmentBasis::Founder,
+        T,
+    );
+    c.founders = vec![addr(&founder)];
+    c.members = vec![member, founder];
+    let tx = c.dispute();
+    let now = T + 2 * DAY;
+    for juror in &c.jury(&tx, now) {
+        c.rule(&tx, juror, true, now).unwrap();
+    }
+
+    c.escalate_by(&c.seller, &tx, EscalationReason::Appeal, now)
+        .unwrap();
+    assert!(c.cancelled_after_resolving(&tx, T + 8 * DAY));
+}
+
+#[test]
 fn a_tied_vote_no_jury_could_hear_leaves_the_payment() {
     // Only one member could be called when the dispute was raised, and two more
     // are established by the time the buyer asks the community.

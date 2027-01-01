@@ -194,6 +194,13 @@ pub enum Error {
     /// a panel.
     #[error("the dispute cannot be escalated for the stated reason right now")]
     NotEscalatable,
+    /// Too few can vote for a cannot-seat vote to change anything, so it is not
+    /// opened. It may be asked again until the dispute's window closes.
+    #[error(
+        "too few members can vote to change anything yet; ask again later, before the \
+         dispute's window closes"
+    )]
+    TooFewVoters,
     /// The dispute has already been escalated; a dispute escalates at most once.
     #[error("this dispute has already been escalated")]
     AlreadyEscalated,
@@ -257,6 +264,7 @@ rrn_reason::reasons! {
         AlreadyVoted => "already_voted",
         NotEscalatable => "not_escalatable",
         AlreadyEscalated => "already_escalated",
+        TooFewVoters => "too_few_voters",
         VoterNotEstablished => "voter_not_established",
         NotReseatable => "not_reseatable",
         SubjectCannotReseat => "subject_cannot_reseat",
