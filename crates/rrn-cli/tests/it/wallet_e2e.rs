@@ -5557,6 +5557,54 @@ async fn a_forked_confirmation_says_to_check_before_confirming_again() {
     h.shutdown().await;
 }
 
+/// Two copies of a key that confirm one payment in the same second sign the
+/// same record. A receipt names only the record, so the station's refusal of the
+/// other copy's entry reads as a refusal of this one's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_refusal_of_an_identical_confirmation_does_not_stop_this_one() {
+    let o = Offline::new().await;
+    let (tx_id, voucher, _) = o.pay("2.00").await;
+    o.confirm(&voucher).await;
+    let kp = member_key(&o.receiver);
+    let now = now_secs();
+    // The other copy signed something else at position 5, then the same
+    // confirmation there, which the station refuses.
+    let mut same = last_record(&o.receiver).await;
+    same.position = 5;
+    let payment = TransactionProposal::new(
+        same.author,
+        someone_else().parse().unwrap(),
+        10,
+        None,
+        0,
+        now,
+        now + 86_400,
+    );
+    let signed = SignedProposal::sign(payment, &kp);
+    let first = OutboxEntry::wrapping(same.author, 5, same.prev_hash, &signed, now);
+    let entries = [first, same]
+        .map(|e| EntryEnvelope::from_signed(&SignedPayload::sign(e, &kp)))
+        .to_vec();
+    let answered = socket_call(
+        &o.h.client(),
+        "bundle_submit",
+        serde_json::json!({ "bundle_hex": hex(&Bundle::new(entries, now).encode()) }),
+    )
+    .await;
+    let receipt = o.dir.path().join("the-other-copys.txt");
+    std::fs::write(&receipt, answered["receipt_hex"].as_str().unwrap()).unwrap();
+    wjson(
+        &o.receiver,
+        &["receipts", "apply", "--in", receipt.to_str().unwrap()],
+    )
+    .await;
+
+    wjson(&o.receiver, &["submit"]).await;
+
+    assert!(o.confirmed(&tx_id));
+    o.h.shutdown().await;
+}
+
 /// Both copies of a wallet read the station's queued answers, so one reads the
 /// other's refusal of a payment they both carry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
