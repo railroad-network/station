@@ -473,8 +473,9 @@ impl Harness {
 
     /// Ingests raw bundle bytes through the DTN front door — the path a carrier
     /// (the mock LoRa syncer) delivers on.
-    /// The carrier gets a sealed answer for each author; this opens them all and
-    /// puts their outcomes back in bundle order.
+    /// The carrier gets a sealed answer for each author. This opens them all and
+    /// puts their outcomes back in bundle order, in a receipt the harness signs
+    /// with the station's key for `reconcile`.
     async fn ingest(&self, bytes: Vec<u8>) -> SignedReceipt {
         let bundle = Bundle::decode(&bytes).unwrap();
         let station = self.cast.key(0).public_key();

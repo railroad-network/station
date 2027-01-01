@@ -5225,18 +5225,13 @@ async fn a_refusal_already_read_does_not_undo_confirming_again() {
     o.h.shutdown().await;
 }
 
-/// The sheet id a carried payload prints, and the record-carrying bytes.
-fn sheet_id(payload: &[u8]) -> String {
-    paper::payload_id8(payload)
-}
-
 /// Writes `home`'s pending records to a folder, as `export` does; returns the
 /// sheet id and the bundle bytes.
 async fn exported(home: &Path, folder: &Path) -> (String, Vec<u8>) {
     let out = folder.to_str().unwrap();
     wjson(home, &["export", "bundle", "--out", out]).await;
     let bytes = std::fs::read(folder.join("payload.bundle")).unwrap();
-    (sheet_id(&bytes), bytes)
+    (paper::payload_id8(&bytes), bytes)
 }
 
 /// The station ingests `bundle` and answers; returns its reply.
@@ -5293,7 +5288,7 @@ async fn a_carried_receipt_opens_only_for_its_member() {
     o.h.shutdown().await;
 }
 
-/// A plain receipt on a carrier is from before answers were sealed.
+/// A plain receipt is refused, and the record it answers stays pending.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plain_receipt_is_not_applied() {
     let o = Offline::new().await;

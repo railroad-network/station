@@ -323,10 +323,10 @@ pub enum Command {
         /// The pushes to (re-)send.
         reply: oneshot::Sender<Vec<PushToSend>>,
     },
-    /// A signed delivery receipt arrived over the DTN transport: verify
-    /// it, correlate it to a tracked outbound push, and mark that push delivered.
+    /// A sealed answer arrived over the DTN transport: match it to a tracked
+    /// outbound push and mark that push answered.
     DtnReceipt {
-        /// The signed-receipt envelope bytes.
+        /// The sealed answer's bytes.
         receipt: Vec<u8>,
         /// The carrier endpoint the receipt arrived from (must match the push's
         /// peer).
@@ -483,8 +483,9 @@ impl CoreHandle {
 
     /// Ingests a DTN bundle that came over a carrier and returns the sealed
     /// answers to send back, one for each author in it (ADR-0047). None if the
-    /// bundle was malformed, no entry in it verified, or the core stopped.
-    /// Idempotent (ADR-0020 §3).
+    /// bundle was malformed or no entry in it verified, if this station is a
+    /// replica, if ingest failed, or if the core stopped. Idempotent (ADR-0020
+    /// §3).
     pub async fn ingest_bundle_bytes(&self, bytes: Vec<u8>) -> Vec<Vec<u8>> {
         let (reply, rx) = oneshot::channel();
         if self
@@ -534,10 +535,11 @@ impl CoreHandle {
         rx.await.unwrap_or_default()
     }
 
-    /// Correlates a signed delivery receipt that arrived over the DTN transport to
-    /// a tracked outbound push and marks it delivered. Returns whether a
-    /// pending push was newly delivered by it (a forged, mismatched, or duplicate
-    /// receipt returns `false`, never an error). `false` on a stopped core.
+    /// Matches a sealed answer that arrived over the DTN transport to a tracked
+    /// outbound push and marks it answered. Returns whether a pending push was
+    /// newly answered by it: `false` for one that names no such push, comes from
+    /// another peer or was seen already, and on a stopped core. The answer is the
+    /// member's to open, so nothing here tells whether it is genuine.
     pub async fn dtn_receipt(&self, receipt: Vec<u8>, source: Endpoint) -> bool {
         let (reply, rx) = oneshot::channel();
         if self
@@ -1249,7 +1251,8 @@ impl Core {
             // DTN bundle ingest (ADR-0020): the operator/courier hands the
             // station a bundle over the Unix socket; the station admits each
             // carried record through the same engine front doors the live path
-            // uses and answers with one signed delivery receipt.
+            // uses and answers with a signed delivery receipt, and a sealed answer
+            // for each author to carry back.
             "bundle_submit" => self.m_bundle_submit(req),
             // DTN receipt pickup (ADR-0020 §3): a courier fetches pending
             // receipts to carry back (bumps fetched count, never confirms), and
@@ -1266,9 +1269,10 @@ impl Core {
             "cert_export" => self.m_cert_export(req),
             // Station-originated DTN push (ADR-0013, ADR-0020): the operator
             // hands the station a bundle and a peer; the station queues it onto the
-            // Reticulum outbound path, tracks delivery, and correlates the returned
-            // receipt. `dtn_bind` publishes the station's own reachability binding;
-            // `dtn_pushes` lists the tracked pushes for `rrn dtn status`.
+            // Reticulum outbound path and matches the answer that comes back.
+            // `dtn_bind` publishes the station's own reachability binding;
+            // `dtn_pushes` lists the tracked pushes for `rrn dtn status`, and
+            // `dtn_answers` hands out their answers.
             "dtn_push" => self.m_dtn_push(req),
             "dtn_bind" => self.m_dtn_bind(req),
             "dtn_pushes" => self.m_dtn_pushes(),
@@ -4904,7 +4908,8 @@ impl Core {
     }
 
     /// `bundle_submit` (operator / Unix socket): ingest a DTN bundle handed over
-    /// by a courier and answer with the hex of the signed delivery receipt.
+    /// by a courier and answer with the signed delivery receipt and the sealed
+    /// answers to carry back, both hex.
     fn m_bundle_submit(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::BundleSubmitParams = parse_params(req)?;
         let bundle_bytes =
@@ -4928,7 +4933,8 @@ impl Core {
     /// The pairing gate (already cleared before dispatch) is the DoS boundary;
     /// per-entry signatures are the integrity boundary (ADR-0020 §3). What it
     /// gets back about its own entries is a receipt; about another author's, an
-    /// answer sealed to them to carry back (ADR-0047).
+    /// answer sealed to them to carry back (ADR-0047). Where no entry verified,
+    /// so that there is nobody to seal to, it gets the whole receipt.
     fn channel_bundle_submit(
         &mut self,
         envelope: &RequestEnvelope,
@@ -5295,8 +5301,8 @@ impl Core {
     /// outbox entry in bundle order — validate signatures, track the author's
     /// chain (detecting forks and gaps), and route the embedded record through
     /// the **same** engine front door the live path uses — and answer with one
-    /// station-signed [`SignedReceipt`], returned as stored with whose entry
-    /// each outcome answers.
+    /// station-signed [`SignedReceipt`], returned as a [`StoredReceipt`]: its
+    /// envelope, whose entry each outcome answers, and the delivery it answers.
     ///
     /// Never admits a record twice (ADR-0020 Clarification, receipt
     /// idempotency). A presentation is identified by its exact entry envelopes
@@ -5983,8 +5989,7 @@ impl Core {
                 );
                 true
             }
-            // Already delivered (a duplicate genuine receipt) or abandoned: a
-            // no-op, not an error.
+            // Already answered or abandoned: a no-op, not an error.
             Ok(false) => false,
             Err(e) => {
                 tracing::warn!(error = %e, "could not mark a DTN push delivered");
@@ -8331,9 +8336,8 @@ fn map_refusal(e: &rrn_ledger::Error) -> RefusalReason {
 /// envelopes in the same order — a copy of a record under a different (or
 /// forged) outer signature is a different presentation.
 ///
-/// Deliberately distinct from the DTN push id, which hashes only the ordered
-/// record hashes: a receipt carries record hashes and nothing else, so receipt
-/// correlation can rebuild that one and never this one.
+/// Distinct from the DTN push id, which is the delivery id: the hash of the
+/// bundle's bytes, which an answer names.
 fn ingest_presentation_key<'a>(envelopes: impl IntoIterator<Item = &'a [u8]>) -> Hash {
     let mut preimage = b"rrn.dtn.presentation.v2".to_vec();
     for envelope in envelopes {
@@ -9106,7 +9110,7 @@ fn sale_claim(state: &TransactionState) -> Option<SaleClaim> {
     })
 }
 
-/// The `pending` / `delivered` / `abandoned` label for a tracked push.
+/// The `pending` / `answered` / `abandoned` label for a tracked push.
 fn push_state_str(row: &rrn_storage::dtn::PushRow) -> &'static str {
     if row.delivered_at.is_some() {
         "answered"
@@ -9132,8 +9136,8 @@ fn normalize_destination_hex(s: &str) -> Result<String, Refusal> {
     Ok(s)
 }
 
-/// A one-line summary of a delivery receipt's per-record outcomes, for
-/// `rrn dtn status`, e.g. `"2 admitted, 1 refused"`.
+/// A one-line summary of a delivery receipt's per-record outcomes, for the log,
+/// e.g. `"2 admitted, 1 refused"`.
 fn summarize_outcomes(outcomes: &[Outcome]) -> String {
     let (mut admitted, mut known, mut refused) = (0u32, 0u32, 0u32);
     for o in outcomes {
@@ -18142,9 +18146,6 @@ mod tests {
 
     // --- station-originated DTN push (ADR-0013, ADR-0020) -----------------
 
-    /// The record-list hash (push id) of a bundle of entries — what receipt
-    /// correlation rebuilds from a receipt's outcomes, computed here on the
-    /// sender side.
     /// The delivery id of `entries` bundled at 1000, which is their push id.
     fn push_id_of(entries: &[SignedOutboxEntry]) -> [u8; 32] {
         Hash::of(&unhex(&encode_bundle(entries, 1000)).unwrap()).to_bytes()
@@ -18297,9 +18298,9 @@ mod tests {
         let status = call(&mut core, "dtn_pushes", serde_json::json!({}));
         assert_eq!(status["pushes"].as_array().unwrap().len(), 1);
 
-        // The same bundle to a DIFFERENT peer collides on the record-list-hash
-        // row and is refused (a push is keyed by its record set), not silently
-        // kept on the first peer.
+        // The same bundle to a DIFFERENT peer collides on its push row and is
+        // refused (a push is keyed by its bytes), not silently kept on the
+        // first peer.
         let conflict = call_err(
             &mut core,
             "dtn_push",

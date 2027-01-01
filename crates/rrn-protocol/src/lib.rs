@@ -33,8 +33,8 @@
 //! [`paper`] is the paper/QR *text* layer over these shapes: multi-part
 //! QR chunking for bundles and sealed receipts, and single-QR forms for certificates and
 //! offline spend vouchers. It is a carriage encoding — the bytes it moves are the
-//! same signed payloads above, and their signatures remain the only integrity
-//! boundary.
+//! signed payloads above, a receipt sealed, and their signatures remain the only
+//! integrity boundary.
 //!
 //! # Time in these records is testimony (ADR-0022 §3)
 //!

@@ -3698,8 +3698,9 @@ impl Wallet {
         Ok(())
     }
 
-    /// Reads the sealed answers in scanned QR text or hex lines. A receipt that
-    /// is not sealed is refused: no carrier takes one (ADR-0047).
+    /// Reads the sealed answers in scanned QR text or hex lines, skipping any
+    /// other line. A receipt that is not sealed is refused: no carrier takes one
+    /// (ADR-0047).
     fn read_answers(&self, files: &[PathBuf]) -> Result<Vec<SealedAnswer>> {
         let mut out = Vec::new();
         let mut reass = PaperReassembler::new();
@@ -3712,7 +3713,6 @@ impl Wallet {
                         Ok(Some((PaperKind::Receipt, bytes))) => Some(bytes),
                         _ => None,
                     },
-                    // A bare line of hex.
                     _ => rrn_station::core::unhex(line),
                 };
                 let Some(bytes) = carried else {

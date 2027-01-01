@@ -1,7 +1,7 @@
 //! Paper end-to-end, without images: the real `rrn` binary drives a live
 //! daemon over its socket. A bundle authored offline (member B's confirmation of
 //! an operator proposal) is encoded to QR *text* with the shared codec, ingested
-//! from a file, and the station's delivery receipt is exported and shown back —
+//! from a file, and the station's sealed answer is exported and shown back —
 //! the "carry / ingest / receipt / carry-back" legs the CLI can actually drive.
 //! The "sign offline" leg is member B here, whose records travel only by bundle
 //! (ADR-0020 §3), mirroring `rrn-station`'s `offline_lifecycle.rs`.
@@ -164,8 +164,8 @@ async fn paper_export_ingest_receipts_roundtrip() {
         assert_eq!(shown["payloads"][0]["kind"], "bundle");
         assert_eq!(shown["payloads"][0]["records"][0]["verified"], true);
 
-        // ingest → the confirmation is admitted, and a verified receipt is written
-        // to the carry-back dir.
+        // ingest → the confirmation is admitted, the operator sees a verified
+        // receipt, and a sealed answer is written to the carry-back dir.
         let res = rrn_json(
             socket,
             &[

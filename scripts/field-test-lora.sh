@@ -8,7 +8,7 @@
 #     sender:   health checks → push a signed bundle to the peer over radio →
 #               the peer's sealed answer returns (push shows answered)
 #     receiver: health checks → the pushed bundle arrives and is ingested →
-#               the station returns a signed receipt
+#               the station returns a sealed answer
 #
 # This is the software half of the field-acceptance checklist in
 # docs/lora-radio-bringup.md §5. The radio hardware steps around it — flashing,
@@ -18,10 +18,10 @@
 # crosses A→B over radio and its receipt returns" check). The member-side outbox
 # export a full propose→confirm→settle round-trip needs now exists — the sending
 # member runs `rrn wallet pay … --carrier slow` and `rrn wallet export bundle`,
-# and you push the resulting `payload.bundle` here with `--bundle`. The receiving
-# member's receipt comes back via its own `rrn wallet sync` / `rrn paper
-# export-receipts`, or from `rrn dtn answers` on the sender, whose station can
-# say that an answer came but not what it says. See docs/lora-radio-bringup.md.
+# and you push the resulting `payload.bundle` here with `--bundle`. A member gets
+# their receipt via `rrn wallet sync` or `rrn paper export-receipts`, and the
+# sending member also from `rrn dtn answers` on the sender, whose station can say
+# that an answer came but not what it says. See docs/lora-radio-bringup.md.
 #
 # TOPOLOGY: run one station on each of two machines (two `rnsd` instances cannot
 # share one host's Reticulum control ports). Start each station yourself per the
@@ -182,8 +182,7 @@ push_bundle() {
     | grep -oE '[0-9a-f]{8,}' | head -1
 }
 
-# Wait until `rrn dtn status` shows the push answered.
-wait_for_delivered() {
+wait_for_answered() {
   local push_id="$1"
   if [ "$DRY_RUN" = 1 ]; then
     progress "[dry-run] would wait for the delivery receipt to return over radio"
@@ -191,8 +190,6 @@ wait_for_delivered() {
   fi
   local deadline=$(( $(date +%s) + DELIVERY_TIMEOUT ))
   while :; do
-    # The status line for an answered push carries "answered" (state); match the
-    # push id and that state.
     if "$RRN" "${SOCK_ARGS[@]}" dtn status 2>/dev/null \
         | grep -E "^${push_id:0:12}" | grep -qi "answered"; then
       return 0
@@ -297,7 +294,7 @@ else
   if [ -n "$PUSH_ID" ]; then pass "bundle queued for push ($PUSH_ID)"; else fail "the push was not accepted"; fi
 
   banner "Stage 3 — the delivery receipt returns over radio"
-  if [ -n "$PUSH_ID" ] && wait_for_delivered "$PUSH_ID"; then
+  if [ -n "$PUSH_ID" ] && wait_for_answered "$PUSH_ID"; then
     pass "the peer's answer returned (push shows answered)"
   else
     fail "no delivery receipt returned within ${DELIVERY_TIMEOUT}s"

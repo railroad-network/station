@@ -411,8 +411,8 @@ struct ShowPins {
 /// Inspects a completed payload, verifying every signature it can offline.
 ///
 /// A self-consistent signature only proves the bytes were not altered after
-/// signing (ADR-0002); anyone can sign a well-formed certificate or receipt with
-/// a throwaway key. So a station-signed artifact is `verified` only when its
+/// signing (ADR-0002); anyone can sign a well-formed certificate with a
+/// throwaway key. So a station-signed artifact is `verified` only when its
 /// signer is the pinned station (`pins.station`), and the output says when no
 /// pin was given. A spend voucher's verdict is the shared receiver check
 /// ([`rrn_ledger::offline_spend::verify_offline_spend`]) and needs both pins.

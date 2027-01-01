@@ -103,9 +103,10 @@ pub struct StoredReceipt {
     /// this layer. It answers every entry of the presentation.
     pub envelope: Vec<u8>,
     /// For each outcome in the receipt, in order, the author of its entry; all
-    /// zero where the entry's signature did not verify.
+    /// zero where the entry's signature did not verify. Empty for a receipt
+    /// stored before authors were recorded.
     pub outcome_authors: Vec<[u8; 32]>,
-    /// The delivery it answered, Blake3 of the delivery's bytes.
+    /// The latest delivery of these entries, Blake3 of its bytes.
     pub delivery_id: Option<[u8; 32]>,
 }
 
@@ -361,9 +362,9 @@ impl<'a> DtnStore<'a> {
 
     /// Persists an issued receipt under its presentation hash, **replacing** any
     /// receipt already stored for it. The caller serves a stored receipt
-    /// verbatim when it is final and only re-evaluates (and so only re-puts) a
-    /// presentation whose stored receipt carried an answer that can change, so
-    /// the replacement is the newer answer to the same bytes.
+    /// verbatim when it is final, putting it again only to name the latest
+    /// delivery, and re-evaluates one that carried an answer that can change, so
+    /// that a new envelope is the newer answer to the same entries.
     pub fn put_receipt(
         &mut self,
         presentation_hash: &[u8; 32],
@@ -457,9 +458,9 @@ impl<'a> DtnStore<'a> {
         since: Option<i64>,
         limit: usize,
     ) -> Result<PendingReceipts> {
-        // Pull the candidate rows in a stable oldest-first order, then group into
-        // distinct receipts in Rust — the author filter and the per-receipt cap
-        // are simpler to express there than in dynamic SQL, and at pilot scale the
+        // Pull the candidate rows in a stable oldest-first order, then group by
+        // receipt and author in Rust — the author filter and the cap are simpler
+        // to express there than in dynamic SQL, and at pilot scale the
         // pending queue is small (it is swept on the retention timer).
         let conn = self.db.conn();
         let mut stmt = conn.prepare(
@@ -692,13 +693,13 @@ impl<'a> DtnStore<'a> {
 }
 
 /// A station-originated outbound DTN push row (`dtn_pushes`, migration 0008).
-/// Local delivery metadata the outbound loop tracks until a matching receipt is
-/// correlated — never signed, never replayed (ADR-0020 §1). The bytes here are
+/// Local delivery metadata the outbound loop tracks until a matching answer
+/// comes back — never signed, never replayed (ADR-0020 §1). The bytes here are
 /// opaque to this layer, exactly as elsewhere in the module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushRow {
-    /// The bundle's record-list hash (Blake3 over the ordered record hashes) —
-    /// the primary key and the receipt-correlation id.
+    /// The delivery id, Blake3 of the bundle's bytes — the primary key, and
+    /// what an answer names.
     pub push_id: [u8; 32],
     /// The carrier destination the push was sent to (opaque Endpoint hex).
     pub peer: String,
@@ -717,9 +718,9 @@ pub struct PushRow {
     pub last_sent_at: Option<i64>,
     /// How many times the loop has (re-)sent this push.
     pub attempts: i64,
-    /// Admission-clock reading when a matching receipt was correlated, or `None`.
+    /// Admission-clock reading when a matching answer came back, or `None`.
     pub delivered_at: Option<i64>,
-    /// The correlated signed-receipt envelope bytes, or `None` while pending.
+    /// That answer's bytes, sealed to the member, or `None` while pending.
     pub receipt: Option<Vec<u8>>,
     /// Admission-clock reading when the row was abandoned past its TTL, or `None`.
     pub abandoned_at: Option<i64>,
@@ -749,7 +750,7 @@ impl<'a> PushStore<'a> {
     }
 
     /// Inserts a new push row, or leaves an existing row with this `push_id`
-    /// untouched (idempotent — a re-push of an identical presentation to the same
+    /// untouched (idempotent — a re-push of identical bytes to the same
     /// peer is one row, keeping its delivery progress). Returns whether a new row
     /// was inserted.
     #[allow(clippy::too_many_arguments)]
@@ -827,9 +828,9 @@ impl<'a> PushStore<'a> {
         Ok(())
     }
 
-    /// Marks the push delivered and stores the correlated receipt. Idempotent:
-    /// only a still-pending row is changed. Returns whether it was newly
-    /// delivered (so a re-sent receipt after a lost ack is a no-op, not an error).
+    /// Marks the push answered and stores the answer. Idempotent: only a
+    /// still-pending row is changed. Returns whether it was newly answered (so
+    /// an answer sent again after a lost ack is a no-op, not an error).
     pub fn mark_delivered(&mut self, push_id: &[u8; 32], receipt: &[u8], now: i64) -> Result<bool> {
         let changed = self.db.conn().execute(
             "UPDATE dtn_pushes SET delivered_at = ?2, receipt = ?3 \
@@ -1074,8 +1075,7 @@ mod tests {
         s.put_receipt(&ph, &stored(b"receipt-bytes"), 10).unwrap();
         assert_eq!(s.receipt_for(&ph).unwrap(), Some(stored(b"receipt-bytes")));
         // A second put for the same presentation is a re-evaluation's newer
-        // answer: it replaces the first (the caller only re-puts a
-        // presentation whose stored receipt was not final).
+        // answer: it replaces the first.
         let newer = StoredReceipt {
             envelope: b"different".to_vec(),
             outcome_authors: vec![h(0xA), h(0)],

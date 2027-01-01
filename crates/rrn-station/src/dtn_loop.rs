@@ -2,10 +2,10 @@
 //!
 //! The *inbound* half over Reticulum was wired earlier: the daemon receives a
 //! [`PayloadKind::Bundle`](crate::dtn_sync::PayloadKind::Bundle), ingests it on
-//! the single-writer core, and sends back its signed receipt. This module closes
+//! the single-writer core, and sends back sealed answers. This module closes
 //! the loop — it lets a station **originate** an outbound bundle push to a named
-//! peer, track it durably, and correlate the peer's returned receipt back to the
-//! push so it can be marked delivered.
+//! peer, track it durably, and match the peer's answer back to the push so it
+//! can be marked answered.
 //!
 //! # Where the moving parts live
 //!
@@ -22,7 +22,7 @@
 //!   [`step`](DtnLoop::step), (1) on first call re-sends all pending pushes from
 //!   the store, (2) drains the [`DtnOutbound`] wake channel for freshly-queued
 //!   pushes, (3) ticks the syncer and routes completed payloads — ingesting a
-//!   received bundle and replying with a receipt, correlating a received receipt
+//!   received bundle and replying with its answers, matching a received answer
 //!   to a tracked push — and (4) periodically re-scans the store for pending
 //!   pushes to re-send.
 //!
@@ -58,7 +58,7 @@ pub enum DtnOutbound {
 /// from the `dtn_pushes` table (a loop start / wake, or a periodic re-scan).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushToSend {
-    /// The push id (the bundle's record-list hash: Blake3 over its ordered record hashes).
+    /// The push id: the delivery id, Blake3 of the bundle's bytes.
     pub push_id: [u8; 32],
     /// The carrier destination to send to.
     pub to: Endpoint,
@@ -163,8 +163,8 @@ impl<T: FrameTransport> DtnLoop<T> {
                             }
                         }
                         PayloadKind::Receipt => {
-                            // Correlate the receipt to one of our tracked pushes and
-                            // mark it delivered (the new outbound half).
+                            // Match the answer to one of our tracked pushes and
+                            // mark it answered.
                             core.dtn_receipt(c.bytes, c.source).await;
                         }
                     }
@@ -326,9 +326,9 @@ mod tests {
     }
 
     /// The core new coverage: A originates a bundle push over a lossy ~2 B/s mock
-    /// carrier through the real [`DtnLoop`], B ingests it and returns a receipt, A
-    /// correlates it and marks the row delivered — exactly once — and a forged or
-    /// duplicate receipt afterward does not disturb it.
+    /// carrier through the real [`DtnLoop`], B ingests it and returns an answer,
+    /// A matches it and marks the row answered — exactly once — and the same
+    /// answer afterward does not disturb it.
     #[tokio::test]
     async fn hermetic_originate_ingest_receipt_delivered_under_loss() {
         let clock = Clock::manual(1000);
@@ -378,8 +378,7 @@ mod tests {
         }
         assert!(delivered, "the push must be delivered within the sim bound");
 
-        // B admitted the record: the answer A holds for its member says so, and
-        // only that member can read it.
+        // B admitted the record: the answer A holds for its member says so.
         let ask = |method: &str| rpc::Request {
             id: "1".into(),
             method: method.into(),

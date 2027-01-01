@@ -6,8 +6,8 @@
 //!    one-station community where a **cert-backed offline spend** reaches the
 //!    station *only* over SMS (chunked through the [`SmsRelay`] + a lossy
 //!    [`MockSmsGateway`], never the socket `bundle_submit`), is ingested, settles
-//!    after the window, and whose signed delivery receipt makes the return trip over
-//!    SMS and reassembles on the member side.
+//!    after the window, and whose sealed answers make the return trip over SMS and
+//!    open on the member side.
 //! 2. [`sms_binding_admits_via_ingest_and_flips_the_registry`] — a member-signed
 //!    `rrn.net.sms_binding` admitted through the normal DTN front door flips the
 //!    station's log-derived sender registry, and a binding signed by the wrong key
@@ -64,8 +64,8 @@ fn opened(answer: Vec<u8>, member: &Keypair, station: &Keypair) -> SignedReceipt
         .receipt
 }
 
-/// Keeps the receipt in `answer` if it opens for one of `members` and that one
-/// is not already held.
+/// Opens `answer` for whichever of `members` it answers and keeps the receipt,
+/// once. Panics if it opens for none.
 fn collect_answer(
     held: &mut Vec<SignedReceipt>,
     answer: Vec<u8>,
@@ -233,10 +233,10 @@ async fn run_cert_spend_over_sms() {
     );
     let bound = BoundSenders::new(); // open mode
 
-    // Drive re-send rounds until the station-signed receipt reassembles on the
-    // member side. SMS has no ack: the member re-texts the bundle each round; the
-    // station re-ingests idempotently and re-queues the (cached) receipt, which the
-    // carrier eventually carries back intact. A persistent member-side reassembler
+    // Drive re-send rounds until both sealed answers reassemble on the member
+    // side. SMS has no ack: the member re-texts the bundle each round; the
+    // station re-ingests idempotently and queues the same receipts, sealed again,
+    // which the carrier eventually carries back intact. A persistent member-side reassembler
     // fed the *new* texts each round gets the HashMismatch-reset recovery a real
     // receiver has.
     let now = clock.now();

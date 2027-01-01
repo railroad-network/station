@@ -1045,8 +1045,7 @@ pub struct DtnPushParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_hex: Option<String>,
     /// The peer's `rrn1…` address, resolved to its destination via the binding
-    /// directory (which also pins the returned receipt's signer). Mutually
-    /// exclusive with `endpoint_hex`.
+    /// directory. Mutually exclusive with `endpoint_hex`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rrn_address: Option<String>,
 }
@@ -1059,8 +1058,8 @@ pub struct DtnAnswersResult {
 }
 
 /// `dtn_push` result — an accepted/**queued** acknowledgement, NOT a delivery
-/// confirmation (delivery is async and confirmed later by the returned receipt;
-/// see `dtn_pushes`).
+/// confirmation. The peer's answer comes later, sealed to the member, and shows
+/// as `answered` in `dtn_pushes`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DtnPushResult {
     /// The push id (the delivery id, Blake3 of the bundle's bytes),
