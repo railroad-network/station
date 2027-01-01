@@ -4381,6 +4381,53 @@ fn seat_of<'a>(case: &'a serde_json::Value, juror: &str) -> Option<&'a serde_jso
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_juror_is_shown_the_proof_and_nobody_without_a_part_is() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (juror, juror_addr) = init_wallet(dir.path(), "j1", &h.station_addr).await;
+    let (other, _) = init_wallet(dir.path(), "j2", &h.station_addr).await;
+    let (third, _) = init_wallet(dir.path(), "j3", &h.station_addr).await;
+    let (outsider, outsider_addr) = init_wallet(dir.path(), "o", &h.station_addr).await;
+    charter_with_founders(&h, &[&juror, &other, &third]).await;
+    let case_id = record_outbox_fork(&h, now_secs()).await;
+    pair_and_confirm(&h, &juror, &juror_addr).await;
+    pair_and_confirm(&h, &outsider, &outsider_addr).await;
+
+    let shown = wjson(&juror, &["equivocation", "show", &case_id]).await;
+    let proof = &shown["proof"][0];
+    assert_eq!(proof["status"], "checked", "{shown}");
+    assert_eq!(proof["position"], 0);
+    let amounts: Vec<_> = proof["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| (item["amount_centi"].clone(), item["receiver"].clone()))
+        .collect();
+    assert_eq!(
+        amounts,
+        [100, 200].map(|amount| (amount.into(), h.station_addr.clone().into()))
+    );
+
+    let hidden = wjson(&outsider, &["equivocation", "show", &case_id]).await;
+    assert_eq!(hidden["proof"][0]["status"], "private", "{hidden}");
+    assert_eq!(hidden["proof"][0].get("items"), None);
+    let refused = wfail(
+        &outsider,
+        Some(PASS),
+        &["equivocation", "rule", &case_id, "confirm"],
+    )
+    .await;
+    assert!(refused.contains("private"), "got: {refused}");
+
+    // The juror reads the two records before the ballot is sent.
+    let said = wsaid(&juror, &["equivocation", "rule", &case_id, "overturn"]).await;
+    for part in ["1.00", "2.00", "position 0", &h.station_addr] {
+        assert!(said.contains(part), "no {part:?} in: {said}");
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_wallet_jurors_decide_an_equivocation_case_without_the_operator() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
@@ -4436,10 +4483,18 @@ async fn two_wallet_jurors_decide_an_equivocation_case_without_the_operator() {
         "a ballot never touches the outbox"
     );
 
+    // The station refuses the ballot of a member it did not call, whatever the
+    // wallet was shown.
     let stderr = wfail(
         &outsider,
         Some(PASS),
-        &["equivocation", "rule", &case_id, "confirm"],
+        &[
+            "equivocation",
+            "rule",
+            &case_id,
+            "confirm",
+            "--without-proof",
+        ],
     )
     .await;
     assert!(

@@ -74,6 +74,7 @@ pub mod credit;
 pub mod dispute;
 pub mod engine;
 pub mod enrollment;
+pub mod equivocation_proof;
 pub mod escrow;
 pub mod offline_spend;
 pub mod settlement;

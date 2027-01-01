@@ -1483,10 +1483,18 @@ station over their paired connection:
 
 ```sh
 rrn wallet equivocation list                        # every case and where it stands
-rrn wallet equivocation show <case>                 # who is accused, the round, your own seat
-rrn wallet equivocation rule <case> overturn        # or `confirm`; the station checks you were called
+rrn wallet equivocation show <case>                 # the round, your own seat, and the proof
+rrn wallet equivocation rule <case> overturn        # or `confirm`; shows the proof, then signs
 rrn wallet equivocation reseat <case>               # open the next round of a lapsed case
 ```
+
+The proof is the signed records that conflict: who signed each, the amounts, who
+was to be paid and what was written on them. Your wallet checks them itself. The
+station shows them only to the member accused, the members who were to be paid
+and the jurors of the current round. For an overspend the certificate's limit is
+not among them, so they do not show that the limit was passed. `rule` signs
+nothing unless it could show you a checked proof; if the proof does not check
+out and you want to vote all the same, add `--without-proof`.
 
 `confirm` means the evidence stands and so does the penalty; `overturn` lifts
 it. The station refuses a ballot from a wallet that has not been called in the

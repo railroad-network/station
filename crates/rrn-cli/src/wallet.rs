@@ -86,6 +86,7 @@ use rrn_storage::wallet_meta::WalletMeta;
 use zeroize::Zeroizing;
 
 use crate::display;
+use crate::proof::{self, Proof};
 use crate::refused::{
     self, may_still_land, Attempt, Delivery, Held, Kind, Listed, Numbering, Outcome, Refused,
     Signed, StationWord,
@@ -540,19 +541,29 @@ pub enum WalletCertCmd {
 pub enum WalletEquivocationCmd {
     /// List every equivocation case, terminal ones included.
     List,
-    /// Show one case: its evidence records, current round, and jury.
+    /// Show one case: its current round and jury, and the records that prove it.
+    ///
+    /// The station shows the records only to the member accused, the members who
+    /// were to be paid and the jurors of the current round. This wallet checks
+    /// each before showing it.
     Show {
         /// The hex id of any equivocation record attached to the case.
         case_id: String,
     },
     /// Cast this wallet's ballot in the case's current round (it must have been
     /// called).
+    ///
+    /// The records that prove the case are opened, checked and shown on standard
+    /// error first. Nothing is signed if one cannot be.
     Rule {
         /// The hex id of any equivocation record attached to the case.
         case_id: String,
         /// `confirm` (the penalty stands) or `overturn` (lift it).
         #[arg(value_enum)]
         decision: DecisionArg,
+        /// Sign even if the proof cannot be opened or does not check out.
+        #[arg(long)]
+        without_proof: bool,
     },
     /// Re-seat a lapsed case in its next round (this wallet must be an
     /// established member other than the subject).
@@ -2598,7 +2609,7 @@ impl Wallet {
                 })
             }
             WalletEquivocationCmd::Show { case_id } => {
-                let v = self
+                let mut v = self
                     .call(
                         &client,
                         &keypair,
@@ -2606,9 +2617,23 @@ impl Wallet {
                         &json!({ "case_id": case_id }),
                     )
                     .await?;
-                crate::emit(fmt, &v, |v| Ok(crate::render_equivocation_case(v)))
+                let case = decode_case(v.clone())?;
+                named_record(&case_id, &case)?;
+                let proofs = self.case_proofs(&client, &keypair, &case).await?;
+                v["proof"] = serde_json::to_value(&proofs)?;
+                crate::emit(fmt, &v, |v| {
+                    Ok(format!(
+                        "{}\n{}",
+                        crate::render_equivocation_case(v),
+                        proof::render(&proofs)
+                    ))
+                })
             }
-            WalletEquivocationCmd::Rule { case_id, decision } => {
+            WalletEquivocationCmd::Rule {
+                case_id,
+                decision,
+                without_proof,
+            } => {
                 let (equivocation_id, case) =
                     self.equivocation_case(&client, &keypair, &case_id).await?;
                 match case.resolution {
@@ -2631,6 +2656,14 @@ impl Wallet {
                         "case {} is decided (overturned) and takes no more ballots",
                         case.case_id
                     ),
+                }
+                let proofs = self.case_proofs(&client, &keypair, &case).await?;
+                eprintln!("{}", proof::render(&proofs));
+                if !without_proof && !proofs.iter().all(Proof::is_checked) {
+                    bail!(
+                        "not signed: you have not been shown a checked proof of this case; \
+                         `--without-proof` signs a ballot anyway"
+                    );
                 }
                 let decision = EquivocationDecision::from(decision);
                 let ballot = EquivocationBallot {
@@ -2702,7 +2735,64 @@ impl Wallet {
             )
             .await?;
         let case = decode_case(v)?;
-        Ok((answered_case_id(case_id, &case)?, case))
+        Ok((named_record(case_id, &case)?, case))
+    }
+
+    /// Each record that proves `case`, as far as this wallet can read and check
+    /// it (ADR-0044).
+    async fn case_proofs(
+        &self,
+        client: &ChannelClient,
+        keypair: &Keypair,
+        case: &EquivocationCaseView,
+    ) -> Result<Vec<Proof>> {
+        let station = *self.pin_address()?.public_key();
+        let expected = proof::Expected {
+            subject: &case.subject,
+            basis: case.basis,
+            cert_id: case.cert_id.as_deref(),
+            position: case.position,
+        };
+        // A member is sent only their own seat, so one in the panel is theirs.
+        let own = self.address()?.to_string();
+        let has_part = case.subject == own || case.panel.iter().any(|s| s.juror == own);
+        let mut records = vec![&case.case_id];
+        records.extend(case.attached.iter().filter(|id| **id != case.case_id));
+        let mut proofs = Vec::with_capacity(records.len());
+        for record in records {
+            let id = Hash::from_hex(record)
+                .map_err(|_| anyhow!("station returned a malformed record id {record:?}"))?;
+            let nonce = self.next_transport_nonce(now_millis())?;
+            let served = client
+                .call(
+                    keypair,
+                    "signed_record",
+                    &json!({ "id": record }),
+                    nonce,
+                    now(),
+                )
+                .await;
+            proofs.push(match served {
+                Ok(served) => proof::open(&served, &id, &station, &expected),
+                // The one answer for a record that is not this member's to read.
+                Err(ChannelClientError::Method { code, .. })
+                    if code == rrn_station::rpc::INVALID_PARAMS =>
+                {
+                    let record_id = record.clone();
+                    if has_part {
+                        Proof::Withheld { record_id }
+                    } else {
+                        Proof::Private { record_id }
+                    }
+                }
+                Err(ChannelClientError::Method { message, .. }) => Proof::Unfetched {
+                    record_id: record.clone(),
+                    station_said: message,
+                },
+                Err(e) => return Err(self.channel_error(e)),
+            });
+        }
+        Ok(proofs)
     }
 
     async fn cert_request(&self, fmt: Format, cap: &str) -> Result<()> {
@@ -4937,27 +5027,24 @@ fn decode_case(reply: serde_json::Value) -> Result<EquivocationCaseView> {
     })
 }
 
-/// The id of the case the station answered with, once it is shown to be the
-/// case `requested` names. A station that answered a query for one case with
-/// another would otherwise get this member's decision signed on the wrong case.
-fn answered_case_id(requested: &str, case: &EquivocationCaseView) -> Result<EquivocationId> {
-    let id = Hash::from_hex(&case.case_id)
-        .map_err(|_| anyhow!("station returned a malformed case id {:?}", case.case_id))?;
-    let named = Hash::from_hex(requested).is_ok_and(|asked| {
-        asked == id
-            || case
-                .attached
-                .iter()
-                .any(|record| Hash::from_hex(record).is_ok_and(|record| record == asked))
+/// The record `requested` names, once the case the station answered with is
+/// shown to include it. A ballot or re-seat is signed over that record and never
+/// over an id the station chose, so a station that answers a query for one case
+/// with another cannot get this member's decision signed on the other.
+fn named_record(requested: &str, case: &EquivocationCaseView) -> Result<EquivocationId> {
+    let asked = Hash::from_hex(requested).ok().filter(|asked| {
+        std::iter::once(&case.case_id)
+            .chain(&case.attached)
+            .any(|record| Hash::from_hex(record).is_ok_and(|record| record == *asked))
     });
-    if !named {
+    let Some(asked) = asked else {
         bail!(
             "the station answered with case {}, which does not include record {requested}; \
              nothing was signed",
-            case.case_id
+            display::one_line(&case.case_id)
         );
-    }
-    Ok(EquivocationId(id))
+    };
+    Ok(EquivocationId(asked))
 }
 
 #[cfg(test)]
@@ -5016,15 +5103,19 @@ mod tests {
             next_reseat_round: None,
             votes_hidden: false,
         };
-        for named in [&opening, &attached, &attached.to_uppercase()] {
+        for (named, signed) in [
+            (&opening, &opening),
+            (&attached, &attached),
+            (&attached.to_uppercase(), &attached),
+        ] {
             assert_eq!(
-                answered_case_id(named, &case).unwrap().0.to_hex(),
-                opening,
-                "{named} names the case"
+                &named_record(named, &case).unwrap().0.to_hex(),
+                signed,
+                "{named} is what is signed"
             );
         }
         for stranger in [other.as_str(), "not hex"] {
-            let err = answered_case_id(stranger, &case).unwrap_err().to_string();
+            let err = named_record(stranger, &case).unwrap_err().to_string();
             assert!(err.contains("nothing was signed"), "{stranger}: {err}");
         }
     }
