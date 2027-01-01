@@ -4215,16 +4215,19 @@ pipeline enforces.
   posture. *Mitigation (shipped):* the capability is **opt-in and
   default-off**; nothing is provisioned unless the user turns on Background sync.
   When they do, the wallet is re-encrypted under a fresh random secret and the
-  blob + secret are stored at **device-unlock accessibility** (`WHEN_UNLOCKED_
-  THIS_DEVICE_ONLY`, no biometric ACL) — the same at-rest class as the transport
-  nonce and event cursor. The secret never leaves Rust in raw form (this is a
+  blob + secret are stored with no biometric ACL, asking for
+  `WHEN_UNLOCKED_THIS_DEVICE_ONLY` — the class the transport nonce and event
+  cursor ask for. iOS releases that copy only while the phone is unlocked.
+  Android has no such limit here, so there it **opens while the phone is locked
+  too**. The secret never leaves Rust in raw form (this is a
   standard `.rrnwallet` envelope under a machine-generated passphrase), the pair
   is device-bound and non-exportable, and it is cleared when the user turns
   background sync off or factory-resets. *Residual risk (accepted, opt-in):* the
   stored pair is a **full-power** signing wallet (there is no read-only subkey),
-  so the app process — or malware running as it on an unlocked device — could use
-  it to sign, not just read. The named hardening is a **station-issued,
-  read-scoped background token** minted at pairing, which would let the phone
+  so the app process — or malware running as it, on Android even while the phone
+  is locked — could use it to sign, not just read. The named hardening is a
+  **station-issued, read-scoped background token** minted at pairing, which
+  would let the phone
   fetch events without carrying a transacting key; that is a future cross-repo
   change, out of scope for Phase 1.
 - **Signing over an id the client did not build.** *Threat:* a confirmation,
