@@ -3,10 +3,10 @@
 # field-test-lora.sh — scripted radio field-acceptance run for two stations.
 #
 # Drives one signed bundle across a LoRa radio link and confirms its delivery
-# receipt returns, printing PASS/FAIL per stage:
+# answer returns, printing PASS/FAIL per stage:
 #
 #     sender:   health checks → push a signed bundle to the peer over radio →
-#               the peer's signed delivery receipt returns (push shows delivered)
+#               the peer's sealed answer returns (push shows answered)
 #     receiver: health checks → the pushed bundle arrives and is ingested →
 #               the station returns a signed receipt
 #
@@ -20,8 +20,8 @@
 # member runs `rrn wallet pay … --carrier slow` and `rrn wallet export bundle`,
 # and you push the resulting `payload.bundle` here with `--bundle`. The receiving
 # member's receipt comes back via its own `rrn wallet sync` / `rrn paper
-# export-receipts`, not from `rrn dtn status` (which shows only a summary). See
-# docs/lora-radio-bringup.md.
+# export-receipts`, or from `rrn dtn answers` on the sender, whose station can
+# say that an answer came but not what it says. See docs/lora-radio-bringup.md.
 #
 # TOPOLOGY: run one station on each of two machines (two `rnsd` instances cannot
 # share one host's Reticulum control ports). Start each station yourself per the
@@ -182,7 +182,7 @@ push_bundle() {
     | grep -oE '[0-9a-f]{8,}' | head -1
 }
 
-# Wait until `rrn dtn status` shows the push delivered (its receipt correlated).
+# Wait until `rrn dtn status` shows the push answered.
 wait_for_delivered() {
   local push_id="$1"
   if [ "$DRY_RUN" = 1 ]; then
@@ -191,10 +191,10 @@ wait_for_delivered() {
   fi
   local deadline=$(( $(date +%s) + DELIVERY_TIMEOUT ))
   while :; do
-    # The status line for a delivered push carries "delivered" (state) and a
-    # bracketed receipt summary; match the push id and the delivered state.
+    # The status line for an answered push carries "answered" (state); match the
+    # push id and that state.
     if "$RRN" "${SOCK_ARGS[@]}" dtn status 2>/dev/null \
-        | grep -E "^${push_id:0:12}" | grep -qi "delivered"; then
+        | grep -E "^${push_id:0:12}" | grep -qi "answered"; then
       return 0
     fi
     [ "$(date +%s)" -ge "$deadline" ] && return 1
@@ -298,7 +298,7 @@ else
 
   banner "Stage 3 — the delivery receipt returns over radio"
   if [ -n "$PUSH_ID" ] && wait_for_delivered "$PUSH_ID"; then
-    pass "the peer's signed delivery receipt returned (push shows delivered)"
+    pass "the peer's answer returned (push shows answered)"
   else
     fail "no delivery receipt returned within ${DELIVERY_TIMEOUT}s"
   fi

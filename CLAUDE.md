@@ -182,9 +182,10 @@ Key protocol-level decisions (see the ADR for the full rule):
   member channel answers for the signer alone. A dispute is seen only by those with a
   part in it (ADR-0044); every paired member sees that an equivocation case exists, and
   only the accused, the members who were to be paid and its jurors see the evidence
-  (threat model, "Reading another member's money"). What is carried (bundles, receipts,
-  vouchers, paper, SMS) is **not encrypted**; over Reticulum only its link encryption
-  covers it.
+  (threat model, "Reading another member's money"). A carried receipt is sealed to its
+  author (ADR-0047). The rest of what is carried (bundles, vouchers, payment notes, on
+  paper, in files or by SMS) is **not encrypted**; over Reticulum only its link
+  encryption covers it.
 - **Enrollment** (ADR-0038): only an enrolled identity may go below zero or earn
   standing; the station appends the enrollment at pairing, `station enroll`, and for
   charter founders.

@@ -14,8 +14,8 @@
 //! Four families of signed bytes cross on paper, each with its own prefix so one
 //! scanner entry point ([`classify`]) can route a scanned string without guessing:
 //!
-//! - **Multi-part payloads** — [`crate::bundle::Bundle`]s and receipt envelopes
-//!   ([`crate::receipt::encode_signed`]) exceed one QR's practical capacity, so
+//! - **Multi-part payloads** — [`crate::bundle::Bundle`]s and sealed receipts
+//!   ([`crate::delivery::SealedAnswer`]) exceed one QR's practical capacity, so
 //!   they are split into ordered **paper chunks** under the [`MULTIPART_PREFIX`]
 //!   (`rrnp:`) and rebuilt by a [`PaperReassembler`].
 //! - **Certificates** — a station-signed `HeadroomCertificate` (`rrn_ledger`) envelope
@@ -261,7 +261,7 @@ pub enum PaperError {
 pub enum PaperKind {
     /// A [`crate::bundle::Bundle`] — kind letter `b`.
     Bundle,
-    /// A receipt envelope ([`crate::receipt::encode_signed`]) — kind letter `r`.
+    /// A sealed receipt ([`crate::delivery::SealedAnswer`]) — kind letter `r`.
     Receipt,
     /// A [`SpendVoucher`] too large for a single QR — kind letter `s`.
     SpendVoucher,

@@ -27,10 +27,11 @@
 //!   appended to the community log.
 //!
 //! [`delivery`] seals a bundle to its reader, and the receipt to the bundle's
-//! author (ADR-0047). No carrier uses it yet.
+//! author (ADR-0047). Carriers use the sealed receipt; bundles still travel
+//! unsealed.
 //!
 //! [`paper`] is the paper/QR *text* layer over these shapes: multi-part
-//! QR chunking for bundles and receipts, and single-QR forms for certificates and
+//! QR chunking for bundles and sealed receipts, and single-QR forms for certificates and
 //! offline spend vouchers. It is a carriage encoding — the bytes it moves are the
 //! same signed payloads above, and their signatures remain the only integrity
 //! boundary.

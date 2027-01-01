@@ -1320,10 +1320,16 @@ async fn cmd_dtn(client: &UnixClient, fmt: Format, cmd: DtnCmd) -> Result<()> {
                 }
                 let mut lines = Vec::with_capacity(r.pushes.len());
                 for p in &r.pushes {
+                    // An answer is the member's to open, so nothing here has
+                    // checked it.
+                    let state = match p.state.as_str() {
+                        "answered" => "answered, not checked",
+                        other => other,
+                    };
                     lines.push(format!(
                         "{}  {}  {} record{}  {} attempt{}  → {}",
                         &p.push_id_hex[..p.push_id_hex.len().min(12)],
-                        p.state,
+                        state,
                         p.records,
                         if p.records == 1 { "" } else { "s" },
                         p.attempts,
