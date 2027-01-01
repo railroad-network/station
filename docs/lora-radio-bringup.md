@@ -114,6 +114,17 @@ example and a pointer back to this guide — the station never transmits on a
 frequency or power nobody chose. (You may also hand-edit the generated Reticulum
 config directly; the station leaves an operator's edits alone.)
 
+The generated stanza also sets the radio's own airtime limits:
+`airtime_limit_long`, taken from `[lora] duty_cycle_percent`, and
+`airtime_limit_short = 33`. **The station never rewrites an existing Reticulum
+config.** If yours has no such lines, or you change `duty_cycle_percent` later,
+edit them under `[[RNode LoRa Interface]]` yourself:
+
+```
+    airtime_limit_long = 1
+    airtime_limit_short = 33
+```
+
 > **If the station already ran once** (e.g. you brought the sidecar up over TCP
 > first), that generated config is now on disk and will **not** be regenerated when
 > you add `[lora.rnode]` — so no radio appears. Either delete
@@ -127,6 +138,7 @@ your responsibility, and it varies by country.** LoRa runs in license-free ISM
 bands, but the band edges, duty-cycle limits, and radiated-power caps differ by
 region, and **antenna gain counts toward the radiated-power cap**. Use this table
 as a starting point and confirm against your national regulator before keying up.
+This guide is not legal advice.
 
 | Region | Band / example centre | Duty cycle | Radiated power cap | `duty_cycle_percent` |
 |---|---|---|---|---|
@@ -150,18 +162,79 @@ can lag rule changes):
 
 ### Airtime-budget presets
 
-SF8 at 125 kHz is roughly 2 kbit/s raw on air, and the duty cycle cuts *sustained*
-throughput to single-digit bytes per second. The station's airtime budget
-(`[lora] raw_bytes_per_sec × duty_cycle_percent / 100`) paces to that, so
-money-bearing records always go ahead of bulk traffic. These are safe starting
-points; **replace them with your measured on-air rate after step 5.**
+At 125 kHz and coding rate 4/5, SF8 is about 3.1 kbit/s on air, and a 1 % duty
+cycle lets a station transmit for 36 seconds in an hour. Two things hold it to
+that:
 
-| Region | `raw_bytes_per_sec` | `duty_cycle_percent` | ≈ sustained | Notes |
+- **The station paces** the frames it hands to Reticulum at
+  `[lora] raw_bytes_per_sec × duty_cycle_percent / 100`, money first. It counts
+  only those frames, not Reticulum's announcements, link set-up or proofs.
+- **The radio limits** everything it transmits to `duty_cycle_percent`
+  ([at the limit](#at-the-limit)).
+
+| Region | `raw_bytes_per_sec` | `duty_cycle_percent` | Frame bytes the station hands over | Notes |
 |---|---|---|---|---|
-| EU-868 (1% sub-band) | `250` | `1.0` | ~2.5 B/s | The conservative default. |
-| EU-868 (0.1% sub-band) | `250` | `0.1` | ~0.25 B/s | Slowest; paper/courier stay primary. |
+| EU-868 (1% sub-band) | `250` | `1.0` | ~2.5 B/s | The default. |
+| EU-868 (0.1% sub-band) | `250` | `0.1` | ~0.25 B/s | Does not work at the radio settings above: announcements alone use more than 0.1 % at SF8, and at SF7 once a neighbour is in range. |
 | US-915 (dwell-limited) | `250` | `10.0` | ~25 B/s | No hard duty cycle; keep headroom for dwell rules. |
-| Faster SF (SF7, wider BW) | measure | as region | measure | Re-measure `raw_bytes_per_sec` at your settings. |
+| Other spreading factor or bandwidth | measure | as region | measure | Measure on your radios (§5). |
+
+### How much the radio transmits
+
+These are formula values, printed by `python3 scripts/radio-airtime.py`. They
+stay formula values until the field test (§5) measures them.
+
+A station announces itself when it starts, once more 20 seconds later, and then
+every ten minutes, give or take one. Each neighbour in range repeats an
+announcement up to twice, and the station does the same for theirs. An idle
+station sends nothing else. Share of an hour it spends transmitting, at 125 kHz:
+
+| Spreading factor | Alone | 1 neighbour | 3 neighbours |
+|---|---|---|---|
+| SF7 | 0.06 % | 0.19 % | 0.45 % |
+| SF8 (default) | 0.11 % | 0.33 % | 0.78 % |
+| SF9 | 0.20 % | 0.59 % | 1.39 % |
+| SF10 | 0.36 % | 1.09 % | 2.54 % |
+| SF12 | 1.45 % | 4.35 % | 10.14 % |
+
+So on a 1 % sub-band SF10 is too slow once a neighbour is in range, and SF12
+even alone.
+
+Sending costs far more. With one neighbour, and as much to send as the default
+budget allows:
+
+| Spreading factor | Airtime to send one 480-byte frame | Asked of the radio in an hour | Frame bytes that fit in 1 % |
+|---|---|---|---|
+| SF7 | 1.5 s | 0.99 % | 2.5 B/s |
+| SF8 (default) | 2.7 s | 1.72 % | 1.2 B/s |
+| SF9 | 4.7 s | 3.06 % | 0.4 B/s |
+
+At SF8, then, a busy station is held at 1 % by the radio's limit, not by its own
+pacing. To stay clear of the limit, lower `raw_bytes_per_sec` (`120` gives 1.2
+B/s at 1 %). The frame costs come from packet sizes measured between two `rnsd`
+over local TCP; a radio link may divide them differently.
+
+### At the limit
+
+This is what the software does, read from the source of Reticulum 1.5.2's
+`RNodeInterface` and RNode firmware 1.86. Nobody has watched a radio do it yet.
+
+- Reticulum hands both limits to the radio when it configures it. Nothing checks
+  that the radio applied them.
+- ESP32 and nRF52 boards count their own airtime over the last 15 seconds and the
+  last hour. At either limit they stop starting transmissions, and go on
+  receiving. Older AVR boards do not count and enforce nothing.
+- Frames handed over meanwhile wait in the radio's queue, about 6 kB. Once it is
+  full the radio discards what follows, without telling Reticulum.
+- When the limit clears, the radio sends the whole queue in one go, so an hour
+  can end over the limit by about one queue: some 17 seconds at SF8.
+- On ESP32 boards the counts start from zero whenever the radio is restarted,
+  which restarting the station does.
+
+What you see: the station does not say that the radio is holding back. A push
+stays `queued` while its attempts climb, and shows `abandoned` after seven days.
+`rnstatus` shows an `Airtime` line, over 15 seconds and over 1 hour, at or near
+the limit. Some boards also show it on their display or status light.
 
 ## 4. Two-node link test (over the air)
 
@@ -169,8 +242,8 @@ points; **replace them with your measured on-air rate after step 5.**
    factor).
 2. Bring up Reticulum and the station on each node (or one station and one bare
    Reticulum peer).
-3. On node A: `rnstatus` shows the RNode interface up; `rnpath` shows a path to B
-   appearing after B announces.
+3. On node A: `rnstatus` shows the RNode interface up; `rnpath` finds a path to
+   B. It asks B for one, so it need not wait for B's next announcement.
 4. Send a probe: `rnprobe lxmf.delivery <B-destination-hash>` — expect a reply with
    RSSI and SNR.
 5. Then the real check: submit a small record batch on A and confirm it is ingested
@@ -252,8 +325,8 @@ are minute-scale because radio is slow.
 - **`rnodeconf`/`rnstatus` not found.** Install Reticulum, pinned to the version
   the station manages: `pipx install "rns==1.5.2" "lxmf==1.1.1"` (see Prerequisites).
 - **No carrier / no path to B.** Both radios must share frequency, bandwidth, and
-  spreading factor exactly; confirm with `rnstatus` on each, and give `rnpath` time
-  after B announces.
+  spreading factor exactly; confirm with `rnstatus` on each. Give `rnpath` a
+  minute: Reticulum does not send the same path request again within 45 seconds.
 - **Wrong region on the flashed board.** Re-check with `rnodeconf -i <port>`; the
   EEPROM region must match your configured frequency.
 - **The station runs but no radio interface appears.** Confirm `[lora.rnode]` is set
@@ -286,6 +359,17 @@ ticket's station-side outbox export; see the scope note in §4.)
 - [ ] Measure the **actual** sustained on-air bytes per second at your settings and
       set the station's airtime budget to it; re-run and confirm money-bearing
       traffic is paced ahead of bulk.
+- [ ] Measure **airtime per frame**. With both stations running and idle, note the
+      1-hour `Airtime` in the sender's `rnstatus`, push one bundle, wait for the
+      receipt and read it again. Each 1 % of difference is 36 seconds on air.
+      Record the bundle's size, and the idle change over ten minutes to subtract.
+      Compare with [the formula values](#how-much-the-radio-transmits).
+- [ ] Find out **what the radio does at its limit**. Set
+      `airtime_limit_long = 0.1` in both Reticulum configs, restart, and push
+      bundles until `Airtime` reaches it. Record whether the radio stops
+      transmitting, whether held frames go out later, how far past 0.1 % the
+      hour ends, whether the push ends `delivered`, and anything `rnsd` logs
+      (`RRN_LOG=debug`). Put your own limit back afterwards.
 - [ ] Soak test: a multi-hour run at field distance with periodic record batches,
       confirming no money-bearing record is lost (couriers and paper remain the
       fallback if the link drops).

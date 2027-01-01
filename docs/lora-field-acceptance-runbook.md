@@ -79,7 +79,8 @@ both machines** (the human is relaying the same numbers to each):
 - `tx_power_dbm` — within the region's EIRP cap; start low (e.g. 7).
 - `bandwidth_hz`, `spreading_factor`, `coding_rate` — must match on both nodes; SF8 / 125 kHz
   / CR 4/5 is a robust default.
-- `duty_cycle_percent` for the airtime budget (EU-868 → `1.0`; US-915 → `10.0`).
+- `duty_cycle_percent` for the airtime budget and the radio's own limit (EU-868 → `1.0`;
+  US-915 → `10.0`).
 
 Also 🔴 **ASK THE HUMAN** for a station passphrase and (Machine A only) a wallet passphrase.
 Do not proceed until you have the radio parameters, confirmation the other machine uses the
@@ -345,7 +346,7 @@ an outbound frame when no path to the recipient is known yet, so pushing blind c
 
 ```sh
 source "$HOME/rrn-field.env"; export A="$HOME/rrn-sender"
-rnpath --config "$A/reticulum" <receiver-destination-hex>    # must print a path over LoRa; give it up to ~2 min after B announces
+rnpath --config "$A/reticulum" <receiver-destination-hex>    # must print a path over LoRa; it asks B, so give it up to ~2 min
 rnprobe --config "$A/reticulum" lxmf.delivery <receiver-destination-hex>   # ✅ record RSSI/SNR
 ```
 
@@ -401,6 +402,9 @@ on-air bytes/sec at your settings, set `[lora] raw_bytes_per_sec` to it in **bot
 `config.toml` files, restart both stations, re-run, and confirm money-bearing records are
 paced ahead of bulk.
 
+Also do the two airtime checks in `docs/lora-radio-bringup.md §5`, airtime per frame and what
+the radio does at its limit, and record both in F5.
+
 ### F4. Soak (optional but recommended)
 
 Leave both up at field distance for a multi-hour run pushing a **fresh** bundle periodically
@@ -418,6 +422,8 @@ Fill this table and give it to the human to paste into the tracking issue.
 | SNR (dB) | | |
 | Push → receipt wall-clock | | |
 | Retransmit count | | |
+| Airtime for one frame (s), and bundle size | | |
+| At the airtime limit: held / sent later / dropped, overshoot | | |
 | `field-test-lora.sh` result | PASS / FAIL | PASS / FAIL |
 | New push id on the sender (not a re-push) | | |
 | Bundle ingested on B (Stage 3 green) | yes / no | yes / no |
