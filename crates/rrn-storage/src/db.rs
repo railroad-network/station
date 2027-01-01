@@ -64,6 +64,22 @@ impl Database {
         &self.conn
     }
 
+    /// Whether a transaction is open on this connection, so that a read here can
+    /// see rows that may yet be rolled back.
+    pub fn in_transaction(&self) -> bool {
+        !self.conn.is_autocommit()
+    }
+
+    /// A number that changes when another connection has committed to the
+    /// database since this one last asked. This connection's own writes leave it
+    /// alone.
+    pub fn data_version(&self) -> Result<i64> {
+        let version = self
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        Ok(version)
+    }
+
     /// Returns the active journal mode (e.g. `"wal"` for file DBs, `"memory"`
     /// for in-memory). Primarily for verifying configuration in tests.
     pub fn journal_mode(&self) -> Result<String> {

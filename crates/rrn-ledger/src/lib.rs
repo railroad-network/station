@@ -10,6 +10,8 @@
 //! - [`state`] — the [`state::TransactionState`] lifecycle
 //!   (`Proposed → Confirmed → Settled` / `Cancelled`) and the rules for which
 //!   transitions are legal. State is *derived from the log*, never the reverse.
+//! - [`cache`] — the [`cache::LedgerCache`], which keeps that derived state
+//!   between reads and folds only the entries appended since.
 //! - [`settlement`] — the [`settlement::Settler`], which sweeps confirmed
 //!   transactions whose settlement window has elapsed and moves the Commons,
 //!   plus [`settlement::BalanceView`] for reading log-derived balances.
@@ -66,6 +68,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod cache;
 pub mod contract;
 pub mod credit;
 pub mod dispute;

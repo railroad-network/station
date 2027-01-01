@@ -29,8 +29,9 @@ use rrn_storage::log::AppendLog;
 /// Both balance records are station-signed (ADR-0005). Only a record whose
 /// envelope signer is the community `station` moves a balance: a forged
 /// settlement or contract charge injected via gossip `append_raw` is skipped, so it
-/// can never debit or credit an account here. This is the highest-value pin — this
-/// function is what a wallet balance is read from.
+/// can never debit or credit an account here.
+///
+/// Derives the whole log on every call.
 pub fn balance_of(db: &Database, who: &Address, station: &PublicKey) -> rrn_storage::Result<i64> {
     let snapshot = LedgerSnapshot::derive(&AppendLog::new(db), station).map_err(|e| match e {
         rrn_ledger::Error::Storage(e) => e,

@@ -18,7 +18,10 @@
 //!   (propose for the sender, confirm for a payment request's receiver).
 //!
 //! Each accepted operation appends one signed entry to the log; the engine keeps
-//! no mutable state of its own, deriving everything from the log on demand.
+//! no mutable state of its own, deriving everything from the log, through a
+//! [`LedgerCache`] when it is given one.
+
+use std::sync::Arc;
 
 use rrn_crypto::keypair::Keypair;
 use rrn_storage::db::Database;
@@ -26,6 +29,7 @@ use rrn_storage::log::AppendLog;
 
 use rrn_identity::address::Address;
 
+use crate::cache::{snapshot_of, LedgerCache};
 use crate::credit::{check_floor, CreditConfig};
 use crate::dispute::{dispute_responses, SignedDispute, SignedDisputeResponse};
 use crate::escrow::{
@@ -50,6 +54,7 @@ pub struct Engine<'db> {
     station: Keypair,
     db: &'db Database,
     credit: CreditConfig,
+    cache: Option<&'db LedgerCache>,
 }
 
 impl<'db> Engine<'db> {
@@ -61,7 +66,19 @@ impl<'db> Engine<'db> {
             station,
             db,
             credit: CreditConfig::default(),
+            cache: None,
         }
+    }
+
+    /// Reads the ledger through `cache` instead of deriving it for every
+    /// operation. The cache must be used with this engine's database only.
+    pub fn with_cache(mut self, cache: &'db LedgerCache) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    fn snapshot(&self) -> Result<Arc<LedgerSnapshot>> {
+        snapshot_of(self.cache, self.db, &self.station.public_key())
     }
 
     /// Overrides the credit parameters (the debt floor) this engine enforces.
@@ -155,7 +172,7 @@ impl<'db> Engine<'db> {
     fn snapshot_for_new_proposal(
         &self,
         p: &crate::transaction::TransactionProposal,
-    ) -> Result<LedgerSnapshot> {
+    ) -> Result<Arc<LedgerSnapshot>> {
         // Oracle tier: Phase 1 services Tiers 1 and 2 only. A transaction whose
         // amount (or opt-up) reaches Tier 3+ is refused here, at the front door,
         // so it never reaches the log — value sets the floor and is never lowered
@@ -168,8 +185,7 @@ impl<'db> Engine<'db> {
             });
         }
 
-        let snapshot =
-            LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
+        let snapshot = self.snapshot()?;
 
         // Uniqueness: never process the same proposal twice.
         if snapshot.get(&p.id).is_some() {
@@ -271,8 +287,7 @@ impl<'db> Engine<'db> {
         confirmation.verify().map_err(|_| Error::BadSignature)?;
         let c = &confirmation.payload;
 
-        let snapshot =
-            LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
+        let snapshot = self.snapshot()?;
         let proposal = match snapshot.get(&c.proposal_id) {
             Some(TransactionState::Proposed { proposal }) => proposal,
             Some(TransactionState::Confirmed { .. }) => return Err(Error::AlreadyConfirmed),
@@ -369,8 +384,7 @@ impl<'db> Engine<'db> {
             });
         }
 
-        let snapshot =
-            LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
+        let snapshot = self.snapshot()?;
 
         // Nonce ordering: exactly the member's next, shared with proposals.
         let expected = snapshot.next_nonce(&r.member.public_key().to_bytes());
@@ -467,8 +481,7 @@ impl<'db> Engine<'db> {
             return Err(Error::FutureDated);
         }
 
-        let snapshot =
-            LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
+        let snapshot = self.snapshot()?;
         let state = snapshot
             .certificate(&r.cert_id)
             .ok_or(Error::UnknownCertificate)?;
@@ -501,8 +514,7 @@ impl<'db> Engine<'db> {
         reason: CancelReason,
         now: i64,
     ) -> Result<()> {
-        let snapshot =
-            LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
+        let snapshot = self.snapshot()?;
         match snapshot.get(tx_id) {
             Some(TransactionState::Proposed { .. }) => {}
             Some(TransactionState::Confirmed { .. }) => return Err(Error::AlreadyConfirmed),
@@ -544,8 +556,7 @@ impl<'db> Engine<'db> {
             return Err(Error::DisputeReasonTooLong);
         }
 
-        let snapshot =
-            LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
+        let snapshot = self.snapshot()?;
         // The window now runs from confirmation *admission* (below), not from any
         // field of the confirmation record, so only the proposal is bound here.
         let proposal = match snapshot.get(&d.proposal_id) {
@@ -606,8 +617,7 @@ impl<'db> Engine<'db> {
     /// Deciding *which* outcome applies is the dispute layer's job; this method is
     /// the ledger primitive that enacts an upheld ruling.
     pub fn uphold_dispute(&mut self, tx_id: &TransactionId, now: i64) -> Result<()> {
-        let snapshot =
-            LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
+        let snapshot = self.snapshot()?;
         match snapshot.get(tx_id) {
             Some(TransactionState::Disputed { .. }) => {}
             Some(_) => return Err(Error::NotDisputed),
@@ -646,8 +656,7 @@ impl<'db> Engine<'db> {
             return Err(Error::FutureDated);
         }
 
-        let snapshot =
-            LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
+        let snapshot = self.snapshot()?;
         let proposal = match snapshot.get(&r.proposal_id) {
             Some(TransactionState::Disputed { proposal, .. }) => proposal,
             Some(_) => return Err(Error::NotDisputed),
@@ -679,8 +688,7 @@ impl<'db> Engine<'db> {
 
     /// The current derived state of a transaction, or `None` if unknown.
     pub fn get_state(&self, tx_id: &TransactionId) -> Result<Option<TransactionState>> {
-        let snapshot =
-            LedgerSnapshot::derive(&AppendLog::new(self.db), &self.station.public_key())?;
+        let snapshot = self.snapshot()?;
         Ok(snapshot.get(tx_id).cloned())
     }
 }
