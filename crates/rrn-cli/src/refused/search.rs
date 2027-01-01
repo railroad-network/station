@@ -95,6 +95,8 @@ enum Flaw {
     ForgetsCertificateSpends,
     /// Keeps no record of a refused confirmation of a payment request.
     ForgetsConfirmations,
+    /// Keeps no record of an ordinary payment the member dropped.
+    ForgetsAbandoned,
     /// Signs an ordinary payment beside a refused cert-backed spend.
     OrdinaryBesideCertificate,
     /// Signs a second cert-backed spend beside a refused one.
@@ -131,6 +133,8 @@ enum Shown {
     Retrying,
     /// Refused, its row closed.
     Refused,
+    /// Dropped by the member: its row takes only an admission.
+    Abandoned,
 }
 
 impl Payment {
@@ -145,6 +149,9 @@ impl Payment {
 
     /// How its row stands once the wallet reads `answer`.
     fn read(self, shown: Shown, answer: Answer) -> Shown {
+        if shown == Shown::Abandoned && matches!(answer, Answer::Admitted | Answer::Known) {
+            return Shown::Admitted;
+        }
         if !self.open(shown) {
             return shown;
         }
@@ -227,6 +234,9 @@ struct Search {
     scene: Scene,
     flaw: Flaw,
     most_payments: usize,
+    /// Whether the member also drops queued ordinary payments, which makes the
+    /// space far larger.
+    drops: bool,
     station: Keypair,
     payer: Keypair,
     payees: [Keypair; 3],
@@ -279,6 +289,7 @@ impl Search {
             scene,
             flaw,
             most_payments,
+            drops: false,
             station: Keypair::generate(),
             payer,
             payees,
@@ -289,6 +300,13 @@ impl Search {
         };
         search.cert = search.world().1;
         search
+    }
+
+    fn dropping(scene: Scene, flaw: Flaw, most_payments: usize) -> Self {
+        Self {
+            drops: true,
+            ..Self::new(scene, flaw, most_payments)
+        }
     }
 
     fn engine<'db>(&self, db: &'db Database) -> Engine<'db> {
@@ -576,7 +594,9 @@ impl Search {
                 .peekable();
             let first = earlier.peek().is_none();
             if (first && bill != 1)
-                || !earlier.all(|shown| matches!(shown, Shown::Refused | Shown::Retrying))
+                || !earlier.all(|shown| {
+                    matches!(shown, Shown::Refused | Shown::Retrying | Shown::Abandoned)
+                })
             {
                 continue;
             }
@@ -618,6 +638,26 @@ impl Search {
                 }
                 next.push(n);
             }
+        }
+    }
+
+    /// The member drops a queued ordinary payment.
+    fn abandons(&self, s: &State, next: &mut Vec<State>) {
+        if !self.drops {
+            return;
+        }
+        for (i, p) in s.signed.iter().enumerate() {
+            if !p.numbered() || s.shown[i] != Shown::Pending {
+                continue;
+            }
+            let mut n = s.clone();
+            n.shown[i] = Shown::Abandoned;
+            // The lowest the station's next number can have been heard to be,
+            // which frees the most.
+            if self.flaw != Flaw::ForgetsAbandoned {
+                n.wallet.abandoned(self.facts(*p), 0);
+            }
+            next.push(n);
         }
     }
 
@@ -700,7 +740,7 @@ impl Search {
         s.signed
             .iter()
             .zip(&s.shown)
-            .filter(|(p, shown)| p.open(**shown))
+            .filter(|(p, shown)| p.open(**shown) || **shown == Shown::Abandoned)
             .filter(|(p, _)| {
                 !matches!(
                     (self.flaw, p.how),
@@ -805,6 +845,7 @@ impl Search {
         while let Some(s) = queue.pop_front() {
             let mut next = Vec::new();
             self.payments(&s, &mut next, &mut seen);
+            self.abandons(&s, &mut next);
             self.deliveries(&s, &mut next);
             self.receivers(&s, &mut next, &mut seen);
             self.receipts(&s, &mut next);
@@ -940,6 +981,22 @@ fn without_the_guard_the_search_finds_a_bill_paid_twice() {
     pays_twice(Scene::Gap, Flaw::NoGuard, 4);
     pays_twice(Scene::SlowClock, Flaw::NoGuard, 3);
     pays_twice(Scene::Request, Flaw::NoGuard, 3);
+}
+
+/// The member drops queued payments too, and the dropped copies can still
+/// arrive.
+#[test]
+fn no_bill_is_paid_twice_after_a_payment_is_abandoned() {
+    let seen = Search::dropping(Scene::Floor, Flaw::None, 2)
+        .run()
+        .unwrap_or_else(|broken| panic!("{broken:?}"));
+    assert!(seen.refused_to_sign > 0);
+}
+
+#[test]
+fn an_abandoned_payment_has_to_be_kept() {
+    let found = Search::dropping(Scene::Floor, Flaw::ForgetsAbandoned, 2).run();
+    assert!(matches!(found, Err(Broken::PaidTwice(_))));
 }
 
 #[test]

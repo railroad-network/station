@@ -51,6 +51,8 @@ use rrn_storage::log::AppendLog;
 use rrn_storage::outbox::OutboxStore;
 use rrn_storage::wallet_meta::WalletMeta;
 
+mod two_copies;
+
 const RRN: &str = env!("CARGO_BIN_EXE_rrn");
 const GUARD_DIR_ENV: &str = "RRN_WALLET_GUARD_DIR";
 const PASS: &str = "wallet-e2e-pass";
@@ -478,7 +480,7 @@ async fn online_round_trip_admits_and_advances_cursor() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restore_reanchors_and_never_forks() {
+async fn restore_reanchors_above_what_the_station_has_seen() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
     let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
@@ -512,14 +514,11 @@ async fn restore_reanchors_and_never_forks() {
     assert_eq!(synced["chain_state"], "anchored");
     assert!(synced["reanchored"].as_bool().unwrap());
 
-    // A pay after re-anchor admits, and the station records NO fork.
+    // A pay after re-anchor admits, above every position the station has seen.
     wjson(&home2, &["pay", &h.station_addr, "1.00"]).await;
     let submitted = wjson(&home2, &["submit"]).await;
     assert_eq!(submitted["applied"].as_u64().unwrap(), 1);
-    assert!(
-        !station_recorded_fork(&h.station_data_dir(), &member),
-        "no outbox fork must be recorded"
-    );
+    assert!(station_holds_the_head_of(&h, &home2));
     h.shutdown().await;
 }
 
@@ -2812,10 +2811,7 @@ async fn whole_home_restore_is_caught_and_reanchors_without_a_fork() {
     wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
     let submitted = wjson(&home, &["submit"]).await;
     assert_eq!(submitted["applied"].as_u64().unwrap(), 1);
-    assert!(
-        !station_recorded_fork(&h.station_data_dir(), &member),
-        "no outbox fork must be recorded"
-    );
+    assert!(station_holds_the_head_of(&h, &home));
     let status = wjson(&home, &["status"]).await;
     assert_eq!(status["head_position"], 2);
     h.shutdown().await;
@@ -2852,7 +2848,7 @@ async fn a_copy_that_falls_behind_again_catches_up() {
     wjson(&copy, &["pay", &h.station_addr, "1.00"]).await;
     let submitted = wjson(&copy, &["submit"]).await;
     assert_eq!(submitted["applied"], 1, "{submitted}");
-    assert!(!station_recorded_fork(&h.station_data_dir(), &member));
+    assert!(station_holds_the_head_of(&h, &copy));
     h.shutdown().await;
 }
 
@@ -2874,22 +2870,19 @@ async fn a_record_pending_below_two_anchors_is_kept_and_named() {
     wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
     wjson(&home, &["submit"]).await;
 
-    // Both heads are at one position: this one cannot catch up yet.
+    // Both heads are at one position: the first `sync` asks for a second.
     let level = wjson(&copy, &["sync"]).await;
-    let blocked = level["blocked"].as_str().unwrap_or_default();
-    assert!(blocked.contains("Do not `submit`"), "{level}");
+    assert_eq!(level["chain_state"], "unknown", "{level}");
+    wjson(&copy, &["sync"]).await;
 
     for round in 1..=2 {
         wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
         wjson(&home, &["submit"]).await;
-        // Blocked already, the first `sync` re-anchors; otherwise the second.
-        let mut synced = wjson(&copy, &["sync"]).await;
-        if synced["reanchored"] != true {
-            synced = wjson(&copy, &["sync"]).await;
-        }
+        let told = wjson(&copy, &["sync"]).await;
+        let waiting = told["waiting_payments"].as_array().unwrap();
+        assert_eq!(waiting.len(), 1, "round {round}: {told}");
+        let synced = wjson(&copy, &["sync"]).await;
         assert_eq!(synced["reanchored"], true, "round {round}: {synced}");
-        let below = synced["pending_below_anchor"].as_array().unwrap();
-        assert_eq!(below.len(), 1, "round {round}: {synced}");
         assert_eq!(pending_rows(&copy, &member), 1, "round {round}");
     }
     h.shutdown().await;
@@ -2921,99 +2914,6 @@ async fn a_fresh_home_that_cannot_be_anchored_does_not_sign() {
 
     let refused = wfail(&home, Some(PASS), &["pay", &h.station_addr, "1.00"]).await;
     assert!(refused.contains("re-anchor"), "got: {refused}");
-    h.shutdown().await;
-}
-
-/// Two copies at one position, and the one left behind has nothing queued there:
-/// there is nothing to warn it off delivering.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_block_with_nothing_queued_does_not_warn_of_delivery() {
-    let h = Harness::start(false).await;
-    let dir = tempfile::tempdir().unwrap();
-    let (home, member) = init_wallet(&dir.path().join("a"), "w", &h.station_addr).await;
-    pair_and_confirm(&h, &home, &member).await;
-    wjson(&home, &["sync"]).await;
-    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
-    wjson(&home, &["submit"]).await;
-    let copy = dir.path().join("b").join("w");
-    copy_home(&home, &copy);
-    wjson(&copy, &["sync"]).await;
-    let queued = wjson(&copy, &["vote", &"ab".repeat(32), "yes"]).await;
-    let shown = wjson(&copy, &["show", "--pending"]).await;
-    let hash = shown["rows"][0]["record_hash"].as_str();
-    assert!(hash.is_some(), "{queued} {shown}");
-    wjson(&copy, &["abandon", hash.unwrap()]).await;
-    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
-    wjson(&home, &["submit"]).await;
-
-    let level = wjson(&copy, &["sync"]).await;
-    let blocked = level["blocked"].as_str().unwrap_or_default();
-    assert!(
-        blocked.contains("do not sign") && !blocked.contains("`submit`"),
-        "{level}"
-    );
-    h.shutdown().await;
-}
-
-/// The warning stays while anything is queued, though the record at the head
-/// has been abandoned: one below it still conflicts.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_block_over_an_abandoned_head_still_warns_of_what_is_queued() {
-    let h = Harness::start(false).await;
-    let dir = tempfile::tempdir().unwrap();
-    let (home, member) = init_wallet(&dir.path().join("a"), "w", &h.station_addr).await;
-    pair_and_confirm(&h, &home, &member).await;
-    wjson(&home, &["sync"]).await;
-    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
-    wjson(&home, &["submit"]).await;
-    let copy = dir.path().join("b").join("w");
-    copy_home(&home, &copy);
-    wjson(&copy, &["sync"]).await;
-    wjson(&copy, &["pay", &h.station_addr, "2.00"]).await;
-    wjson(&copy, &["vote", &"ab".repeat(32), "yes"]).await;
-    let shown = wjson(&copy, &["show", "--pending"]).await;
-    let vote = shown["rows"][1]["record_hash"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    wjson(&copy, &["abandon", &vote]).await;
-    for _ in 0..2 {
-        wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
-        wjson(&home, &["submit"]).await;
-    }
-
-    let level = wjson(&copy, &["sync"]).await;
-    let blocked = level["blocked"].as_str().unwrap_or_default();
-    assert!(blocked.contains("Do not `submit`"), "{level}");
-    h.shutdown().await;
-}
-
-/// The same warning where it is this machine's guard that holds the other
-/// record: a copy brought over with one queued at a position already signed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_copy_brought_to_a_machine_that_signed_otherwise_is_warned_off_delivering() {
-    let h = Harness::start(false).await;
-    let dir = tempfile::tempdir().unwrap();
-    let (home, member) = init_wallet(&dir.path().join("a"), "w", &h.station_addr).await;
-    pair_and_confirm(&h, &home, &member).await;
-    wjson(&home, &["sync"]).await;
-    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
-    wjson(&home, &["submit"]).await;
-    let away = dir.path().join("b").join("w");
-    copy_home(&home, &away);
-    wjson(&away, &["sync"]).await;
-    wjson(&away, &["pay", &h.station_addr, "2.00"]).await;
-    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
-    wjson(&home, &["submit"]).await;
-
-    let brought = dir.path().join("a").join("w2");
-    copy_home(&away, &brought);
-    let synced = wjson(&brought, &["sync"]).await;
-    let blocked = synced["blocked"].as_str().unwrap_or_default();
-    assert!(
-        blocked.contains("on this machine") && blocked.contains("Do not `submit`"),
-        "{synced}"
-    );
     h.shutdown().await;
 }
 
@@ -3759,7 +3659,7 @@ async fn phone_export_restores_and_starts_a_chain_on_the_writer() {
     assert_eq!(submitted["applied"].as_u64().unwrap(), 1);
     let status = wjson(&home, &["status"]).await;
     assert_eq!(status["head_position"], 0);
-    assert!(!station_recorded_fork(&h.station_data_dir(), &member));
+    assert!(station_holds_the_head_of(&h, &home));
 
     let stderr = wfail(&home, Some(PASS), &["sync", "--start-new-chain"]).await;
     assert!(stderr.contains("applies only when"), "got: {stderr}");
@@ -4353,13 +4253,13 @@ async fn in_place_overwrite_restore_is_caught_by_the_guard() {
     for name in ["member.rrnwallet", "wallet.db"] {
         std::fs::write(home.join(name), std::fs::read(backup.join(name)).unwrap()).unwrap();
     }
-    assert_restored_home_is_caught_by_the_guard(&h, &home, &member).await;
+    assert_restored_home_is_caught_by_the_guard(&h, &home).await;
     h.shutdown().await;
 }
 
 /// A home restored over itself after further use: the guard, not the
-/// binding, demotes it, and one sync re-anchors it with no fork.
-async fn assert_restored_home_is_caught_by_the_guard(h: &Harness, home: &Path, member: &str) {
+/// binding, demotes it, and one sync re-anchors it.
+async fn assert_restored_home_is_caught_by_the_guard(h: &Harness, home: &Path) {
     let (ok, stdout, stderr) = run_wallet(home, Some(PASS), &["status"]);
     assert!(ok, "{stderr}");
     let status: serde_json::Value = serde_json::from_str(&stdout).unwrap();
@@ -4378,10 +4278,7 @@ async fn assert_restored_home_is_caught_by_the_guard(h: &Harness, home: &Path, m
     wjson(home, &["pay", &h.station_addr, "1.00"]).await;
     let submitted = wjson(home, &["submit"]).await;
     assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
-    assert!(
-        !station_recorded_fork(&h.station_data_dir(), member),
-        "no outbox fork must be recorded"
-    );
+    assert!(station_holds_the_head_of(h, home));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4447,7 +4344,7 @@ async fn start_new_chain_above_abandoned_records(h: &Harness, home: &Path) {
 async fn an_upgraded_home_with_only_abandoned_records_can_start_a_new_chain() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
-    let (home, member, _) = abandoned_only_home(&h, dir.path()).await;
+    let (home, _, _) = abandoned_only_home(&h, dir.path()).await;
     {
         let db = Database::open(&home.join("wallet.db")).unwrap();
         WalletMeta::new(&db).delete("instance_binding").unwrap();
@@ -4456,7 +4353,7 @@ async fn an_upgraded_home_with_only_abandoned_records_can_start_a_new_chain() {
     assert_eq!(status["unknown_reason"], "upgraded");
 
     start_new_chain_above_abandoned_records(&h, &home).await;
-    assert!(!station_recorded_fork(&h.station_data_dir(), &member));
+    assert!(station_holds_the_head_of(&h, &home));
     h.shutdown().await;
 }
 
@@ -4464,7 +4361,7 @@ async fn an_upgraded_home_with_only_abandoned_records_can_start_a_new_chain() {
 async fn a_moved_home_with_only_abandoned_records_can_start_a_new_chain() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
-    let (home, member, carried) = abandoned_only_home(&h, dir.path()).await;
+    let (home, _, carried) = abandoned_only_home(&h, dir.path()).await;
     let moved = dir.path().join("moved");
     std::fs::rename(&home, &moved).unwrap();
     let status = wjson(&moved, &["status"]).await;
@@ -4472,10 +4369,7 @@ async fn a_moved_home_with_only_abandoned_records_can_start_a_new_chain() {
 
     start_new_chain_above_abandoned_records(&h, &moved).await;
     courier_submits(&h, &carried).await;
-    assert!(
-        !station_recorded_fork(&h.station_data_dir(), &member),
-        "the abandoned vote arriving late keeps its own position"
-    );
+    assert!(station_holds_the_head_of(&h, &moved));
     h.shutdown().await;
 }
 
@@ -4504,7 +4398,7 @@ async fn a_demoted_home_with_pending_records_must_deliver_them_first() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restoring_only_the_key_on_this_machine_anchors_on_the_guard_and_never_forks() {
+async fn restoring_only_the_key_on_this_machine_anchors_on_the_guard() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
     let (home, member, carried) = abandoned_only_home(&h, dir.path()).await;
@@ -4522,16 +4416,12 @@ async fn restoring_only_the_key_on_this_machine_anchors_on_the_guard_and_never_f
     let status = wjson(&fresh, &["status"]).await;
     assert_eq!(status["head_position"], 1, "above the guarded vote");
     courier_submits(&h, &carried).await;
-    assert!(
-        !station_recorded_fork(&h.station_data_dir(), &member),
-        "the guard keeps the abandoned position 0, so a late delivery does not fork"
-    );
+    assert!(station_holds_the_head_of(&h, &fresh));
     h.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restoring_only_the_key_on_another_machine_restarts_at_zero_and_forks_with_a_late_abandoned_record(
-) {
+async fn a_late_abandoned_record_beside_a_chain_restarted_at_zero_is_no_offence() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
     let (home, member, carried) = abandoned_only_home(&h, dir.path()).await;
@@ -4545,11 +4435,10 @@ async fn restoring_only_the_key_on_another_machine_restarts_at_zero_and_forks_wi
     wjson(&fresh, &["pay", &h.station_addr, "1.00"]).await;
     let submitted = wjson(&fresh, &["submit"]).await;
     assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
+    // The key alone forgets the abandoned position 0, which the late delivery
+    // then uses a second time.
     courier_submits(&h, &carried).await;
-    assert!(
-        station_recorded_fork(&h.station_data_dir(), &member),
-        "the key alone forgets the abandoned position 0, so a late delivery forks"
-    );
+    assert_eq!(equivocations(&h), 0);
     h.shutdown().await;
 }
 
@@ -4621,7 +4510,7 @@ async fn start_new_chain_is_refused_while_the_guard_is_unreadable() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_homes_of_one_key_on_one_machine_never_fork() {
+async fn two_homes_of_one_key_on_one_machine_chain_past_each_other() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
     let (a, member) = init_wallet(dir.path(), "a", &h.station_addr).await;
@@ -4654,10 +4543,7 @@ async fn two_homes_of_one_key_on_one_machine_never_fork() {
 
     wjson(&a, &["submit"]).await;
     wjson(&b, &["submit"]).await;
-    assert!(
-        !station_recorded_fork(&h.station_data_dir(), &member),
-        "no outbox fork must be recorded"
-    );
+    assert!(station_holds_the_head_of(&h, &b));
     h.shutdown().await;
 }
 
@@ -4762,7 +4648,7 @@ async fn a_guard_one_ahead_after_a_crash_reanchors_and_warns() {
     let submitted = wjson(&home, &["submit"]).await;
     assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
     assert_eq!(wjson(&home, &["status"]).await["head_position"], 2);
-    assert!(!station_recorded_fork(&h.station_data_dir(), &member));
+    assert!(station_holds_the_head_of(&h, &home));
     h.shutdown().await;
 }
 
@@ -4783,7 +4669,7 @@ fn write_guard(home: &Path, member: &str, position: u64, entry_hash: &[u8; 32]) 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_guard_with_another_record_at_the_head_blocks_signing() {
+async fn a_guard_with_another_record_at_the_head_blocks_signing_once() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
     let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
@@ -4800,8 +4686,7 @@ async fn a_guard_with_another_record_at_the_head_blocks_signing() {
     assert!(
         synced["blocked"]
             .as_str()
-            .unwrap_or_default()
-            .contains("signed a different record at position 0"),
+            .is_some_and(|b| b.contains("Another copy of your key has signed")),
         "{synced}"
     );
     let stderr = wfail(&home, Some(PASS), &["pay", &h.station_addr, "1.00"]).await;
@@ -4811,6 +4696,8 @@ async fn a_guard_with_another_record_at_the_head_blocks_signing() {
         other_copy,
         "the other copy's guard is kept"
     );
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "anchored", "{synced}");
     h.shutdown().await;
 }
 
@@ -4906,7 +4793,7 @@ async fn wallet_backup_restores_as_unknown_restored() {
     wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
     let submitted = wjson(&home, &["submit"]).await;
     assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
-    assert!(!station_recorded_fork(&h.station_data_dir(), &member));
+    assert!(station_holds_the_head_of(&h, &home));
     h.shutdown().await;
 }
 
@@ -5072,7 +4959,7 @@ async fn a_recreated_home_that_reuses_the_inode_is_caught() {
     wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
     let submitted = wjson(&home, &["submit"]).await;
     assert_eq!(submitted["applied"].as_u64().unwrap(), 1, "{submitted}");
-    assert!(!station_recorded_fork(&h.station_data_dir(), &member));
+    assert!(station_holds_the_head_of(&h, &home));
     h.shutdown().await;
 }
 
@@ -5090,7 +4977,7 @@ async fn second_device(h: &Harness, dir: &Path, home: &Path, member: &str) -> Pa
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn station_ahead_of_an_anchored_home_blocks_then_reanchors_naming_pending_records() {
+async fn station_ahead_of_an_anchored_home_blocks_once_naming_what_waits() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
     let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
@@ -5111,24 +4998,24 @@ async fn station_ahead_of_an_anchored_home_blocks_then_reanchors_naming_pending_
     assert!(
         synced["blocked"]
             .as_str()
-            .is_some_and(|b| b.contains("again to re-anchor onto the station's head")),
+            .is_some_and(|b| b.contains("again to go on from here")),
         "{synced}"
     );
+    let waiting = synced["waiting_payments"].as_array().unwrap();
+    assert_eq!(waiting.len(), 1, "{synced}");
+    assert_eq!(waiting[0]["amount_centi"], 300);
     let stderr = wfail(&home, Some(PASS), &["sync", "--start-new-chain"]).await;
     assert!(stderr.contains("applies only when"), "got: {stderr}");
 
     let synced = wjson(&home, &["sync"]).await;
     assert_eq!(synced["chain_state"], "anchored", "{synced}");
     assert_eq!(synced["reanchored"], true);
-    let below = synced["pending_below_anchor"].as_array().unwrap();
-    assert_eq!(below.len(), 1, "{synced}");
-    assert_eq!(below[0]["position"], 1);
-    assert_eq!(below[0]["record_kind"], "rrn.tx.proposal");
+    assert_eq!(synced["other_copy"], serde_json::Value::Null, "{synced}");
     h.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_different_record_at_the_head_position_blocks_signing() {
+async fn a_different_record_at_the_head_position_blocks_signing_once() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
     let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
@@ -5142,18 +5029,18 @@ async fn a_different_record_at_the_head_position_blocks_signing() {
     wjson(&other, &["pay", &h.station_addr, "2.00"]).await;
     wjson(&other, &["submit"]).await;
 
-    for _ in 0..2 {
-        let synced = wjson(&home, &["sync"]).await;
-        assert_eq!(synced["chain_state"], "unknown", "{synced}");
-        assert!(
-            synced["blocked"]
-                .as_str()
-                .is_some_and(|b| b.contains("different record at position 1")),
-            "{synced}"
-        );
-    }
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "unknown", "{synced}");
+    assert!(
+        synced["other_copy"]
+            .as_str()
+            .is_some_and(|w| w.contains("Another copy of your key has signed")),
+        "{synced}"
+    );
     let stderr = wfail(&home, Some(PASS), &["pay", &h.station_addr, "1.00"]).await;
     assert!(stderr.contains("re-anchor"), "got: {stderr}");
+    let synced = wjson(&home, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "anchored", "{synced}");
     h.shutdown().await;
 }
 
@@ -5166,14 +5053,17 @@ impl Harness {
     }
 }
 
-/// Whether the station recorded an outbox fork for `member` at any position.
-fn station_recorded_fork(station_dir: &Path, member: &str) -> bool {
-    let db = Database::open(&station_dir.join("station.db")).unwrap();
-    let author = member.parse::<Address>().unwrap().public_key().to_bytes();
-    let dtn = rrn_storage::dtn::DtnStore::new(&db);
-    // A fork, if any, sits at some position below the highest seen; scan a small
-    // range (the tests never build long chains).
-    (0..16).any(|pos| dtn.fork_at(&author, pos).unwrap().is_some())
+/// Whether the station holds this home's own entry at the position of its
+/// head: the home did not sign at a position the station had already seen.
+fn station_holds_the_head_of(h: &Harness, home: &Path) -> bool {
+    let author = member_key(home).public_key().to_bytes();
+    let wallet = Database::open(&home.join("wallet.db")).unwrap();
+    let head = OutboxStore::new(&wallet).head(&author).unwrap().unwrap();
+    let station = Database::open(&h.station_data_dir().join("station.db")).unwrap();
+    rrn_storage::dtn::DtnStore::new(&station)
+        .highest_seen(&author)
+        .unwrap()
+        .is_some_and(|seen| (seen.position, seen.entry_hash) == (head.position, head.entry_hash))
 }
 
 /// Runs `rrn --socket S --format json paper <args>`.
@@ -5208,40 +5098,52 @@ async fn charter_with_founders(h: &Harness, founders: &[&Path]) {
     .await;
 }
 
-async fn record_outbox_fork(h: &Harness, at: i64) -> String {
+/// Records two spends past one certificate's cap, at `at`, and returns the case
+/// the station opens.
+async fn record_overspend(h: &Harness, at: i64) -> String {
     let subject = Keypair::generate();
     let addr = Address::from_public_key(subject.public_key());
-    for amount in [100, 200] {
-        let prop = SignedProposal::sign(
-            TransactionProposal::new(
-                addr,
-                h.station_addr.parse().unwrap(),
-                amount,
-                None,
-                0,
-                at,
-                at + 100_000,
-            ),
-            &subject,
-        );
-        let entry = OutboxEntry::wrapping(addr, 0, Hash::from_bytes([0u8; 32]), &prop, at);
-        let bundle = Bundle::new(
-            vec![EntryEnvelope::from_signed(&SignedPayload::sign(
-                entry, &subject,
-            ))],
+    socket_call(
+        &h.client(),
+        "enroll",
+        serde_json::json!({ "address": addr.to_string() }),
+    )
+    .await;
+    let db = Database::open(&h._dir.path().join("station.db")).unwrap();
+    let request = CertificateRequest::new(addr, 250, 0, at);
+    let cert = Engine::new(&db, station_key(h))
+        .submit_certificate_request(SignedPayload::sign(request, &subject), at)
+        .unwrap()
+        .payload
+        .cert_id;
+    let mut entries = Vec::new();
+    for (position, amount) in [(0, 100), (1, 200)] {
+        let spend = TransactionProposal::new(
+            addr,
+            h.station_addr.parse().unwrap(),
+            amount,
+            None,
+            position,
             at,
+            at + 100_000,
         )
-        .encode();
-        socket_call(
-            &h.client(),
-            "bundle_submit",
-            serde_json::json!({ "bundle_hex": hex(&bundle) }),
-        )
-        .await;
+        .with_certificate(cert);
+        let spend = SignedProposal::sign(spend, &subject);
+        let entry = OutboxEntry::wrapping(addr, position, Hash::from_bytes([0u8; 32]), &spend, at);
+        entries.push(EntryEnvelope::from_signed(&SignedPayload::sign(
+            entry, &subject,
+        )));
     }
+    let bundle = Bundle::new(entries, at).encode();
+    socket_call(
+        &h.client(),
+        "bundle_submit",
+        serde_json::json!({ "bundle_hex": hex(&bundle) }),
+    )
+    .await;
     let cases = socket_call(&h.client(), "equivocation_cases", serde_json::json!({})).await;
     let cases = cases["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 1, "the fork opens one case: {cases:?}");
+    assert_eq!(cases.len(), 1, "the overspend opens one case: {cases:?}");
     cases[0]["case_id"].as_str().unwrap().to_string()
 }
 
@@ -5262,14 +5164,13 @@ async fn a_juror_is_shown_the_proof_and_nobody_without_a_part_is() {
     let (third, _) = init_wallet(dir.path(), "j3", &h.station_addr).await;
     let (outsider, outsider_addr) = init_wallet(dir.path(), "o", &h.station_addr).await;
     charter_with_founders(&h, &[&juror, &other, &third]).await;
-    let case_id = record_outbox_fork(&h, now_secs()).await;
+    let case_id = record_overspend(&h, now_secs()).await;
     pair_and_confirm(&h, &juror, &juror_addr).await;
     pair_and_confirm(&h, &outsider, &outsider_addr).await;
 
     let shown = wjson(&juror, &["equivocation", "show", &case_id]).await;
     let proof = &shown["proof"][0];
     assert_eq!(proof["status"], "checked", "{shown}");
-    assert_eq!(proof["position"], 0);
     let amounts: Vec<_> = proof["items"]
         .as_array()
         .unwrap()
@@ -5292,9 +5193,9 @@ async fn a_juror_is_shown_the_proof_and_nobody_without_a_part_is() {
     .await;
     assert!(refused.contains("private"), "got: {refused}");
 
-    // The juror reads the two records before the ballot is sent.
+    // The juror reads the two spends before the ballot is sent.
     let said = wsaid(&juror, &["equivocation", "rule", &case_id, "overturn"]).await;
-    for part in ["1.00", "2.00", "position 0", &h.station_addr] {
+    for part in ["1.00", "2.00", "3.00", &h.station_addr] {
         assert!(said.contains(part), "no {part:?} in: {said}");
     }
     h.shutdown().await;
@@ -5323,7 +5224,7 @@ async fn two_wallet_jurors_decide_an_equivocation_case_without_the_operator() {
     );
 
     charter_with_founders(&h, &[&home1, &home2, &home3]).await;
-    let case_id = record_outbox_fork(&h, now_secs()).await;
+    let case_id = record_overspend(&h, now_secs()).await;
     for (home, addr) in [
         (&home1, &juror1),
         (&home2, &juror2),
@@ -5397,7 +5298,7 @@ async fn a_wallet_reseats_a_lapsed_equivocation_case_in_its_next_round() {
     let (home2, juror2) = init_wallet(dir.path(), "j2", &h.station_addr).await;
     let (home3, _) = init_wallet(dir.path(), "j3", &h.station_addr).await;
     charter_with_founders(&h, &[&home1, &home2, &home3]).await;
-    let case_id = record_outbox_fork(&h, opened).await;
+    let case_id = record_overspend(&h, opened).await;
     h.station.clock().set(now_secs());
     pair_and_confirm(&h, &home1, &juror1).await;
     pair_and_confirm(&h, &home2, &juror2).await;
@@ -6041,7 +5942,7 @@ fn equivocations(h: &Harness) -> usize {
 
 /// After a re-anchor, the old entries sit where the other copy signed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn confirming_again_after_a_re_anchor_forks_nothing() {
+async fn confirming_again_after_a_re_anchor_signs_above_it() {
     let o = Offline::new().await;
     let (tx_id, voucher, _) = o.pay("2.00").await;
     o.confirm(&voucher).await;
@@ -6059,73 +5960,6 @@ async fn confirming_again_after_a_re_anchor_forks_nothing() {
 
     assert_eq!(equivocations(&o.h), 0);
     assert!(o.confirmed(&tx_id));
-    o.h.shutdown().await;
-}
-
-/// Until `sync` re-anchors, a new entry could sit where the other copy signed
-/// too.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_forked_payment_is_carried_anew_only_after_a_re_anchor() {
-    let o = Offline::new().await;
-    let (tx_id, voucher, _) = o.pay("2.00").await;
-    another_copy_signs(&o.h, &o.receiver, 6).await;
-    o.confirm(&voucher).await;
-    let said = wsaid(&o.receiver, &["submit"]).await;
-    assert!(said.contains("rrn wallet sync"), "got: {said}");
-    // The station has no payment to confirm by id: only the voucher works, and
-    // only after a re-anchor.
-    for needed in ["with `--from`", "refused again", "ask the payer"] {
-        assert!(said.contains(needed), "no {needed:?} in: {said}");
-    }
-    let recorded = equivocations(&o.h);
-
-    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
-    o.confirm(&voucher).await;
-    let said = wsaid(&o.receiver, &["submit"]).await;
-    assert!(said.contains("rrn wallet sync"), "said again: {said:?}");
-    assert_eq!(equivocations(&o.h), recorded);
-
-    wjson(&o.receiver, &["sync"]).await;
-    wjson(&o.receiver, &["sync"]).await;
-    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
-    o.confirm(&voucher).await;
-    // The station's queued copy of the refusal is of the old entry.
-    let said = wsaid(&o.receiver, &["sync"]).await;
-    assert!(!said.contains("outbox-fork"), "got: {said}");
-    wjson(&o.receiver, &["submit"]).await;
-
-    assert!(o.confirmed(&tx_id));
-    assert_eq!(equivocations(&o.h), recorded);
-    o.h.shutdown().await;
-}
-
-/// One receipt can both kill a payment and refuse its confirmation as a fork.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_forked_confirmation_of_a_dead_payment_is_not_said_to_confirm_again() {
-    let o = Offline::new().await;
-    // A confirmation still waiting for its payment keeps the later rows listed.
-    let earlier = wjson(&o.payer, &["pay", &o.receiver_addr, "1.00"]).await;
-    let earlier = earlier["tx_id"].as_str().unwrap();
-    let note = note_from(&o.payer, earlier, &o.dir.path().join("note.txt")).await;
-    wjson(&o.receiver, &["confirm", "--from", &note, "--unbacked"]).await;
-    let (_, voucher, _) = o.pay("2.00").await;
-    o.confirm(&voucher).await;
-    // Another copy signed at the confirmation's position, not the payment's.
-    seed_outbox_chain(&o.h, &member_key(&o.receiver), 2..3).await;
-    let now = o.h.station.clock().now();
-    o.h.station.clock().set(now + 60 * 86_400);
-    let receipt = paper_receipt(&o.h, &o.receiver).await;
-    let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
-
-    let said = wsaid(&o.receiver, &apply).await;
-
-    assert!(said.contains("have not been paid"), "got: {said}");
-    assert!(!said.contains("rrn wallet confirm"), "got: {said}");
-
-    // Confirming again puts both back, and the same receipt is read again.
-    o.confirm(&voucher).await;
-    let said = wsaid(&o.receiver, &apply).await;
-    assert!(!said.contains("rrn wallet confirm"), "got: {said}");
     o.h.shutdown().await;
 }
 
@@ -6555,364 +6389,6 @@ async fn an_expired_voucher_over_its_cap_is_still_refused() {
     assert!(stderr.contains("refused (overspent)"), "got: {stderr}");
     assert_eq!(pending_rows(&receiver, &receiver_addr), 0);
     h.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_confirmation_refused_as_a_fork_says_what_to_do() {
-    let h = Harness::start(false).await;
-    let dir = tempfile::tempdir().unwrap();
-    let (home_a, a) = init_wallet(dir.path(), "a", &h.station_addr).await;
-    let (home_b, b) = init_wallet(dir.path(), "b", &h.station_addr).await;
-    pair_and_confirm(&h, &home_a, &a).await;
-    pair_and_confirm(&h, &home_b, &b).await;
-    wjson(&home_a, &["sync"]).await;
-    wjson(&home_b, &["sync"]).await;
-    let paid = wjson(&home_a, &["pay", &b, "1.00"]).await;
-    let tx_id = paid["tx_id"].as_str().unwrap().to_string();
-    wjson(&home_a, &["submit"]).await;
-    wjson(&home_b, &["confirm", &tx_id]).await;
-    // Another copy of B's key signed at the position that confirmation holds,
-    // and once past it.
-    seed_outbox_chain(&h, &member_key(&home_b), 0..2).await;
-
-    let said = wsaid(&home_b, &["submit"]).await;
-
-    let confirm_again = format!("rrn wallet confirm {tx_id}");
-    for needed in [
-        "outbox-fork",
-        "another copy of your key",
-        "rrn wallet sync",
-        &confirm_again,
-        "the other copy",
-    ] {
-        assert!(said.contains(needed), "no {needed:?} in: {said}");
-    }
-    assert_eq!(pending_rows(&home_b, &b), 0);
-
-    wjson(&home_b, &["sync"]).await;
-    let behind = wjson(&home_b, &["status"]).await;
-    assert_eq!(behind["unknown_reason"], "behind-station", "{behind}");
-    wjson(&home_b, &["sync"]).await;
-    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
-    wjson(&home_b, &["confirm", &tx_id]).await;
-    wjson(&home_b, &["submit"]).await;
-    let id = TransactionId(Hash::from_bytes(
-        rrn_station::core::unhex(&tx_id)
-            .unwrap()
-            .try_into()
-            .unwrap(),
-    ));
-    assert!(matches!(
-        station_ledger(&h).get(&id),
-        Some(TransactionState::Confirmed { .. } | TransactionState::Settled { .. })
-    ));
-    h.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_request_confirmation_refused_as_a_fork_is_not_retried() {
-    let h = Harness::start(false).await;
-    let dir = tempfile::tempdir().unwrap();
-    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
-    let (seller_home, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
-    pair_and_confirm(&h, &home, &member).await;
-    pair_and_confirm(&h, &seller_home, &seller).await;
-    wjson(&home, &["sync"]).await;
-    let request = submit_hand_signed(&h, &seller_home, &member, -500).await;
-    let confirm = ["confirm", &request, "--accept-debit"];
-    wjson(&home, &confirm).await;
-    another_copy_signs(&h, &home, 2).await;
-
-    let said = wsaid(&home, &["submit"]).await;
-
-    let confirm_again = format!("rrn wallet confirm {request} --accept-debit");
-    for needed in ["outbox-fork", "another copy of your key", &confirm_again] {
-        assert!(said.contains(needed), "no {needed:?} in: {said}");
-    }
-    assert_eq!(pending_rows(&home, &member), 0, "nothing left to retry");
-    let stderr = wfail(&home, Some(PASS), &["pay", &seller, "5.00"]).await;
-    assert!(stderr.contains("not signed"), "got: {stderr}");
-
-    wjson(&home, &["sync"]).await;
-    wjson(&home, &["sync"]).await;
-    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
-    wjson(&home, &confirm).await;
-    wjson(&home, &["submit"]).await;
-    let id = TransactionId(Hash::from_bytes(
-        rrn_station::core::unhex(&request)
-            .unwrap()
-            .try_into()
-            .unwrap(),
-    ));
-    assert!(matches!(
-        station_ledger(&h).get(&id),
-        Some(TransactionState::Confirmed { .. } | TransactionState::Settled { .. })
-    ));
-    h.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_carried_entry_refused_as_a_fork_is_kept_and_not_sent_again() {
-    let o = Offline::new().await;
-    let (tx_id, voucher, _) = o.pay("2.00").await;
-    another_copy_signs(&o.h, &o.receiver, 1).await;
-    o.confirm(&voucher).await;
-    let said = wsaid(&o.receiver, &["submit"]).await;
-    assert!(said.contains("not sent again"), "got: {said}");
-    assert_eq!(o.pending(), 2, "the payment and its confirmation are kept");
-
-    let said = wsaid(&o.receiver, &["submit"]).await;
-
-    assert!(!said.contains("outbox-fork"), "got: {said}");
-    let listed = wjson(&o.receiver, &["show", "--pending"]).await;
-    assert!(listed.to_string().contains("outbox-fork"), "got: {listed}");
-    wjson(&o.payer, &["submit"]).await;
-    wjson(&o.receiver, &["submit"]).await;
-    assert!(o.confirmed(&tx_id));
-    let stderr = wfail(&o.receiver, Some(PASS), &["submit"]).await;
-    assert!(stderr.contains("not sent again"), "got: {stderr}");
-    o.h.shutdown().await;
-}
-
-/// A receipt names a record, not the entry it refused, so a slow courier's
-/// answer can arrive after the record moved to a new entry.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_late_fork_refusal_of_an_old_entry_does_not_stop_the_new_one() {
-    let o = Offline::new().await;
-    let (tx_id, voucher, _) = o.pay("2.00").await;
-    another_copy_signs(&o.h, &o.receiver, 6).await;
-    o.confirm(&voucher).await;
-    // The payment alone, so its answer is a receipt of its own.
-    let slow = o.dir.path().join("slow");
-    let out = slow.to_str().unwrap();
-    let args = ["export", "bundle", "--out", out, "--max-entries", "1"];
-    let written = wjson(&o.receiver, &args).await;
-    by_paper(&o.h, &o.receiver).await;
-    wjson(&o.receiver, &["sync"]).await;
-    wjson(&o.receiver, &["sync"]).await;
-    o.confirm(&voucher).await;
-
-    let bytes = std::fs::read(written["path"].as_str().unwrap()).unwrap();
-    let late = courier_submits(&o.h, &bytes).await;
-    let receipt = slow.join("receipt.txt");
-    std::fs::write(&receipt, late["answers_hex"][0].as_str().unwrap()).unwrap();
-    wjson(
-        &o.receiver,
-        &["receipts", "apply", "--in", receipt.to_str().unwrap()],
-    )
-    .await;
-    wjson(&o.receiver, &["submit"]).await;
-
-    assert!(o.confirmed(&tx_id));
-    o.h.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_forked_confirmation_says_to_check_before_confirming_again() {
-    let h = Harness::start(false).await;
-    let dir = tempfile::tempdir().unwrap();
-    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
-    let (seller_home, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
-    pair_and_confirm(&h, &home, &member).await;
-    pair_and_confirm(&h, &seller_home, &seller).await;
-    wjson(&home, &["sync"]).await;
-    let request = submit_hand_signed(&h, &seller_home, &member, -500).await;
-    let confirm = ["confirm", &request, "--accept-debit"];
-    wjson(&home, &confirm).await;
-    another_copy_signs(&h, &home, 2).await;
-    wjson(&home, &["sync"]).await;
-    wjson(&home, &["sync"]).await;
-    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
-    wjson(&home, &confirm).await;
-
-    let said = wsaid(&home, &["submit"]).await;
-
-    // Only after checking that it is still unconfirmed.
-    let check = said.find("do not confirm it again");
-    let confirm_again = said.find("rrn wallet confirm");
-    assert!(check.is_some() && check < confirm_again, "got: {said}");
-    h.shutdown().await;
-}
-
-/// Two copies of a key that confirm one payment in the same second sign the
-/// same record. A receipt names only the record, so the station's refusal of the
-/// other copy's entry reads as a refusal of this one's.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fork_refusal_of_an_identical_confirmation_does_not_stop_this_one() {
-    let o = Offline::new().await;
-    let (tx_id, voucher, _) = o.pay("2.00").await;
-    o.confirm(&voucher).await;
-    let kp = member_key(&o.receiver);
-    let now = now_secs();
-    // The other copy signed something else at position 5, then the same
-    // confirmation there, which the station refuses.
-    let mut same = last_record(&o.receiver).await;
-    same.position = 5;
-    let payment = TransactionProposal::new(
-        same.author,
-        someone_else().parse().unwrap(),
-        10,
-        None,
-        0,
-        now,
-        now + 86_400,
-    );
-    let signed = SignedProposal::sign(payment, &kp);
-    let first = OutboxEntry::wrapping(same.author, 5, same.prev_hash, &signed, now);
-    let entries = [first, same]
-        .map(|e| EntryEnvelope::from_signed(&SignedPayload::sign(e, &kp)))
-        .to_vec();
-    let answered = socket_call(
-        &o.h.client(),
-        "bundle_submit",
-        serde_json::json!({ "bundle_hex": hex(&Bundle::new(entries, now).encode()) }),
-    )
-    .await;
-    let receipt = o.dir.path().join("the-other-copys.txt");
-    std::fs::write(&receipt, answered["answers_hex"][0].as_str().unwrap()).unwrap();
-    wjson(
-        &o.receiver,
-        &["receipts", "apply", "--in", receipt.to_str().unwrap()],
-    )
-    .await;
-
-    wjson(&o.receiver, &["submit"]).await;
-
-    assert!(o.confirmed(&tx_id));
-    o.h.shutdown().await;
-}
-
-/// A receiver whose confirmation really did fork, against a copy that signed at
-/// `positions` first, and who has just applied the courier's receipt saying so.
-struct ForkedByCourier {
-    o: Offline,
-    tx_id: String,
-    voucher: String,
-    said: String,
-}
-
-impl ForkedByCourier {
-    async fn new(positions: u64) -> Self {
-        let o = Offline::new().await;
-        let (tx_id, voucher, _) = o.pay("2.00").await;
-        o.confirm(&voucher).await;
-        another_copy_signs(&o.h, &o.receiver, positions).await;
-        let (_, bytes) = exported(&o.receiver, &o.dir.path().join("courier")).await;
-        let answered = courier_submits(&o.h, &bytes).await;
-        let receipt = o.dir.path().join("carried-back.txt");
-        std::fs::write(&receipt, answered["answers_hex"][0].as_str().unwrap()).unwrap();
-        let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
-        let said = wsaid(&o.receiver, &apply).await;
-        Self {
-            o,
-            tx_id,
-            voucher,
-            said,
-        }
-    }
-
-    fn confirmation(shown: &serde_json::Value) -> String {
-        shown["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["record_kind"] == "rrn.tx.confirmation")
-            .and_then(|r| r["record_hash"].as_str())
-            .expect("the confirmation is pending")
-            .to_string()
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_carried_fork_refusal_is_settled_by_one_more_submit() {
-    let forked = ForkedByCourier::new(2).await;
-    assert!(forked.said.contains("rrn wallet submit"), "{}", forked.said);
-    let recorded = equivocations(&forked.o.h);
-
-    let said = wsaid(&forked.o.receiver, &["submit"]).await;
-
-    assert!(
-        said.contains("did not take this confirmation"),
-        "got: {said}"
-    );
-    assert_eq!(equivocations(&forked.o.h), recorded);
-    forked.o.h.shutdown().await;
-}
-
-/// The message's way out where `sync` warns that this copy cannot sign: abandon
-/// the confirmation and confirm from the other copy.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_forked_confirmation_on_a_copy_that_cannot_sign_is_confirmed_from_the_other() {
-    let forked = ForkedByCourier::new(2).await;
-    let o = &forked.o;
-    let recorded = equivocations(&o.h);
-    let confirmation =
-        ForkedByCourier::confirmation(&wjson(&o.receiver, &["show", "--pending"]).await);
-
-    let synced = wjson(&o.receiver, &["sync"]).await;
-    assert!(
-        synced["blocked"].to_string().contains("another copy"),
-        "{synced}"
-    );
-    wjson(&o.receiver, &["abandon", &confirmation]).await;
-    let other = o.dir.path().join("other-machine").join("c");
-    restore_wallet(&o.h, &other, &o.receiver.join("member.rrnwallet")).await;
-    pair_and_confirm(&o.h, &other, &o.receiver_addr).await;
-    wjson(&other, &["sync"]).await;
-    wjson(&other, &["confirm", "--from", &forked.voucher]).await;
-    wjson(&other, &["submit"]).await;
-
-    assert!(o.confirmed(&forked.tx_id));
-    assert_eq!(equivocations(&o.h), recorded);
-    forked.o.h.shutdown().await;
-}
-
-/// The message's way out where `sync` re-anchors and lists the confirmation:
-/// abandon it and confirm again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_forked_confirmation_sync_lists_is_abandoned_and_confirmed_again() {
-    let forked = ForkedByCourier::new(3).await;
-    let receiver = &forked.o.receiver;
-    let recorded = equivocations(&forked.o.h);
-    let confirmation =
-        ForkedByCourier::confirmation(&wjson(receiver, &["show", "--pending"]).await);
-
-    // The first `sync` asks for a second, which re-anchors.
-    wjson(receiver, &["sync"]).await;
-    let synced = wjson(receiver, &["sync"]).await;
-    let listed = synced["pending_below_anchor"].to_string();
-    assert!(listed.contains(&confirmation), "{synced}");
-    wjson(receiver, &["abandon", &confirmation]).await;
-    forked.o.confirm(&forked.voucher).await;
-    wjson(receiver, &["submit"]).await;
-
-    assert!(forked.o.confirmed(&forked.tx_id));
-    assert_eq!(equivocations(&forked.o.h), recorded);
-    forked.o.h.shutdown().await;
-}
-
-/// Both copies of a wallet read the station's queued answers, so one reads the
-/// other's refusal of a payment they both carry.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fork_refusal_of_the_other_copys_entry_does_not_stop_this_one() {
-    let o = Offline::new().await;
-    let (tx_id, voucher, _) = o.pay("2.00").await;
-    another_copy_signs(&o.h, &o.receiver, 2).await;
-    let second = o.dir.path().join("other-machine").join("c");
-    restore_wallet(&o.h, &second, &o.receiver.join("member.rrnwallet")).await;
-    pair_and_confirm(&o.h, &second, &o.receiver_addr).await;
-    wjson(&second, &["sync"]).await;
-    o.confirm(&voucher).await;
-    wjson(&o.receiver, &["submit"]).await;
-
-    // Signed in a later second, so the two confirmations differ.
-    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
-    wjson(&second, &["confirm", "--from", &voucher]).await;
-    wjson(&second, &["sync"]).await;
-    wjson(&second, &["submit"]).await;
-
-    assert!(o.confirmed(&tx_id));
-    o.h.shutdown().await;
 }
 
 /// Whether `said` warns of an open payment with `memo`.

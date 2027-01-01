@@ -277,13 +277,11 @@ impl Bundle {
     ///
     /// An *equal* position is permitted: the two sides of an outbox fork (same
     /// author and position, different entry hash) and a byte-identical duplicate
-    /// are legitimate carriage. A fork is signed, self-incriminating equivocation
-    /// evidence (ADR-0020 §2 / ADR-0021); refusing it here would force a witness
-    /// to split the pair across bundles and would let one fork pair poison an
-    /// otherwise-valid bundle. This decode-time check is structural hygiene over
-    /// *claimed* authors — signatures are not checked here — not a security
-    /// boundary; ingest verifies signatures and answers a fork's losing
-    /// side per-record (`outbox-fork`, or `known` for a duplicate).
+    /// are legitimate carriage: two copies of one wallet use one position
+    /// (ADR-0052), and refusing it here would let them poison an otherwise-valid
+    /// bundle. This decode-time check is structural hygiene over *claimed*
+    /// authors — signatures are not checked here — not a security boundary;
+    /// ingest verifies signatures and answers each record on its own.
     fn check_same_author_order(&self) -> Result<()> {
         let mut last: HashMap<[u8; 32], u64> = HashMap::new();
         for env in &self.entries {

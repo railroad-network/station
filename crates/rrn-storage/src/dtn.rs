@@ -9,9 +9,10 @@
 //!   entry_hash)` the station has received, and a cache of that author's highest
 //!   *contiguously* seen position (its head). A gap does not advance the head;
 //!   filling the gap later does (ADR-0020 §2).
-//! - **Fork evidence** — when two validly-signed entries from one author claim
-//!   the same position with different content (an outbox fork / equivocation,
-//!   ADR-0021), both raw envelopes are kept verbatim as equivocation proof.
+//! - **Fork evidence** — where two validly-signed entries claiming one position
+//!   with different content prove something, both raw envelopes are kept
+//!   verbatim. That is a partner station's chain (ADR-0029 §3); a member's two
+//!   copies prove nothing, and nothing is kept (ADR-0052).
 //! - **Issued receipts** — keyed by a bundle's *presentation hash* (the
 //!   station derives it from the exact entry envelopes presented), so a
 //!   re-ingest of a byte-identical presentation finds the receipt it was given.
@@ -57,9 +58,10 @@ pub enum NoteOutcome {
     /// same entry carried again. Nothing changed.
     Duplicate,
     /// A *different* entry already sits at this `(author, position)`: an outbox
-    /// fork. Carries the stored (earlier-seen) side so the caller can persist
-    /// evidence via [`DtnStore::record_fork`]. Nothing was recorded for the
-    /// incoming entry — the position stays owned by the stored side.
+    /// fork. Carries the stored (earlier-seen) side so that a caller for whom a
+    /// fork is evidence can persist it via [`DtnStore::record_fork`]. Nothing was
+    /// recorded for the incoming entry — the position stays owned by the stored
+    /// side.
     Fork {
         /// Blake3 of the stored (earlier) entry.
         stored_entry_hash: [u8; 32],

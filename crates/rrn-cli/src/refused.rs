@@ -214,6 +214,36 @@ impl Numbering {
             .sort_by_key(|r| (r.signed.number(), r.signed.record_hash));
     }
 
+    /// Puts `signed`, which no station has answered, on record with the
+    /// refused payments.
+    pub fn unanswered(&mut self, signed: Signed) {
+        let on_record = self
+            .refused
+            .iter()
+            .any(|r| r.signed.record_hash == signed.record_hash);
+        if !on_record {
+            self.refused.push(Refused {
+                signed,
+                reason: UNANSWERED.to_string(),
+                held: None,
+            });
+        }
+    }
+
+    /// Records that the member stopped carrying `signed`, a copy of which may
+    /// still arrive. Its number is freed, but never below `station_next`, so
+    /// that the payment which excludes it can be signed.
+    pub fn abandoned(&mut self, signed: Signed, station_next: u64) {
+        let number = signed.number();
+        // A refusal still standing said to submit it again, which nothing will.
+        self.refused
+            .retain(|r| r.signed.record_hash != signed.record_hash || r.held.is_some());
+        self.unanswered(signed);
+        if let Some(number) = number {
+            self.free(number.max(station_next));
+        }
+    }
+
     /// Records that an ordinary record was signed at `number`.
     pub fn signed(&mut self, number: u64) {
         self.cursor = number.saturating_add(1);
@@ -505,6 +535,27 @@ mod tests {
             reason: "debt-floor".into(),
             held: None,
         }
+    }
+
+    #[test]
+    fn a_dropped_payment_keeps_no_word_of_the_refusal_it_had() {
+        let mut numbering = Numbering {
+            cursor: 3,
+            refused: vec![Refused {
+                reason: RefusalReason::Unrecognized.as_slug().into(),
+                ..refused(2)
+            }],
+        };
+
+        numbering.abandoned(refused(2).signed, 2);
+
+        assert_eq!(numbering.cursor, 2);
+        let reasons: Vec<_> = numbering
+            .refused
+            .iter()
+            .map(|r| r.reason.as_str())
+            .collect();
+        assert_eq!(reasons, [UNANSWERED]);
     }
 
     fn silent_station(next: u64, from_writer: bool, asked_at: i64) -> usize {

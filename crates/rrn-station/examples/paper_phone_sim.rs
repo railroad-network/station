@@ -24,8 +24,7 @@
 //! Limitation (fine for a one-shot demo): `sign-confirmation` always emits outbox
 //! position 0 with an all-zero `prev_hash` — it keeps no chain state. Signing a
 //! *second* record with the same key would produce another position-0 entry,
-//! which the station treats as an outbox fork (refused, and recorded as
-//! equivocation evidence). A real phone chains via
+//! which the station judges like any other (ADR-0052). A real phone chains via
 //! `rrn-mobile-ffi::outbox_next_entry`; this stand-in does not.
 
 use std::process::ExitCode;

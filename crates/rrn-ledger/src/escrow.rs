@@ -557,13 +557,13 @@ pub fn spend_admissible_until(cert: &HeadroomCertificate, config: &CreditConfig)
 // ===========================================================================
 //
 // Offline spending cannot be *prevented* under a partition — no connectivity,
-// no coordination — but a member who overspends a certificate, or forks their
-// own outbox chain, has signed conflicting commitments, and the conjunction of
-// those member-signed artifacts is a self-contained *proof* of it. When the
-// station refuses the excess spend (or the forked entry) it appends a
-// station-signed [`EquivocationRecord`] bundling that proof. The record is
-// on-log community-public state: a dispute case opens on it (the jury path is a
-// follow-up ticket) and it is a negative reputation input (ADR-0009), gated by
+// no coordination — but a member who overspends a certificate has signed
+// conflicting commitments, and the conjunction of those member-signed artifacts
+// is a self-contained *proof* of it. When the station refuses the excess spend
+// it appends a station-signed [`EquivocationRecord`] bundling that proof. (Two
+// entries at one outbox position are no such proof for a member: ADR-0052.) The
+// record is on-log community-public state: a dispute case opens on it and it is
+// a negative reputation input (ADR-0009), gated by
 // [`EquivocationRecord::verify_evidence`] so a bogus record convicts no one.
 //
 // Evidence is embedded **in full** (signer/sig/bytes envelope triples, the shape
