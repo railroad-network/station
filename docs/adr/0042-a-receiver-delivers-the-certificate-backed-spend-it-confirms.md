@@ -48,22 +48,22 @@ confirmation.**
    payment of theirs. The carrier may abandon it.
 4. **The wallet keeps carrying it while it may still arrive.** A refusal that can
    change leaves it pending. So does `outbox-fork` or `bad-signature`, which
-   judge how it was presented: the same entry gets the same answer, so the wallet
-   says to `sync` and confirm again. A refusal the wallet has already read from a
-   receipt, or one for a record the station has, changes nothing. The confirmation is dropped only when the station
-   refuses the spend `cert-overspent`, `cert-returned` or `cert-expired`, after
-   which it admits it no more, short of a wrong station clock. The wallet then tells the receiver they have not
-   been paid, and, if the station had been refusing the spend before, since when,
-   and to show the voucher to the operator. Any other final refusal leaves the
-   confirmation pending and claims no such thing.
+   judge how it was presented; after `outbox-fork` the wallet says to `sync`, and
+   to confirm again if that re-anchors. A final refusal the wallet has already
+   read from a receipt, or one for a record the station has, changes nothing.
+   The confirmation is dropped only when the station refuses the spend
+   `cert-overspent`, `cert-returned` or `cert-expired`, after which it admits it
+   no more, short of a wrong station clock. The wallet then tells the receiver
+   they have not been paid, and, if the station had been refusing the spend
+   before, since when, and to show the voucher to the operator. Any other final
+   refusal leaves the confirmation pending and claims no such thing.
 5. **Confirming again carries again.** A carried proposal or confirmation the
    member abandoned, or the station refused, goes back among the pending. One
-   that sits below a restore anchor (ADR-0028 §7), or was refused for how it was
-   presented, is given up instead and its record signed into a new entry, so that
-   confirming again never presents an entry that would record an outbox fork. A
-   voucher the wallet has accepted before may be confirmed again past the
-   expiries its offline check reads, since the station takes the spend for the
-   delivery grace past them.
+   that sits below a restore anchor (ADR-0028 §7), where presenting it could
+   record an outbox fork, is given up instead and its record signed into a new
+   entry above the anchor. A voucher the wallet has accepted before may be
+   confirmed again past the expiries its offline check reads, since the station
+   takes the spend for the delivery grace past them.
 6. **Anyone who holds a member-signed certificate-backed spend may deliver it.**
    The member's signature is the consent to admission. The station already
    accepted this; it is now relied on. Delivering it moves nothing on its own:
@@ -100,6 +100,13 @@ the station admits one payment in every order of delivery and answers the other
 - *Residual:* a spend the payer signed past the certificate's spend limit, with
   the earlier ones hidden, is refused without a record, as ADR-0040 notes. The
   receiver's wallet keeps carrying it until it expires.
+- *Residual:* an entry refused `outbox-fork` where `sync` finds no reason to
+  re-anchor (the other copy signed less than this one) stays refused. The payer's
+  own copy can still pay.
+- *Residual:* if the same payment went out in two separate bundles, a receipt for
+  one of them that the wallet never read can refuse it after it was confirmed
+  again. This needs the station's clock to have been wrong; confirming once more
+  puts it back.
 - *Residual:* a receiver who loses the wallet before delivering needs the voucher
   again and a restored wallet of the same key. Unless the restored copy already
   holds the spend, it accepts the voucher only until the certificate expires,

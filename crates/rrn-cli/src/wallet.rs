@@ -2177,7 +2177,7 @@ impl Wallet {
         let rows = store.all_rows(&author)?;
         self.set_meta(&accepted_key(&hex(&record_hash)), "1")?;
         if let Some(row) = rows.iter().find(|r| r.record_hash == record_hash) {
-            if arrived(row) || entry_can_succeed(row, &rows) {
+            if arrived(row) || !below_anchor(row, &rows) {
                 store.reopen(&author, &record_hash)?;
                 return Ok(row.position);
             }
@@ -2189,8 +2189,9 @@ impl Wallet {
     }
 
     /// Carries again a confirmation of `tx_id` that was abandoned or refused, if
-    /// one still follows its payment at `payment_position`, and gives up the
-    /// entries that can no longer succeed.
+    /// one still follows its payment at `payment_position`. Gives up the others
+    /// the station has not taken: those ahead of the payment or below a restore
+    /// anchor.
     fn reopen_confirmation(&self, tx_id: &str, payment_position: u64) -> Result<bool> {
         let author = self.author()?;
         let mut store = OutboxStore::new(&self.db);
@@ -2200,9 +2201,9 @@ impl Wallet {
             if arrived(row) || confirmed_id(row).as_deref() != Some(tx_id) {
                 continue;
             }
-            if !entry_can_succeed(row, &rows) {
+            if row.position < payment_position || below_anchor(row, &rows) {
                 store.supersede(&author, &row.record_hash)?;
-            } else if !reopened && row.position > payment_position {
+            } else if !reopened {
                 reopened = store.reopen(&author, &row.record_hash)?;
             }
         }
@@ -3130,7 +3131,7 @@ impl Wallet {
                 || self.meta(&key)?.is_some()
             {
                 old_news.insert(record_hash);
-            } else if !may_still_land(reason) {
+            } else if reason.is_final() {
                 first_read.push(key);
             }
         }
@@ -3214,13 +3215,10 @@ impl Wallet {
                              and is retried on the next submit"
                                 .to_string()
                         } else if carried.contains_key(&record_hash)
-                            && matches!(
-                                reason,
-                                RefusalReason::OutboxFork | RefusalReason::BadSignature
-                            )
+                            && *reason == RefusalReason::OutboxFork
                         {
-                            "this entry will not be taken: run `rrn wallet sync`, then confirm \
-                             from the voucher again"
+                            "another copy of your key signed at this position: run `rrn wallet \
+                             sync`, and if it re-anchors, confirm from the voucher again"
                                 .to_string()
                         } else if awaiting_carried.contains(&record_hash) {
                             "it stays pending and is retried on the next submit".to_string()
@@ -4038,21 +4036,11 @@ fn arrived(row: &OutboxRow) -> bool {
     )
 }
 
-/// Whether presenting `row`'s own entry again can still succeed. One below a
-/// restore anchor sits where another copy of the key may have signed, and a
-/// refusal of the presentation is the same every time.
-fn entry_can_succeed(row: &OutboxRow, rows: &[OutboxRow]) -> bool {
-    let below_anchor = rows
-        .iter()
-        .any(|r| r.record_kind == ANCHOR_KIND && r.position > row.position);
-    let presentation_refused = [&row.refusal_reason, &row.last_refusal_reason]
-        .into_iter()
-        .flatten()
-        .any(|slug| {
-            slug == RefusalReason::OutboxFork.as_slug()
-                || slug == RefusalReason::BadSignature.as_slug()
-        });
-    !below_anchor && !presentation_refused
+/// Whether `row` sits below a restore anchor, where another copy of the key may
+/// have signed: presenting its entry could record an outbox fork.
+fn below_anchor(row: &OutboxRow, rows: &[OutboxRow]) -> bool {
+    rows.iter()
+        .any(|r| r.record_kind == ANCHOR_KIND && r.position > row.position)
 }
 
 /// Whether the receiver's check lets this voucher be confirmed. The station

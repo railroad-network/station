@@ -4706,6 +4706,14 @@ async fn another_final_refusal_keeps_the_confirmation_pending() {
     assert!(!said.contains("not been paid"), "got: {said}");
     assert!(!said.contains("abandon"), "got: {said}");
     assert_eq!(o.pending(), 1, "the confirmation");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    wjson(
+        &o.receiver,
+        &["confirm", &tx_id, "--from", carried.to_str().unwrap()],
+    )
+    .await;
+    assert_eq!(o.pending(), 2, "the old confirmation is not kept in front");
     o.h.shutdown().await;
 }
 
@@ -4768,22 +4776,34 @@ async fn confirming_again_after_a_re_anchor_forks_nothing() {
     o.h.shutdown().await;
 }
 
-/// The same entry gets `outbox-fork` for ever, so it is carried in a new one.
+/// Until `sync` re-anchors, a new entry could sit where the other copy signed
+/// too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn confirming_again_carries_a_forked_payment_in_a_new_entry() {
+async fn a_forked_payment_is_carried_anew_only_after_a_re_anchor() {
     let o = Offline::new().await;
     let (tx_id, voucher, _) = o.pay("2.00").await;
-    another_copy_signs(&o.h, &o.receiver, 1).await;
+    another_copy_signs(&o.h, &o.receiver, 6).await;
     o.confirm(&voucher).await;
     let said = wsaid(&o.receiver, &["submit"]).await;
     assert!(said.contains("rrn wallet sync"), "got: {said}");
-    assert!(!o.confirmed(&tx_id));
+    let recorded = equivocations(&o.h);
 
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
     o.confirm(&voucher).await;
     wjson(&o.receiver, &["submit"]).await;
+    assert_eq!(equivocations(&o.h), recorded);
+
+    wjson(&o.receiver, &["sync"]).await;
+    wjson(&o.receiver, &["sync"]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    o.confirm(&voucher).await;
+    // The station's queued copy of the refusal is of the old entry.
+    let said = wsaid(&o.receiver, &["sync"]).await;
+    assert!(!said.contains("outbox-fork"), "got: {said}");
+    wjson(&o.receiver, &["submit"]).await;
 
     assert!(o.confirmed(&tx_id));
+    assert_eq!(equivocations(&o.h), recorded);
     o.h.shutdown().await;
 }
 
