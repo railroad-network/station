@@ -396,6 +396,10 @@ enum Command {
     },
     /// Disputes: contest a confirmed payment, respond, rule as a juror, resolve
     /// (ADR-0014).
+    ///
+    /// The operator sees every case whole, including how each juror has voted.
+    /// Members see only the disputes they have a part in, and no other juror's
+    /// vote (ADR-0044).
     Dispute {
         #[command(subcommand)]
         cmd: DisputeCmd,
@@ -486,7 +490,8 @@ enum CertCmd {
 enum DisputeCmd {
     /// List the disputes currently frozen, with their live jury tally.
     List,
-    /// Show one dispute in full: grievance, responses, and the jury.
+    /// Show one dispute in full: grievance, responses, and the jury with each
+    /// juror's vote.
     Show {
         /// The hex id of the disputed transaction.
         tx_id: String,
@@ -546,6 +551,8 @@ enum DisputeCmd {
     },
     /// Equivocation cases: list them, show one, rule as a seated juror, or
     /// re-seat a lapsed one (ADR-0025).
+    ///
+    /// The operator sees every juror's ballot. A member sees only their own.
     Equivocation {
         #[command(subcommand)]
         cmd: EquivocationCmd,
@@ -2274,7 +2281,11 @@ fn render_equivocation_case(c: &serde_json::Value) -> String {
     }
     let seats = c["panel"].as_array().map(Vec::as_slice).unwrap_or_default();
     if seats.is_empty() {
-        out.push_str("\n  juror:      (nobody is eligible to judge this)");
+        out.push_str(if c["votes_hidden"] == true {
+            "\n  juror:      (you are not one; jurors are not shown to members)"
+        } else {
+            "\n  juror:      (nobody is eligible to judge this)"
+        });
     }
     for seat in seats {
         out.push_str(&format!(

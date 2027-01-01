@@ -81,6 +81,8 @@ A member who signs conflicting commitments while partitioned, hoping one lands.
 | **Accept goods against an uncertificated offline proposal** and dispute later | **Accepted by design (ADR-0021 §7).** An uncertificated spend takes its chances at the front door; the receiver knew it carried no escrow. | Refused-at-arrival is a nuisance, not a crisis. | Deliver against a plain proposal from a member at their floor. |
 | **Collude bilaterally** on a fake Tier-1/2 trade | **Accepted residual (ADR-0011).** Bilateral confirmation cannot detect a two-party conspiracy; Tier 3+ witnesses are Phase 3. | Settles. | Two colluding phones. |
 | **Confirm a Tier-2 payment with no standing** over DTN | `Core::tier2_confirmation_gate` is one shared pre-engine check on all three admission paths (operator, mobile channel, DTN). | Refused `tier2-stake` after bootstrap grace ends. | Courier a Tier-2 confirmation from a below-band member (test `dtn_tier2_confirmation_is_held_to_the_staking_bar`). |
+| **Read another member's dispute** — ask for a payment you have no part in | One function decides who has a part (`rrn-dispute::case`, ADR-0044). `dispute`, `signed_record` and the dispute writes answer as for an unknown id; the ledger answers "unknown transaction" to a stranger's confirmation, dispute or response; `disputes` is not on the member channel. **Residual:** the refusal takes longer for a contested payment, which someone holding its id can time. | Same words and reason code as an unknown id. | Ask with a third member's key (test `core.rs` `a_member_with_no_part_in_a_dispute_hears_only_what_an_unknown_id_says`). |
+| **Learn how a juror ruled** while the case is open | The member view holds the reader's own seat alone and withholds the count until the jury rules; no reply names another juror (ADR-0044). A bundle answers `known` only for the copy held under the carried record's signer, so a guessed ruling cannot be tested. **Residual:** a unanimous count in a small community, and the operator. | `votes_hidden` with zero counts; a right and a wrong guess get one answer. | Read as the other juror and as each party, and carry guessed rulings in a bundle (tests `core.rs` `while_the_jury_is_out_nobody_sees_how_another_ruled`, `once_the_jury_has_ruled_the_count_is_shown_and_no_juror_is_named`, `a_bundle_cannot_test_a_guess_of_how_a_juror_ruled`). |
 
 ## 4. Attacker: the station operator
 
@@ -160,6 +162,7 @@ The rows above marked **accepted residual**, in one place, each with its record:
 19. Bulk-traffic starvation on a constrained link is by design — threat model "DTN transport over a constrained carrier".
 20. ~~A payer who withholds a cert-backed spend leaves the receiver unpaid~~ — CLOSED for a `rrn wallet` receiver: it delivers the spend itself (ADR-0042). Surviving residual: a phone receiver carries nothing.
 21. Two undetected copies of one wallet home can convict their member under `cert-return` — ADR-0040 Consequences.
+22. A member holding a payment's id can learn it is contested from how long the refusal takes — threat model "Who sees a case".
 
 ## 8. What this checklist does not cover
 

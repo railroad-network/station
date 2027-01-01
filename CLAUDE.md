@@ -178,10 +178,12 @@ Key protocol-level decisions (see the ADR for the full rule):
   are pinned to the community station key on replay (skip, never halt). Consequence: a
   replica's derived balances/governance views are empty by design.
 - **Who reads what**: balances and payment history are private between members; the
-  member channel answers for the signer alone, while disputes and equivocation cases
-  (with their evidence) are open to every paired member (threat model, "Reading another
-  member's money"). What is carried (bundles, receipts, vouchers, paper, SMS) is
-  **not encrypted**; over Reticulum only its link encryption covers it.
+  member channel answers for the signer alone. A dispute is seen only by those with a
+  part in it (ADR-0044); every paired member sees that an equivocation case exists, and
+  only the accused, the members who were to be paid and its jurors see the evidence
+  (threat model, "Reading another member's money"). What is carried (bundles, receipts,
+  vouchers, paper, SMS) is **not encrypted**; over Reticulum only its link encryption
+  covers it.
 - **Enrollment** (ADR-0038): only an enrolled identity may go below zero or earn
   standing; the station appends the enrollment at pairing, `station enroll`, and for
   charter founders.
@@ -349,7 +351,8 @@ is dated in `fuzz/rust-toolchain.toml`.
   while connected, spent against offline; capped, time-limited, returnable (ADR-0021).
 - **Equivocation** — two conflicting commitments signed by one member (two spends on one
   certificate, or any two records at one outbox position); provable from the log, zeroes
-  reputation, opens a jury case, whose evidence any paired member can read (ADR-0025).
+  reputation, opens a jury case (ADR-0025), whose evidence only those with a part in it
+  can read (ADR-0044).
 - **Writer / replica** — the one station that owns and appends to a community's log, vs. a
   read-only copy that pulls the chain and admits nothing (ADR-0020 §7).
 - **Courier** — anyone who physically carries bundles/receipts/sheets; needs no trust to

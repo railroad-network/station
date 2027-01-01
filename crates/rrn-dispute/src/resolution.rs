@@ -486,7 +486,11 @@ fn appeal_deadline(ruled_at: i64, info: &DisputedInfo, params: &DisputeParams) -
 /// overall window — the hard outer bound that guarantees termination. Runs from the
 /// escalation's admission time (`admitted_at`), never the signed `opened_at`
 /// (ADR-0022 §5).
-fn escalation_close(admitted_at: i64, info: &DisputedInfo, params: &DisputeParams) -> i64 {
+pub(crate) fn escalation_close(
+    admitted_at: i64,
+    info: &DisputedInfo,
+    params: &DisputeParams,
+) -> i64 {
     admitted_at
         .saturating_add(params.escalation_window_seconds)
         .min(info.opened_at.saturating_add(params.window_seconds))

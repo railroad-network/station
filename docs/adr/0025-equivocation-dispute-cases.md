@@ -260,3 +260,13 @@ called after the other members instead of recused, with ADR-0043 §2's exception
 for the accused's own vouch. Mechanics 2's redraw is replaced: a late juror
 keeps the right to rule while one more member is called, and the first three
 ballots are the jury. The 14-day round, the lapse and the re-seat are unchanged.
+
+## Amended by ADR-0044 (Accepted, 2027-01-01)
+
+Clarification of 2027-01-01.
+[ADR-0044](0044-a-case-is-seen-by-the-people-in-it.md) narrows who reads a case.
+Every member still reads who is accused, on what basis and where the case stands,
+and may re-seat a lapsed one, but sees no juror's seat but their own. The
+evidence goes only to the accused, the members who were to be paid and the
+current round's jurors. The cost is that a member with no part can no longer
+check the proof, and asks for a new jury without having seen it.

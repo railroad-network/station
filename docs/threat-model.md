@@ -1600,8 +1600,48 @@ first; that a silent juror cannot stop a ruling.
   case lapses on day 14 and the payment stands, with no community vote in its
   place. An operator who is a party and stops the station past that day gets the
   same.
-- *Residual:* the parties, like every paired member, can read who has been called
-  and how each ruled while the case is open (RRN-A-040), and can lean on them.
+- *Residual:* the parties are not told who has been called ("Who sees a case"),
+  but in a small community they can guess, and can lean on whoever they guess.
+
+#### Who sees a case (ADR-0044)
+
+**Assets:** what a contested payment says about two members; each juror's ruling
+while the case is open; the payments inside an equivocation's evidence.
+
+- *Threat: information disclosure — a member with no part reads a dispute.*
+- *Mitigation:* a dispute is shown to its two parties, to a juror from their call
+  until the case closes, and to a voter while a community vote they may vote in is
+  open. To anyone else the `dispute` read, `signed_record` for the payment and the
+  four dispute writes answer as for an unknown id, and the ledger answers "unknown
+  transaction" to a confirmation, dispute or response signed by anyone but the two
+  parties. The list of every dispute is on the operator's socket alone. One
+  function decides the part a member has (`rrn-dispute::case`).
+- *Residual:* the answer takes longer for a contested payment than for an unknown
+  id, since the station draws the jury to learn the asker is not on it. A member
+  who already holds the id can measure that.
+- *Threat: a juror is swayed by how the others ruled, or a party leans on them.*
+- *Mitigation:* while the jury is out a juror sees their own seat alone and the
+  count is withheld. No member is sent another juror's name, before or after.
+- *Residual:* after the ruling everyone with a role sees the count, and in a small
+  community a unanimous one says how each ruled. The operator sees every ruling
+  as it arrives.
+- *Threat: a member tests a guess of how a juror ruled.* A ruling is the payment,
+  the juror, one choice and a time in seconds, and a bundle answers `known` for a
+  record the log holds. A party could sign guesses with their own key and carry
+  hundreds at a time.
+- *Mitigation:* `known` is answered only for the copy the log holds under the key
+  that signed the carried record, which nobody but the juror can produce.
+- *Threat: tampering — the station shows a juror words a party did not write.*
+- *Mitigation:* the `dispute` reply carries each side's signed record, and
+  `dispute_statement_open` checks its signature, payment and author.
+- *Residual:* the phone app does not check them yet. The station can still
+  withhold an answer.
+- *Threat: a conviction on evidence that does not prove it.*
+- *Mitigation:* the accused, the members who were to be paid and the jurors of the
+  current round read the record and check it (`signed_record_open`); every replica
+  of the scoring re-checks its signatures.
+- *Residual:* every other member takes the station's word until a jury rules,
+  including a member who asks for a new jury.
 
 #### Equivocation jury (ADR-0025)
 
@@ -1689,17 +1729,14 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
   The two channel writes bind the record's signer to the authenticated mobile
   before the gate runs, and the gates alone decide who was called, round and
   eligibility; the operator writes take `round` from the case's derived state.
-  *Residual:* any paired member can list cases and read a case's round, called
-  jury and each juror's live ballot (`equivocation_cases`, `equivocation_case`),
-  so a juror who has not voted sees how the others voted. This is the audience
-  of the `disputes`/`dispute` reads. Both are the open part of RRN-A-040 (the
-  2026-10 internal review), with no date. The evidence is open to the same
-  audience: `signed_record` serves an `rrn.credit.equivocation` record in full.
-  For a certificate it embeds the conflicting spends with their memos. For an
-  outbox fork it embeds both conflicting entries with the records they carry, of
-  any kind: a vote or a dispute as much as a payment, including a payment proposal
-  that another member signed and the accused was carrying. An honest restored or
-  copied wallet can cause a fork.
+  Any paired member can list cases and read who is accused, on what basis and
+  where each stands, but of a jury only their own seat (ADR-0044). The evidence
+  goes to the accused, the members who were to be paid and the current round's
+  jurors alone. For a certificate it embeds the conflicting spends with their
+  memos. For an outbox fork it embeds both conflicting entries with the records
+  they carry, of any kind: a vote or a dispute as much as a payment, including a
+  payment proposal that another member signed and the accused was carrying. An
+  honest restored or copied wallet can cause a fork.
 - *Known limitation:* the per-`(member, certificate)` / per-`(member, fork
   position)` dedup is first-wins, so after a case is **overturned** a *later*
   genuine overspend on the same certificate is refused by the engine (no ledger
@@ -4375,12 +4412,12 @@ pipeline enforces.
   `cert_overspend` record's cap, which is in the certificate and not the record;
   it checks the spends with the cap taken as zero. A phone must not treat an
   opened `cert_overspend` record as proof the cap was crossed without the
-  certificate. A payment proposal is served to its sender and receiver, and to
-  any paired member while it is disputed, since a juror or an appeal voter
-  signs over its id. *Residual:* any paired member may read a disputed payment,
-  a governance proposal or an equivocation record (see **Reading another
-  member's money**). An outbox-fork record's evidence names, for each entry,
-  the record it carries (`record_kind`, `record_signer`), whose signature the opener checks.
+  certificate. A payment proposal is served to its sender and receiver, and
+  while it is disputed to its called jurors and open voters, who sign over its
+  id; an equivocation record to those with a part in the case (ADR-0044).
+  *Residual:* any paired member may read a governance proposal. An outbox-fork
+  record's evidence names, for each entry, the record it carries (`record_kind`,
+  `record_signer`), whose signature the opener checks.
 - **Unsigned refusals.** *Threat:* a refusal from `/rpc`, `/subscribe` or a
   pairing route is plain text over plain HTTP, so whoever answers at the saved
   address writes it, and a client that shows it lends it the app's voice. The
@@ -4449,25 +4486,25 @@ pipeline enforces.
   | Read | About another member |
   |---|---|
   | `balance`, `transactions`, `next_nonce` | nothing |
-  | `signed_record`, a payment by its id | nothing, unless the payment is disputed |
+  | `signed_record`, a payment by its id | nothing, unless the reader is a juror or voter on its open dispute |
   | `subscribe` events | nothing: a member's events are their own |
   | contracts and inquiries | nothing, unless the reader is a party |
   | vouches and vouch counts, own standing, outbox chain, receipts, certificates | nothing: the signer's own |
   | `reputation_band`, listing cards, search | the band, and the score rounded down to a half point ([Reading a score](#reading-a-score-over-the-mobile-channel)) |
   | listings | the provider's address, the offer and its asking price, its requirements, the vouches the provider has received; for goods with a stock count, the units left, so a fall shows a sale and, at the asking price, about what it paid; for a sold-out listing, when the last sale settled |
-  | `disputes`, `dispute`, and `signed_record` while disputed | **open**: both parties, the amount and note, the reason and responses, the jurors and each juror's verdict |
-  | `equivocation_cases`, `equivocation_case`, `signed_record` of the case | **open**: the member accused, the jurors, each ballot, and the evidence in full: conflicting payments with amounts and notes, or, for an outbox fork, whatever two records the entries carry |
+  | `dispute` | nothing, unless the reader is a juror or voter on it: then both parties, the reason and responses, their own seat, the count once the jury has ruled, and a community vote's counts |
+  | `equivocation_cases`, `equivocation_case` | the member accused, the basis and where the case stands; no juror but the reader |
+  | `signed_record`, an equivocation record | nothing, unless the reader was to be paid or is a juror of the current round: then the evidence in full, conflicting payments with amounts and notes, or, for an outbox fork, whatever two records the entries carry |
   | proposals, tallies, the charter, `whoami` | no money; `whoami` counts the established members |
 
-  The two rows marked open are not scoped, and no date is set for it. The
-  operator, anyone hosting a read-replica, and anyone who can open a backup or
+  The operator, anyone hosting a read-replica, and anyone who can open a backup or
   copy the database read **everything**: every balance, payment and note is on
   the log in the clear. The encrypted profile protects the disk from someone
   who takes the machine, not from the operator.
-  A read-replica never sees the writer's settlements and cancellations, so a
-  payment that was ever disputed stays served there to every paired member.
-  *Residual:* a member who holds a payment's id learns its state, though no
-  amount or party, from how a confirmation or dispute of their own is refused.
+  A read-replica derives no membership, so it answers `read_replica` to the
+  dispute and equivocation reads instead of guessing who may see a case.
+  A member who holds the id of a payment between two others is told it does not
+  exist, by a confirmation, dispute or response of their own as by a read.
   A member also learns what follows from their own dealings. A contract
   party sees which periods were charged, and an uncharged one says the buyer
   was at the debt floor. A member who carries another's signed payment to the

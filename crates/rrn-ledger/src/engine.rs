@@ -23,7 +23,7 @@
 
 use std::sync::Arc;
 
-use rrn_crypto::keypair::Keypair;
+use rrn_crypto::keypair::{Keypair, PublicKey};
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
@@ -279,11 +279,10 @@ impl<'db> Engine<'db> {
         let c = &confirmation.payload;
 
         let snapshot = self.snapshot()?;
-        let proposal = match snapshot.get(&c.proposal_id) {
-            Some(TransactionState::Proposed { proposal }) => proposal,
-            Some(TransactionState::Confirmed { .. }) => return Err(Error::AlreadyConfirmed),
-            Some(_) => return Err(Error::NoLongerOpen),
-            None => return Err(Error::UnknownTransaction),
+        let proposal = match state_for(&snapshot, &c.proposal_id, &confirmation.signer)? {
+            TransactionState::Proposed { proposal } => proposal,
+            TransactionState::Confirmed { .. } => return Err(Error::AlreadyConfirmed),
+            _ => return Err(Error::NoLongerOpen),
         };
         let p = &proposal.payload;
 
@@ -550,10 +549,9 @@ impl<'db> Engine<'db> {
         let snapshot = self.snapshot()?;
         // The window now runs from confirmation *admission* (below), not from any
         // field of the confirmation record, so only the proposal is bound here.
-        let proposal = match snapshot.get(&d.proposal_id) {
-            Some(TransactionState::Confirmed { proposal, .. }) => proposal,
-            Some(_) => return Err(Error::NotConfirmed),
-            None => return Err(Error::UnknownTransaction),
+        let proposal = match state_for(&snapshot, &d.proposal_id, &dispute.signer)? {
+            TransactionState::Confirmed { proposal, .. } => proposal,
+            _ => return Err(Error::NotConfirmed),
         };
         let p = &proposal.payload;
 
@@ -648,10 +646,9 @@ impl<'db> Engine<'db> {
         }
 
         let snapshot = self.snapshot()?;
-        let proposal = match snapshot.get(&r.proposal_id) {
-            Some(TransactionState::Disputed { proposal, .. }) => proposal,
-            Some(_) => return Err(Error::NotDisputed),
-            None => return Err(Error::UnknownTransaction),
+        let proposal = match state_for(&snapshot, &r.proposal_id, &response.signer)? {
+            TransactionState::Disputed { proposal, .. } => proposal,
+            _ => return Err(Error::NotDisputed),
         };
         let p = &proposal.payload;
 
@@ -682,6 +679,23 @@ impl<'db> Engine<'db> {
         let snapshot = self.snapshot()?;
         Ok(snapshot.get(tx_id).cloned())
     }
+}
+
+/// Transaction `id` as `signer` may be told of it. To anyone but its two parties
+/// it does not exist, so that a refusal cannot say whether a payment is contested
+/// (ADR-0044).
+fn state_for<'s>(
+    snapshot: &'s LedgerSnapshot,
+    id: &TransactionId,
+    signer: &PublicKey,
+) -> Result<&'s TransactionState> {
+    snapshot
+        .get(id)
+        .filter(|state| {
+            let p = &state.proposal().payload;
+            signer == p.sender.public_key() || signer == p.receiver.public_key()
+        })
+        .ok_or(Error::UnknownTransaction)
 }
 
 #[cfg(test)]
@@ -978,7 +992,7 @@ mod tests {
         };
         assert!(matches!(
             engine.submit_confirmation(SignedConfirmation::sign(c, &mallory), 200),
-            Err(Error::ConfirmerMismatch)
+            Err(Error::UnknownTransaction)
         ));
     }
 
@@ -1562,7 +1576,7 @@ mod tests {
         let id = confirmed(&mut engine, &alice, &bob, 200);
         assert!(matches!(
             engine.raise_dispute(signed_dispute(id, &mallory, 300), &cfg, 300),
-            Err(Error::NotAParty)
+            Err(Error::UnknownTransaction)
         ));
         // Nothing was frozen.
         assert!(matches!(
@@ -1737,7 +1751,7 @@ mod tests {
         let id = disputed(&mut engine, &alice, &bob, &cfg);
         assert!(matches!(
             engine.respond_to_dispute(signed_response(id, &mallory, 400), 400),
-            Err(Error::NotAParty)
+            Err(Error::UnknownTransaction)
         ));
         assert!(crate::dispute::dispute_responses(&db, &id)
             .unwrap()

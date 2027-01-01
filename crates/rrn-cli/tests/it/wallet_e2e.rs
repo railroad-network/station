@@ -4157,9 +4157,10 @@ async fn two_wallet_jurors_decide_an_equivocation_case_without_the_operator() {
         "the operator's `rule` result shape"
     );
     let one_ballot = wjson(&home2, &["equivocation", "show", &case_id]).await;
+    assert_eq!(seat_of(&one_ballot, &juror1), None, "{one_ballot}");
     assert_eq!(
-        seat_of(&one_ballot, &juror1).unwrap()["verdict"],
-        "overturn"
+        seat_of(&one_ballot, &juror2).unwrap()["verdict"],
+        "awaiting"
     );
     assert_eq!(one_ballot["resolution"], "pending");
     assert_eq!(
@@ -4243,7 +4244,8 @@ async fn a_wallet_reseats_a_lapsed_equivocation_case_in_its_next_round() {
         (&serde_json::json!("pending"), &serde_json::json!(1)),
     );
     for (home, juror) in [(&home1, &juror1), (&home2, &juror2)] {
-        assert_eq!(seat_of(&reopened, juror).unwrap()["verdict"], "awaiting");
+        let own = wjson(home, &["equivocation", "show", &case_id]).await;
+        assert_eq!(seat_of(&own, juror).unwrap()["verdict"], "awaiting");
         let ruled = wjson(home, &["equivocation", "rule", &case_id, "confirm"]).await;
         assert_eq!(
             ruled,

@@ -57,6 +57,22 @@ cp crates/rrn-mobile-ffi/tests/fixtures/cross_platform_dtn_certs.json \
    ../mobile/__tests__/fixtures/cross_platform_dtn_certs.json
 ```
 
+## `cross_platform_dispute_statements.json` — what a juror reads
+
+The signed records the station's `dispute` read serves in `statements` (a
+dispute and a response to it), as body, signer and signature, each with what
+`dispute_statement_open` must make of it: the author and words, or the error
+for a changed signature, another payment's id, a signer who is not the author,
+and a body that is no statement. Generated and verified by
+[`tests/it/cross_platform_dispute_statements.rs`](../it/cross_platform_dispute_statements.rs).
+Reproducible bit-for-bit (blake3 seeds). Regenerate:
+
+```sh
+RRN_REGEN=1 cargo test -p rrn-mobile-ffi --test it cross_platform_dispute_statements
+cp crates/rrn-mobile-ffi/tests/fixtures/cross_platform_dispute_statements.json \
+   ../mobile/__tests__/fixtures/cross_platform_dispute_statements.json
+```
+
 ## `recovery_fingerprint.json` — recovery ceremony fingerprint (ADR-0016)
 
 Locks the human-comparable **ceremony fingerprint** (`XXXX-XXXX-XXXX-XXXX`) that
