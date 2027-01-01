@@ -603,8 +603,6 @@ fn a_tied_appeal_vote_upholds() {
     assert_eq!(c.resolve(&tx, T + 7 * DAY), Resolution::EscalationUpheld);
 }
 
-/// A community of seven, the last two of them the buyer and the seller of a
-/// payment, so that both have standing to lose.
 fn parties_with_standing() -> Community {
     let mut c = Community::new(7);
     c.buyer = c.members[5].clone();
@@ -619,7 +617,6 @@ fn accuracy(c: &Community, of: &Keypair) -> f32 {
         .attestation_accuracy
 }
 
-/// Two jurors uphold the dispute and it resolves.
 fn uphold(c: &Community, tx: &TransactionId) {
     let now = T + 2 * DAY;
     let jury = c.jury(tx, now);

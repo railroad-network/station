@@ -176,9 +176,9 @@ struct Evidence {
     /// Eligible attestation events per address: confirmations of settled
     /// transactions and eligible vouches written.
     attestation: HashMap<Address, Vec<Event>>,
-    /// Upheld disputes that cost a confirmer standing, each with the proposer
-    /// of the payment, per confirmer.
-    dispute_penalties: HashMap<Address, Vec<(Address, Event)>>,
+    /// Upheld disputes that cost a confirmer standing, by confirmer and then
+    /// by the proposer of the payment.
+    dispute_penalties: HashMap<Address, HashMap<Address, Vec<Event>>>,
     /// Verified/unverified equivocation records per member, in log order.
     equivocations_by_member: HashMap<Address, Vec<EquivEntry>>,
     /// Every `Overturn` verdict in the prefix.
@@ -197,7 +197,7 @@ impl Evidence {
     fn of_ledger(ledger: &LedgerSnapshot) -> Self {
         let mut trade: HashMap<Address, Vec<Event>> = HashMap::new();
         let mut attestation: HashMap<Address, Vec<Event>> = HashMap::new();
-        let mut dispute_penalties: HashMap<Address, Vec<(Address, Event)>> = HashMap::new();
+        let mut dispute_penalties: HashMap<Address, HashMap<Address, Vec<Event>>> = HashMap::new();
         for (id, state) in ledger.iter() {
             let admission = ledger.admission(id).copied().unwrap_or_default();
             match state {
@@ -258,7 +258,9 @@ impl Evidence {
                     dispute_penalties
                         .entry(confirmer)
                         .or_default()
-                        .push((proposal.payload.sender, ruling));
+                        .entry(proposal.payload.sender)
+                        .or_default()
+                        .push(ruling);
                 }
                 _ => {}
             }
@@ -649,22 +651,16 @@ impl ScoringContext {
                 attestation.record(e.time);
             }
         }
-        // Upheld-dispute penalties first: over the window credit uses, at most
-        // one a week for each member the confirmer dealt with (ADR-0046).
-        let mut rulings: HashMap<Address, Vec<i64>> = HashMap::new();
-        for (proposer, e) in self
-            .evidence
-            .dispute_penalties
-            .get(address)
-            .into_iter()
-            .flatten()
-        {
-            if counts(e) {
-                rulings.entry(*proposer).or_default().push(e.time);
-            }
-        }
-        for times in rulings.values() {
-            for _ in credited_events(times) {
+        // Upheld-dispute penalties: at most one a week for each proposer, over
+        // the window credit uses (ADR-0046).
+        let proposers = self.evidence.dispute_penalties.get(address);
+        for rulings in proposers.into_iter().flat_map(HashMap::values) {
+            let times: Vec<i64> = rulings
+                .iter()
+                .filter(|e| counts(e))
+                .map(|e| e.time)
+                .collect();
+            for _ in credited_events(&times) {
                 attestation.penalize();
             }
         }

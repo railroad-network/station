@@ -803,8 +803,7 @@ mod tests {
     }
 
     /// A confirmer's attestation accuracy after ten weekly confirmations that
-    /// stood and a ruling against them for each `(buyer, ruled_at)`, both
-    /// relative to the instant it is scored at.
+    /// stood and a ruling against them for each `(buyer index, seconds ago)`.
     fn confirmer_after_rulings(rulings: &[(usize, i64)]) -> f32 {
         let db = fresh_db();
         let (bob, station) = (Keypair::generate(), Keypair::generate());
@@ -814,12 +813,18 @@ mod tests {
             let settled_at = at - (9 - w as i64) * WEEK;
             append_settled(&db, &buyers[0], &bob, &station, w, settled_at);
         }
-        // Every payment was confirmed at the same instant, so only when each was
-        // ruled on can tell them apart.
-        let confirmed_at = at - 2 * MONTH;
+        let all_confirmed_at = at - 2 * MONTH;
         for (nonce, &(buyer, ago)) in (10..).zip(rulings) {
             let (buyer, ruled_at) = (&buyers[buyer], at - ago);
-            append_disputed_upheld(&db, buyer, &bob, &station, nonce, confirmed_at, ruled_at);
+            append_disputed_upheld(
+                &db,
+                buyer,
+                &bob,
+                &station,
+                nonce,
+                all_confirmed_at,
+                ruled_at,
+            );
         }
         ReputationScorer::new(&db, &station.public_key())
             .score_raw_at(&addr(&bob), at)
@@ -842,11 +847,12 @@ mod tests {
     fn one_buyers_next_penalty_counts_a_week_after_the_last_that_did() {
         assert_eq!(confirmer_after_rulings(&[(0, WEEK), (0, 1)]), 4.5);
         assert_eq!(confirmer_after_rulings(&[(0, WEEK), (0, 0)]), 4.0);
-        // The one in between cost nothing, so it does not hold the third off.
-        assert_eq!(
-            confirmer_after_rulings(&[(0, 12 * DAY), (0, 6 * DAY), (0, 0)]),
-            4.0
-        );
+    }
+
+    #[test]
+    fn a_ruling_that_did_not_count_holds_nothing_off() {
+        let rulings = [(0, 12 * DAY), (0, 6 * DAY), (0, 0)];
+        assert_eq!(confirmer_after_rulings(&rulings), 4.0);
     }
 
     #[test]
@@ -855,15 +861,12 @@ mod tests {
         let station = Keypair::generate();
         let [alice, bob, carol, dave] = std::array::from_fn(|_| Keypair::generate());
         let at = 10 * MONTH;
-        // Each has confirmed two payments that stood.
         for (a, b) in [(&alice, &bob), (&carol, &dave)] {
             for (nonce, ago) in [(0, WEEK), (1, 0)] {
                 append_settled(&db, a, b, &station, nonce, at - ago);
                 append_settled(&db, b, a, &station, nonce, at - ago);
             }
         }
-        // The false confirmation of the first in each pair is ruled on before the
-        // second's.
         for (proposer, confirmer, ago) in [
             (&bob, &alice, DAY),
             (&alice, &bob, 0),

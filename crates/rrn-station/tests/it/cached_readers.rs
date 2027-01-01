@@ -888,7 +888,6 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
             let upholding = matches!(step.op, Op::UpholdNewDispute);
             let (from, to) = (cast.member(step.a), other);
             let id = confirmed_payment(db, script, from, to);
-            // The sender appeals its own dispute; either party's may be upheld.
             let (raiser, answering) = if upholding && !step.flag {
                 (to, from)
             } else {
@@ -944,8 +943,7 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
                 ));
             }
             if upholding {
-                // Past the time a party has to appeal.
-                script.now += 3 * 86_400;
+                script.now += params.appeal_window_seconds;
                 let resolved = resolve(db, &founders, station, &id, &params, &[], script.now);
                 out.push(format!("{resolved:?}"));
                 return out.join(",");
@@ -1506,8 +1504,6 @@ fn answers(db: &Database, cast: &Cast, script: &Script, probes: &[u64]) -> Vec<(
         }
     }
 
-    // Who raised an upheld dispute is gone from the state, and decides who
-    // loses standing.
     let books = ledger(db, &station).unwrap();
     for (id, state) in books.iter() {
         if matches!(

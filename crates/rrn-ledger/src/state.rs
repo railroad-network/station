@@ -328,7 +328,7 @@ impl TransactionState {
 
 /// Station-local admission metadata for one transaction's lifecycle records
 /// (ADR-0022): the log positions and admission-clock readings of the entries
-/// that produced the current state. Local and unsigned — for display and for
+/// that produced the current state, and who raised its dispute. Local and unsigned — for display and for
 /// window arithmetic on the admitting station only, never signed content (see
 /// ADR-0022 §1). Settlement and dispute windows are re-anchored onto these.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -345,9 +345,7 @@ pub struct AdmissionTimes {
     pub dispute_seq: Option<u64>,
     /// Admission-clock reading of the dispute entry, once disputed.
     pub dispute_admitted_at: Option<i64>,
-    /// Who raised the dispute, once disputed. Kept here because a state that
-    /// leaves `Disputed` drops the dispute record, and who loses standing turns
-    /// on it (ADR-0046).
+    /// Who raised the dispute, once disputed.
     pub dispute_raiser: Option<Address>,
     /// Log seq of the station-signed settlement entry that closed the
     /// transaction to `Settled`, once settled. Reputation reads it to score a
