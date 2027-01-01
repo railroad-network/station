@@ -710,18 +710,16 @@ class LXMRouter:
         wait_until(|| read().matches("pause").count() == 40);
         transport.shutdown();
         let log = read();
-        let mut lines = log.lines();
-        assert_eq!(lines.next(), Some("announce"), "at start: {log}");
-        let mut pauses = Vec::new();
-        while let Some(line) = lines.next() {
-            let pause = line
-                .strip_prefix("pause ")
-                .expect("a pause, then an announce");
-            pauses.push(pause.parse::<f64>().unwrap());
-            if let Some(next) = lines.next() {
-                assert_eq!(next, "announce", "{log}");
-            }
-        }
+        assert!(
+            log.lines().step_by(2).all(|line| line == "announce"),
+            "an announcement at start and after each pause: {log}"
+        );
+        let mut pauses: Vec<f64> = log
+            .lines()
+            .skip(1)
+            .step_by(2)
+            .map(|line| line.strip_prefix("pause ").unwrap().parse().unwrap())
+            .collect();
         assert_eq!(pauses.len(), 40, "{log}");
         let repeat = pauses.remove(0);
         assert!(

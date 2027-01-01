@@ -510,6 +510,8 @@ async fn originate_receipt_round_trip_over_two_real_rnsd() {
     );
 }
 
+const LINK_SETTLE: Duration = Duration::from_secs(8);
+
 /// Two supervised `rnsd` joined by a local TCP link, standing in for two
 /// stations that share one radio channel. `a` serves the link, `b` dials it.
 struct Link {
@@ -553,8 +555,6 @@ async fn link(work: &Path, tag: &str, shared_port: u16) -> Link {
         rnsd_b,
     }
 }
-
-const LINK_SETTLE: Duration = Duration::from_secs(8);
 
 /// Starts the two production adapters a few seconds apart, as two stations come
 /// up. Started together, one side's path request can reach the other's `rnsd`

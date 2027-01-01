@@ -535,8 +535,9 @@ pub fn write_config_if_absent(
 /// interfaces the station names — a server stanza for `tcp_listen` and one client
 /// stanza per `tcp_peers` entry — plus, when `[lora.rnode]` is set, an active
 /// `RNodeInterface` stanza for the physical LoRa radio (ADR-0013), whose airtime
-/// limit is `[lora] duty_cycle_percent`. When `rnode` is absent the config carries a **commented** RNode example and a docs pointer
-/// instead, so a station never transmits on a frequency or power nobody chose.
+/// limit is `[lora] duty_cycle_percent`. When `rnode` is absent the config carries
+/// a **commented** RNode example and a docs pointer instead, so a station never
+/// transmits on a frequency or power nobody chose.
 ///
 /// Transport forwarding and a shared instance are enabled: a station is a relay
 /// node, and the shared instance's local control socket is what a later health
