@@ -219,11 +219,12 @@ def main():
             report_dropped(dest_hash, frame)
             continue
         # A message's state is no guide: LXMF can set one it gave up on back to
-        # queued, so only its own queue says what it will still send.
+        # queued, so only its own queues say what it will still send.
+        queued = [*router.pending_outbound, *router.pending_deferred_stamps.values()]
         held_by_lxmf = {
             k: m
             for k, m in held_by_lxmf.items()
-            if m in router.pending_outbound and m.state != LXMF.LXMessage.DELIVERED
+            if m in queued and m.state != LXMF.LXMessage.DELIVERED
         }
         if (dest_hash, frame) in held_by_lxmf:
             report_dropped(dest_hash, frame)
