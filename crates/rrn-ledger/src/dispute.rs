@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::transaction::TransactionId;
 
 /// Discriminant string carried in a dispute record's canonical CBOR.
-pub(crate) const DISPUTE_KIND: &str = "rrn.tx.dispute";
+pub const DISPUTE_KIND: &str = "rrn.tx.dispute";
 
 /// The default dispute-resolution window: 14 days. A dispute freezes settlement
 /// for at most this long; if no ruling lands the freeze lifts and the confirmed
@@ -168,7 +168,7 @@ impl TryFrom<CBOR> for DisputeRecord {
 }
 
 /// Discriminant string carried in a dispute-response record's canonical CBOR.
-pub(crate) const DISPUTE_RESPONSE_KIND: &str = "rrn.tx.dispute.response";
+pub const DISPUTE_RESPONSE_KIND: &str = "rrn.tx.dispute.response";
 
 /// A party's signed reply to a dispute raised against a transaction they are a
 /// party to — the counterparty's side of the story for the jury to weigh.
@@ -261,6 +261,14 @@ pub fn dispute_responses(
     responses_from(db, tx_id, 1)
         .map(|found| found.map(|(_, response)| response))
         .collect()
+}
+
+/// [`dispute_responses`], each with the log entry that holds its signed bytes.
+pub fn dispute_response_entries(
+    db: &Database,
+    tx_id: &TransactionId,
+) -> crate::Result<Vec<(LogEntry, DisputeResponse)>> {
+    responses_from(db, tx_id, 1).collect()
 }
 
 /// The log position and admission time of `responder`'s first response to

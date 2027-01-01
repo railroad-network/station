@@ -31,6 +31,8 @@
 //!   [`resolve`](resolution::resolve) sweep that enacts a terminal outcome, or
 //!   lets an unresolved dispute lapse to the confirmed status quo.
 //!
+//! [`case`] says who has a part in a case, and so may see it (ADR-0044).
+//!
 //! The optional escalation/appeal path (ADR-0014 §5) layers on top: when the jury
 //! cannot seat a panel, or a party contests its ruling, [`escalation`] puts the
 //! question to the whole established-member electorate on a bounded sub-window that
@@ -48,6 +50,7 @@
 //! identically on replay. Rulings are ordered by log position, never by a time
 //! inside a record.
 
+pub mod case;
 pub mod equivocation;
 pub mod escalation;
 pub mod panel;
