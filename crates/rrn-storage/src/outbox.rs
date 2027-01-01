@@ -27,7 +27,7 @@
 //!
 //! [`rrn_protocol::outbox::validate`]: https://docs.rs/rrn-protocol
 
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::db::Database;
 use crate::{Error, Result};
@@ -168,6 +168,9 @@ impl<'a> OutboxStore<'a> {
         e: NewOutboxEntry<'_>,
         before_commit: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<()> {
+        // The write lock comes before the head is read, so no other connection
+        // can append between the read and the insert.
+        let tx = Transaction::new_unchecked(self.db.conn(), TransactionBehavior::Immediate)?;
         let head = self.head(&e.author)?;
 
         let (expected_position, expected_prev) = match &head {
@@ -187,8 +190,6 @@ impl<'a> OutboxStore<'a> {
             return Err(Error::DuplicateRecord);
         }
 
-        let conn = self.db.conn();
-        let tx = conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO outbox_entries \
              (author, position, entry_hash, prev_hash, record_hash, record_kind, \
@@ -1550,5 +1551,57 @@ mod tests {
                 (0..len).filter(|p| !acked.contains(p)).collect();
             proptest::prop_assert_eq!(pending, expected_pending);
         }
+    }
+
+    #[test]
+    fn a_second_append_waits_for_the_first_and_sees_its_entry() {
+        let dir = std::env::temp_dir().join(format!("rrn-outbox-writers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("outbox.db");
+        let db = Database::open(&path).unwrap();
+        crate::migrations::run(&db).unwrap();
+        let other = Database::open(&path).unwrap();
+        let first_entry = |record_hash| NewOutboxEntry {
+            author: h(1),
+            position: 0,
+            entry_hash: h(2),
+            prev_hash: [0u8; 32],
+            record_hash,
+            record_kind: "rrn.test",
+            envelope: b"envelope",
+            authored_at: 0,
+        };
+
+        let (appended, on_append) = std::sync::mpsc::channel();
+        let mut second = None;
+        OutboxStore::new(&db)
+            .append_with(first_entry(h(3)), || {
+                second = Some(std::thread::spawn(move || {
+                    let result = OutboxStore::new(&other).append(first_entry(h(4)));
+                    appended.send(()).unwrap();
+                    result
+                }));
+                assert!(
+                    on_append
+                        .recv_timeout(std::time::Duration::from_millis(500))
+                        .is_err(),
+                    "the second append did not wait"
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        let refused = second.unwrap().join().unwrap().unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                Error::PositionGap {
+                    expected: 1,
+                    got: 0
+                }
+            ),
+            "{refused:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

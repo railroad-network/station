@@ -112,8 +112,10 @@ Deferred to Phase 3 (multi-community federation) and beyond:
   do not defend against a compromised OS on the user's own device.
 - The Rust compiler/toolchain and the cryptographic crates we depend on
   (`ed25519-dalek`, `blake3`, `chacha20poly1305`, `argon2`) are trusted to
-  correctly implement their published algorithms. Supply-chain risk on the
-  dependency tree is mitigated by `cargo audit` and `cargo deny`.
+  correctly implement their published algorithms. Supply-chain risk is
+  mitigated by lock files (`Cargo.lock`, `fuzz/Cargo.lock` and the workflow
+  action lock), by named versions of the tools CI installs, and by `cargo deny`,
+  which reports known advisories, including unsound and unmaintained crates.
 - The OS-provided CSPRNG (via `getrandom`) provides sufficient entropy
   for key generation and nonces.
 - Our own Shamir's Secret Sharing implementation (`rrn-identity`, per
@@ -2649,6 +2651,15 @@ credit and never delivers.
   in the log and anchoring made it O(V·N), so a search must never be able to
   provoke one. A hit has to pass both the structured filters, which run in SQLite,
   and the text match.
+- *Threat:* search text is a member's input to that one thread. It used to go to
+  the index's query parser, which recurses once per level of nesting: about two
+  thousand opening parentheses, far under the request size limit, overflowed the
+  core thread's stack. A stack overflow aborts the process without unwinding, so
+  the core's panic containment never ran, and any paired member could halt the
+  station again after each restart.
+- *Mitigation (shipped):* search text is plain words, split by the index's own
+  tokenizer and never parsed as query syntax. Over 256 bytes or 32 terms it is
+  refused, on the operator socket and the member channel alike.
 - *Mitigation (shipped — closes the earlier gap):* result size is no longer
   the network caller's choice. `marketplace_view::search` clamps `limit` to
   `MAX_SEARCH_LIMIT` (100) before the query reaches the index, and every caller
@@ -4186,8 +4197,8 @@ pipeline enforces.
   field. The HTTP status, and an exact match of a short body against the
   client's own table, choose one of the client's own sentences. *Residual
   risk:* whoever answers still chooses among those sentences, or blocks the
-  request. *Status:* the phone app shows the body (RRN-M-024 in its audit
-  report). `rrn wallet` words the not-paired, replay and clock-skew refusals of
+  request. *Status:* the phone app words each refusal itself and shows no
+  unsigned body (RRN-M-024 in its audit report). `rrn wallet` words the not-paired, replay and clock-skew refusals of
   `/rpc` itself and prints the body of every other refusal, pairing included.
   It also prints the station address of a pairing offer that does not match its
   pin, before it checks the signature.
@@ -4199,7 +4210,8 @@ pipeline enforces.
   anyway, as the phone app's does on iOS, has made the second request before
   the app sees a reply. A 307 or 308 sends the body again, which is sealed on
   `/rpc` and `/subscribe` and readable JSON on the pairing routes. *Status:*
-  the phone app follows redirects (RRN-M-024); `rrn wallet` does not.
+  the phone app refuses a 3xx and on Android does not follow one; on iOS the
+  redirected request is still made (RRN-M-024). `rrn wallet` does not follow.
 - **Oversized replies.** *Threat:* a reply of unbounded size, compressed or
   not, exhausts memory. *Planned mitigation (a client must):* cap the
   decompressed bytes at the platform layer, before anything buffers the reply,
@@ -4209,8 +4221,10 @@ pipeline enforces.
   cap, iOS among them, decompresses and buffers whatever arrives before the
   request timer ends. The station does not bound an honest reply either:
   `/subscribe` returns a member's whole event backlog, so a backlog over the
-  client's cap is refused on every retry. *Status:* the phone app has neither
-  cap (RRN-M-024). `rrn wallet` reads at most 8 MiB of any reply, pairing
+  client's cap is refused on every retry. *Status:* the phone app caps a channel
+  reply at 8 MiB and a pairing reply at 4 KiB. Its platform cap, 16 MiB after
+  decompression, is on Android only; on iOS a reply is downloaded before the cap
+  refuses it (RRN-M-024). `rrn wallet` reads at most 8 MiB of any reply, pairing
   included, and does not decompress.
 - **Text the app did not write.** *Threat:* a memo, vouch statement, listing,
   message, proposal title, scanned name or advertised station name is taken for
@@ -4230,8 +4244,9 @@ pipeline enforces.
   signs a payment.
   *Residual risk:* what the text says, and a notification still shows the
   amount and a shortened address on a lock screen that allows content.
-  *Status:* the phone app does not meet this yet (RRN-M-027), and `rrn wallet`
-  prints a memo as it is (RRN-A-045).
+  *Status:* the phone app does not meet this yet (RRN-M-027). `rrn wallet` shows
+  control characters and direction marks as escapes (RRN-A-045) but does not
+  limit stacked marks.
 - **Reason params** (ADR-0037 §1). *Threat:* the `params` beside a refusal's
   `reason` hand a member another member's balance or address, or text a third
   party wrote that a reader then draws inside its own sentence. *Mitigation:*
@@ -4664,6 +4679,35 @@ now runs a second, unaudited runtime and process.
   airtime budgeter in the transport section below (Reticulum's own control
   traffic is external load the budget treats as bulk-class pressure); measuring
   its real cost on a live LoRa link remains a field-test item.
+
+#### Denial of service — a station that stops hearing its adapter
+
+- *Threat:* anyone who can reach the station over Reticulum, by radio or over a
+  TCP interface, needs no identity, pairing or membership to make Reticulum or
+  LXMF write a log line, for example by sending something it cannot parse. Those
+  lines go to standard output, which was also the adapter's frame stream. Once
+  the output buffer flushed, log text landed among the frames and the station
+  stopped receiving until it was restarted, while its status still showed the
+  carrier as running. Payments and receipts sent over that carrier went unheard.
+  Nothing already recorded was lost, and nothing could be forged.
+- *Mitigation:* the adapter keeps the frame stream on a descriptor of its own and
+  points standard output at its log stream before Reticulum or LXMF is imported,
+  so what they or Python print cannot reach the frames. An adapter whose output
+  ends, fails or holds something that is not a frame counts as down while its
+  process still runs: the station restarts it with a growing backoff, and `rrn
+  status` shows why. The station reads the log stream to its end whatever it
+  holds, keeps at most 512 bytes of a line and 20 lines in 10 seconds, and
+  escapes control characters.
+- *Residual:* the same sender can fill the rate limit, so the adapter's own
+  diagnostics can be among the lines not recorded. Text the Python installation
+  itself prints and flushes before the adapter's first line runs would still
+  reach the frame stream; the station then restarts the adapter and reports it.
+  A restart starts from an empty send queue, as after an adapter crash. Pushes
+  this station originated are sent again from the push table. Frames received
+  but not yet processed, half-received payloads and queued receipts, acks and
+  requests are dropped without being reported; a peer still owed a receipt gets
+  one when it sends its bundle again, which for a station's push is its next
+  re-scan.
 
 #### Information disclosure — initiator anonymity and truncated-hash addressing
 
@@ -5406,6 +5450,14 @@ is deliberate — the audit covers what is built, and these are the documented
 edges of that scope. Rewritten at the Phase 2 consolidation (2026-09-13): the
 first group records what Phase 2 closed, the rest is the standing list, every
 entry citing its ADR or the section that owns it.
+
+### Supply chain and CI
+
+- **A lock shows which code ran, not that the code is safe.** A pull request
+  also runs its own copy of the CI workflows, so review is the control on
+  changes to CI, and merge rules are repository settings, not files here. The
+  runner image, its system packages, and the Python packages of the Reticulum
+  lane (named by version, not by hash) are not locked.
 
 ### Closed by Phase 2
 

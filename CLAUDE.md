@@ -90,7 +90,7 @@ station/
 ├── Cargo.toml                  # workspace root, resolver = "2"
 ├── docs/
 │   ├── design/                 # design overview (canonical, updated in place with dated notes)
-│   ├── adr/                    # ADRs 0001–0037, MADR format — the locked-decision record
+│   ├── adr/                    # ADRs, MADR format — the locked-decision record
 │   ├── threat-model.md         # living STRIDE document, grown per milestone
 │   ├── security/               # audit-2026-08.md, audit-2026-10.md, phase-2-redteam.md
 │   ├── spec/                   # wire formats: qr-payloads, dtn-bundles, sms-carrier, vmk-boot-ceremony
@@ -123,7 +123,7 @@ Layered dependencies: `rrn-crypto` → `rrn-storage` → `rrn-identity` → `rrn
 
 ## Locked technical decisions
 
-The authoritative record is `docs/adr/` (0001–0037, append-only). Don't deviate without a
+The authoritative record is `docs/adr/` (append-only). Don't deviate without a
 new ADR. Core library choices:
 
 | Concern | Choice |
@@ -195,7 +195,6 @@ cargo test --workspace --doc    # doc-tests only (run alongside a nextest run)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 cargo deny check          # license/advisory/bans/sources
-cargo audit                # known CVEs
 
 # single crate / single integration test
 cargo test -p rrn-crypto
@@ -213,7 +212,7 @@ scripts/test-timings.sh libtest -p rrn-crypto
 scripts/test-deep.sh
 
 # fuzz targets (nightly toolchain, own workspace under fuzz/)
-cargo +nightly fuzz run verify_signature
+(cd fuzz && cargo fuzz run verify_signature)
 
 # end-to-end demos (all real binaries; safe to re-run)
 ./scripts/demo-phase-0.sh          # writer + replica converge
@@ -251,15 +250,19 @@ seconds to start, sweep it: `cargo install cargo-sweep --locked` then
 CI (`.github/workflows/ci.yml`) runs once per push (a PR push runs the workflow a single
 time — via `pull_request`; a push to a branch with no open PR runs nothing, so open a draft
 PR to get CI). A superseded PR run is cancelled. On every PR: `test` (nextest + doc-tests),
-`clippy`, `fmt`, `deny`, `audit`, `at-rest-dmcrypt`, and `fuzz-smoke` (only when a
+`clippy`, `fmt`, `deny`, `at-rest-dmcrypt`, and `fuzz-smoke` (only when a
 fuzz-relevant crate, `fuzz/`, or `Cargo.lock` changed), then `gate`, the one check that says whether
 a PR may merge. On `main` pushes: all of the above
 (`fuzz-smoke` always) plus `coverage` (cargo-llvm-cov). On the weekly schedule and manual
-`workflow_dispatch`: the standard jobs (`test`, `clippy`, `fmt`, `deny`, `audit`,
+`workflow_dispatch`: the standard jobs (`test`, `clippy`, `fmt`, `deny`,
 `at-rest-dmcrypt`) plus coverage, `fuzz-smoke`, and the `deep` lane (`PROPTEST_CASES=1024`);
 `reticulum-spike` is `workflow_dispatch`-only. `cargo fmt --check` is also enforced locally
 via a pre-commit hook (`git config core.hooksPath .githooks`, set up by
 `scripts/install-hooks.sh`).
+
+Actions run from the commits in `.github/workflows/actions.lock` (`gh actions-lock` writes
+it, and `gate` verifies it). Tool versions are named in the workflows, and the fuzz nightly
+is dated in `fuzz/rust-toolchain.toml`.
 
 ## Conventions
 

@@ -140,11 +140,10 @@ every API sketch verified in the tree on that commit.
    cargo clippy --workspace --all-targets -- -D warnings
    cargo fmt --check
    cargo deny check
-   cargo audit
    ```
 
    plus every command in the ticket's **Acceptance** section, plus the two
-   grep gates above. If `cargo audit`/`deny` fail on a pre-existing advisory
+   grep gates above. If `cargo deny` fails on a pre-existing advisory
    unrelated to your change, note it in the PR body rather than fixing it
    in-branch. `nextest` may stall in a sandbox with a huge `target/`
    (`scripts/target-hygiene.sh --sweep`); libtest mode is the fallback.

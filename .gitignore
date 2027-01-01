@@ -9,8 +9,6 @@
 /fuzz/corpus/
 /fuzz/artifacts/
 /fuzz/coverage/
-# A standalone Cargo.lock is generated for the detached fuzz workspace.
-/fuzz/Cargo.lock
 
 # Python
 __pycache__/

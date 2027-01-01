@@ -38,13 +38,17 @@ cargo nextest run --workspace                     # the test suite (install: car
 cargo test --workspace --doc                      # doc-tests, which nextest skips
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
-cargo deny check && cargo audit                   # licenses, advisories, bans, CVEs
+cargo deny check                                  # licenses, advisories, bans, sources
 ./scripts/install-hooks.sh                        # once: the pre-commit formatting hook
 ```
 
 CI's `gate` check says a pull request may merge; it appears after the other jobs
 end. If ten minutes pass with no job running and no `gate`, look for a merge
 conflict, then `[skip ci]` in the last commit message, then the run's annotations.
+
+CI runs the actions recorded in `.github/workflows/actions.lock`. Write each
+`uses:` with a full version tag, and after changing one, run `gh actions-lock`
+(`gh extension install github/gh-actions-lock`) and commit the lock with it.
 
 Conventions the code and docs follow:
 
