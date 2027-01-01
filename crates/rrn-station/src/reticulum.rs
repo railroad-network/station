@@ -698,7 +698,7 @@ class LXMRouter:
 "#;
 
     #[test]
-    fn the_production_adapter_announces_at_start_and_then_about_every_ten_minutes() {
+    fn the_production_adapter_announces_twice_at_start_and_then_about_every_ten_minutes() {
         let Some(python) = python3_on_path() else {
             eprintln!("skipped: no python3 on PATH to run the production adapter under stubs");
             return;
@@ -723,6 +723,11 @@ class LXMRouter:
             }
         }
         assert_eq!(pauses.len(), 40, "{log}");
+        let repeat = pauses.remove(0);
+        assert!(
+            (1.0..=60.0).contains(&repeat),
+            "the start announcement is said again soon: {repeat}"
+        );
         assert!(
             pauses.iter().all(|p| (540.0..=660.0).contains(p)),
             "about ten minutes apart: {pauses:?}"
