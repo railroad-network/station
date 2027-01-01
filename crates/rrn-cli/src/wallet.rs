@@ -1245,6 +1245,14 @@ fn cmd_recover(
 // The opened wallet
 // ---------------------------------------------------------------------------
 
+/// What [`Wallet::queue_again`] found.
+enum Queued {
+    /// The entry is queued to be sent.
+    Again,
+    /// The station has the record.
+    Arrived,
+}
+
 struct Wallet {
     home: PathBuf,
     db: Database,
@@ -1548,7 +1556,13 @@ impl Wallet {
                     },
                 )
             })
-            .context("append to outbox")
+            .map_err(|e| match e.downcast_ref() {
+                Some(rrn_storage::Error::DuplicateRecord) => anyhow!(
+                    "this exact record is already in your outbox: it was signed a moment ago. \
+                     `rrn wallet show` lists it; run the command again to sign a new one"
+                ),
+                _ => e.context("append to outbox"),
+            })
     }
 
     // --- commands ---------------------------------------------------------
@@ -2464,26 +2478,68 @@ impl Wallet {
             let at = self.carry(&keypair, &proposal, now)?;
             self.reopen_confirmation(&tx_id, at)?
         };
+        let mut arrived_already = false;
         if !reopened {
-            self.append_record(&keypair, &signed, now, &pays)?;
+            let record_hash = Hash::of(&to_canonical_bytes(signed.payload.clone())).to_bytes();
+            match self.queue_again(&record_hash, &pays)? {
+                Some(Queued::Arrived) => arrived_already = true,
+                Some(Queued::Again) => {}
+                None => self.append_record(&keypair, &signed, now, &pays)?,
+            }
         }
         let direction = match p.amount_centi.signum() {
             -1 => "you-pay",
             1 => "you-receive",
             _ => "none",
         };
+        let (state, said) = if arrived_already {
+            (
+                "admitted",
+                format!("already confirmed {tx_id}: the station has it"),
+            )
+        } else {
+            ("pending", format!("confirmed {tx_id} (pending)"))
+        };
         crate::emit(
             fmt,
             &json!({
                 "tx_id": tx_id,
-                "state": "pending",
+                "state": state,
                 "direction": direction,
                 "proposal_amount_centi": p.amount_centi,
                 "counterparty": p.sender.to_string(),
                 "carried_proposal": carries,
             }),
-            |_| Ok(format!("confirmed {tx_id} (pending)")),
+            |_| Ok(said),
         )
+    }
+
+    /// For a record already in the outbox, which signing the same thing twice
+    /// within a second produces: queues that entry again where it may be sent.
+    /// `None` when the record has to be appended.
+    fn queue_again(
+        &self,
+        record_hash: &[u8; 32],
+        meta: &[(String, String)],
+    ) -> Result<Option<Queued>> {
+        let author = self.author()?;
+        let mut store = OutboxStore::new(&self.db);
+        let rows = store.all_rows(&author)?;
+        let Some(row) = rows.iter().find(|r| r.record_hash == *record_hash) else {
+            return Ok(None);
+        };
+        if arrived(row) {
+            return Ok(Some(Queued::Arrived));
+        }
+        if below_anchor(row, &rows) || self.is_forked_entry(row)? {
+            store.supersede(&author, record_hash)?;
+            return Ok(None);
+        }
+        for (key, value) in meta {
+            self.set_meta(key, value)?;
+        }
+        store.reopen(&author, record_hash)?;
+        Ok(Some(Queued::Again))
     }
 
     /// Makes `proposal`, as its payer signed it, a pending record of this

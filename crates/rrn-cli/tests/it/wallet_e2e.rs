@@ -3041,6 +3041,88 @@ async fn a_copy_brought_to_a_machine_that_signed_otherwise_is_warned_off_deliver
     h.shutdown().await;
 }
 
+/// A confirmation signed again in the same second as one given up is the same
+/// record. It is queued again, not refused as a duplicate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirming_again_in_the_same_second_queues_it_again() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (payer, payer_addr) = init_wallet(dir.path(), "payer", &h.station_addr).await;
+    let (payee, payee_addr) = init_wallet(dir.path(), "payee", &h.station_addr).await;
+    pair_and_confirm(&h, &payer, &payer_addr).await;
+    pair_and_confirm(&h, &payee, &payee_addr).await;
+    wjson(&payer, &["sync"]).await;
+    wjson(&payee, &["sync"]).await;
+    wjson(&payer, &["pay", &payee_addr, "1.00"]).await;
+    let tx = pending_hashes(&payer).await.remove(0);
+    wjson(&payer, &["submit"]).await;
+
+    // Each command takes a fraction of a second, so an attempt started as a
+    // second begins signs both times within it.
+    let confirmations = || pending_rows(&payee, &payee_addr);
+    let mut same_second = false;
+    for _ in 0..20 {
+        let into_second = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        std::thread::sleep(std::time::Duration::from_nanos(
+            u64::from(1_000_000_000 - into_second) + 1_000_000,
+        ));
+        wjson(&payee, &["confirm", &tx]).await;
+        let first = wjson(&payee, &["show", "--pending"]).await["rows"][0]["record_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wjson(&payee, &["abandon", &first]).await;
+        wjson(&payee, &["confirm", &tx]).await;
+        assert_eq!(confirmations(), 1);
+        let again = wjson(&payee, &["show", "--pending"]).await["rows"][0]["record_hash"].clone();
+        wjson(&payee, &["abandon", again.as_str().unwrap()]).await;
+        if again == first.as_str() {
+            same_second = true;
+            break;
+        }
+    }
+    assert!(same_second, "no attempt signed twice within one second");
+
+    // Any other record signed twice in a second is refused in words.
+    let vote = ["vote", &"ab".repeat(32), "yes"];
+    let mut refused = None;
+    for _ in 0..20 {
+        let into_second = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        std::thread::sleep(std::time::Duration::from_nanos(
+            u64::from(1_000_000_000 - into_second) + 1_000_000,
+        ));
+        wjson(&payer, &vote).await;
+        let (home, args) = (payer.clone(), vote.map(String::from));
+        let (ok, _, stderr) = tokio::task::spawn_blocking(move || {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_wallet(&home, Some(PASS), &args)
+        })
+        .await
+        .unwrap();
+        if !ok {
+            refused = Some(stderr);
+            break;
+        }
+    }
+    let refused = refused.expect("no attempt signed twice within one second");
+    assert!(refused.contains("already in your outbox"), "got: {refused}");
+
+    // What was queued again is admitted like any confirmation.
+    wjson(&payee, &["confirm", &tx]).await;
+    wjson(&payee, &["submit"]).await;
+    assert!(matches!(
+        payment_state(&h, &tx),
+        TransactionState::Confirmed { .. }
+    ));
+    h.shutdown().await;
+}
+
 /// A `sync` that cannot add the station's position to the outbox says so in the
 /// member's words, changes nothing, and works once the fault is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
