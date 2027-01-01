@@ -11,7 +11,7 @@
 //!
 //! # What travels, and how it is framed
 //!
-//! Three families of signed bytes cross on paper, each with its own prefix so one
+//! Four families of signed bytes cross on paper, each with its own prefix so one
 //! scanner entry point ([`classify`]) can route a scanned string without guessing:
 //!
 //! - **Multi-part payloads** — [`crate::bundle::Bundle`]s and receipt envelopes
@@ -25,6 +25,9 @@
 //!   the mobile FFI's `offline_spend_verify`, ADR-0021 §3) under [`SPEND_PREFIX`]
 //!   (`rrnspend:`), single-QR when it fits and [`MULTIPART_PREFIX`] chunks (kind
 //!   letter `s`) when it does not.
+//! - **Payment notes** — the signed proposal envelope of one ordinary payment,
+//!   handed by its sender to its receiver, under [`NOTE_PREFIX`] (`rrnnote:`),
+//!   or chunks with kind letter `n`. No certificate backs it.
 //!
 //! # The chunk header is human-sortable plumbing, not a security boundary
 //!
@@ -63,6 +66,9 @@ pub const CERT_PREFIX: &str = "rrncert:";
 /// Scheme prefix of a spend voucher (`rrnspend:<base64url>`, or `rrnp:` chunks
 /// with kind letter `s` when it exceeds one QR).
 pub const SPEND_PREFIX: &str = "rrnspend:";
+/// Scheme prefix of a payment note (`rrnnote:<base64url>`, or `rrnp:` chunks
+/// with kind letter `n` when it exceeds one QR).
+pub const NOTE_PREFIX: &str = "rrnnote:";
 
 // Pre-existing QR forms `classify` recognizes (but does not parse) so one scanner
 // entry point can route every code (see `docs/spec/qr-payloads.md` §§1–2).
@@ -93,7 +99,8 @@ pub const MAX_CHUNKS: usize = 64;
 /// slice size is sized to satisfy them.
 pub const CHUNK_PAYLOAD_BYTES: usize = 720;
 
-/// Largest raw payload a single-QR form (`rrncert:` / `rrnspend:`) may carry, so
+/// Largest raw payload a single-QR form (`rrncert:` / `rrnspend:` / `rrnnote:`)
+/// may carry, so
 /// its emitted string stays within [`MAX_QR_TEXT_CHARS`]: 740 bytes → 987
 /// base64url characters, plus the ≤ 9-character prefix → ≤ 996 characters.
 pub const SINGLE_QR_MAX_BYTES: usize = 740;
@@ -112,8 +119,8 @@ const fn b64u_len(n: usize) -> usize {
 /// guard).
 pub const MAX_CHUNK_DATA_CHARS: usize = b64u_len(CHUNK_PAYLOAD_BYTES);
 
-/// Largest single-QR body (`rrncert:` / `rrnspend:`) in base64url characters — the
-/// encoding of [`SINGLE_QR_MAX_BYTES`]. A longer string is refused before it is
+/// Largest single-QR body (`rrncert:` / `rrnspend:` / `rrnnote:`) in base64url
+/// characters — the encoding of [`SINGLE_QR_MAX_BYTES`]. A longer string is refused before it is
 /// decoded.
 pub const MAX_SINGLE_QR_DATA_CHARS: usize = b64u_len(SINGLE_QR_MAX_BYTES);
 
@@ -259,6 +266,9 @@ pub enum PaperKind {
     Receipt,
     /// A [`SpendVoucher`] too large for a single QR — kind letter `s`.
     SpendVoucher,
+    /// A payment note ([`encode_payment_note`]) too large for a single QR —
+    /// kind letter `n`.
+    PaymentNote,
 }
 
 impl PaperKind {
@@ -268,6 +278,7 @@ impl PaperKind {
             PaperKind::Bundle => 'b',
             PaperKind::Receipt => 'r',
             PaperKind::SpendVoucher => 's',
+            PaperKind::PaymentNote => 'n',
         }
     }
 
@@ -277,6 +288,7 @@ impl PaperKind {
             "b" => Some(PaperKind::Bundle),
             "r" => Some(PaperKind::Receipt),
             "s" => Some(PaperKind::SpendVoucher),
+            "n" => Some(PaperKind::PaymentNote),
             _ => None,
         }
     }
@@ -299,6 +311,8 @@ pub enum PaperPayloadKind {
     Certificate,
     /// A spend voucher (`rrnspend:`, §7).
     SpendVoucher,
+    /// A payment note (`rrnnote:`, §8).
+    PaymentNote,
     /// No known prefix matched — rejected, not guessed at.
     Unknown,
 }
@@ -313,6 +327,8 @@ pub fn classify(s: &str) -> PaperPayloadKind {
         PaperPayloadKind::Certificate
     } else if s.starts_with(SPEND_PREFIX) {
         PaperPayloadKind::SpendVoucher
+    } else if s.starts_with(NOTE_PREFIX) {
+        PaperPayloadKind::PaymentNote
     } else if s.starts_with(RECOVERY_PREFIX) {
         PaperPayloadKind::RecoveryShard
     } else if s.starts_with(URI_PREFIX) {
@@ -340,8 +356,8 @@ fn b64u_decode(s: &str) -> Result<Vec<u8>, PaperError> {
 /// Strips `prefix`, then decodes a single-QR base64url body to bytes bounded by
 /// [`SINGLE_QR_MAX_BYTES`]. The char-length pre-check refuses an over-budget body
 /// *before* decoding, so a huge string cannot force a large allocation; the
-/// post-decode byte check pins the exact budget. Shared by [`decode_certificate`]
-/// and [`decode_spend_voucher`].
+/// post-decode byte check pins the exact budget. Shared by [`decode_certificate`],
+/// [`decode_spend_voucher`] and [`decode_payment_note`].
 fn decode_single_qr(s: &str, prefix: &str) -> Result<Vec<u8>, PaperError> {
     let data = s.strip_prefix(prefix).ok_or(PaperError::NotPaperPayload)?;
     if data.len() > MAX_SINGLE_QR_DATA_CHARS {
@@ -703,6 +719,29 @@ pub fn encode_spend_voucher(v: &SpendVoucher) -> Result<Vec<String>, PaperError>
 pub fn decode_spend_voucher(s: &str) -> Result<SpendVoucher, PaperError> {
     let bytes = decode_single_qr(s, SPEND_PREFIX)?;
     SpendVoucher::decode(&bytes)
+}
+
+/// Encodes a payment note for paper: `envelope`, the signed `{signer, sig,
+/// body}` `TransactionProposal` of one ordinary payment, as a single
+/// `rrnnote:<base64url>` string when it fits [`SINGLE_QR_MAX_BYTES`], else as
+/// `rrnp:` chunks with kind letter `n` (which can refuse with
+/// [`PaperError::TooManyChunks`]).
+///
+/// A note is not a [`SpendVoucher`]: no certificate backs it, so its receiver is
+/// paid only if the station admits the payment.
+pub fn encode_payment_note(envelope: &[u8]) -> Result<Vec<String>, PaperError> {
+    if envelope.len() <= SINGLE_QR_MAX_BYTES {
+        Ok(vec![format!("{}{}", NOTE_PREFIX, b64u_encode(envelope))])
+    } else {
+        encode_chunks(PaperKind::PaymentNote, envelope)
+    }
+}
+
+/// Decodes a single-QR `rrnnote:` string back to the proposal envelope bytes,
+/// under the bounds of [`decode_certificate`]. It does not interpret the bytes;
+/// the caller verifies the sender's signature.
+pub fn decode_payment_note(s: &str) -> Result<Vec<u8>, PaperError> {
+    decode_single_qr(s, NOTE_PREFIX)
 }
 
 #[cfg(test)]
