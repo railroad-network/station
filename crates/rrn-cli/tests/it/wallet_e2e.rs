@@ -21,8 +21,11 @@ use rrn_identity::address::Address;
 use rrn_identity::recovery::ceremony::{self, RecoveryRequest};
 use rrn_identity::recovery::flow::RecoveryPackage;
 use rrn_identity::wallet::WalletContents;
+use rrn_ledger::dispute::DisputeRecord;
+use rrn_ledger::engine::Engine;
+use rrn_ledger::settlement::SettlementConfig;
 use rrn_ledger::state::LedgerSnapshot;
-use rrn_ledger::transaction::{SignedProposal, TransactionProposal};
+use rrn_ledger::transaction::{SignedProposal, TransactionId, TransactionProposal};
 use rrn_protocol::bundle::{Bundle, EntryEnvelope};
 use rrn_protocol::outbox::OutboxEntry;
 use rrn_protocol::receipt::{self, DeliveryReceipt, Disposition, Outcome};
@@ -132,15 +135,7 @@ fn guard_file(home: &Path, member: &str) -> PathBuf {
 /// Runs `rrn --format json wallet --home H <args>` with the wallet passphrase in
 /// the environment, off the reactor. Returns `(success, stdout, stderr)`.
 fn run_wallet(home: &Path, pass: Option<&str>, args: &[&str]) -> (bool, String, String) {
-    let mut cmd = Command::new(RRN);
-    cmd.env(GUARD_DIR_ENV, guard_dir(home))
-        .arg("--format")
-        .arg("json")
-        .arg("wallet")
-        .arg("--home")
-        .arg(home)
-        .args(args)
-        .stdin(Stdio::null());
+    let mut cmd = wallet_command(home, "json", args);
     match pass {
         Some(p) => {
             cmd.env("RRN_WALLET_PASSPHRASE", p);
@@ -149,6 +144,24 @@ fn run_wallet(home: &Path, pass: Option<&str>, args: &[&str]) -> (bool, String, 
             cmd.env_remove("RRN_WALLET_PASSPHRASE");
         }
     }
+    finish(cmd)
+}
+
+/// `rrn --format F wallet --home H <args>`, without a passphrase.
+fn wallet_command(home: &Path, format: &str, args: &[&str]) -> Command {
+    let mut cmd = Command::new(RRN);
+    cmd.env(GUARD_DIR_ENV, guard_dir(home))
+        .arg("--format")
+        .arg(format)
+        .arg("wallet")
+        .arg("--home")
+        .arg(home)
+        .args(args)
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn finish(mut cmd: Command) -> (bool, String, String) {
     let out = cmd.output().expect("spawn rrn wallet");
     (
         out.status.success(),
@@ -4027,4 +4040,152 @@ async fn a_hostile_station_error_stays_on_one_line() {
     assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
     assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
     assert!(stderr.contains("boom\\nconfirmed (pending)"), "{stderr:?}");
+}
+
+/// A payer's 3.00 payment to the station, refused while they were not
+/// enrolled, then delivered by a courier and confirmed by the receiver before
+/// the payer next syncs. Returns the home and the transaction id.
+async fn refused_then_confirmed(h: &Harness, dir: &Path) -> (PathBuf, TransactionId) {
+    let (home, member) = init_wallet(dir, "w", &h.station_addr).await;
+    pair_and_confirm(h, &home, &member).await;
+    let who = serde_json::json!({ "address": member });
+    socket_call(&h.client(), "enroll_revoke", who.clone()).await;
+    wjson(&home, &["pay", &h.station_addr, "3.00"]).await;
+    let copy = last_record(&home).await;
+    wjson(&home, &["submit"]).await;
+    socket_call(&h.client(), "enroll", who).await;
+    courier_delivers(h, &copy).await;
+    let id = *station_ledger(h).iter().next().unwrap().0;
+    let params = serde_json::json!({ "tx_id": hex(&id.to_bytes()) });
+    socket_call(&h.client(), "confirm", params).await;
+    (home, id)
+}
+
+/// What `show` says of the first outbox row, in text and in JSON.
+async fn first_row(home: &Path) -> (String, String) {
+    let json = wjson(home, &["show"]).await["rows"][0]["disposition"]
+        .as_str()
+        .expect("a disposition")
+        .to_string();
+    let text_home = home.to_path_buf();
+    let (ok, stdout, stderr) =
+        tokio::task::spawn_blocking(move || finish(wallet_command(&text_home, "text", &["show"])))
+            .await
+            .unwrap();
+    assert!(ok, "{stderr}");
+    let text = stdout.lines().next().unwrap_or_default().to_string();
+    (json, text)
+}
+
+/// A refused payment that a courier delivered and the seller confirmed before
+/// the payer's next sync: the wallet must not go on showing it only as refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_payment_first_seen_confirmed_is_not_left_shown_as_refused() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, _) = refused_then_confirmed(&h, dir.path()).await;
+    wjson(&home, &["sync"]).await;
+
+    let show = wjson(&home, &["show"]).await;
+    assert_eq!(show["refused_payments"][0]["admitted"], true, "{show}");
+    assert_eq!(show["refused_payments"][0]["confirmed"], true, "{show}");
+    let (json, text) = first_row(&home).await;
+    for said in [json, text] {
+        assert!(said.contains("confirmed; do not pay it again"), "{said}");
+        assert!(!said.contains("refused ("), "{said}");
+        assert!(!said.contains("waiting"), "{said}");
+    }
+
+    // The listing ends when the row goes: a later payment's receipt prunes it.
+    let station = &h.station_addr;
+    wjson(&home, &["pay", station, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    assert_eq!(
+        wjson(&home, &["status"]).await["refused_payments"],
+        serde_json::json!([])
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmed_refused_payment_later_cancelled_is_reported_as_unpaid() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, id) = refused_then_confirmed(&h, dir.path()).await;
+    wjson(&home, &["sync"]).await;
+
+    // A dispute upheld against it voids it, as a jury would.
+    let station_wallet = WalletContents::load_from_file(
+        &h.station_data_dir().join(rrn_station::station::WALLET_FILE),
+        STATION_PASS,
+    )
+    .unwrap();
+    let db = Database::open(&h.station_data_dir().join("station.db")).unwrap();
+    let mut engine = Engine::new(&db, Keypair::from_secret(station_wallet.secret_key.clone()));
+    let payer = member_key(&home);
+    let now = h.station.clock().now();
+    let dispute = DisputeRecord {
+        proposal_id: id,
+        raiser: Address::from_public_key(payer.public_key()),
+        reason: "nothing arrived".to_string(),
+        evidence_hash: None,
+        opened_at: now,
+    };
+    engine
+        .raise_dispute(
+            SignedPayload::sign(dispute, &payer),
+            &SettlementConfig::uniform(3_600),
+            now,
+        )
+        .unwrap();
+    engine.uphold_dispute(&id, now).unwrap();
+
+    let synced = home.clone();
+    let (ok, _, stderr) =
+        tokio::task::spawn_blocking(move || run_wallet(&synced, Some(PASS), &["sync"]))
+            .await
+            .unwrap();
+    assert!(ok, "{stderr}");
+    assert!(
+        stderr.contains("paid nothing; you can pay it again"),
+        "got: {stderr}"
+    );
+    let (json, text) = first_row(&home).await;
+    for said in [json, text] {
+        assert!(
+            said.contains("paid nothing; you can pay it again"),
+            "{said}"
+        );
+    }
+    wjson(&home, &["pay", &h.station_addr, "3.00"]).await;
+    h.shutdown().await;
+}
+
+/// `sync` stores what the station said before it prints it, so a run stopped
+/// between the two still tells the member at the next `show`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sync_cut_off_before_it_reports_still_leaves_the_news() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, _) = refused_then_confirmed(&h, dir.path()).await;
+
+    let cut = home.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        let mut child = wallet_command(&cut, "json", &["sync"])
+            .env("RRN_WALLET_PASSPHRASE", PASS)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Nothing reads it, so the first line the command prints there kills it.
+        drop(child.stderr.take());
+        child.wait().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!status.success(), "the command was cut off");
+
+    let (json, _) = first_row(&home).await;
+    assert!(json.contains("confirmed; do not pay it again"), "{json}");
+    h.shutdown().await;
 }
