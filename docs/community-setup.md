@@ -1128,9 +1128,13 @@ It is **off unless you turn it on** (`[sidecar] enabled = false` by default), an
 turning it on asks something of you first:
 
 - **Install the daemon yourself.** `rnsd` is not bundled with the station — you
-  install it separately, pinned: `pipx install "rns==1.5.2" "lxmf==1.1.1"` (any
-  `1.5.x` is accepted; the station refuses to manage an unpinned build). Confirm
-  with `rnsd --version`.
+  install it separately, as the user that runs the station, with
+  `scripts/reticulum/install.sh` from a checkout of this repository. It installs
+  only the packages listed with their hashes in
+  [`scripts/reticulum/requirements.txt`](../scripts/reticulum/requirements.txt),
+  needs Python 3.11 to 3.15 on 64-bit Linux (Raspberry Pi OS 64-bit included) or
+  a Mac with Apple silicon, and prints where `rnsd` and its Python are (any
+  `rnsd` `1.5.x` is accepted; the station refuses to manage an unpinned build).
 - **Know what you're installing.** Reticulum's code is under the **Reticulum
   License** — permissive (MIT-style) but with two use restrictions (no use in a
   system built to harm people; no use in building AI/ML training datasets). It is
@@ -1139,7 +1143,9 @@ turning it on asks something of you first:
   software. If that is a problem for your community, leave the sidecar off; nothing
   else depends on it.
 - **Turn it on** by adding a `[sidecar]` block to `config.toml` (`enabled = true`,
-  optionally `rnsd_path`, `tcp_listen`, `tcp_peers`). The station generates a
+  `rnsd_path` as the script printed it, optionally `tcp_listen`, `tcp_peers`). To
+  carry traffic, also set `[lora] adapter_script` and `adapter_python` (see the
+  LoRa guide). The station generates a
   Reticulum config under `<data_dir>/reticulum/` on first run and never overwrites
   your edits.
 

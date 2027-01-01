@@ -16,14 +16,23 @@ air — so they are run by hand. This guide is the checklist for that work.
 ## Prerequisites
 
 Install Reticulum, which provides the `rnodeconf`, `rnstatus`, `rnpath`, and
-`rnprobe` tools used throughout. Pin the version the station is validated against
-(it supervises `rnsd` with a version check and refuses to manage an unpinned
-build; any `1.5.x` is accepted):
+`rnprobe` tools used throughout. The station supervises `rnsd` with a version
+check and refuses to manage an unpinned build (any `1.5.x` is accepted). From a
+checkout of this repository, as the user that runs the station:
 
 ```sh
-pipx install "rns==1.5.2" "lxmf==1.1.1"
+scripts/reticulum/install.sh
+export PATH="$HOME/.local/share/rrn-reticulum/bin:$PATH"   # in each shell that uses the tools
 rnsd --version    # confirm it reports 1.5.x
 ```
+
+The script installs only the files listed with their hashes in
+[`scripts/reticulum/requirements.txt`](../scripts/reticulum/requirements.txt),
+into a virtual environment under `~/.local/share/rrn-reticulum`, and prints the
+paths for the station config. It needs Python 3.11 to 3.15 on 64-bit Linux
+(Raspberry Pi OS 64-bit included) or a Mac with Apple silicon, and refuses
+elsewhere. On Debian-based systems Python's `venv` module may need
+`sudo apt install python3-venv` first.
 
 ## 1. Will this board work?
 
@@ -83,12 +92,16 @@ Reticulum interface for you. Set `[lora.rnode]` in `config.toml`:
 ```toml
 [sidecar]
 enabled = true
-# ... rnsd_path, config_dir left at defaults for most setups ...
+# The path install.sh printed. The default, "rnsd", is searched for on the
+# station process's PATH, which a service manager does not extend for you.
+rnsd_path = "/home/railroad/.local/share/rrn-reticulum/venv/bin/rnsd"
 
 [lora]
 # Use an ABSOLUTE path — the station resolves it against its working directory,
 # which is "/" under systemd and other service managers.
 adapter_script = "/opt/railroad/station/scripts/reticulum/lxmf_adapter.py"
+# The Python install.sh printed: it has rns and lxmf. The default is "python3".
+adapter_python = "/home/railroad/.local/share/rrn-reticulum/venv/bin/python"
 # raw_bytes_per_sec / duty_cycle_percent: see the airtime-budget presets below;
 # re-tune with what you measure in step 5.
 
@@ -296,6 +309,13 @@ spawn a station or a radio — start a station on each machine yourself (per §3
 then point the script at the running one with `--data-dir`.
 
 ```sh
+# From the repo root, on each machine. The script drives the release `rrn`, takes
+# `rnstatus` from PATH, and reads the station's radio identity with a Python that
+# has RNS: set both to what install.sh put in place.
+cargo build --release --bin station --bin rrn
+export PATH="$HOME/.local/share/rrn-reticulum/bin:$PATH"
+export RRN_ADAPTER_PYTHON="$HOME/.local/share/rrn-reticulum/venv/bin/python"
+
 # Rehearse the stages with no hardware (also the CI smoke test):
 scripts/field-test-lora.sh --dry-run
 
@@ -347,8 +367,8 @@ are minute-scale because radio is slow.
 - **No serial port / permission denied.** On Linux your user must be in the serial
   group (`dialout` on Debian/Ubuntu, `uucp` on Arch): `sudo usermod -aG dialout
   $USER`, then log out and back in. Confirm the device with `ls -l /dev/ttyACM* /dev/ttyUSB*`.
-- **`rnodeconf`/`rnstatus` not found.** Install Reticulum, pinned to the version
-  the station manages: `pipx install "rns==1.5.2" "lxmf==1.1.1"` (see Prerequisites).
+- **`rnodeconf`/`rnstatus` not found.** Run `scripts/reticulum/install.sh` and put
+  its `bin` directory on your `PATH` (see Prerequisites).
 - **No carrier / no path to B.** Both radios must share frequency, bandwidth, and
   spreading factor exactly; confirm with `rnstatus` on each. Give `rnpath` a
   minute: Reticulum does not send the same path request again within 45 seconds.
@@ -367,9 +387,8 @@ Run this yourself with the hardware in hand and **record the results in the PR o
 tracking issue** (this is the human sign-off; the software half is already
 CI-verified via `field-test-lora.sh --dry-run`). **Pass** = every stage of
 `scripts/field-test-lora.sh` green over radio — the signed bundle delivered A → B
-and its receipt returned — with no manual intervention. (The full
-propose → confirm → settle payment round-trip over radio is gated on a later
-ticket's station-side outbox export; see the scope note in §4.)
+and its receipt returned — with no manual intervention. (This is a bundle and
+its receipt, not a payment settled over radio; see the scope note in §4.)
 
 - [ ] `rnodeconf -i` confirms RNode firmware and the correct region on both units.
 - [ ] `rnstatus` shows the RNode interface up on both.

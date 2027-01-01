@@ -246,3 +246,10 @@ criteria / open decisions it must settle, none of which reopens *this* decision:
 - The Reticulum fit assessment (out-of-tree planning notes, 2026-08-10) — this
   ADR's predecessor; superseded on the version, RPC-surface, and native-port facts
   by the spike and the 2026-09 survey.
+
+## Clarification (2026-12-31) — how the operator installs Reticulum
+
+§6 and the Consequences name `pipx install` for `rnsd` and `lxmf`. The operator
+installs them with `scripts/reticulum/install.sh`, which takes only the files
+whose hashes are recorded beside it; they remain separate programs, never bundled
+or linked.

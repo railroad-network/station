@@ -1,0 +1,20 @@
+# Covered: CPython 3.11 to 3.15 on Linux x86_64 and arm64 (64-bit Raspberry Pi
+# OS included) with glibc, and on macOS with Apple silicon. On a system with no
+# ready-made file for one of these packages (32-bit Linux, Intel Macs) pip
+# refuses, because install.sh compiles nothing.
+#
+# To regenerate requirements.txt after editing this file, run the command in its
+# header (https://docs.astral.sh/uv/) from this directory; add --upgrade to also
+# move the packages these two pull in.
+#
+# What operators install, and under which licence:
+#
+#   cffi          MIT-0
+#   cryptography  Apache-2.0 OR BSD-3-Clause (its wheels include OpenSSL, Apache-2.0)
+#   lxmf          Reticulum License (not OSI-approved, ADR-0026)
+#   pycparser     BSD-3-Clause
+#   pyserial      BSD
+#   rns           Reticulum License (not OSI-approved, ADR-0026)
+
+rns==1.5.2
+lxmf==1.1.1

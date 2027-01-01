@@ -54,15 +54,18 @@ Run these and confirm each line. Substitute the real serial port (`ls /dev/tty*`
 Heltec/ESP32 is usually `/dev/ttyUSB0`, macOS `/dev/tty.usbserial-*`).
 
 ```sh
-# Reticulum tools, pinned to the version the station supervises (any 1.5.x is accepted):
-rnsd --version                       # must report 1.5.x  — if missing: pipx install "rns==1.5.2" "lxmf==1.1.1"
+# Reticulum tools, from the repo root of this checkout. Installs the hashed list and
+# is safe to run again (any rnsd 1.5.x is accepted):
+scripts/reticulum/install.sh
+export PATH="$HOME/.local/share/rrn-reticulum/bin:$PATH"
+rnsd --version                       # must report 1.5.x
 
 # Confirm the radio is on RNode firmware and shows the correct region:
 rnodeconf -i /dev/ttyUSB0            # ✅ record firmware + region for the Results table
 
-# The LXMF adapter and the acceptance script both need `import RNS, LXMF`.
-# pipx installs into isolated venvs, so the SYSTEM python3 usually CANNOT import them:
-python3 -c "import RNS, LXMF" 2>&1 && echo "system python OK" || echo "system python cannot import RNS/LXMF — use the pipx venv python (see §2)"
+# The LXMF adapter and the acceptance script both need `import RNS, LXMF`. The system
+# python3 does not have them; the installed environment does (§2 points both at it):
+"$HOME/.local/share/rrn-reticulum/venv/bin/python" -c "import RNS, LXMF" && echo "radio python OK"
 ```
 
 Build the binaries (from the repo root of this checkout):
@@ -103,16 +106,15 @@ export ADAPTER="$(pwd)/scripts/reticulum/lxmf_adapter.py"   # absolute path for 
 export RRN_LOG=info
 export RRN_PASSPHRASE="<the station passphrase the human gave you>"
 export RRN_WALLET_PASSPHRASE="<the wallet passphrase — Machine A only>"
-# If §1's python check FAILED, point the adapter and the script at the pipx venv that has both
-# RNS and LXMF (the lxmf venv; confirm the path with: pipx list). Otherwise leave both unset.
-export RRN_ADAPTER_PYTHON="\$HOME/.local/pipx/venvs/lxmf/bin/python"   # or comment out if system python was OK
+# The tools install.sh put in place, and the Python that has RNS and LXMF.
+export PATH="$HOME/.local/share/rrn-reticulum/bin:\$PATH"
+export RRN_ADAPTER_PYTHON="$HOME/.local/share/rrn-reticulum/venv/bin/python"
 EOF
 source "$HOME/rrn-field.env"
 ```
 
-If §1's python check succeeded, delete the `RRN_ADAPTER_PYTHON` line (the config default
-`python3` is fine). If it failed, keep it **and** set `adapter_python` in the `[lora]` config
-block below to the same path.
+Set `adapter_python` in each `[lora]` config block below to the value of
+`RRN_ADAPTER_PYTHON`, written out in full.
 
 Rehearse the acceptance script's own logic with **no hardware** (this is the CI smoke path;
 expect `ALL STAGES PASSED`):
@@ -157,12 +159,13 @@ window_seconds = 60              # short window so an optional bench settlement 
 
 [sidecar]
 enabled = true
+# rnsd_path is not needed here: the env file (§2) puts rnsd on the station's PATH.
 # Leave tcp_listen / tcp_peers UNSET: the generated Reticulum config then carries only the
 # radio interface, so the bundle can only cross LoRa — nothing routes over TCP/LAN.
 
 [lora]
 adapter_script = "<ABSOLUTE path to scripts/reticulum/lxmf_adapter.py>"
-# adapter_python = "<pipx lxmf venv python>"   # ONLY if §1's python check failed
+adapter_python = "<the value of RRN_ADAPTER_PYTHON, written out>"
 raw_bytes_per_sec = 250          # starting preset; replace with the figure from F3
 duty_cycle_percent = 1.0         # ← human's value
 
@@ -283,7 +286,7 @@ enabled = true
 
 [lora]
 adapter_script = "<ABSOLUTE path to scripts/reticulum/lxmf_adapter.py>"
-# adapter_python = "<pipx lxmf venv python>"   # ONLY if §1's python check failed
+adapter_python = "<the value of RRN_ADAPTER_PYTHON, written out>"
 raw_bytes_per_sec = 250
 duty_cycle_percent = 1.0         # ← human's value, same as B
 
