@@ -606,6 +606,47 @@ pub async fn cmd_wallet(
     home: Option<PathBuf>,
     cmd: WalletCmd,
 ) -> Result<()> {
+    run_wallet_cmd(fmt, color, home, cmd)
+        .await
+        .map_err(plain_database_error)
+}
+
+/// A failure of the wallet's own database in words a member can act on, with the
+/// database's words kept for whoever helps them.
+fn plain_database_error(e: anyhow::Error) -> anyhow::Error {
+    let database = e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rrn_storage::Error>(),
+            Some(rrn_storage::Error::Sqlite(_))
+        )
+    });
+    if !database {
+        return e;
+    }
+    anyhow!(
+        "the wallet could not use its own database, so the command stopped. Keep this wallet \
+         home: what it has signed and not delivered is only there. Check that the disk is not \
+         full and run the command again. If it fails again, give your operator this: {e:#}"
+    )
+}
+
+/// `sync` could not write the anchor. Nothing else has happened yet.
+fn not_re_anchored(e: rrn_storage::Error) -> anyhow::Error {
+    anyhow!(
+        "`sync` could not move this wallet's outbox up to the position your station has seen, so \
+         the wallet still cannot sign. Nothing was signed and nothing in the outbox changed. Keep \
+         this wallet home: what it has signed and not delivered is only there, and `rrn wallet \
+         export` still carries it. Update `rrn` and run `rrn wallet sync` again. If it still \
+         fails, give your operator this: {e}"
+    )
+}
+
+async fn run_wallet_cmd(
+    fmt: Format,
+    color: ColorMode,
+    home: Option<PathBuf>,
+    cmd: WalletCmd,
+) -> Result<()> {
     let home = resolve_home(home);
 
     // `init` is the only verb allowed to run against an empty (or brand-new)
@@ -1611,7 +1652,9 @@ impl Wallet {
             (None, Some(pos)) => {
                 let bytes =
                     seen_hash.ok_or_else(|| anyhow!("station returned a position with no hash"))?;
-                OutboxStore::new(&self.db).anchor(&author, pos, &bytes, now())?;
+                OutboxStore::new(&self.db)
+                    .anchor(&author, pos, &bytes, now())
+                    .map_err(not_re_anchored)?;
                 reanchored = true;
                 becomes = Some(Signable::Anchored);
             }
@@ -1638,7 +1681,9 @@ impl Wallet {
                     if was_unknown {
                         let bytes = seen_hash
                             .ok_or_else(|| anyhow!("station returned a position with no hash"))?;
-                        OutboxStore::new(&self.db).anchor_ahead(&author, pos, &bytes, now())?;
+                        OutboxStore::new(&self.db)
+                            .anchor_ahead(&author, pos, &bytes, now())
+                            .map_err(not_re_anchored)?;
                         reanchored = true;
                         if behind_another_device {
                             reanchored_over_other_device_at = Some(pos);
@@ -1659,8 +1704,9 @@ impl Wallet {
                     blocked = Some(format!(
                         "the station holds a different record at position {pos}, the head of \
                          your local outbox — another copy of this key signed it. Signing now \
-                         would fork; do not sign. Restore the current wallet home, or reach the \
-                         writer."
+                         would fork; do not sign. Do not `submit` or `export` from this wallet \
+                         home: what it queued at that position conflicts, and delivering it \
+                         would be recorded as equivocation. Use the home that signed last."
                     ));
                     if !was_unknown {
                         self.mark_unknown(UnknownReason::BehindStation)?;

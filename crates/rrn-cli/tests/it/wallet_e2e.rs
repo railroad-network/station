@@ -2842,6 +2842,127 @@ async fn whole_home_restore_is_caught_and_reanchors_without_a_fork() {
     h.shutdown().await;
 }
 
+/// Two copies of one wallet, each on its own machine: the one left behind
+/// re-anchors each time the other has signed, not only the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_falls_behind_again_catches_up() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(&dir.path().join("a"), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    let copy = dir.path().join("b").join("w");
+    copy_home(&home, &copy);
+    let synced = wjson(&copy, &["sync"]).await;
+    assert_eq!(synced["chain_state"], "anchored", "{synced}");
+
+    // The copy signs nothing while the other signs twice: the first `sync`
+    // after each sees the copy is behind, and the second catches it up.
+    for round in 1..=3 {
+        wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+        wjson(&home, &["submit"]).await;
+
+        let behind = wjson(&copy, &["sync"]).await;
+        assert_eq!(behind["chain_state"], "unknown", "round {round}: {behind}");
+        let caught_up = wjson(&copy, &["sync"]).await;
+        assert_eq!(caught_up["chain_state"], "anchored", "{caught_up}");
+        assert_eq!(caught_up["reanchored"], true, "{caught_up}");
+    }
+    wjson(&copy, &["pay", &h.station_addr, "1.00"]).await;
+    let submitted = wjson(&copy, &["submit"]).await;
+    assert_eq!(submitted["applied"], 1, "{submitted}");
+    assert!(!station_recorded_fork(&h.station_data_dir(), &member));
+    h.shutdown().await;
+}
+
+/// A record signed before the copy fell behind stays queued, and is named, each
+/// time the copy re-anchors above it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_pending_below_two_anchors_is_kept_and_named() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(&dir.path().join("a"), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    let copy = dir.path().join("b").join("w");
+    copy_home(&home, &copy);
+    wjson(&copy, &["sync"]).await;
+    wjson(&copy, &["pay", &h.station_addr, "2.00"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+
+    // Both heads are at one position: this one cannot catch up yet.
+    let level = wjson(&copy, &["sync"]).await;
+    let blocked = level["blocked"].as_str().unwrap_or_default();
+    assert!(blocked.contains("Do not `submit`"), "{level}");
+
+    for round in 1..=2 {
+        wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+        wjson(&home, &["submit"]).await;
+        // Blocked already, the first `sync` re-anchors; otherwise the second.
+        let mut synced = wjson(&copy, &["sync"]).await;
+        if synced["reanchored"] != true {
+            synced = wjson(&copy, &["sync"]).await;
+        }
+        assert_eq!(synced["reanchored"], true, "round {round}: {synced}");
+        if round == 1 {
+            let below = synced["pending_below_anchor"].as_array().unwrap();
+            assert_eq!(below.len(), 1, "{synced}");
+        }
+        assert_eq!(pending_rows(&copy, &member), 1, "round {round}");
+    }
+    h.shutdown().await;
+}
+
+/// A `sync` that cannot add the station's position to the outbox says so in the
+/// member's words, changes nothing, and works once the fault is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sync_that_cannot_repair_the_chain_says_what_to_do() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(&dir.path().join("a"), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    let copy = dir.path().join("b").join("w");
+    copy_home(&home, &copy);
+    wjson(&copy, &["sync"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    wjson(&copy, &["sync"]).await;
+
+    let sql = |statement: &str| {
+        let db = rusqlite::Connection::open(copy.join("wallet.db")).unwrap();
+        db.execute_batch(statement).unwrap();
+    };
+    sql("CREATE TRIGGER no_anchor BEFORE INSERT ON outbox_entries \
+         WHEN NEW.record_kind = 'anchor' BEGIN SELECT RAISE(ABORT, 'injected'); END");
+    let said = wfail(&copy, Some(PASS), &["sync"]).await;
+    assert!(
+        said.starts_with("error: `sync` could not move") && said.contains("Keep this wallet home"),
+        "got: {said}"
+    );
+    assert_eq!(wjson(&copy, &["status"]).await["chain_state"], "unknown");
+
+    sql("DROP TRIGGER no_anchor");
+    assert_eq!(wjson(&copy, &["sync"]).await["chain_state"], "anchored");
+
+    // The same holds for a database failure anywhere else.
+    sql("CREATE TRIGGER no_entry BEFORE INSERT ON outbox_entries \
+         BEGIN SELECT RAISE(ABORT, 'injected'); END");
+    let said = wfail(&copy, Some(PASS), &["pay", &h.station_addr, "1.00"]).await;
+    assert!(
+        said.starts_with("error: the wallet could not use its own database"),
+        "got: {said}"
+    );
+    h.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copied_home_at_a_new_path_is_unknown() {
     let dir = tempfile::tempdir().unwrap();

@@ -224,8 +224,9 @@ impl<'a> OutboxStore<'a> {
     /// entries are gone. This inserts a single stand-in row at the station's
     /// head so `append` — which enforces `position == head + 1` and
     /// `prev_hash == head.entry_hash` — links correctly, without weakening those
-    /// checks (ADR-0028 §7). The anchor carries no real record: `prev_hash` and
-    /// `record_hash` are zeros, `record_kind` is `"anchor"`, `envelope` is empty,
+    /// checks (ADR-0028 §7). The anchor carries no real record: `prev_hash` is
+    /// zeros, `record_hash` is its own `entry_hash` (unique per author, so a
+    /// chain can be anchored again), `record_kind` is `"anchor"`, `envelope` is empty,
     /// and it is stored already-acked ([`AckOutcome::Known`]) so it is never
     /// `pending()` and is never assembled into a bundle. [`prune_acked`](Self::prune_acked)
     /// keeps it as the head that anchors the next append.
@@ -287,7 +288,7 @@ impl<'a> OutboxStore<'a> {
                 position as i64,
                 entry_hash.as_slice(),
                 [0u8; 32].as_slice(),
-                [0u8; 32].as_slice(),
+                entry_hash.as_slice(),
                 ANCHOR_KIND,
                 &[] as &[u8],
                 now,
@@ -1541,6 +1542,35 @@ mod tests {
         assert!(c.push(&mut store).is_err(), "prev must be the anchor");
         c.push_at(&mut store, 5, seen).unwrap();
         assert_eq!(store.head(&c.author).unwrap().unwrap().position, 5);
+    }
+
+    #[test]
+    fn a_chain_can_be_anchored_ahead_again() {
+        let db = fresh_db();
+        let mut store = OutboxStore::new(&db);
+        let mut c = Chain::new(0);
+        c.push(&mut store).unwrap();
+
+        for position in [4, 9] {
+            let seen = c.entry_hash_at(position);
+            store.anchor_ahead(&c.author, position, &seen, 1).unwrap();
+            c.push_at(&mut store, position + 1, seen).unwrap();
+        }
+
+        let positions: Vec<u64> = store
+            .all_rows(&c.author)
+            .unwrap()
+            .iter()
+            .map(|r| r.position)
+            .collect();
+        assert_eq!(positions, vec![0, 4, 5, 9, 10]);
+        let pending: Vec<u64> = store
+            .pending(&c.author, None)
+            .unwrap()
+            .iter()
+            .map(|r| r.position)
+            .collect();
+        assert_eq!(pending, vec![0, 5, 10]);
     }
 
     #[test]
