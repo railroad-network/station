@@ -359,15 +359,15 @@ pub struct AdmissionTimes {
 }
 
 /// One *effective* enrollment event for a member (ADR-0038 §1): an enrollment
-/// that took effect, a `founder` upgrade of an existing enrollment, or a
-/// revocation of an enrolled member. Records that the fold treats as no-ops
-/// (re-enrolling an enrolled member, revoking one who is not enrolled) leave no
-/// event.
+/// that took effect, a `founder` upgrade of an existing enrollment, or an
+/// ending of one (ADR-0049). Records that the fold treats as no-ops
+/// (re-enrolling an enrolled member, revoking one who was never enrolled) leave
+/// no event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EnrollmentEvent {
     /// Log seq of the enrollment record's entry.
     pub seq: u64,
-    /// Enroll (including a founder upgrade) or revoke.
+    /// Enroll (including a founder upgrade), revoke or retire.
     pub action: EnrollmentAction,
     /// The record's basis.
     pub basis: EnrollmentBasis,
@@ -414,6 +414,17 @@ impl Enrollments {
         self.members
             .get(&member.public_key().to_bytes())
             .map_or(&[], |(_, events)| events.as_slice())
+    }
+
+    /// Whether an `ending` recorded for `member` now would take effect: an
+    /// enrolled member can be revoked or retired, and a retired one revoked
+    /// (ADR-0049).
+    pub fn ending_takes_effect(&self, member: &Address, ending: EnrollmentAction) -> bool {
+        match self.events(member).last().map(|e| e.action) {
+            Some(EnrollmentAction::Enroll) => ending.is_ending(),
+            Some(EnrollmentAction::Retire) => ending == EnrollmentAction::Revoke,
+            Some(EnrollmentAction::Revoke) | None => false,
+        }
     }
 
     fn last_event_before(&self, member: &Address, p: u64) -> Option<&EnrollmentEvent> {
@@ -1253,7 +1264,10 @@ impl LedgerSnapshot {
     /// - a `founder` enroll of an enrolled member whose current basis is not
     ///   `founder` upgrades the basis; its enrollment position stands;
     /// - any other `enroll` of an enrolled member is a no-op;
-    /// - a `revoke` of an enrolled member takes effect; of anyone else, a no-op.
+    /// - a `revoke` or `retire` of an enrolled member takes effect;
+    /// - a `revoke` of a retired member takes effect too, so a key retired by
+    ///   mistake can still have its vouches voided (ADR-0049);
+    /// - any other ending is a no-op.
     fn apply_enrollment(
         &mut self,
         record: EnrollmentRecord,
@@ -1266,33 +1280,28 @@ impl LedgerSnapshot {
         if record.member == Address::from_public_key(*station) {
             return Ok(());
         }
-        let key = record.member.public_key().to_bytes();
-        let (_, events) = self
-            .enrollments
-            .members
-            .entry(key)
-            .or_insert_with(|| (record.member, Vec::new()));
-        let current = events
-            .last()
-            .filter(|e| e.action == EnrollmentAction::Enroll)
-            .map(|e| e.basis);
-        let effective = match (record.action, current) {
-            (EnrollmentAction::Enroll, None) => true,
-            (EnrollmentAction::Enroll, Some(basis)) => {
-                record.basis == EnrollmentBasis::Founder && basis != EnrollmentBasis::Founder
-            }
-            (EnrollmentAction::Revoke, current) => current.is_some(),
+        let effective = match record.action {
+            EnrollmentAction::Enroll => match self.enrollments.basis_at(&record.member, u64::MAX) {
+                None => true,
+                Some(basis) => {
+                    record.basis == EnrollmentBasis::Founder && basis != EnrollmentBasis::Founder
+                }
+            },
+            ending => self.enrollments.ending_takes_effect(&record.member, ending),
         };
+        // Only an effective record leaves an entry: "has any enrollment event"
+        // is how the startup backfill tells a never-enrolled address apart.
         if effective {
+            let (_, events) = self
+                .enrollments
+                .members
+                .entry(record.member.public_key().to_bytes())
+                .or_insert_with(|| (record.member, Vec::new()));
             events.push(EnrollmentEvent {
                 seq: entry.seq,
                 action: record.action,
                 basis: record.basis,
             });
-        } else if events.is_empty() {
-            // Never leave an empty entry behind: "has any enrollment event" is
-            // how the startup backfill tells a never-enrolled address apart.
-            self.enrollments.members.remove(&key);
         }
         Ok(())
     }
@@ -1353,7 +1362,7 @@ impl LedgerSnapshot {
 
     /// `member`'s effective enrollment events in log order — empty for an
     /// address that was never enrolled. The writer's startup backfill reads this
-    /// to skip anyone already enrolled, revoked, or upgraded (ADR-0038 §6).
+    /// to skip anyone already enrolled, ended, or upgraded (ADR-0038 §6).
     pub fn enrollment_events(&self, member: &Address) -> &[EnrollmentEvent] {
         self.enrollments.events(member)
     }
@@ -1828,6 +1837,7 @@ mod tests {
                     action: EnrollmentAction::Enroll,
                     basis: EnrollmentBasis::Pairing,
                     recorded_at: 1,
+                    fake: false,
                 }),
             ),
         ];
@@ -2208,6 +2218,39 @@ mod tests {
         assert_eq!(snap.equivocations().count(), 1);
     }
     #[test]
+    fn a_retired_key_can_be_revoked_and_a_revoked_one_not_retired() {
+        use crate::enrollment::append_enrollment;
+        use EnrollmentAction::{Enroll, Retire, Revoke};
+
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let a = Address::from_public_key(Keypair::generate().public_key());
+        let mut log = AppendLog::new(&db);
+        let seqs: Vec<u64> = [Retire, Enroll, Retire, Retire, Revoke, Retire, Revoke]
+            .into_iter()
+            .map(|action| {
+                let basis = EnrollmentBasis::Operator;
+                append_enrollment(&mut log, &station, a, action, basis, 0)
+                    .unwrap()
+                    .seq
+            })
+            .collect();
+        let snap = LedgerSnapshot::derive(&log, &station.public_key()).unwrap();
+
+        let effective: Vec<(u64, EnrollmentAction)> = snap
+            .enrollment_events(&a)
+            .iter()
+            .map(|e| (e.seq, e.action))
+            .collect();
+        assert_eq!(
+            effective,
+            vec![(seqs[1], Enroll), (seqs[2], Retire), (seqs[4], Revoke)]
+        );
+        assert!(!snap.is_enrolled(&a));
+        assert_eq!(snap.enrollment_basis_at(&a, seqs[2] + 1), None);
+    }
+
+    #[test]
     fn enrollment_is_pinned_to_the_station_key() {
         use crate::enrollment::{append_enrollment, sign_enrollment};
 
@@ -2246,6 +2289,7 @@ mod tests {
             action: EnrollmentAction::Revoke,
             basis: EnrollmentBasis::Pairing,
             recorded_at: 0,
+            fake: false,
         };
         let bytes = to_canonical_bytes(malformed);
         log.append_raw(

@@ -26,7 +26,7 @@ pub(crate) fn station(dir: &Path, args: &[&str]) -> Command {
     command
 }
 
-struct KillOnDrop(Child);
+pub(crate) struct KillOnDrop(Child);
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
@@ -35,7 +35,7 @@ impl Drop for KillOnDrop {
     }
 }
 
-fn write_config(dir: &Path, peer_port: u16) {
+pub(crate) fn write_config(dir: &Path, peer_port: u16) {
     std::fs::write(
         dir.join("config.toml"),
         format!(
@@ -63,7 +63,7 @@ fn answers_whoami(dir: &Path) -> bool {
         && line.contains("rrn1")
 }
 
-fn start(dir: &Path) -> KillOnDrop {
+pub(crate) fn start(dir: &Path) -> KillOnDrop {
     let mut daemon = KillOnDrop(
         station(dir, &["run"])
             .stderr(Stdio::null())

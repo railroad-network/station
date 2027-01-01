@@ -716,6 +716,31 @@ mod tests {
     }
 
     #[test]
+    fn export_anchors_through_a_retired_voucher() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let (subject, bob) = (Keypair::generate(), Keypair::generate());
+        let t0 = 20 * WEEK;
+        let root = establish_members(&db, &station, 2, t0).remove(0);
+        for who in [&subject, &bob] {
+            enroll(&db, &station, who);
+        }
+        vouch(&db, &root, &addr(&subject), t0);
+        for w in 0..10 {
+            settle_trade(&db, &station, &bob, &subject, w, t0 + w as i64 * WEEK);
+        }
+        let now = t0 + 10 * WEEK;
+        crate::testutil::retire(&db, &station, &addr(&root), now);
+
+        let expected = ReputationScorer::new(&db, &station.public_key())
+            .score_at(&addr(&subject), now)
+            .unwrap();
+        assert!(expected.trade_reliability > 1.0, "the subject is anchored");
+        let bundle = export_history_at(&db, &addr(&subject), &station, now).unwrap();
+        assert_eq!(verify_history(&bundle).unwrap(), expected);
+    }
+
+    #[test]
     fn a_member_with_no_history_exports_an_empty_bundle() {
         let (alice, bob, station) = (
             Keypair::generate(),

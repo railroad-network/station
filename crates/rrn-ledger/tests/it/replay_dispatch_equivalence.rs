@@ -340,14 +340,14 @@ pub(crate) enum Action {
         which: usize,
     },
     /// An enrollment record: `signer` 0 = the station, 1 = the member itself
-    /// (signer-pin skip); `basis` picks founder / pairing / operator; `revoke`
-    /// picks the action (a non-operator revoke is malformed and skipped);
+    /// (signer-pin skip); `basis` picks founder / pairing / operator; `action`
+    /// picks enroll / revoke / retire (a non-operator ending is skipped);
     /// `station_member` names the station's own address (a no-op).
     Enrollment {
         m: usize,
         signer: usize,
         basis: usize,
-        revoke: bool,
+        action: usize,
         station_member: bool,
     },
 }
@@ -398,15 +398,15 @@ fn action_strategy(n: usize) -> impl Strategy<Value = Action> {
             0..n,
             0usize..2,
             0usize..3,
-            any::<bool>(),
+            0usize..3,
             prop::bool::weighted(0.1)
         )
             .prop_map(
-                |(m, signer, basis, revoke, station_member)| Action::Enrollment {
+                |(m, signer, basis, action, station_member)| Action::Enrollment {
                     m,
                     signer,
                     basis,
-                    revoke,
+                    action,
                     station_member,
                 }
             ),
@@ -579,7 +579,7 @@ pub(crate) fn build_log(
                 m,
                 signer,
                 basis,
-                revoke,
+                action,
                 station_member,
             } => {
                 let record = EnrollmentRecord {
@@ -588,17 +588,19 @@ pub(crate) fn build_log(
                     } else {
                         addr(&members[*m])
                     },
-                    action: if *revoke {
-                        EnrollmentAction::Revoke
-                    } else {
-                        EnrollmentAction::Enroll
-                    },
+                    action: [
+                        EnrollmentAction::Enroll,
+                        EnrollmentAction::Revoke,
+                        EnrollmentAction::Retire,
+                    ][*action],
                     basis: [
                         EnrollmentBasis::Founder,
                         EnrollmentBasis::Pairing,
                         EnrollmentBasis::Operator,
                     ][*basis],
                     recorded_at: 0,
+                    // Malformed on anything but a revocation.
+                    fake: *m == 0,
                 };
                 let key = if *signer == 0 { station } else { &members[*m] };
                 // Raw so a malformed (non-operator) revoke still reaches the log.
@@ -717,12 +719,17 @@ fn a_deterministic_rich_log_matches_and_is_non_empty() {
         Some(VerdictDecision::Confirm),
     );
 
-    // Enrollment: enroll → founder upgrade → revoke → re-enroll, plus a
-    // member-signed one (pin skip) and a malformed pairing-basis revoke.
+    // Enrollment: enroll → founder upgrade → retire → revoke → re-enroll, plus
+    // a member-signed one (pin skip) and a malformed pairing-basis revoke.
     for (signer, action, basis) in [
         (&station, EnrollmentAction::Enroll, EnrollmentBasis::Pairing),
         (&station, EnrollmentAction::Enroll, EnrollmentBasis::Founder),
         (&station, EnrollmentAction::Revoke, EnrollmentBasis::Pairing),
+        (
+            &station,
+            EnrollmentAction::Retire,
+            EnrollmentBasis::Operator,
+        ),
         (
             &station,
             EnrollmentAction::Revoke,
@@ -740,6 +747,7 @@ fn a_deterministic_rich_log_matches_and_is_non_empty() {
             action,
             basis,
             recorded_at: 0,
+            fake: false,
         };
         append_raw_signed(&db, signer, to_canonical_bytes(record));
     }

@@ -1,8 +1,7 @@
 //! Enrollment wire fixture (ADR-0038 §1).
 //!
-//! Three byte-stable vectors for the station-signed `rrn.member.enrollment`
-//! kind — a `founder` enroll, a `pairing` enroll and an `operator` revoke — so a
-//! change to the record's canonical dCBOR (ADR-0002) fails here. No member
+//! Byte-stable vectors for the station-signed `rrn.member.enrollment` kind, so
+//! a change to the record's canonical dCBOR (ADR-0002) fails here. No member
 //! device signs or verifies this kind, so unlike the other `cross_platform_*`
 //! fixtures there is no copy in the mobile repo. Deterministic (blake3-derived
 //! seeds + RFC 8032 Ed25519), reproducible bit-for-bit. Regenerate:
@@ -18,7 +17,7 @@ use rrn_crypto::keypair::{Keypair, SecretKey};
 use rrn_crypto::serialize::{from_canonical_bytes, to_canonical_bytes};
 use rrn_identity::address::Address;
 use rrn_ledger::enrollment::{
-    sign_enrollment, EnrollmentAction, EnrollmentBasis, EnrollmentRecord,
+    sign_enrollment, sign_fake_revocation, EnrollmentAction, EnrollmentBasis, EnrollmentRecord,
 };
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +30,8 @@ struct EnrollmentVector {
     member_pubkey: String,
     action: String,
     basis: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fake: bool,
     recorded_at: String,
     /// Canonical dCBOR of the `EnrollmentRecord` (== `From<..> for CBOR`).
     canonical_hex: String,
@@ -47,7 +48,9 @@ struct Fixture {
     vectors: Vec<EnrollmentVector>,
 }
 
-const CASES: [(&str, EnrollmentAction, EnrollmentBasis, i64); 3] = [
+const FAKE: &str = "fake";
+
+const CASES: [(&str, EnrollmentAction, EnrollmentBasis, i64); 5] = [
     (
         "founder",
         EnrollmentAction::Enroll,
@@ -66,6 +69,19 @@ const CASES: [(&str, EnrollmentAction, EnrollmentBasis, i64); 3] = [
         EnrollmentBasis::Operator,
         1_700_000_200,
     ),
+    (
+        "founder",
+        EnrollmentAction::Retire,
+        EnrollmentBasis::Operator,
+        1_700_000_300,
+    ),
+    // The one revocation that states the key is a fake.
+    (
+        FAKE,
+        EnrollmentAction::Revoke,
+        EnrollmentBasis::Operator,
+        1_700_000_400,
+    ),
 ];
 
 fn build_fixture() -> Fixture {
@@ -74,19 +90,19 @@ fn build_fixture() -> Fixture {
         .iter()
         .map(|(label, action, basis, recorded_at)| {
             let member = keypair(&format!("rrn-enrollment-fixture:v1:{label}:"));
-            let signed = sign_enrollment(
-                &station,
-                Address::from_public_key(member.public_key()),
-                *action,
-                *basis,
-                *recorded_at,
-            )
+            let address = Address::from_public_key(member.public_key());
+            let signed = if *label == FAKE {
+                sign_fake_revocation(&station, address, *recorded_at)
+            } else {
+                sign_enrollment(&station, address, *action, *basis, *recorded_at)
+            }
             .unwrap();
             assert!(signed.verify().is_ok());
             EnrollmentVector {
                 member_pubkey: hex::encode(member.public_key().to_bytes()),
                 action: action.as_str().to_string(),
                 basis: basis.as_str().to_string(),
+                fake: signed.payload.fake,
                 recorded_at: recorded_at.to_string(),
                 canonical_hex: hex::encode(to_canonical_bytes(signed.payload.clone())),
                 signature_hex: hex::encode(signed.signature.to_bytes()),
@@ -95,8 +111,8 @@ fn build_fixture() -> Fixture {
         .collect();
     Fixture {
         comment: "Enrollment wire fixture (ADR-0038 §1): the station-signed \
-            rrn.member.enrollment kind — a founder enroll, a pairing enroll and an operator \
-            revoke. `canonical_hex` is the record's canonical dCBOR (== From<T> for CBOR); \
+            rrn.member.enrollment kind — a founder enroll, a pairing enroll, an operator \
+            revoke, an operator retire and a revocation of a fake. `canonical_hex` is the record's canonical dCBOR (== From<T> for CBOR); \
             `signature_hex` is the station's Ed25519 signature over those bytes. Station-only: \
             no member device signs or verifies this kind, so the mobile repo keeps no copy. \
             Deterministic (blake3-derived seeds, RFC 8032); regenerate with RRN_REGEN=1."
@@ -157,6 +173,7 @@ fn committed_bytes_decode_and_verify() {
         );
         assert_eq!(record.action.as_str(), v.action);
         assert_eq!(record.basis.as_str(), v.basis);
+        assert_eq!(record.fake, v.fake);
         assert_eq!(record.recorded_at.to_string(), v.recorded_at);
         let sig: [u8; 64] = hex::decode(&v.signature_hex).unwrap().try_into().unwrap();
         assert!(station

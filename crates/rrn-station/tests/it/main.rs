@@ -22,6 +22,8 @@ mod cross_platform_vouch;
 #[cfg(unix)]
 mod data_dir_lock;
 #[cfg(unix)]
+mod enrollment_console;
+#[cfg(unix)]
 mod field_test_lora_dryrun;
 mod ipc;
 mod jury_rules;

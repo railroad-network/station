@@ -516,7 +516,8 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
             let (action, basis) = match (step.flag, step.b % 3) {
                 (true, 0) => (EnrollmentAction::Enroll, EnrollmentBasis::Founder),
                 (true, _) => (EnrollmentAction::Enroll, EnrollmentBasis::Pairing),
-                (false, _) => (EnrollmentAction::Revoke, EnrollmentBasis::Operator),
+                (false, 0) => (EnrollmentAction::Revoke, EnrollmentBasis::Operator),
+                (false, _) => (EnrollmentAction::Retire, EnrollmentBasis::Operator),
             };
             let signer = if step.c.is_multiple_of(5) {
                 member
@@ -1972,6 +1973,47 @@ fn cached_reads_equal_fresh_reads_of_upheld_disputes() {
             answers(&plain, &cast, &same, &probes)
         );
     }
+}
+
+/// The random script seldom ends an enrollment in a given way, so a founder who
+/// has vouched is retired here and then revoked (ADR-0049).
+#[test]
+fn cached_reads_equal_fresh_reads_as_an_enrollment_ends() {
+    let mut cached = Database::open_in_memory().unwrap();
+    cached.keep_caches();
+    migrations::run(&cached).unwrap();
+    let plain = Database::open_in_memory().unwrap();
+    migrations::run(&plain).unwrap();
+    let cast = Cast::new();
+    let mut script = open_community(&cached, &cast);
+    let mut same = open_community(&plain, &cast);
+    let opening = tail(&plain);
+    assert_eq!(
+        answers(&cached, &cast, &script, &[u64::MAX, opening]),
+        answers(&plain, &cast, &same, &[u64::MAX, opening])
+    );
+
+    // `b` picks the ending of member 0: a retirement, then a revocation.
+    for b in [1, 0] {
+        let step = Step {
+            op: Op::Enrollment,
+            a: 0,
+            b,
+            c: 1,
+            flag: false,
+            gap: 0,
+        };
+        let answered = apply(&cached, &cast, &mut script, &step);
+        assert_eq!(answered, apply(&plain, &cast, &mut same, &step));
+        let probes = [u64::MAX, opening, tail(&plain) - 1];
+        assert_eq!(
+            answers(&cached, &cast, &script, &probes),
+            answers(&plain, &cast, &same, &probes)
+        );
+    }
+    let books = ledger(&plain, &cast.station.public_key()).unwrap();
+    let events = books.enrollment_events(&addr(&cast.members[0]));
+    assert_eq!(events.len(), 3, "enrolled, retired, revoked: {events:?}");
 }
 
 #[test]

@@ -4674,7 +4674,7 @@ async fn refused_then_confirmed(h: &Harness, dir: &Path) -> (PathBuf, Transactio
     let (home, member) = init_wallet(dir, "w", &h.station_addr).await;
     pair_and_confirm(h, &home, &member).await;
     let who = serde_json::json!({ "address": member });
-    socket_call(&h.client(), "enroll_revoke", who.clone()).await;
+    socket_call(&h.client(), "enroll_revoke_fake", who.clone()).await;
     wjson(&home, &["pay", &h.station_addr, "3.00"]).await;
     let copy = last_record(&home).await;
     wjson(&home, &["submit"]).await;

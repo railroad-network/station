@@ -41,15 +41,24 @@ pub fn enroll(db: &Database, station: &Keypair, member: &Address, basis: Enrollm
 
 /// Appends the operator's revocation of `member` (ADR-0038 §5).
 pub fn revoke(db: &Database, station: &Keypair, member: &Address, at: i64) {
+    end(db, station, member, EnrollmentAction::Revoke, at);
+}
+
+/// Appends the operator's retirement of `member`'s key (ADR-0049).
+pub fn retire(db: &Database, station: &Keypair, member: &Address, at: i64) {
+    end(db, station, member, EnrollmentAction::Retire, at);
+}
+
+fn end(db: &Database, station: &Keypair, member: &Address, ending: EnrollmentAction, at: i64) {
     append_enrollment(
         &mut AppendLog::new(db),
         station,
         *member,
-        EnrollmentAction::Revoke,
+        ending,
         EnrollmentBasis::Operator,
         at,
     )
-    .expect("append revocation");
+    .expect("append the end of an enrollment");
 }
 
 /// Appends a whole trade from `from` to `to` — proposal, the receiver's

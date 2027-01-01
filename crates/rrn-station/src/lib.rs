@@ -41,6 +41,7 @@ pub mod dispute_view;
 pub mod dtn_loop;
 pub mod dtn_sync;
 mod edge;
+pub mod enrollment_view;
 pub mod events;
 pub mod fsutil;
 pub mod gossip;

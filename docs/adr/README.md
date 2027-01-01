@@ -94,6 +94,7 @@ scheme (ADR-0017 renumbered: Phase 2 is now single-community resilience).
 | [0046](0046-only-a-false-confirmation-costs-standing.md) | Only a false confirmation costs standing | Accepted |
 | [0047](0047-a-delivery-and-its-answer-open-only-to-their-reader.md) | A delivery and its answer open only to their reader | Accepted |
 | [0048](0048-a-member-can-ask-which-cases-need-them.md) | A member can ask which cases need them | Accepted |
+| [0049](0049-a-lost-key-is-retired-not-revoked.md) | A lost key is retired, not revoked | Accepted |
 
 See also [`docs/threat-model.md`](../threat-model.md) for the project's living
 threat model, which references decisions recorded here, and the docs site's

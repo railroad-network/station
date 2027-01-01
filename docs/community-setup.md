@@ -392,18 +392,68 @@ Housekeeping commands you'll use over the community's life:
 
 ```sh
 station list-mobiles                    # who is paired
-station unpair <rrn1-addr>              # revoke a lost or departed member's phone
-station enroll --list                   # who is enrolled (may go into debt), and how
-station enroll --revoke <rrn1-addr>     # end a member's credit: from now on they can
-                                        # spend only what they hold
+station unpair <rrn1-addr>              # disconnect a phone
+station enroll --list                   # who is enrolled and established, and whose
+                                        # vouch anchors each
+station enroll <rrn1-addr> --retire-key   # a real person's finished key
+station enroll <rrn1-addr> --revoke-fake  # not a real, separate person
 ```
 
 Unpairing removes a phone from the channel but **leaves the member enrolled**;
-revoking enrollment is a separate, deliberate step. A revoked member keeps
-whatever they hold and any certificate already issued to them is still honored.
-If you revoke someone, unpair them too: a recurring contract charge is not yet
-floor-checked, so a revoked member who stays paired could still agree one as a
-buyer.
+ending an enrollment is a separate, deliberate step, and **you unpair first**:
+until you do, whoever holds the phone is the member and can vouch in their name.
+
+There are two endings, and you have to say which:
+
+| | `--retire-key` | `--revoke-fake` |
+|---|---|---|
+| Use it for | A lost phone that cannot be recovered, someone who left, someone who died | A fake, or a second key for one person |
+| The key | Spends only what it holds, vouches for nobody, joins no electorate or jury pool drawn afterwards | The same |
+| The people it vouched for | **Keep their place** | Lose it, unless someone else's vouch holds them |
+
+Both show what would change and then ask: the vouches the key gave in the last
+30 days, who would stop being established or be held to the newcomer limit
+again, how many established members remain, whether the founders would hold the
+vote again, and which open proposals the key can still vote on. `--yes` skips
+the question, for scripts. Read the list of vouches: one that was not the
+member's own stands after a retirement.
+
+`--revoke-fake` is your statement, on the community's log, that the key is not
+a real, separate person. Use it only when that is what you mean.
+
+**What an ending does not take away.** Either way:
+
+- a vote already open keeps its voters, so the key can still vote on it, and a
+  ballot already cast still counts;
+- a dispute already open keeps the jury order drawn when it opened, so the key
+  can still be called;
+- an emergency in force keeps the voters it started with, so the key can vote on
+  every emergency proposal opened before the emergency ends, until that
+  proposal's vote closes;
+- while the founders hold the vote (fewer than 3 established members), a founder
+  named in the charter keeps their seat, new proposals included. Treat a stolen
+  founder phone as urgent and tell the others;
+- the member keeps what they hold, and certificates already issued to them are
+  still honored.
+
+**If you revoke a fake while a vote is open**, tell your organizers at once:
+which proposals the command listed, when they close, and that the fake's ballot
+counts whether it is already in or arrives before the vote closes. Organizers:
+
+1. Ask every member who can vote to vote before it closes.
+2. If a proposal passes only because of the fakes, reverse it with a new
+   ordinary proposal; the fakes are not among its voters. Not an emergency
+   measure under an emergency they are in. For a charter amendment, wait until
+   the amendment is in force before you propose the reversal: one proposed
+   earlier can pass and never take effect. No amendment can be proposed during
+   an emergency.
+3. While an emergency is in force the fakes can vote on every measure opened
+   under it, and ending it early does not close the votes already open. Weigh
+   that before proposing anything under it. A new declaration does not include
+   them, but it governs new measures only once the earlier emergency has ended.
+
+Look at `station enroll --list` from time to time. Several new established
+members all anchored by one person is worth a question.
 
 ### 2.4 Members without a smartphone — the CLI wallet
 
@@ -864,8 +914,9 @@ lost-passphrase path refuses them: take a fresh backup after upgrading.
 | Machine dies **and** passphrase lost | `station recovery restore --from-backup <archive>` | both |
 | A member loses their phone | The member rebuilds their key from their circle: **Recover an existing identity** in the app, or `rrn wallet recover` on a laptop | each member, in-app |
 | A member's phone is stolen | `station unpair <addr>` **first**, then the member recovers on a new phone and re-pairs | — |
+| A member cannot get their key back | `station unpair <addr>`, then `station enroll <addr> --retire-key`; enroll the new key | — |
 
-The first three rows protect the *community*. The last two protect a
+The first three rows protect the *community*. The last three protect a
 *member* — which is why nudging everyone through in-app social recovery
 setup (Part 2.2) is steward work too.
 
@@ -889,9 +940,12 @@ exactly as trustworthy as the person showing it. A holder whose app shows a
 shorter code must update the app before responding. See the member docs for the step-by-step.
 
 **A member who cannot recover** (no circle, or not enough holders) starts again
-with a new identity. Revoke the old key with `station enroll --revoke <old-addr>`
-and pair (or `station enroll`) the new one. Any debt stays on the old key — the
-debt floor bounds it — and the new key starts from zero.
+with a new identity. Unpair the old key, retire it with
+`station enroll <old-addr> --retire-key`, and pair (or `station enroll`) the new
+one. Use `--retire-key`, not `--revoke-fake`: the person is real, and the people
+they vouched for keep their place (section 2.3). Any debt stays on the old key —
+the debt floor bounds it — and the new key starts from zero, so an established
+member vouches for it again. A founder's new key is not a founder's.
 
 ### 4.4 Seizure resistance — the encrypted profile (optional, Linux)
 
@@ -1767,12 +1821,13 @@ station run                       # serve (prompts passphrase, or RRN_PASSPHRASE
 station pair-mobile               # list pending pair requests + codes
 station pair-mobile <rrn1-addr> --code <code>   # confirm one, typing the phone's code
 station list-mobiles              # who is paired
-station unpair <rrn1-addr>        # revoke a phone (the member stays enrolled)
+station unpair <rrn1-addr>        # disconnect a phone (the member stays enrolled)
 
 # enrollment — who may go into debt (pairing enrolls automatically)
 station enroll <rrn1-addr>        # enroll a member who never pairs, after an in-person check
-station enroll --revoke <rrn1-addr>   # end a member's credit; they keep what they hold
-station enroll --list             # the enrolled members, with basis and log position
+station enroll <rrn1-addr> --retire-key   # end a lost or departed member's key; vouches stand
+station enroll <rrn1-addr> --revoke-fake  # revoke a fake; its vouches are void
+station enroll --list             # the enrolled members, who is established, and through whom
 
 # founding
 rrn governance charter-begin --community-id <id> --principle … --right … --founder <addr> …

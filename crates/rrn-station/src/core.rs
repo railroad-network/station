@@ -13,7 +13,7 @@
 //! oneshots — which can be fulfilled from any thread.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -88,6 +88,7 @@ use rrn_marketplace::lifecycle::{
 use rrn_marketplace::listing::{Listing, ListingId, Surface};
 use rrn_marketplace::search::{SearchIndex, SearchQuery};
 use rrn_reason::HasReason;
+use rrn_reputation::context::ScoringContext;
 use rrn_reputation::model::public_composite;
 use rrn_storage::db::Database;
 use rrn_storage::dtn::{DtnStore, NoteOutcome, PushStore, StoredReceipt};
@@ -104,6 +105,7 @@ use rrn_protocol::receipt::{
 use rrn_protocol::transport::Endpoint;
 
 use crate::dtn_loop::{DtnOutbound, PushToSend};
+use crate::enrollment_view::{ending_preview, Ending};
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{PublicKey, Signature};
@@ -1247,7 +1249,9 @@ impl Core {
             "unpair" => self.m_unpair(req),
             // Enrollment (ADR-0038): who may go into debt.
             "enroll" => self.m_enroll(req),
-            "enroll_revoke" => self.m_enroll_revoke(req),
+            "enroll_revoke_fake" => self.m_end_enrollment(req, Ending::RevokeFake),
+            "enroll_retire" => self.m_end_enrollment(req, Ending::Retire),
+            "enroll_preview" => self.m_enroll_preview(req),
             "list_enrolled" => self.m_list_enrolled(),
             // DTN bundle ingest (ADR-0020): the operator/courier hands the
             // station a bundle over the Unix socket; the station admits each
@@ -7921,7 +7925,8 @@ impl Core {
     ///   including one revoked earlier (re-enrolling is a fresh in-person
     ///   decision);
     /// - `founder`: iff `member` has neither a `founder`-basis event nor any
-    ///   effective revocation — a revoked founder is never a root again (§5).
+    ///   effective revocation or retirement — an ended founder is never made a
+    ///   root again (§5, ADR-0049).
     ///
     /// The station's own identity is enrolled by derivation and never gets a
     /// record.
@@ -7959,9 +7964,10 @@ impl Core {
             return false;
         }
         match basis {
-            EnrollmentBasis::Founder => !snapshot.enrollment_events(member).iter().any(|e| {
-                e.action == EnrollmentAction::Revoke || e.basis == EnrollmentBasis::Founder
-            }),
+            EnrollmentBasis::Founder => !snapshot
+                .enrollment_events(member)
+                .iter()
+                .any(|e| e.action.is_ending() || e.basis == EnrollmentBasis::Founder),
             EnrollmentBasis::Pairing | EnrollmentBasis::Operator => !snapshot.is_enrolled(member),
         }
     }
@@ -8102,47 +8108,89 @@ impl Core {
         }))
     }
 
-    /// `enroll_revoke { address }` — the operator revokes an enrolled member
-    /// (ADR-0038 §5): from here on its floor is zero. Refuses the station's own
-    /// identity and an address that is not enrolled. Unpairing is separate.
-    fn m_enroll_revoke(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
+    /// The member `address` names, if `ending` would take effect on it: an
+    /// enrolled member, or for a revocation a retired one (ADR-0049). The
+    /// station's own identity is never ended.
+    fn ending_target(&self, address: &str, ending: Ending) -> Result<Address, Refusal> {
+        let member = parse_addr(address)?;
+        if member == self.wallet.address {
+            return Err(invalid_params(
+                "the station's own identity cannot be revoked or retired",
+            ));
+        }
+        let snapshot = self.ledger().map_err(internal)?;
+        if !snapshot
+            .enrollments()
+            .ending_takes_effect(&member, ending.action())
+        {
+            return Err(invalid_params(format!("{member} is not enrolled")));
+        }
+        Ok(member)
+    }
+
+    /// `enroll_retire { address }` and `enroll_revoke_fake { address }` — the
+    /// operator ends an enrollment: from here on the member's floor is zero. A
+    /// revocation also voids the vouches the member took part in (ADR-0038 §5);
+    /// a retirement keeps them (ADR-0049). Unpairing is separate.
+    fn m_end_enrollment(
+        &mut self,
+        req: &rpc::Request,
+        ending: Ending,
+    ) -> Result<serde_json::Value, Refusal> {
         #[derive(serde::Deserialize)]
         struct Params {
             address: String,
         }
         let params: Params = parse_params(req)?;
-        let member = parse_addr(&params.address)?;
-        if member == self.wallet.address {
-            return Err(invalid_params(
-                "the station's own identity cannot be revoked",
-            ));
-        }
-        if !self.ledger().map_err(internal)?.is_enrolled(&member) {
-            return Err(invalid_params(format!("{member} is not enrolled")));
-        }
+        let member = self.ending_target(&params.address, ending)?;
         let now = self.clock.now();
-        let entry = append_enrollment(
-            &mut AppendLog::new(&self.db),
-            &self.station_keypair(),
-            member,
-            EnrollmentAction::Revoke,
-            EnrollmentBasis::Operator,
-            now,
-        )
-        .map_err(internal)?;
-        tracing::info!(%member, seq = entry.seq, "revoked member's enrollment");
+        let record = ending
+            .sign(&self.station_keypair(), member, now)
+            .map_err(internal)?;
+        let entry = AppendLog::new(&self.db)
+            .append(record, now)
+            .map_err(internal)?;
+        tracing::info!(%member, seq = entry.seq, ending = ending.as_str(), "ended enrollment");
         ok(&serde_json::json!({
             "address": member.to_string(),
-            "revoked": true,
+            "ending": ending.as_str(),
             "seq": entry.seq,
         }))
     }
 
+    /// `enroll_preview { address, ending }` — what `enroll_retire` or
+    /// `enroll_revoke_fake` would do, recording nothing. Refuses what they
+    /// refuse.
+    fn m_enroll_preview(&self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
+        #[derive(serde::Deserialize)]
+        struct Params {
+            address: String,
+            ending: Ending,
+        }
+        let params: Params = parse_params(req)?;
+        let member = self.ending_target(&params.address, params.ending)?;
+        let preview = ending_preview(
+            &self.db,
+            &self.station_keypair(),
+            member,
+            params.ending,
+            self.clock.now(),
+            self.paired.contains(&member.to_string()),
+        )
+        .map_err(internal)?;
+        ok(&preview)
+    }
+
     /// `list_enrolled` — every currently enrolled member with its basis and
-    /// enrollment position, read from the log. The station's own identity is
+    /// enrollment position, whether it is anchored and established, and whose
+    /// vouch anchors it, read from the log. The station's own identity is
     /// enrolled by derivation and is not listed.
     fn m_list_enrolled(&self) -> Result<serde_json::Value, Refusal> {
         let snapshot = self.ledger().map_err(internal)?;
+        let now = self.clock.now();
+        let standing =
+            ScoringContext::unbounded(&self.db, &self.station_pubkey()).map_err(internal)?;
+        let established: HashSet<Address> = standing.established_members(now).into_iter().collect();
         let mut members: Vec<_> = snapshot
             .enrolled()
             .map(|(address, basis, seq)| {
@@ -8150,6 +8198,11 @@ impl Core {
                     "address": address.to_string(),
                     "basis": basis.as_str(),
                     "seq": seq,
+                    "established": established.contains(address),
+                    "anchored": standing.is_anchored(address, now),
+                    "anchored_by": standing
+                        .anchoring_voucher(address, now)
+                        .map(|a| a.to_string()),
                 })
             })
             .collect();
@@ -19311,7 +19364,7 @@ mod tests {
         for address in [station_addr.clone(), addr_of(&member).to_string()] {
             let e = call_err(
                 &mut core,
-                "enroll_revoke",
+                "enroll_revoke_fake",
                 serde_json::json!({ "address": address }),
             );
             assert_eq!(e.code, rpc::INVALID_PARAMS);
@@ -19346,7 +19399,7 @@ mod tests {
 
         call(
             &mut core,
-            "enroll_revoke",
+            "enroll_revoke_fake",
             serde_json::json!({ "address": addr_of(&member).to_string() }),
         );
         let listed = call(&mut core, "list_enrolled", serde_json::json!({}));
@@ -19376,12 +19429,369 @@ mod tests {
         assert_eq!(e.code, rpc::READ_REPLICA);
         let e = call_err(
             &mut replica,
-            "enroll_revoke",
+            "enroll_revoke_fake",
             serde_json::json!({ "address": addr_of(&member).to_string() }),
         );
         assert_eq!(e.code, rpc::READ_REPLICA);
         let listed = call(&mut replica, "list_enrolled", serde_json::json!({}));
         assert!(listed["members"].as_array().unwrap().is_empty());
+    }
+
+    // --- Ending an enrollment (ADR-0049) --------------------------------------
+
+    fn founded_core() -> (Core, Vec<Keypair>, i64) {
+        let now = 60 * rrn_reputation::testutil::WEEK;
+        let mut core = test_core();
+        core.clock = Clock::manual(now);
+        let station = core.station_keypair();
+        let founders = rrn_reputation::testutil::establish_members(&core.db, &station, 3, now);
+        (core, founders, now)
+    }
+
+    #[test]
+    fn retiring_a_lost_key_takes_nobody_elses_place() {
+        let (mut core, founders, now) = founded_core();
+        let station = core.station_keypair();
+        let newcomer = Keypair::generate();
+        rrn_reputation::testutil::establish_newcomer(
+            &core.db,
+            &station,
+            &newcomer,
+            &founders[0],
+            now,
+        );
+
+        call(
+            &mut core,
+            "enroll_retire",
+            serde_json::json!({ "address": addr_of(&founders[0]).to_string() }),
+        );
+
+        let ctx = ScoringContext::unbounded(&core.db, &core.station_pubkey()).unwrap();
+        assert!(!ctx.is_enrolled(&addr_of(&founders[0])));
+        assert!(!ctx.is_anchored(&addr_of(&founders[0]), now));
+        let established: std::collections::HashSet<Address> =
+            ctx.established_members(now).into_iter().collect();
+        let expected = [&founders[1], &founders[2], &newcomer].map(addr_of);
+        assert_eq!(established, expected.into_iter().collect());
+    }
+
+    fn address_of(kp: &Keypair) -> serde_json::Value {
+        serde_json::json!({ "address": addr_of(kp).to_string() })
+    }
+
+    fn preview(core: &mut Core, who: &Keypair, ending: &str) -> serde_json::Value {
+        call(
+            core,
+            "enroll_preview",
+            serde_json::json!({ "address": addr_of(who).to_string(), "ending": ending }),
+        )
+    }
+
+    fn log_len(core: &Core) -> usize {
+        AppendLog::new(&core.db).iter_from(1).count()
+    }
+
+    fn standing_of(core: &Core, members: &[Keypair]) -> (BTreeSet<String>, BTreeSet<String>) {
+        let now = core.clock.now();
+        let ctx = ScoringContext::unbounded(&core.db, &core.station_pubkey()).unwrap();
+        let addresses = || members.iter().map(addr_of);
+        (
+            ctx.established_members(now)
+                .iter()
+                .map(Address::to_string)
+                .collect(),
+            addresses()
+                .filter(|a| ctx.is_anchored(a, now))
+                .map(|a| a.to_string())
+                .collect(),
+        )
+    }
+
+    fn strings(value: &serde_json::Value) -> BTreeSet<String> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn the_preview_of_an_ending_is_what_the_ending_does(
+            vouches in proptest::collection::vec((0usize..8, 0usize..8), 2..16),
+            endings in proptest::collection::vec((0usize..8, proptest::bool::ANY), 1..4),
+        ) {
+            use rrn_reputation::testutil::{earn_standing, enroll, vouch};
+            let (mut core, mut members, now) = founded_core();
+            let station = core.station_keypair();
+            let partner = Keypair::generate();
+            for _ in 0..3 {
+                let has_standing = Keypair::generate();
+                earn_standing(&core.db, &station, &has_standing, &Keypair::generate(), now);
+                members.push(has_standing);
+            }
+            for _ in 0..2 {
+                let newcomer = Keypair::generate();
+                enroll(&core.db, &station, &addr_of(&newcomer), EnrollmentBasis::Pairing, now);
+                members.push(newcomer);
+            }
+            enroll(&core.db, &station, &addr_of(&partner), EnrollmentBasis::Pairing, now);
+            for (voucher, subject) in vouches {
+                if voucher != subject {
+                    vouch(&core.db, &members[voucher], &addr_of(&members[subject]), now);
+                }
+            }
+
+            for (gone, fake) in endings {
+                let (ending, method) = if fake {
+                    ("revoke_fake", "enroll_revoke_fake")
+                } else {
+                    ("retire", "enroll_retire")
+                };
+                if !snapshot_of(&core).is_enrolled(&addr_of(&members[gone])) {
+                    continue;
+                }
+                let (established, anchored) = standing_of(&core, &members);
+                let recorded = log_len(&core);
+                let said = preview(&mut core, &members[gone], ending);
+                proptest::prop_assert_eq!(log_len(&core), recorded);
+
+                call(&mut core, method, address_of(&members[gone]));
+                let (left, held) = standing_of(&core, &members);
+                let me = addr_of(&members[gone]).to_string();
+                let lost = |before: &BTreeSet<String>, after: &BTreeSet<String>| {
+                    let mut lost: BTreeSet<String> = before.difference(after).cloned().collect();
+                    lost.remove(&me);
+                    lost
+                };
+                let unseated = lost(&established, &left);
+                let unanchored: BTreeSet<String> = lost(&anchored, &held)
+                    .difference(&established)
+                    .cloned()
+                    .collect();
+                proptest::prop_assert_eq!(strings(&said["unseated"]), unseated);
+                proptest::prop_assert_eq!(strings(&said["unanchored"]), unanchored);
+                proptest::prop_assert_eq!(&said["established_now"], established.len());
+                proptest::prop_assert_eq!(&said["established_after"], left.len());
+                proptest::prop_assert_eq!(&said["founders_govern_after"], left.len() < 3);
+            }
+        }
+    }
+
+    #[test]
+    fn an_ended_key_keeps_its_vote_on_open_proposals_and_takes_no_new_one() {
+        let (mut core, founders, now) = founded_core();
+        let station = core.station_keypair();
+        let mut members = founders;
+        let gone = Keypair::generate();
+        rrn_reputation::testutil::establish_newcomer(&core.db, &station, &gone, &members[0], now);
+        members.push(gone);
+        call(
+            &mut core,
+            "governance_init_charter",
+            serde_json::json!({ "community_id": "commons" }),
+        );
+
+        let open = |core: &mut Core, title: &str, cosigners: &[Keypair]| {
+            let proposal = Proposal::new(
+                gaddr(&members[0]),
+                title.into(),
+                "No power tools after 9pm.".into(),
+                ProposalKind::Statute,
+                now,
+            )
+            .unwrap();
+            let env = envelope(
+                &members[0],
+                "governance_submit_proposal",
+                serde_json::json!({
+                    "signed_proposal": record_hex(proposal.clone(), &members[0])
+                }),
+            );
+            core.route_channel_method(&env).unwrap();
+            for m in cosigners {
+                let cosign = ProposalCosign {
+                    proposal_id: proposal.proposal_id,
+                    cosigner: gaddr(m),
+                    cosigned_at: now,
+                };
+                let env = envelope(
+                    m,
+                    "governance_submit_cosign",
+                    serde_json::json!({ "signed_cosign": record_hex(cosign, m) }),
+                );
+                core.route_channel_method(&env).unwrap();
+            }
+            proposal.proposal_id
+        };
+        let vote = |core: &mut Core, proposal_id| {
+            let vote = Vote {
+                proposal_id,
+                voter: gaddr(&members[3]),
+                choice: VoteChoice::Yes,
+                cast_at: now,
+            };
+            let env = envelope(
+                &members[3],
+                "governance_submit_vote",
+                serde_json::json!({ "signed_vote": record_hex(vote, &members[3]) }),
+            );
+            core.route_channel_method(&env).map(|_| ())
+        };
+
+        let before = open(&mut core, "Quiet hours", &members[1..4]);
+        let said = preview(&mut core, &members[3], "retire");
+        assert_eq!(said["open_proposals"][0]["title"], "Quiet hours");
+        assert_eq!(said["open_proposals"][0]["voted"], false);
+
+        call(&mut core, "enroll_retire", address_of(&members[3]));
+        vote(&mut core, before).expect("the open proposal keeps its electorate");
+        let said = preview(&mut core, &members[3], "revoke_fake");
+        assert_eq!(said["open_proposals"][0]["voted"], true);
+
+        let after = open(&mut core, "Bin day", &members[1..3]);
+        assert!(vote(&mut core, after).is_err());
+        let said = preview(&mut core, &members[3], "revoke_fake");
+        assert_eq!(said["open_proposals"].as_array().unwrap().len(), 1);
+    }
+
+    /// ADR-0023 §3c pins an emergency's electorate at its activation, so a key
+    /// ended afterwards keeps a vote on emergency proposals opened later still.
+    #[test]
+    fn the_preview_says_an_emergency_leaves_the_key_its_vote() {
+        let (mut core, members, now) = founded_core();
+        call(
+            &mut core,
+            "governance_init_charter",
+            serde_json::json!({ "community_id": "commons" }),
+        );
+        assert_eq!(
+            preview(&mut core, &members[2], "retire")["emergency_vote"],
+            false
+        );
+
+        let decl = EmergencyDeclaration {
+            community_id: "commons".into(),
+            author: addr_of(&members[0]),
+            reason: "storm".into(),
+            scope: "flood".into(),
+            duration_secs: 72 * 3600,
+            stated_renewal_index: 0,
+            previous_declaration_hash: None,
+            created_at: now,
+        };
+        let cosign = EmergencyCosign {
+            declaration_hash: decl.hash(),
+            signer: addr_of(&members[1]),
+        };
+        for entry in [
+            outbox_entry(
+                &members[0],
+                0,
+                zero(),
+                &SignedPayload::sign(decl, &members[0]),
+                now,
+            ),
+            outbox_entry(
+                &members[1],
+                0,
+                zero(),
+                &SignedPayload::sign(cosign, &members[1]),
+                now,
+            ),
+        ] {
+            let receipt = submit_bundle(&mut core, std::slice::from_ref(&entry), now);
+            assert!(matches!(
+                receipt.payload.outcomes[0].disposition,
+                Disposition::Admitted { .. }
+            ));
+        }
+
+        assert_eq!(
+            preview(&mut core, &members[2], "retire")["emergency_vote"],
+            true
+        );
+        call(&mut core, "enroll_retire", address_of(&members[2]));
+        assert_eq!(
+            preview(&mut core, &members[2], "revoke_fake")["emergency_vote"],
+            true
+        );
+    }
+
+    /// The preview answers with the address the station stores, whatever
+    /// spelling the operator typed, and says whether a phone is paired under it.
+    #[test]
+    fn the_preview_finds_a_paired_phone_however_the_address_is_typed() {
+        let (mut core, members, now) = founded_core();
+        let address = addr_of(&members[0]).to_string();
+        let shouted = serde_json::json!({
+            "address": address.to_uppercase(),
+            "ending": "retire",
+        });
+        assert_eq!(
+            call(&mut core, "enroll_preview", shouted.clone())["paired"],
+            false
+        );
+        core.paired.add(address.clone(), now);
+        let said = call(&mut core, "enroll_preview", shouted);
+        assert_eq!(said["paired"], true);
+        assert_eq!(said["address"], address);
+    }
+
+    #[test]
+    fn retire_rpc_ends_credit_and_leaves_revocation_open() {
+        let (mut core, founders, now) = founded_core();
+        let member = Keypair::generate();
+        let station = core.station_keypair();
+        rrn_reputation::testutil::establish_newcomer(
+            &core.db,
+            &station,
+            &member,
+            &founders[0],
+            now,
+        );
+
+        for ending in ["retire", "revoke_fake", "revoke"] {
+            let stranger = Keypair::generate();
+            let e = call_err(
+                &mut core,
+                "enroll_preview",
+                serde_json::json!({ "address": addr_of(&stranger).to_string(), "ending": ending }),
+            );
+            assert_eq!(e.code, rpc::INVALID_PARAMS);
+        }
+
+        let listed = call(&mut core, "list_enrolled", serde_json::json!({}));
+        let row = |listed: &serde_json::Value| {
+            listed["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["address"] == addr_of(&member).to_string())
+                .cloned()
+        };
+        let mine = row(&listed).unwrap();
+        assert_eq!(mine["established"], true);
+        assert_eq!(mine["anchored_by"], addr_of(&founders[0]).to_string());
+
+        call(&mut core, "enroll_retire", address_of(&member));
+        assert!(!snapshot_of(&core).is_enrolled(&addr_of(&member)));
+        assert!(row(&call(&mut core, "list_enrolled", serde_json::json!({}))).is_none());
+        let e = call_err(&mut core, "enroll_retire", address_of(&member));
+        assert_eq!(e.code, rpc::INVALID_PARAMS);
+        call(&mut core, "enroll_revoke_fake", address_of(&member));
+        let e = call_err(&mut core, "enroll_revoke_fake", address_of(&member));
+        assert_eq!(e.code, rpc::INVALID_PARAMS);
+
+        let mut replica = test_core().with_role(crate::config::StationRole::Replica);
+        for method in ["enroll_retire", "enroll_preview"] {
+            let e = call_err(&mut replica, method, address_of(&member));
+            assert_eq!(e.code, rpc::READ_REPLICA);
+        }
     }
 
     use rrn_governance::charter::Charter;
