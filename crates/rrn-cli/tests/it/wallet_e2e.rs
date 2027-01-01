@@ -6765,9 +6765,13 @@ async fn card(home: &Path, id: &str) -> serde_json::Value {
         .unwrap_or(serde_json::Value::Null)
 }
 
-/// Appends a payment between two strangers to the wallet, confirmed and
-/// disputed by the payer, at `at`.
-fn append_dispute(log: &mut AppendLog, payer: &Keypair, payee: &Keypair, nonce: u64, at: i64) {
+fn append_disputed_payment(
+    log: &mut AppendLog,
+    payer: &Keypair,
+    payee: &Keypair,
+    nonce: u64,
+    at: i64,
+) {
     let of = |kp: &Keypair| Address::from_public_key(kp.public_key());
     let proposal =
         TransactionProposal::new(of(payer), of(payee), 100, None, nonce, at, i64::MAX / 2);
@@ -6791,10 +6795,9 @@ fn append_dispute(log: &mut AppendLog, payer: &Keypair, payee: &Keypair, nonce: 
     log.append(SignedPayload::sign(dispute, payer), at).unwrap();
 }
 
-/// The station lists 50 cases a reply; the wallet reads the rest (ADR-0048).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_and_sync_read_past_the_fiftieth_case() {
-    // The disputes are three days old, so their juries are sitting.
+    let cases = rrn_dispute::docket::MAX_CARDS + 1;
     let h = Harness::start_at(false, now_secs() - 3 * 86_400).await;
     let dir = tempfile::tempdir().unwrap();
     let (j1, j1_addr) = init_wallet(dir.path(), "j1", &h.station_addr).await;
@@ -6805,18 +6808,22 @@ async fn list_and_sync_read_past_the_fiftieth_case() {
         let db = Database::open(&h._dir.path().join("station.db")).unwrap();
         let mut log = AppendLog::new(&db);
         let (payer, payee) = (Keypair::generate(), Keypair::generate());
-        for nonce in 0..51 {
-            append_dispute(&mut log, &payer, &payee, nonce, h.station.clock().now());
+        for nonce in 0..cases as u64 {
+            append_disputed_payment(&mut log, &payer, &payee, nonce, h.station.clock().now());
         }
     }
     h.station.clock().set(now_secs());
     pair_and_confirm(&h, &j1, &j1_addr).await;
 
     let listed = wjson(&j1, &["dispute", "list"]).await;
-    assert_eq!(listed["cases"].as_array().unwrap().len(), 51, "{listed}");
+    assert_eq!(listed["cases"].as_array().unwrap().len(), cases, "{listed}");
     assert_eq!(listed["not_shown"], 0);
     let synced = wjson(&j1, &["sync"]).await;
-    assert_eq!(synced["waiting"].as_array().unwrap().len(), 51, "{synced}");
+    assert_eq!(
+        synced["waiting"].as_array().unwrap().len(),
+        cases,
+        "{synced}"
+    );
     h.shutdown().await;
 }
 

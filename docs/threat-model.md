@@ -1762,8 +1762,9 @@ a member is being asked to judge or vote; that a payment is contested.
 
 #### Appealing a ruling to the community (ADR-0045)
 
-The side a jury ruled against may put the ruling to the established members, and where fewer
-than two can be called may ask them instead, once two can vote. **Assets:** that losing and then
+The side a jury ruled against may put the ruling to the established members.
+Where fewer than two can be called, either party may ask them instead, once two
+can vote. **Assets:** that losing and then
 appealing wins nothing by itself; that the losing side always has time to appeal;
 that no payment moves while it can still be contested.
 
