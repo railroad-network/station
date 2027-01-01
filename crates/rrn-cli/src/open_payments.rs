@@ -9,7 +9,9 @@
 
 use std::collections::BTreeSet;
 
+use rrn_ledger::credit::DEFAULT_CERT_DELIVERY_GRACE_SECS;
 use rrn_ledger::engine::CLOCK_SKEW_TOLERANCE_SECS;
+use rrn_ledger::transaction::TransactionProposal;
 use rrn_station::history::fmt_commons;
 use rrn_station::rpc::TransactionRow;
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,24 @@ pub(crate) struct Open {
 }
 
 impl Open {
+    /// A payment this home signed. A certificate-backed one can be confirmed
+    /// until its delivery grace ends (ADR-0040 §6), which only the station
+    /// knows exactly. `None` for a request for money.
+    pub(crate) fn signed_here(proposal: &TransactionProposal) -> Option<Open> {
+        let grace = proposal
+            .cert_id
+            .map_or(0, |_| DEFAULT_CERT_DELIVERY_GRACE_SECS);
+        (proposal.amount_centi > 0).then(|| Open {
+            tx_id: rrn_station::core::hex(&proposal.id.0.to_bytes()),
+            receiver: proposal.receiver.to_string(),
+            amount_centi: proposal.amount_centi,
+            memo: proposal.memo.clone(),
+            signed_at: proposal.proposed_at,
+            expires_at: proposal.expires_at.saturating_add(grace),
+            at_station: false,
+        })
+    }
+
     /// Whether it can still be confirmed.
     pub(crate) fn is_live(&self, now: i64) -> bool {
         now <= self.expires_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS)
@@ -58,13 +78,9 @@ impl Open {
 }
 
 /// The list after a `sync`: the member's unconfirmed payments among the
-/// station's `rows`, and of those in `kept` the ones the station does not list
-/// that this home has still to deliver, `undelivered`.
-pub(crate) fn synced(
-    kept: Vec<Open>,
-    rows: &[TransactionRow],
-    undelivered: &BTreeSet<String>,
-) -> Vec<Open> {
+/// station's `rows`, and those this home has still to deliver, `undelivered`,
+/// that the station does not list.
+pub(crate) fn synced(rows: &[TransactionRow], undelivered: Vec<Open>) -> Vec<Open> {
     let listed: BTreeSet<&str> = rows.iter().map(|row| row.id.as_str()).collect();
     let at_station = rows
         .iter()
@@ -80,8 +96,8 @@ pub(crate) fn synced(
             expires_at: row.expires_at.unwrap_or(i64::MAX),
             at_station: true,
         });
-    let on_the_way = kept
+    let on_the_way = undelivered
         .into_iter()
-        .filter(|open| !listed.contains(open.tx_id.as_str()) && undelivered.contains(&open.tx_id));
+        .filter(|open| !listed.contains(open.tx_id.as_str()));
     at_station.chain(on_the_way).collect()
 }

@@ -33,7 +33,7 @@
 //! There is no manual position/hash override — that is the self-fork footgun.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1743,10 +1743,18 @@ impl Wallet {
                 .context("decode transactions")
             });
         // A replica derives nobody's payments, so its empty list says nothing.
-        if let (true, Ok(rows)) = (from_writer, &listed) {
-            let kept = self.open_payments(&numbering, asked_at)?;
-            let open = open_payments::synced(kept, rows, &self.undelivered_payments()?);
-            self.set_meta(K_OPEN_PAYMENTS, &serde_json::to_string(&open)?)?;
+        match &listed {
+            Ok(rows) if from_writer => {
+                let open = open_payments::synced(rows, self.undelivered_payments()?);
+                self.set_meta(K_OPEN_PAYMENTS, &serde_json::to_string(&open)?)?;
+            }
+            _ => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "note: your unconfirmed payments could not be read from the writer, so `pay` \
+                     may not mention one another copy of this wallet made."
+                );
+            }
         }
         if !numbering.refused.is_empty() {
             let rows = listed?;
@@ -2180,26 +2188,13 @@ impl Wallet {
             )],
             None => Vec::new(),
         };
-        if amount_centi > 0 {
+        if let Some(signing) = Open::signed_here(&proposal) {
             let mut listed = open.clone();
-            listed.push(Open {
-                tx_id: tx_id.clone(),
-                receiver: receiver_text.clone(),
-                amount_centi,
-                memo: proposal.memo.clone(),
-                signed_at: now,
-                expires_at,
-                at_station: false,
-            });
+            listed.push(signing);
             history_committed_with_spend
                 .push((K_OPEN_PAYMENTS.to_string(), serde_json::to_string(&listed)?));
         }
         self.append_record(&keypair, &signed, now, &history_committed_with_spend)?;
-        if amount_centi > 0 {
-            for earlier in open.iter().filter(|o| o.receiver == receiver_text) {
-                eprintln!("{}", earlier.warning());
-            }
-        }
         // Only after a successful append does the cursor advance (ADR-0028 §3.4).
         if cert_state.is_none() {
             numbering.signed(nonce);
@@ -2208,6 +2203,14 @@ impl Wallet {
 
         if let (Some(c), Some(path)) = (&cert_state, voucher_out) {
             self.write_spend_voucher(path, &c.payload.cert_id, &prop_env)?;
+        }
+
+        // Last, once everything is kept, and never fatal: a payment reported as
+        // failed because nothing read the warning would be paid again.
+        if amount_centi > 0 {
+            for earlier in open.iter().filter(|o| o.receiver == receiver_text) {
+                let _ = writeln!(std::io::stderr(), "{}", earlier.warning());
+            }
         }
 
         crate::emit(
@@ -3884,26 +3887,37 @@ impl Wallet {
         let Some(json) = self.meta(K_OPEN_PAYMENTS)? else {
             return Ok(Vec::new());
         };
-        let mut open: Vec<Open> =
-            serde_json::from_str(&json).context("read the stored open payments")?;
+        // Advice only, so a list this version cannot read is an empty one until
+        // the next `sync` rebuilds it.
+        let mut open: Vec<Open> = serde_json::from_str(&json).unwrap_or_default();
+        let author = self.author()?;
+        let refused_rows: BTreeSet<String> = OutboxStore::new(&self.db)
+            .all_rows(&author)?
+            .iter()
+            .filter(|row| row.acked_outcome == Some(AckOutcome::Refused))
+            .filter_map(proposal_of)
+            .map(|p| hex(&p.id.to_bytes()))
+            .collect();
         open.retain(|o| {
-            o.is_live(now)
-                && !numbering
-                    .refused
-                    .iter()
-                    .any(|r| r.held.is_none() && r.signed.tx_id == o.tx_id)
+            // The refused-payment guard speaks for an ordinary one. A
+            // certificate-backed one it holds can still be admitted and
+            // confirmed, so it stays.
+            let guarded = numbering.refused.iter().any(|r| {
+                r.held.is_none() && r.signed.number().is_some() && r.signed.tx_id == o.tx_id
+            });
+            o.is_live(now) && (o.at_station || !(guarded || refused_rows.contains(&o.tx_id)))
         });
         Ok(open)
     }
 
-    /// The transaction ids of the proposals no station has answered.
-    fn undelivered_payments(&self) -> Result<BTreeSet<String>> {
+    /// The payments this home signed that no station has answered.
+    fn undelivered_payments(&self) -> Result<Vec<Open>> {
         let author = self.author()?;
         Ok(OutboxStore::new(&self.db)
             .pending(&author, None)?
             .iter()
             .filter_map(proposal_of)
-            .map(|p| hex(&p.id.to_bytes()))
+            .filter_map(|p| Open::signed_here(&p))
             .collect())
     }
 

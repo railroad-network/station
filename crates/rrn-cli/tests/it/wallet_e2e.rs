@@ -1180,7 +1180,10 @@ async fn a_certificate_payment_refused_for_now_stays_pending_and_is_not_paid_aga
     h.station.clock().set(now);
     wjson(&home, &["submit"]).await;
     assert_eq!(station_ledger(&h).iter().count(), 2, "one for each bill");
-    wjson(&home, &ordinary).await;
+    // Admitted and not confirmed, so it is still named, though it was refused
+    // when the wallet last signed.
+    let said = wsaid(&home, &ordinary).await;
+    assert!(warned_of(&said, "3.00 Commons", &seller), "{said}");
     h.shutdown().await;
 }
 
@@ -6059,6 +6062,69 @@ async fn paying_again_says_what_is_still_open_until_it_is_confirmed() {
     let said = wsaid(&payer, &pay("honey")).await;
     assert!(!said.contains("eggs"), "it was confirmed: {said}");
     assert!(warned_of(&said, "2.00 Commons", "bread"), "{said}");
+    h.shutdown().await;
+}
+
+/// A script that stopped reading standard error must not see a signed payment
+/// fail: it would pay again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_warning_nobody_reads_does_not_fail_the_payment() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (payer, _) = init_wallet(dir.path(), "p", &h.station_addr).await;
+    let pay = ["pay", &someone_else(), "2.00"];
+    wjson(&payer, &pay).await;
+
+    let mut command = wallet_command(&payer, "json", &pay);
+    command
+        .env("RRN_WALLET_PASSPHRASE", PASS)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    drop(child.stderr.take());
+    let out = child.wait_with_output().unwrap();
+
+    assert!(out.status.success(), "{:?}", out.status);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("tx_id"));
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_list_stops_nothing_and_sync_rebuilds_it() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (payer, payer_addr) = init_wallet(dir.path(), "p", &h.station_addr).await;
+    pair_and_confirm(&h, &payer, &payer_addr).await;
+    wjson(&payer, &["sync"]).await;
+    let receiver = someone_else();
+    wjson(&payer, &["pay", &receiver, "2.00", "--memo", "eggs"]).await;
+    set_wallet_meta(&payer, "open_payments", "not json");
+
+    // Not delivered, so only this home's own outbox can name it.
+    wjson(&payer, &["sync"]).await;
+    let said = wsaid(&payer, &["pay", &receiver, "3.00"]).await;
+
+    assert!(warned_of(&said, "2.00 Commons", "eggs"), "{said}");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_the_station_refused_for_good_is_not_named() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (payer, payer_addr) = init_wallet(dir.path(), "p", &h.station_addr).await;
+    pair_and_confirm(&h, &payer, &payer_addr).await;
+    wjson(&payer, &["sync"]).await;
+    let receiver = someone_else();
+    // Above the largest tier this station takes.
+    wjson(&payer, &["pay", &receiver, "60.00"]).await;
+    let said = wsaid(&payer, &["submit"]).await;
+    let shown = wjson(&payer, &["show"]).await.to_string();
+    assert!(shown.contains("tier-unsupported"), "{said} {shown}");
+
+    let said = wsaid(&payer, &["pay", &receiver, "6.00"]).await;
+
+    assert!(!said.contains("60.00"), "{said}");
     h.shutdown().await;
 }
 
