@@ -84,8 +84,8 @@ pub struct StationConfig {
     /// default, ADR-0013).
     #[serde(default)]
     pub sidecar: SidecarSection,
-    /// LoRa airtime budget for the Reticulum transport (optional; defaults to the
-    /// design's ~250 B/s raw at 1% duty).
+    /// LoRa airtime budget for the Reticulum transport (optional; by default the
+    /// pace follows the radio settings, with no duty cycle).
     #[serde(default)]
     pub lora: LoraSection,
     /// SMS carrier (optional; disabled by default). A member's paired phone
@@ -261,21 +261,22 @@ impl SmsSection {
 
 /// `[lora]` — the airtime budget the Reticulum transport paces to.
 ///
-/// LoRa's honest ceiling is ~250 raw bytes/second, and regional duty-cycle rules
-/// cut *sustained* throughput far lower (design overview §10.3). The station paces
-/// to `sustained = raw_bytes_per_sec × duty_cycle_percent / 100`, prioritizing
-/// money over governance over bulk (`rrn_protocol::airtime`). Code takes numbers;
-/// the per-geography duty-cycle table is the operator runbook's job.
+/// The station paces the frames it hands Reticulum, money before governance
+/// before bulk (`rrn_protocol::airtime`), so the radio's queue does not
+/// overflow. No duty cycle limits it unless the operator sets one (ADR-0013).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LoraSection {
-    /// Raw carrier throughput in bytes/second before the duty cycle. Defaults to
-    /// 250 (the design's LoRa figure).
-    #[serde(default = "default_raw_bytes_per_sec")]
-    pub raw_bytes_per_sec: f64,
-    /// Duty-cycle **percentage** (`1.0` = 1%). Defaults to 1.0 — the conservative
-    /// EU-868-style ceiling; a laxer region raises it.
-    #[serde(default = "default_duty_cycle_percent")]
-    pub duty_cycle_percent: f64,
+    /// Frame bytes a second the station paces to, before any duty cycle. Absent,
+    /// it is worked out from `[lora.rnode]`'s spreading factor, bandwidth and
+    /// coding rate, or their defaults without a radio section.
+    #[serde(default)]
+    pub raw_bytes_per_sec: Option<f64>,
+    /// The share of time the radio may be on air, as a **percentage** (`1.0` =
+    /// 1%). For an operator who has to follow a local transmit rule: it slows
+    /// the pace and becomes the radio's own airtime limit. Absent, neither is
+    /// limited.
+    #[serde(default)]
+    pub duty_cycle_percent: Option<f64>,
     /// Token-bucket burst ceiling in bytes — the largest catch-up burst after an
     /// idle period, and the largest single frame the budget can ever pass. Must be
     /// ≥ the carrier's frame size. Defaults to 500.
@@ -369,12 +370,6 @@ fn default_push_ttl_secs() -> i64 {
     7 * 24 * 60 * 60
 }
 
-fn default_raw_bytes_per_sec() -> f64 {
-    250.0
-}
-fn default_duty_cycle_percent() -> f64 {
-    1.0
-}
 fn default_burst_bytes() -> u32 {
     500
 }
@@ -385,8 +380,8 @@ fn default_lora_frame_bytes() -> usize {
 impl Default for LoraSection {
     fn default() -> Self {
         Self {
-            raw_bytes_per_sec: default_raw_bytes_per_sec(),
-            duty_cycle_percent: default_duty_cycle_percent(),
+            raw_bytes_per_sec: None,
+            duty_cycle_percent: None,
             burst_bytes: default_burst_bytes(),
             frame_bytes: default_lora_frame_bytes(),
             adapter_script: None,
@@ -403,10 +398,31 @@ impl LoraSection {
     /// describes.
     pub fn budget(&self) -> rrn_protocol::airtime::AirtimeBudget {
         rrn_protocol::airtime::AirtimeBudget::from_duty_cycle(
-            self.raw_bytes_per_sec,
-            self.duty_cycle_percent,
+            self.raw_bytes_per_sec
+                .unwrap_or_else(|| self.default_raw_bytes_per_sec()),
+            self.duty_cycle_percent.unwrap_or(100.0),
             self.burst_bytes,
         )
+    }
+
+    fn default_raw_bytes_per_sec(&self) -> f64 {
+        let (spreading_factor, bandwidth_hz, coding_rate) = self.rnode.as_ref().map_or(
+            (
+                default_lora_spreading_factor(),
+                default_lora_bandwidth_hz(),
+                default_lora_coding_rate(),
+            ),
+            |r| (r.spreading_factor, r.bandwidth_hz, r.coding_rate),
+        );
+        let rates = crate::lora_airtime::frame_rates(spreading_factor, bandwidth_hz, coding_rate);
+        match self.duty_cycle_percent {
+            // A duty cycle is a share of time on air, so it applies to what a
+            // second on air carries, and never makes the station faster.
+            Some(duty) => rates
+                .per_second_on_air
+                .min(rates.channel_share * 100.0 / duty),
+            None => rates.channel_share,
+        }
     }
 }
 

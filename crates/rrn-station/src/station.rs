@@ -624,25 +624,32 @@ impl Station {
                     config.lora.burst_bytes
                 );
             }
-            let rate = config.lora.raw_bytes_per_sec;
-            let duty = config.lora.duty_cycle_percent;
-            if !rate.is_finite() || rate <= 0.0 || !duty.is_finite() || duty <= 0.0 {
+            let usable = |n: f64| n.is_finite() && n > 0.0;
+            for (key, set) in [
+                ("raw_bytes_per_sec", config.lora.raw_bytes_per_sec),
+                ("duty_cycle_percent", config.lora.duty_cycle_percent),
+            ] {
+                if let Some(value) = set.filter(|&n| !usable(n)) {
+                    anyhow::bail!("config: [lora] {key} must be finite and positive (got {value})");
+                }
+            }
+            if !usable(config.lora.budget().sustained_bytes_per_sec) {
                 anyhow::bail!(
-                    "config: [lora] raw_bytes_per_sec and duty_cycle_percent must be finite and \
-                     positive (got {rate}, {duty})"
+                    "config: [lora.rnode] spreading_factor, bandwidth_hz and coding_rate give no \
+                     pace; set values the radio accepts"
                 );
             }
         }
 
-        // The duty cycle becomes the radio's own airtime limit. The radio reads
+        // A duty cycle becomes the radio's own airtime limit. The radio reads
         // one below 0.01 % as no limit, and Reticulum refuses one above 100 %.
-        if config.lora.rnode.is_some() && !(0.01..=100.0).contains(&config.lora.duty_cycle_percent)
-        {
-            anyhow::bail!(
-                "config: [lora] duty_cycle_percent must be between 0.01 and 100 with a radio \
-                 configured (got {})",
-                config.lora.duty_cycle_percent
-            );
+        if let Some(duty) = config.lora.duty_cycle_percent {
+            if config.lora.rnode.is_some() && !(0.01..=100.0).contains(&duty) {
+                anyhow::bail!(
+                    "config: [lora] duty_cycle_percent must be between 0.01 and 100 with a radio \
+                     configured (got {duty})"
+                );
+            }
         }
 
         // Supervised Reticulum sidecar (ADR-0013). Off unless the

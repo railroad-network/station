@@ -537,8 +537,9 @@ pub fn write_config_if_absent(
 /// Renders a minimal Reticulum config (RNS ConfigObj format) with the TCP
 /// interfaces the station names — a server stanza for `tcp_listen` and one client
 /// stanza per `tcp_peers` entry — plus, when `[lora.rnode]` is set, an active
-/// `RNodeInterface` stanza for the physical LoRa radio (ADR-0013), whose airtime
-/// limit is `[lora] duty_cycle_percent`. When `rnode` is absent the config carries
+/// `RNodeInterface` stanza for the physical LoRa radio (ADR-0013), limited in
+/// airtime only if `[lora] duty_cycle_percent` is set. When `rnode` is absent the
+/// config carries
 /// a **commented** RNode example and a docs pointer instead, so a station never
 /// transmits on a frequency or power nobody chose.
 ///
@@ -595,11 +596,7 @@ pub fn render_reticulum_config(
         }
     }
 
-    let long = lora.duty_cycle_percent;
-    let short = long.max(SHORT_AIRTIME_LIMIT_PERCENT);
-    // Half the limit at most, as a share of the bit rate, so that however many
-    // stations are heard their repeats cannot use up the radio's hour.
-    let announce_cap = (long / 2.0).min(DEFAULT_ANNOUNCE_CAP_PERCENT);
+    let limit = airtime_limit_keys(lora.duty_cycle_percent);
     match &lora.rnode {
         Some(r) => {
             // Physical LoRa radio (ADR-0013). RNS RNodeInterface keys, verified
@@ -615,10 +612,7 @@ pub fn render_reticulum_config(
                  bandwidth = {bw}\n    \
                  txpower = {txp}\n    \
                  spreadingfactor = {sf}\n    \
-                 codingrate = {cr}\n    \
-                 airtime_limit_long = {long}\n    \
-                 airtime_limit_short = {short}\n    \
-                 announce_cap = {announce_cap}\n\n",
+                 codingrate = {cr}\n",
                 port = r.port,
                 freq = r.frequency_hz,
                 bw = r.bandwidth_hz,
@@ -626,12 +620,16 @@ pub fn render_reticulum_config(
                 sf = r.spreading_factor,
                 cr = r.coding_rate,
             ));
+            for line in &limit {
+                s.push_str(&format!("    {line}\n"));
+            }
+            s.push('\n');
         }
         None => {
             // No radio configured: leave a commented example, never an active
             // interface. Frequency and TX power MUST be chosen for the operator's
             // region — see docs/lora-radio-bringup.md and its compliance table.
-            s.push_str(&format!(
+            s.push_str(
                 "  # No LoRa radio configured. To carry station traffic over a\n  \
                  # radio, set [lora.rnode] in the station config (frequency_hz and\n  \
                  # tx_power_dbm have NO defaults — you must choose values that are\n  \
@@ -647,15 +645,33 @@ pub fn render_reticulum_config(
                  #    bandwidth = 125000\n  \
                  #    txpower = 7\n  \
                  #    spreadingfactor = 8\n  \
-                 #    codingrate = 5\n  \
-                 #    airtime_limit_long = {long}\n  \
-                 #    airtime_limit_short = {short}\n  \
-                 #    announce_cap = {announce_cap}\n\n",
-            ));
+                 #    codingrate = 5\n",
+            );
+            for line in &limit {
+                s.push_str(&format!("  #    {line}\n"));
+            }
+            s.push('\n');
         }
     }
 
     s
+}
+
+/// The radio's airtime limit for a duty cycle, and no lines without one, which
+/// also leaves Reticulum's own cap on repeating others' announcements.
+fn airtime_limit_keys(duty_cycle_percent: Option<f64>) -> Vec<String> {
+    let Some(long) = duty_cycle_percent else {
+        return Vec::new();
+    };
+    let short = long.max(SHORT_AIRTIME_LIMIT_PERCENT);
+    // Half the limit at most, as a share of the bit rate, so that however many
+    // stations are heard their repeats cannot use up the radio's hour.
+    let announce_cap = (long / 2.0).min(DEFAULT_ANNOUNCE_CAP_PERCENT);
+    vec![
+        format!("airtime_limit_long = {long}"),
+        format!("airtime_limit_short = {short}"),
+        format!("announce_cap = {announce_cap}"),
+    ]
 }
 
 /// Splits `host:port` on the last colon; a bracketed IPv6 literal keeps its
@@ -808,8 +824,12 @@ pub(crate) mod tests {
 
     #[test]
     fn the_commented_radio_example_carries_the_configured_duty_cycle() {
+        let unlimited = render_reticulum_config(None, &[], &LoraSection::default());
+        assert!(!unlimited.contains("airtime_limit"), "{unlimited}");
+        assert!(!unlimited.contains("announce_cap"), "{unlimited}");
+
         let lora = LoraSection {
-            duty_cycle_percent: 10.0,
+            duty_cycle_percent: Some(10.0),
             ..LoraSection::default()
         };
         let cfg = render_reticulum_config(None, &[], &lora);
