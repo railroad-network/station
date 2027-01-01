@@ -381,6 +381,21 @@ mod tests {
     }
 
     #[test]
+    fn expiry_allows_the_clock_difference_the_station_allows() {
+        let s = scene();
+        let spend = s.spend(200, 1);
+        let last = s.cert.payload.expires_at + crate::engine::CLOCK_SKEW_TOLERANCE_SECS;
+        assert!(matches!(
+            s.verify(&spend, &[], last),
+            OfflineSpendVerdict::Ok { .. }
+        ));
+        assert!(!matches!(
+            s.verify(&spend, &[], last + 1),
+            OfflineSpendVerdict::Ok { .. }
+        ));
+    }
+
+    #[test]
     fn an_undecodable_history_item_is_malformed_history() {
         let s = scene();
         let v = s.verify(&s.spend(200, 1), &[Some(s.spend(100, 0)), None], 1_000);
