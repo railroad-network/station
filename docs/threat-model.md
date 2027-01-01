@@ -964,12 +964,18 @@ transition; the derivability of all state from the log.
   The station derives the ledger from the whole log once and then folds only
   what was appended (`LedgerCache`), keeps an index of the log by record kind,
   and keeps the standing evidence of up to 32 past log positions. Payments,
-  confirmations and their staking gate, standing, dispute and governance reads,
-  a waiting phone and an idle settlement sweep do not replay the log as it grows.
+  confirmations and their staking gate, standing, dispute, governance,
+  marketplace, contract and vouch-list reads, the timers behind them, a waiting
+  phone and an idle settlement sweep do not replay the log as it grows.
 - *Residual risk:* the log, the snapshot and the index held in memory grow
-  without bound. Marketplace, contract, vouch-list and history reads still read
-  the whole log, so a member can make the station do O(N) work by asking. The
-  first question about a past position replays the log up to it, and so does
+  without bound. A marketplace or vouch read reads every record of its kinds, so
+  its cost grows with the community's market and vouches. An inquiry list reads
+  the listings again for each listing inquired about, and a contract list or
+  charge sweep reads the inquiries and listings again for each contract, so a
+  member can make the station do work that grows faster than the market by
+  asking. A subscribe from an old cursor reads on toward the tail, in bounded
+  pages, until its reply fills, and the operator's history read loads the whole
+  log. The first question about a past position replays the log up to it, and so does
   every such question while more than 32 positions are in use. Nothing kept
   is persisted, so each start replays the log. A row rewritten through the
   station's own database connection, which no writer does, is not noticed until
@@ -2819,13 +2825,11 @@ credit and never delivers.
   which is the first path letting a *member* publish over the network, and it
   should be a per-identity publication limit rather than a per-request one:
   clamping one request does nothing about a thousand of them. Note also that
-  `marketplace_my_listings` and `marketplace_matches` are each a full `compute_all`
-  replay per call, on the same single writer thread — affordable for an operator
-  reading their own handful of listings, and not something to expose to mobiles
-  unchanged.
+  `marketplace_my_listings` derives every listing from the listing records on
+  each call, on the same single writer thread, so its cost grows with the market.
 - *Residual risk:* the clamp bounds one request, not the **rate** of requests.
   Nothing limits how often a paired mobile may search, and a startup index rebuild
-  plus each expiry sweep are full log replays on the single writer thread. A
+  and each expiry sweep read every listing record on the single writer thread. A
   per-mobile read budget is the same fix already named for the reputation read path
   in the reputation-read surface, and it should cover both.
 
@@ -5922,8 +5926,9 @@ entry citing its ADR or the section that owns it.
   gate bounds *who*, not *how often*; at pilot scale that is the accepted bound. A replica pulls in
   bounded pages from an in-memory cursor, so a replica restart re-pulls the chain
   once; `seen_outbox_*`/`outbox_forks` are never
-  pruned; marketplace, contract, vouch-list and history reads read the whole log
-  per request, and nothing derived from the log is persisted across restarts.
+  pruned; marketplace, contract and vouch-list reads read every record of their
+  kinds per request, the history read and a subscribe from an old cursor read the
+  log itself, and nothing derived from the log is persisted across restarts.
 - **Some Phase 2 deliverables stop at a software seam.** The SMS *modem
   gateway* is not built (only the codec, registry, relay, and a mock gateway);
   the RNode/LoRa field round-trip is bench-verified but the human field sign-off

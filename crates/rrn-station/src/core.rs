@@ -58,7 +58,7 @@ use rrn_identity::vouch::{
 };
 use rrn_identity::wallet::WalletContents;
 use rrn_ledger::cache::ledger;
-use rrn_ledger::contract::{ContractCharge, ContractRef};
+use rrn_ledger::contract::{ContractCharge, ContractRef, CONTRACT_CHARGE_KIND};
 use rrn_ledger::dispute::{DisputeRecord, DisputeResponse, SignedDispute, SignedDisputeResponse};
 use rrn_ledger::engine::{Engine, CLOCK_SKEW_TOLERANCE_SECS};
 use rrn_ledger::enrollment::{
@@ -115,8 +115,6 @@ use crate::events::{self, EventPage};
 use crate::gossip::WireEntry;
 use crate::governance_view;
 use crate::inquiry_view;
-#[cfg(test)]
-use crate::ledger_view;
 use crate::limits::MAX_MEMBER_RECORD_BYTES;
 use crate::marketplace_view;
 use crate::paired::PairedMobiles;
@@ -3305,7 +3303,7 @@ impl Core {
         let mut complete = true;
         // Listings a replicated entry claims to be about, so the browse index
         // can be brought back in step below. Collected rather than reindexed
-        // inline because each reindex replays the log, and a gossip round can
+        // inline because each reindex reads every listing record, and a gossip round can
         // carry many records for one listing.
         let mut touched: Vec<ListingId> = Vec::new();
         // Replicas re-stamp admission time from their own clock (ADR-0022 §1);
@@ -7170,7 +7168,7 @@ impl Core {
     /// `vouch_counts` — the authenticated mobile's own vouching tallies:
     /// how many vouches it has given (signed) and received (is the subject of).
     /// The member is the authenticated signer, not a param, so a mobile only ever
-    /// reads its own counts. A live log scan (see [`vouch_view`]).
+    /// reads its own counts (see [`vouch_view`]).
     fn channel_vouch_counts(
         &mut self,
         envelope: &RequestEnvelope,
@@ -7185,7 +7183,7 @@ impl Core {
     /// subject of), newest first. The member is the authenticated signer, not a
     /// param, so a mobile only ever lists its own vouches. Optional `limit` /
     /// `offset` window each list (client-side search still sees the fetched set;
-    /// see [`vouch_view::member_vouches`]). A live log scan.
+    /// see [`vouch_view::member_vouches`]).
     fn channel_list_vouches(
         &mut self,
         envelope: &RequestEnvelope,
@@ -8703,13 +8701,13 @@ impl ChargedPeriods {
 /// `append_raw` must not be read as billed — otherwise it would suppress the
 /// genuine charge the sweep owes (the station would see the period already charged
 /// and never debit the buyer), the inverse of the inert behavior the pin exists to
-/// give. Mirrors the pin in `ledger_view::balance_of`, which reads the same record.
+/// give. Mirrors the pin in [`LedgerSnapshot`], which folds the same record.
 fn charged_periods_by_contract(
     log: &AppendLog,
     station: &PublicKey,
 ) -> BTreeMap<ContractRef, ChargedPeriods> {
     let mut map: BTreeMap<ContractRef, ChargedPeriods> = BTreeMap::new();
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[CONTRACT_CHARGE_KIND]) {
         let Ok(entry) = entry else { continue };
         if entry.payload.signer != *station {
             continue;
@@ -8756,7 +8754,7 @@ fn sms_bound_senders(log: &AppendLog) -> std::collections::HashSet<crate::sms::M
     // The latest binding (by `bound_at`, log order breaking ties) per identity.
     let mut latest: std::collections::HashMap<Address, (i64, String)> =
         std::collections::HashMap::new();
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[SMS_BINDING_KIND]) {
         let Ok(entry) = entry else { continue };
         if dtn_record_kind(&entry.payload.bytes).as_deref() != Some(SMS_BINDING_KIND) {
             continue;
@@ -8794,7 +8792,7 @@ fn binding_directory(log: &AppendLog) -> std::collections::HashMap<Address, Stri
     // higher log_seq (later admission) as the tiebreak.
     let mut latest: std::collections::HashMap<Address, (i64, u64, String)> =
         std::collections::HashMap::new();
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[KIND_TRANSPORT_BINDING]) {
         let Ok(entry) = entry else { continue };
         if dtn_record_kind(&entry.payload.bytes).as_deref() != Some(KIND_TRANSPORT_BINDING) {
             continue;
@@ -8989,6 +8987,11 @@ mod tests {
     use rrn_crypto::serialize::to_canonical_bytes;
     use rrn_identity::vouch::create_vouch;
     use rrn_storage::migrations;
+
+    fn balance_of(db: &Database, who: &Address, station: &PublicKey) -> rrn_ledger::Result<i64> {
+        let log = AppendLog::new(db);
+        Ok(LedgerSnapshot::derive(&log, station)?.balance_of(who))
+    }
 
     fn test_core() -> Core {
         let db = Database::open_in_memory().unwrap();
@@ -10922,11 +10925,11 @@ mod tests {
         let alice_addr = Address::from_public_key(alice.public_key());
         let bob_addr = Address::from_public_key(bob.public_key());
         assert_eq!(
-            ledger_view::balance_of(&core.db, &alice_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &alice_addr, &core.station_pubkey()).unwrap(),
             -300
         );
         assert_eq!(
-            ledger_view::balance_of(&core.db, &bob_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &bob_addr, &core.station_pubkey()).unwrap(),
             300
         );
     }
@@ -14892,7 +14895,7 @@ mod tests {
         assert_eq!(core.do_charge_contracts(), 3);
         let buyer_addr = Address::from_public_key(buyer.public_key());
         assert_eq!(
-            ledger_view::balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
             -1_500
         );
 
@@ -14953,7 +14956,7 @@ mod tests {
         assert_eq!(detail["periods_charged"], 0);
         assert_eq!(detail["in_arrears"], true);
         assert_eq!(
-            ledger_view::balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
             0
         );
 
@@ -14963,7 +14966,7 @@ mod tests {
         assert_eq!(detail["periods_charged"], 1);
         assert_eq!(detail["in_arrears"], false);
         assert_eq!(
-            ledger_view::balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
             -CONTRACT_PRICE
         );
     }
@@ -15151,7 +15154,7 @@ mod tests {
             "the penalty would reach -22.00"
         );
         assert_eq!(
-            ledger_view::balance_of(&core.db, &provider_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &provider_addr, &core.station_pubkey()).unwrap(),
             2 * CONTRACT_PRICE
         );
 
@@ -15159,11 +15162,11 @@ mod tests {
         assert_eq!(core.do_charge_contracts(), 1);
         assert_eq!(core.do_charge_contracts(), 0, "levied once");
         assert_eq!(
-            ledger_view::balance_of(&core.db, &provider_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &provider_addr, &core.station_pubkey()).unwrap(),
             2 * CONTRACT_PRICE - CONTRACT_PENALTY
         );
         assert_eq!(
-            ledger_view::balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
             -2 * CONTRACT_PRICE + CONTRACT_PENALTY
         );
     }
@@ -15185,7 +15188,7 @@ mod tests {
 
     impl EndedContract {
         fn balance(&self, who: &Address) -> i64 {
-            ledger_view::balance_of(&self.core.db, who, &self.core.station_pubkey()).unwrap()
+            balance_of(&self.core.db, who, &self.core.station_pubkey()).unwrap()
         }
     }
 
@@ -15432,7 +15435,7 @@ mod tests {
 
         fn provider_balance(&self) -> i64 {
             let provider = Address::from_public_key(self.provider.public_key());
-            ledger_view::balance_of(&self.core.db, &provider, &self.core.station_pubkey()).unwrap()
+            balance_of(&self.core.db, &provider, &self.core.station_pubkey()).unwrap()
         }
     }
 
@@ -15543,7 +15546,7 @@ mod tests {
             assert_eq!(core.do_charge_contracts(), 0, "{door:?}");
             let provider_addr = Address::from_public_key(provider.public_key());
             assert_eq!(
-                ledger_view::balance_of(&core.db, &provider_addr, &core.station_pubkey()).unwrap(),
+                balance_of(&core.db, &provider_addr, &core.station_pubkey()).unwrap(),
                 i64::from(backlog + notice_days) * CONTRACT_PRICE - CONTRACT_PENALTY,
                 "{door:?}"
             );
@@ -15715,11 +15718,11 @@ mod tests {
         // At NOW only period 0 is due: one charge, buyer debited, provider paid.
         assert_eq!(core.do_charge_contracts(), 1);
         assert_eq!(
-            ledger_view::balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
             -500
         );
         assert_eq!(
-            ledger_view::balance_of(&core.db, &provider_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &provider_addr, &core.station_pubkey()).unwrap(),
             500
         );
 
@@ -15727,7 +15730,7 @@ mod tests {
         // per-period idempotency key in the balance fold is the backstop.
         assert_eq!(core.do_charge_contracts(), 0);
         assert_eq!(
-            ledger_view::balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
             -500
         );
 
@@ -15738,11 +15741,11 @@ mod tests {
         assert_eq!(core.do_charge_contracts(), 3);
         assert_eq!(core.do_charge_contracts(), 0);
         assert_eq!(
-            ledger_view::balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
             -2000
         );
         assert_eq!(
-            ledger_view::balance_of(&core.db, &provider_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &provider_addr, &core.station_pubkey()).unwrap(),
             2000
         );
     }
@@ -15782,17 +15785,17 @@ mod tests {
         // The forged charge moved no balance and did not consume period 0's slot:
         // the genuine sweep still bills it.
         assert_eq!(
-            ledger_view::balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
             0,
             "the forged charge must not debit the buyer"
         );
         assert_eq!(core.do_charge_contracts(), 1, "period 0 is still due");
         assert_eq!(
-            ledger_view::balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
             -500
         );
         assert_eq!(
-            ledger_view::balance_of(&core.db, &provider_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &provider_addr, &core.station_pubkey()).unwrap(),
             500
         );
     }
@@ -15835,11 +15838,11 @@ mod tests {
         core.clock.set(NOW + WEEK_SECS);
         assert_eq!(core.do_charge_contracts(), 2); // period 1 + the penalty
         assert_eq!(
-            ledger_view::balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
             -(2 * CONTRACT_PRICE) - CONTRACT_PENALTY
         );
         assert_eq!(
-            ledger_view::balance_of(&core.db, &provider_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &provider_addr, &core.station_pubkey()).unwrap(),
             2 * CONTRACT_PRICE + CONTRACT_PENALTY
         );
 
@@ -15848,7 +15851,7 @@ mod tests {
         core.clock.set(NOW + 10 * WEEK_SECS);
         assert_eq!(core.do_charge_contracts(), 0);
         assert_eq!(
-            ledger_view::balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
             -(2 * CONTRACT_PRICE) - CONTRACT_PENALTY
         );
     }
@@ -16177,7 +16180,7 @@ mod tests {
         assert_eq!(detail["periods_charged"], 60);
         assert_eq!(detail["state"], "ended");
         assert_eq!(
-            ledger_view::balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
             -60 * CONTRACT_PRICE
         );
     }
@@ -16200,7 +16203,7 @@ mod tests {
         assert_eq!(core.do_charge_contracts(), 12);
         assert_eq!(core.do_charge_contracts(), 0);
         assert_eq!(
-            ledger_view::balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
             -60 * CONTRACT_PRICE,
             "no penalty on a contract that ran its full course"
         );
@@ -16233,7 +16236,7 @@ mod tests {
         );
         assert_eq!(core.do_charge_contracts(), 0);
         assert_eq!(
-            ledger_view::balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &buyer_addr, &core.station_pubkey()).unwrap(),
             -31 * CONTRACT_PRICE - CONTRACT_PENALTY
         );
     }
@@ -16379,7 +16382,7 @@ mod tests {
         core.clock.set(NOW + 3 * WEEK_SECS);
         assert_eq!(core.do_charge_contracts(), 0);
         assert_eq!(
-            ledger_view::balance_of(&core.db, &provider_addr, &core.station_pubkey()).unwrap(),
+            balance_of(&core.db, &provider_addr, &core.station_pubkey()).unwrap(),
             0
         );
     }
@@ -17767,13 +17770,10 @@ mod tests {
         core.clock.set(1_000 + 3 * 86_400);
         let settled = core.do_sweep();
         assert_eq!(settled, 0);
-        let rb = ledger_view::balance_of(&core.db, &recv_addr, &station_pk).unwrap();
+        let rb = balance_of(&core.db, &recv_addr, &station_pk).unwrap();
         assert_eq!(rb, 0, "no credit minted for the receiver");
         for a in &throwaways {
-            assert_eq!(
-                ledger_view::balance_of(&core.db, a, &station_pk).unwrap(),
-                0
-            );
+            assert_eq!(balance_of(&core.db, a, &station_pk).unwrap(), 0);
         }
     }
 
@@ -17803,7 +17803,7 @@ mod tests {
         core.clock.set(1_000 + 3 * 86_400);
         assert_eq!(core.do_sweep(), 1);
         assert_eq!(
-            ledger_view::balance_of(&core.db, &addr_of(&sender), &station_pk).unwrap(),
+            balance_of(&core.db, &addr_of(&sender), &station_pk).unwrap(),
             -499
         );
     }

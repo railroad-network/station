@@ -42,6 +42,9 @@ pub const MAX_EVENTS_PER_REPLY: usize = 200;
 /// travels, alone, so the cursor can always move.
 pub const MAX_EVENT_PAGE_BYTES: usize = 1024 * 1024;
 
+/// How many log entries one query reads while a reply is filled.
+const EVENT_READ_ENTRIES: u32 = 256;
+
 /// The kind of a push event. The full set is the wire contract so the
 /// mobile router can handle a future type gracefully; only the first four have a
 /// live ledger source today (the rest arrive with later milestones).
@@ -152,7 +155,7 @@ pub fn events_since(
     page.cursor = after_seq.min(tail);
 
     let mut bytes = 0;
-    for entry in log.iter_from(after_seq.saturating_add(1)) {
+    for entry in log.iter_paged(after_seq.saturating_add(1), EVENT_READ_ENTRIES) {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
@@ -617,6 +620,49 @@ mod tests {
         // Observing tail = 1 must not leak the seq-2 proposal.
         let bounded = events_since(&db, &addr(&bob), 0, 1, &Keypair::generate().public_key());
         assert_eq!(bounded.iter().map(|e| e.id).collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn a_cursor_walk_over_a_long_log_delivers_each_event_once_in_order() {
+        let db = fresh_db();
+        let (alice, bob, carol) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        // Bob's events sit at the odd seqs of a log many reads long.
+        for n in 0..450 {
+            append_proposal(&db, &alice, &addr(&bob), 2 * n);
+            append_proposal(&db, &alice, &addr(&carol), 2 * n + 1);
+        }
+        let tail = 900;
+        let station = Keypair::generate().public_key();
+        let page = |member: &Keypair, after| {
+            super::events_since(&db, &addr(member), after, tail, &station)
+        };
+
+        let mut seen = Vec::new();
+        let mut cursor = 0;
+        while cursor < tail {
+            let reply = page(&bob, cursor);
+            assert!(reply.failure.is_none());
+            assert!(reply.events.len() <= MAX_EVENTS_PER_REPLY);
+            assert!(reply.cursor > cursor, "the cursor must move");
+            seen.extend(reply.events.iter().map(|e| e.id));
+            cursor = reply.cursor;
+        }
+        assert_eq!(cursor, tail);
+        assert_eq!(seen, (1..tail).step_by(2).collect::<Vec<_>>());
+
+        let nothing_for_the_sender = page(&alice, 0);
+        assert!(nothing_for_the_sender.events.is_empty());
+        assert_eq!(nothing_for_the_sender.cursor, tail);
+
+        for past_the_end in [tail, tail + 1, u64::MAX] {
+            let reply = page(&bob, past_the_end);
+            assert!(reply.events.is_empty());
+            assert_eq!(reply.cursor, tail);
+        }
     }
 
     #[test]

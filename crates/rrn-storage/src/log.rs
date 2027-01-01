@@ -344,6 +344,26 @@ impl<'a> AppendLog<'a> {
         self.collect_from(from_seq).into_iter()
     }
 
+    /// [`iter_from`](Self::iter_from), reading `page` entries at a time as the
+    /// iterator is advanced, for a caller that may stop long before the tail.
+    /// A row that cannot be read may be the last thing it yields.
+    pub fn iter_paged(
+        &self,
+        from_seq: u64,
+        page: u32,
+    ) -> impl Iterator<Item = Result<LogEntry>> + '_ {
+        let mut next = Some(from_seq);
+        std::iter::from_fn(move || {
+            let entries = self.collect_page(next?, i64::from(page));
+            next = match entries.last() {
+                Some(Ok(last)) => last.seq.checked_add(1),
+                _ => None,
+            };
+            (!entries.is_empty()).then_some(entries)
+        })
+        .flatten()
+    }
+
     /// The entries from `from_seq` on whose record `kind` is one of `kinds`, in
     /// ascending order, and possibly others: a caller still checks what it
     /// decodes. A handle that [keeps caches](Database::keep_caches) answers from
@@ -510,6 +530,12 @@ impl<'a> AppendLog<'a> {
 
     /// Eagerly loads entries `seq >= from_seq` as `Result`s.
     fn collect_from(&self, from_seq: u64) -> Vec<Result<LogEntry>> {
+        // SQLite reads a negative `LIMIT` as none.
+        self.collect_page(from_seq, -1)
+    }
+
+    /// Loads at most `limit` entries with `seq >= from_seq` as `Result`s.
+    fn collect_page(&self, from_seq: u64, limit: i64) -> Vec<Result<LogEntry>> {
         // Seqs are SQLite integers (`i64`); no entry can sit past `i64::MAX`. Cast
         // with `as`, a larger caller-supplied cursor would wrap negative and
         // match the whole log.
@@ -519,12 +545,12 @@ impl<'a> AppendLog<'a> {
         let conn = self.db.conn();
         let mut stmt = match conn.prepare(
             "SELECT seq, prev_hash, content_hash, payload, created_at \
-             FROM log_entries WHERE seq >= ?1 ORDER BY seq",
+             FROM log_entries WHERE seq >= ?1 ORDER BY seq LIMIT ?2",
         ) {
             Ok(stmt) => stmt,
             Err(e) => return vec![Err(e.into())],
         };
-        let rows = match stmt.query_map([from_seq], row_to_raw) {
+        let rows = match stmt.query_map([from_seq, limit], row_to_raw) {
             Ok(rows) => rows,
             Err(e) => return vec![Err(e.into())],
         };
@@ -892,6 +918,39 @@ mod tests {
 
     fn append_raw_note(db: &Database, n: u64) {
         append_note(&mut AppendLog::new(db), &Keypair::generate(), n);
+    }
+
+    #[test]
+    fn iter_paged_gives_what_iter_from_gives_whatever_the_page() {
+        let db = fresh_log_db();
+        for n in 0..7 {
+            append_kinded(&db, "a", n);
+        }
+        let log = AppendLog::new(&db);
+        let seqs = |entries: &mut dyn Iterator<Item = Result<LogEntry>>| -> Vec<u64> {
+            entries.map(|e| e.unwrap().seq).collect()
+        };
+        for from in [0, 1, 4, 7, 8, u64::MAX] {
+            for page in [1, 2, 3, 7, 100] {
+                assert_eq!(
+                    seqs(&mut log.iter_paged(from, page)),
+                    seqs(&mut log.iter_from(from)),
+                    "from {from} by {page}"
+                );
+            }
+        }
+
+        // The rows before one that cannot be read still come first.
+        overwrite_payload(&db, 5);
+        for page in [1, 2, 3, 100] {
+            let readable: Vec<u64> = log
+                .iter_paged(1, page)
+                .map_while(Result::ok)
+                .map(|e| e.seq)
+                .collect();
+            assert_eq!(readable, [1, 2, 3, 4], "by {page}");
+            assert!(log.iter_paged(1, page).any(|e| e.is_err()), "by {page}");
+        }
     }
 
     #[test]

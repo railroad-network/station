@@ -1288,11 +1288,7 @@ fn assert_floor_invariant_every_prefix(db_path: &Path) {
         // senders — a cert reservation, a payment-request receiver, and a plain
         // debtor can each move an account toward the floor.
         for addr in participants(&snapshot) {
-            // The settled balance is DERIVED FROM THE LOG (the source of truth),
-            // never from the balances cache — the prefix DB holds only log entries,
-            // and the cache would read as zero. This is the same fold the daemon's
-            // `ledger_view::balance_of` performs.
-            let settled = rrn_station::ledger_view::balance_of(&prefix, &addr, &station).unwrap();
+            let settled = snapshot.balance_of(&addr);
             let committed = committed_debits_centi(&snapshot, &addr, now, &cfg);
             let projected = settled - committed;
             assert!(
@@ -1424,7 +1420,7 @@ fn assert_conservation_from_log(db_path: &Path) {
         let Ok(rec) = from_canonical_bytes::<SettlementRecord>(bytes) else {
             continue;
         };
-        // Each transaction settles once (mirrors `ledger_view::balance_of`).
+        // Each transaction settles once.
         if !seen.insert(rec.proposal_id.0.to_bytes()) {
             continue;
         }

@@ -200,7 +200,7 @@ pub struct AnnouncedNeed {
 /// want live needs filter on [`Need::has_expired`].
 pub fn announced_needs(log: &AppendLog, seeker: &Address) -> Result<Vec<AnnouncedNeed>> {
     let mut found = Vec::new();
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[NEED_KIND]) {
         let entry = entry?;
         let Ok(need) = from_canonical_bytes::<Need>(&entry.payload.bytes) else {
             continue;

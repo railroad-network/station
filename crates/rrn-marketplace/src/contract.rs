@@ -856,7 +856,7 @@ fn scan(
 ) -> Result<BTreeMap<ContractId, ContractRecords>> {
     let mut found: BTreeMap<ContractId, ContractRecords> = BTreeMap::new();
 
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[CONTRACT_KIND, TERMINATION_KIND]) {
         let entry = entry?;
         let signer = Address::from_public_key(entry.payload.signer);
 

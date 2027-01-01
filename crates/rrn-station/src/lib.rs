@@ -47,7 +47,6 @@ pub mod gossip;
 pub mod governance_view;
 pub mod history;
 pub mod inquiry_view;
-pub mod ledger_view;
 pub mod limits;
 mod log_drain;
 mod lora_airtime;
