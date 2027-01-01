@@ -2,7 +2,7 @@
 //! the honest caller checked beside the one being limited.
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -731,6 +731,23 @@ async fn a_phone_ahead_of_the_log_is_sent_what_arrives_while_it_waits() {
 
     let (cursor, events, _) = updates(rig.reply(&phone, held).await.expect("answered"));
     assert_eq!((cursor, events.len()), (5, 1));
+}
+
+#[tokio::test]
+async fn a_phone_ahead_of_the_log_is_answered_within_a_background_wait() {
+    let mut phone = Phone::new();
+    let rig = restored_behind(&phone, LONG_HOLD).await;
+
+    // Level with the end, so not past it.
+    let mut level = rig.subscribe(&mut phone, 4).await;
+    pause().await;
+    let asked = Instant::now();
+    let (cursor, events, _) = rig.page(&mut phone, 500).await;
+    let took = asked.elapsed();
+
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!((cursor, events.len()), (4, 0));
+    assert!(waiting(&mut level).await, "held as before");
 }
 
 #[tokio::test]
