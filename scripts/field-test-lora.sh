@@ -5,16 +5,16 @@
 # Drives one sealed delivery across a LoRa radio link and confirms its delivery
 # answer returns, printing PASS/FAIL per stage:
 #
-#     sender:   health checks → push a signed bundle to the peer over radio →
+#     sender:   health checks → push a sealed delivery to the peer over radio →
 #               the peer's sealed answer returns (push shows answered)
-#     receiver: health checks → the pushed bundle arrives and is ingested →
+#     receiver: health checks → the pushed delivery arrives and is ingested →
 #               the station returns a sealed answer
 #
 # This is the software half of the field-acceptance checklist in
 # docs/lora-radio-bringup.md §5. The radio hardware steps around it — flashing,
 # antennas, spectrum compliance, placement — are the human's, per that runbook.
 #
-# SCOPE: this exercises the DTN bundle-push + receipt path (the "a signed record
+# SCOPE: this exercises the DTN delivery-push + receipt path (the "a signed record
 # crosses A→B over radio and its receipt returns" check). The member-side outbox
 # export a full propose→confirm→settle round-trip needs now exists — the sending
 # member runs `rrn wallet pay … --carrier slow` and `rrn wallet export bundle`,

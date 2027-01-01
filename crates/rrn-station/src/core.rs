@@ -1056,9 +1056,8 @@ impl Core {
                     .ingest_delivery(bytes, now)
                     .and_then(|(stored, _)| self.sealed_answers(&stored))
                     .unwrap_or_else(|e| {
-                        // The peer has already been framing-acked, so a lost
-                        // delivery here is not re-driven — log it (a transient DB
-                        // error must not vanish silently).
+                        // Nothing goes back to the sender to say why, so log it
+                        // (a transient DB error must not vanish silently).
                         tracing::warn!(error = %e, "a carried delivery was not ingested");
                         Vec::new()
                     });
@@ -14291,7 +14290,6 @@ mod tests {
         }
         assert_eq!(AppendLog::new(&core.db).tail().unwrap(), before);
 
-        // The operator socket takes it whole and answers each author.
         let params = serde_json::json!({ "bundle_hex": bundle_hex });
         let reply = call(&mut core, "bundle_submit", params);
         let mut carried: Vec<(usize, String)> = reply["answers_hex"]

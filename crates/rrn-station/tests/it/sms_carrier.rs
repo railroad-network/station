@@ -377,7 +377,6 @@ async fn sms_binding_admits_via_ingest_and_flips_the_registry() {
     assert!(station.core().ingest_delivery_bytes(plain).await.is_empty());
     assert!(station.core().sms_bound_senders().await.is_empty());
 
-    // Sealed to the station it is admitted through the normal DTN front door.
     let bundle = Bundle::new(
         vec![EntryEnvelope::from_signed(&outbox_entry(
             &b,

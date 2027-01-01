@@ -490,7 +490,8 @@ async fn replica_run() {
     // The transport half of "a replica never admits": a delivery handed to the
     // core directly (the code path both the Reticulum and SMS inbound loops use)
     // is dropped — no receipt, nothing appended. Even a well-formed delivery
-    // sealed to this station whose records would pass a writer's front door is refused before ingest.
+    // sealed to this station whose records would pass a writer's front door is
+    // refused before ingest.
     let sender = Keypair::generate();
     let receiver = Keypair::generate();
     let proposal = SignedProposal::sign(

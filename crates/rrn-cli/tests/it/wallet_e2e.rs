@@ -5331,13 +5331,11 @@ async fn exported(home: &Path, folder: &Path) -> (String, Vec<u8>) {
     (written["sheet"].as_str().unwrap().to_string(), bytes)
 }
 
-/// The station takes `delivery` and answers; returns its reply.
 async fn courier_submits(h: &Harness, delivery: &[u8]) -> serde_json::Value {
     let params = serde_json::json!({ "delivery_hex": hex(delivery) });
     socket_call(&h.client(), "delivery_submit", params).await
 }
 
-/// What a delivery to `h`'s station holds.
 fn opened(h: &Harness, delivery: &[u8]) -> Bundle {
     let wallet = h._dir.path().join(WALLET_FILE);
     let station = WalletContents::load_from_file(&wallet, STATION_PASS).unwrap();

@@ -327,13 +327,11 @@ fn a_scanned_card_cannot_drive_the_terminal() {
     assert!(shown.contains("agreed"), "{shown:?}");
 }
 
-/// The key a delivery to the station in `dir` is sealed to.
 fn station_key(dir: &Path) -> PublicKey {
     let wallet = WalletContents::load_from_file(&dir.join(WALLET_FILE), PASSPHRASE).unwrap();
     Keypair::from_secret(wallet.secret_key.clone()).public_key()
 }
 
-/// A bundle of `member`'s confirmation of `proposal`.
 fn confirmation_bundle(member: &Keypair, proposal: TransactionId, now: i64) -> Bundle {
     let confirmation = SignedConfirmation::sign(
         TransactionConfirmation {

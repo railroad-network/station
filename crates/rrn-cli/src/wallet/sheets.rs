@@ -59,14 +59,12 @@ impl Wallet {
         }
         let id = hex(&id.to_bytes());
         // The same bytes submitted again within a second are the same delivery.
-        match sheets.iter_mut().find(|s| s.id == id) {
-            Some(made) if made.records.is_empty() => made.records = records,
-            Some(_) => {}
-            None => sheets.push(Sheet {
+        if !sheets.iter().any(|s| s.id == id) {
+            sheets.push(Sheet {
                 id,
                 written_at: now(),
                 records,
-            }),
+            });
         }
         self.store_sheets(&sheets)
     }
