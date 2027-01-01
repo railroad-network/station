@@ -77,6 +77,7 @@ pub mod enrollment;
 pub mod equivocation_proof;
 pub mod escrow;
 pub mod offline_spend;
+pub mod removal;
 pub mod settlement;
 pub mod state;
 pub mod tier;

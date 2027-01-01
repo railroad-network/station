@@ -31,6 +31,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use rrn_identity::address::Address;
+use rrn_ledger::removal::Removal;
 use rrn_marketplace::contract::{ContractRecords, ContractState, EndReason};
 use rrn_marketplace::listing::Frequency;
 
@@ -97,12 +98,18 @@ pub struct ContractDetailView {
     /// Unix seconds it ended, when `state` is `ended`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<i64>,
-    /// Whether the provider ended the contract while a period was due and
-    /// uncharged, which waives any early-termination penalty (ADR-0010
-    /// Clarification 2026-12-07). On the writer it is fixed once the termination
-    /// is admitted; a read replica cannot count the writer's charges and reads
-    /// every provider termination as waived.
+    /// Whether no early-termination penalty is levied: the provider ended the
+    /// contract while a period was due and uncharged (ADR-0010 Clarification
+    /// 2026-12-07); or a party left a put-out member at once, and that member had
+    /// given no notice that owes it (Clarification 2027-01-01). On the writer it is fixed once the
+    /// termination is admitted; a read replica cannot count the writer's charges
+    /// and reads every provider termination as waived.
     pub penalty_waived: bool,
+    /// Why the reader may end this contract now with no notice and no fee:
+    /// `membership_ended` or `equivocation`, of the other party. Absent when
+    /// they may not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub may_leave_at_once: Option<&'static str>,
 }
 
 /// One contract as a list row: enough to list and route, not the full status.
@@ -140,12 +147,14 @@ pub struct ContractRow {
 }
 
 /// Shapes one contract's records into the detail view at `now`, given how many
-/// periods the ledger has charged and whether the provider's penalty is waived.
+/// periods the ledger has charged, whether the penalty is waived, and why the
+/// reader may leave at once.
 /// The caller has already checked the viewer is a party; this only shapes.
 pub fn detail(
     records: &ContractRecords,
     periods_charged: u32,
     penalty_waived: bool,
+    may_leave_at_once: Option<Removal>,
     now: i64,
 ) -> ContractDetailView {
     let terms = &records.contract.terms;
@@ -176,6 +185,12 @@ pub fn detail(
         ended_early: None,
         ended_at: None,
         penalty_waived,
+        may_leave_at_once: may_leave_at_once
+            .filter(|_| state.is_live())
+            .map(|why| match why {
+                Removal::MembershipEnded => "membership_ended",
+                Removal::Equivocation => "equivocation",
+            }),
     };
     match state {
         ContractState::Active {

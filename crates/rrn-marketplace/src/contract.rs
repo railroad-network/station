@@ -56,6 +56,7 @@ use rrn_crypto::keypair::PublicKey;
 use rrn_crypto::serialize::{decode_kinded, from_canonical_bytes, to_canonical_bytes, KindedCbor};
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
+use rrn_ledger::removal::{Removal, Removals};
 use rrn_storage::log::{AppendLog, LogEntry};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -443,7 +444,8 @@ impl TryFrom<CBOR> for TerminatedBy {
 }
 
 /// Either party's signed request to end a contract before its natural end. Takes
-/// effect after the contract's notice period (see [`ContractRecords::state`]).
+/// effect after the contract's notice period, or at once where the other party
+/// has been put out (see [`ContractRecords::state`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContractTermination {
     /// The contract being ended.
@@ -505,8 +507,15 @@ pub struct ContractRecords {
     /// The listing as it read when the cited inquiry was opened — carried so the
     /// provider and price are on hand without a second scan.
     pub listing: Listing,
-    /// The termination, if one has landed.
+    /// The termination, if one has landed: the first, which says who ended the
+    /// contract early and so who owes the penalty.
     pub terminated: Option<ContractTermination>,
+    /// A party ending the contract at once because the other was put out.
+    pub left_at_once: Option<LeftAtOnce>,
+    /// Why the buyer is put out, as of the end of the log read.
+    pub buyer_removal: Option<Removal>,
+    /// Why the provider is put out, as of the end of the log read.
+    pub provider_removal: Option<Removal>,
     /// When the station admitted the contract — the log entry's `created_at`.
     /// The schedule's anchor: period 0 falls due here (ADR-0022).
     pub admitted_at: i64,
@@ -524,6 +533,9 @@ impl ContractRecords {
             contract,
             listing,
             terminated: None,
+            left_at_once: None,
+            buyer_removal: None,
+            provider_removal: None,
             admitted_at,
             termination_admitted_at: None,
             termination_seq: None,
@@ -560,10 +572,42 @@ impl ContractRecords {
         self.period_due_at(self.total_periods())
     }
 
-    /// When a termination takes effect: the termination's admission plus the
-    /// notice period. `None` if no termination has landed. The signer's
-    /// `requested_at` enters no arithmetic (ADR-0022).
+    /// Takes who is put out from `removals`, as of the position it has reached.
+    fn note_removals(&mut self, removals: &Removals) {
+        self.buyer_removal = removals.of(&self.contract.buyer);
+        self.provider_removal = removals.of(&self.contract.provider);
+    }
+
+    /// Why `viewer` may end the contract at once with no fee at `now`: a party
+    /// who is not put out, of a contract with one who is, that a termination has
+    /// not already ended (ADR-0010, Clarification 2027-01-01).
+    pub fn may_leave_at_once(&self, viewer: Address, now: i64) -> Option<Removal> {
+        let (own, other) = if viewer == self.buyer() {
+            (self.buyer_removal, self.provider_removal)
+        } else if viewer == self.provider() {
+            (self.provider_removal, self.buyer_removal)
+        } else {
+            return None;
+        };
+        let over = self.left_at_once.is_some()
+            || self
+                .termination_effective_at()
+                .is_some_and(|effective_at| effective_at <= now);
+        other.filter(|_| own.is_none() && !over)
+    }
+
+    /// When a termination takes effect: its admission plus the notice period, or
+    /// the admission of a party's leaving at once. `None` if no termination has
+    /// landed. The signer's `requested_at` enters no arithmetic (ADR-0022).
     pub fn termination_effective_at(&self) -> Option<i64> {
+        match self.left_at_once {
+            Some(left) => Some(left.admitted_at),
+            None => self.notice_ends_at(),
+        }
+    }
+
+    /// When the notice given by the first termination runs out.
+    fn notice_ends_at(&self) -> Option<i64> {
         self.termination_admitted_at.map(|admitted_at| {
             admitted_at.saturating_add(
                 i64::from(self.contract.terms.notice_period_days).saturating_mul(SECS_PER_DAY),
@@ -606,19 +650,26 @@ impl ContractRecords {
             .is_some_and(|effective_at| effective_at < self.natural_end_at())
     }
 
-    /// Whether the provider ended the contract while it was in arrears, so no
-    /// early-termination penalty is levied (ADR-0010 Clarification 2026-12-07).
+    /// Whether no early-termination penalty is levied: the side that would owe it
+    /// left a put-out member at once; or a put-out member's notice ran until the
+    /// last period fell due, so owed none before the other side left; or it is
+    /// the provider and ended a contract in arrears (ADR-0010 Clarification
+    /// 2026-12-07).
     ///
     /// In arrears means a period was due and uncharged when the termination was
     /// admitted. The caller counts `charges_before_termination`, the real periods
     /// charged at log positions before [`termination_seq`](Self::termination_seq).
-    pub fn provider_penalty_waived(&self, charges_before_termination: u32) -> bool {
+    pub fn penalty_waived(&self, charges_before_termination: u32) -> bool {
         match (self.terminated, self.termination_admitted_at) {
             (Some(term), Some(admitted_at)) => {
-                term.terminated_by == TerminatedBy::Provider
-                    && self
-                        .next_due_charge(admitted_at, charges_before_termination)
-                        .is_some()
+                let last_due = self.period_due_at(self.total_periods().saturating_sub(1));
+                let notice_owed_none = self.notice_ends_at().is_some_and(|at| at >= last_due);
+                self.left_at_once
+                    .is_some_and(|left| left.by == term.terminated_by || notice_owed_none)
+                    || (term.terminated_by == TerminatedBy::Provider
+                        && self
+                            .next_due_charge(admitted_at, charges_before_termination)
+                            .is_some())
             }
             _ => false,
         }
@@ -672,7 +723,7 @@ pub enum EndReason {
         /// Which party asked.
         by: TerminatedBy,
         /// Whether it ended before its natural end (so the penalty applies,
-        /// unless [`ContractRecords::provider_penalty_waived`]).
+        /// unless [`ContractRecords::penalty_waived`]).
         early: bool,
     },
 }
@@ -724,6 +775,15 @@ impl ContractState {
             ContractState::Active { .. } | ContractState::Terminating { .. }
         )
     }
+}
+
+/// A termination by a party whose other side had been put out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeftAtOnce {
+    /// The side that left.
+    pub by: TerminatedBy,
+    /// When the station admitted it, which is when the contract ended.
+    pub admitted_at: i64,
 }
 
 /// Which contracts a scan collects.
@@ -838,7 +898,13 @@ fn scan(
         return Ok(found);
     }
     let mut inquiries = InquiriesSoFar::all();
-    let kinds = [&InquiriesSoFar::KINDS[..], &[TERMINATION_KIND]].concat();
+    let mut removals = Removals::new(station);
+    let kinds = [
+        &InquiriesSoFar::KINDS[..],
+        &[TERMINATION_KIND],
+        &Removals::KINDS[..],
+    ]
+    .concat();
 
     for entry in log.iter_kinds(1, &kinds) {
         let entry = entry?;
@@ -875,16 +941,32 @@ fn scan(
                 let Some(records) = found.get_mut(&term.contract_id) else {
                     continue;
                 };
-                if records.terminated.is_none()
-                    && terminator_entitled(&term, &signer, &records.contract)
-                {
+                if !terminator_entitled(&term, &signer, &records.contract) {
+                    continue;
+                }
+                records.note_removals(&removals);
+                let at_once = records
+                    .may_leave_at_once(signer, entry.created_at)
+                    .map(|_| LeftAtOnce {
+                        by: term.terminated_by,
+                        admitted_at: entry.created_at,
+                    });
+                if records.terminated.is_none() {
                     records.terminated = Some(term);
+                    records.left_at_once = at_once;
                     records.termination_admitted_at = Some(entry.created_at);
                     records.termination_seq = Some(entry.seq);
+                } else if at_once.is_some() {
+                    // A second termination counts only to cut a notice short.
+                    records.left_at_once = at_once;
                 }
             }
+            kind if Removals::KINDS.contains(&kind) => removals.fold(&entry),
             _ => inquiries.fold(&kind, cbor, &signer, station, entry.created_at),
         }
+    }
+    for records in found.values_mut() {
+        records.note_removals(&removals);
     }
     Ok(found)
 }
@@ -1000,8 +1082,8 @@ pub fn check_service_contract(
 }
 
 /// Ends a contract early, signed by the buyer or the provider. Takes effect after
-/// the contract's notice period; the charge sweep bills through the window and
-/// applies the penalty if it ended early.
+/// the contract's notice period, or at once where the other party has been put
+/// out; the charge sweep bills up to then and applies any penalty.
 ///
 /// `station` is passed to read the contract's history, not to authorize the
 /// termination — either party may.
@@ -1011,18 +1093,20 @@ pub fn append_contract_termination(
     station: &PublicKey,
     now: i64,
 ) -> Result<LogEntry> {
-    check_contract_termination(log, &signed, station)?;
+    check_contract_termination(log, &signed, station, now)?;
     Ok(log.append(signed, now)?)
 }
 
 /// The admission check [`append_contract_termination`] runs, without the append:
-/// the contract exists, has no termination yet, and the signer is the party the
-/// termination names. Returns the contract's records when all three hold. To
-/// anyone but its two parties the contract does not exist.
+/// the contract exists, the signer is the party the termination names, and there
+/// is no termination yet or the signer may now leave at once. Returns the
+/// contract's records when all three hold. To anyone but its two parties the
+/// contract does not exist.
 pub fn check_contract_termination(
     log: &AppendLog,
     signed: &SignedContractTermination,
     station: &PublicKey,
+    now: i64,
 ) -> Result<ContractRecords> {
     let term = &signed.payload;
     let signer = Address::from_public_key(signed.signer);
@@ -1032,7 +1116,12 @@ pub fn check_contract_termination(
     else {
         return Err(ContractError::UnknownContract(term.contract_id).into());
     };
-    if let Some(existing) = records.terminated {
+    // The time the log will stamp on this termination (ADR-0022).
+    let admitted_at = log.tail()?.map_or(now, |tail| now.max(tail.created_at));
+    if let Some(existing) = records
+        .terminated
+        .filter(|_| records.may_leave_at_once(signer, admitted_at).is_none())
+    {
         return Err(ContractError::AlreadyTerminated {
             contract_id: term.contract_id,
             requested_at: existing.requested_at,
@@ -1180,7 +1269,8 @@ pub enum ContractError {
     /// No contract with this id that the signer has a part in.
     #[error("no contract {0} on this log")]
     UnknownContract(ContractId),
-    /// The contract is already terminating; a second request is refused.
+    /// The contract is already terminating, and the signer may not leave it at
+    /// once.
     #[error("contract {contract_id} was already terminated at {requested_at}")]
     AlreadyTerminated {
         /// The contract.
@@ -2435,9 +2525,9 @@ mod tests {
         let before = charge_seqs.iter().filter(|&&seq| seq < termination_seq);
         assert_eq!(before.count(), 1, "{charge_seqs:?} vs {termination_seq}");
 
-        assert!(records.provider_penalty_waived(1));
+        assert!(records.penalty_waived(1));
         assert!(
-            !records.provider_penalty_waived(2),
+            !records.penalty_waived(2),
             "the later catch-up charge must not clear the arrears"
         );
     }

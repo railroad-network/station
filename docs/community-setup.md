@@ -441,6 +441,10 @@ either ending it does not start (a retired key's would if you enrolled that key
 again). The command says how many there are. Have somebody else vouch for those
 people.
 
+**Running contracts.** An ending ends no contract, but it lets the other side
+of each one leave at once with no fee. Tell them: see *Contracts with someone
+you removed* in Part 5.
+
 **If you revoke a fake while a vote is open**, tell your organizers at once:
 which proposals the command listed, when they close, and that the fake's ballot
 counts whether it is already in or arrives before the vote closes. Organizers:
@@ -1509,6 +1513,29 @@ The phone app does not yet show the date or let a seller take a yes back. A
 buyer who tries after seven days is only told that it did not work; they should
 ask again. Tell sellers to say yes only when they mean to hold the place for a
 week.
+
+### Contracts with someone you removed
+
+When you end a member's enrollment, or a proven equivocation stands against
+them, the other side of each of their regular services may end it **at once,
+with no notice and no fee**. Nothing ends by itself, and the station tells
+nobody, so tell the other side.
+
+They end it the usual way: the end button on the phone, or `rrn
+terminate-contract <contract-id>` for one the station is in. `rrn show-contract`
+says `may_leave_at_once` when they can. The phone app does not yet say it, so
+its warning about notice and a fee is wrong there; and it offers no button on a
+contract already under notice.
+
+The person concerned **cannot stop their own charges**. An unpaired phone can
+send nothing, and one still paired pays the notice and the fee as before. A
+buyer whose enrollment you ended is charged only from the Commons they still
+hold. One with a proven equivocation is still enrolled, so they can be charged
+down to the debt floor. You cannot end a contract between two other members: ask
+the other side to.
+
+Unpairing alone changes nothing here. A contract someone has left this way stays
+ended if you enroll the person again, or if a jury later overturns the case.
 
 ### When a member reports a problem
 

@@ -501,6 +501,50 @@ A client that shows an agreed recurring inquiry offers to sign up only until
 back, and offers the provider a way to take one back while `sign_up_by` is
 present.
 
+## Clarification (2027-01-01) — the other side may leave a removed member's contract
+
+*Decided by the maintainer on 2027-01-01. In force with the change that appends
+this section.*
+
+The clarifications above left open what happens to a running contract when the
+community puts a party out. A member is **put out** when their enrollment has
+ended, by retirement or revocation (ADR-0049), or while a proven equivocation
+stands against them that no jury has overturned (ADR-0025). A retired key may
+belong to an honest person who comes back with a new one; the rule is the same.
+
+1. **The other party may end the contract at once**, with no notice period and
+   no early-termination penalty, by the termination record that already exists.
+   Periods already due stay owed.
+2. **The put-out party gains nothing.** Their termination runs its notice and
+   pays its penalty. If both are put out, neither may leave at once.
+3. **Nothing ends by itself.**
+4. **A party already serving a notice may still leave at once**, by a second
+   termination; no other second termination counts. The penalty belongs to
+   whoever ended the contract first: waived if that was the leaver, and still
+   owed if it was the put-out party. Leaving puts no fee on a notice that owed
+   none, one that ran until the last period fell due.
+5. **A termination is judged by the log up to its own position.** An ending or
+   an equivocation recorded after it changes nothing, and neither does a later
+   enrollment or overturn.
+6. **Unpairing alone is not being put out.** A pairing is the station's own
+   list and not a record on the log, so no replay could judge by it; a lost
+   phone may have a new one coming; and an operator's slip must not void a fee.
+   An operator who means a key is finished ends the enrollment.
+
+The records that decide this are station-signed, so a read replica, which pins
+them to its own key (ADR-0049 §8), reads such a termination as an ordinary one.
+Only the writer's view is authoritative.
+
+No signed record or fixture changes. The contract detail reply gains
+`may_leave_at_once`, `membership_ended` or `equivocation`, present for a party
+who may leave now. It does not say which ending, or anything else about the
+other party. `penalty_waived` is also true where a party left at once, unless
+the put-out party had given a notice that still owes the penalty.
+
+A client that shows a contract with `may_leave_at_once` says that the reader may
+end it now with no notice and no fee, and why, and offers that even while a
+notice is running.
+
 ## Alternatives Considered
 
 - **Listings in a mutable SQLite table, log only the transactions.** The obvious
