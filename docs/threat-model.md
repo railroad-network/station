@@ -3292,6 +3292,17 @@ credit and never delivers.
   fallen or unreadable standing cannot hide a contract, stop its charges, block
   its termination, drop an early-termination penalty, or turn a raised price into
   the buyer's offer.
+- *Mitigation (shipped):* **a yes to a recurring service has an end** (ADR-0010,
+  the second Clarification of 2027-01-01). The buyer has seven days from its
+  admission to sign the contract, and until they do the provider may take it
+  back. Between a take-back and a contract, log position decides, so a take-back
+  cannot undo a signed contract or a late contract revive a withdrawn yes.
+- *Residual risk:* the provider is still bound for up to seven days if the buyer
+  signs first: whichever the station admits first wins. The seven days are asked
+  when the station admits the contract and not on replay, so a replica's
+  `sign_up_by` comes from its own admission times. An app that does not read
+  `sign_up_by` still offers to sign up after it and is refused, and shows a yes
+  taken back as a decline.
 - *Residual risk:* a buyer who takes the listed price names no number, so an edit
   admitted just before their open sets a price they may not have seen. No credit
   moves until they sign the payment or the contract, which shows the amount.
