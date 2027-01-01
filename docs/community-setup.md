@@ -222,6 +222,13 @@ stopped. That's the whole job: keep this process running.
 `station run` checks the whole ledger's hash chain at every start and refuses
 to serve one that does not verify.
 
+It also stops at start, naming the address, if it cannot open `[network] listen`
+or `[mobile] listen`. Usually another program already holds the port: free it, or
+set another one in `config.toml` (a member who adds the station by address then
+types the new port). Two stations on one machine need different values for both.
+If you set `listen` to one LAN address, the machine must already have that
+address when the station starts.
+
 **Handling the passphrase in scripts.** `station run` also reads the
 passphrase from a file named by `RRN_PASSPHRASE_FILE` (it must be mode 0600;
 one trailing newline is ignored), or from the `RRN_PASSPHRASE` environment

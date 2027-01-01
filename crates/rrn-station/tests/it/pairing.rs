@@ -37,17 +37,12 @@ struct Harness {
 }
 
 impl Harness {
-    /// Starts a station whose mobile surface listens on `mobile_port` (and its
-    /// peer port on `mobile_port + 1`), on a manual clock set to now.
-    async fn start(mobile_port: u16) -> Harness {
+    async fn start() -> Harness {
         let dir = tempfile::tempdir().unwrap();
         Station::init(dir.path(), PASSPHRASE).unwrap();
-        let peer_port = mobile_port + 1;
-        let text = format!(
-            "[peers]\nlist = []\n\n[network]\nlisten = \"127.0.0.1:{peer_port}\"\n\n\
-             [mobile]\nadvertise = false\nlisten = \"127.0.0.1:{mobile_port}\"\n\n\
-             [timers]\nsweep_interval_secs = 60\ngossip_interval_secs = 60\n"
-        );
+        let text = "[peers]\nlist = []\n\n[network]\nlisten = \"127.0.0.1:0\"\n\n\
+             [mobile]\nadvertise = false\nlisten = \"127.0.0.1:0\"\n\n\
+             [timers]\nsweep_interval_secs = 60\ngossip_interval_secs = 60\n";
         std::fs::write(dir.path().join("config.toml"), text).unwrap();
         let clock = Clock::manual(now_secs());
         let station = Station::open(StationParams {
@@ -58,6 +53,7 @@ impl Harness {
         .await
         .unwrap();
         let socket = station.socket_path().to_path_buf();
+        let mobile_port = station.mobile_addr().port();
         let station_pk = *station
             .address()
             .to_string()
@@ -262,7 +258,7 @@ fn now_secs() -> i64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_pairing_happy_path_confirm_by_code_and_revocation() {
-    let h = Harness::start(7523).await;
+    let h = Harness::start().await;
     let device = Device::new();
     let address = device.address();
 
@@ -325,7 +321,7 @@ async fn v2_pairing_happy_path_confirm_by_code_and_revocation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_pair_route_is_retired() {
-    let h = Harness::start(7525).await;
+    let h = Harness::start().await;
     // Any body, including a well-formed version-1 request, is gone.
     let v1 = serde_json::json!({
         "mobile_address": Device::new().address(),
@@ -353,7 +349,7 @@ async fn legacy_pair_route_is_retired() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finish_that_does_not_open_the_commitment_is_refused() {
-    let h = Harness::start(7540).await;
+    let h = Harness::start().await;
     let device = Device::new();
     let now = h.clock.now();
     let sn = device.start_ok(&h, now).await;
@@ -392,7 +388,7 @@ async fn a_finish_that_does_not_open_the_commitment_is_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finish_signed_for_another_station_is_refused() {
-    let h = Harness::start(7542).await;
+    let h = Harness::start().await;
     let device = Device::new();
     let sn = device.start_ok(&h, h.clock.now()).await;
     let elsewhere = Keypair::generate().public_key();
@@ -417,7 +413,7 @@ async fn a_finish_signed_for_another_station_is_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finish_without_a_start_is_refused() {
-    let h = Harness::start(7544).await;
+    let h = Harness::start().await;
     let device = Device::new();
     let (status, text) = h
         .post("/pair/finish", &device.finish(&h.station_pk, &[3; 32]))
@@ -442,7 +438,7 @@ async fn a_finish_without_a_start_is_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replayed_start_does_not_replace_a_revealed_session() {
-    let h = Harness::start(7546).await;
+    let h = Harness::start().await;
     let now = h.clock.now();
 
     // Two starts from one device: an older one (captured) and the current one.
@@ -485,7 +481,7 @@ async fn a_replayed_start_does_not_replace_a_revealed_session() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pair_confirm_with_the_wrong_code_is_refused_and_keeps_the_row() {
-    let h = Harness::start(7548).await;
+    let h = Harness::start().await;
     let device = Device::new();
     let address = device.address();
     let code = device.handshake(&h).await;
@@ -534,7 +530,7 @@ async fn pair_confirm_with_the_wrong_code_is_refused_and_keeps_the_row() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_expires_in_either_stage() {
-    let h = Harness::start(7550).await;
+    let h = Harness::start().await;
 
     // Awaiting the reveal: past the TTL, the finish finds no session.
     let device = Device::new();

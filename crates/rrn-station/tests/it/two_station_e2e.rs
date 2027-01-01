@@ -20,6 +20,7 @@
 //! Both stations run in-process as Tokio tasks sharing one manual [`Clock`] so the
 //! test fast-forwards across the settlement window atomically.
 
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -44,15 +45,11 @@ use rrn_storage::log::AppendLog;
 const PASSPHRASE: &str = "e2e-passphrase";
 const START: i64 = 1_000_000;
 const WINDOW: u64 = 5; // short settlement window for the test
-const WRITER_PORT: u16 = 7411;
 
-/// Writes the **writer** config: no peers (a writer never pulls, ADR-0020 §1),
-/// bound on a fixed loopback port so the replica can dial it, mDNS off, fast
-/// windows/timers.
 fn write_writer_config(dir: &Path) {
     let text = format!(
         "[network]\n\
-         listen = \"127.0.0.1:{WRITER_PORT}\"\n\
+         listen = \"127.0.0.1:0\"\n\
          role = \"writer\"\n\n\
          [mobile]\n\
          advertise = false\n\
@@ -65,13 +62,10 @@ fn write_writer_config(dir: &Path) {
     std::fs::write(dir.join("config.toml"), text).unwrap();
 }
 
-/// Writes the **replica** config: it pulls the writer at `WRITER_PORT`, binds an
-/// ephemeral loopback port, mDNS off, fast gossip. A replica runs no sweep timers
-/// (it re-derives, never admits).
-fn write_replica_config(dir: &Path) {
+fn write_replica_config(dir: &Path, writer: SocketAddr) {
     let text = format!(
         "[peers]\n\
-         list = [\"127.0.0.1:{WRITER_PORT}\"]\n\n\
+         list = [\"{writer}\"]\n\n\
          [network]\n\
          listen = \"127.0.0.1:0\"\n\
          role = \"replica\"\n\n\
@@ -183,7 +177,6 @@ async fn writer_admits_and_settles_while_a_replica_copies_the_chain() {
     let alice = Station::init(dir_w.path(), PASSPHRASE).unwrap().to_string();
     Station::init(dir_r.path(), PASSPHRASE).unwrap();
     write_writer_config(dir_w.path());
-    write_replica_config(dir_r.path());
 
     // A single shared manual clock drives both stations.
     let clock = Clock::manual(START);
@@ -195,6 +188,7 @@ async fn writer_admits_and_settles_while_a_replica_copies_the_chain() {
     })
     .await
     .unwrap();
+    write_replica_config(dir_r.path(), writer.peer_addr());
     let replica = Station::open(StationParams {
         data_dir: dir_r.path().to_path_buf(),
         passphrase: PASSPHRASE.into(),

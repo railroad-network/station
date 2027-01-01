@@ -49,17 +49,7 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-/// A free localhost TCP port for the mobile listener (small bind-then-drop race,
-/// acceptable in tests).
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn write_config(dir: &Path, mobile_port: u16, replica: bool) {
+fn write_config(dir: &Path, replica: bool) {
     let role = if replica {
         "\n[network]\nlisten = \"127.0.0.1:0\"\nrole = \"replica\"\n"
     } else {
@@ -67,7 +57,7 @@ fn write_config(dir: &Path, mobile_port: u16, replica: bool) {
     };
     let text = format!(
         "[peers]\nlist = []\n{role}\n\
-         [mobile]\nadvertise = false\nlisten = \"127.0.0.1:{mobile_port}\"\nsubscribe_hold_secs = 2\n\n\
+         [mobile]\nadvertise = false\nlisten = \"127.0.0.1:0\"\nsubscribe_hold_secs = 2\n\n\
          [settlement]\nwindow_seconds = 1\n\n\
          [timers]\nsweep_interval_secs = 60\ngossip_interval_secs = 60\n"
     );
@@ -91,8 +81,7 @@ impl Harness {
     async fn start_at(replica: bool, start: i64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         Station::init(dir.path(), STATION_PASS).unwrap();
-        let port = free_port();
-        write_config(dir.path(), port, replica);
+        write_config(dir.path(), replica);
         let station = Station::open(StationParams {
             data_dir: dir.path().to_path_buf(),
             passphrase: STATION_PASS.into(),
@@ -102,11 +91,12 @@ impl Harness {
         .unwrap();
         let socket = station.socket_path().to_path_buf();
         let station_addr = station.address().to_string();
+        let url = station.mobile_addr().to_string();
         Self {
             station,
             socket,
             station_addr,
-            url: format!("127.0.0.1:{port}"),
+            url,
             _dir: dir,
         }
     }

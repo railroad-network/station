@@ -362,8 +362,7 @@ pub struct ConnectivityBlock {
     /// Whether this station advertises over mDNS (`[mobile] advertise`).
     #[serde(default)]
     pub mobile_advertising: bool,
-    /// Whether the mobile HTTP listener actually bound at startup (a `false` here
-    /// with `mobile_advertising=true` is the "advertised but unreachable" case).
+    /// Whether the mobile HTTP listener bound at startup.
     #[serde(default)]
     pub mobile_listener_bound: bool,
     /// Outbox entries still awaiting a delivery outcome. This is the *device*

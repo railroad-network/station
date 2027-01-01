@@ -25,12 +25,6 @@ use rrn_station::Clock;
 const PASSPHRASE: &str = "refusals-test";
 const LENGTH_PREFIX: usize = 4;
 const SIGNATURE: usize = 64;
-const MOBILE_PORT: u16 = 7560;
-const PEER_PORT: u16 = 7561;
-const REPLICA_MOBILE_PORT: u16 = 7562;
-const REPLICA_PEER_PORT: u16 = 7563;
-const REASON_MOBILE_PORT: u16 = 7564;
-const REASON_PEER_PORT: u16 = 7565;
 
 fn now_secs() -> i64 {
     SystemTime::now()
@@ -39,12 +33,12 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-async fn open_station(dir: &Path, role: &str, mobile_port: u16, peer_port: u16) -> Station {
+async fn open_station(dir: &Path, role: &str) -> Station {
     Station::init(dir, PASSPHRASE).unwrap();
     let config = format!(
         "[peers]\nlist = []\n\n\
-         [network]\nlisten = \"127.0.0.1:{peer_port}\"\nrole = \"{role}\"\n\n\
-         [mobile]\nadvertise = false\nlisten = \"127.0.0.1:{mobile_port}\"\n\n\
+         [network]\nlisten = \"127.0.0.1:0\"\nrole = \"{role}\"\n\n\
+         [mobile]\nadvertise = false\nlisten = \"127.0.0.1:0\"\n\n\
          [timers]\nsweep_interval_secs = 60\ngossip_interval_secs = 60\n"
     );
     std::fs::write(dir.join("config.toml"), config).unwrap();
@@ -55,6 +49,10 @@ async fn open_station(dir: &Path, role: &str, mobile_port: u16, peer_port: u16) 
     })
     .await
     .unwrap()
+}
+
+fn mobile_port(station: &Station) -> u16 {
+    station.mobile_addr().port()
 }
 
 fn station_key(station: &Station) -> PublicKey {
@@ -196,9 +194,9 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refusals_keep_their_bytes_on_every_door() {
     let dir = tempfile::tempdir().unwrap();
-    let station = open_station(dir.path(), "writer", MOBILE_PORT, PEER_PORT).await;
+    let station = open_station(dir.path(), "writer").await;
     let socket = station.socket_path().to_path_buf();
-    let mut member = Member::pair(&socket, station_key(&station), MOBILE_PORT).await;
+    let mut member = Member::pair(&socket, station_key(&station), mobile_port(&station)).await;
     let stranger = Address::from_public_key(Keypair::generate().public_key());
     let zeros = "00".repeat(32);
     let me = Address::from_public_key(member.key.public_key());
@@ -354,7 +352,7 @@ async fn refusals_keep_their_bytes_on_every_door() {
         r#"{"code":-32603,"message":"sqlite: no such table: receipt_deliveries","reason":"station.internal"}"#,
     );
 
-    let peer = TcpStream::connect(("127.0.0.1", PEER_PORT)).await.unwrap();
+    let peer = TcpStream::connect(station.peer_addr()).await.unwrap();
     assert_eq!(
         line_round_trip(peer, br#"{"id":"p","method":"balance"}"#).await,
         r#"{"id":"p","error":{"code":-32601,"message":"unknown peer method: balance"}}"#,
@@ -366,15 +364,9 @@ async fn refusals_keep_their_bytes_on_every_door() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replica_refuses_writes_with_the_same_bytes_on_both_doors() {
     let dir = tempfile::tempdir().unwrap();
-    let station = open_station(
-        dir.path(),
-        "replica",
-        REPLICA_MOBILE_PORT,
-        REPLICA_PEER_PORT,
-    )
-    .await;
+    let station = open_station(dir.path(), "replica").await;
     let socket = station.socket_path().to_path_buf();
-    let mut member = Member::pair(&socket, station_key(&station), REPLICA_MOBILE_PORT).await;
+    let mut member = Member::pair(&socket, station_key(&station), mobile_port(&station)).await;
 
     let refusal = |method: &str| {
         format!(
@@ -398,9 +390,9 @@ async fn a_replica_refuses_writes_with_the_same_bytes_on_both_doors() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refusal_a_member_can_act_on_carries_its_reason_on_both_doors() {
     let dir = tempfile::tempdir().unwrap();
-    let station = open_station(dir.path(), "writer", REASON_MOBILE_PORT, REASON_PEER_PORT).await;
+    let station = open_station(dir.path(), "writer").await;
     let socket = station.socket_path().to_path_buf();
-    let mut member = Member::pair(&socket, station_key(&station), REASON_MOBILE_PORT).await;
+    let mut member = Member::pair(&socket, station_key(&station), mobile_port(&station)).await;
     let stranger = Address::from_public_key(Keypair::generate().public_key());
 
     let debt_floor =

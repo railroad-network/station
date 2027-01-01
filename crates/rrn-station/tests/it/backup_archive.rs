@@ -226,6 +226,27 @@ async fn station_open_refuses_an_interrupted_restore() {
     assert!(!dir.path().join(SOCKET_FILE).exists(), "nothing is served");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn station_open_refuses_a_taken_mobile_port() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = taken.local_addr().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        format!(
+            "[network]\nlisten = \"127.0.0.1:0\"\n\n\
+             [mobile]\nadvertise = false\nlisten = \"{listen}\"\n"
+        ),
+    )
+    .unwrap();
+
+    let err = open_error(dir.path()).await;
+    let refusal = format!("bind mobile listener on {listen}");
+    assert!(err.contains(&refusal), "{err}");
+    assert!(!dir.path().join(SOCKET_FILE).exists(), "nothing is served");
+}
+
 #[test]
 #[ignore = "seeds 100,000 signed entries; a measurement, not a check"]
 fn startup_verification_cost_100k() {

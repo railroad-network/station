@@ -37,6 +37,9 @@
 //! [network]
 //! listen = "127.0.0.1:7412"
 //! role = "replica"
+//!
+//! [mobile]
+//! listen = "0.0.0.0:7501"   # the writer on this machine has the default, 7500
 //! ```
 
 use std::path::Path;

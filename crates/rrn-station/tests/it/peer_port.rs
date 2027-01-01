@@ -24,13 +24,10 @@ use rrn_storage::log::AppendLog;
 
 const PASSPHRASE: &str = "peer-port";
 
-/// A writer config on `peer_port`, mDNS off, an ephemeral mobile port.
-fn write_writer_config(dir: &Path, peer_port: u16) {
-    let text = format!(
-        "[network]\nlisten = \"127.0.0.1:{peer_port}\"\nrole = \"writer\"\n\n\
+fn write_writer_config(dir: &Path) {
+    let text = "[network]\nlisten = \"127.0.0.1:0\"\nrole = \"writer\"\n\n\
          [mobile]\nadvertise = false\nlisten = \"127.0.0.1:0\"\n\n\
-         [timers]\nsweep_interval_secs = 60\n"
-    );
+         [timers]\nsweep_interval_secs = 60\n";
     std::fs::write(dir.join("config.toml"), text).unwrap();
 }
 
@@ -95,13 +92,12 @@ fn log_content_set(db_path: &Path) -> BTreeSet<[u8; 32]> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversize_request_line_is_refused_and_closed() {
-    const PEER_PORT: u16 = 7603;
     let dir = tempfile::tempdir().unwrap();
     Station::init(dir.path(), PASSPHRASE).unwrap();
-    write_writer_config(dir.path(), PEER_PORT);
+    write_writer_config(dir.path());
     let station = open(dir.path()).await;
 
-    let stream = TcpStream::connect(("127.0.0.1", PEER_PORT)).await.unwrap();
+    let stream = TcpStream::connect(station.peer_addr()).await.unwrap();
     let flood = vec![b'a'; PEER_REQUEST_LINE_LIMIT + 1];
     expect_refused_and_closed(stream, &flood, PEER_REQUEST_LINE_LIMIT).await;
 
@@ -110,7 +106,7 @@ async fn oversize_request_line_is_refused_and_closed() {
     let client = UnixClient::new(station.socket_path());
     let who = client.call("whoami", serde_json::json!({})).await.unwrap();
     assert!(who["address"].is_string(), "whoami: {who}");
-    let mut stream = TcpStream::connect(("127.0.0.1", PEER_PORT)).await.unwrap();
+    let mut stream = TcpStream::connect(station.peer_addr()).await.unwrap();
     stream
         .write_all(b"{\"id\":\"t\",\"method\":\"log_tail\"}\n")
         .await
@@ -127,7 +123,7 @@ async fn oversize_request_line_is_refused_and_closed() {
 
     // A puller that predates paging (no `limit`) is refused, not served a
     // page it cannot resume from.
-    let mut stream = TcpStream::connect(("127.0.0.1", PEER_PORT)).await.unwrap();
+    let mut stream = TcpStream::connect(station.peer_addr()).await.unwrap();
     stream
         .write_all(
             b"{\"id\":\"old\",\"method\":\"log_range\",\"params\":{\"from_seq\":1,\"to_seq\":10}}\n",
@@ -154,7 +150,7 @@ async fn oversize_request_line_is_refused_and_closed() {
 async fn unix_socket_oversize_line_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     Station::init(dir.path(), PASSPHRASE).unwrap();
-    write_writer_config(dir.path(), 7604);
+    write_writer_config(dir.path());
     let station = open(dir.path()).await;
 
     let stream = UnixStream::connect(station.socket_path()).await.unwrap();
@@ -171,7 +167,6 @@ async fn unix_socket_oversize_line_is_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replica_converges_on_a_log_longer_than_one_page() {
-    const WRITER_PORT: u16 = 7601;
     const SEEDED: u32 = 600;
     // At least three pages at the server's page size.
     const _: () = assert!(SEEDED > 2 * MAX_LOG_RANGE_ENTRIES);
@@ -180,8 +175,7 @@ async fn replica_converges_on_a_log_longer_than_one_page() {
     let dir_r = tempfile::tempdir().unwrap();
     Station::init(dir_w.path(), PASSPHRASE).unwrap();
     Station::init(dir_r.path(), PASSPHRASE).unwrap();
-    write_writer_config(dir_w.path(), WRITER_PORT);
-    write_replica_config(dir_r.path(), WRITER_PORT);
+    write_writer_config(dir_w.path());
 
     // Seed the writer's log before it starts.
     {
@@ -199,6 +193,7 @@ async fn replica_converges_on_a_log_longer_than_one_page() {
     }
 
     let writer = open(dir_w.path()).await;
+    write_replica_config(dir_r.path(), writer.peer_addr().port());
     let replica = open(dir_r.path()).await;
 
     let writer_db = dir_w.path().join(DB_FILE);
