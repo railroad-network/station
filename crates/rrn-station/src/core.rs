@@ -7803,28 +7803,27 @@ impl Core {
             code: String,
         }
         let params: Params = parse_params(req)?;
+        let address = parse_addr(&params.address)?.to_string();
 
         let now = self.clock.now();
         self.prune_pending(now);
         let (pending, code) = self
             .pending
-            .get(&params.address)
+            .get(&address)
             .and_then(|p| match &p.stage {
                 PendingStage::AwaitingOperator { code } => Some((p.clone(), code.clone())),
                 PendingStage::AwaitingReveal { .. } => None,
             })
             .ok_or_else(|| {
                 invalid_params(format!(
-                    "no pending pairing request from {} (it may have expired)",
-                    params.address
+                    "no pending pairing request from {address} (it may have expired)"
                 ))
             })?;
         if rrn_identity::human_code::normalize(&params.code)
             != rrn_identity::human_code::normalize(&code)
         {
             return Err(invalid_params(format!(
-                "the code does not match the pending request from {}; compare again",
-                params.address
+                "the code does not match the pending request from {address}; compare again"
             )));
         }
 
@@ -7839,7 +7838,7 @@ impl Core {
             self.ensure_enrolled(member, EnrollmentBasis::Pairing, now)
                 .map_err(internal)?;
         }
-        self.pending.remove(&params.address);
+        self.pending.remove(&address);
         self.paired.add(pending.mobile_address.clone(), now);
         self.paired.save().map_err(internal)?;
         ok(&serde_json::json!({
@@ -7872,8 +7871,9 @@ impl Core {
             address: String,
         }
         let params: Params = parse_params(req)?;
+        let address = parse_addr(&params.address)?.to_string();
 
-        let removed = self.paired.remove(&params.address);
+        let removed = self.paired.remove(&address);
         if removed {
             self.paired.save().map_err(internal)?;
         }
@@ -19382,6 +19382,15 @@ mod tests {
 
     /// Runs the pairing handshake for `member` and the operator's confirmation.
     fn pair(core: &mut Core, member: &Keypair) {
+        let code = request_pairing(core, member);
+        call(
+            core,
+            "pair_confirm",
+            serde_json::json!({ "address": addr_of(member).to_string(), "code": code }),
+        );
+    }
+
+    fn request_pairing(core: &mut Core, member: &Keypair) -> String {
         use rrn_identity::pairing as layout;
         let now = core.clock.now();
         let mpk = member.public_key().to_bytes();
@@ -19411,12 +19420,7 @@ mod tests {
             signature: hex(&member.sign(&finish).to_bytes()),
         })
         .unwrap();
-        let code = layout::code(&spk.to_bytes(), &mpk, &nonce, &station_nonce);
-        call(
-            core,
-            "pair_confirm",
-            serde_json::json!({ "address": addr_of(member).to_string(), "code": code }),
-        );
+        layout::code(&spk.to_bytes(), &mpk, &nonce, &station_nonce)
     }
 
     /// The audited reproduction: three brand-new keys each pay 4.99 to one
@@ -19583,6 +19587,39 @@ mod tests {
         let mut replica = pairing_core(&replica_dir).with_role(crate::config::StationRole::Replica);
         pair(&mut replica, &Keypair::generate());
         assert_eq!(enrollment_records(&replica), 0);
+    }
+
+    /// An address has an all-capitals spelling too.
+    #[test]
+    fn a_phone_pairs_and_unpairs_under_an_address_typed_in_capitals() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = pairing_core(&dir);
+        let member = Keypair::generate();
+        let code = request_pairing(&mut core, &member);
+        let address = addr_of(&member).to_string();
+        let capitals = address.to_uppercase();
+
+        let paired = call(
+            &mut core,
+            "pair_confirm",
+            serde_json::json!({ "address": capitals, "code": code }),
+        );
+        assert_eq!(paired["address"], address);
+
+        let unpaired = call(
+            &mut core,
+            "unpair",
+            serde_json::json!({ "address": capitals }),
+        );
+        assert_eq!(unpaired["removed"], true);
+        assert!(!core.paired.contains(&address));
+
+        let e = call_err(
+            &mut core,
+            "unpair",
+            serde_json::json!({ "address": "rrn1nonsense" }),
+        );
+        assert_eq!(e.code, rpc::INVALID_PARAMS);
     }
 
     #[test]

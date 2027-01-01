@@ -1299,7 +1299,7 @@ async fn cmd_dtn(client: &UnixClient, fmt: Format, cmd: DtnCmd) -> Result<()> {
             let delivery_hex = hex_encode(&bytes);
             // An `rrn1…` peer resolves through the binding directory; anything else
             // is a bare Reticulum destination hex.
-            let params = if peer.starts_with("rrn1") {
+            let params = if peer.to_ascii_lowercase().starts_with("rrn1") {
                 json!({ "delivery_hex": delivery_hex, "rrn_address": peer })
             } else {
                 json!({ "delivery_hex": delivery_hex, "endpoint_hex": peer })
