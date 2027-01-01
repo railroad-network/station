@@ -1396,19 +1396,37 @@ two members can vote. Ask again once two can, until day 14.
 them and by when (ADR-0048): the side that has not answered, each called juror,
 the side a ruling went against, the members who can vote, and the accused in an
 equivocation case. It answers when a member's device asks and pushes nothing.
-**No client asks yet**: the phone app and `rrn wallet` do not show the list, so
-for now nobody learns of a case this way. Tell people yourself.
+`rrn wallet sync` ends with a line for each case that asks something of the
+member. **The phone app does not show the list**, so tell phone members yourself.
 
-**Appeals can be opened but rarely voted on for now.** A side can appeal from the
-dispute screen of its own payment in the phone app, or with `rrn dispute appeal`
-for the station wallet. The app shows the other members no vote to open and
-`rrn wallet` cannot cast one. `rrn dispute vote` casts only the station wallet's
-ballot. Expect the jury's ruling to stand.
+**From a laptop.** A member with `rrn wallet` (§2.4) can take every step:
 
-**Expect disputes to lapse for now.** Neither the phone app nor `rrn wallet` lets
-a called juror find the case and rule on it. `rrn dispute show <tx>` shows you
-who has been called, and `rrn dispute rule` casts only the station wallet's
-ruling.
+```sh
+rrn wallet dispute list                              # the cases they have a part in
+rrn wallet dispute show <tx>                         # the payment and both sides' words
+rrn wallet dispute raise <tx> "<what went wrong>"    # then `submit`, or a courier
+rrn wallet dispute respond <tx> "<their side>"       # the same
+rrn wallet dispute rule <tx> cancel|stand            # a called juror
+rrn wallet dispute appeal <tx>                       # the side a ruling went against
+rrn wallet dispute escalate <tx>                     # where no jury can be called
+rrn wallet dispute vote <tx> cancel|stand            # the community vote
+```
+
+`raise` and `respond` can travel by courier; the rest need the station. `show`,
+`rule` and `vote` check the payment and each statement on the member's computer,
+and nothing is signed if the payment cannot be checked.
+
+**Appeals are hard to win where most members have only phones.** A side can
+appeal from the dispute screen of its own payment in the phone app, with
+`rrn wallet dispute appeal`, or with `rrn dispute appeal` for the station wallet.
+The app shows the other members no vote to open, so only laptop members and the
+station wallet (`rrn dispute vote`) can vote. Unless enough of them do, the
+jury's ruling stands.
+
+**Expect disputes to lapse where called jurors have only phones.** The phone app
+does not let a called juror find the case and rule on it. A juror with
+`rrn wallet` can. `rrn dispute show <tx>` shows you who has been called, and
+`rrn dispute rule` casts only the station wallet's ruling.
 
 Once a case has closed the two sides can still read it: what each said, the
 result and the count, with no juror's name. No juror or voter can.
@@ -1884,6 +1902,7 @@ scripts/drill-seizure-recovery.sh --profile plaintext|encrypted
 # resilience (Part 6)
 rrn cert request <commons> | list [<addr>]                # headroom certificates (§6.1)
 rrn wallet note | voucher <tx_id> --out <file>            # one payment for its receiver (§2.4)
+rrn wallet dispute list | show | raise | respond | rule | appeal | escalate | vote   # a member's part
 rrn paper ingest --in <txt> --out <dir>                   # courier arrival (§6.2, Part 5)
 rrn paper export-receipts --author <addr> --out <dir>     # receipts to carry back
 rrn dtn answers --out <dir>                               # answers to your radio pushes, sealed

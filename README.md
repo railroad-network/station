@@ -85,8 +85,9 @@ in [`scripts/`](scripts/) or an integration test.
 - **Disputes** (`rrn-dispute`): standing-weighted sortition juries of three,
   escalation and appeal to the electorate, a case with no ruling failing open to
   the status quo, and a ruling overturned only by enough votes against it
-  (ADR-0014, ADR-0043, ADR-0045). No client lets a member find a disputed
-  payment to rule on or vote on yet.
+  (ADR-0014, ADR-0043, ADR-0045). A member answers, judges, appeals and votes
+  with `rrn wallet dispute`; the phone app cannot yet list a case to rule on or
+  vote on.
 - **Pilot readiness**: encrypted station backup and restore, station key
   recovery through member-held shards (ADR-0016), a signed sideloadable
   Android release, and operator runbooks.
@@ -109,7 +110,8 @@ in [`scripts/`](scripts/) or an integration test.
 - **A self-custody command-line wallet** (`rrn wallet`, ADR-0028): a member
   with a computer and no phone holds their own key, signs offline into a
   durable outbox, carries records on paper or as a file sealed to the station,
-  and syncs over the sealed channel. Includes member key recovery from a circle of holders
+  and syncs over the sealed channel. Takes part in disputes (`rrn wallet
+  dispute`) and includes member key recovery from a circle of holders
   (`rrn wallet recover`, ADR-0016).
 - **Reticulum and LoRa** (ADR-0013, ADR-0026): a supervised `rnsd` sidecar,
   strictly a dumb carrier, with an airtime budget and an RNode radio interface

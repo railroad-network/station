@@ -1687,6 +1687,16 @@ while the case is open; the payments inside an equivocation's evidence.
   `dispute_statement_open` checks its signature, payment and author.
 - *Residual:* the phone app does not check them yet. The station can still
   withhold an answer.
+- *Threat: tampering — a laptop member rules on a payment or words that are not
+  the real ones.*
+- *Mitigation:* `rrn wallet dispute show`, `rule` and `vote` check the payment
+  against its id and its sender's signature, and show a statement only if it is
+  signed by one of that payment's two members and names that payment. `rule` and
+  `vote` show the case first and sign nothing if the payment cannot be checked.
+  Every ruling, ballot and appeal is signed over the id the member typed.
+- *Residual:* the stage, the dates, the counts, the member's own seat and which
+  statements are sent at all are the station's word, so it can leave one side's
+  words out.
 - *Threat: a conviction on evidence that does not prove it.*
 - *Mitigation:* the accused, the members who were to be paid and the jurors of the
   current round read the record and check it on their own device, with
@@ -1741,7 +1751,8 @@ a member is being asked to judge or vote; that a payment is contested.
 - *Residual:* the fold reads the later rulings and answers once for each open
   dispute, so a great many open disputes make it slow. Reads have no rate limit.
 - *Threat: a member is never told.*
-- *Residual:* nothing is pushed, and no client calls `my_cases` yet.
+- *Residual:* nothing is pushed. `rrn wallet` asks on `sync` and `dispute
+  list`; the phone app does not call `my_cases` yet.
 
 #### Appealing a ruling to the community (ADR-0045)
 
@@ -1766,8 +1777,9 @@ that no payment moves while it can still be contested.
   payment stays frozen until day 14.
 - *Residual:* the side that wants the payment through can still open it once two
   can vote, before more become able to, and both must then vote to cancel.
-- *Residual:* no client yet lists a vote for the member who could cast it, so
-  today even a clearly wrong ruling is hard to overturn. Friends of a party who meet
+- *Residual:* the phone app lists no vote for the member who could cast it, so
+  only `rrn wallet` members and the station wallet can vote, and where most
+  members have phones even a clearly wrong ruling is hard to overturn. Friends of a party who meet
   the count overturn a ruling if the others stay away: two of four voters, three
   of ten. A party who lost can hold the payment up to seven days from the
   ruling, five more than if they had not appealed. Everyone with a part in the
@@ -6127,8 +6139,8 @@ entry citing its ADR or the section that owns it.
   case still lapses when fewer than two called jurors can.
 - **Whoever reads the whole log can try for a jury.** The draw is unknown to
   members, not to the operator or a replica host (ADR-0043). A member called to a
-  disputed payment cannot yet find or rule on it from the phone app or `rrn
-  wallet`.
+  disputed payment can find and rule on it with `rrn wallet dispute`, not yet
+  from the phone app.
 - **Equivocation cases cost a scoring replay each.** One member can open one
   case per forked outbox position. Each case's jury is drawn from a scoring
   replay of its own log prefix, so the case list read and the hourly sweep are
