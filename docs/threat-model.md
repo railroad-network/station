@@ -5102,11 +5102,12 @@ now runs a second, unaudited runtime and process.
   a federation ever grows into a regime where destination-hash collisions become
   plausible. The adapter's announcements are not encrypted and carry the name
   `rrn-station`, so a listener learns that the endpoint is one of these stations.
-  Bundles and receipts have no app-layer seal: on this carrier their
-  confidentiality rests on Reticulum's link encryption between the two adapters
+  Bundles have no app-layer seal: on this carrier their confidentiality rests on
+  Reticulum's link encryption between the two adapters
   (Ed25519/X25519, AES-256-CBC + HMAC). That keeps a listener or a relay node
   from reading them, but this project has not audited it and does not count it as
-  a boundary (ADR-0013). The operators of both stations read what is sent.
+  a boundary (ADR-0013). The operators of both stations read a bundle sent this
+  way; a receipt is sealed to its member (ADR-0047).
 
 #### The physical radio interface — spectrum misuse and RF exposure
 
@@ -5125,7 +5126,8 @@ now runs a second, unaudited runtime and process.
   integrity is unchanged by the carrier being a radio: bundles are signed
   per-entry at the app layer (ADR-0002/0020). RF interception yields metadata:
   Reticulum encrypts bundles and receipts between the two stations' adapters, and
-  that link encryption is their only confidentiality on the air.
+  that link encryption is a bundle's only confidentiality on the air; a receipt is
+  also sealed to its member.
 - *Mitigation — airtime:* by default nothing limits how long the radio is on
   air (ADR-0013 Clarification). The station paces the frames it hands to
   Reticulum, by default at half of what the channel carries with the replies
@@ -6022,8 +6024,8 @@ entry citing its ADR or the section that owns it.
   is unreachable; members' outboxes preserve everything signed, and recovery is
   ADR-0016 restore plus outbox replay (or the ADR-0024 ceremony). Multi-station
   availability is Phase 3.
-- **Bundles, receipts, vouchers, and sheets are readable by whoever holds
-  them**; SMS is cleartext to the phone network and exposes which numbers talk to
+- **Bundles, vouchers, and the sheets that carry them are readable by whoever
+  holds them**; SMS is cleartext to the phone network and exposes which numbers talk to
   the station. A bundle or a voucher shows payments with amounts and memos that
   members cannot otherwise read of each other outside a dispute or a case
   (`rrn-protocol` Information disclosure; `docs/spec/sms-carrier.md` §6).

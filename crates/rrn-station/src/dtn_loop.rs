@@ -463,8 +463,8 @@ mod tests {
         }
         assert_ne!(
             push_state(&core_a, &push_id).await.as_deref(),
-            Some("delivered"),
-            "not delivered before the restart"
+            Some("answered"),
+            "not answered before the restart"
         );
 
         // A fresh loop (empty cache) re-sends the pending row from the table.

@@ -141,7 +141,7 @@ owning the sidecar process.
 
 The rows above marked **accepted residual**, in one place, each with its record:
 
-1. Cleartext bundles and receipts to couriers — `docs/spec/dtn-bundles.md` §6; sealing is backlog.
+1. Cleartext bundles to couriers — `docs/spec/dtn-bundles.md` §6; sealing them is not built. Receipts are sealed (ADR-0047).
 2. No per-member rate limit on bundle submission, receipt fetch, marketplace, governance, or vouches — threat model "Known limitations".
 3. Hidden certificate history — ADR-0021 Consequences.
 4. ~~Overturn gate is a record-author gate, not a community-key pin~~ — CLOSED: pinned to the community station key.

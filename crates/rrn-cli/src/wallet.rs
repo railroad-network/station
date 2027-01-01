@@ -1968,7 +1968,7 @@ impl Wallet {
         }
         let unanswered = self.unanswered_sheets()?;
         if !unanswered.is_empty() {
-            text.push_str("\nsheets with no answer:");
+            text.push_str("\nsheets with no carried answer read:");
         }
         for sheet in &unanswered {
             text.push_str(&format!(
@@ -3012,8 +3012,8 @@ impl Wallet {
         if for_another_member > 0 {
             eprintln!(
                 "{for_another_member} receipt(s) here are for another member. If a seller \
-                 delivered a payment of yours, `rrn wallet sync` says whether the station \
-                 admitted it; until then, do not pay it again."
+                 delivered a payment of yours, `rrn wallet transactions` shows whether the \
+                 station has it; until then, do not pay it again."
             );
         }
         crate::emit(

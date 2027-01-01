@@ -25,7 +25,8 @@ struct Sheet {
     records: Vec<String>,
 }
 
-/// A sheet with no answer read, in whole or in part.
+/// A sheet with records still waiting and no carried answer naming it read. The
+/// station may have answered them over `sync` or `submit`, which name no sheet.
 #[derive(serde::Serialize)]
 pub(super) struct Unanswered {
     /// The id its pages print.
@@ -98,8 +99,8 @@ impl Wallet {
         self.store_sheets(&sheets)
     }
 
-    /// The sheets still waiting for an answer: no answer to them has been read,
-    /// and some of their records are still pending.
+    /// The sheets with records still pending that no carried answer naming them
+    /// has been read for.
     pub(super) fn unanswered_sheets(&self) -> Result<Vec<Unanswered>> {
         let unfinished = self.unfinished_records()?;
         self.sheets()?

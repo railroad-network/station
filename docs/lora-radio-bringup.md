@@ -366,7 +366,7 @@ its receipt, not a payment settled over radio; see the scope note in §4.)
       both in range, have each push fresh bundles to the other as fast as they are
       delivered, for an hour. Record the bundles delivered each way, each
       station's 1-hour `Airtime` and `Ch. Load` from `rnstatus`, and any push that
-      did not end `delivered`.
+      did not end `answered`.
 - [ ] Soak test: a multi-hour run at field distance with periodic record batches,
       confirming no money-bearing record is lost (couriers and paper remain the
       fallback if the link drops).

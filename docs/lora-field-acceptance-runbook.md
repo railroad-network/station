@@ -365,7 +365,7 @@ source "$HOME/rrn-field.env"; export A="$HOME/rrn-sender"
 ```
 
 When the script prints `ALL STAGES PASSED`, note the **new** push id and the wall-clock from
-push to `delivered`. Go to §F.
+push to `answered`. Go to §F.
 
 ---
 
@@ -383,7 +383,7 @@ retransmit counts.
 Move Machine A (radio) to real separation.
 
 ⚠️ **You MUST sign and export a FRESH bundle for the field run.** `dtn push` is idempotent on
-the bundle's content hash: re-pushing the *same* `payload.bundle` returns the old `delivered`
+the bundle's content hash: re-pushing the *same* `payload.bundle` returns the old `answered`
 row instantly, so the sender would print a false PASS with nothing crossing the radio while the
 receiver times out. So on Machine A, before the field push:
 

@@ -439,8 +439,10 @@ receipts. To pay offline they `rrn wallet pay …` and `rrn wallet export qr
 radio can carry); a courier carries the sheets to you, you `rrn paper ingest`
 them, and the member applies the returned receipts with `rrn wallet receipts
 apply`. Each receipt is sealed to its member (ADR-0047), so this asks for their
-passphrase. `rrn wallet status` lists each sheet that still has a record waiting
-and no answer read, with the id its pages print. Online, `rrn wallet
+passphrase. `rrn wallet status` lists each sheet, by the id its pages print, that
+still has a record waiting and whose carried answer has not been applied. An
+answer that came by `sync` or `submit` names no sheet, so such a sheet stays
+listed until its records are finished. Online, `rrn wallet
 submit` does the whole round trip. A record the
 station refuses *for now* (a confirmation that arrived before its payment) stays
 pending and is retried on the next submit; `rrn wallet show --pending` says why.
@@ -1501,9 +1503,8 @@ The three kinds of thing a courier carries:
 - **Delivery receipts**: the station's signed answer, going *back* to each
   author, saying per record whether it was admitted, was already known, or was
   refused and why. Each is sealed to its author, and names the sheet it answers.
-  A wallet given another member's says so; one whose payment a seller delivered
-  asks the seller whether it was admitted, or runs `rrn wallet sync`. A member
-  whose phone has not seen a receipt simply re-sends; re-sending is always safe.
+  A wallet given another member's says so; a buyer whose payment a seller
+  delivered looks for it in `rrn wallet transactions`. A member whose phone has not seen a receipt simply re-sends; re-sending is always safe.
 - **Certificates and credential cards**: printed once (Part 5), carried by
   their owner.
 
