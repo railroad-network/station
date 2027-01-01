@@ -35,6 +35,7 @@ use rrn_ledger::settlement::SettlementConfig;
 use rrn_ledger::state::{LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::{SignedProposal, TransactionId, TransactionProposal};
 use rrn_protocol::bundle::{Bundle, EntryEnvelope, MAX_BUNDLE_BYTES};
+use rrn_protocol::delivery::SealedAnswer;
 use rrn_protocol::outbox::OutboxEntry;
 use rrn_protocol::paper::{self, PaperKind, SpendVoucher};
 use rrn_protocol::receipt::{self, DeliveryReceipt, Disposition, Outcome};
@@ -373,7 +374,8 @@ async fn forged_receipt_is_rejected() {
         &imposter,
     );
     let forged_path = home.join("forged.txt");
-    std::fs::write(&forged_path, hex(&receipt::encode_signed(&forged))).unwrap();
+    let said = sealed_to(&home, &hex(&receipt::encode_signed(&forged)));
+    std::fs::write(&forged_path, said).unwrap();
     let stderr = wfail(
         &home,
         Some(PASS),
@@ -741,6 +743,18 @@ async fn last_record(home: &Path) -> OutboxEntry {
     bundle.entries.last().unwrap().to_signed().unwrap().payload
 }
 
+/// `receipt_hex` sealed to the wallet at `home`, as hex. The station seals a
+/// receipt only to the author of the entries it answers, so this is how a test
+/// shows a wallet what the station said of a record another key delivered.
+fn sealed_to(home: &Path, receipt_hex: &str) -> String {
+    let bytes = rrn_station::core::unhex(receipt_hex).unwrap();
+    let signed = receipt::decode_signed(&bytes).unwrap();
+    let member = member_key(home).public_key();
+    hex(SealedAnswer::seal(&signed, &member, None)
+        .unwrap()
+        .as_bytes())
+}
+
 /// Delivers the record in `entry`, and nothing before it, in a courier's own
 /// chain: an entry's author need not be its record's signer (ADR-0020).
 async fn courier_delivers(h: &Harness, entry: &OutboxEntry) -> String {
@@ -939,7 +953,8 @@ async fn a_refusal_of_the_carriage_alone_keeps_the_payment_on_record() {
     socket_call(&h.client(), "bundle_submit", carried(filler)).await;
     let reply = socket_call(&h.client(), "bundle_submit", carried(entry)).await;
     let receipt = home.join("receipt.txt");
-    std::fs::write(&receipt, reply["receipt_hex"].as_str().unwrap()).unwrap();
+    let said = sealed_to(&home, reply["receipt_hex"].as_str().unwrap());
+    std::fs::write(&receipt, said).unwrap();
     wjson(
         &home,
         &["receipts", "apply", "--in", receipt.to_str().unwrap()],
@@ -1115,7 +1130,8 @@ async fn a_payment_the_station_holds_stays_listed_after_its_row_is_pruned() {
     wjson(&r.home, &["cert", "return", &r.cert_id]).await;
     wjson(&r.home, &["submit"]).await;
     let receipt = r.dir.path().join("scanned-again.txt");
-    std::fs::write(&receipt, courier_delivers(&r.h, &r.copy).await).unwrap();
+    let said = courier_delivers(&r.h, &r.copy).await;
+    std::fs::write(&receipt, sealed_to(&r.home, &said)).unwrap();
     let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
     wjson(&r.home, &apply).await;
 
@@ -1297,7 +1313,7 @@ async fn paper_receipt(h: &Harness, home: &Path) -> PathBuf {
     )
     .await;
     let receipt = out.join("receipt.txt");
-    std::fs::write(&receipt, reply["receipt_hex"].as_str().unwrap()).unwrap();
+    std::fs::write(&receipt, reply["answers_hex"][0].as_str().unwrap()).unwrap();
     receipt
 }
 
@@ -5678,7 +5694,7 @@ async fn a_late_fork_refusal_of_an_old_entry_does_not_stop_the_new_one() {
     )
     .await;
     let receipt = slow.join("receipt.txt");
-    std::fs::write(&receipt, late["receipt_hex"].as_str().unwrap()).unwrap();
+    std::fs::write(&receipt, late["answers_hex"][0].as_str().unwrap()).unwrap();
     wjson(
         &o.receiver,
         &["receipts", "apply", "--in", receipt.to_str().unwrap()],

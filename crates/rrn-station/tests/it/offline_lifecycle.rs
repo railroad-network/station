@@ -279,7 +279,7 @@ async fn run() {
         )
         .await
         .unwrap();
-    assert_eq!(fetched["receipts_hex"].as_array().unwrap().len(), 1);
+    assert_eq!(fetched["answers"].as_array().unwrap().len(), 1);
     assert_eq!(fetched["truncated"], false);
 
     // Settle after the window, measured from admission.
@@ -506,10 +506,10 @@ async fn replica_run() {
     );
     let entry = outbox_entry(&sender, 0, Hash::from_bytes([0u8; 32]), &proposal, START);
     let bundle = Bundle::new(vec![EntryEnvelope::from_signed(&entry)], START).encode();
-    let receipt = station.core().ingest_bundle_bytes(bundle).await;
+    let answers = station.core().ingest_bundle_bytes(bundle).await;
     assert!(
-        receipt.is_none(),
-        "a replica returns no receipt for a DTN bundle"
+        answers.is_empty(),
+        "a replica returns no answer for a DTN bundle"
     );
     assert_eq!(
         verify_chain(&dir.path().join(DB_FILE)),

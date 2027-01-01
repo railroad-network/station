@@ -219,28 +219,15 @@ async fn paper_export_ingest_receipts_roundtrip() {
         let receipts_txt = exp.join("receipts.txt");
         assert!(receipts_txt.exists());
 
-        // show the carried-back receipt: it verifies as the station's signature
-        // only against the pinned station; unpinned, the signer is not checked.
+        // The carried receipt is sealed to B: a courier is told only which sheet
+        // it answers.
         let shown = rrn_json(
             socket,
             &["paper", "show", "--in", receipts_txt.to_str().unwrap()],
         );
-        assert_eq!(shown["payloads"][0]["kind"], "receipt");
-        assert_eq!(shown["payloads"][0]["verified"], false);
-        assert_eq!(shown["payloads"][0]["signer_checked"], false);
-        let shown = rrn_json(
-            socket,
-            &[
-                "paper",
-                "show",
-                "--station",
-                &station_str,
-                "--in",
-                receipts_txt.to_str().unwrap(),
-            ],
-        );
-        assert_eq!(shown["payloads"][0]["verified"], true);
-        assert_eq!(shown["payloads"][0]["signer"], station_str);
+        assert_eq!(shown["payloads"][0]["kind"], "sealed-receipt");
+        assert!(shown["payloads"][0]["answers_sheet"].is_string(), "{shown}");
+        assert!(shown["payloads"][0].get("outcomes").is_none(), "{shown}");
 
         // A certificate wallet card round-trips: request → export → show verifies.
         let cards = work.join("cards");

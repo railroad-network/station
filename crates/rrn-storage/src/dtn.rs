@@ -96,13 +96,35 @@ pub struct DeliveryRow {
 /// is the presenting entry's attested author.
 pub type DeliveryKey = ([u8; 32], [u8; 32]);
 
+/// A receipt as the station stored it ([`DtnStore::receipt_for`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredReceipt {
+    /// The `SignedReceipt` envelope (`rrn_protocol::receipt`), an opaque blob to
+    /// this layer. It answers every entry of the presentation.
+    pub envelope: Vec<u8>,
+    /// For each outcome in the receipt, in order, the author of its entry; all
+    /// zero where the entry's signature did not verify.
+    pub outcome_authors: Vec<[u8; 32]>,
+    /// The delivery it answered, Blake3 of the delivery's bytes.
+    pub delivery_id: Option<[u8; 32]>,
+}
+
+/// One receipt owed to one author.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingReceipt {
+    /// The author it is owed to.
+    pub author: [u8; 32],
+    /// The stored receipt that answers their records. It may answer other
+    /// authors' too, which the caller leaves out before handing it over.
+    pub receipt: StoredReceipt,
+}
+
 /// A page of pending delivery receipts for one fetch ([`DtnStore::pending_receipts_for`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingReceipts {
-    /// The distinct receipt-envelope bytes, oldest first, at most the requested
-    /// `limit`. Each is a `SignedReceipt` envelope (`rrn_protocol::receipt`), an
-    /// opaque blob to this layer.
-    pub receipts: Vec<Vec<u8>>,
+    /// One for each receipt and author, oldest first, at most the requested
+    /// `limit`.
+    pub receipts: Vec<PendingReceipt>,
     /// The delivery rows this fetch acted on — the `(record_hash, author)` keys
     /// (matching the author filter) covered by the returned receipts. The caller
     /// bumps or confirms exactly these, so a receipt truncated out by `limit` is
@@ -303,18 +325,38 @@ impl<'a> DtnStore<'a> {
             .transpose()
     }
 
-    /// The stored receipt-envelope bytes for a bundle's presentation hash, if the
-    /// station has already answered that presentation.
-    pub fn receipt_for(&self, presentation_hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
-        Ok(self
+    /// The stored receipt for a bundle's presentation hash, if the station has
+    /// already answered that presentation.
+    pub fn receipt_for(&self, presentation_hash: &[u8; 32]) -> Result<Option<StoredReceipt>> {
+        let row = self
             .db
             .conn()
             .query_row(
-                "SELECT receipt_envelope FROM issued_receipts WHERE presentation_hash = ?1",
+                "SELECT receipt_envelope, outcome_authors, delivery_id FROM issued_receipts \
+                 WHERE presentation_hash = ?1",
                 [presentation_hash.as_slice()],
-                |row| row.get::<_, Vec<u8>>(0),
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
+                },
             )
-            .optional()?)
+            .optional()?;
+        row.map(|(envelope, authors, delivery_id)| {
+            Ok(StoredReceipt {
+                envelope,
+                outcome_authors: authors
+                    .chunks(32)
+                    .map(|a| to_hash("issued_receipts.outcome_authors", a.to_vec()))
+                    .collect::<Result<_>>()?,
+                delivery_id: delivery_id
+                    .map(|id| to_hash("issued_receipts.delivery_id", id))
+                    .transpose()?,
+            })
+        })
+        .transpose()
     }
 
     /// Persists an issued receipt under its presentation hash, **replacing** any
@@ -325,15 +367,23 @@ impl<'a> DtnStore<'a> {
     pub fn put_receipt(
         &mut self,
         presentation_hash: &[u8; 32],
-        receipt_envelope: &[u8],
+        receipt: &StoredReceipt,
         now: i64,
     ) -> Result<()> {
         self.db.conn().execute(
             "INSERT INTO issued_receipts \
-             (presentation_hash, receipt_envelope, issued_at) VALUES (?1, ?2, ?3) \
+             (presentation_hash, receipt_envelope, issued_at, outcome_authors, delivery_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
              ON CONFLICT(presentation_hash) DO UPDATE SET \
-             receipt_envelope = excluded.receipt_envelope, issued_at = excluded.issued_at",
-            rusqlite::params![presentation_hash.as_slice(), receipt_envelope, now],
+             receipt_envelope = excluded.receipt_envelope, issued_at = excluded.issued_at, \
+             outcome_authors = excluded.outcome_authors, delivery_id = excluded.delivery_id",
+            rusqlite::params![
+                presentation_hash.as_slice(),
+                receipt.envelope,
+                now,
+                receipt.outcome_authors.concat(),
+                receipt.delivery_id.as_ref().map(|id| id.as_slice()),
+            ],
         )?;
         Ok(())
     }
@@ -388,7 +438,8 @@ impl<'a> DtnStore<'a> {
     }
 
     /// The pending (not-yet-confirmed) receipts covering records authored by any
-    /// of `authors`, deduplicated by receipt, oldest first, capped at `limit`.
+    /// of `authors`, one for each receipt and author, oldest first, capped at
+    /// `limit`.
     ///
     /// An empty `authors` slice means *all* authors — the bulk-courier fetch. A
     /// `since` bound (exclusive, on `first_issued_at`) lets a caller page past
@@ -427,10 +478,10 @@ impl<'a> DtnStore<'a> {
 
         let wants = |author: &[u8; 32]| authors.is_empty() || authors.contains(author);
 
-        // Distinct receipts in first-seen (oldest) order, and the delivery rows
-        // (matching the author filter) that fall under each.
-        let mut order: Vec<[u8; 32]> = Vec::new();
-        let mut grouped: std::collections::HashMap<[u8; 32], Vec<DeliveryKey>> =
+        // Each receipt and author in first-seen (oldest) order, and the delivery
+        // rows that fall under it.
+        let mut order: Vec<([u8; 32], [u8; 32])> = Vec::new();
+        let mut grouped: std::collections::HashMap<([u8; 32], [u8; 32]), Vec<DeliveryKey>> =
             std::collections::HashMap::new();
         for row in rows {
             let (record_hash, author, presentation) = row?;
@@ -440,20 +491,19 @@ impl<'a> DtnStore<'a> {
             }
             let record_hash = to_hash("receipt_deliveries.record_hash", record_hash)?;
             let presentation = to_hash("receipt_deliveries.receipt_presentation", presentation)?;
-            if !grouped.contains_key(&presentation) {
-                order.push(presentation);
+            let owed = (presentation, author);
+            if !grouped.contains_key(&owed) {
+                order.push(owed);
             }
-            grouped
-                .entry(presentation)
-                .or_default()
-                .push((record_hash, author));
+            grouped.entry(owed).or_default().push((record_hash, author));
         }
 
         let truncated = order.len() > limit;
         let mut receipts = Vec::new();
         let mut keys = Vec::new();
-        for presentation in order.into_iter().take(limit) {
-            let envelope = self.receipt_for(&presentation)?.ok_or_else(|| {
+        for owed in order.into_iter().take(limit) {
+            let (presentation, author) = owed;
+            let receipt = self.receipt_for(&presentation)?.ok_or_else(|| {
                 // A queued delivery row must reference a stored receipt (FK), so a
                 // missing envelope is corruption, not an empty result.
                 Error::Corrupt(format!(
@@ -461,8 +511,8 @@ impl<'a> DtnStore<'a> {
                     hex_short(&presentation)
                 ))
             })?;
-            receipts.push(envelope);
-            if let Some(mut rows) = grouped.remove(&presentation) {
+            receipts.push(PendingReceipt { author, receipt });
+            if let Some(mut rows) = grouped.remove(&owed) {
                 keys.append(&mut rows);
             }
         }
@@ -998,19 +1048,41 @@ mod tests {
         assert_eq!(s.fork_at(&author, 8).unwrap(), None);
     }
 
+    /// A stored receipt with `envelope` and nothing known of its authors.
+    fn stored(envelope: &[u8]) -> StoredReceipt {
+        StoredReceipt {
+            envelope: envelope.to_vec(),
+            outcome_authors: Vec::new(),
+            delivery_id: None,
+        }
+    }
+
+    fn envelopes(pending: &PendingReceipts) -> Vec<Vec<u8>> {
+        pending
+            .receipts
+            .iter()
+            .map(|p| p.receipt.envelope.clone())
+            .collect()
+    }
+
     #[test]
     fn a_re_put_receipt_replaces_the_stored_one() {
         let db = store_db();
         let mut s = DtnStore::new(&db);
         let ph = h(9);
         assert_eq!(s.receipt_for(&ph).unwrap(), None);
-        s.put_receipt(&ph, b"receipt-bytes", 10).unwrap();
-        assert_eq!(s.receipt_for(&ph).unwrap(), Some(b"receipt-bytes".to_vec()));
+        s.put_receipt(&ph, &stored(b"receipt-bytes"), 10).unwrap();
+        assert_eq!(s.receipt_for(&ph).unwrap(), Some(stored(b"receipt-bytes")));
         // A second put for the same presentation is a re-evaluation's newer
         // answer: it replaces the first (the caller only re-puts a
         // presentation whose stored receipt was not final).
-        s.put_receipt(&ph, b"different", 11).unwrap();
-        assert_eq!(s.receipt_for(&ph).unwrap(), Some(b"different".to_vec()));
+        let newer = StoredReceipt {
+            envelope: b"different".to_vec(),
+            outcome_authors: vec![h(0xA), h(0)],
+            delivery_id: Some(h(7)),
+        };
+        s.put_receipt(&ph, &newer, 11).unwrap();
+        assert_eq!(s.receipt_for(&ph).unwrap(), Some(newer));
     }
 
     // --- receipt delivery tracking -----------------------------------------
@@ -1024,8 +1096,8 @@ mod tests {
         author: [u8; 32],
         at: i64,
     ) {
-        s.put_receipt(&presentation, &[b"rcpt-", &presentation[..1]].concat(), at)
-            .unwrap();
+        let receipt = stored(&[b"rcpt-", &presentation[..1]].concat());
+        s.put_receipt(&presentation, &receipt, at).unwrap();
         s.record_receipt_delivery(&record_hash, &author, &presentation, true, at)
             .unwrap();
     }
@@ -1045,7 +1117,7 @@ mod tests {
         // Re-carrying the same record in a *later* presentation keeps the first
         // delivery row (and any progress on it) — no reset, no second row.
         s.bump_fetched(&[(h(10), h(100))], 501).unwrap();
-        s.put_receipt(&h(2), b"rcpt-2", 600).unwrap();
+        s.put_receipt(&h(2), &stored(b"rcpt-2"), 600).unwrap();
         s.record_receipt_delivery(&h(10), &h(100), &h(2), true, 600)
             .unwrap();
         let row = s.delivery_of(&h(10), &h(100)).unwrap().unwrap();
@@ -1065,7 +1137,7 @@ mod tests {
         // Mallory presents the record first, under her own entry; Alice's own
         // presentation afterwards gets a row of its own, not a no-op.
         queue(&mut s, h(1), record, mallory, 100);
-        s.put_receipt(&h(2), b"rcpt-alice", 200).unwrap();
+        s.put_receipt(&h(2), &stored(b"rcpt-alice"), 200).unwrap();
         s.record_receipt_delivery(&record, &alice, &h(2), false, 200)
             .unwrap();
         assert_eq!(
@@ -1079,13 +1151,13 @@ mod tests {
         assert_eq!(a.receipt_presentation, h(2));
         assert!(!a.outcome_final);
         let alice_pending = s.pending_receipts_for(&[alice], None, 256).unwrap();
-        assert_eq!(alice_pending.receipts, vec![b"rcpt-alice".to_vec()]);
+        assert_eq!(envelopes(&alice_pending), vec![b"rcpt-alice".to_vec()]);
         assert_eq!(alice_pending.rows, vec![(record, alice)]);
 
         // Alice's transient row: a confirmed delivery, then a re-evaluation with
         // a final answer re-points and re-arms it.
         assert_eq!(s.mark_confirmed(&[(record, alice)], 210).unwrap(), 1);
-        s.put_receipt(&h(3), b"rcpt-alice-2", 300).unwrap();
+        s.put_receipt(&h(3), &stored(b"rcpt-alice-2"), 300).unwrap();
         s.record_receipt_delivery(&record, &alice, &h(3), true, 300)
             .unwrap();
         let a = s.delivery_of(&record, &alice).unwrap().unwrap();
@@ -1099,7 +1171,7 @@ mod tests {
 
         // Now final: a later presentation never resets its progress.
         assert_eq!(s.mark_confirmed(&[(record, alice)], 310).unwrap(), 1);
-        s.put_receipt(&h(4), b"rcpt-alice-3", 400).unwrap();
+        s.put_receipt(&h(4), &stored(b"rcpt-alice-3"), 400).unwrap();
         s.record_receipt_delivery(&record, &alice, &h(4), false, 400)
             .unwrap();
         let a = s.delivery_of(&record, &alice).unwrap().unwrap();
@@ -1185,9 +1257,13 @@ mod tests {
             .unwrap();
         queue(&mut s, h(2), h(20), h(0xC), 200);
 
-        // A bulk (empty authors) fetch sees both receipts, oldest first.
+        // A bulk (empty authors) fetch sees each author's receipts, oldest
+        // first: receipt 1 is owed to A and to B.
         let all = s.pending_receipts_for(&[], None, 256).unwrap();
-        assert_eq!(all.receipts.len(), 2);
+        assert_eq!(
+            all.receipts.iter().map(|p| p.author).collect::<Vec<_>>(),
+            [h(0xA), h(0xB), h(0xC)]
+        );
         assert!(!all.truncated);
 
         // A fetch scoped to author A returns only receipt 1, and only A's row.

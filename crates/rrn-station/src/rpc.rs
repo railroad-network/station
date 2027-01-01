@@ -152,11 +152,16 @@ pub struct BundleSubmitParams {
 }
 
 /// `bundle_submit` result: the station-signed delivery receipt as its portable
-/// envelope bytes ([`rrn_protocol::receipt::encode_signed`]), hex-encoded.
+/// envelope bytes ([`rrn_protocol::receipt::encode_signed`]), hex-encoded, and
+/// the sealed answers to carry back.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BundleSubmitResult {
-    /// The signed-receipt envelope bytes, hex-encoded.
+    /// The signed-receipt envelope bytes, hex-encoded: every entry's outcome,
+    /// for the operator.
     pub receipt_hex: String,
+    /// A [`rrn_protocol::delivery::SealedAnswer`] for each author in the bundle,
+    /// hex-encoded (ADR-0047).
+    pub answers_hex: Vec<String>,
 }
 
 /// `receipts_fetch` params (ADR-0020 §3): pick up pending delivery
@@ -175,16 +180,29 @@ pub struct ReceiptsFetchParams {
     pub since: Option<i64>,
 }
 
-/// `receipts_fetch` result: the pending receipts, each as its portable
-/// signed-receipt envelope bytes ([`rrn_protocol::receipt::encode_signed`]),
-/// hex-encoded, oldest first and capped. `truncated` is `true` when more pending
-/// receipts remain than were returned — fetch again (optionally with `since`).
+/// `receipts_fetch` result: the pending receipts, each sealed to its author,
+/// oldest first and capped. `truncated` is `true` when more pending receipts
+/// remain than were returned — fetch again (optionally with `since`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReceiptsFetchResult {
-    /// The signed-receipt envelope bytes, hex-encoded, oldest first.
-    pub receipts_hex: Vec<String>,
+    /// The sealed answers, oldest first.
+    pub answers: Vec<CourierAnswer>,
     /// Whether pending receipts beyond this page remain.
     pub truncated: bool,
+}
+
+/// One receipt for a courier to carry.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CourierAnswer {
+    /// A [`rrn_protocol::delivery::SealedAnswer`], hex-encoded.
+    pub answer_hex: String,
+    /// The member it is sealed to, so the operator can give it to a courier who
+    /// is going their way. Not carried.
+    pub author: String,
+    /// The delivery it answers, hex-encoded: a sheet prints the first bytes of
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
 }
 
 /// `receipts_ack` params: the operator, acting as the **author** of
@@ -1033,18 +1051,26 @@ pub struct DtnPushParams {
     pub rrn_address: Option<String>,
 }
 
+/// `dtn_answers` result: the sealed answers that came back for pushes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DtnAnswersResult {
+    /// Each [`rrn_protocol::delivery::SealedAnswer`], hex-encoded.
+    pub answers_hex: Vec<String>,
+}
+
 /// `dtn_push` result — an accepted/**queued** acknowledgement, NOT a delivery
 /// confirmation (delivery is async and confirmed later by the returned receipt;
 /// see `dtn_pushes`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DtnPushResult {
-    /// The push id (the bundle's record-list hash), hex-encoded.
+    /// The push id (the delivery id, Blake3 of the bundle's bytes),
+    /// hex-encoded.
     pub push_id_hex: String,
     /// Whether the push is now awaiting delivery (`true` for a freshly-queued or
     /// still-pending row; `false` when an identical bundle to the same peer was
-    /// already delivered or abandoned).
+    /// already answered or abandoned).
     pub queued: bool,
-    /// The tracked row's state: `"pending"`, `"delivered"`, or `"abandoned"` — an
+    /// The tracked row's state: `"pending"`, `"answered"`, or `"abandoned"` — an
     /// identical re-push returns the existing row's state, not a fresh queue.
     pub state: String,
     /// How many records the pushed bundle carries.
@@ -1075,27 +1101,25 @@ pub struct DtnBindResult {
 /// One tracked outbound push, for `rrn dtn status` (`dtn_pushes` result).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DtnPushRow {
-    /// The push id (record-list hash), hex-encoded.
+    /// The push id (delivery id), hex-encoded.
     pub push_id_hex: String,
     /// The carrier destination the push was sent to.
     pub peer: String,
     /// How many records the bundle carries.
     pub records: usize,
-    /// `"pending"`, `"delivered"`, or `"abandoned"`.
+    /// `"pending"`, `"answered"`, or `"abandoned"`.
     pub state: String,
     /// How many times the loop has (re-)sent this push.
     pub attempts: i64,
     /// Admission-clock reading when first queued.
     pub queued_at: i64,
-    /// Admission-clock reading when a receipt was correlated, if delivered.
+    /// Admission-clock reading when an answer came back. It is sealed to the
+    /// member, so nothing here has checked it (ADR-0047).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivered_at: Option<i64>,
+    pub answered_at: Option<i64>,
     /// Admission-clock reading when abandoned past its TTL, if abandoned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abandoned_at: Option<i64>,
-    /// A one-line summary of the correlated receipt's outcomes, if delivered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receipt_summary: Option<String>,
 }
 
 /// `dtn_pushes` result — every tracked outbound push, newest first.

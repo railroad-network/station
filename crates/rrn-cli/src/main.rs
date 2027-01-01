@@ -36,10 +36,11 @@ use rrn_station::rpc::{
     AnnounceNeedResult, BackupExportResult, BalanceResult, CertListResult, CertRequestResult,
     CloseListingResult, ConfirmResult, ContractStateResult, CreateListingResult,
     DisputeEscalateResult, DisputeEscalationVoteResult, DisputeRaiseResult, DisputeResolveResult,
-    DisputeRuleResult, DtnBindResult, DtnPushResult, DtnPushesResult, EditListingResult,
-    GovCharterResult, GovCosignResult, GovEmergencyActionResult, GovProposeResult, HistoryResult,
-    InquireResult, InquiryStateResult, ProposeResult, RecoverImportResult, StatusResult,
-    TransactionRow, TransactionsResult, VouchResult, WhoamiResult,
+    DisputeRuleResult, DtnAnswersResult, DtnBindResult, DtnPushResult, DtnPushesResult,
+    EditListingResult, GovCharterResult, GovCosignResult, GovEmergencyActionResult,
+    GovProposeResult, HistoryResult, InquireResult, InquiryStateResult, ProposeResult,
+    RecoverImportResult, StatusResult, TransactionRow, TransactionsResult, VouchResult,
+    WhoamiResult,
 };
 use rrn_station::rpc_client::UnixClient;
 
@@ -443,8 +444,8 @@ enum Command {
 #[derive(Subcommand)]
 enum DtnCmd {
     /// Push a bundle file to a peer over the DTN transport. Returns a queued
-    /// acknowledgement — delivery is confirmed later by the peer's receipt (watch
-    /// `rrn dtn status`).
+    /// acknowledgement — the peer's answer comes later, sealed to the member
+    /// (watch `rrn dtn status`, then `rrn dtn answers`).
     Push {
         /// The peer: an `rrn1…` address (resolved via the binding directory) or a
         /// bare Reticulum destination hex.
@@ -455,9 +456,16 @@ enum DtnCmd {
         #[arg(long)]
         bundle: PathBuf,
     },
-    /// List tracked outbound pushes: peer, records, state, attempts, and the
-    /// correlated receipt's outcome summary.
+    /// List tracked outbound pushes: peer, records, state, and attempts. An
+    /// answer is sealed to the member, so this says only that one came back.
     Status,
+    /// Write the answers that came back for pushes, for their members to apply
+    /// with `rrn wallet receipts apply`.
+    Answers {
+        /// Where to write `answers.txt` and the QR sheet.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Publish this station's own transport binding at a Reticulum destination hex,
     /// and print the signed binding envelope to carry to peers.
     Bind {
@@ -1312,24 +1320,40 @@ async fn cmd_dtn(client: &UnixClient, fmt: Format, cmd: DtnCmd) -> Result<()> {
                 }
                 let mut lines = Vec::with_capacity(r.pushes.len());
                 for p in &r.pushes {
-                    let summary = p
-                        .receipt_summary
-                        .as_deref()
-                        .map(|s| format!("  [{s}]"))
-                        .unwrap_or_default();
                     lines.push(format!(
-                        "{}  {}  {} record{}  {} attempt{}  → {}{}",
+                        "{}  {}  {} record{}  {} attempt{}  → {}",
                         &p.push_id_hex[..p.push_id_hex.len().min(12)],
                         p.state,
                         p.records,
                         if p.records == 1 { "" } else { "s" },
                         p.attempts,
                         if p.attempts == 1 { "" } else { "s" },
-                        p.peer,
-                        summary
+                        p.peer
                     ));
                 }
                 Ok(lines.join("\n"))
+            })
+        }
+        DtnCmd::Answers { out } => {
+            let v = client.call("dtn_answers", json!({})).await?;
+            let r: DtnAnswersResult = parse(&v)?;
+            let mut lines = Vec::new();
+            for answer in &r.answers_hex {
+                let bytes = rrn_station::core::unhex(answer).context("answer is not hex")?;
+                lines.extend(rrn_protocol::paper::encode_chunks(
+                    rrn_protocol::paper::PaperKind::Receipt,
+                    &bytes,
+                )?);
+            }
+            if !lines.is_empty() {
+                paper::write_lines_and_render(&out, "answers", &lines)?;
+            }
+            let raw = json!({ "answers": r.answers_hex.len() });
+            emit(fmt, &raw, |_| {
+                Ok(match r.answers_hex.len() {
+                    0 => "no answers have come back".to_string(),
+                    n => format!("wrote {n} answer(s) to {}", out.display()),
+                })
             })
         }
         DtnCmd::Bind { destination } => {

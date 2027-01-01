@@ -379,7 +379,13 @@ fn decode_single_qr(s: &str, prefix: &str) -> Result<Vec<u8>, PaperError> {
 /// base64url characters of its 32-byte Blake3 hash. Not an integrity proof — see
 /// the module docs.
 pub fn payload_id8(payload: &[u8]) -> String {
-    let full = b64u_encode(&Hash::of(payload).to_bytes());
+    hash_id8(&Hash::of(payload))
+}
+
+/// [`payload_id8`] of the payload `hash` names: how a sheet is referred to when
+/// only its hash is at hand, as in an answer's delivery id.
+pub fn hash_id8(hash: &Hash) -> String {
+    let full = b64u_encode(&hash.to_bytes());
     // Blake3 is 32 bytes ⇒ 43 base64url chars, always ≥ PAYLOAD_ID8_LEN; the chars
     // are ASCII so byte-slicing is char-safe.
     full[..PAYLOAD_ID8_LEN].to_string()

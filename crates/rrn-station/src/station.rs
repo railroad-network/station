@@ -997,11 +997,11 @@ pub async fn sms_gateway_loop<G: crate::sms::SmsGateway + 'static>(
                     Ok(completed) => {
                         for c in completed {
                             if c.kind == PaperKind::Bundle {
-                                if let Some(receipt) = core.ingest_bundle_bytes(c.bytes).await {
+                                for answer in core.ingest_bundle_bytes(c.bytes).await {
                                     let _ = relay.queue_payload(
                                         &c.from,
                                         PaperKind::Receipt,
-                                        &receipt,
+                                        &answer,
                                         Priority::Economic,
                                     );
                                 }

@@ -77,6 +77,7 @@ use rrn_ledger::transaction::{
 };
 use rrn_protocol::airtime::{AirtimeBudget, Priority};
 use rrn_protocol::bundle::{Bundle, EntryEnvelope};
+use rrn_protocol::delivery::SealedAnswer;
 use rrn_protocol::outbox::{OutboxEntry, SignedOutboxEntry};
 use rrn_protocol::paper::{encode_chunks, PaperKind, PaperReassembler};
 use rrn_protocol::receipt::{self, Disposition, RefusalReason, SignedReceipt};
@@ -472,16 +473,39 @@ impl Harness {
 
     /// Ingests raw bundle bytes through the DTN front door — the path a carrier
     /// (the mock LoRa syncer) delivers on.
+    /// The carrier gets a sealed answer for each author; this opens them all and
+    /// puts their outcomes back in bundle order.
     async fn ingest(&self, bytes: Vec<u8>) -> SignedReceipt {
-        let out = self
+        let bundle = Bundle::decode(&bytes).unwrap();
+        let station = self.cast.key(0).public_key();
+        let opened: Vec<SignedReceipt> = self
             .station
             .core()
             .ingest_bundle_bytes(bytes)
             .await
-            .expect("ingest returns a signed receipt");
-        let signed = receipt::decode_signed(&out).unwrap();
-        assert!(signed.verify().is_ok(), "station receipt must verify");
-        signed
+            .into_iter()
+            .map(|answer| {
+                let answer = SealedAnswer::parse(answer).unwrap();
+                (0..MEMBER_COUNT)
+                    .find_map(|i| answer.open(self.cast.key(i).secret_key(), &station).ok())
+                    .expect("an answer opens for its author")
+                    .receipt
+            })
+            .collect();
+        let mut whole = opened[0].payload.clone();
+        whole.outcomes = bundle
+            .entries
+            .iter()
+            .map(|env| {
+                let record = env.to_signed().unwrap().payload.record_hash();
+                *opened
+                    .iter()
+                    .flat_map(|r| &r.payload.outcomes)
+                    .find(|o| o.record_hash == record)
+                    .expect("every record is answered")
+            })
+            .collect();
+        SignedPayload::sign(whole, self.cast.key(0))
     }
 
     /// Asserts each outcome of `receipt` matches `expects` positionally and folds
