@@ -10,11 +10,11 @@
 //!
 //! Scoring replays the whole log — since anchoring landed it is O(V·N), one
 //! replay per candidate voucher — so a read must never trigger one casually.
-//! Both entry points serve [`rrn_reputation::snapshot::get_cached_profile`] and
-//! fall back to [`rrn_reputation::snapshot::refresh_snapshot`] only on a miss,
-//! and the station's hourly sweep keeps the cache warm. The two tolerances
-//! differ on purpose (see [`OWN_PROFILE_MAX_AGE_SECS`] and
-//! [`BAND_MAX_AGE_SECS`]).
+//! A member's own profile is served from
+//! [`rrn_reputation::snapshot::get_cached_profile`] and recomputed when it is
+//! older than [`OWN_PROFILE_MAX_AGE_SECS`]. A band for some other address is
+//! only ever read from the cache, which the station fills when it starts and on
+//! its hourly sweep: any caller can name any number of addresses.
 //!
 //! # The view is honest about Phase 1
 //!
@@ -44,15 +44,8 @@ use rrn_storage::db::Database;
 /// Deliberately shorter than the station's hourly sweep: a member who has just
 /// been vouched for is watching for their standing to lift, and an hour of lag
 /// reads as the app being broken. One member reads their own profile, so the
-/// occasional replay this forces is bounded — unlike [`BAND_MAX_AGE_SECS`].
+/// occasional replay this forces is bounded.
 pub const OWN_PROFILE_MAX_AGE_SECS: i64 = 300;
-
-/// How stale *another* address's band may be before a read recomputes it.
-///
-/// Matches the station's default refresh interval, so a band read normally hits
-/// a snapshot the hourly sweep already wrote. The marketplace listing cards ask for one
-/// band per row, so this path must not be able to trigger a replay per card.
-pub const BAND_MAX_AGE_SECS: i64 = 3600;
 
 /// A dimension as the mobile lists it: its score, and whether it can carry a
 /// score at all yet.
@@ -140,7 +133,10 @@ pub fn member_reputation(
     now: i64,
     station: &PublicKey,
 ) -> rrn_reputation::Result<ReputationView> {
-    let profile = cached_or_fresh(db, member, now, OWN_PROFILE_MAX_AGE_SECS, station)?;
+    let profile = match get_cached_profile(db, member, OWN_PROFILE_MAX_AGE_SECS)? {
+        Some(profile) => profile,
+        None => refresh_snapshot(db, member, now, station)?,
+    };
     // A founder root is anchored with no anchoring voucher (ADR-0038 §11), so
     // "anchored" is asked directly rather than read off the voucher.
     let ctx = ScoringContext::unbounded(db, station)?;
@@ -149,42 +145,21 @@ pub fn member_reputation(
     Ok(view_of(&profile, anchored, voucher))
 }
 
-/// The band for any address, cache-first (see [`BAND_MAX_AGE_SECS`]).
+/// The band for any address: the stored one, of any age. An address with no
+/// stored profile reads `New`, computed at 0. Never scores and never writes.
 ///
 /// Any paired mobile may ask about any address: a band is what one member shows
 /// another to be worth trading with, so it is readable by design (ADR-0009 puts
-/// no local policy on who may see a score). An address with no history scores an
-/// empty profile — band `New` — rather than erroring, so a listing card for a
-/// brand-new member still renders.
-pub fn address_band(
-    db: &Database,
-    address: &Address,
-    now: i64,
-    station: &PublicKey,
-) -> rrn_reputation::Result<BandView> {
-    let profile = cached_or_fresh(db, address, now, BAND_MAX_AGE_SECS, station)?;
+/// no local policy on who may see a score).
+pub fn address_band(db: &Database, address: &Address) -> rrn_reputation::Result<BandView> {
+    let profile = get_cached_profile(db, address, i64::MAX)?
+        .unwrap_or_else(|| ReputationProfile::empty(*address));
     Ok(BandView {
         address: profile.address.to_string(),
         composite: profile.composite(),
         band: band_name(profile.band()),
         computed_at: profile.last_updated,
     })
-}
-
-/// Serves the snapshot cache when it is fresh enough for `max_age`, else
-/// recomputes and stores one. The recompute is the expensive path; the hourly
-/// station sweep is what keeps it rare.
-fn cached_or_fresh(
-    db: &Database,
-    address: &Address,
-    now: i64,
-    max_age: i64,
-    station: &PublicKey,
-) -> rrn_reputation::Result<ReputationProfile> {
-    match get_cached_profile(db, address, max_age)? {
-        Some(profile) => Ok(profile),
-        None => refresh_snapshot(db, address, now, station),
-    }
 }
 
 /// Flattens a profile (plus the anchoring answer) into the wire view.
@@ -338,13 +313,7 @@ mod tests {
         let stranger = addr(&Keypair::generate());
 
         // A listing card for someone with no history still has to render.
-        let view = address_band(
-            &db,
-            &stranger,
-            wall_now(),
-            &Keypair::generate().public_key(),
-        )
-        .unwrap();
+        let view = address_band(&db, &stranger).unwrap();
         assert_eq!(view.band, "New");
         assert_eq!(view.composite, 0.0);
         assert_eq!(view.address, stranger.to_string());

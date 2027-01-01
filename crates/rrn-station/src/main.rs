@@ -695,6 +695,14 @@ fn cmd_pair_mobile(
                 let age = entry["age_secs"].as_i64().unwrap_or(0);
                 println!("  {code}   {addr}   ({age}s ago)");
             }
+            let total = result["total"].as_u64().unwrap_or(0);
+            if total > pending.len() as u64 {
+                eprintln!(
+                    "\nShowing the newest {} of {total}. A phone not listed can still be\n\
+                     confirmed with its address and code.",
+                    pending.len()
+                );
+            }
         }
         (Some(addr), Some(code)) => {
             let result = socket_call(

@@ -509,9 +509,12 @@ impl<'a> DtnStore<'a> {
     /// confirmed row older than `retention_secs`, or an *unconfirmed* row older
     /// than `retention_secs` × [`RETENTION_UNCONFIRMED_MULTIPLIER`] (a courier may
     /// take weeks to carry a receipt home, so unconfirmed rows are kept far
-    /// longer). Returns the number of rows removed. The `issued_receipts` rows the
-    /// deliveries pointed at are left intact — they remain the idempotency cache
-    /// for a byte-identical re-ingest (ADR-0020 §3).
+    /// longer). Returns the number of rows removed.
+    ///
+    /// Then removes every stored receipt no delivery row points to: no fetch can
+    /// hand it out, and each new re-presentation of known records stores another.
+    /// A byte-identical re-ingest of one is evaluated again, which admits nothing
+    /// twice (ADR-0020 §3).
     pub fn prune_delivered(&mut self, now: i64, retention_secs: i64) -> Result<usize> {
         let confirmed_cutoff = now.saturating_sub(retention_secs);
         let unconfirmed_cutoff =
@@ -521,6 +524,11 @@ impl<'a> DtnStore<'a> {
              (confirmed_delivered = 1 AND first_issued_at < ?1) OR \
              (confirmed_delivered = 0 AND first_issued_at < ?2)",
             rusqlite::params![confirmed_cutoff, unconfirmed_cutoff],
+        )?;
+        self.db.conn().execute(
+            "DELETE FROM issued_receipts WHERE presentation_hash NOT IN \
+             (SELECT receipt_presentation FROM receipt_deliveries)",
+            [],
         )?;
         Ok(removed)
     }

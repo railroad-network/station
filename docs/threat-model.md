@@ -2396,7 +2396,9 @@ core, a panic restarts the station (see the denial-of-service entry below).
 - *Residual risk:* there is no rate-limiting on the socket, the peer port, or
   the mobile listener: the peer port's connection cap bounds how many are served
   at once, not how often one source reconnects, so a flood of connections can
-  still crowd out a replica's round. A replica's pull cursor is in memory, so a
+  still crowd out a replica's round. The mobile listener bounds what a caller
+  holds open, not how often it asks (see
+  [Mobile–station transport](#mobilestation-transport)). A replica's pull cursor is in memory, so a
   replica restart re-pulls the chain once (deduplicated on append). Phase 2
   bounded the *size* of what each surface accepts (bundle caps,
   `MOBILE_BODY_LIMIT`, framing/paper/SMS reassembly bounds) and the *time* an
@@ -3047,15 +3049,16 @@ inherited standing.
   32-byte public keys, so there is nothing to walk without already holding the
   address — but a member who has collected addresses through ordinary trade can
   score all of them. Reputation is treated as community-visible, not secret.
-- *Residual risk (availability):* a read is served from the snapshot cache, but a
-  *miss* recomputes, and since anchoring a recompute is O(V·N) — one replay per
-  candidate voucher. A paired mobile that asks for many distinct uncached
-  addresses can therefore make the core thread do repeated full replays, and that
-  thread is the single writer for everything, so sustained abuse stalls payments
-  as well as reads. The hourly sweep keeps every log-known address warm and the
-  band tolerance matches the sweep interval, so ordinary use does not miss; the
-  exposure is an *insider* one, bounded by pairing, and no rate limit stands
-  behind it yet. A per-mobile read budget is the fix if it is ever exercised.
+- *Mitigation (availability):* a band is read only from the snapshot cache, at
+  any age. A miss reads `New` and neither scores nor stores, so asking about
+  invented addresses costs one lookup each. The cache is filled when the station
+  starts and on the refresh timer.
+- *Residual risk (availability):* a member's **own** profile is still recomputed
+  when stored more than five minutes ago, and every such read replays the log to
+  answer "who anchored me". No rate limit stands behind it.
+- *Residual risk (freshness):* a band can be as old as the refresh interval. A
+  replica that starts with an empty log reads everyone as `New` until its first
+  refresh after it has pulled.
 
 ### `rrn-governance`
 
@@ -4095,8 +4098,18 @@ pipeline enforces.
   cannot scan, and one QR cannot carry both keys.) *Residual risk:* if users skip
   the comparison — including an operator who copies the code from the station's
   own pending list rather than reading it off the device — TOFU is only as safe as
-  the pairing environment; this remains a user-facing risk. The pending table is
-  not yet bounded per caller (RRN-A-039).
+  the pairing environment; this remains a user-facing risk.
+- **Flooding the pairing table.** *Threat:* `/pair/start` needs no pairing, so
+  anyone on the network can open sessions with fresh keys. *Mitigation:* one
+  source address gets 64 starts in five minutes (`503` after that); the table
+  holds at most 16,384 sessions (about 10 MiB), each gone five minutes after it
+  last advanced; a device already in it is never refused for its size;
+  the operator's list shows the newest 50 and the total, and any session can be
+  confirmed by address and code whether listed or not. *Residual risk:* about
+  128 source addresses, which one machine on the local network can take, still
+  hold the table full, and while it is full a new phone cannot start pairing.
+  Devices behind one address translator share its 64 starts. A flood that completes the handshake can also push an honest
+  request out of the listed 50.
 - **Push updates over the long-poll (`/subscribe`).** *Threat:* the push channel
   could leak a member's events to an eavesdropper, deliver a forged event, or be
   used to exhaust the station. *Mitigation (shipped):* `/subscribe` reuses
@@ -4111,12 +4124,33 @@ pipeline enforces.
   documented consequence of ADR-0008, not a gap). Directional relevance means a
   member only ever receives events it is a party to (a proposal to it, its own
   proposal confirmed, a settlement or cancellation it is in), so the channel
-  cannot be used to enumerate other members' activity. *Residual risk (accepted
-  for Phase 1):* a paired mobile can hold a connection (and a task) open for the
-  ~30s hold, so a compromised paired device could tie up connections; the bound is
-  the paired-member set (an unpaired key cannot authenticate to open one at all).
-  A per-mobile single-flight/connection cap is the named hardening if this
-  matters at scale.
+  cannot be used to enumerate other members' activity. A member holds at most
+  four waiting requests, a fifth replacing their oldest, which is answered `429`;
+  the station holds at most 256 in all. A reply carries at most 200 events or
+  1 MiB of them, oldest first, and its cursor moves only past what it carries, so
+  a phone long away catches up over several requests and a failed log read loses
+  nothing. A cursor past the end of the log, as after a restore from an older
+  backup, is answered with the end of the log. A device unpaired while waiting is
+  answered `401` with no events.
+  *Residual risk:* after such a restore, a phone is not sent what was appended
+  before its next request, and an app that refuses a lower cursor keeps asking
+  from its old place, so it misses what arrives between requests until the log
+  passes that place. Every waiting request re-reads the ledger on every append, so
+  the cost of an append grows with the number waiting; and members beyond 64,
+  each holding four, could fill the 256 places.
+- **Slow and large uploads.** *Threat:* the listener reads a body before it can
+  know who sent it, so anyone on the network can send headers and stop, or send
+  megabytes slowly. *Mitigation:* a body is read under a 30-second limit
+  (`408`) before the request takes any place a small request waits for. At most
+  32 calls with a small body wait on the core at once. A body over 64 KiB, which
+  only `/rpc` accepts and in practice is a bundle, first needs one of four large
+  places, which bounds the memory large bodies take. One source address has at
+  most one large body in hand, and another is refused `503`. A caller who hangs
+  up keeps its place until the core has answered, so the queue behind it stays
+  bounded. *Residual risk:* slow uploads from four source addresses, which one
+  machine can take, repeated without pause, delay other **large** uploads, which
+  answer `503` after waiting 10 seconds. Connections themselves, and request headers, are not bounded or
+  timed.
 - **Background-sync signing credential (mobile).** *Threat:* draining
   `/subscribe` while the app is backgrounded or killed needs the mobile's signing
   key, but the normal model keeps the key only in memory after a passphrase
@@ -4345,8 +4379,12 @@ availability of the single-threaded core.
 - *Residual:* a re-evaluated presentation is re-validated in full, so a peer who
   repeatedly re-presents a bundle whose receipt carries a transient refusal costs
   the core a full validation each time — the same per-request work bound as a
-  fresh bundle (below), no worse. `issued_receipts` rows are never pruned
-  (retention of that cache is a separate follow-up).
+  fresh bundle (below), no worse.
+- *Denial of service — receipts nothing can fetch.* Every new combination of
+  known entries stores another receipt. *Mitigation:* the prune removes each
+  stored receipt no delivery row points to; re-presenting its bytes afterwards
+  evaluates them again. *Residual:* between prunes (hourly by default) they
+  accumulate without a limit.
 
 #### Denial of service — oversize records on the permanent log
 

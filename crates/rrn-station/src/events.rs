@@ -28,11 +28,18 @@ use rrn_ledger::settlement::SettlementRecord;
 use rrn_ledger::state::{CancelReason, CancellationRecord, LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::{TransactionConfirmation, TransactionId, TransactionProposal};
 use rrn_storage::db::Database;
-use rrn_storage::log::AppendLog;
+use rrn_storage::log::{AppendLog, LogEntry};
 use serde::Serialize;
 
 use crate::rpc::TransactionRow;
 use crate::transaction_view::row_for;
+
+/// The most events one reply carries.
+pub const MAX_EVENTS_PER_REPLY: usize = 200;
+
+/// The most event JSON one reply carries. An event larger than this still
+/// travels, alone, so the cursor can always move.
+pub const MAX_EVENT_PAGE_BYTES: usize = 1024 * 1024;
 
 /// The kind of a push event. The full set is the wire contract so the
 /// mobile router can handle a future type gracefully; only the first four have a
@@ -98,69 +105,103 @@ pub struct VouchRow {
     pub issued_at: i64,
 }
 
-/// The events after `after_seq` (exclusive) through `tail` (inclusive) that are
-/// relevant to `member`, oldest first. Bounds are log seqs; `after_seq` is the
-/// mobile's cursor and `tail` the current log tail the caller already observed.
-///
-/// The second value says why the read fell short, if it did. It is returned
-/// rather than logged because a parked subscriber reads again on every append:
-/// the caller logs it with the batch it actually sends.
+/// One reply's worth of a member's events, oldest first.
+#[derive(Debug, Clone)]
+pub struct EventPage {
+    /// The events, at most [`MAX_EVENTS_PER_REPLY`] of them.
+    pub events: Vec<Event>,
+    /// The log seq the member's cursor may move to: everything relevant to them
+    /// up to here is in this page or one before it. It stays at `after_seq` when
+    /// nothing could be read.
+    ///
+    /// The exception is a cursor past the end of the log, as after a station is
+    /// restored from an older backup: it comes back to the end, and what was
+    /// appended between the restore and this read is not sent. The number alone
+    /// cannot say where the restored log began.
+    pub cursor: u64,
+    /// Why the read fell short, if it did. Returned rather than logged because a
+    /// parked subscriber reads again on every append.
+    pub failure: Option<String>,
+}
+
+/// The first page of events after `after_seq` (exclusive) through `tail`
+/// (inclusive) that are relevant to `member`. Bounds are log seqs; `after_seq`
+/// is the mobile's cursor and `tail` the current log tail the caller already
+/// observed.
 pub fn events_since(
     db: &Database,
     member: &Address,
     after_seq: u64,
     tail: u64,
     station: &PublicKey,
-) -> (Vec<Event>, Option<String>) {
+) -> EventPage {
     let log = AppendLog::new(db);
+    let mut page = EventPage {
+        events: Vec::new(),
+        cursor: after_seq,
+        failure: None,
+    };
     let snapshot = match LedgerSnapshot::derive(&log, station) {
         Ok(s) => s,
-        Err(e) => return (Vec::new(), Some(format!("could not derive snapshot: {e}"))),
+        Err(e) => {
+            page.failure = Some(format!("could not derive snapshot: {e}"));
+            return page;
+        }
     };
-    let mut failure = None;
+    page.cursor = after_seq.min(tail);
 
-    let mut out = Vec::new();
+    let mut bytes = 0;
     for entry in log.iter_from(after_seq.saturating_add(1)) {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                failure = Some(format!("log read error: {e}"));
+                page.failure = Some(format!("log read error: {e}"));
                 break;
             }
         };
         if entry.seq > tail {
             break; // past the observed tail (iter is ascending)
         }
-        if let Some((kind, tx_id)) = classify(
-            &entry.payload.bytes,
-            &entry.payload.signer,
-            member,
-            &snapshot,
-            station,
-        ) {
-            if let Some(row) = snapshot
-                .get(&tx_id)
-                .and_then(|s| row_for(s, member, |_| None))
-            {
-                out.push(Event {
-                    id: entry.seq,
-                    kind,
-                    transaction: Some(row),
-                    vouch: None,
-                });
+        if let Some(event) = event_in(&entry, member, &snapshot, station) {
+            bytes += serde_json::to_vec(&event).map_or(0, |json| json.len());
+            let full = page.events.len() >= MAX_EVENTS_PER_REPLY
+                || (bytes > MAX_EVENT_PAGE_BYTES && !page.events.is_empty());
+            if full {
+                break;
             }
-        } else if let Some(row) =
-            classify_vouch(&entry.payload.bytes, &entry.payload.signer, member)
-        {
-            out.push(Event {
-                id: entry.seq,
-                kind: EventKind::VouchReceived,
-                transaction: None,
-                vouch: Some(row),
-            });
+            page.events.push(event);
         }
+        page.cursor = entry.seq;
     }
-    (out, failure)
+    page
+}
+
+/// The event `entry` is for `member`, if it is one.
+fn event_in(
+    entry: &LogEntry,
+    member: &Address,
+    snapshot: &LedgerSnapshot,
+    station: &PublicKey,
+) -> Option<Event> {
+    let (bytes, signer) = (&entry.payload.bytes, &entry.payload.signer);
+    if let Some((kind, tx_id)) = classify(bytes, signer, member, snapshot, station) {
+        let row = snapshot
+            .get(&tx_id)
+            .and_then(|s| row_for(s, member, |_| None))?;
+        return Some(Event {
+            id: entry.seq,
+            kind,
+            transaction: Some(row),
+            vouch: None,
+        });
+    }
+    let row = classify_vouch(bytes, signer, member)?;
+    Some(Event {
+        id: entry.seq,
+        kind: EventKind::VouchReceived,
+        transaction: None,
+        vouch: Some(row),
+    })
 }
 
 /// Classifies one stored log payload into `(kind, transaction id)` **if** it is
@@ -342,7 +383,7 @@ mod tests {
         tail: u64,
         station: &PublicKey,
     ) -> Vec<Event> {
-        super::events_since(db, member, after_seq, tail, station).0
+        super::events_since(db, member, after_seq, tail, station).events
     }
 
     fn kinds(events: &[Event]) -> Vec<EventKind> {

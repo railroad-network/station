@@ -36,6 +36,14 @@ pub const REQUESTED_AT_SKEW_SECS: i64 = 300;
 /// `station pair-mobile`, short enough that abandoned attempts do not pile up.
 pub const PENDING_TTL_SECS: i64 = 300;
 
+/// The most pairing sessions the station holds at once, about 10 MiB of
+/// memory. Holding it full takes about 55 requests a second without pause, and
+/// while it is full a device not already in it cannot start.
+pub const MAX_PENDING_PAIRS: usize = 16_384;
+
+/// How many of the sessions awaiting the operator a listing shows, newest first.
+pub const LISTED_PENDING_PAIRS: usize = 50;
+
 /// The status a successful finish answers with.
 pub const AWAITING_OPERATOR: &str = "awaiting-operator";
 
@@ -152,6 +160,8 @@ pub enum PairError {
     CommitmentMismatch,
     /// The start repeats or predates the session it would replace.
     Replay,
+    /// The pairing table is full ([`MAX_PENDING_PAIRS`]).
+    Busy,
     /// The retired version-1 route.
     Retired,
     /// The station could not process the request (its core is shutting down).
@@ -172,6 +182,7 @@ impl PairError {
             PairError::NoSession => "no pairing in progress for this address; start again",
             PairError::CommitmentMismatch => "revealed nonce does not open the commitment",
             PairError::Replay => "pairing request already used",
+            PairError::Busy => "pairing is busy; try again in a few minutes",
             PairError::Retired => "pairing protocol v1 is retired; update the app",
             PairError::Unavailable => "station unavailable",
         }

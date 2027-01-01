@@ -108,7 +108,7 @@ use rrn_identity::sealed::{self, SealedBox, TRANSPORT_CONTEXT};
 use crate::clock::Clock;
 use crate::contract_view;
 use crate::dispute_view;
-use crate::events::{self, Event};
+use crate::events::{self, EventPage};
 use crate::gossip::WireEntry;
 use crate::governance_view;
 use crate::inquiry_view;
@@ -289,8 +289,9 @@ pub enum Command {
         reported: bool,
         /// Return a sealed empty batch even with no events (the timeout path).
         force: bool,
-        /// The sealed response, or `None` when there is still nothing.
-        reply: oneshot::Sender<Option<Vec<u8>>>,
+        /// The sealed response, `None` when there is still nothing, or why
+        /// the subscriber gets no answer.
+        reply: oneshot::Sender<Result<Option<Vec<u8>>, ChannelError>>,
     },
     /// Ingest a DTN bundle carried in over the Reticulum transport, the
     /// same front door as `bundle_submit`; reply with the signed delivery-receipt
@@ -659,7 +660,8 @@ impl CoreHandle {
 
     /// Re-polls events for a parked subscriber. `Some` is a sealed response to
     /// return (events, or an empty heartbeat when `force`); `None` means there is
-    /// still nothing and the caller should keep waiting.
+    /// still nothing and the caller should keep waiting. A member unpaired since
+    /// they asked is [`ChannelError::NotPaired`].
     pub async fn poll_events(
         &self,
         member: Address,
@@ -667,7 +669,7 @@ impl CoreHandle {
         binding: ReplyBinding,
         reported: bool,
         force: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>, ChannelError> {
         let (reply, rx) = oneshot::channel();
         if self
             .tx
@@ -681,9 +683,9 @@ impl CoreHandle {
             })
             .is_err()
         {
-            return None;
+            return Err(ChannelError::Unavailable);
         }
-        rx.await.unwrap_or(None)
+        rx.await.unwrap_or(Err(ChannelError::Unavailable))
     }
 
     /// A receiver that fires whenever the log tail advances — the wake signal a
@@ -890,6 +892,9 @@ impl Core {
             Ok(n) => tracing::info!(appended = n, "backfilled member enrollments"),
             Err(e) => tracing::error!(error = %e, "enrollment backfill failed"),
         }
+        // Another member's band is only ever read from the snapshot cache, so
+        // fill it before the first request rather than an interval later.
+        self.do_refresh_reputation();
         while let Ok(cmd) = rx.recv() {
             match std::panic::catch_unwind(AssertUnwindSafe(|| self.dispatch(cmd))) {
                 Ok(ControlFlow::Continue(())) => {}
@@ -6192,6 +6197,11 @@ impl Core {
         // session neither answers nor blocks a new start.
         self.prune_pending(now);
         let address = verified.mobile_address.to_string();
+        // A device already in the table is never refused for its size.
+        if self.pending.len() >= pairing::MAX_PENDING_PAIRS && !self.pending.contains_key(&address)
+        {
+            return Err(PairError::Busy);
+        }
         if let Some(current) = self.pending.get(&address) {
             if current.commitment == verified.commitment {
                 return match &current.stage {
@@ -6388,23 +6398,25 @@ impl Core {
         }
         let last_seen = parse_subscribe_cursor(&envelope.params);
         let member = Address::from_public_key(envelope.signer);
-        let (tail, events, failure) = self.event_batch(&member, last_seen);
+        let page = self.event_page(&member, last_seen);
         // Logged on arrival: the phone may hang up before a parked request is
         // answered.
-        let reported = failure.is_some();
-        if let Some(cause) = failure {
-            log_short_batch(&cause);
+        let reported = page.failure.is_some();
+        if let Some(cause) = &page.failure {
+            log_short_batch(cause);
         }
-        if events.is_empty() {
+        if page.events.is_empty() {
             Ok(SubscribeOutcome::Waiting {
                 member,
-                last_seen,
+                // Not the phone's own number: one past a restored log would
+                // never be sent what arrives while it waits.
+                last_seen: page.cursor,
                 binding,
                 reported,
             })
         } else {
             let sealed = self
-                .seal_subscribe_reply(&binding, tail, events)
+                .seal_subscribe_reply(&binding, page)
                 .ok_or(ChannelError::Sealed)?;
             Ok(SubscribeOutcome::Ready(sealed))
         }
@@ -6412,8 +6424,9 @@ impl Core {
 
     /// Re-polls for a parked subscriber (already authenticated by [`Self::do_subscribe`]).
     /// Returns `Some(sealed)` when there are events, or when `force` (the timeout
-    /// heartbeat — a sealed empty batch advancing the cursor to the tail); `None`
-    /// when there is still nothing and the caller should keep waiting.
+    /// heartbeat — a sealed empty batch); `None` when there is still nothing and
+    /// the caller should keep waiting. A member unpaired while waiting is
+    /// refused.
     fn do_collect_events(
         &self,
         member: Address,
@@ -6421,40 +6434,43 @@ impl Core {
         binding: &ReplyBinding,
         reported: bool,
         force: bool,
-    ) -> Option<Vec<u8>> {
-        let (tail, events, failure) = self.event_batch(&member, last_seen);
-        if events.is_empty() && !force {
-            return None;
+    ) -> Result<Option<Vec<u8>>, ChannelError> {
+        if !self.paired.contains(&member.to_string()) {
+            return Err(ChannelError::NotPaired);
         }
-        if let Some(cause) = failure.filter(|_| !reported) {
-            log_short_batch(&cause);
+        let page = self.event_page(&member, last_seen);
+        if page.events.is_empty() && !force {
+            return Ok(None);
         }
-        self.seal_subscribe_reply(binding, tail, events)
+        if let Some(cause) = page.failure.as_ref().filter(|_| !reported) {
+            log_short_batch(cause);
+        }
+        Ok(self.seal_subscribe_reply(binding, page))
     }
 
-    /// The log tail, `member`'s events past `last_seen` up to it, and why the
-    /// read fell short of them if it did.
-    fn event_batch(&self, member: &Address, last_seen: u64) -> (u64, Vec<Event>, Option<String>) {
-        let (tail, unreadable) = match AppendLog::new(&self.db).tail() {
-            Ok(entry) => (entry.map_or(0, |e| e.seq), None),
-            Err(e) => (0, Some(format!("could not read the log tail: {e}"))),
-        };
-        let (events, failure) =
-            events::events_since(&self.db, member, last_seen, tail, &self.station_pubkey());
-        (tail, events, failure.or(unreadable))
+    /// The next page of `member`'s events past `last_seen`, up to the log tail.
+    fn event_page(&self, member: &Address, last_seen: u64) -> EventPage {
+        match AppendLog::new(&self.db).tail() {
+            Ok(entry) => {
+                let tail = entry.map_or(0, |e| e.seq);
+                events::events_since(&self.db, member, last_seen, tail, &self.station_pubkey())
+            }
+            // No tail to compare the cursor with, so it stays where it is.
+            Err(e) => EventPage {
+                events: Vec::new(),
+                cursor: last_seen,
+                failure: Some(format!("could not read the log tail: {e}")),
+            },
+        }
     }
 
     /// Builds the subscribe response (`{last_seen_event_id, events}` as the
     /// `ResponseEnvelope.result` JSON) answering `binding`, then signs and seals
     /// it through the same path as an `/rpc` reply.
-    fn seal_subscribe_reply(
-        &self,
-        binding: &ReplyBinding,
-        tail: u64,
-        events: Vec<Event>,
-    ) -> Option<Vec<u8>> {
+    fn seal_subscribe_reply(&self, binding: &ReplyBinding, page: EventPage) -> Option<Vec<u8>> {
         let result =
-            serde_json::json!({ "last_seen_event_id": tail, "events": events }).to_string();
+            serde_json::json!({ "last_seen_event_id": page.cursor, "events": page.events })
+                .to_string();
         self.seal_reply(binding, &ResponseEnvelope::ok(binding, result))
     }
 
@@ -7176,9 +7192,7 @@ impl Core {
         let params: Params = serde_json::from_str(&envelope.params)
             .map_err(|e| invalid_params(format!("params not valid JSON: {e}")))?;
         let address = parse_addr(&params.address)?;
-        let now = self.clock.now();
-        let view = reputation_view::address_band(&self.db, &address, now, &self.station_pubkey())
-            .map_err(internal)?;
+        let view = reputation_view::address_band(&self.db, &address).map_err(internal)?;
         serde_json::to_value(view).map_err(internal)
     }
 
@@ -7420,6 +7434,28 @@ impl Core {
         ok(&serde_json::json!({ "contracts": rows }))
     }
 
+    /// Fills the pairing table with `n` sessions awaiting the operator, as of
+    /// `received_at`.
+    #[cfg(test)]
+    pub(crate) fn fill_pending_pairs(&mut self, n: usize, received_at: i64) {
+        let from = self.pending.len();
+        for i in from..from + n {
+            let address = format!("flood-{i:06}");
+            self.pending.insert(
+                address.clone(),
+                PendingPair {
+                    mobile_address: address,
+                    commitment: [0; 32],
+                    requested_at: received_at,
+                    received_at,
+                    stage: PendingStage::AwaitingOperator {
+                        code: "00000-00000".into(),
+                    },
+                },
+            );
+        }
+    }
+
     /// Removes sessions that have spent more than [`pairing::PENDING_TTL_SECS`]
     /// in their current stage.
     fn prune_pending(&mut self, now: i64) {
@@ -7427,25 +7463,36 @@ impl Core {
             .retain(|_, p| now.saturating_sub(p.received_at) <= pairing::PENDING_TTL_SECS);
     }
 
-    /// `pair_list_pending` — the sessions awaiting the operator, each with the
-    /// confirmation code the operator compares with the device's. A session
-    /// still awaiting the device's reveal has no code yet and is not listed.
+    /// `pair_list_pending` — the sessions awaiting the operator, newest first,
+    /// each with the confirmation code the operator compares with the device's.
+    /// Only the newest [`pairing::LISTED_PENDING_PAIRS`] are listed; `total`
+    /// counts them all, and any of them can still be confirmed. A session still
+    /// awaiting the device's reveal has no code yet and is not listed.
     fn m_pair_list_pending(&mut self) -> Result<serde_json::Value, Refusal> {
         let now = self.clock.now();
         self.prune_pending(now);
-        let pending: Vec<_> = self
+        let mut waiting: Vec<_> = self
             .pending
             .values()
             .filter_map(|p| match &p.stage {
-                PendingStage::AwaitingOperator { code } => Some(serde_json::json!({
-                    "address": p.mobile_address,
-                    "code": code,
-                    "age_secs": now.saturating_sub(p.received_at),
-                })),
+                PendingStage::AwaitingOperator { code } => Some((p, code)),
                 PendingStage::AwaitingReveal { .. } => None,
             })
             .collect();
-        ok(&serde_json::json!({ "pending": pending }))
+        let total = waiting.len();
+        waiting.sort_by_key(|(p, _)| std::cmp::Reverse(p.received_at));
+        let pending: Vec<_> = waiting
+            .into_iter()
+            .take(pairing::LISTED_PENDING_PAIRS)
+            .map(|(p, code)| {
+                serde_json::json!({
+                    "address": p.mobile_address,
+                    "code": code,
+                    "age_secs": now.saturating_sub(p.received_at),
+                })
+            })
+            .collect();
+        ok(&serde_json::json!({ "pending": pending, "total": total }))
     }
 
     /// `pair_confirm` — the operator has compared the code in person, and types
@@ -18235,7 +18282,8 @@ mod tests {
             panic!("the subscribe should have parked");
         };
         for force in [false, false, true] {
-            core.do_collect_events(member, last_seen, &binding, reported, force);
+            core.do_collect_events(member, last_seen, &binding, reported, force)
+                .unwrap();
         }
     }
 
