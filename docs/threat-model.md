@@ -1640,9 +1640,13 @@ while the case is open; the payments inside an equivocation's evidence.
 - *Mitigation:* the accused, the members who were to be paid and the jurors of the
   current round read the record and check it on their own device, with
   `signed_record_open` on the phone or `rrn wallet equivocation show` and `rule`,
-  which share one check; `rule` signs nothing until it has shown a checked proof,
-  unless told to with `--without-proof`. Every replica of the scoring re-checks
-  its signatures.
+  which share one check; `rule` signs nothing until it has shown a checked proof
+  of the very offence the case names, unless told to with `--without-proof`.
+  Every replica of the scoring re-checks its signatures.
+- *Threat: the accused writes what the juror reads.* They choose the words in a
+  memo, and what a carried record calls itself.
+- *Mitigation:* `rrn wallet` picks each sentence by what decoded, never by what a
+  record calls itself, and shows their words quoted, on one line and cut short.
 - *Residual:* every other member takes the station's word until a jury rules,
   including a member who asks for a new jury.
 

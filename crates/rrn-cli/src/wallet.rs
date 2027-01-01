@@ -2604,9 +2604,8 @@ impl Wallet {
                 let case = decode_case(v.clone())?;
                 answered_case_id(&case_id, &case)?;
                 let proofs = self.case_proofs(&client, &keypair, &case).await?;
-                v["proof"] = serde_json::to_value(proofs)?;
+                v["proof"] = serde_json::to_value(&proofs)?;
                 crate::emit(fmt, &v, |v| {
-                    let proofs: Vec<Proof> = serde_json::from_value(v["proof"].clone())?;
                     Ok(format!(
                         "{}\n{}",
                         crate::render_equivocation_case(v),
@@ -2643,11 +2642,7 @@ impl Wallet {
                     ),
                 }
                 let proofs = self.case_proofs(&client, &keypair, &case).await?;
-                let shown = display::safe_copy(&serde_json::to_value(&proofs)?);
-                eprintln!(
-                    "{}",
-                    proof::render(&serde_json::from_value::<Vec<Proof>>(shown)?)
-                );
+                eprintln!("{}", proof::render(&proofs));
                 if !without_proof && !proofs.iter().all(Proof::is_checked) {
                     bail!(
                         "not signed: you have not been shown a checked proof of this case; \
@@ -2739,7 +2734,12 @@ impl Wallet {
         let expected = proof::Expected {
             subject: &case.subject,
             basis: case.basis,
+            cert_id: case.cert_id.as_deref(),
+            position: case.position,
         };
+        // A member is sent only their own seat, so one in the panel is theirs.
+        let own = self.address()?.to_string();
+        let has_part = case.subject == own || case.panel.iter().any(|s| s.juror == own);
         let mut records = vec![&case.case_id];
         records.extend(case.attached.iter().filter(|id| **id != case.case_id));
         let mut proofs = Vec::with_capacity(records.len());
@@ -2762,10 +2762,17 @@ impl Wallet {
                 Err(ChannelClientError::Method { code, .. })
                     if code == rrn_station::rpc::INVALID_PARAMS =>
                 {
-                    Proof::Private {
-                        record_id: record.clone(),
+                    let record_id = record.clone();
+                    if has_part {
+                        Proof::Withheld { record_id }
+                    } else {
+                        Proof::Private { record_id }
                     }
                 }
+                Err(ChannelClientError::Method { message, .. }) => Proof::Failed {
+                    record_id: record.clone(),
+                    why: format!("the station could not give it: {message}"),
+                },
                 Err(e) => return Err(self.channel_error(e)),
             });
         }
