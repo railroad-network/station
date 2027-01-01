@@ -3170,7 +3170,7 @@ impl Wallet {
         let answers = self.read_answers(files)?;
         let mut applied = 0usize;
         let mut for_another_member = 0usize;
-        let mut from_another_station = 0usize;
+        let mut refused = Vec::new();
         if !answers.is_empty() {
             let keypair = self.unlock()?;
             for answer in answers {
@@ -3180,8 +3180,8 @@ impl Wallet {
                         for_another_member += 1;
                         continue;
                     }
-                    Opening::AnotherStations => {
-                        from_another_station += 1;
+                    Opening::Refused(why) => {
+                        refused.push(why);
                         continue;
                     }
                 };
@@ -3201,14 +3201,20 @@ impl Wallet {
         }
         crate::emit(
             fmt,
-            &json!({ "applied": applied, "for_another_member": for_another_member }),
+            &json!({
+                "applied": applied,
+                "for_another_member": for_another_member,
+                "refused": refused.len(),
+            }),
             |_| Ok(format!("{applied} receipt outcome(s) applied")),
         )?;
-        if from_another_station > 0 {
+        if !refused.is_empty() {
+            let count = refused.len();
+            refused.sort();
+            refused.dedup();
             bail!(
-                "{from_another_station} receipt(s) here are not signed by the pinned station, so \
-                 they were not applied. If you exported with `--to`, only a wallet that names that \
-                 station reads its answer"
+                "{count} receipt(s) here were not applied: {}",
+                refused.join("; ")
             );
         }
         Ok(())
@@ -3226,10 +3232,14 @@ impl Wallet {
                 Ok(opened) => return Ok(Opening::Mine(opened)),
                 Err(DeliveryError::NotForThisKey) => return Ok(Opening::AnotherMembers),
                 Err(DeliveryError::NotFromStation) => {}
-                Err(e) => bail!("malformed delivery receipt: {e}"),
+                Err(e) => return Ok(Opening::Refused(format!("malformed delivery receipt: {e}"))),
             }
         }
-        Ok(Opening::AnotherStations)
+        Ok(Opening::Refused(
+            "receipt is not signed by the pinned station. If you exported with `--to`, only a \
+             wallet that names that station reads its answer"
+                .into(),
+        ))
     }
 
     /// Says so when a refusal of one of this wallet's records answers a delivery
@@ -4715,8 +4725,8 @@ fn signed_record_envelope<T: Clone + Into<CBOR>>(signed: &SignedPayload<T>) -> V
 enum Opening {
     Mine(OpenedAnswer),
     AnotherMembers,
-    /// Sealed to this member, and signed by no station this wallet names.
-    AnotherStations,
+    /// Sealed to this member and not to be applied, with why.
+    Refused(String),
 }
 
 /// Which presentation a receipt answers.

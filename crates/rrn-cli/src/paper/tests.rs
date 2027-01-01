@@ -150,6 +150,27 @@ fn read_payloads_dedups_rescan_and_reports_bad_lines() {
     );
 }
 
+fn read(lines: &[&str]) -> Vec<Payload> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scanned.txt");
+    std::fs::write(&path, lines.join("\n")).unwrap();
+    read_payloads(&[path]).unwrap()
+}
+
+#[test]
+fn a_rejected_line_keeps_the_pages_already_read() {
+    let pages = encode_chunks(PaperKind::Bundle, &[1; 1000]).unwrap();
+    let misread = format!("{}!", pages[1]);
+    let found = read(&[&pages[0], &misread, &pages[1]]);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].bytes.is_some());
+
+    // With no good copy of the page, it is reported once, as incomplete.
+    let found = read(&[&pages[0], &misread]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].missing, [2]);
+}
+
 // --- `show` pins station-signed artifacts to `--station` -------------------
 
 use rrn_crypto::hash::Hash;

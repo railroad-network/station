@@ -345,6 +345,50 @@ fn confirmation_bundle(member: &Keypair, proposal: TransactionId, now: i64) -> B
     Bundle::new(vec![EntryEnvelope::from_signed(&entry)], now)
 }
 
+/// A misread line that was then scanned again, and a damaged card in the same
+/// pile, are no reason to go back to a member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rescan_and_a_damaged_card_do_not_fail_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    write_config(dir.path());
+    let station = Station::open(StationParams {
+        data_dir: dir.path().to_path_buf(),
+        passphrase: PASSPHRASE.into(),
+        clock: Clock::manual(1_000_000),
+    })
+    .await
+    .unwrap();
+    let socket = station.socket_path().to_path_buf();
+
+    let proposal = TransactionId(Hash::from_bytes([7; 32]));
+    let bundle = confirmation_bundle(&Keypair::generate(), proposal, 1_000_000);
+    let delivery = SealedDelivery::seal(&bundle, &station_key(dir.path())).unwrap();
+    let good = encode_chunks(PaperKind::Bundle, delivery.as_bytes())
+        .unwrap()
+        .remove(0);
+    let mut misread = good.clone().into_bytes();
+    let at = misread.len() - 5;
+    misread[at] = if misread[at] == b'A' { b'B' } else { b'A' };
+    let pile = [
+        String::from_utf8(misread).unwrap(),
+        format!("\u{feff}{good}"),
+        "rrncert:!!not-base64!!".to_string(),
+    ];
+    let sheets = dir.path().join("pile.txt");
+    std::fs::write(&sheets, pile.join("\n")).unwrap();
+
+    let path = sheets.to_str().unwrap().to_string();
+    let said =
+        tokio::task::spawn_blocking(move || rrn_json(&socket, &["paper", "ingest", "--in", &path]))
+            .await
+            .unwrap();
+    let results = said["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{said}");
+    assert!(results.iter().any(|r| r["ingested"] == true), "{said}");
+    station.shutdown().await;
+}
+
 /// Each sheet a station does not take says what it may be, and the others in the
 /// same pile are still ingested.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

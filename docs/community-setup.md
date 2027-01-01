@@ -1273,8 +1273,10 @@ others in the same pile, and ends with an error:
   wallet station` if it differs, and exports again.
 - **Made by an older wallet and not sealed.** The member updates `rrn` and
   exports again.
-- **Damaged**, or in a form your station does not read. The member exports
-  again; for the second, update the station too.
+- **Damaged** or **missing pages**. Scan the sheet again, every page of it; if
+  that does not help, the member prints or exports again.
+- In a **form your station does not read**. Update the station; the member
+  exports again if the sheet was damaged.
 
 Their wallet still holds the records, so nothing is lost but the trip.
 
@@ -1812,8 +1814,9 @@ members; four hours. Take a `station backup` first.
 2. Lose one member's sheet on the way (expect: the others land; that member's
    `rrn wallet status` still lists the sheet, and they export again).
 3. Re-scan the same sheet twice (expect: same receipt, nothing double-counted).
-4. Edit one character of a QR payload line before ingest (expect: that sheet is
-   not ingested and is called damaged; the others are).
+4. Edit one character near the end of a one-page sheet's QR payload line before
+   ingest (expect: that sheet is not ingested and is called damaged; the others
+   are).
 5. Try to co-sign the emergency declaration with a phone that is not in the
    electorate (expect: refused).
 

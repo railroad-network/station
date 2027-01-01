@@ -238,11 +238,12 @@ impl PayloadKind {
 /// payloads: multi-part `rrnp:` chunks reassembled per id, single QRs standalone.
 /// Order-independent; a re-scanned complete group is ignored (idempotent), and a
 /// malformed line becomes a reported error payload rather than aborting the run —
-/// one mangled QR must never hide the good payloads beside it.
+/// one mangled QR must never hide the good payloads beside it. A payload is
+/// reported once, and not at all as damaged if a later line completes it.
 fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
     // Multi-part groups keyed by id8, in first-seen order.
     let mut order: Vec<String> = Vec::new();
-    let mut groups: std::collections::HashMap<String, (PaperReassembler, usize)> =
+    let mut groups: std::collections::HashMap<String, (PaperReassembler, usize, PayloadKind)> =
         std::collections::HashMap::new();
     // id8s already completed — later duplicate chunks for them are dropped, so a
     // re-scanned sheet does not resurrect a phantom "incomplete" group.
@@ -253,15 +254,17 @@ fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
         let text =
             std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
         for raw in text.lines() {
-            let line = raw.trim();
+            // Some editors start a file with a byte-order mark.
+            let line = raw.trim_start_matches('\u{feff}').trim();
             if line.is_empty() {
                 continue;
             }
             match classify(line) {
                 PaperPayloadKind::Multipart => {
-                    let Some((_, id8, _, count)) = parse_multipart_header(line) else {
+                    let Some((letter, id8, _, count)) = parse_multipart_header(line) else {
                         out.push(error_payload(
                             paper::payload_id8(line.as_bytes()),
+                            PayloadKind::Unknown,
                             "malformed multipart chunk header",
                         ));
                         continue;
@@ -269,9 +272,11 @@ fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
                     if done.contains(&id8) {
                         continue; // already reassembled; ignore the re-scan
                     }
-                    let (reass, _) = groups.entry(id8.clone()).or_insert_with(|| {
+                    let claimed = PaperKind::from_letter(&letter.to_string())
+                        .map_or(PayloadKind::Unknown, kind_of);
+                    let (reass, _, _) = groups.entry(id8.clone()).or_insert_with(|| {
                         order.push(id8.clone());
-                        (PaperReassembler::new(), count)
+                        (PaperReassembler::new(), count, claimed)
                     });
                     match reass.accept(line) {
                         Ok(Some((kind, bytes))) => {
@@ -289,9 +294,14 @@ fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            out.push(error_payload(id8.clone(), &format!("chunk rejected: {e}")));
-                            groups.remove(&id8);
-                            order.retain(|o| o != &id8);
+                            let why = format!("chunk rejected: {e}");
+                            out.push(error_payload(id8.clone(), claimed, &why));
+                            // The pages already read stay, unless none were or
+                            // they do not add up to their id.
+                            if reass.missing().is_none() {
+                                groups.remove(&id8);
+                                order.retain(|o| o != &id8);
+                            }
                         }
                     }
                 }
@@ -300,13 +310,21 @@ fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
         }
     }
 
-    // Any groups still open are incomplete — report their missing chunks. Their
-    // wire kind is unknown until completion, so report the group generically.
+    let mut reported = std::collections::HashSet::new();
+    out.retain(|p| {
+        p.note.is_none()
+            || (!done.contains(&p.id8)
+                && !groups.contains_key(&p.id8)
+                && reported.insert(p.id8.clone()))
+    });
+
+    // Any groups still open are incomplete — report their missing chunks, under
+    // the kind their header claims.
     for id8 in order {
-        if let Some((re, count)) = groups.remove(&id8) {
+        if let Some((re, count, kind)) = groups.remove(&id8) {
             out.push(Payload {
                 id8,
-                kind: PayloadKind::Unknown,
+                kind,
                 bytes: None,
                 missing: re.missing().unwrap_or_default(),
                 count,
@@ -318,10 +336,10 @@ fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
 }
 
 /// A payload that could not be recovered from its line(s), carrying the reason.
-fn error_payload(id8: String, note: &str) -> Payload {
+fn error_payload(id8: String, kind: PayloadKind, note: &str) -> Payload {
     Payload {
         id8,
-        kind: PayloadKind::Unknown,
+        kind,
         bytes: None,
         missing: Vec::new(),
         count: 1,
@@ -347,15 +365,24 @@ fn single_payload(line: &str, kind: PaperPayloadKind) -> Payload {
     let (kind, bytes) = match kind {
         PaperPayloadKind::Certificate => match decode_certificate(line) {
             Ok(bytes) => (PayloadKind::Certificate, Some(bytes)),
-            Err(e) => return error_payload(id8, &format!("bad certificate QR: {e}")),
+            Err(e) => {
+                let why = format!("bad certificate QR: {e}");
+                return error_payload(id8, PayloadKind::Certificate, &why);
+            }
         },
         PaperPayloadKind::SpendVoucher => match decode_spend_voucher(line) {
             Ok(v) => (PayloadKind::SpendVoucher, Some(v.encode())),
-            Err(e) => return error_payload(id8, &format!("bad spend voucher QR: {e}")),
+            Err(e) => {
+                let why = format!("bad spend voucher QR: {e}");
+                return error_payload(id8, PayloadKind::SpendVoucher, &why);
+            }
         },
         PaperPayloadKind::PaymentNote => match decode_payment_note(line) {
             Ok(bytes) => (PayloadKind::PaymentNote, Some(bytes)),
-            Err(e) => return error_payload(id8, &format!("bad payment note QR: {e}")),
+            Err(e) => {
+                let why = format!("bad payment note QR: {e}");
+                return error_payload(id8, PayloadKind::PaymentNote, &why);
+            }
         },
         PaperPayloadKind::Address | PaperPayloadKind::AddressUri => {
             (PayloadKind::Address, Some(line.as_bytes().to_vec()))
@@ -958,18 +985,30 @@ async fn cmd_ingest(
     let mut not_taken = 0usize;
 
     for p in &payloads {
-        if !p.missing.is_empty() {
-            let why = format!(
-                "incomplete: missing page(s) {:?} of {}. Scan them, or have the member print or \
-                 export again",
-                p.missing, p.count
-            );
+        if !p.missing.is_empty() || p.note.is_some() {
+            let why = match &p.note {
+                Some(note) => {
+                    format!(
+                        "damaged ({note}). Scan it again, or have the member print or export again"
+                    )
+                }
+                None => format!(
+                    "incomplete: missing page(s) {:?} of {}. Scan them, or have the member print \
+                     or export again",
+                    p.missing, p.count
+                ),
+            };
             text.push_str(&format!(
-                "[{}] not ingested: {why}\n",
-                display::one_line(&p.id8)
+                "[{}] {} — not ingested: {}\n",
+                display::one_line(&p.id8),
+                p.kind.label(),
+                display::one_line(&why)
             ));
             results.push(json!({ "id8": p.id8, "ingested": false, "reason": why }));
-            not_taken += 1;
+            // A damaged card or receipt was never going to be ingested.
+            if matches!(p.kind, PayloadKind::Delivery | PayloadKind::Unknown) {
+                not_taken += 1;
+            }
             continue;
         }
         match p.kind {
@@ -1033,20 +1072,6 @@ async fn cmd_ingest(
                     "ingested": false,
                     "reason": "receipt-display-only",
                 }));
-            }
-            // What could not be read may have been a delivery.
-            _ if p.note.is_some() => {
-                let note = p.note.as_deref().unwrap_or_default();
-                let why = format!(
-                    "damaged ({note}). Scan it again, or have the member print or export again"
-                );
-                text.push_str(&format!(
-                    "[{}] not ingested: {}\n",
-                    display::one_line(&p.id8),
-                    display::one_line(&why)
-                ));
-                results.push(json!({ "id8": p.id8, "ingested": false, "reason": why }));
-                not_taken += 1;
             }
             other => {
                 text.push_str(&format!(

@@ -35,7 +35,9 @@ use rrn_ledger::settlement::SettlementConfig;
 use rrn_ledger::state::{LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::{SignedProposal, TransactionId, TransactionProposal};
 use rrn_protocol::bundle::{Bundle, EntryEnvelope};
-use rrn_protocol::delivery::{SealedAnswer, SealedDelivery, MAX_DELIVERY_BYTES};
+use rrn_protocol::delivery::{
+    SealedAnswer, SealedDelivery, ANSWER_CONTEXT, ANSWER_FIRST_BYTE, MAX_DELIVERY_BYTES,
+};
 use rrn_protocol::outbox::OutboxEntry;
 use rrn_protocol::paper::{self, PaperKind, PaperReassembler, SpendVoucher};
 use rrn_protocol::receipt::{self, DeliveryReceipt, Disposition, Outcome};
@@ -5409,9 +5411,15 @@ async fn another_stations_answer_does_not_hold_back_the_rest() {
     );
     let member = member_key(&o.payer).public_key();
     let theirs = SealedAnswer::seal(&receipt, &member, None).unwrap();
-    let file = o.dir.path().join("both.txt");
+    // And one for this member that holds no receipt at all.
+    let mut junk = vec![ANSWER_FIRST_BYTE];
+    junk.extend_from_slice(&[0; 32]);
+    let boxed = rrn_identity::sealed::seal(&member, &[1, 0x80], ANSWER_CONTEXT).unwrap();
+    junk.extend_from_slice(&boxed.to_bytes());
+    let file = o.dir.path().join("all.txt");
     let mine = reply["answers_hex"][0].as_str().unwrap();
-    std::fs::write(&file, format!("{}\n{mine}\n", hex(theirs.as_bytes()))).unwrap();
+    let lines = [hex(&junk), hex(theirs.as_bytes()), mine.to_string()];
+    std::fs::write(&file, lines.join("\n")).unwrap();
 
     let args = ["receipts", "apply", "--in", file.to_str().unwrap()];
     let said = wfail(&o.payer, Some(PASS), &args).await;

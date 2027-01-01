@@ -4881,8 +4881,8 @@ availability of the single-threaded core.
 - *Residual:* these are admission rules; replay never applies them, so a record
   already on a log stays at full size. They bound each record, **not how many a
   member writes**. An entry refused for size is not recorded, so it is also not
-  evidence of an outbox fork. Bundles that arrive over the operator socket, by
-  radio or by SMS carry no authenticated courier to log. Carrying a record
+  evidence of an outbox fork. What arrives over the operator socket, by radio or
+  by SMS has no authenticated sender beyond its entries' signatures. Carrying a record
   already on the log again records its envelope again, at any size, once per
   author and position. A founding charter is not size-limited, so a member's
   amendment of one near the ceiling must cut text to fit.
