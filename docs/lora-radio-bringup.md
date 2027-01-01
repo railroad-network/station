@@ -5,9 +5,10 @@ station traffic over the air. Radio is one of the offline transports Railroad
 Network can fall back to when the internet is unavailable.
 
 The transport layer is carrier-agnostic: the station moves the same signed records
-and paces them the same way whether they travel over TCP or over a radio. Moving from a TCP link to a real radio is therefore a **firmware and
-configuration change, not a code change** — nothing in the transport or the
-delay-tolerant sync engine changes.
+and paces them the same way whether they travel over TCP or over a radio. Moving
+from a TCP link to a real radio is therefore a **firmware and configuration
+change, not a code change** — nothing in the transport or the delay-tolerant sync
+engine changes.
 
 The steps below involve physical hardware — flashing firmware and testing over the
 air — so they are run by hand. This guide is the checklist for that work.
@@ -174,8 +175,8 @@ leaves room for the replies and for another busy station. Your own
 
 These are formula values, printed by `python3 scripts/radio-airtime.py`, for
 125 kHz and coding rate 4/5. They stay formula values until the field test (§5)
-measures them. Frame sizes were measured between two `rnsd` over local TCP; a
-radio link may divide them differently.
+measures them. Frame sizes were measured between two `rnsd` over local TCP held
+to the radio's packet size.
 
 | Setting | Raw bit rate | One 480-byte frame and its answers | Default pace, frame bytes a second | A 2 kB message at that pace |
 |---|---|---|---|---|
@@ -318,7 +319,7 @@ are minute-scale because radio is slow.
   templates the RNode stanza when `[lora.rnode]` is present. If the station had
   already run before you added `[lora.rnode]`, its Reticulum config was written
   without a radio and is never regenerated — delete `<data_dir>/reticulum/config`
-  (or add the stanza by hand, with the lines in §3) and restart.
+  (or add the stanza by hand) and restart.
 
 ## 5. Field acceptance checklist
 

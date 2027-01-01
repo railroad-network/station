@@ -191,10 +191,7 @@ def main():
 
     threading.Thread(target=announce_loop, daemon=True).start()
 
-    # The station sends a frame again when it has not heard about it, and on a
-    # busy channel the first copy is often still waiting here, where a second
-    # would only spend airtime.
-    unfinished = {}
+    held_by_lxmf = {}
 
     # Outbound loop: drain stdin, send each frame over LXMF.
     stdin = sys.stdin.buffer
@@ -227,15 +224,15 @@ def main():
             LXMF.LXMessage.CANCELLED,
             LXMF.LXMessage.FAILED,
         )
-        unfinished = {k: m for k, m in unfinished.items() if m.state not in finished}
-        if (dest_hash, frame) in unfinished:
+        held_by_lxmf = {k: m for k, m in held_by_lxmf.items() if m.state not in finished}
+        if (dest_hash, frame) in held_by_lxmf:
             report_dropped(dest_hash, frame)
             continue
         dest = RNS.Destination(
             recipient, RNS.Destination.OUT, RNS.Destination.SINGLE, "lxmf", "delivery"
         )
         lxm = LXMF.LXMessage(dest, source, frame, desired_method=LXMF.LXMessage.DIRECT)
-        unfinished[(dest_hash, frame)] = lxm
+        held_by_lxmf[(dest_hash, frame)] = lxm
         router.handle_outbound(lxm)
 
 

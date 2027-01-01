@@ -657,8 +657,6 @@ pub fn render_reticulum_config(
     s
 }
 
-/// The radio's airtime limit for a duty cycle, and no lines without one, which
-/// also leaves Reticulum's own cap on repeating others' announcements.
 fn airtime_limit_keys(duty_cycle_percent: Option<f64>) -> Vec<String> {
     let Some(long) = duty_cycle_percent else {
         return Vec::new();

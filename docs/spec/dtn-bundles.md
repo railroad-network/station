@@ -279,7 +279,7 @@ either rejects a receipt carrying that slug.
 ## 7. Constrained-carrier transport (ADR-0013, ADR-0026)
 
 When bundles and receipts move over a *constrained* carrier — the Reticulum
-sidecar, and behind it LoRa at a few hundred bytes a second at best — three
+sidecar, and behind it LoRa, from a few bytes to a few thousand a second — three
 things ride on top of the framing
 layer (`rrn_protocol::framing`). All of this is carrier-agnostic: it moves
 opaque frames and never inspects a sealed/signed payload.

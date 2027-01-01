@@ -276,33 +276,26 @@ struct CachedSend {
     /// that has gone silent is *eventually* abandoned. Our own pokes do **not**
     /// refresh it (or the cache would live forever — a real bug).
     last_activity_at: i64,
-    /// When a chunk of this payload was last handed to the carrier, or a poke
-    /// last considered — the poke cadence anchor, distinct from the TTL anchor
-    /// above.
-    last_poke_at: i64,
+    last_sent_or_considered_at: i64,
     pokes: u32,
 }
 
 struct InboundState {
     source: Endpoint,
-    /// When a new chunk last arrived or the missing ones were last asked for.
-    /// The next request waits from here: chunks a sender has handed to a busy
-    /// carrier are late, not lost.
-    quiet_since: i64,
+    last_progress_or_request_at: i64,
     requests_since_progress: u32,
     carrier_drops_given_back: u32,
     missing_seen: usize,
 }
 
 impl InboundState {
-    /// Restarts the request count and the quiet wait when a chunk has arrived.
     /// Only a shrinking `missing` counts: a duplicate chunk does not re-arm a
     /// payload that has spent its cap.
-    fn note_missing(&mut self, missing_now: usize, now: i64) {
+    fn restart_wait_on_progress(&mut self, missing_now: usize, now: i64) {
         if missing_now < self.missing_seen {
             self.requests_since_progress = 0;
             self.carrier_drops_given_back = 0;
-            self.quiet_since = now;
+            self.last_progress_or_request_at = now;
         }
         self.missing_seen = missing_now;
     }
@@ -508,7 +501,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
                 chunks: chunks.clone(),
                 lane,
                 last_activity_at: now,
-                last_poke_at: now,
+                last_sent_or_considered_at: now,
                 pokes: 0,
             },
         );
@@ -561,7 +554,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
             if let Some(cached) = framing::frame_payload_id(&frame)
                 .and_then(|pid| self.outbound.get_mut(&(to.clone(), pid)))
             {
-                cached.last_poke_at = now;
+                cached.last_sent_or_considered_at = now;
             }
             let _ = self.transport.send(&to, frame);
         }
@@ -608,7 +601,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
                                 {
                                     self.inbound.entry(pid).or_insert(InboundState {
                                         source: from.clone(),
-                                        quiet_since: now,
+                                        last_progress_or_request_at: now,
                                         requests_since_progress: 0,
                                         carrier_drops_given_back: 0,
                                         missing_seen: usize::MAX,
@@ -752,8 +745,8 @@ impl<T: FrameTransport> DtnSyncer<T> {
                     continue;
                 }
             };
-            state.note_missing(missing.len(), now);
-            let due = now.saturating_sub(state.quiet_since)
+            state.restart_wait_on_progress(missing.len(), now);
+            let due = now.saturating_sub(state.last_progress_or_request_at)
                 >= backoff_secs(interval, state.requests_since_progress);
             if state.requests_since_progress >= MAX_REQUESTS_PER_PAYLOAD
                 || !due
@@ -763,7 +756,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
             {
                 continue;
             }
-            state.quiet_since = now;
+            state.last_progress_or_request_at = now;
             state.requests_since_progress += 1;
             missing.truncate(cap);
             requests.push((state.source.clone(), *pid, missing));
@@ -783,7 +776,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
     }
 
     fn poke_due(&self, c: &CachedSend, now: i64) -> bool {
-        now.saturating_sub(c.last_poke_at)
+        now.saturating_sub(c.last_sent_or_considered_at)
             >= backoff_secs(self.config.resend_interval_secs, c.pokes)
     }
 
@@ -809,7 +802,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
                 }
             }
             if let Some(c) = self.outbound.get_mut(&(to, pid)) {
-                c.last_poke_at = now;
+                c.last_sent_or_considered_at = now;
                 if poked {
                     c.pokes = c.pokes.saturating_add(1);
                 }
@@ -1030,9 +1023,7 @@ mod tests {
         let mut got = None;
         let mut a_acked = false;
         for now in 1..=20000 {
-            // The station's hourly re-send of an undelivered push, which is what
-            // rescues a partial that has spent its requests.
-            if got.is_none() && now % 3_600 == 0 {
+            if got.is_none() && now % LoraSection::default().push_rescan_secs == 0 {
                 assert!(a.send(
                     &ep_b,
                     PayloadKind::Bundle,
@@ -1111,8 +1102,6 @@ mod tests {
         );
     }
 
-    /// Takes frames at once and puts them on air one at a time, as a radio
-    /// behind its own queue does.
     struct QueuedTransport {
         air: LoopbackTransport,
         queue: Mutex<std::collections::VecDeque<(Endpoint, Vec<u8>)>>,
@@ -1241,7 +1230,6 @@ mod tests {
         assert_eq!(PayloadKind::from_tag(0xFF), None);
     }
 
-    /// The 2.5 B/s of a radio held to a 1 % duty cycle, where a flood hurts most.
     fn scarce_lora() -> LoraSection {
         LoraSection {
             raw_bytes_per_sec: Some(250.0),

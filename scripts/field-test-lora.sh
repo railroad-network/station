@@ -100,9 +100,6 @@ else
   esac
 fi
 
-# Radio is slow (tens of bytes a second, and far fewer at a high spreading factor
-# or under a duty cycle), so a cross-node exchange can take minutes. Poll gently;
-# budget generously.
 DELIVERY_TIMEOUT=600       # max seconds to wait for a bundle + its receipt
 POLL_SECONDS=5
 

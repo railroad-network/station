@@ -4996,8 +4996,8 @@ correctness of identity→destination routing.
 #### Denial of service — announce storms, jamming, and backpressure
 
 - *Threat:* Reticulum's own announces/path-requests, or a flood of low-value
-  traffic, crowd a channel of a few hundred bytes a second and starve ledger
-  traffic; or a radio jammer denies the link outright.
+  traffic, crowd a slow shared channel and starve ledger traffic; or a radio
+  jammer denies the link outright.
 - *Mitigation:* the airtime budgeter drains **strict priority** — economic
   (tx/cert/receipt) before governance before bulk — so money keeps moving under
   load; economic frames are never dropped (backpressure is surfaced to the caller,

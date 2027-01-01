@@ -8,14 +8,11 @@ guide does that.
 Time on air is Semtech's LoRa formula, with the preamble length, one header byte
 per LoRa packet and the split into two LoRa packets that RNode firmware 1.86
 uses. Packet sizes were measured between two `rnsd` 1.5.2 instances over local
-TCP held to the radio's packet size, where a radio link may cut large transfers
-differently.
-
-`--rates` prints the default pace for every radio setting, which a test compares
-with the station's own figures.
+TCP held to the radio's packet size.
 """
+import argparse
+import collections
 import math
-import sys
 
 BANDWIDTH_HZ = 125_000
 CODING_RATE = 5  # 4/5
@@ -40,9 +37,12 @@ ANNOUNCE_CAP_PERCENT = 2
 FRAME_BYTES = 480
 SENDER_PACKETS = (195, 483, 211)
 ANSWER_PACKETS = (115, 83)
-# The most of the channel a station takes by default.
 CHANNEL_SHARE = 0.5
 MESSAGE_BYTES = 2000
+
+FrameRates = collections.namedtuple(
+    "FrameRates", "on_air_bytes_per_sec shared_channel_bytes_per_sec"
+)
 
 
 def lora_packet_seconds(payload, sf, bandwidth_hz=BANDWIDTH_HZ, coding_rate=CODING_RATE):
@@ -67,11 +67,11 @@ def frame_seconds(packets, sf, bandwidth_hz=BANDWIDTH_HZ, coding_rate=CODING_RAT
 
 
 def frame_rates(sf, bandwidth_hz=BANDWIDTH_HZ, coding_rate=CODING_RATE):
-    """Frame bytes a second: on the sender's own time on air, and the default
-    pace, its share of the channel with the answers counted."""
     sending = frame_seconds(SENDER_PACKETS, sf, bandwidth_hz, coding_rate)
     answers = frame_seconds(ANSWER_PACKETS, sf, bandwidth_hz, coding_rate)
-    return FRAME_BYTES / sending, CHANNEL_SHARE * FRAME_BYTES / (sending + answers)
+    return FrameRates(
+        FRAME_BYTES / sending, CHANNEL_SHARE * FRAME_BYTES / (sending + answers)
+    )
 
 
 def percent_of_an_hour(seconds):
@@ -121,8 +121,8 @@ def main():
                 name(sf),
                 f"{bit_rate(sf) / 1000:.1f} kbit/s",
                 f"{frame_seconds(SENDER_PACKETS + ANSWER_PACKETS, sf):.1f} s on air",
-                f"{frame_rates(sf)[1]:.0f}",
-                duration(MESSAGE_BYTES / frame_rates(sf)[1]),
+                f"{frame_rates(sf).shared_channel_bytes_per_sec:.0f}",
+                duration(MESSAGE_BYTES / frame_rates(sf).shared_channel_bytes_per_sec),
             )
             for sf in SPREADING_FACTORS
         ),
@@ -141,12 +141,18 @@ def print_rates():
     for sf in range(7, 13):
         for bandwidth_hz in (125_000, 250_000, 500_000):
             for coding_rate in range(5, 9):
-                own, pace = frame_rates(sf, bandwidth_hz, coding_rate)
-                print(sf, bandwidth_hz, coding_rate, repr(own), repr(pace))
+                on_air, shared = frame_rates(sf, bandwidth_hz, coding_rate)
+                print(sf, bandwidth_hz, coding_rate, repr(on_air), repr(shared))
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--rates"]:
+    parser = argparse.ArgumentParser(description="LoRa airtime figures for a station's radio")
+    parser.add_argument(
+        "--rates",
+        action="store_true",
+        help="print the on-air and shared-channel bytes a second for SF7 to SF12",
+    )
+    if parser.parse_args().rates:
         print_rates()
     else:
         main()

@@ -1,7 +1,5 @@
-//! How many frame bytes a second a LoRa radio carries, worked out from its
-//! settings, for the station to pace itself by. Frames handed over faster than
-//! the radio sends them wait in its queue, and past about 6 kB it drops them
-//! without saying. `scripts/radio-airtime.py` computes the same figures.
+//! Frames handed over faster than the radio sends them wait in its queue, and
+//! past about 6 kB it drops them without saying.
 
 /// What one 480-byte frame puts on air over an open Reticulum link: the
 /// sender's packets, and the other side's answers, as measured between two
@@ -10,16 +8,11 @@ const SENDER_PACKETS: [u32; 3] = [195, 483, 211];
 const ANSWER_PACKETS: [u32; 2] = [115, 83];
 const FRAME_BYTES: f64 = 480.0;
 
-/// The most of the channel a station takes by default. The radio cannot listen
-/// while it sends, so the rest is for hearing the answers and for another busy
-/// station.
 const CHANNEL_SHARE: f64 = 0.5;
 
 pub(crate) struct FrameRates {
-    /// What one second of this station's own time on air carries.
-    pub per_second_on_air: f64,
-    /// [`CHANNEL_SHARE`] of what the channel carries with the answers counted.
-    pub channel_share: f64,
+    pub on_air_bytes_per_sec: f64,
+    pub shared_channel_bytes_per_sec: f64,
 }
 
 pub(crate) fn frame_rates(spreading_factor: u8, bandwidth_hz: u64, coding_rate: u8) -> FrameRates {
@@ -31,8 +24,9 @@ pub(crate) fn frame_rates(spreading_factor: u8, bandwidth_hz: u64, coding_rate: 
     };
     let sending = seconds(&SENDER_PACKETS);
     FrameRates {
-        per_second_on_air: FRAME_BYTES / sending,
-        channel_share: CHANNEL_SHARE * FRAME_BYTES / (sending + seconds(&ANSWER_PACKETS)),
+        on_air_bytes_per_sec: FRAME_BYTES / sending,
+        shared_channel_bytes_per_sec: CHANNEL_SHARE * FRAME_BYTES
+            / (sending + seconds(&ANSWER_PACKETS)),
     }
 }
 
@@ -100,8 +94,8 @@ mod tests {
             let rates = frame_rates(sf, bw, cr);
             let close =
                 |ours: f64, theirs: &str| (ours - theirs.parse::<f64>().unwrap()).abs() < 1e-9;
-            assert!(close(rates.per_second_on_air, next()), "{row}");
-            assert!(close(rates.channel_share, next()), "{row}");
+            assert!(close(rates.on_air_bytes_per_sec, next()), "{row}");
+            assert!(close(rates.shared_channel_bytes_per_sec, next()), "{row}");
         }
     }
 }

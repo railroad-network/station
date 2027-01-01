@@ -4,7 +4,7 @@ This is an **execution runbook** for the LoRa radio field-acceptance run — the
 checklist in `docs/lora-radio-bringup.md §5`. It is written to be followed step-by-step by a
 an automated agent session running on **each** of two machines, one radio per machine. It is the
 operational companion to `docs/lora-radio-bringup.md` (the reference: firmware, config keys,
-compliance table); when the two disagree, that guide and the ADRs win.
+frequency and power table); when the two disagree, that guide and the ADRs win.
 
 The goal is the acceptance **PASS**: a signed bundle crosses one station to the other **over
 LoRa only**, is ingested, and its station-signed delivery receipt returns — with no manual

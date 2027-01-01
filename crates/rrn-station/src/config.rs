@@ -273,8 +273,8 @@ pub struct LoraSection {
     pub raw_bytes_per_sec: Option<f64>,
     /// The share of time the radio may be on air, as a **percentage** (`1.0` =
     /// 1%). For an operator who has to follow a local transmit rule: it slows
-    /// the pace and becomes the radio's own airtime limit. Absent, neither is
-    /// limited.
+    /// the pace and becomes the radio's own airtime limit in a Reticulum config
+    /// the station generates. Absent, there is no limit.
     #[serde(default)]
     pub duty_cycle_percent: Option<f64>,
     /// Token-bucket burst ceiling in bytes — the largest catch-up burst after an
@@ -397,15 +397,22 @@ impl LoraSection {
     /// The [`AirtimeBudget`](rrn_protocol::airtime::AirtimeBudget) this section
     /// describes.
     pub fn budget(&self) -> rrn_protocol::airtime::AirtimeBudget {
-        rrn_protocol::airtime::AirtimeBudget::from_duty_cycle(
-            self.raw_bytes_per_sec
-                .unwrap_or_else(|| self.default_raw_bytes_per_sec()),
-            self.duty_cycle_percent.unwrap_or(100.0),
-            self.burst_bytes,
-        )
+        let percent = self.duty_cycle_percent.unwrap_or(100.0);
+        let sustained_bytes_per_sec = match self.raw_bytes_per_sec {
+            Some(raw) => raw * percent / 100.0,
+            None => {
+                let rates = self.frame_rates();
+                (rates.on_air_bytes_per_sec * percent / 100.0)
+                    .min(rates.shared_channel_bytes_per_sec)
+            }
+        };
+        rrn_protocol::airtime::AirtimeBudget {
+            sustained_bytes_per_sec,
+            burst_bytes: self.burst_bytes,
+        }
     }
 
-    fn default_raw_bytes_per_sec(&self) -> f64 {
+    fn frame_rates(&self) -> crate::lora_airtime::FrameRates {
         let (spreading_factor, bandwidth_hz, coding_rate) = self.rnode.as_ref().map_or(
             (
                 default_lora_spreading_factor(),
@@ -414,15 +421,7 @@ impl LoraSection {
             ),
             |r| (r.spreading_factor, r.bandwidth_hz, r.coding_rate),
         );
-        let rates = crate::lora_airtime::frame_rates(spreading_factor, bandwidth_hz, coding_rate);
-        match self.duty_cycle_percent {
-            // A duty cycle is a share of time on air, so it applies to what a
-            // second on air carries, and never makes the station faster.
-            Some(duty) => rates
-                .per_second_on_air
-                .min(rates.channel_share * 100.0 / duty),
-            None => rates.channel_share,
-        }
+        crate::lora_airtime::frame_rates(spreading_factor, bandwidth_hz, coding_rate)
     }
 }
 
@@ -1280,8 +1279,6 @@ mod tests {
 
     #[test]
     fn by_default_the_station_paces_to_what_its_radio_settings_carry() {
-        // SF8 at 125 kHz carries a 480-byte frame in about 3.2 s with the
-        // replies; one station takes half of that.
         let default = lora_pace("");
         assert!((74.0..75.0).contains(&default), "{default}");
         assert_eq!(lora_pace(&radio(8)), default);
@@ -1292,11 +1289,12 @@ mod tests {
 
     #[test]
     fn a_duty_cycle_takes_its_share_of_the_radios_time() {
-        // One second of this station's own airtime carries about 187 bytes at
-        // SF8, so 1 % of the time carries about 1.87 a second.
         let one_percent = lora_pace("[lora]\nduty_cycle_percent = 1.0\n");
         assert!((1.86..1.88).contains(&one_percent), "{one_percent}");
-        // A limit never makes the station faster than it is without one.
+    }
+
+    #[test]
+    fn a_duty_cycle_never_makes_the_station_faster() {
         assert_eq!(
             lora_pace("[lora]\nduty_cycle_percent = 100.0\n"),
             lora_pace("")

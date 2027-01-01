@@ -1,8 +1,8 @@
 //! Airtime budgeting for constrained carriers (ADR-0013).
 //!
-//! LoRa is honest about its ceiling: a few hundred bytes a second at best, and
-//! far fewer at a high spreading factor or under a duty cycle an operator sets
-//! (design overview §10.3). Reticulum's own announces and path requests share
+//! LoRa is slow, from a few bytes to a few thousand a second by its settings, and
+//! slower still under a duty cycle an operator sets (design overview §10.3).
+//! Reticulum's own announces and path requests share
 //! that channel with our ledger and gossip traffic (ADR-0013's announce-budget
 //! consequence). So a station that carries traffic over such a link must **pace**
 //! it, and pace it by **importance**: a settlement or a certificate must not wait
