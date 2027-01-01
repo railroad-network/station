@@ -13519,6 +13519,139 @@ mod tests {
         ));
     }
 
+    /// What a member is told when the station refuses the record `id` names,
+    /// with the id itself blanked out so that two answers compare.
+    fn refusal_naming(
+        core: &mut Core,
+        signer: &Keypair,
+        method: &str,
+        param: &str,
+        record: String,
+        id: &str,
+    ) -> (i32, String, Option<String>) {
+        let env = envelope(signer, method, serde_json::json!({ param: record }));
+        let refusal = core.route_channel_method(&env).unwrap_err();
+        (
+            refusal.code(),
+            refusal.message().replace(id, "ID"),
+            refusal.reason().map(|r| r.slug().to_string()),
+        )
+    }
+
+    #[test]
+    fn another_members_certificate_reads_as_unknown_live_and_carried() {
+        let mut core = test_core();
+        let (alice, mallory, bob) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        for member in [&alice, &mallory, &bob] {
+            enroll(&core, member);
+        }
+        let theirs = issue_cert_for(&core, &alice, 500, 1000);
+        let nobodys = rrn_ledger::escrow::CertId(Hash::of(b"no such certificate"));
+        let spend =
+            |cert, nonce| cert_backed_proposal(&mallory, &bob, 100, cert, nonce, 1000, 901_000);
+
+        let [live_theirs, live_nobodys] = [theirs, nobodys].map(|cert| {
+            let record = record_hex(spend(cert, 0).payload, &mallory);
+            let id = hex(&cert.0.to_bytes());
+            refusal_naming(
+                &mut core,
+                &mallory,
+                "submit_proposal",
+                "signed_proposal",
+                record,
+                &id,
+            )
+        });
+        assert_eq!(live_theirs, live_nobodys);
+
+        let first = outbox_entry(&mallory, 0, zero(), &spend(theirs, 1), 1000);
+        let second = outbox_entry(
+            &mallory,
+            1,
+            first.payload.entry_hash(),
+            &spend(nobodys, 2),
+            1000,
+        );
+        let third = outbox_entry(
+            &mallory,
+            2,
+            second.payload.entry_hash(),
+            &cert_return(&mallory, theirs, Some(0), 1000),
+            1000,
+        );
+        let fourth = outbox_entry(
+            &mallory,
+            3,
+            third.payload.entry_hash(),
+            &cert_return(&mallory, nobodys, Some(0), 1000),
+            1000,
+        );
+        let receipt = submit_bundle(&mut core, &[first, second, third, fourth], 1000);
+        for outcome in &receipt.payload.outcomes {
+            assert_eq!(
+                outcome.disposition,
+                Disposition::Refused {
+                    reason: RefusalReason::CertUnknown
+                }
+            );
+        }
+        assert!(equivocations(&core).is_empty());
+        assert_eq!(consumed_of(&core, &theirs), 0);
+    }
+
+    /// The receiver who carries a payer's spend does not hold the certificate it
+    /// names, and is still told what became of the payment (ADR-0042).
+    #[test]
+    fn a_receiver_carrying_a_payers_spend_learns_why_it_was_refused() {
+        let mut core = test_core();
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let cert = issue_cert_for(&core, &alice, 500, 1000);
+        let returned = cert_return(&alice, cert, Some(100), 1000);
+        submit_bundle(
+            &mut core,
+            &[outbox_entry(&alice, 0, zero(), &returned, 1000)],
+            1000,
+        );
+        let declared = cert_backed_proposal(&alice, &bob, 100, cert, 0, 1000, 901_000);
+        let past_it = cert_backed_proposal(&alice, &bob, 50, cert, 1, 1000, 901_000);
+
+        let first = outbox_entry(&bob, 0, zero(), &declared, 1000);
+        let second = outbox_entry(&bob, 1, first.payload.entry_hash(), &past_it, 1000);
+        let third_prev = second.payload.entry_hash();
+        let carried = submit_bundle(&mut core, &[first, second], 1000);
+        assert!(matches!(
+            carried.payload.outcomes[0].disposition,
+            Disposition::Admitted { .. }
+        ));
+        assert_eq!(
+            carried.payload.outcomes[1].disposition,
+            Disposition::Refused {
+                reason: RefusalReason::CertReturned
+            }
+        );
+
+        core.clock.advance(365 * 86_400);
+        let now = core.clock.now();
+        let late = cert_backed_proposal(&alice, &bob, 25, cert, 2, 1000, 901_000);
+        let expired = submit_bundle(
+            &mut core,
+            &[outbox_entry(&bob, 2, third_prev, &late, 1000)],
+            now,
+        );
+        assert_eq!(
+            expired.payload.outcomes[0].disposition,
+            Disposition::Refused {
+                reason: RefusalReason::CertExpired
+            }
+        );
+    }
+
     /// A confirmation carried ahead of its proposal is refused `not-proposed`.
     /// Once the proposal lands, the **same bytes** re-presented are evaluated
     /// afresh and admitted; Bob's delivery row is re-pointed at the new answer
@@ -16889,6 +17022,124 @@ mod tests {
             NOW,
         )
         .unwrap();
+    }
+
+    /// To a member with no part in it, another pair's inquiry or contract does
+    /// not exist, whatever state it is in.
+    #[test]
+    fn another_pairs_inquiry_or_contract_reads_as_unknown_to_a_stranger() {
+        use rrn_marketplace::inquiry::{all_inquiry_records, InquiryId, InquiryMessage};
+
+        let mut core = test_core();
+        core.credit.debt_floor_centi = DEEP_FLOOR;
+        let (provider, buyer, stranger) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        enroll(&core, &stranger);
+        let contract_id = seed_daily_contract(&core, &provider, &buyer, 60, 0, 0);
+        let station_pk = core.station_pubkey();
+        let admit_all = |_: &Listing, _: &Address| true;
+        let agreed = all_inquiry_records(&AppendLog::new(&core.db), &station_pk, &admit_all)
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap();
+        let listing = agreed.listing;
+        let opened = InquiryOpened::new(
+            listing.id,
+            addr_of(&buyer),
+            "And Sundays?".into(),
+            None,
+            NOW,
+        )
+        .unwrap();
+        let (closed, open) = (agreed.opened.inquiry_id, opened.inquiry_id);
+        append_inquiry_opened(
+            &mut AppendLog::new(&core.db),
+            rrn_crypto::signed::SignedPayload::sign(opened, &buyer),
+            &listing,
+            0.0,
+            true,
+            NOW,
+        )
+        .unwrap();
+
+        let inquiry_doors = |core: &mut Core, inquiry_id: InquiryId| {
+            let message = InquiryMessage {
+                inquiry_id,
+                sender: addr_of(&stranger),
+                body: "me too".into(),
+                counter_offer_centi: None,
+                sent_at: NOW,
+            };
+            let close = InquiryClosed {
+                inquiry_id,
+                outcome: InquiryOutcome::DeclinedByBuyer,
+                closed_at: NOW,
+            };
+            let contract = ServiceContract::new(
+                inquiry_id,
+                listing.id,
+                addr_of(&stranger),
+                listing.provider,
+                ContractTerms {
+                    frequency: Frequency::Daily,
+                    duration_periods: 60,
+                    commons_per_period_centi: CONTRACT_PRICE,
+                    performance_metrics: std::collections::BTreeMap::new(),
+                    notice_period_days: 0,
+                    early_termination_penalty_centi: 0,
+                },
+                NOW,
+            )
+            .unwrap();
+            let id = inquiry_id.to_string();
+            [
+                (
+                    "submit_inquiry_message",
+                    "signed_message",
+                    record_hex(message, &stranger),
+                ),
+                (
+                    "submit_inquiry_close",
+                    "signed_close",
+                    record_hex(close, &stranger),
+                ),
+                (
+                    "submit_contract",
+                    "signed_contract",
+                    record_hex(contract, &stranger),
+                ),
+            ]
+            .map(|(method, param, record)| {
+                refusal_naming(core, &stranger, method, param, record, &id)
+            })
+        };
+        let unknown = inquiry_doors(&mut core, InquiryId(Hash::of(b"no such inquiry")));
+        assert_eq!(inquiry_doors(&mut core, open), unknown);
+        assert_eq!(inquiry_doors(&mut core, closed), unknown);
+
+        let terminate = |core: &mut Core, contract_id: ContractId| {
+            let termination = ContractTermination {
+                contract_id,
+                terminated_by: TerminatedBy::Buyer,
+                requested_at: NOW,
+            };
+            refusal_naming(
+                core,
+                &stranger,
+                "submit_contract_termination",
+                "signed_termination",
+                record_hex(termination, &stranger),
+                &contract_id.to_string(),
+            )
+        };
+        let unknown = terminate(&mut core, ContractId(Hash::of(b"no such contract")));
+        assert_eq!(terminate(&mut core, contract_id), unknown);
+        buyer_terminates_at_now(&core, &buyer, contract_id);
+        assert_eq!(terminate(&mut core, contract_id), unknown);
     }
 
     #[test]
