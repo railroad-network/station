@@ -969,17 +969,17 @@ transition; the derivability of all state from the log.
   phone and an idle settlement sweep do not replay the log as it grows.
 - *Residual risk:* the log, the snapshot and the index held in memory grow
   without bound. A marketplace or vouch read reads every record of its kinds, so
-  its cost grows with the community's market and vouches. An inquiry list reads
-  the listings again for each listing inquired about, and a contract list or
-  charge sweep reads the inquiries and listings again for each contract, so a
-  member can make the station do work that grows faster than the market by
-  asking. A subscribe from an old cursor reads on toward the tail, in bounded
-  pages, until its reply fills, and the operator's history read loads the whole
-  log. The first question about a past position replays the log up to it, and so does
-  every such question while more than 32 positions are in use. Nothing kept
-  is persisted, so each start replays the log. A row rewritten through the
-  station's own database connection, which no writer does, is not noticed until
-  a restart.
+  its cost grows with the community's market and vouches, and a member can make
+  the station do that work by asking. A member's transaction history reads the
+  listing records again for each listing its payments name. A sweep reads the
+  inquiries or listings again for each one it closes, and for each settled
+  payment that names a listing. Those grow faster than the market. A subscribe
+  from an old cursor reads on toward the tail, in bounded pages, until its reply
+  fills, and the operator's history read loads the whole log. The first question
+  about a past position replays the log up to it, and so does every such
+  question while more than 32 positions are in use. Nothing kept is persisted,
+  so each start replays the log. A row rewritten through the station's own
+  database connection, which no writer does, is not noticed until a restart.
 
 #### Elevation of privilege — replay and double-spend
 

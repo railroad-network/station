@@ -720,21 +720,14 @@ fn agreed_is_buyers_offer(outcome: InquiryOutcome, records: &InquiryRecords) -> 
 /// itself, since it needs the buyer's reputation. Everything else (signer
 /// entitlement, thread membership, the negotiability rule) is settled here, so
 /// replay and the append guards reach the same verdict by construction.
-///
-/// The listing behind each open is resolved through
-/// [`lifecycle::listing_records`](crate::lifecycle::listing_records) and
-/// memoized, so a market where one listing draws several inquiries pays for that
-/// listing's history once.
 fn scan(
     log: &AppendLog,
     scope: Scope<'_>,
     station: &PublicKey,
     admits: &dyn Fn(&Listing, &Address) -> bool,
 ) -> Result<BTreeMap<InquiryId, InquiryRecords>> {
-    use std::collections::btree_map::Entry;
-
     let mut found: BTreeMap<InquiryId, InquiryRecords> = BTreeMap::new();
-    let mut listing_cache: BTreeMap<ListingId, Option<Listing>> = BTreeMap::new();
+    let mut current_listings: Option<BTreeMap<ListingId, Listing>> = None;
 
     for entry in log.iter_kinds(1, &[OPENED_KIND, MESSAGE_KIND, CLOSED_KIND]) {
         let entry = entry?;
@@ -744,17 +737,11 @@ fn scan(
             if !scope.wants(&opened.inquiry_id) || signer != opened.buyer {
                 continue;
             }
-            let listing = match listing_cache.entry(opened.listing_id) {
-                Entry::Occupied(e) => e.get().clone(),
-                Entry::Vacant(e) => {
-                    let resolved =
-                        crate::lifecycle::listing_records(log, &opened.listing_id, station)?
-                            .current();
-                    e.insert(resolved.clone());
-                    resolved
-                }
+            let listings = match &mut current_listings {
+                Some(read) => read,
+                unread => unread.insert(crate::lifecycle::current_listings(log, station)?),
             };
-            let Some(listing) = listing else {
+            let Some(listing) = listings.get(&opened.listing_id).cloned() else {
                 continue;
             };
             // The same refusals `append_inquiry_opened` makes, re-applied to an
