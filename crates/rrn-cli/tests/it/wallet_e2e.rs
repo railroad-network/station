@@ -5359,6 +5359,10 @@ async fn a_wallet_moves_to_a_new_station() {
     wjson(&home, &["pay", &other, "1"]).await;
     assert_eq!(wjson(&home, &["submit"]).await["applied"], 1);
     assert_eq!(station_ledger(&new).iter().count(), 1);
+    // The new station never saw what went to the old one, which is no loss.
+    let said = wsaid(&home, &["sync"]).await;
+    let synced = wjson(&home, &["sync"]).await;
+    assert!(synced["hole"].is_object(), "{synced} {said}");
     old.shutdown().await;
     new.shutdown().await;
 }
@@ -5409,4 +5413,153 @@ async fn a_home_copied_after_a_station_change_is_still_a_copy() {
     let status = wjson(&copy, &["status"]).await;
 
     assert_eq!(status["unknown_reason"], "moved-or-restored", "{status}");
+}
+
+/// Enrolls `member` at `h` and moves the wallet there, ready to sign.
+async fn move_to(h: &Harness, home: &Path, member: &str) {
+    let (ok, _, said) = change_station(home, &h.station_addr, "yes").await;
+    assert!(ok, "{said}");
+    pair_and_confirm(h, home, member).await;
+    wjson(home, &["sync"]).await;
+}
+
+/// What one station says about a payment settles nothing at another: going back
+/// to the station that refused it blocks the receiver again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_blocks_again_at_the_station_that_gave_it() {
+    let r = Refusal::new("86400").await;
+    let b = Harness::start(false).await;
+    let member = wjson(&r.home, &["status"]).await["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    move_to(&b, &r.home, &member).await;
+    // Two payments at the new station use up the refused payment's number there.
+    wjson(&r.home, &["pay", &someone_else(), "1.00"]).await;
+    wjson(&r.home, &["pay", &someone_else(), "1.00"]).await;
+    wjson(&r.home, &["submit"]).await;
+    wjson(&r.home, &["sync"]).await;
+    assert_eq!(r.refused_on_record().await, 0, "dead at the new station");
+
+    move_to(&r.h, &r.home, &member).await;
+
+    assert_eq!(r.refused_on_record().await, 1);
+    let stderr = r.pay_the_same_receiver_by_certificate_fails().await;
+    assert!(stderr.contains("could pay them twice"), "got: {stderr}");
+    b.shutdown().await;
+    r.h.shutdown().await;
+}
+
+/// A station that never issued a certificate refuses what names it for good.
+/// The wallet keeps the record for the station that did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_certificate_return_survives_a_visit_to_another_station() {
+    let (a, b) = (Harness::start(false).await, Harness::start(false).await);
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &a.station_addr).await;
+    pair_and_confirm(&a, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    let issued = wjson(&home, &["cert", "request", "5"]).await;
+    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
+    move_to(&b, &home, &member).await;
+    wjson(&home, &["cert", "return", &cert_id]).await;
+
+    let said = wsaid(&home, &["submit"]).await;
+
+    assert!(said.contains("stays in your outbox"), "got: {said}");
+    assert_eq!(pending_rows(&home, &member), 1);
+    move_to(&a, &home, &member).await;
+    assert_eq!(wjson(&home, &["submit"]).await["applied"], 1);
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// A relay to `url` that carries one request and hangs up on the rest.
+fn one_request_relay(url: String) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        drop(listener);
+        let mut station = std::net::TcpStream::connect(url).unwrap();
+        let mut up = (client.try_clone().unwrap(), station.try_clone().unwrap());
+        std::thread::spawn(move || std::io::copy(&mut up.0, &mut up.1));
+        std::io::copy(&mut station, &mut client).ok();
+        client.shutdown(std::net::Shutdown::Both).ok();
+    });
+    relay
+}
+
+/// `sync` cut off before it has the station's next number leaves the wallet as
+/// unable to sign as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sync_cut_off_after_a_station_change_signs_nothing() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1"]).await;
+    wjson(&home, &["submit"]).await;
+    let (ok, _, said) = change_station(&home, &some_address(), "yes").await;
+    assert!(ok, "{said}");
+    move_to(&h, &home, &member).await;
+    let (ok, _, said) = change_station(&home, &some_address(), "yes").await;
+    assert!(ok, "{said}");
+    let (ok, _, said) = change_station(&home, &h.station_addr, "yes").await;
+    assert!(ok, "{said}");
+    pair_and_confirm(&h, &home, &member).await;
+    set_wallet_meta(&home, "station_url", &one_request_relay(h.url.clone()));
+
+    wfail(&home, Some(PASS), &["sync"]).await;
+
+    let stderr = wfail(&home, Some(PASS), &["pay", &h.station_addr, "1"]).await;
+    assert!(stderr.contains("rrn wallet sync"), "got: {stderr}");
+    h.shutdown().await;
+}
+
+/// A seller delivering a certificate payment hears what the station they named
+/// before did with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_carried_payment_is_read_from_the_previous_stations_receipt() {
+    let o = Offline::new().await;
+    let (_, voucher, _) = o.pay("2.00").await;
+    o.confirm(&voucher).await;
+    let receipt = paper_receipt(&o.h, &o.receiver).await;
+    let (ok, _, said) = change_station(&o.receiver, &some_address(), "yes").await;
+    assert!(ok, "{said}");
+
+    let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
+    let said = wsaid(&o.receiver, &apply).await;
+
+    for needed in ["2.00", o.payer_addr.as_str(), "admitted"] {
+        assert!(said.contains(needed), "no {needed:?} in: {said}");
+    }
+    o.h.shutdown().await;
+}
+
+/// A backup restored after its station was left may have signed more than it
+/// holds, which a new station cannot show: `sync` says where to look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_home_is_told_about_the_stations_named_before() {
+    let (a, b) = (Harness::start(false).await, Harness::start(false).await);
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &a.station_addr).await;
+    pair_and_confirm(&a, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &a.station_addr, "1"]).await;
+    wjson(&home, &["submit"]).await;
+    let backup = dir.path().join("backup");
+    wjson(&home, &["backup", backup.to_str().unwrap()]).await;
+    restore_home(&backup, &home);
+    let (ok, _, said) = change_station(&home, &b.station_addr, "yes").await;
+    assert!(ok, "{said}");
+    pair_and_confirm(&b, &home, &member).await;
+
+    let synced = wjson(&home, &["sync"]).await;
+
+    let blocked = synced["blocked"].as_str().expect("blocked");
+    assert!(blocked.contains(&a.station_addr), "got: {blocked}");
+    a.shutdown().await;
+    b.shutdown().await;
 }
