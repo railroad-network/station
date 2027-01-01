@@ -35,12 +35,12 @@ use rrn_dispute::sortition::{
 use rrn_dispute::verdict::verdicts;
 use rrn_dispute::DisputeParams;
 use rrn_identity::address::Address;
+use rrn_ledger::cache::ledger;
 use rrn_ledger::dispute::dispute_responses;
 use rrn_ledger::escrow::{EquivocationBasis, EquivocationId};
 use rrn_ledger::state::{LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::TransactionId;
 use rrn_storage::db::Database;
-use rrn_storage::log::AppendLog;
 
 /// A dispute as a browse row: the contested transaction, its parties, the
 /// grievance, the window it is frozen for, and where it stands.
@@ -167,7 +167,7 @@ pub fn disputes_view(
     now: i64,
     station: &PublicKey,
 ) -> rrn_dispute::Result<Vec<DisputeSummary>> {
-    let snapshot = LedgerSnapshot::derive(&AppendLog::new(db), station)?;
+    let snapshot = ledger(db, station)?;
     let mut rows = Vec::new();
     for (id, state) in snapshot.iter() {
         if let TransactionState::Disputed { .. } = state {
@@ -191,7 +191,7 @@ pub fn dispute_view(
     now: i64,
     station: &PublicKey,
 ) -> rrn_dispute::Result<Option<DisputeDetail>> {
-    let snapshot = LedgerSnapshot::derive(&AppendLog::new(db), station)?;
+    let snapshot = ledger(db, station)?;
     let Some(TransactionState::Disputed { .. }) = snapshot.get(tx_id) else {
         return Ok(None);
     };

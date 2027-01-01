@@ -55,7 +55,7 @@ use rrn_reputation::staking::grace_electorate_asof;
 use rrn_storage::db::Database;
 use rrn_storage::log::{AppendLog, LogEntry};
 
-use crate::charter::{founder_charter, Charter, CharterError, FounderRoot};
+use crate::charter::{founder_charter, Charter, CharterError, FounderRoot, CHARTER_KIND};
 use crate::proposal::{founder_set, is_eligible_asof, ProposalError, ProposalKind};
 use crate::tally::TallyError;
 
@@ -751,7 +751,7 @@ fn find_declaration(
     log: &AppendLog,
     decl_hash: &Hash,
 ) -> Result<Option<(EmergencyDeclaration, u64)>, EmergencyError> {
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[DECLARATION_KIND]) {
         let entry = entry?;
         let Ok(decl) = from_canonical_bytes::<EmergencyDeclaration>(&entry.payload.bytes) else {
             continue;
@@ -773,7 +773,7 @@ fn find_lapse(
     log: &AppendLog,
     lapse_hash: &Hash,
 ) -> Result<Option<(EmergencyLapse, u64)>, EmergencyError> {
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[LAPSE_KIND]) {
         let entry = entry?;
         let Ok(lapse) = from_canonical_bytes::<EmergencyLapse>(&entry.payload.bytes) else {
             continue;
@@ -804,7 +804,7 @@ fn declaration_admitted_at(
     decl_hash: &Hash,
     station: &PublicKey,
 ) -> Result<Option<i64>, EmergencyError> {
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[DECLARATION_ADMITTED_KIND]) {
         let entry = entry?;
         let Ok(anchor) = from_canonical_bytes::<EmergencyDeclarationAdmitted>(&entry.payload.bytes)
         else {
@@ -849,7 +849,7 @@ fn eligible_signatures(
         sigs.push((author_seq, *author));
     }
 
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[COSIGN_KIND]) {
         let entry = entry?;
         if entry.seq > upto_seq {
             break;
@@ -1066,7 +1066,8 @@ fn derive_emergencies(
         Ok(crossing_seq(&sigs, threshold).is_some())
     };
 
-    for entry in log.iter_from(1) {
+    let markers = [DECLARATION_ADMITTED_KIND, REFUSED_KIND, ACTIVATED_KIND];
+    for entry in log.iter_kinds(1, &markers) {
         let entry = entry?;
         let bytes = &entry.payload.bytes;
 
@@ -1253,7 +1254,7 @@ fn lapse_boundary(
     // (a valid co-sign target) and count its author as a candidate signature.
     let mut lapse_targets = std::collections::HashSet::new();
     let mut candidates: Vec<(u64, Address)> = Vec::new();
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[LAPSE_KIND]) {
         let entry = entry?;
         let Ok(lapse) = from_canonical_bytes::<EmergencyLapse>(&entry.payload.bytes) else {
             continue;
@@ -1272,7 +1273,7 @@ fn lapse_boundary(
     }
 
     // Pass 2: every self-signed co-signature targeting any of those lapse records.
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[COSIGN_KIND]) {
         let entry = entry?;
         let Ok(cosign) = from_canonical_bytes::<EmergencyCosign>(&entry.payload.bytes) else {
             continue;
@@ -1449,7 +1450,7 @@ pub fn declaration_cosigners(
     if let Some((decl, _)) = find_declaration(&log, decl_hash)? {
         out.push(decl.author);
     }
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[COSIGN_KIND]) {
         let entry = entry?;
         let Ok(cosign) = from_canonical_bytes::<EmergencyCosign>(&entry.payload.bytes) else {
             continue;
@@ -1550,7 +1551,7 @@ pub fn inert_declarations(
     let log = AppendLog::new(db);
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[DECLARATION_KIND]) {
         let entry = entry?;
         let Ok(decl) = from_canonical_bytes::<EmergencyDeclaration>(&entry.payload.bytes) else {
             continue;
@@ -1863,7 +1864,7 @@ fn cosign_already_present(
     target: &Hash,
     signer: &Address,
 ) -> Result<bool, EmergencyError> {
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[COSIGN_KIND]) {
         let entry = entry?;
         let Ok(cosign) = from_canonical_bytes::<EmergencyCosign>(&entry.payload.bytes) else {
             continue;
@@ -1891,7 +1892,7 @@ fn an_earlier_candidate_crossed(
     station: &PublicKey,
 ) -> Result<bool, EmergencyError> {
     let mut root = FounderRoot::default();
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[DECLARATION_KIND, COSIGN_KIND, CHARTER_KIND]) {
         let entry = entry?;
         if entry.seq >= crossing_record_seq {
             break;

@@ -1,0 +1,1374 @@
+//! Standing, dispute and governance reads on a database handle that keeps
+//! caches, against the same reads on one that derives everything afresh.
+//!
+//! One random script runs on two stores: the same records, through the same
+//! admission doors, at the same instants. After every step each reader must
+//! answer alike, at the tail and at earlier positions, and at the end the two
+//! logs must hold the same bytes.
+
+use proptest::prelude::*;
+
+use rrn_crypto::hash::Hash;
+use rrn_crypto::keypair::Keypair;
+use rrn_crypto::signed::SignedPayload;
+use rrn_dispute::equivocation::{
+    append_equivocation_ballot, append_equivocation_reseat, equivocation_cases,
+    resolve_equivocation, EquivocationBallot, EquivocationReseat,
+};
+use rrn_dispute::escalation::{
+    escalation_ballots, escalation_of, EscalationBallot, EscalationReason, EscalationRecord,
+};
+use rrn_dispute::resolution::{
+    append_escalation_ballot, append_verdict, find_disputed, open_escalation, resolve,
+};
+use rrn_dispute::sortition::{disputed_info, vouchees_of_until, vouchers_of_until};
+use rrn_dispute::verdict::{verdicts, JurorVerdict};
+use rrn_dispute::DisputeParams;
+use rrn_governance::charter::{
+    create_charter, founder_charter, latest_charter, root_founder_charter, store_charter,
+    CharterParams,
+};
+use rrn_governance::emergency::{self, EmergencyCosign, EmergencyDeclaration, EmergencyLapse};
+use rrn_governance::lifecycle::enact_due;
+use rrn_governance::proposal::{
+    append_cosign, append_proposal, Proposal, ProposalCosign, ProposalId, ProposalKind,
+};
+use rrn_governance::tally::effective_charter;
+use rrn_governance::vote::{append_vote, Vote, VoteChoice};
+use rrn_identity::address::Address;
+use rrn_ledger::cache::ledger;
+use rrn_ledger::dispute::{dispute_responses, DisputeRecord, DisputeResponse};
+use rrn_ledger::engine::Engine;
+use rrn_ledger::enrollment::{append_enrollment, EnrollmentAction, EnrollmentBasis};
+use rrn_ledger::escrow::{
+    CertificateRequest, EquivocationBasis, EquivocationRecord, EvidenceItem, VerdictDecision,
+};
+use rrn_ledger::settlement::{SettlementConfig, SettlementRecord};
+use rrn_ledger::state::TransactionState;
+use rrn_ledger::transaction::{TransactionConfirmation, TransactionId, TransactionProposal};
+use rrn_reputation::context::ScoringContext;
+use rrn_reputation::testutil::{establish, WEEK};
+use rrn_station::{dispute_view, governance_view};
+use rrn_storage::db::Database;
+use rrn_storage::log::{AppendLog, StoredPayload};
+use rrn_storage::migrations;
+
+const START: i64 = 40 * WEEK;
+/// Members 0..3 are the charter's founders, and 0..5 start established.
+const FOUNDERS: usize = 3;
+const ESTABLISHED: usize = 5;
+const MEMBERS: usize = 6;
+
+struct Cast {
+    station: Keypair,
+    members: Vec<Keypair>,
+    stranger: Keypair,
+}
+
+impl Cast {
+    fn new() -> Self {
+        Self {
+            station: Keypair::generate(),
+            members: (0..MEMBERS).map(|_| Keypair::generate()).collect(),
+            stranger: Keypair::generate(),
+        }
+    }
+
+    fn member(&self, i: u8) -> &Keypair {
+        &self.members[i as usize % MEMBERS]
+    }
+
+    fn founder(&self, i: u8) -> &Keypair {
+        &self.members[i as usize % FOUNDERS]
+    }
+
+    fn founders(&self) -> Vec<Address> {
+        self.members[..FOUNDERS].iter().map(addr).collect()
+    }
+}
+
+fn addr(kp: &Keypair) -> Address {
+    Address::from_public_key(kp.public_key())
+}
+
+/// What the script remembers between steps, the same on both stores.
+#[derive(Clone)]
+struct Script {
+    now: i64,
+    nonce: u64,
+    proposals: Vec<ProposalId>,
+    declarations: Vec<Hash>,
+    lapses: Vec<Hash>,
+}
+
+/// What one step of the script does. An action listed twice in
+/// [`step`] comes up twice as often.
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Enrollment,
+    Propose,
+    Confirm,
+    Settle,
+    RaiseDispute,
+    Respond,
+    Verdict,
+    Escalate,
+    EscalationBallot,
+    Resolve,
+    Vouch,
+    Equivocate,
+    EquivocationBallot,
+    SeatedEquivocationBallot,
+    Reseat,
+    ProposeRule,
+    Cosign,
+    Vote,
+    Enact,
+    Declare,
+    DeclareWithAll,
+    EmergencyCosign,
+    Lapse,
+    /// A confirmed payment, disputed by its sender.
+    DisputeNewPayment,
+    /// A new dispute, two seated jurors agreeing, a party's appeal and the
+    /// electorate's ballots.
+    AppealNewDispute,
+    /// A rule proposed, co-signed and voted through.
+    PassRule,
+}
+
+#[derive(Clone, Debug)]
+struct Step {
+    op: Op,
+    a: u8,
+    b: u8,
+    c: u8,
+    flag: bool,
+    gap: u8,
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    use Op::*;
+    let ops = vec![
+        Enrollment,
+        Propose,
+        Confirm,
+        Confirm,
+        Settle,
+        RaiseDispute,
+        RaiseDispute,
+        Respond,
+        Verdict,
+        Verdict,
+        Verdict,
+        Escalate,
+        EscalationBallot,
+        Resolve,
+        Vouch,
+        Equivocate,
+        EquivocationBallot,
+        SeatedEquivocationBallot,
+        SeatedEquivocationBallot,
+        Reseat,
+        ProposeRule,
+        Cosign,
+        Cosign,
+        Vote,
+        Enact,
+        Declare,
+        EmergencyCosign,
+        EmergencyCosign,
+        Lapse,
+        DisputeNewPayment,
+        AppealNewDispute,
+        PassRule,
+        DeclareWithAll,
+    ];
+    (
+        proptest::sample::select(ops),
+        any::<u8>(),
+        any::<u8>(),
+        any::<u8>(),
+        any::<bool>(),
+        0u8..8,
+    )
+        .prop_map(|(op, a, b, c, flag, gap)| Step {
+            op,
+            a,
+            b,
+            c,
+            flag,
+            gap,
+        })
+}
+
+fn pick<T>(items: &[T], i: u8) -> Option<&T> {
+    items.get(i as usize % items.len().max(1))
+}
+
+fn transactions(
+    db: &Database,
+    cast: &Cast,
+    keep: impl Fn(&TransactionState) -> bool,
+) -> Vec<TransactionId> {
+    ledger(db, &cast.station.public_key())
+        .unwrap()
+        .iter()
+        .filter(|(_, state)| keep(state))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+fn parties(db: &Database, cast: &Cast, id: &TransactionId) -> (Address, Address, i64) {
+    let snapshot = ledger(db, &cast.station.public_key()).unwrap();
+    let p = &snapshot.get(id).unwrap().proposal().payload;
+    (p.sender, p.receiver, p.amount_centi)
+}
+
+fn key_of<'a>(cast: &'a Cast, who: &Address) -> &'a Keypair {
+    cast.members.iter().find(|k| addr(k) == *who).unwrap()
+}
+
+/// A seated juror of the dispute `id`, or now and then any member.
+fn juror<'a>(
+    db: &Database,
+    cast: &'a Cast,
+    id: &TransactionId,
+    now: i64,
+    step: &Step,
+) -> &'a Keypair {
+    let station = cast.station.public_key();
+    let seats = dispute_view::dispute_view(
+        db,
+        &cast.founders(),
+        id,
+        &DisputeParams::default(),
+        &[],
+        now,
+        &station,
+    )
+    .unwrap()
+    .map(|view| view.panel)
+    .unwrap_or_default();
+    match pick(&seats, step.a) {
+        Some(seat) if !step.b.is_multiple_of(5) => cast
+            .members
+            .iter()
+            .find(|k| addr(k).to_string() == seat.juror)
+            .unwrap(),
+        _ => cast.member(step.a),
+    }
+}
+
+/// A fresh payment from `from` to `to`, proposed and confirmed.
+fn confirmed_payment(
+    db: &Database,
+    script: &mut Script,
+    from: &Keypair,
+    to: &Keypair,
+) -> TransactionId {
+    let now = script.now;
+    script.nonce += 1;
+    let p = TransactionProposal::new(
+        addr(from),
+        addr(to),
+        100,
+        None,
+        script.nonce,
+        now,
+        i64::MAX / 2,
+    );
+    let id = p.id;
+    let c = TransactionConfirmation {
+        proposal_id: id,
+        confirmer: addr(to),
+        confirmed_at: now,
+    };
+    let mut log = AppendLog::new(db);
+    log.append(SignedPayload::sign(p, from), now).unwrap();
+    log.append(SignedPayload::sign(c, to), now).unwrap();
+    id
+}
+
+/// A statute proposed by one founder, co-signed by every established member and
+/// voted on by the founders.
+fn put_statute(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String {
+    let now = script.now;
+    let station = &cast.station;
+    let Some(charter) = effective_charter(db, &station.public_key()).unwrap() else {
+        return "no charter".into();
+    };
+    let author = cast.founder(step.a);
+    let proposal = Proposal::new(
+        addr(author),
+        format!("rule {}", script.proposals.len()),
+        "text".into(),
+        ProposalKind::Statute,
+        now,
+    )
+    .unwrap();
+    let id = proposal.proposal_id;
+    let mut log = AppendLog::new(db);
+    let mut out = vec![format!(
+        "{:?}",
+        append_proposal(
+            &mut log,
+            SignedPayload::sign(proposal, author),
+            db,
+            station,
+            &charter,
+            now,
+        )
+        .map(|_| ())
+    )];
+    script.proposals.push(id);
+    for member in &cast.members[..ESTABLISHED] {
+        let cosign = ProposalCosign {
+            proposal_id: id,
+            cosigner: addr(member),
+            cosigned_at: now,
+        };
+        out.push(format!(
+            "{:?}",
+            append_cosign(
+                &mut log,
+                SignedPayload::sign(cosign, member),
+                db,
+                &station.public_key(),
+                now,
+            )
+            .map(|_| ())
+        ));
+    }
+    for member in &cast.members[..FOUNDERS] {
+        let vote = Vote {
+            proposal_id: id,
+            voter: addr(member),
+            choice: VoteChoice::Yes,
+            cast_at: now,
+        };
+        out.push(format!(
+            "{:?}",
+            append_vote(
+                &mut log,
+                SignedPayload::sign(vote, member),
+                db,
+                &station.public_key(),
+                now,
+            )
+            .map(|_| ())
+        ));
+    }
+    out.join(",")
+}
+
+/// An emergency declared by one member and co-signed by `signers` others.
+fn declare(
+    db: &Database,
+    cast: &Cast,
+    script: &mut Script,
+    author: &Keypair,
+    signers: usize,
+) -> String {
+    let now = script.now;
+    let station = &cast.station;
+    let declaration = EmergencyDeclaration {
+        community_id: "commons".into(),
+        author: addr(author),
+        reason: "flood".into(),
+        scope: "water".into(),
+        duration_secs: 7 * 86_400,
+        stated_renewal_index: 0,
+        previous_declaration_hash: None,
+        created_at: now,
+    };
+    let hash = declaration.hash();
+    let mut log = AppendLog::new(db);
+    let declared = emergency::append_declaration(
+        &mut log,
+        SignedPayload::sign(declaration, author),
+        db,
+        station,
+        now,
+    );
+    if declared.is_ok() {
+        script.declarations.push(hash);
+    }
+    let mut out = vec![format!("{:?}", declared.map(|_| ()))];
+    for member in cast.members[..ESTABLISHED]
+        .iter()
+        .filter(|m| addr(m) != addr(author))
+        .take(signers)
+    {
+        let cosign = EmergencyCosign {
+            declaration_hash: hash,
+            signer: addr(member),
+        };
+        out.push(format!(
+            "{:?}",
+            emergency::append_cosign(
+                &mut log,
+                SignedPayload::sign(cosign, member),
+                db,
+                station,
+                now,
+            )
+            .map(|_| ())
+        ));
+    }
+    out.join(",")
+}
+
+/// Raises a fresh equivocation case against `member`: a certificate, and the
+/// station's record of two spends against it that pass its cap.
+fn equivocate(db: &Database, cast: &Cast, script: &Script, member: &Keypair) -> String {
+    let now = script.now;
+    let nonce = ledger(db, &cast.station.public_key())
+        .unwrap()
+        .next_nonce(&member.public_key().to_bytes());
+    let request = CertificateRequest::new(addr(member), 500, nonce, now);
+    let certificate = match Engine::new(db, cast.station.clone())
+        .submit_certificate_request(SignedPayload::sign(request, member), now)
+    {
+        Ok(certificate) => certificate.payload.cert_id,
+        Err(e) => return format!("{e:?}"),
+    };
+    let evidence = [1, 2]
+        .into_iter()
+        .map(|n| {
+            let spend = TransactionProposal::new(
+                addr(member),
+                addr(&cast.stranger),
+                300,
+                None,
+                nonce + n,
+                now,
+                now + 1_000_000,
+            )
+            .with_certificate(certificate);
+            EvidenceItem::from_signed(&SignedPayload::sign(spend, member))
+        })
+        .collect();
+    let record = EquivocationRecord::new(
+        addr(member),
+        EquivocationBasis::CertOverspend,
+        Some(certificate),
+        evidence,
+        now,
+    );
+    AppendLog::new(db)
+        .append(SignedPayload::sign(record, &cast.station), now)
+        .unwrap();
+    "equivocated".into()
+}
+
+/// One step of the script on one store. The return value is what the step was
+/// answered.
+fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String {
+    let station = &cast.station;
+    let station_pk = station.public_key();
+    let founders = cast.founders();
+    let params = DisputeParams::default();
+    let now = script.now;
+    let member = cast.member(step.a);
+    let other = cast.member(step.a.wrapping_add(1 + step.b % (MEMBERS as u8 - 1)));
+    let mut log = AppendLog::new(db);
+    let disputed = || find_disputed(db, &station_pk).unwrap();
+    // A party of the disputed transaction, for the doors only a party may use.
+    let party = |id: &TransactionId| {
+        let (sender, receiver, _) = parties(db, cast, id);
+        key_of(cast, if step.flag { &sender } else { &receiver })
+    };
+
+    match step.op {
+        Op::Enrollment => {
+            let (action, basis) = match (step.flag, step.b % 3) {
+                (true, 0) => (EnrollmentAction::Enroll, EnrollmentBasis::Founder),
+                (true, _) => (EnrollmentAction::Enroll, EnrollmentBasis::Pairing),
+                (false, _) => (EnrollmentAction::Revoke, EnrollmentBasis::Operator),
+            };
+            let signer = if step.c.is_multiple_of(5) {
+                member
+            } else {
+                station
+            };
+            let out = append_enrollment(&mut log, signer, addr(member), action, basis, now);
+            format!("{:?}", out.map(|_| ()))
+        }
+        Op::Propose => {
+            script.nonce += 1;
+            let p = TransactionProposal::new(
+                addr(member),
+                addr(other),
+                100,
+                None,
+                script.nonce,
+                now,
+                i64::MAX / 2,
+            );
+            log.append(SignedPayload::sign(p, member), now).unwrap();
+            "proposed".into()
+        }
+        Op::Confirm => {
+            let open = transactions(db, cast, |s| matches!(s, TransactionState::Proposed { .. }));
+            let Some(&id) = pick(&open, step.c) else {
+                return "nothing open".into();
+            };
+            let (_, receiver, _) = parties(db, cast, &id);
+            let Some(key) = cast.members.iter().find(|k| addr(k) == receiver) else {
+                return "not a member".into();
+            };
+            let c = TransactionConfirmation {
+                proposal_id: id,
+                confirmer: receiver,
+                confirmed_at: now,
+            };
+            log.append(SignedPayload::sign(c, key), now).unwrap();
+            "confirmed".into()
+        }
+        Op::Settle => {
+            let confirmed = transactions(db, cast, |s| {
+                matches!(s, TransactionState::Confirmed { .. })
+            });
+            let Some(&id) = pick(&confirmed, step.c) else {
+                return "nothing confirmed".into();
+            };
+            let (sender, receiver, amount_centi) = parties(db, cast, &id);
+            let record = SettlementRecord {
+                proposal_id: id,
+                sender,
+                receiver,
+                amount_centi,
+                settled_at: now,
+            };
+            let signer = if step.a.is_multiple_of(7) {
+                member
+            } else {
+                station
+            };
+            log.append(SignedPayload::sign(record, signer), now)
+                .unwrap();
+            "settled".into()
+        }
+        Op::RaiseDispute => {
+            let confirmed = transactions(db, cast, |s| {
+                matches!(s, TransactionState::Confirmed { .. })
+            });
+            let Some(&id) = pick(&confirmed, step.c) else {
+                return "nothing confirmed".into();
+            };
+            let raiser = party(&id);
+            let record = DisputeRecord {
+                proposal_id: id,
+                raiser: addr(raiser),
+                reason: "never delivered".into(),
+                evidence_hash: None,
+                opened_at: now,
+            };
+            let out = Engine::new(db, station.clone()).raise_dispute(
+                SignedPayload::sign(record, raiser),
+                &SettlementConfig::uniform(1_000_000_000),
+                now,
+            );
+            format!("{out:?}")
+        }
+        Op::Respond => {
+            let Some(&id) = pick(&disputed(), step.c) else {
+                return "nothing disputed".into();
+            };
+            let responder = party(&id);
+            let record = DisputeResponse {
+                proposal_id: id,
+                responder: addr(responder),
+                statement: "it was".into(),
+                evidence_hash: None,
+                responded_at: now,
+            };
+            let out = Engine::new(db, station.clone())
+                .respond_to_dispute(SignedPayload::sign(record, responder), now);
+            format!("{out:?}")
+        }
+        Op::Verdict => {
+            let Some(&id) = pick(&disputed(), step.c) else {
+                return "nothing disputed".into();
+            };
+            let member = juror(db, cast, &id, now, step);
+            let verdict = JurorVerdict {
+                proposal_id: id,
+                juror: addr(member),
+                uphold: step.flag,
+                cast_at: now,
+            };
+            let out = append_verdict(
+                db,
+                &founders,
+                &params,
+                &[],
+                SignedPayload::sign(verdict, member),
+                now,
+                &station_pk,
+            );
+            format!("{out:?}")
+        }
+        Op::Escalate => {
+            let Some(&id) = pick(&disputed(), step.c) else {
+                return "nothing disputed".into();
+            };
+            let initiator = party(&id);
+            let record = EscalationRecord {
+                proposal_id: id,
+                initiator: addr(initiator),
+                reason: if step.a.is_multiple_of(2) {
+                    EscalationReason::Appeal
+                } else {
+                    EscalationReason::CannotSeat
+                },
+                opened_at: now,
+            };
+            let out = open_escalation(
+                db,
+                &founders,
+                &params,
+                &[],
+                SignedPayload::sign(record, initiator),
+                now,
+                &station_pk,
+            );
+            format!("{out:?}")
+        }
+        Op::EscalationBallot => {
+            let Some(&id) = pick(&disputed(), step.c) else {
+                return "nothing disputed".into();
+            };
+            let ballot = EscalationBallot {
+                proposal_id: id,
+                voter: addr(member),
+                uphold: step.flag,
+                cast_at: now,
+            };
+            let out = append_escalation_ballot(
+                db,
+                &founders,
+                &params,
+                SignedPayload::sign(ballot, member),
+                now,
+                &station_pk,
+            );
+            format!("{out:?}")
+        }
+        Op::Resolve => {
+            let Some(&id) = pick(&disputed(), step.c) else {
+                return "nothing disputed".into();
+            };
+            format!(
+                "{:?}",
+                resolve(db, &founders, station, &id, &params, &[], now)
+            )
+        }
+        Op::Vouch => {
+            let out = rrn_identity::vouch::create_vouch_at(
+                member,
+                &addr(other),
+                "commons",
+                "known in person",
+                0,
+                now,
+            );
+            log.append(out, now).unwrap();
+            "vouched".into()
+        }
+        Op::Equivocate => equivocate(db, cast, script, member),
+        Op::EquivocationBallot => {
+            let cases = equivocation_cases(db, &station_pk).unwrap();
+            let Some(case) = pick(&cases, step.c) else {
+                return "no case".into();
+            };
+            let ballot = EquivocationBallot {
+                equivocation_id: case.case_id,
+                juror: addr(member),
+                round: u64::from(step.b % 2),
+                decision: if step.flag {
+                    VerdictDecision::Overturn
+                } else {
+                    VerdictDecision::Confirm
+                },
+                cast_at: now,
+            };
+            let out = append_equivocation_ballot(
+                db,
+                &founders,
+                &params,
+                &[],
+                SignedPayload::sign(ballot, member),
+                now,
+                &station_pk,
+            );
+            format!("{out:?}")
+        }
+        Op::Reseat => {
+            let cases = equivocation_cases(db, &station_pk).unwrap();
+            let Some(case) = pick(&cases, step.c) else {
+                return "no case".into();
+            };
+            let reseat = EquivocationReseat {
+                equivocation_id: case.case_id,
+                requester: addr(member),
+                round: 1 + u64::from(step.b % 2),
+                requested_at: now,
+            };
+            let out = append_equivocation_reseat(
+                db,
+                &founders,
+                &params,
+                &[],
+                SignedPayload::sign(reseat, member),
+                now,
+                &station_pk,
+            );
+            let ruled = resolve_equivocation(db, &founders, station, case, &params, &[], now);
+            format!("{out:?} {ruled:?}")
+        }
+        Op::ProposeRule => {
+            let Some(charter) = effective_charter(db, &station_pk).unwrap() else {
+                return "no charter".into();
+            };
+            let proposal = Proposal::new(
+                addr(member),
+                format!("rule {}", script.proposals.len()),
+                "text".into(),
+                ProposalKind::Statute,
+                now,
+            )
+            .unwrap();
+            let id = proposal.proposal_id;
+            let out = append_proposal(
+                &mut log,
+                SignedPayload::sign(proposal, member),
+                db,
+                station,
+                &charter,
+                now,
+            );
+            if out.is_ok() {
+                script.proposals.push(id);
+            }
+            format!("{:?}", out.map(|_| ()))
+        }
+        Op::Cosign => {
+            let Some(&proposal_id) = pick(&script.proposals, step.c) else {
+                return "no proposal".into();
+            };
+            let cosign = ProposalCosign {
+                proposal_id,
+                cosigner: addr(member),
+                cosigned_at: now,
+            };
+            let out = append_cosign(
+                &mut log,
+                SignedPayload::sign(cosign, member),
+                db,
+                &station_pk,
+                now,
+            );
+            format!("{:?}", out.map(|_| ()))
+        }
+        Op::Vote => {
+            let Some(&proposal_id) = pick(&script.proposals, step.c) else {
+                return "no proposal".into();
+            };
+            let vote = Vote {
+                proposal_id,
+                voter: addr(member),
+                choice: if step.flag {
+                    VoteChoice::Yes
+                } else {
+                    VoteChoice::No
+                },
+                cast_at: now,
+            };
+            let out = append_vote(
+                &mut log,
+                SignedPayload::sign(vote, member),
+                db,
+                &station_pk,
+                now,
+            );
+            format!("{:?}", out.map(|_| ()))
+        }
+        Op::Enact => format!("{:?}", enact_due(db, station, now)),
+        Op::Declare => declare(db, cast, script, cast.founder(step.a), step.b as usize % 5),
+        Op::EmergencyCosign => {
+            let targets: Vec<Hash> = script
+                .declarations
+                .iter()
+                .chain(&script.lapses)
+                .copied()
+                .collect();
+            let Some(&declaration_hash) = pick(&targets, step.c) else {
+                return "no declaration".into();
+            };
+            let cosign = EmergencyCosign {
+                declaration_hash,
+                signer: addr(member),
+            };
+            let out = emergency::append_cosign(
+                &mut log,
+                SignedPayload::sign(cosign, member),
+                db,
+                station,
+                now,
+            );
+            format!("{:?}", out.map(|_| ()))
+        }
+        Op::Lapse => {
+            let Some(&declaration_hash) = pick(&script.declarations, step.c) else {
+                return "no declaration".into();
+            };
+            let lapse = EmergencyLapse {
+                declaration_hash,
+                author: addr(member),
+            };
+            let hash = lapse.hash();
+            let out = emergency::append_lapse(
+                &mut log,
+                SignedPayload::sign(lapse, member),
+                db,
+                &station_pk,
+                now,
+            );
+            if out.is_ok() {
+                script.lapses.push(hash);
+            }
+            format!("{:?}", out.map(|_| ()))
+        }
+        Op::DisputeNewPayment => {
+            let (from, to) = (cast.member(step.a), other);
+            let id = confirmed_payment(db, script, from, to);
+            let raiser = if step.flag { from } else { to };
+            let record = DisputeRecord {
+                proposal_id: id,
+                raiser: addr(raiser),
+                reason: "never delivered".into(),
+                evidence_hash: None,
+                opened_at: now,
+            };
+            let out = Engine::new(db, station.clone()).raise_dispute(
+                SignedPayload::sign(record, raiser),
+                &SettlementConfig::uniform(1_000_000_000),
+                now,
+            );
+            format!("{out:?}")
+        }
+        Op::AppealNewDispute => {
+            let (from, to) = (cast.member(step.a), other);
+            let id = confirmed_payment(db, script, from, to);
+            let record = DisputeRecord {
+                proposal_id: id,
+                raiser: addr(from),
+                reason: "never delivered".into(),
+                evidence_hash: None,
+                opened_at: now,
+            };
+            let raised = Engine::new(db, station.clone()).raise_dispute(
+                SignedPayload::sign(record, from),
+                &SettlementConfig::uniform(1_000_000_000),
+                now,
+            );
+            let mut out = vec![format!("{raised:?}")];
+            for seat in 0..2 {
+                let step = Step {
+                    a: seat,
+                    b: 1,
+                    ..step.clone()
+                };
+                let member = juror(db, cast, &id, now, &step);
+                let verdict = JurorVerdict {
+                    proposal_id: id,
+                    juror: addr(member),
+                    uphold: step.flag,
+                    cast_at: now,
+                };
+                out.push(format!(
+                    "{:?}",
+                    append_verdict(
+                        db,
+                        &founders,
+                        &params,
+                        &[],
+                        SignedPayload::sign(verdict, member),
+                        now,
+                        &station_pk,
+                    )
+                ));
+            }
+            let initiator = party(&id);
+            let record = EscalationRecord {
+                proposal_id: id,
+                initiator: addr(initiator),
+                reason: EscalationReason::Appeal,
+                opened_at: now,
+            };
+            out.push(format!(
+                "{:?}",
+                open_escalation(
+                    db,
+                    &founders,
+                    &params,
+                    &[],
+                    SignedPayload::sign(record, initiator),
+                    now,
+                    &station_pk,
+                )
+            ));
+            for member in &cast.members[..ESTABLISHED] {
+                let ballot = EscalationBallot {
+                    proposal_id: id,
+                    voter: addr(member),
+                    uphold: step.flag,
+                    cast_at: now,
+                };
+                out.push(format!(
+                    "{:?}",
+                    append_escalation_ballot(
+                        db,
+                        &founders,
+                        &params,
+                        SignedPayload::sign(ballot, member),
+                        now,
+                        &station_pk,
+                    )
+                ));
+            }
+            out.join(",")
+        }
+        Op::PassRule => put_statute(db, cast, script, step),
+        Op::DeclareWithAll => declare(db, cast, script, cast.founder(step.a), ESTABLISHED),
+        Op::SeatedEquivocationBallot => {
+            let cases = equivocation_cases(db, &station_pk).unwrap();
+            let Some(case) = pick(&cases, step.c) else {
+                return "no case".into();
+            };
+            let seated = dispute_view::equivocation_case_view_for_record(
+                db,
+                &founders,
+                &case.case_id,
+                &params,
+                &[],
+                now,
+                &station_pk,
+            )
+            .unwrap()
+            .unwrap();
+            let Some(seat) = pick(&seated.panel, step.a) else {
+                return "nobody seated".into();
+            };
+            let member = cast
+                .members
+                .iter()
+                .find(|k| addr(k).to_string() == seat.juror)
+                .unwrap();
+            let ballot = EquivocationBallot {
+                equivocation_id: case.case_id,
+                juror: addr(member),
+                round: seated.round,
+                decision: if step.flag {
+                    VerdictDecision::Overturn
+                } else {
+                    VerdictDecision::Confirm
+                },
+                cast_at: now,
+            };
+            let out = append_equivocation_ballot(
+                db,
+                &founders,
+                &params,
+                &[],
+                SignedPayload::sign(ballot, member),
+                now,
+                &station_pk,
+            );
+            let ruled = resolve_equivocation(db, &founders, station, case, &params, &[], now);
+            format!("{out:?} {ruled:?}")
+        }
+    }
+}
+
+/// A stranger's signature over the bytes of an earlier entry.
+fn wrong_signer_copy(db: &Database, cast: &Cast, pick: u8, now: i64) {
+    let entries: Vec<_> = AppendLog::new(db)
+        .iter_from(1)
+        .map(Result::unwrap)
+        .collect();
+    let bytes = entries[entries.len() - 1 - pick as usize % entries.len().min(40)]
+        .payload
+        .bytes
+        .clone();
+    let copy = StoredPayload {
+        signature: cast.stranger.sign(&bytes),
+        signer: cast.stranger.public_key(),
+        bytes,
+    };
+    AppendLog::new(db).append_raw(copy, now).unwrap();
+}
+
+/// Every changed reader's answer, labelled.
+fn answers(db: &Database, cast: &Cast, script: &Script, probes: &[u64]) -> Vec<(String, String)> {
+    let station = cast.station.public_key();
+    let founders = cast.founders();
+    let params = DisputeParams::default();
+    let now = script.now;
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut say = |label: String, value: String| out.push((label, value));
+    let sorted = |mut of: Vec<Address>| {
+        of.sort_by_key(|a| a.public_key().to_bytes());
+        format!("{of:?}")
+    };
+
+    for &max_seq in probes {
+        let context = ScoringContext::new(db, &station, max_seq).unwrap();
+        say(
+            format!("known@{max_seq}"),
+            sorted(context.known_addresses().to_vec()),
+        );
+        say(
+            format!("established@{max_seq}"),
+            sorted(context.established_members(now)),
+        );
+        say(
+            format!("electorate@{max_seq}"),
+            sorted(context.grace_electorate(&founders, now)),
+        );
+        for (i, key) in cast.members.iter().enumerate() {
+            let who = addr(key);
+            say(
+                format!("standing of {i}@{max_seq}"),
+                format!(
+                    "{:?} {:?} {} {} {:?} {}",
+                    context.score(&who, now),
+                    context.score_raw(&who, now),
+                    context.is_enrolled(&who),
+                    context.is_anchored(&who, now),
+                    context.anchoring_voucher(&who, now),
+                    sorted(context.anchor_chain(&who, now)),
+                ),
+            );
+        }
+    }
+
+    let disputed = find_disputed(db, &station).unwrap();
+    say("find_disputed".into(), format!("{disputed:?}"));
+    say(
+        "disputes".into(),
+        format!(
+            "{:?}",
+            dispute_view::disputes_view(db, &founders, &params, &[], now, &station)
+        ),
+    );
+    for id in disputed.iter().take(3) {
+        let info = disputed_info(db, id, &station).unwrap();
+        say(format!("info {id:?}"), format!("{info:?}"));
+        say(
+            format!("dispute {id:?}"),
+            format!(
+                "{:?}",
+                dispute_view::dispute_view(db, &founders, id, &params, &[], now, &station)
+            ),
+        );
+        say(
+            format!("responses {id:?}"),
+            format!("{:?}", dispute_responses(db, id)),
+        );
+        let mut cast_verdicts: Vec<_> = verdicts(db, id, info.opened_seq)
+            .unwrap()
+            .into_iter()
+            .collect();
+        cast_verdicts.sort_by_key(|(a, _)| a.public_key().to_bytes());
+        say(format!("verdicts {id:?}"), format!("{cast_verdicts:?}"));
+        let escalation = escalation_of(db, id, info.opened_seq).unwrap();
+        say(format!("escalation {id:?}"), format!("{escalation:?}"));
+        if let Some((_, _, seq)) = escalation {
+            let mut ballots: Vec<_> = escalation_ballots(db, id, seq)
+                .unwrap()
+                .into_iter()
+                .collect();
+            ballots.sort_by_key(|(a, _)| a.public_key().to_bytes());
+            say(format!("ballots {id:?}"), format!("{ballots:?}"));
+        }
+        for party in [info.sender, info.receiver] {
+            let vouchers = vouchers_of_until(db, &party, info.opened_seq).unwrap();
+            let vouchees = vouchees_of_until(db, &party, info.opened_seq).unwrap();
+            say(
+                format!("vouches around {party:?}"),
+                format!(
+                    "{} {}",
+                    sorted(vouchers.into_iter().collect()),
+                    sorted(vouchees.into_iter().collect())
+                ),
+            );
+        }
+    }
+
+    say(
+        "equivocation cases".into(),
+        format!(
+            "{:?}",
+            dispute_view::equivocation_cases_view(db, &founders, &params, &[], now, &station)
+        ),
+    );
+
+    say(
+        "charter".into(),
+        format!("{:?}", governance_view::charter_view(db, &station)),
+    );
+    say(
+        "charters".into(),
+        format!(
+            "{:?} {:?} {:?}",
+            founder_charter(db),
+            latest_charter(db),
+            root_founder_charter(db)
+        ),
+    );
+    say(
+        "proposals".into(),
+        format!(
+            "{:?}",
+            governance_view::proposals_view(db, now, &station, None)
+        ),
+    );
+    for id in script.proposals.iter().rev().take(3) {
+        say(
+            format!("proposal {id}"),
+            format!(
+                "{:?}",
+                governance_view::proposal_view(db, id, now, &station, None)
+            ),
+        );
+    }
+    say(
+        "statutes".into(),
+        format!(
+            "{:?}",
+            governance_view::statutes_view(db, now, &station, None)
+        ),
+    );
+    say(
+        "emergencies".into(),
+        format!("{:?}", emergency::emergency_timeline(db, &station)),
+    );
+    say(
+        "emergency report".into(),
+        format!("{:?}", emergency::emergency_report(db, &station)),
+    );
+    say(
+        "inert declarations".into(),
+        format!("{:?}", emergency::inert_declarations(db, now, &station)),
+    );
+    for hash in script.declarations.iter().rev().take(2) {
+        say(
+            format!("cosigners {hash}"),
+            format!("{:?}", emergency::declaration_cosigners(db, hash)),
+        );
+    }
+    out
+}
+
+/// Five established members, the founders among them under a charter, and one
+/// newcomer; each has vouched for the next, and two confirmed payments wait to
+/// be disputed.
+fn open_community(db: &Database, cast: &Cast) -> Script {
+    let station = &cast.station;
+    establish(db, station, &cast.members[..ESTABLISHED], START);
+    for member in &cast.members[ESTABLISHED..] {
+        append_enrollment(
+            &mut AppendLog::new(db),
+            station,
+            addr(member),
+            EnrollmentAction::Enroll,
+            EnrollmentBasis::Pairing,
+            START,
+        )
+        .unwrap();
+    }
+    let charter = create_charter(
+        CharterParams {
+            version: 1,
+            community_id: "commons".into(),
+            founding_principles: vec![],
+            rights_floor: vec![],
+            governance_structure: Default::default(),
+            amendment_rules: Default::default(),
+            founders: cast.founders(),
+            created_at: START,
+            previous_hash: None,
+        },
+        &cast.members[..FOUNDERS],
+    )
+    .unwrap();
+    store_charter(&mut AppendLog::new(db), db, station, charter, START).unwrap();
+
+    for (i, voucher) in cast.members.iter().enumerate() {
+        let subject = addr(&cast.members[(i + 1) % MEMBERS]);
+        let vouch = rrn_identity::vouch::create_vouch_at(
+            voucher,
+            &subject,
+            "commons",
+            "known in person",
+            0,
+            START,
+        );
+        AppendLog::new(db).append(vouch, START).unwrap();
+    }
+
+    let script = Script {
+        now: START,
+        nonce: 100,
+        proposals: Vec::new(),
+        declarations: Vec::new(),
+        lapses: Vec::new(),
+    };
+    for (from, to) in [(0, 3), (4, 1)] {
+        let (from, to) = (&cast.members[from], &cast.members[to]);
+        let p = TransactionProposal::new(addr(from), addr(to), 100, None, 50, START, i64::MAX / 2);
+        let c = TransactionConfirmation {
+            proposal_id: p.id,
+            confirmer: addr(to),
+            confirmed_at: START,
+        };
+        let mut log = AppendLog::new(db);
+        log.append(SignedPayload::sign(p, from), START).unwrap();
+        log.append(SignedPayload::sign(c, to), START).unwrap();
+    }
+    script
+}
+
+fn tail(db: &Database) -> u64 {
+    AppendLog::new(db).tail().unwrap().unwrap().seq
+}
+
+fn cases(default: u32) -> ProptestConfig {
+    let cases = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default);
+    ProptestConfig {
+        cases,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    }
+}
+
+/// What happens to both stores between a step and the reads after it.
+#[derive(Clone, Copy, Debug)]
+enum Between {
+    Nothing,
+    WrongSignerCopy,
+    /// The same record lands on one store through another connection, which the
+    /// caching handle has to notice.
+    ForeignCommit,
+    /// Reads inside a batch that rolls back, which see it and keep nothing.
+    RolledBackBatch,
+}
+
+fn between() -> impl Strategy<Value = Between> {
+    prop_oneof![
+        9 => Just(Between::Nothing),
+        1 => Just(Between::WrongSignerCopy),
+        1 => Just(Between::ForeignCommit),
+        1 => Just(Between::RolledBackBatch),
+    ]
+}
+
+proptest! {
+    #![proptest_config(cases(4))]
+
+    #[test]
+    fn cached_reads_equal_fresh_reads_at_every_prefix(
+        steps in proptest::collection::vec((step(), between()), 20..40),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("station.db");
+        let mut cached = Database::open(&path).unwrap();
+        cached.keep_caches();
+        migrations::run(&cached).unwrap();
+        let plain = Database::open_in_memory().unwrap();
+        migrations::run(&plain).unwrap();
+        let cast = Cast::new();
+
+        let mut script = open_community(&cached, &cast);
+        open_community(&plain, &cast);
+        let opening = tail(&plain);
+
+        for (i, (step, between)) in steps.iter().enumerate() {
+            script.now += [60, 60, 60, 600, 3_600, 86_400, 3 * 86_400, 8 * 86_400]
+                [step.gap as usize];
+            let mut on_plain = script.clone();
+            let answered = apply(&cached, &cast, &mut script, step);
+            let expected = apply(&plain, &cast, &mut on_plain, step);
+            prop_assert_eq!(&answered, &expected, "step {} {:?}", i, step);
+
+            match between {
+                Between::WrongSignerCopy => {
+                    wrong_signer_copy(&cached, &cast, step.b, script.now);
+                    wrong_signer_copy(&plain, &cast, step.b, script.now);
+                }
+                Between::ForeignCommit => {
+                    let other = Database::open(&path).unwrap();
+                    wrong_signer_copy(&other, &cast, step.c, script.now);
+                    wrong_signer_copy(&plain, &cast, step.c, script.now);
+                }
+                Between::Nothing | Between::RolledBackBatch => {}
+            }
+
+            let end = tail(&plain);
+            prop_assert_eq!(tail(&cached), end);
+            // One position that recurs, so a kept answer is read again, and two
+            // that move.
+            let probes = [
+                u64::MAX,
+                opening - 5,
+                end - u64::from(step.c % 6),
+                u64::from(step.a) % end,
+            ];
+
+            if matches!(between, Between::RolledBackBatch) {
+                let ghost = Keypair::generate();
+                let inside: Vec<_> = [&cached, &plain]
+                    .into_iter()
+                    .map(|db| {
+                        let log = AppendLog::new(db);
+                        let mut batch = log.begin_batch().unwrap();
+                        let vouch = rrn_identity::vouch::create_vouch_at(
+                            cast.member(step.a),
+                            &addr(&ghost),
+                            "commons",
+                            "never happened",
+                            0,
+                            script.now,
+                        );
+                        batch.append(vouch, script.now).unwrap();
+                        answers(db, &cast, &script, &probes)
+                    })
+                    .collect();
+                for (got, want) in inside[0].iter().zip(&inside[1]) {
+                    prop_assert_eq!(got, want, "inside a batch after step {}", i);
+                }
+            }
+
+            let got = answers(&cached, &cast, &script, &probes);
+            let want = answers(&plain, &cast, &script, &probes);
+            prop_assert_eq!(got.len(), want.len());
+            for (got, want) in got.iter().zip(&want) {
+                prop_assert_eq!(got, want, "after step {} {:?}", i, step);
+            }
+        }
+
+        let payloads = |db: &Database| -> Vec<StoredPayload> {
+            AppendLog::new(db)
+                .iter_from(1)
+                .map(|entry| entry.unwrap().payload)
+                .collect()
+        };
+        prop_assert_eq!(payloads(&cached), payloads(&plain));
+    }
+}

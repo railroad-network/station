@@ -10,6 +10,9 @@
 //! Every operation is traced at `trace` level so a full session can be replayed
 //! from logs when debugging.
 
+use std::any::{Any, TypeId};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -23,6 +26,9 @@ use crate::Result;
 /// is the intended single-writer model for Phase 0.
 pub struct Database {
     conn: Connection,
+    /// One value per type of cache, once the handle [keeps
+    /// them](Database::keep_caches).
+    caches: Option<RefCell<HashMap<TypeId, Box<dyn Any + Send>>>>,
 }
 
 impl Database {
@@ -53,7 +59,36 @@ impl Database {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;",
         )?;
-        Ok(Self { conn })
+        Ok(Self { conn, caches: None })
+    }
+
+    /// Keeps what readers derive from the log with this handle, so that a later
+    /// read folds only the entries appended since. A handle that is not asked to
+    /// derives everything afresh on each read, with the same answers.
+    ///
+    /// The caches see appends through this handle and commits by other
+    /// connections. They do not see this connection rewriting a row it has
+    /// already appended, which no writer here does.
+    pub fn keep_caches(&mut self) {
+        self.caches.get_or_insert_default();
+    }
+
+    /// Lends this handle's `T` to `f`, making it on first use. `None`, with `f`
+    /// not run, when the handle keeps no caches.
+    pub fn with_cache<T, R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R>
+    where
+        T: Any + Default + Send,
+    {
+        let caches = self.caches.as_ref()?;
+        // Out of the map while `f` runs, so `f` may use the other caches, and one
+        // that unwinds part-way is dropped.
+        let kept = caches.borrow_mut().remove(&TypeId::of::<T>());
+        let mut cache = kept
+            .and_then(|cache| cache.downcast::<T>().ok())
+            .unwrap_or_default();
+        let out = f(&mut cache);
+        caches.borrow_mut().insert(TypeId::of::<T>(), cache);
+        Some(out)
     }
 
     /// Borrows the underlying connection for query execution by sibling modules.

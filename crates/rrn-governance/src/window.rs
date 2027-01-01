@@ -175,7 +175,7 @@ pub fn window_and_seq_of(
     proposal_id: &ProposalId,
     station: &PublicKey,
 ) -> Option<(ProposalWindow, u64)> {
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[WINDOW_KIND]) {
         let Ok(entry) = entry else {
             continue;
         };

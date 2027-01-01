@@ -24,7 +24,7 @@ use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_identity::address::Address;
 use rrn_identity::attestation::Attestation;
 use rrn_identity::vouch::{VouchBody, VouchKind};
-use rrn_ledger::cache::LedgerCache;
+use rrn_ledger::cache::ledger;
 use rrn_ledger::settlement::SettlementRecord;
 use rrn_ledger::state::{CancelReason, CancellationRecord, LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::{TransactionConfirmation, TransactionId, TransactionProposal};
@@ -131,7 +131,6 @@ pub struct EventPage {
 /// observed.
 pub fn events_since(
     db: &Database,
-    ledger: &LedgerCache,
     member: &Address,
     after_seq: u64,
     tail: u64,
@@ -143,7 +142,7 @@ pub fn events_since(
         cursor: after_seq,
         failure: None,
     };
-    let snapshot = match ledger.snapshot(db, station) {
+    let snapshot = match ledger(db, station) {
         Ok(s) => s,
         Err(e) => {
             page.failure = Some(format!("could not derive snapshot: {e}"));
@@ -388,7 +387,7 @@ mod tests {
         tail: u64,
         station: &PublicKey,
     ) -> Vec<Event> {
-        super::events_since(db, &LedgerCache::new(), member, after_seq, tail, station).events
+        super::events_since(db, member, after_seq, tail, station).events
     }
 
     fn kinds(events: &[Event]) -> Vec<EventKind> {

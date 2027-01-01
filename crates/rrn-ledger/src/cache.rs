@@ -19,9 +19,9 @@ use crate::Result;
 /// A [`LedgerSnapshot`] that folds each log entry once.
 ///
 /// A cache and nothing more: dropping it loses no data, and the next read
-/// derives the ledger again from the log. Keep one per [`Database`] handle and
-/// give it to [`Engine::with_cache`](crate::engine::Engine::with_cache) and
-/// [`Settler::with_cache`](crate::settlement::Settler::with_cache).
+/// derives the ledger again from the log. Each [`Database`] handle that [keeps
+/// caches](Database::keep_caches) has one of its own, which [`ledger`] reads
+/// through.
 #[derive(Default)]
 pub struct LedgerCache {
     kept: RefCell<Option<Folded>>,
@@ -120,13 +120,10 @@ impl LedgerCache {
     }
 }
 
-pub(crate) fn snapshot_of(
-    cache: Option<&LedgerCache>,
-    db: &Database,
-    station: &PublicKey,
-) -> Result<Arc<LedgerSnapshot>> {
-    match cache {
-        Some(cache) => cache.snapshot(db, station),
-        None => LedgerSnapshot::derive(&AppendLog::new(db), station).map(Arc::new),
-    }
+/// The ledger as `db`'s log stands now, under the `station` key pin: from the
+/// handle's [`LedgerCache`] when it keeps caches, derived afresh when it does
+/// not.
+pub fn ledger(db: &Database, station: &PublicKey) -> Result<Arc<LedgerSnapshot>> {
+    db.with_cache(|cache: &mut LedgerCache| cache.snapshot(db, station))
+        .unwrap_or_else(|| LedgerSnapshot::derive(&AppendLog::new(db), station).map(Arc::new))
 }

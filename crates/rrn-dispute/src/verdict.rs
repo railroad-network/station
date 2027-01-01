@@ -102,7 +102,7 @@ pub fn verdicts(
 ) -> Result<HashMap<Address, (bool, i64)>> {
     let log = AppendLog::new(db);
     let mut out: HashMap<Address, (bool, i64)> = HashMap::new();
-    for entry in log.iter_from(after_seq.saturating_add(1)) {
+    for entry in log.iter_kinds(after_seq.saturating_add(1), &[VERDICT_KIND]) {
         let entry = entry?;
         let Ok(verdict) = from_canonical_bytes::<JurorVerdict>(&entry.payload.bytes) else {
             continue;

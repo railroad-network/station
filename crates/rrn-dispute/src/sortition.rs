@@ -15,7 +15,8 @@ use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::PublicKey;
 use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_identity::address::Address;
-use rrn_identity::vouch::Vouch;
+use rrn_identity::vouch::{Vouch, VOUCH_KIND_TAG};
+use rrn_ledger::cache::ledger;
 use rrn_ledger::state::{LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::TransactionId;
 use rrn_reputation::context::ScoringContext;
@@ -74,7 +75,7 @@ pub fn disputed_info(
     tx_id: &TransactionId,
     station: &PublicKey,
 ) -> Result<DisputedInfo> {
-    let snapshot = LedgerSnapshot::derive(&AppendLog::new(db), station)?;
+    let snapshot = ledger(db, station)?;
     disputed_info_from_snapshot(&snapshot, tx_id)
 }
 
@@ -147,7 +148,7 @@ pub fn vouchers_of_until(
 ) -> Result<HashSet<Address>> {
     let log = AppendLog::new(db);
     let mut vouchers = HashSet::new();
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[VOUCH_KIND_TAG]) {
         let entry = entry?;
         if entry.seq > until_seq {
             break;
@@ -173,7 +174,7 @@ pub fn vouchees_of_until(
 ) -> Result<HashSet<Address>> {
     let log = AppendLog::new(db);
     let mut vouchees = HashSet::new();
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[VOUCH_KIND_TAG]) {
         let entry = entry?;
         if entry.seq > until_seq {
             break;

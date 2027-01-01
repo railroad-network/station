@@ -10,6 +10,7 @@ mod at_rest_hygiene;
 mod audit_regressions;
 mod backup_archive;
 mod backup_recover;
+mod cached_readers;
 #[cfg(unix)]
 mod ceremony_console;
 mod cross_platform_channel;

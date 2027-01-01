@@ -15,9 +15,10 @@
 
 use rrn_crypto::keypair::{Keypair, PublicKey};
 use rrn_identity::address::Address;
+use rrn_ledger::cache::ledger;
 use rrn_ledger::engine::{Engine, CLOCK_SKEW_TOLERANCE_SECS};
 use rrn_ledger::settlement::{SettlementConfig, Settler};
-use rrn_ledger::state::{LedgerSnapshot, TransactionState};
+use rrn_ledger::state::TransactionState;
 use rrn_ledger::transaction::TransactionId;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
@@ -60,7 +61,7 @@ pub enum Resolution {
 /// Every transaction currently in the `Disputed` state — the set a resolution
 /// sweep iterates.
 pub fn find_disputed(db: &Database, station: &PublicKey) -> Result<Vec<TransactionId>> {
-    let snapshot = LedgerSnapshot::derive(&AppendLog::new(db), station)?;
+    let snapshot = ledger(db, station)?;
     Ok(snapshot
         .iter()
         .filter_map(|(id, state)| matches!(state, TransactionState::Disputed { .. }).then_some(*id))

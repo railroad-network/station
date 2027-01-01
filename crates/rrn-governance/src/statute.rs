@@ -88,7 +88,7 @@ pub(crate) fn implementation_of(
     proposal_id: &ProposalId,
     station: &PublicKey,
 ) -> Option<ProposalImplemented> {
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[IMPLEMENTED_KIND]) {
         let Ok(entry) = entry else {
             continue;
         };

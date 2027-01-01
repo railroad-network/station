@@ -259,11 +259,21 @@ impl<'a> GovernanceState<'a> {
         let mut ballots: HashMap<ProposalId, Vec<(u64, Address, VoteChoice)>> = HashMap::new();
         let mut enactments = Vec::new();
         let mut root: Option<(u32, u64, Charter)> = None;
-        let mut tail = None;
+        let log = AppendLog::new(db);
+        // Read before the records, so a memo entry never claims to cover more
+        // of the log than was read.
+        let tail = log.tail()?.map(|entry| (entry.seq, entry.created_at));
 
-        for entry in AppendLog::new(db).iter_from(1) {
+        let kinds = [
+            PROPOSAL_KIND,
+            COSIGN_KIND,
+            VOTE_KIND,
+            WINDOW_KIND,
+            IMPLEMENTED_KIND,
+            CHARTER_KIND,
+        ];
+        for entry in log.iter_kinds(1, &kinds) {
             let entry = entry?;
-            tail = Some((entry.seq, entry.created_at));
             let Ok(KindedCbor {
                 kind: Some(kind),
                 cbor,

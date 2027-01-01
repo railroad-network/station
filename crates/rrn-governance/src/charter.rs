@@ -637,7 +637,7 @@ pub fn store_charter_in(
 /// have no Charter yet (it is bootstrapping), which is an absence, not an error.
 pub fn founder_charter(db: &Database) -> Result<Option<SignedCharter>, CharterError> {
     let mut root = FounderRoot::default();
-    for entry in AppendLog::new(db).iter_from(1) {
+    for entry in AppendLog::new(db).iter_kinds(1, &[CHARTER_KIND]) {
         root.observe(&entry?);
     }
     Ok(root.0.map(|(_, signed)| signed))
@@ -727,7 +727,7 @@ pub fn store_pending_charter_in(
 /// charter — however it reached the log — from minting new roots.
 pub fn root_founder_charter(db: &Database) -> Result<Option<SignedCharter>, CharterError> {
     let log = AppendLog::new(db);
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[CHARTER_KIND]) {
         let entry = entry?;
         let Ok(signed) = from_canonical_bytes::<SignedCharter>(&entry.payload.bytes) else {
             continue;
@@ -751,7 +751,7 @@ pub fn root_founder_charter(db: &Database) -> Result<Option<SignedCharter>, Char
 pub fn latest_charter(db: &Database) -> Result<Option<SignedCharter>, CharterError> {
     let log = AppendLog::new(db);
     let mut best: Option<(u64, SignedCharter)> = None;
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[CHARTER_KIND]) {
         let entry = entry?;
         let Ok(signed) = from_canonical_bytes::<SignedCharter>(&entry.payload.bytes) else {
             continue;

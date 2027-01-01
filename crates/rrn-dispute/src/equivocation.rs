@@ -53,6 +53,7 @@ use rrn_crypto::keypair::{Keypair, PublicKey};
 use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
+use rrn_ledger::cache::ledger;
 use rrn_ledger::engine::CLOCK_SKEW_TOLERANCE_SECS;
 use rrn_ledger::escrow::{
     CertId, EquivocationBasis, EquivocationId, EquivocationVerdictRecord, VerdictDecision,
@@ -336,8 +337,8 @@ fn payees_of(evidence_bytes: &[Vec<u8>]) -> HashSet<Address> {
 /// Records that did not verify at replay are already absent from
 /// [`LedgerSnapshot::equivocations`], so every case here rests on proven evidence.
 pub fn equivocation_cases(db: &Database, station: &PublicKey) -> Result<Vec<EquivCase>> {
-    let log = AppendLog::new(db);
-    cases_in(&log, &LedgerSnapshot::derive(&log, station)?)
+    let snapshot = ledger(db, station)?;
+    cases_in(&AppendLog::new(db), &snapshot)
 }
 
 fn cases_in(log: &AppendLog, snapshot: &LedgerSnapshot) -> Result<Vec<EquivCase>> {
@@ -453,7 +454,8 @@ impl CaseRecords {
             reseats: Vec::new(),
             ballots: Vec::new(),
         };
-        for entry in AppendLog::new(db).iter_from(1) {
+        let kinds = [EQUIV_RESEAT_KIND, EQUIV_BALLOT_KIND];
+        for entry in AppendLog::new(db).iter_kinds(1, &kinds) {
             let entry = entry?;
             let bytes = &entry.payload.bytes;
             let signer = Address::from_public_key(entry.payload.signer);
@@ -718,7 +720,7 @@ pub fn equivocation_case_status(
     now: i64,
     station: &PublicKey,
 ) -> Result<EquivCaseStatus> {
-    let snapshot = LedgerSnapshot::derive(&AppendLog::new(db), station)?;
+    let snapshot = ledger(db, station)?;
     let records = CaseRecords::read(db)?;
     status_of(
         db, founders, case, &snapshot, &records, params, anchor, now, station,
@@ -738,7 +740,7 @@ pub fn equivocation_case_statuses(
     station: &PublicKey,
 ) -> Result<Vec<(EquivCase, EquivCaseStatus)>> {
     let log = AppendLog::new(db);
-    let snapshot = LedgerSnapshot::derive(&log, station)?;
+    let snapshot = ledger(db, station)?;
     let records = CaseRecords::read(db)?;
     cases_in(&log, &snapshot)?
         .into_iter()
@@ -835,7 +837,7 @@ pub fn resolve_equivocation(
         EquivResolution::Pending | EquivResolution::Lapsed => return Ok(outcome),
     };
 
-    let snapshot = LedgerSnapshot::derive(&AppendLog::new(db), &station_pub)?;
+    let snapshot = ledger(db, &station_pub)?;
     for id in &case.attached {
         // Idempotent: never append a second terminal for a record already ruled on.
         if snapshot.equivocation_terminal(id).is_some() {

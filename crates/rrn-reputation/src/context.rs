@@ -1,14 +1,16 @@
-//! Scoring context — one replay of the log prefix, reused for a whole query.
+//! Scoring context — one reading of the log prefix, reused for a whole query.
 //!
 //! Every reputation question (a single score, an electorate, a jury draw, the
 //! hourly snapshot sweep) is a pure function of the log. [`ScoringContext`]
-//! builds the derived views **once** for a `(station, max_seq)` pair — one
-//! [`LedgerSnapshot::derive_to`] and one log scan — indexes the evidence by
-//! address, memoizes each raw profile, and answers every per-address question
-//! from those in-memory tables, `O(N + A)` per query as ADR-0009 intends. Nothing
-//! is stored: a context is a stack value, lives for exactly one query, and is
-//! dropped. The log stays the only source of truth, and `reputation_snapshots`
-//! stays a cache (ADR-0009).
+//! reads the evidence **once** for a `(station, max_seq)` pair — the ledger
+//! state of the prefix and its vouch, equivocation and verdict records — indexes
+//! it by address, memoizes each raw profile, and answers every per-address
+//! question from those in-memory tables, `O(N + A)` per query as ADR-0009
+//! intends. A context is a stack value and lives for exactly one query. On a
+//! database handle that [keeps caches](Database::keep_caches), the ledger is
+//! folded rather than replayed and the evidence of a past position is kept for
+//! the next context at it. The log stays the only source of truth, and
+//! `reputation_snapshots` stays a cache (ADR-0009).
 //!
 //! The public entry points in [`crate::scoring`], [`crate::sybil`],
 //! [`crate::staking`] and [`crate::snapshot`] keep their signatures; each builds a
@@ -39,22 +41,24 @@
 //! carries the log position at which it entered the prefix, and a raw profile can
 //! be taken over any shorter prefix ([`ScoringContext::score_raw_before`]).
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
 use rrn_crypto::keypair::PublicKey;
 use rrn_crypto::serialize::{decode_kinded, KindedCbor};
 use rrn_identity::address::Address;
 use rrn_identity::vouch::{Vouch, VOUCH_KIND_TAG};
+use rrn_ledger::cache::ledger;
 use rrn_ledger::enrollment::{EnrollmentAction, EnrollmentBasis};
 use rrn_ledger::escrow::{
     EquivocationId, EquivocationRecord, EquivocationVerdictRecord, VerdictDecision,
     EQUIVOCATION_KIND, EQUIVOCATION_VERDICT_KIND,
 };
-use rrn_ledger::state::{CancelReason, LedgerSnapshot, TransactionState};
+use rrn_ledger::state::{CancelReason, Enrollments, LedgerSnapshot, TransactionState};
 use rrn_storage::db::Database;
-use rrn_storage::log::AppendLog;
+use rrn_storage::log::{AppendLog, LogEntry};
 
 use crate::decay::decayed;
 use crate::model::{ReputationProfile, BAND_MEMBER_MIN, DIMENSION_MAX};
@@ -161,40 +165,12 @@ struct OverturnEntry {
     seq: u64,
 }
 
-/// A read-only, in-memory view of the log prefix `[1, max_seq]` from which every
-/// reputation question is answered without re-reading the log.
-///
-/// Built once per query (one ledger derivation, one log scan), used for as many
-/// addresses as the query needs, then dropped. Nothing here is persisted: the log
-/// stays the only source of truth (ADR-0009), and a context is exactly as
-/// re-derivable as the profile it produces.
-///
-/// The evidence — ledger states, vouches, enrollments, equivocations and their
-/// verdicts — is bounded to `[1, max_seq]` (ADR-0022 §5). The
-/// [`known_addresses`](Self::known_addresses) set is *not* position-bounded: it
-/// enumerates every party and voucher over the whole log — an address whose
-/// evidence is all past `max_seq` scores empty and is excluded from any
-/// established set either way.
-///
-/// The memos are `RefCell`s, so a context is `!Sync`: it is meant to be built,
-/// used, and dropped on one thread within a single query.
-pub struct ScoringContext {
-    /// The community station key records are pinned to (ADR-0020).
-    station: PublicKey,
-    /// The station's own identity: never anchored, never established
-    /// (ADR-0038 §1, §12).
-    station_address: Address,
-    /// The prefix bound this context was built for.
-    max_seq: u64,
-    /// The position just past the prefix — where "enrolled at the prefix" and
-    /// "roots at the prefix" are judged (ADR-0038 §1, §11).
-    end: u64,
-    /// The prefix ledger, kept for its enrollment fold.
-    ledger: LedgerSnapshot,
-    /// Every identity that appears anywhere in the *whole* log, as a party or on
-    /// either side of a vouch. Order is `HashSet`-derived (non-deterministic);
-    /// callers that need a stable order sort it themselves.
-    known: Vec<Address>,
+/// The standing evidence of a log prefix: a pure function of its entries and the
+/// station key, so that of a past position never changes. Bounded to
+/// `[1, max_seq]` (ADR-0022 §5).
+struct Evidence {
+    /// The enrollment fold of the prefix ledger.
+    enrollments: Enrollments,
     /// Eligible trade events per party.
     trade: HashMap<Address, Vec<Event>>,
     /// Eligible attestation events per address: confirmations of settled
@@ -210,49 +186,17 @@ pub struct ScoringContext {
     vouches: Vec<VouchRef>,
     /// The anchoring edges, in log order — formed lazily on the first anchoring
     /// question, since forming them scores each voucher.
-    edges: OnceCell<Vec<Edge>>,
-    /// Memoized raw profiles, keyed by `(address, at_time, before_seq)`.
-    raw_memo: RefCell<HashMap<(Address, i64, u64), ReputationProfile>>,
-    /// Memoized anchored sets at the prefix end, keyed by scoring instant.
-    anchored_memo: RefCell<HashMap<i64, Rc<AnchoredSet>>>,
+    edges: OnceLock<Vec<Edge>>,
 }
 
-impl ScoringContext {
-    /// Builds a context over the log prefix `[1, max_seq]`, pinning station-signed
-    /// records to `station` (ADR-0020). `max_seq == u64::MAX` covers the whole log.
-    pub fn new(db: &Database, station: &PublicKey, max_seq: u64) -> Result<Self> {
-        let log = AppendLog::new(db);
-        let station = *station;
-
-        // Trade, confirmation, upheld-dispute evidence, certificate caps and the
-        // enrollment fold come from the ledger state of the prefix.
-        // Known addresses are enumerated over the *whole* log (not the prefix).
-        // When unbounded the prefix ledger already is the whole ledger.
-        let (ledger, whole) = if max_seq == u64::MAX {
-            (LedgerSnapshot::derive(&log, &station)?, None)
-        } else {
-            let (prefix, whole) = LedgerSnapshot::derive_to_and_whole(&log, max_seq, &station)?;
-            (prefix, Some(whole))
-        };
-        let full_ledger = whole.as_ref().unwrap_or(&ledger);
-
-        let mut known: HashSet<Address> = HashSet::new();
+impl Evidence {
+    /// The evidence the prefix ledger itself holds: trades, confirmations,
+    /// upheld disputes and enrollments, folded in ledger (`TransactionId`)
+    /// order.
+    fn of_ledger(ledger: &LedgerSnapshot) -> Self {
         let mut trade: HashMap<Address, Vec<Event>> = HashMap::new();
         let mut attestation: HashMap<Address, Vec<Event>> = HashMap::new();
         let mut dispute_penalties: HashMap<Address, Vec<Event>> = HashMap::new();
-        let mut equivocations_by_member: HashMap<Address, Vec<EquivEntry>> = HashMap::new();
-        let mut overturns: Vec<OverturnEntry> = Vec::new();
-        let mut vouches: Vec<VouchRef> = Vec::new();
-
-        // Ledger parties over the whole log seed the known set.
-        for (_, state) in full_ledger.iter() {
-            let (sender, receiver) = parties_of(state);
-            known.insert(sender);
-            known.insert(receiver);
-        }
-
-        // Trade / confirmation / upheld-dispute evidence from the *prefix* ledger,
-        // folded in ledger (`TransactionId`) order.
         for (id, state) in ledger.iter() {
             let admission = ledger.admission(id).copied().unwrap_or_default();
             match state {
@@ -310,12 +254,240 @@ impl ScoringContext {
                 _ => {}
             }
         }
+        Self {
+            enrollments: ledger.enrollments().clone(),
+            trade,
+            attestation,
+            dispute_penalties,
+            equivocations_by_member: HashMap::new(),
+            overturns: Vec::new(),
+            vouches: Vec::new(),
+            edges: OnceLock::new(),
+        }
+    }
 
-        // One pass over the whole log: known vouchers/subjects (unbounded), plus
-        // the prefix's vouches, equivocations and verdicts (bounded to `max_seq`).
-        // Each entry is parsed once and dispatched on its `kind` discriminator; a
-        // malformed or unknown-kind entry is skipped.
-        for entry in log.iter_from(1) {
+    /// Counts one vouch of the prefix: eligible only when voucher and subject
+    /// are distinct and both enrolled before the vouch's own entry (ADR-0038
+    /// §8).
+    fn add_vouch(&mut self, voucher: Address, vouch: &Vouch, seq: u64) {
+        if voucher == vouch.subject
+            || !self.enrollments.is_enrolled_at(&voucher, seq)
+            || !self.enrollments.is_enrolled_at(&vouch.subject, seq)
+        {
+            return;
+        }
+        self.attestation.entry(voucher).or_default().push(Event {
+            time: vouch.issued_at,
+            seq,
+        });
+        self.vouches.push(VouchRef {
+            voucher,
+            subject: vouch.subject,
+            issued_at: vouch.issued_at,
+            seq,
+        });
+    }
+}
+
+/// How many past positions' evidence one database handle keeps.
+const KEPT_POSITIONS: usize = 32;
+
+/// The [`Evidence`] of past positions that a database handle has read. A cache
+/// and nothing more.
+#[derive(Default)]
+struct KeptEvidence {
+    /// [`Database::data_version`] when the kept evidence was read.
+    data_version: i64,
+    /// Least recently asked for first.
+    positions: Vec<KeptPosition>,
+}
+
+struct KeptPosition {
+    station: PublicKey,
+    /// The entry the prefix ends at.
+    last: LogEntry,
+    evidence: Arc<Evidence>,
+}
+
+impl KeptEvidence {
+    /// Drops everything if another connection has committed since it was read.
+    fn drop_if_stale(&mut self, data_version: i64) {
+        if self.data_version != data_version {
+            self.positions.clear();
+            self.data_version = data_version;
+        }
+    }
+
+    fn find(&mut self, station: &PublicKey, last: &LogEntry) -> Option<Arc<Evidence>> {
+        let i = self
+            .positions
+            .iter()
+            .position(|kept| kept.station == *station && kept.last == *last)?;
+        let kept = self.positions.remove(i);
+        let evidence = Arc::clone(&kept.evidence);
+        self.positions.push(kept);
+        Some(evidence)
+    }
+
+    fn keep(&mut self, position: KeptPosition) {
+        if self.positions.len() >= KEPT_POSITIONS {
+            self.positions.remove(0);
+        }
+        self.positions.push(position);
+    }
+}
+
+/// Where a context's evidence comes from.
+enum Source {
+    /// Read for this position before.
+    Kept(Arc<Evidence>),
+    /// To be read now.
+    Unread(Box<Unread>),
+}
+
+/// Evidence being read: the ledger of the prefix is folded, the records after it
+/// are still to be counted.
+struct Unread {
+    evidence: Evidence,
+    ledger: Arc<LedgerSnapshot>,
+    /// The last entry of the prefix and the [`Database::data_version`] before it
+    /// was read, when what is read can be kept.
+    keep_as: Option<(LogEntry, i64)>,
+}
+
+impl Unread {
+    fn of(ledger: Arc<LedgerSnapshot>, keep_as: Option<(LogEntry, i64)>) -> Source {
+        Source::Unread(Box::new(Self {
+            evidence: Evidence::of_ledger(&ledger),
+            ledger,
+            keep_as,
+        }))
+    }
+}
+
+impl Source {
+    /// The source for `[1, max_seq]`, and the ledger over the whole log. A
+    /// position short of the tail is a past one: its evidence can be kept, and
+    /// the ledger as it stood there has to be replayed, never read off the
+    /// ledger of the whole log.
+    fn of(db: &Database, station: &PublicKey, max_seq: u64) -> Result<(Self, Arc<LedgerSnapshot>)> {
+        let log = AppendLog::new(db);
+        let past = || -> Result<bool> { Ok(max_seq < log.tail()?.map_or(0, |entry| entry.seq)) };
+        // Nothing is cached inside a transaction, so there one replay gives both
+        // ledgers.
+        if db.in_transaction() && past()? {
+            let (prefix, whole) = LedgerSnapshot::derive_to_and_whole(&log, max_seq, station)?;
+            return Ok((Unread::of(Arc::new(prefix), None), Arc::new(whole)));
+        }
+        let whole = ledger(db, station)?;
+        // Asked after the ledger is read, so an append in between can only make
+        // the position a past one, which is replayed.
+        if !past()? {
+            return Ok((Unread::of(Arc::clone(&whole), None), whole));
+        }
+        let keep_as = match log.get(max_seq)? {
+            Some(last) => Some((last, db.data_version()?)),
+            None => None,
+        };
+        if let Some((last, data_version)) = &keep_as {
+            let kept = db.with_cache(|kept: &mut KeptEvidence| {
+                kept.drop_if_stale(*data_version);
+                kept.find(station, last)
+            });
+            if let Some(evidence) = kept.flatten() {
+                return Ok((Self::Kept(evidence), whole));
+            }
+        }
+        let prefix = LedgerSnapshot::derive_to(&log, max_seq, station)?;
+        Ok((Unread::of(Arc::new(prefix), keep_as), whole))
+    }
+
+    /// The evidence, once every record of the prefix has been counted into it.
+    fn into_evidence(self, db: &Database, station: &PublicKey) -> Result<Arc<Evidence>> {
+        let unread = match self {
+            Self::Kept(evidence) => return Ok(evidence),
+            Self::Unread(unread) => *unread,
+        };
+        let evidence = Arc::new(unread.evidence);
+        if let Some((last, data_version)) = unread.keep_as {
+            // Not if another connection committed while it was read.
+            if db.data_version()? == data_version {
+                db.with_cache(|kept: &mut KeptEvidence| {
+                    kept.keep(KeptPosition {
+                        station: *station,
+                        last,
+                        evidence: Arc::clone(&evidence),
+                    });
+                });
+            }
+        }
+        Ok(evidence)
+    }
+}
+
+/// A read-only, in-memory view of the log prefix `[1, max_seq]` from which every
+/// reputation question is answered without re-reading the log.
+///
+/// Built once per query, used for as many addresses as the query needs, then
+/// dropped. Nothing here is persisted: the log stays the only source of truth
+/// (ADR-0009), and a context is exactly as re-derivable as the profile it
+/// produces.
+///
+/// The evidence — ledger states, vouches, enrollments, equivocations and their
+/// verdicts — is bounded to `[1, max_seq]` (ADR-0022 §5). The
+/// [`known_addresses`](Self::known_addresses) set is *not* position-bounded: it
+/// enumerates every party and voucher over the whole log — an address whose
+/// evidence is all past `max_seq` scores empty and is excluded from any
+/// established set either way.
+///
+/// The memos are `RefCell`s, so a context is `!Sync`: it is meant to be built,
+/// used, and dropped on one thread within a single query.
+pub struct ScoringContext {
+    /// The community station key records are pinned to (ADR-0020).
+    station: PublicKey,
+    /// The station's own identity: never anchored, never established
+    /// (ADR-0038 §1, §12).
+    station_address: Address,
+    /// The prefix bound this context was built for.
+    max_seq: u64,
+    /// The position just past the prefix — where "enrolled at the prefix" and
+    /// "roots at the prefix" are judged (ADR-0038 §1, §11).
+    end: u64,
+    /// The evidence of the prefix.
+    evidence: Arc<Evidence>,
+    /// Every identity that appears anywhere in the *whole* log, as a party or on
+    /// either side of a vouch. Order is `HashSet`-derived (non-deterministic);
+    /// callers that need a stable order sort it themselves.
+    known: Vec<Address>,
+    /// Memoized raw profiles, keyed by `(address, at_time, before_seq)`.
+    raw_memo: RefCell<HashMap<(Address, i64, u64), ReputationProfile>>,
+    /// Memoized anchored sets at the prefix end, keyed by scoring instant.
+    anchored_memo: RefCell<HashMap<i64, Rc<AnchoredSet>>>,
+}
+
+impl ScoringContext {
+    /// Builds a context over the log prefix `[1, max_seq]`, pinning station-signed
+    /// records to `station` (ADR-0020). `max_seq == u64::MAX` covers the whole log.
+    pub fn new(db: &Database, station: &PublicKey, max_seq: u64) -> Result<Self> {
+        let log = AppendLog::new(db);
+        let station = *station;
+        let (mut source, whole) = Source::of(db, &station, max_seq)?;
+
+        // Known addresses are enumerated over the *whole* log (not the prefix):
+        // the ledger parties here, the vouchers and subjects below.
+        let mut known: HashSet<Address> = HashSet::new();
+        for (_, state) in whole.iter() {
+            let (sender, receiver) = parties_of(state);
+            known.insert(sender);
+            known.insert(receiver);
+        }
+
+        // One pass over the vouch, equivocation and verdict records: known
+        // vouchers/subjects (unbounded), plus what evidence not yet read counts
+        // of them (bounded to `max_seq`). Each entry is parsed once and
+        // dispatched on its `kind` discriminator; a malformed entry is skipped.
+        let kinds = [VOUCH_KIND_TAG, EQUIVOCATION_KIND, EQUIVOCATION_VERDICT_KIND];
+        for entry in log.iter_kinds(1, &kinds) {
             let entry = entry?;
             let signer = entry.payload.signer;
             let Ok(KindedCbor {
@@ -334,23 +506,10 @@ impl ScoringContext {
                 // Known addresses span the whole log, whatever the prefix bound.
                 known.insert(voucher);
                 known.insert(vouch.subject);
-                // Eligible only when voucher and subject are distinct and both
-                // enrolled before the vouch's own entry (ADR-0038 §8).
-                if entry.seq <= max_seq
-                    && voucher != vouch.subject
-                    && ledger.is_enrolled_at(&voucher, entry.seq)
-                    && ledger.is_enrolled_at(&vouch.subject, entry.seq)
-                {
-                    attestation.entry(voucher).or_default().push(Event {
-                        time: vouch.issued_at,
-                        seq: entry.seq,
-                    });
-                    vouches.push(VouchRef {
-                        voucher,
-                        subject: vouch.subject,
-                        issued_at: vouch.issued_at,
-                        seq: entry.seq,
-                    });
+                if let Source::Unread(unread) = &mut source {
+                    if entry.seq <= max_seq {
+                        unread.evidence.add_vouch(voucher, &vouch, entry.seq);
+                    }
                 }
                 continue;
             }
@@ -361,6 +520,12 @@ impl ScoringContext {
             if signer != station || entry.seq > max_seq {
                 continue;
             }
+            let Source::Unread(unread) = &mut source else {
+                continue;
+            };
+            let Unread {
+                evidence, ledger, ..
+            } = unread.as_mut();
 
             if kind == EQUIVOCATION_KIND {
                 let Ok(record) = EquivocationRecord::try_from(cbor) else {
@@ -371,7 +536,8 @@ impl ScoringContext {
                     .and_then(|c| ledger.certificate(&c))
                     .map(|c| c.certificate.payload.cap_centi);
                 let verified = record.verify_evidence(cap);
-                equivocations_by_member
+                evidence
+                    .equivocations_by_member
                     .entry(record.member)
                     .or_default()
                     .push(EquivEntry {
@@ -388,7 +554,7 @@ impl ScoringContext {
                     continue;
                 };
                 if verdict.decision == VerdictDecision::Overturn {
-                    overturns.push(OverturnEntry {
+                    evidence.overturns.push(OverturnEntry {
                         equivocation_id: verdict.equivocation_id,
                         decided_at: verdict.decided_at,
                         seq: entry.seq,
@@ -397,20 +563,15 @@ impl ScoringContext {
             }
         }
 
+        let evidence = source.into_evidence(db, &station)?;
+
         Ok(Self {
             station,
             station_address: Address::from_public_key(station),
             max_seq,
             end: max_seq.saturating_add(1),
-            ledger,
+            evidence,
             known: known.into_iter().collect(),
-            trade,
-            attestation,
-            dispute_penalties,
-            equivocations_by_member,
-            overturns,
-            vouches,
-            edges: OnceCell::new(),
             raw_memo: RefCell::new(HashMap::new()),
             anchored_memo: RefCell::new(HashMap::new()),
         })
@@ -440,7 +601,7 @@ impl ScoringContext {
     /// Whether `address` is enrolled at the end of the prefix (ADR-0038 §1). The
     /// station identity is enrolled by derivation.
     pub fn is_enrolled(&self, address: &Address) -> bool {
-        self.ledger.is_enrolled_at(address, self.end)
+        self.evidence.enrollments.is_enrolled_at(address, self.end)
     }
 
     /// The address's reputation from evidence alone, before identity anchoring —
@@ -469,6 +630,7 @@ impl ScoringContext {
         // The set of cases whose penalty has been lifted by a jury as of the
         // scoring instant (ADR-0021 §5).
         let overturned: HashSet<EquivocationId> = self
+            .evidence
             .overturns
             .iter()
             .filter(|o| o.decided_at <= at_time && o.seq < before)
@@ -478,18 +640,24 @@ impl ScoringContext {
         let mut trade = DimensionTally::default();
         let mut attestation = DimensionTally::default();
 
-        for e in self.trade.get(address).into_iter().flatten() {
+        for e in self.evidence.trade.get(address).into_iter().flatten() {
             if counts(e) {
                 trade.record(e.time);
             }
         }
-        for e in self.attestation.get(address).into_iter().flatten() {
+        for e in self.evidence.attestation.get(address).into_iter().flatten() {
             if counts(e) {
                 attestation.record(e.time);
             }
         }
         // Upheld-dispute penalties first, in ledger order.
-        for e in self.dispute_penalties.get(address).into_iter().flatten() {
+        for e in self
+            .evidence
+            .dispute_penalties
+            .get(address)
+            .into_iter()
+            .flatten()
+        {
             if counts(e) {
                 attestation.penalize();
             }
@@ -497,6 +665,7 @@ impl ScoringContext {
         // Then equivocation penalties, in log order: a proven, un-overturned
         // equivocation zeroes both live dimensions (ADR-0025).
         for e in self
+            .evidence
             .equivocations_by_member
             .get(address)
             .into_iter()
@@ -527,14 +696,15 @@ impl ScoringContext {
     /// so it is never a root.
     fn is_root(&self, address: &Address, p: u64) -> bool {
         *address != self.station_address
-            && self.ledger.enrollment_basis_at(address, p) == Some(EnrollmentBasis::Founder)
+            && self.evidence.enrollments.basis_at(address, p) == Some(EnrollmentBasis::Founder)
     }
 
     /// Whether `address` was revoked by an effective revocation admitted strictly
     /// between positions `after` and `before`.
     fn revoked_between(&self, address: &Address, after: u64, before: u64) -> bool {
-        self.ledger
-            .enrollment_events(address)
+        self.evidence
+            .enrollments
+            .events(address)
             .iter()
             .any(|e| e.action == EnrollmentAction::Revoke && e.seq > after && e.seq < before)
     }
@@ -595,9 +765,9 @@ impl ScoringContext {
     /// Whether an edge forms depends only on earlier edges, so this is
     /// well-founded.
     fn edges(&self) -> &[Edge] {
-        self.edges.get_or_init(|| {
+        self.evidence.edges.get_or_init(|| {
             let mut edges: Vec<Edge> = Vec::new();
-            for v in &self.vouches {
+            for v in &self.evidence.vouches {
                 if v.voucher == self.station_address || v.subject == self.station_address {
                     continue;
                 }
@@ -824,6 +994,9 @@ mod tests {
     use super::*;
     use rrn_crypto::keypair::Keypair;
     use rrn_crypto::signed::SignedPayload;
+    use rrn_ledger::escrow::{
+        CertificateRequest, EquivocationBasis, EvidenceItem, HeadroomCertificate,
+    };
     use rrn_ledger::settlement::SettlementRecord;
     use rrn_ledger::transaction::{TransactionConfirmation, TransactionId, TransactionProposal};
     use rrn_storage::migrations;
@@ -1244,5 +1417,65 @@ mod tests {
         assert!(!c.established_members(at).contains(&addr(&station)));
         // Its trades still count for the enrolled member on the other side.
         assert!(c.score_raw(&addr(&partner), at).trade_reliability > 0.0);
+    }
+
+    /// A past position is judged on the ledger as it stood there. An
+    /// equivocation record naming a certificate admitted later proves nothing
+    /// yet, which the ledger at the tail would not show.
+    #[test]
+    fn a_past_position_is_not_read_off_the_ledger_at_the_tail() {
+        let mut db = fresh_db();
+        db.keep_caches();
+        let station = Keypair::generate();
+        let member = establish_members(&db, &station, 2, 11 * WEEK).remove(0);
+        let now = 11 * WEEK;
+
+        let request = CertificateRequest::new(addr(&member), 500, 10, now);
+        let certificate =
+            HeadroomCertificate::new(addr(&member), 500, request.request_id, now, now + MONTH);
+        let evidence = [11, 12]
+            .into_iter()
+            .map(|nonce| {
+                let spend = TransactionProposal::new(
+                    addr(&member),
+                    addr(&Keypair::generate()),
+                    300,
+                    None,
+                    nonce,
+                    now,
+                    now + MONTH,
+                )
+                .with_certificate(certificate.cert_id);
+                EvidenceItem::from_signed(&SignedPayload::sign(spend, &member))
+            })
+            .collect();
+        let record = EquivocationRecord::new(
+            addr(&member),
+            EquivocationBasis::CertOverspend,
+            Some(certificate.cert_id),
+            evidence,
+            now,
+        );
+
+        let mut log = AppendLog::new(&db);
+        log.append(SignedPayload::sign(request, &member), now)
+            .unwrap();
+        let recorded = log
+            .append(SignedPayload::sign(record, &station), now)
+            .unwrap()
+            .seq;
+        log.append(SignedPayload::sign(certificate, &station), now)
+            .unwrap();
+
+        let composite = |max_seq| {
+            ScoringContext::new(&db, &station.public_key(), max_seq)
+                .unwrap()
+                .score_raw(&addr(&member), now)
+                .composite()
+        };
+        assert_eq!(composite(u64::MAX), 0.0);
+        // Twice: read, then kept.
+        assert!(composite(recorded) > 0.0);
+        assert!(composite(recorded) > 0.0);
     }
 }
