@@ -5209,6 +5209,166 @@ async fn a_refusal_already_read_does_not_undo_confirming_again() {
     o.h.shutdown().await;
 }
 
+/// The sheet id a carried payload prints, and the record-carrying bytes.
+fn sheet_id(payload: &[u8]) -> String {
+    paper::payload_id8(payload)
+}
+
+/// Writes `home`'s pending records to a folder, as `export` does; returns the
+/// sheet id and the bundle bytes.
+async fn exported(home: &Path, folder: &Path) -> (String, Vec<u8>) {
+    let out = folder.to_str().unwrap();
+    wjson(home, &["export", "bundle", "--out", out]).await;
+    let bytes = std::fs::read(folder.join("payload.bundle")).unwrap();
+    (sheet_id(&bytes), bytes)
+}
+
+/// The station ingests `bundle` and answers; returns its reply.
+async fn courier_submits(h: &Harness, bundle: &[u8]) -> serde_json::Value {
+    let params = serde_json::json!({ "bundle_hex": hex(bundle) });
+    socket_call(&h.client(), "bundle_submit", params).await
+}
+
+/// The first sealed answer in a station's reply, written to `file`.
+fn answer_file(reply: &serde_json::Value, file: &Path) -> String {
+    std::fs::write(file, reply["answers_hex"][0].as_str().unwrap()).unwrap();
+    file.to_str().unwrap().to_string()
+}
+
+/// A carried receipt names no record to whoever carries it, and only the member
+/// it answers can apply it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_carried_receipt_opens_only_for_its_member() {
+    let o = Offline::new().await;
+    let paid = wjson(&o.payer, &["pay", &o.receiver_addr, "1.00"]).await;
+    let record = paid["tx_id"].as_str().unwrap().to_string();
+    let (sheet, bundle) = exported(&o.payer, &o.dir.path().join("sheets")).await;
+    let bundle_file = o.dir.path().join("sheets").join("payload.bundle");
+    let lines = paper::encode_chunks(PaperKind::Bundle, &bundle).unwrap();
+    std::fs::write(&bundle_file, lines.join("\n")).unwrap();
+    let back = o.dir.path().join("back");
+    let socket = o.h.socket.to_str().unwrap();
+    run_paper(
+        socket,
+        &[
+            "ingest",
+            "--in",
+            bundle_file.to_str().unwrap(),
+            "--out",
+            back.to_str().unwrap(),
+        ],
+    );
+    let receipts = back.join("receipts.txt");
+    let receipts = receipts.to_str().unwrap();
+
+    let carried = voucher_bytes(receipts);
+    let needle = rrn_station::core::unhex(&record).unwrap();
+    assert!(!carried.windows(32).any(|w| w == needle));
+    let shown = run_paper("unused", &["show", "--in", receipts]);
+    assert_eq!(shown["payloads"][0]["kind"], "sealed-receipt", "{shown}");
+    assert_eq!(shown["payloads"][0]["answers_sheet"], sheet, "{shown}");
+    assert!(shown["payloads"][0].get("outcomes").is_none(), "{shown}");
+
+    let apply = ["receipts", "apply", "--in", receipts];
+    let said = wsaid(&o.receiver, &apply).await;
+    assert!(said.contains("for another member"), "got: {said}");
+    assert_eq!(wjson(&o.receiver, &apply).await["applied"], 0);
+    assert_eq!(wjson(&o.payer, &apply).await["applied"], 1);
+    o.h.shutdown().await;
+}
+
+/// A plain receipt on a carrier is from before answers were sealed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_receipt_is_not_applied() {
+    let o = Offline::new().await;
+    wjson(&o.payer, &["pay", &o.receiver_addr, "1.00"]).await;
+    let (_, bundle) = exported(&o.payer, &o.dir.path().join("sheets")).await;
+    let reply = courier_submits(&o.h, &bundle).await;
+    let file = o.dir.path().join("plain.txt");
+    std::fs::write(&file, reply["receipt_hex"].as_str().unwrap()).unwrap();
+
+    let args = ["receipts", "apply", "--in", file.to_str().unwrap()];
+    let refused = wfail(&o.payer, Some(PASS), &args).await;
+
+    assert!(refused.contains("not sealed"), "got: {refused}");
+    assert_eq!(pending_rows(&o.payer, &o.payer_addr), 1);
+    o.h.shutdown().await;
+}
+
+/// A member whose sheets never arrived is told which have had no answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_lists_a_sheet_until_its_records_are_answered() {
+    let o = Offline::new().await;
+    wjson(&o.payer, &["pay", &o.receiver_addr, "1.00"]).await;
+    let (sheet, bundle) = exported(&o.payer, &o.dir.path().join("sheets")).await;
+
+    let listed = wjson(&o.payer, &["status"]).await["unanswered_sheets"].clone();
+    assert_eq!(listed[0]["sheet"], sheet, "{listed}");
+    assert_eq!(listed[0]["records"], 1, "{listed}");
+    assert!(listed[0]["written_at"].as_i64().is_some(), "{listed}");
+
+    let reply = courier_submits(&o.h, &bundle).await;
+    let answer = answer_file(&reply, &o.dir.path().join("answer.txt"));
+    wjson(&o.payer, &["receipts", "apply", "--in", &answer]).await;
+
+    let listed = wjson(&o.payer, &["status"]).await["unanswered_sheets"].clone();
+    assert_eq!(listed, serde_json::json!([]));
+    o.h.shutdown().await;
+}
+
+/// A receipt is the same one however it arrives: sealed, sealed again, or over
+/// the paired channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_read_sealed_twice_and_over_the_channel_is_read_once() {
+    let o = Offline::new().await;
+    let (_, voucher, _) = o.pay("2.00").await;
+    o.confirm(&voucher).await;
+    let now = o.h.station.clock().now();
+    o.h.station.clock().set(now + 60 * 86_400);
+    let (_, bundle) = exported(&o.receiver, &o.dir.path().join("sheets")).await;
+    let first = courier_submits(&o.h, &bundle).await;
+    let second = courier_submits(&o.h, &bundle).await;
+    assert_eq!(first["receipt_hex"], second["receipt_hex"]);
+    assert_ne!(first["answers_hex"][0], second["answers_hex"][0]);
+    let first = answer_file(&first, &o.dir.path().join("first.txt"));
+    let second = answer_file(&second, &o.dir.path().join("second.txt"));
+    let said = wsaid(&o.receiver, &["receipts", "apply", "--in", &first]).await;
+    assert!(said.contains("window closed"), "got: {said}");
+    o.h.station.clock().set(now);
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    o.confirm(&voucher).await;
+
+    let said = wsaid(&o.receiver, &["receipts", "apply", "--in", &second]).await;
+    assert_eq!(said, "");
+    let said = wsaid(&o.receiver, &["sync"]).await;
+    assert!(!said.contains("not been paid"), "got: {said}");
+    assert_eq!(o.pending(), 2);
+    o.h.shutdown().await;
+}
+
+/// An answer to a delivery this wallet did not write may be about another
+/// copy's records. The wallet says so, and does with it what it always does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_answering_an_unknown_delivery_says_so() {
+    let o = Offline::new().await;
+    wjson(&o.payer, &["pay", &o.receiver_addr, "30.00"]).await;
+    let (_, bundle) = exported(&o.payer, &o.dir.path().join("sheets")).await;
+    let mut other = Bundle::decode(&bundle).unwrap();
+    other.assembled_at += 1;
+    let own = courier_submits(&o.h, &bundle).await;
+    let own = answer_file(&own, &o.dir.path().join("own.txt"));
+    let stray = courier_submits(&o.h, &other.encode()).await;
+    let stray = answer_file(&stray, &o.dir.path().join("stray.txt"));
+
+    let said = wsaid(&o.payer, &["receipts", "apply", "--in", &stray]).await;
+    assert!(said.contains("no record of writing"), "got: {said}");
+    assert_eq!(pending_rows(&o.payer, &o.payer_addr), 0, "still applied");
+
+    let said = wsaid(&o.payer, &["receipts", "apply", "--in", &own]).await;
+    assert!(!said.contains("no record of writing"), "got: {said}");
+    o.h.shutdown().await;
+}
+
 /// A refusal read after the station took the payment does not drop its
 /// confirmation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
