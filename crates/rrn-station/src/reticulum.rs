@@ -514,6 +514,7 @@ class LXMessage:
     SOURCE_UNKNOWN = 0x01
     SIGNATURE_INVALID = 0x02
     DIRECT = 0x02
+    state, DELIVERED, REJECTED, CANCELLED, FAILED = 0x01, 0x08, 0xFD, 0xFE, 0xFF
     def __init__(self, dest, source, content, desired_method=None): self.content = content
 def deliver(cb):
     time.sleep(0.2)
@@ -778,6 +779,67 @@ class LXMRouter:
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         done()
+    }
+
+    const OUTBOUND_RNS: &str = r#"
+import types
+class Reticulum:
+    TRUNCATED_HASHLENGTH = 128
+    def __init__(self, *a, **k): pass
+class Identity:
+    def to_file(self, path): open(path, "wb").close()
+    @staticmethod
+    def recall(h): return Identity()
+class Transport:
+    has_path = staticmethod(lambda h: True)
+class Destination:
+    OUT, SINGLE = 1, 2
+    def __init__(self, *a): pass
+"#;
+
+    const OUTBOUND_LXMF: &str = r#"
+import sys, types
+class LXMessage:
+    DIRECT = 0x02
+    OUTBOUND, DELIVERED, REJECTED, CANCELLED, FAILED = 0x01, 0x08, 0xFD, 0xFE, 0xFF
+    def __init__(self, dest, source, content, desired_method=None):
+        self.content = content
+        self.state = self.OUTBOUND
+class LXMRouter:
+    def __init__(self, storagepath): pass
+    def register_delivery_identity(self, ident, display_name): return types.SimpleNamespace(hash=bytes(16))
+    def announce(self, h): pass
+    def register_delivery_callback(self, cb): pass
+    def handle_outbound(self, lxm):
+        with open(sys.argv[2] + "/taken.log", "a") as log: log.write(lxm.content.decode() + "\n")
+        if lxm.content.startswith(b"finished"): lxm.state = LXMessage.DELIVERED
+"#;
+
+    #[test]
+    fn the_production_adapter_does_not_take_a_second_copy_of_an_unfinished_frame() {
+        let Some(python) = python3_on_path() else {
+            eprintln!("skipped: no python3 on PATH to run the production adapter under stubs");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let transport = stubbed_adapter(python, dir.path(), OUTBOUND_RNS, OUTBOUND_LXMF);
+        let to = Endpoint::new("11".repeat(16));
+        for frame in ["waiting", "waiting", "finished", "finished", "last"] {
+            transport.send(&to, frame.into()).unwrap();
+        }
+        let taken = || std::fs::read_to_string(dir.path().join("taken.log")).unwrap_or_default();
+        let mut dropped = Vec::new();
+        wait_until(|| {
+            dropped.extend(transport.poll_dropped().unwrap());
+            taken().contains("last") && !dropped.is_empty()
+        });
+        transport.shutdown();
+        assert_eq!(taken(), "waiting\nfinished\nfinished\nlast\n");
+        assert_eq!(
+            dropped,
+            vec![(to, b"waiting".to_vec())],
+            "the station is told, so it gets the copy's airtime back"
+        );
     }
 
     #[test]
