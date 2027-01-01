@@ -40,7 +40,7 @@ pub struct OpenedEscalation {
     pub electorate: HashSet<Address>,
 }
 
-/// A payment dispute that has not been closed, as of an instant.
+/// A payment dispute as of an instant.
 #[derive(Clone, Debug)]
 pub struct Case {
     /// The payment's parties and when the dispute opened.
@@ -72,6 +72,22 @@ impl Case {
             Err(e) => return Err(e),
         };
         let now = admission_instant(db, now)?;
+        Case::derive(db, founders, tx_id, info, params, anchor, now, station).map(Some)
+    }
+
+    /// The case over `tx_id` as of `now`, which for a closed dispute is the
+    /// instant it closed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive(
+        db: &Database,
+        founders: &[Address],
+        tx_id: &TransactionId,
+        info: DisputedInfo,
+        params: &DisputeParams,
+        anchor: &[u8],
+        now: i64,
+        station: &PublicKey,
+    ) -> Result<Case> {
         let jury = jury(db, founders, tx_id, &info, params, anchor, now, station)?;
         let escalation = escalation_of(db, tx_id, info.opened_seq)?
             .map(|(record, admitted_at, seq)| -> Result<OpenedEscalation> {
@@ -91,12 +107,12 @@ impl Case {
                 })
             })
             .transpose()?;
-        Ok(Some(Case {
+        Ok(Case {
             info,
             jury,
             escalation,
             now,
-        }))
+        })
     }
 
     /// `who`'s part in the dispute. `None` means it is to them as if it did not

@@ -67,6 +67,7 @@ use rrn_reputation::staking::grace_electorate_asof;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
+use crate::docket::Draws;
 use crate::panel::{resolve_panel, DisputeOutcome, Panel, Ruling, Start};
 use crate::sortition::eligible_pool_excluding;
 use crate::{admission_instant, DisputeParams, Error, Result};
@@ -429,6 +430,11 @@ impl Round {
     fn closes_at(&self, params: &DisputeParams) -> i64 {
         self.opened_at.saturating_add(params.window_seconds)
     }
+
+    /// A ballot counts only before the round closes.
+    fn last_ballot_at(&self, params: &DisputeParams) -> i64 {
+        self.closes_at(params).saturating_sub(1)
+    }
 }
 
 /// A record as the log admitted it: who signed it, and its admission position
@@ -498,13 +504,19 @@ fn rounds(
     anchor: &[u8],
     now: i64,
     station: &PublicKey,
+    draws: &mut Draws,
 ) -> Result<Vec<(Round, Draw)>> {
     let round0 = Round {
         index: 0,
         anchor_seq: case.anchor_seq0,
         opened_at: case.opened_at0,
     };
-    let mut rounds = vec![(round0, draw(db, founders, case, &round0, anchor, station)?)];
+    let drawn = |draws: &mut Draws, round: &Round| {
+        draws.order(case.case_id.0, round.anchor_seq, || {
+            draw(db, founders, case, round, anchor, station)
+        })
+    };
+    let mut rounds = vec![(round0, drawn(draws, &round0)?)];
 
     for admitted in &records.reseats {
         let reseat = &admitted.record;
@@ -545,6 +557,7 @@ fn rounds(
             admitted.created_at,
             admitted.seq,
             station,
+            draws,
         )? {
             continue;
         }
@@ -553,8 +566,7 @@ fn rounds(
             anchor_seq: admitted.seq,
             opened_at: admitted.created_at,
         };
-        let drawn = draw(db, founders, case, &round, anchor, station)?;
-        rounds.push((round, drawn));
+        rounds.push((round, drawn(draws, &round)?));
     }
     Ok(rounds)
 }
@@ -567,6 +579,7 @@ fn rounds(
 /// seq (ADR-0022 §5), so a requester whose standing was manufactured after that
 /// position — by evidence back-dated past it — is not eligible whatever timestamp
 /// that evidence claims.
+#[allow(clippy::too_many_arguments)]
 fn reseat_eligible(
     db: &Database,
     founders: &[Address],
@@ -575,11 +588,16 @@ fn reseat_eligible(
     at_time: i64,
     max_seq: u64,
     station: &PublicKey,
+    draws: &mut Draws,
 ) -> Result<bool> {
     if *requester == case.subject {
         return Ok(false);
     }
-    Ok(grace_electorate_asof(db, founders, at_time, max_seq, station)?.contains(requester))
+    let electorate = draws.electorate(case.case_id.0, max_seq, || {
+        let members = grace_electorate_asof(db, founders, at_time, max_seq, station)?;
+        Ok(members.into_iter().collect())
+    })?;
+    Ok(electorate.contains(requester))
 }
 
 /// Draws one round's jury: the eligible pool and its standing-weighted calling
@@ -622,13 +640,22 @@ fn panel_at(
     now: i64,
 ) -> Panel {
     let ballots = round_ballots(case, records, round, params);
+    panel_of(draw, &ballots, round, params, now)
+}
+
+fn panel_of(
+    draw: &Draw,
+    ballots: &[Ruling],
+    round: &Round,
+    params: &DisputeParams,
+    now: i64,
+) -> Panel {
     let start = Start {
         at: round.opened_at,
         after_seq: round.anchor_seq,
     };
-    // A ballot counts only before the round closes.
-    let until = round.closes_at(params).saturating_sub(1);
-    resolve_panel(draw, &ballots, start, until, params, now)
+    let until = round.last_ballot_at(params);
+    resolve_panel(draw, ballots, start, until, params, now)
 }
 
 /// The decision a panel has reached, if a majority has formed — mapping the
@@ -703,6 +730,74 @@ pub struct EquivCaseStatus {
     pub resolution: EquivResolution,
 }
 
+pub(crate) struct CurrentRound {
+    pub(crate) case_id: EquivocationId,
+    pub(crate) subject: Address,
+    round: Round,
+    draw: Draw,
+    ballots: Vec<Ruling>,
+    terminal: Option<VerdictDecision>,
+}
+
+impl CurrentRound {
+    pub(crate) fn closes_at(&self, params: &DisputeParams) -> i64 {
+        self.round.closes_at(params)
+    }
+
+    pub(crate) fn pool_size(&self) -> usize {
+        self.draw.len()
+    }
+
+    pub(crate) fn last_ballot_at(&self, params: &DisputeParams) -> i64 {
+        self.round.last_ballot_at(params)
+    }
+
+    /// The round's jury and the case's ruling, as of `now`.
+    pub(crate) fn at(&self, params: &DisputeParams, now: i64) -> (Panel, Option<VerdictDecision>) {
+        let panel = panel_of(&self.draw, &self.ballots, &self.round, params, now);
+        let ruling = self.terminal.or_else(|| decision(&panel));
+        (panel, ruling)
+    }
+}
+
+pub(crate) fn current_rounds(
+    db: &Database,
+    founders: &[Address],
+    params: &DisputeParams,
+    anchor: &[u8],
+    station: &PublicKey,
+    draws: &mut Draws,
+) -> Result<Vec<CurrentRound>> {
+    let snapshot = ledger(db, station)?;
+    let records = CaseRecords::read(db)?;
+    cases_in(&AppendLog::new(db), &snapshot)?
+        .into_iter()
+        .map(|case| {
+            let (round, draw) = rounds(
+                db,
+                founders,
+                &case,
+                &records,
+                params,
+                anchor,
+                i64::MAX,
+                station,
+                draws,
+            )?
+            .pop()
+            .expect("round 0 is always present");
+            Ok(CurrentRound {
+                case_id: case.case_id,
+                subject: case.subject,
+                ballots: round_ballots(&case, &records, &round, params),
+                terminal: terminal_of(&snapshot, &case),
+                round,
+                draw,
+            })
+        })
+        .collect()
+}
+
 /// The [`EquivCaseStatus`] of `case` as of `now`, derived exactly as the ballot
 /// and re-seat gates derive it.
 pub fn equivocation_case_status(
@@ -763,9 +858,19 @@ fn status_of(
     now: i64,
     station: &PublicKey,
 ) -> Result<EquivCaseStatus> {
-    let (cur, draw) = rounds(db, founders, case, records, params, anchor, now, station)?
-        .pop()
-        .expect("round 0 is always present");
+    let (cur, draw) = rounds(
+        db,
+        founders,
+        case,
+        records,
+        params,
+        anchor,
+        now,
+        station,
+        &mut Draws::default(),
+    )?
+    .pop()
+    .expect("round 0 is always present");
     let panel = panel_at(case, records, &cur, &draw, params, now);
     let round_closes_at = cur.closes_at(params);
     let resolution = match terminal_of(snapshot, case).or_else(|| decision(&panel)) {
@@ -892,6 +997,7 @@ pub fn append_equivocation_ballot(
         anchor,
         admitted_at,
         station,
+        &mut Draws::default(),
     )?;
     let (round_anchor, draw) = rounds
         .iter()
@@ -979,6 +1085,7 @@ pub fn append_equivocation_reseat(
         admitted_at,
         will_be_seq,
         station,
+        &mut Draws::default(),
     )? {
         return Err(if requester == case.subject {
             Error::SubjectCannotReseat

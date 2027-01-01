@@ -15,6 +15,7 @@ use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::Keypair;
 use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
+use rrn_dispute::docket::Docket;
 use rrn_dispute::equivocation::{
     append_equivocation_ballot, append_equivocation_reseat, equivocation_cases,
     resolve_equivocation, EquivocationBallot, EquivocationReseat,
@@ -25,7 +26,7 @@ use rrn_dispute::escalation::{
 use rrn_dispute::resolution::{
     append_escalation_ballot, append_verdict, find_disputed, jury, open_escalation, resolve,
 };
-use rrn_dispute::sortition::{calling_order, disputed_info, eligible_pool};
+use rrn_dispute::sortition::{calling_order, closed_dispute, disputed_info, eligible_pool};
 use rrn_dispute::verdict::{verdicts, JurorVerdict};
 use rrn_dispute::DisputeParams;
 use rrn_governance::charter::{
@@ -1720,6 +1721,41 @@ fn answers(db: &Database, cast: &Cast, script: &Script, probes: &[u64]) -> Vec<(
             ballots.sort_by_key(|(a, _)| a.public_key().to_bytes());
             say(format!("ballots {id:?}"), format!("{ballots:?}"));
         }
+    }
+
+    let docket = Docket::kept(db, &params, &[], &station)
+        .unwrap()
+        .unwrap_or_else(|| Docket::fold(db, &founders, &params, &[], &station).unwrap());
+    for (i, key) in cast.members.iter().chain([&cast.stranger]).enumerate() {
+        for at in [now, all_closed] {
+            say(
+                format!("cases of {i} at {at}"),
+                format!("{:?}", docket.cases_for(db, &station, &addr(key), at)),
+            );
+        }
+    }
+    let closed = books
+        .iter()
+        .filter_map(|(id, _)| Some((*id, closed_dispute(&books, id)?)))
+        .take(3);
+    for (id, dispute) in closed {
+        let party = dispute.info.sender;
+        say(
+            format!("closed dispute {id:?}"),
+            format!(
+                "{:?}",
+                dispute_view::member_dispute_view(
+                    db,
+                    &founders,
+                    &id,
+                    &party,
+                    &params,
+                    &[],
+                    now,
+                    &station
+                )
+            ),
+        );
     }
 
     say(

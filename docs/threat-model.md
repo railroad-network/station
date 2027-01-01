@@ -1610,7 +1610,8 @@ while the case is open; the payments inside an equivocation's evidence.
 - *Threat: information disclosure — a member with no part reads a dispute.*
 - *Mitigation:* a dispute is shown to its two parties, to a juror from their call
   until the case closes, and to a voter while a community vote they may vote in is
-  open. To anyone else the `dispute` read, `signed_record` for the payment and the
+  open. Once it has closed the `dispute` read answers the two parties alone
+  (ADR-0048). To anyone else the `dispute` read, `signed_record` for the payment and the
   four dispute writes answer as for an unknown id, and the ledger answers "unknown
   transaction" to a confirmation, dispute or response signed by anyone but the two
   parties. The list of every dispute is on the operator's socket alone. One
@@ -1642,6 +1643,48 @@ while the case is open; the payments inside an equivocation's evidence.
 - *Residual:* every other member takes the station's word until a jury rules,
   including a member who asks for a new jury.
 
+#### What waits for a member (ADR-0048)
+
+`my_cases` lists the cases the signer has a part in, what each asks of them and
+by when. A dispute's two parties also read it after it closes. **Assets:** that
+a member is being asked to judge or vote; that a payment is contested.
+
+- *Threat: information disclosure — the list tells more than the case would.*
+- *Mitigation:* the signer is the authenticated member, and a card is built only
+  from the part ADR-0044 already gives them. It holds an id, the kind, their
+  role, the stage, their move and two dates, and for a closed case the outcome:
+  no amount, name, member text or count. An equivocation card goes to the
+  accused and the called jurors alone. A replica answers `read_replica`.
+- *Residual:* a stage of `ruled` tells a juror that two others agree before they
+  open the case, which `dispute` would tell them too. The operator's machine and
+  a replica's can derive every card.
+- *Threat: a stolen phone's background key reads the list.*
+- *Mitigation:* the list says which cases, not what is in them.
+- *Residual:* that key signs requests, so it can open each case the list names.
+- *Threat: a closed case is read by someone whose part has ended.*
+- *Mitigation:* after closing only the two parties are answered, with the result
+  and the counts and never a juror's name, and a jury that never ruled shows no
+  count. A juror or voter gets the answer for an unknown id.
+- *Residual:* the parties can read it for as long as the station has its log.
+- *Threat: denial of service — many members, or many cases, make the station
+  work for each read.*
+- *Mitigation:* every case is folded once for each log entry, and each draw once
+  while the log only grows, so a further read filters what is already folded,
+  except that a member who could appeal or ask the community has the electorate
+  scored for them. A
+  reply lists at most 50 cards, the ones asking for a move first, so a flood of
+  disputes cannot push those out behind finished ones.
+- *Threat: a party hides a case from its jurors behind many others.*
+- *Residual:* not prevented. Two colluding members who file more than 50
+  disputes just before an honest one keep it off a called juror's list for most
+  of its window, with no way to read past the 50th; filed after it, they hide it
+  for a few days. It comes back as the juror rules on the others, or as their
+  dates move. Left alone it can lapse, and the payment stands.
+- *Residual:* the fold reads the later rulings and answers once for each open
+  dispute, so a great many open disputes make it slow. Reads have no rate limit.
+- *Threat: a member is never told.*
+- *Residual:* nothing is pushed, and no client calls `my_cases` yet.
+
 #### Appealing a ruling to the community (ADR-0045)
 
 Either party may put a jury's ruling to the established members, and where fewer
@@ -1665,8 +1708,8 @@ that no payment moves while it can still be contested.
   payment stays frozen until day 14.
 - *Residual:* the side that wants the payment through can still open it once two
   can vote, before more become able to, and both must then vote to cancel.
-- *Residual:* no client lists a vote for the member who could cast it, so today
-  even a clearly wrong ruling is hard to overturn. Friends of a party who meet
+- *Residual:* no client yet lists a vote for the member who could cast it, so
+  today even a clearly wrong ruling is hard to overturn. Friends of a party who meet
   the count overturn a ruling if the others stay away: two of four voters, three
   of ten. A party who lost can hold the payment up to seven days from the
   ruling, five more than if they had not appealed. Everyone with a part in the
@@ -4586,8 +4629,9 @@ pipeline enforces.
   | vouches and vouch counts, own standing, outbox chain, receipts, certificates | nothing: the signer's own |
   | `reputation_band`, listing cards, search | the band, and the score rounded down to a half point ([Reading a score](#reading-a-score-over-the-mobile-channel)) |
   | listings | the provider's address, the offer and its asking price, its requirements, the vouches the provider has received; for goods with a stock count, the units left, so a fall shows a sale and, at the asking price, about what it paid; for a sold-out listing, when the last sale settled |
-  | `dispute` | nothing, unless the reader is a juror or voter on it: then both parties, the reason and responses, their own seat, the count once the jury has ruled, and a community vote's counts |
+  | `dispute` | nothing, unless the reader is a juror or voter on it: then both parties, the reason and responses, their own seat, the count once the jury has ruled, and a community vote's counts. Nothing once it has closed |
   | `equivocation_cases`, `equivocation_case` | the member accused, the basis and where the case stands; no juror but the reader |
+  | `my_cases` | nothing: the ids of the reader's own cases and what each asks of them ([What waits for a member](#what-waits-for-a-member-adr-0048)) |
   | `signed_record`, an equivocation record | nothing, unless the reader was to be paid or is a juror of the current round: then the evidence in full, conflicting payments with amounts and notes, or, for an outbox fork, whatever two records the entries carry |
   | proposals, tallies, the charter, `whoami` | no money; `whoami` counts the established members |
 

@@ -22,13 +22,14 @@ use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_identity::address::Address;
 use rrn_identity::vouch::{Vouch, VOUCH_KIND_TAG};
 use rrn_ledger::cache::ledger;
-use rrn_ledger::state::{LedgerSnapshot, TransactionState};
+use rrn_ledger::state::{CancelReason, LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::TransactionId;
 use rrn_reputation::context::ScoringContext;
 use rrn_reputation::staking::composite_to_centi;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
+use crate::panel::DisputeOutcome;
 use crate::{DisputeParams, Error, Result};
 
 /// Domain-separation tag mixed into the sortition seed so a dispute seed can never
@@ -75,6 +76,15 @@ impl DisputedInfo {
             self.receiver
         } else {
             self.sender
+        }
+    }
+
+    /// The side a ruling of `outcome` goes against. A dispute asks to cancel the
+    /// payment, so an upheld one goes against the side that did not raise it.
+    pub fn losing_side(&self, outcome: DisputeOutcome) -> Address {
+        match outcome {
+            DisputeOutcome::Upheld => self.other_side(),
+            DisputeOutcome::Rejected => self.raiser,
         }
     }
 
@@ -134,6 +144,47 @@ pub fn disputed_info_from_snapshot(
         }
         _ => Err(Error::NotDisputed),
     }
+}
+
+/// A dispute the ledger has closed, and how.
+#[derive(Clone, Copy, Debug)]
+pub struct ClosedDispute {
+    /// The payment's parties and when the dispute opened.
+    pub info: DisputedInfo,
+    /// The admission-clock instant the station settled or cancelled it.
+    pub closed_at: i64,
+    /// Whether the payment was cancelled. Otherwise it stood.
+    pub cancelled: bool,
+}
+
+/// The closed dispute over `tx_id`, or `None` for a transaction that was never
+/// disputed or still is.
+pub fn closed_dispute(snapshot: &LedgerSnapshot, tx_id: &TransactionId) -> Option<ClosedDispute> {
+    let (proposal, closed_at, cancelled) = match snapshot.get(tx_id)? {
+        TransactionState::Settled {
+            proposal,
+            settled_at,
+            ..
+        } => (proposal, *settled_at, false),
+        TransactionState::Cancelled {
+            proposal,
+            cancelled_at,
+            reason: CancelReason::DisputeUpheld,
+        } => (proposal, *cancelled_at, true),
+        _ => return None,
+    };
+    let admission = snapshot.admission(tx_id)?;
+    Some(ClosedDispute {
+        info: DisputedInfo {
+            sender: proposal.payload.sender,
+            receiver: proposal.payload.receiver,
+            raiser: admission.dispute_raiser?,
+            opened_at: admission.dispute_admitted_at?,
+            opened_seq: admission.dispute_seq?,
+        },
+        closed_at,
+        cancelled,
+    })
 }
 
 /// The seed that drives a dispute's draw:

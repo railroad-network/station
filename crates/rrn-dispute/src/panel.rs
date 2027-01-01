@@ -141,6 +141,10 @@ impl Panel {
     }
 }
 
+pub(crate) fn can_decide(pool_size: usize, params: &DisputeParams) -> bool {
+    pool_size > params.panel_size / 2
+}
+
 /// Derives a case's jury as of `now` from its calling `order` and its `rulings`,
 /// which must be in log order, one per juror.
 ///
