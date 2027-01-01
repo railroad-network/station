@@ -8,6 +8,8 @@
 use std::path::Path;
 use std::process::Command;
 
+use rrn_crypto::keypair::Keypair;
+use rrn_identity::address::Address;
 use rrn_station::station::{Station, StationParams};
 use rrn_station::Clock;
 
@@ -554,4 +556,43 @@ async fn inquiry_close_names_the_price_it_agreed() {
 
     station.shutdown().await;
     result.unwrap();
+}
+
+/// An address has an all-capitals spelling too, so `dtn push --peer` sends it
+/// as an address, not as a radio destination.
+#[test]
+fn dtn_push_takes_a_peer_address_typed_in_capitals() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("station.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let asked = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let reply = serde_json::json!({
+            "id": request["id"],
+            "error": { "code": -32602, "message": "refused" },
+        });
+        writeln!(stream, "{reply}").unwrap();
+        request["params"].clone()
+    });
+
+    let bundle = dir.path().join("bundle.bin");
+    std::fs::write(&bundle, b"bundle").unwrap();
+    let peer = Address::from_public_key(Keypair::generate().public_key())
+        .to_string()
+        .to_uppercase();
+    Command::new(RRN)
+        .arg("--socket")
+        .arg(&socket)
+        .args(["dtn", "push", "--peer", &peer, "--bundle"])
+        .arg(&bundle)
+        .output()
+        .expect("spawn rrn");
+
+    let params = asked.join().unwrap();
+    assert_eq!(params["rrn_address"], peer.as_str(), "{params}");
 }
