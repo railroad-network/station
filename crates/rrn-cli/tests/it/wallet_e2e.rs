@@ -42,7 +42,7 @@ use rrn_protocol::delivery::{
 };
 use rrn_protocol::outbox::OutboxEntry;
 use rrn_protocol::paper::{self, PaperKind, PaperReassembler, SpendVoucher};
-use rrn_protocol::receipt::{self, DeliveryReceipt, Disposition, Outcome};
+use rrn_protocol::receipt::{self, DeliveryReceipt, Disposition, Outcome, SignedReceipt};
 use rrn_station::rpc_client::UnixClient;
 use rrn_station::station::{Station, StationParams, WALLET_FILE};
 use rrn_station::Clock;
@@ -366,7 +366,7 @@ async fn forged_receipt_is_rejected() {
     let record_hash = Hash::from_bytes([7u8; 32]);
     // (a) signed by a random key.
     let imposter = Keypair::generate();
-    let forged = SignedPayload::sign(
+    let forged = SignedReceipt::sign(
         DeliveryReceipt {
             station: Address::from_public_key(imposter.public_key()),
             outcomes: vec![Outcome {
@@ -1349,7 +1349,7 @@ async fn bundle_export_matches_ingest() {
     let receipt_hex = res["receipt_hex"].as_str().unwrap();
     let signed = receipt::decode_signed(&rrn_station::core::unhex(receipt_hex).unwrap()).unwrap();
     assert!(matches!(
-        signed.payload.outcomes[0].disposition,
+        signed.payload().outcomes[0].disposition,
         Disposition::Admitted { .. }
     ));
     h.shutdown().await;
@@ -6036,7 +6036,7 @@ async fn another_stations_answer_does_not_hold_back_the_rest() {
     let reply = courier_submits(&o.h, &delivery).await;
 
     let elsewhere = Keypair::generate();
-    let receipt = SignedPayload::sign(
+    let receipt = SignedReceipt::sign(
         DeliveryReceipt {
             station: Address::from_public_key(elsewhere.public_key()),
             outcomes: Vec::new(),

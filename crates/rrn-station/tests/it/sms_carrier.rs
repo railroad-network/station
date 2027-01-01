@@ -275,7 +275,7 @@ async fn run_cert_spend_over_sms() {
         // arrive before its payment; it is refused then and admitted when sent
         // again.
         receipts.retain(|r| {
-            r.payload
+            r.payload()
                 .outcomes
                 .iter()
                 .all(|o| !matches!(o.disposition, Disposition::Refused { .. }))
@@ -288,10 +288,10 @@ async fn run_cert_spend_over_sms() {
     // Each author's answer returned over SMS and reports their record admitted.
     assert_eq!(receipts.len(), 2, "both answers return over SMS");
     for signed in &receipts {
-        assert_eq!(signed.payload.outcomes.len(), 1);
+        assert_eq!(signed.payload().outcomes.len(), 1);
         assert!(
             matches!(
-                signed.payload.outcomes[0].disposition,
+                signed.payload().outcomes[0].disposition,
                 Disposition::Admitted { .. }
             ),
             "each record admitted over the SMS carrier"
@@ -354,7 +354,7 @@ async fn sms_binding_admits_via_ingest_and_flips_the_registry() {
     let signed = opened(answers[0].clone(), &mallory, &operator);
     assert!(
         matches!(
-            signed.payload.outcomes[0].disposition,
+            signed.payload().outcomes[0].disposition,
             Disposition::Refused { .. }
         ),
         "a binding signed by the wrong key must be refused"
@@ -395,11 +395,11 @@ async fn sms_binding_admits_via_ingest_and_flips_the_registry() {
     let first_receipt = signed.clone();
     assert!(
         matches!(
-            signed.payload.outcomes[0].disposition,
+            signed.payload().outcomes[0].disposition,
             Disposition::Admitted { .. }
         ),
         "a self-signed binding is admitted, got {:?}",
-        signed.payload.outcomes[0].disposition
+        signed.payload().outcomes[0].disposition
     );
 
     // The log-derived registry now names B's number.
@@ -457,19 +457,19 @@ async fn sms_binding_admits_via_ingest_and_flips_the_registry() {
     let signed = opened(answers[0].clone(), &b, &operator);
     assert!(
         matches!(
-            signed.payload.outcomes[0].disposition,
+            signed.payload().outcomes[0].disposition,
             Disposition::Known { .. }
         ),
         "the re-carried first binding is known, got {:?}",
-        signed.payload.outcomes[0].disposition
+        signed.payload().outcomes[0].disposition
     );
     assert!(
         matches!(
-            signed.payload.outcomes[1].disposition,
+            signed.payload().outcomes[1].disposition,
             Disposition::Admitted { .. }
         ),
         "the new binding is admitted, got {:?}",
-        signed.payload.outcomes[1].disposition
+        signed.payload().outcomes[1].disposition
     );
     let bound = station.core().sms_bound_senders().await;
     assert_eq!(bound.len(), 1, "one identity → one current number");
@@ -574,7 +574,7 @@ async fn run_gateway_loop_bridge() {
     let _ = handle.await;
 
     assert_eq!(receipts.len(), 2, "the loop texts both answers back");
-    for o in receipts.iter().flat_map(|r| &r.payload.outcomes) {
+    for o in receipts.iter().flat_map(|r| &r.payload().outcomes) {
         assert!(matches!(o.disposition, Disposition::Admitted { .. }));
     }
 

@@ -3422,7 +3422,7 @@ impl Wallet {
             return Ok(());
         }
         let rows = OutboxStore::new(&self.db).all_rows(&self.author()?)?;
-        let refuses_ours = receipt.payload.outcomes.iter().any(|o| {
+        let refuses_ours = receipt.payload().outcomes.iter().any(|o| {
             matches!(o.disposition, Disposition::Refused { .. })
                 && rows
                     .iter()
@@ -3647,8 +3647,8 @@ impl Wallet {
         let pin = self.pin_address()?;
         let signed =
             receipt::decode_signed(bytes).map_err(|_| anyhow!("malformed delivery receipt"))?;
-        if &signed.signer != pin.public_key()
-            || signed.payload.station.public_key() != &signed.signer
+        if signed.signer() != pin.public_key()
+            || signed.payload().station.public_key() != signed.signer()
             || signed.verify().is_err()
         {
             if self.read_previous_receipt(&signed)? {
@@ -3684,7 +3684,7 @@ impl Wallet {
             })
             .collect();
         let payments = self.payments(&rows)?;
-        self.note_refused(&payments, &oversize_pending, &signed.payload.outcomes)?;
+        self.note_refused(&payments, &oversize_pending, &signed.payload().outcomes)?;
         let carried: std::collections::HashMap<[u8; 32], TransactionProposal> = rows
             .iter()
             .filter_map(|r| Some((r.record_hash, carried_proposal(r)?)))
@@ -3705,7 +3705,7 @@ impl Wallet {
         let receipt_id = Hash::of(bytes);
         let mut old_news = std::collections::HashSet::new();
         let mut first_read = Vec::new();
-        for outcome in &signed.payload.outcomes {
+        for outcome in &signed.payload().outcomes {
             let record_hash = outcome.record_hash.to_bytes();
             let Disposition::Refused { reason } = outcome.disposition else {
                 continue;
@@ -3729,14 +3729,14 @@ impl Wallet {
                 first_read.push((key, position));
             }
         }
-        self.note_carried_refused(&rows, &carried, &old_news, &signed.payload.outcomes)?;
+        self.note_carried_refused(&rows, &carried, &old_news, &signed.payload().outcomes)?;
         let confirms: std::collections::HashMap<[u8; 32], String> = rows
             .iter()
             .filter_map(|r| Some((r.record_hash, confirmed_id(r)?)))
             .collect();
         // Payments this receipt shows as dead, whether or not it was read before.
         let unpaid: BTreeSet<String> = signed
-            .payload
+            .payload()
             .outcomes
             .iter()
             .filter(|o| refused::delivery(&o.disposition) == Delivery::NotPaid)
@@ -3751,7 +3751,7 @@ impl Wallet {
             .collect();
         let mut applied = 0usize;
         let mut nonce_gap = false;
-        for outcome in &signed.payload.outcomes {
+        for outcome in &signed.payload().outcomes {
             let (ack, seq, reason) = match &outcome.disposition {
                 Disposition::Admitted { seq } => (AckOutcome::Admitted, Some(*seq), None),
                 Disposition::Known { seq } => (AckOutcome::Known, Some(*seq), None),

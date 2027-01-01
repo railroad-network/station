@@ -172,9 +172,9 @@ fn read_receipt(args: &[String]) -> R {
         let signed = opened.receipt;
         println!(
             "receipt from {} — station signature ok",
-            signed.payload.station
+            signed.payload().station
         );
-        for o in &signed.payload.outcomes {
+        for o in &signed.payload().outcomes {
             let disp = match &o.disposition {
                 Disposition::Admitted { seq } => format!("admitted (seq {seq})"),
                 Disposition::Known { seq } => format!("known (seq {seq})"),

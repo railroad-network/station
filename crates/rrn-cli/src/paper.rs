@@ -1143,11 +1143,11 @@ async fn cmd_ingest(
 fn verify_and_render_receipt(bytes: &[u8], station: &Address) -> Result<(bool, Value, String)> {
     let signed = receipt::decode_signed(bytes).map_err(|e| anyhow!("undecodable receipt: {e}"))?;
     let verified = signed.verify().is_ok()
-        && Address::from_public_key(signed.signer) == *station
-        && signed.payload.station == *station;
+        && Address::from_public_key(*signed.signer()) == *station
+        && signed.payload().station == *station;
     let mut lines = Vec::new();
     let mut outcomes = Vec::new();
-    for o in &signed.payload.outcomes {
+    for o in &signed.payload().outcomes {
         let (disp, seq) = disposition_text(&o.disposition);
         lines.push(format!(
             "    {} → {}",

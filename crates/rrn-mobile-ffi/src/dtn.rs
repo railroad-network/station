@@ -305,15 +305,15 @@ pub fn receipt_parse(
     // The signer must be the expected station, its self-signature must verify,
     // and the `station` field it signed must name that same key — a receipt is
     // only meaningful from the station the sender actually submitted to.
-    if signed.signer != expected_pk
-        || signed.payload.station.public_key() != &signed.signer
+    if *signed.signer() != expected_pk
+        || signed.payload().station.public_key() != signed.signer()
         || signed.verify().is_err()
     {
         return Err(DtnError::StationSignatureInvalid);
     }
 
     Ok(signed
-        .payload
+        .payload()
         .outcomes
         .iter()
         .map(|o| {

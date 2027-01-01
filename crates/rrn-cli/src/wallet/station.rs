@@ -96,12 +96,9 @@ impl Wallet {
     /// Tells the member what a receipt from a station this wallet named before
     /// says, and applies none of it: it would stop the wallet carrying records
     /// to the station it names now. `false` if `signed` is not one.
-    pub(super) fn read_previous_receipt(
-        &self,
-        signed: &SignedPayload<receipt::DeliveryReceipt>,
-    ) -> Result<bool> {
-        let signer = Address::from_public_key(signed.signer);
-        if signed.payload.station != signer
+    pub(super) fn read_previous_receipt(&self, signed: &receipt::SignedReceipt) -> Result<bool> {
+        let signer = Address::from_public_key(*signed.signer());
+        if signed.payload().station != signer
             || signed.verify().is_err()
             || self.meta(&previous_station_key(&signer))?.is_none()
         {
@@ -113,7 +110,7 @@ impl Wallet {
         );
         let rows = OutboxStore::new(&self.db).all_rows(&self.author()?)?;
         let payments = self.payments(&rows)?;
-        for outcome in &signed.payload.outcomes {
+        for outcome in &signed.payload().outcomes {
             let hash = outcome.record_hash.to_bytes();
             let own = payments.iter().find(|p| p.signed.record_hash == hash);
             let carried = rows

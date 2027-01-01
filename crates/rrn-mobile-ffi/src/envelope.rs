@@ -120,9 +120,9 @@ mod tests {
         let signed = SignedReceipt::sign(receipt, &kp);
         let via_protocol = receipt::encode_signed(&signed);
         let via_ffi = encode(
-            &signed.signer,
-            &signed.signature,
-            rrn_crypto::serialize::to_canonical_bytes(signed.payload.clone()),
+            signed.signer(),
+            signed.signature(),
+            rrn_crypto::serialize::to_canonical_bytes(signed.payload().clone()),
         );
         assert_eq!(via_ffi, via_protocol);
     }

@@ -274,7 +274,7 @@ fn build_receipt() -> ReceiptVector {
     let signed = SignedReceipt::sign(receipt, &station);
     let envelope = receipt::encode_signed(&signed);
     let outcomes = signed
-        .payload
+        .payload()
         .outcomes
         .iter()
         .map(|o| match o.disposition {

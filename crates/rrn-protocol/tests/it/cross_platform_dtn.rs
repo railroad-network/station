@@ -205,7 +205,7 @@ fn build_receipt_vector() -> ReceiptVector {
         station_pubkey: hex::encode(station.public_key().to_bytes()),
         received_at: "1700001000".to_string(),
         canonical_hex: hex::encode(&canonical),
-        signature_hex: hex::encode(signed.signature.to_bytes()),
+        signature_hex: hex::encode(signed.signature().to_bytes()),
         envelope_hex: hex::encode(envelope),
     }
 }
@@ -319,7 +319,7 @@ fn committed_bytes_match_the_typed_encoders() {
     );
     let signed_receipt = SignedReceipt::sign(receipt, &station);
     assert_eq!(
-        hex::encode(signed_receipt.signature.to_bytes()),
+        hex::encode(signed_receipt.signature().to_bytes()),
         fx.receipt.signature_hex
     );
     assert!(signed_receipt.verify().is_ok());

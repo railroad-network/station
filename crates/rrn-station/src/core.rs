@@ -4988,7 +4988,7 @@ impl Core {
         }
         let mut receipt = receipt::decode_signed(&stored.envelope)
             .map_err(|e| BundleIngestError::Internal(e.to_string()))?
-            .payload;
+            .into_payload();
         receipt.outcomes = receipt
             .outcomes
             .into_iter()
@@ -5406,7 +5406,7 @@ impl Core {
             .map_err(|e| BundleIngestError::Internal(e.to_string()))?
         {
             match receipt::decode_signed(&stored.envelope) {
-                Ok(prior) if receipt::receipt_is_final(&prior.payload) => {
+                Ok(prior) if receipt::receipt_is_final(prior.payload()) => {
                     // The same entries, maybe in another bundle: the answer
                     // names the one just received.
                     let stored = StoredReceipt {
@@ -5565,7 +5565,7 @@ impl Core {
             received_at: now,
         };
         let signed = SignedReceipt::sign(receipt, &self.station_keypair());
-        let mut outcome_authors = vec![UNATTESTED; signed.payload.outcomes.len()];
+        let mut outcome_authors = vec![UNATTESTED; signed.payload().outcomes.len()];
         for (_, author, at) in &deliveries {
             outcome_authors[*at] = *author;
         }
@@ -11261,7 +11261,10 @@ mod tests {
         let bundle = serde_json::json!({ "bundle_hex": encode_bundle(&[right, wrong], NOW) });
         let reply = ask(&mut core, &case.payer, "bundle_submit", bundle).unwrap();
         let receipt = unhex(reply["receipt_hex"].as_str().unwrap()).unwrap();
-        let outcomes = receipt::decode_signed(&receipt).unwrap().payload.outcomes;
+        let outcomes = receipt::decode_signed(&receipt)
+            .unwrap()
+            .into_payload()
+            .outcomes;
         assert_eq!(outcomes[0].disposition, outcomes[1].disposition);
     }
 
@@ -11678,7 +11681,7 @@ mod tests {
         let p = member_proposal(&alice, &alice, 100, 0, 900, 900 + 1_000_000);
         let receipt = submit_bundle(&mut core, &[outbox_entry(&alice, 0, zero(), &p, 900)], 1000);
         assert_eq!(
-            receipt.payload.outcomes[0].disposition,
+            receipt.payload().outcomes[0].disposition,
             Disposition::Refused {
                 reason: RefusalReason::Rejected
             }
@@ -11718,7 +11721,7 @@ mod tests {
                 records.push((p, c));
             }
             let receipt = submit_bundle(&mut core, &entries, 1000);
-            for (i, outcome) in receipt.payload.outcomes.iter().enumerate() {
+            for (i, outcome) in receipt.payload().outcomes.iter().enumerate() {
                 let reason = if i % 2 == 0 {
                     RefusalReason::Rejected
                 } else {
@@ -11881,14 +11884,14 @@ mod tests {
 
         let receipt = submit_bundle(&mut core, &entries, 1000);
         assert!(matches!(
-            receipt.payload.outcomes[0].disposition,
+            receipt.payload().outcomes[0].disposition,
             Disposition::Admitted { .. }
         ));
         assert!(matches!(
-            receipt.payload.outcomes[1].disposition,
+            receipt.payload().outcomes[1].disposition,
             Disposition::Admitted { .. }
         ));
-        assert_eq!(receipt.payload.received_at, 1000);
+        assert_eq!(receipt.payload().received_at, 1000);
 
         // The transaction is Confirmed purely from the DTN path.
         assert!(matches!(
@@ -11965,7 +11968,7 @@ mod tests {
         let receipt = submit_bundle(&mut core, std::slice::from_ref(&e_prop), 1000);
         assert!(
             matches!(
-                receipt.payload.outcomes[0].disposition,
+                receipt.payload().outcomes[0].disposition,
                 Disposition::Admitted { .. }
             ),
             "the DTN-carried proposal is admitted through admit_gov_proposal"
@@ -11999,7 +12002,7 @@ mod tests {
         let vote_receipt = submit_bundle(&mut core, &[e_vote], assembled_at);
         assert!(
             matches!(
-                vote_receipt.payload.outcomes[0].disposition,
+                vote_receipt.payload().outcomes[0].disposition,
                 Disposition::Admitted { .. }
             ),
             "the DTN-carried ballot is admitted through admit_gov_vote"
@@ -12053,7 +12056,7 @@ mod tests {
         let receipt = submit_bundle(&mut core, std::slice::from_ref(&e_decl), 1000);
         assert!(
             matches!(
-                receipt.payload.outcomes[0].disposition,
+                receipt.payload().outcomes[0].disposition,
                 Disposition::Admitted { .. }
             ),
             "the DTN-carried declaration is admitted through admit_emergency_declaration"
@@ -12095,7 +12098,7 @@ mod tests {
         let now = core.clock.now();
         let m_receipt = submit_bundle(&mut core, std::slice::from_ref(&e_measure), now);
         assert!(matches!(
-            m_receipt.payload.outcomes[0].disposition,
+            m_receipt.payload().outcomes[0].disposition,
             Disposition::Admitted { .. }
         ));
         let detail = call(
@@ -12128,7 +12131,7 @@ mod tests {
         let now = core.clock.now();
         let v_receipt = submit_bundle(&mut core, std::slice::from_ref(&e_vote), now);
         assert!(matches!(
-            v_receipt.payload.outcomes[0].disposition,
+            v_receipt.payload().outcomes[0].disposition,
             Disposition::Admitted { .. }
         ));
 
@@ -12190,7 +12193,7 @@ mod tests {
         let e_decl = outbox_entry(&founders[0], 0, zero(), &signed_decl, 900);
         let receipt = submit_bundle(&mut core, std::slice::from_ref(&e_decl), 1000);
         assert!(matches!(
-            receipt.payload.outcomes[0].disposition,
+            receipt.payload().outcomes[0].disposition,
             Disposition::Admitted { .. }
         ));
 
@@ -12206,7 +12209,7 @@ mod tests {
         let e_cosign = outbox_entry(&founders[1], 0, zero(), &signed_cosign, now);
         let c_receipt = submit_bundle(&mut core, std::slice::from_ref(&e_cosign), now);
         assert_eq!(
-            c_receipt.payload.outcomes[0].disposition,
+            c_receipt.payload().outcomes[0].disposition,
             Disposition::Refused {
                 reason: RefusalReason::DeclarationExpired
             },
@@ -12322,13 +12325,13 @@ mod tests {
         );
         assert!(
             matches!(
-                receipt.payload.outcomes[0].disposition,
+                receipt.payload().outcomes[0].disposition,
                 Disposition::Admitted { .. }
             ),
             "the escrow honors the spend though no floor headroom remains"
         );
         assert!(matches!(
-            receipt.payload.outcomes[1].disposition,
+            receipt.payload().outcomes[1].disposition,
             Disposition::Admitted { .. }
         ));
         assert_eq!(consumed_of(&core, &cert), 300);
@@ -12398,7 +12401,7 @@ mod tests {
 
         let receipt = submit_bundle(&mut core, &[e0, e1, e2], 1000);
         let d: Vec<_> = receipt
-            .payload
+            .payload()
             .outcomes
             .iter()
             .map(|o| o.disposition)
@@ -12436,7 +12439,7 @@ mod tests {
         );
         let receipt2 = submit_bundle(&mut core, &[outbox_entry(&bob, 0, zero(), &req, 900)], 1100);
         assert!(matches!(
-            receipt2.payload.outcomes[0].disposition,
+            receipt2.payload().outcomes[0].disposition,
             Disposition::Refused {
                 reason: RefusalReason::UnroutableKind
             }
@@ -12473,7 +12476,7 @@ mod tests {
         let e1 = outbox_entry(&alice, 1, e0.payload.entry_hash(), &spend1, 901);
         let receipt = submit_bundle(&mut core, &[e0, e1], 1000);
         let d: Vec<_> = receipt
-            .payload
+            .payload()
             .outcomes
             .iter()
             .map(|o| o.disposition)
@@ -12522,7 +12525,7 @@ mod tests {
         let e1_again = outbox_entry(&alice, 2, zero(), &spend1, 902);
         let receipt2 = submit_bundle(&mut core, &[e1_again], 1100);
         assert!(matches!(
-            receipt2.payload.outcomes[0].disposition,
+            receipt2.payload().outcomes[0].disposition,
             Disposition::Refused {
                 reason: RefusalReason::CertOverspent
             }
@@ -12558,7 +12561,7 @@ mod tests {
             1000,
         );
         assert!(matches!(
-            r_a.payload.outcomes[0].disposition,
+            r_a.payload().outcomes[0].disposition,
             Disposition::Admitted { .. }
         ));
 
@@ -12569,7 +12572,7 @@ mod tests {
             1001,
         );
         assert!(matches!(
-            r_b.payload.outcomes[0].disposition,
+            r_b.payload().outcomes[0].disposition,
             Disposition::Refused {
                 reason: RefusalReason::OutboxFork
             }
@@ -12591,7 +12594,7 @@ mod tests {
             1002,
         );
         assert!(matches!(
-            r_c.payload.outcomes[0].disposition,
+            r_c.payload().outcomes[0].disposition,
             Disposition::Refused {
                 reason: RefusalReason::OutboxFork
             }
@@ -12623,7 +12626,7 @@ mod tests {
         let e1 = outbox_entry(&alice, 1, e0.payload.entry_hash(), &spend1, 901);
         let receipt = submit_bundle(&mut core, &[e0, e1], 1000);
         assert!(matches!(
-            receipt.payload.outcomes[1].disposition,
+            receipt.payload().outcomes[1].disposition,
             Disposition::Refused {
                 reason: RefusalReason::CertOverspent
             }
@@ -12652,7 +12655,7 @@ mod tests {
             1000,
         );
         assert!(matches!(
-            receipt.payload.outcomes[0].disposition,
+            receipt.payload().outcomes[0].disposition,
             Disposition::Refused {
                 reason: RefusalReason::CertOverspent
             }
@@ -12694,12 +12697,12 @@ mod tests {
         ));
 
         let receipt = submit_bundle(&mut core, &entries, 1000);
-        for outcome in &receipt.payload.outcomes[..max] {
+        for outcome in &receipt.payload().outcomes[..max] {
             assert!(matches!(outcome.disposition, Disposition::Admitted { .. }));
         }
         assert!(
             matches!(
-                receipt.payload.outcomes[max].disposition,
+                receipt.payload().outcomes[max].disposition,
                 Disposition::Refused {
                     reason: RefusalReason::Rejected
                 }
@@ -12804,13 +12807,13 @@ mod tests {
         );
         assert!(
             matches!(
-                receipt.payload.outcomes[0].disposition,
+                receipt.payload().outcomes[0].disposition,
                 Disposition::Refused {
                     reason: RefusalReason::CertExpired
                 }
             ),
             "got {:?}",
-            receipt.payload.outcomes[0].disposition
+            receipt.payload().outcomes[0].disposition
         );
         let recs = equivocations(&core);
         assert_eq!(recs.len(), 1, "a late over-cap spend is still recorded");
@@ -12887,7 +12890,7 @@ mod tests {
         let e2 = outbox_entry(&alice, 2, e1.payload.entry_hash(), &spend1, now);
         let receipt = submit_bundle(&mut core, &[e0, e1, e2], now);
         let d: Vec<_> = receipt
-            .payload
+            .payload()
             .outcomes
             .iter()
             .map(|o| o.disposition)
@@ -13011,7 +13014,7 @@ mod tests {
             boundary + 1,
         );
         assert_eq!(
-            receipt.payload.outcomes[0].disposition,
+            receipt.payload().outcomes[0].disposition,
             Disposition::Refused {
                 reason: RefusalReason::CertExpired
             }
@@ -13078,7 +13081,7 @@ mod tests {
         let spend = cert_backed_proposal(&alice, &bob, 500, cert, 1, 900, 901_000);
         let e1 = outbox_entry(&alice, 1, ret.payload.entry_hash(), &spend, 1000);
         let receipt = submit_bundle(&mut core, &[ret, e1], 1000);
-        for outcome in &receipt.payload.outcomes {
+        for outcome in &receipt.payload().outcomes {
             assert!(matches!(outcome.disposition, Disposition::Admitted { .. }));
         }
         assert_eq!(consumed_of(&core, &cert), 500);
@@ -13502,7 +13505,7 @@ mod tests {
             1000,
         );
         let receipt = submit_bundle(&mut core, &[e0, e1, e2], 1000);
-        for outcome in &receipt.payload.outcomes {
+        for outcome in &receipt.payload().outcomes {
             assert!(matches!(outcome.disposition, Disposition::Admitted { .. }));
         }
 
@@ -13589,7 +13592,7 @@ mod tests {
             2000,
         );
         let d: Vec<_> = receipt
-            .payload
+            .payload()
             .outcomes
             .iter()
             .map(|o| o.disposition)
@@ -13678,14 +13681,14 @@ mod tests {
 
         let first = submit_bundle(&mut core, &[forged], 1000);
         assert_eq!(
-            first.payload.outcomes[0].disposition,
+            first.payload().outcomes[0].disposition,
             Disposition::Refused {
                 reason: RefusalReason::BadSignature
             }
         );
         let second = submit_bundle(&mut core, &[genuine], 1000);
         assert_eq!(
-            second.payload.outcomes[0].disposition,
+            second.payload().outcomes[0].disposition,
             Disposition::Admitted { seq: before + 1 }
         );
         assert_eq!(core.tail_seq(), before + 1, "admitted exactly once");
@@ -13709,9 +13712,9 @@ mod tests {
             &[outbox_entry(&mallory, 0, zero(), &proposal, 900)],
             1000,
         );
-        let record_hash = rewrapped.payload.outcomes[0].record_hash.to_bytes();
+        let record_hash = rewrapped.payload().outcomes[0].record_hash.to_bytes();
         assert!(matches!(
-            rewrapped.payload.outcomes[0].disposition,
+            rewrapped.payload().outcomes[0].disposition,
             Disposition::Admitted { .. }
         ));
         let genuine = submit_bundle(
@@ -13720,7 +13723,7 @@ mod tests {
             1000,
         );
         assert!(matches!(
-            genuine.payload.outcomes[0].disposition,
+            genuine.payload().outcomes[0].disposition,
             Disposition::Known { .. }
         ));
 
@@ -13763,11 +13766,11 @@ mod tests {
         let carried = submit_bundle(&mut core, &[first, second], 1000);
 
         assert!(matches!(
-            carried.payload.outcomes[0].disposition,
+            carried.payload().outcomes[0].disposition,
             Disposition::Admitted { .. }
         ));
         assert_eq!(
-            carried.payload.outcomes[1].disposition,
+            carried.payload().outcomes[1].disposition,
             Disposition::Refused {
                 reason: RefusalReason::CertOverspent
             }
@@ -13783,7 +13786,7 @@ mod tests {
             1000,
         );
         assert!(matches!(
-            own.payload.outcomes[0].disposition,
+            own.payload().outcomes[0].disposition,
             Disposition::Known { .. }
         ));
     }
@@ -13858,7 +13861,7 @@ mod tests {
             1000,
         );
         let receipt = submit_bundle(&mut core, &[first, second, third, fourth], 1000);
-        for outcome in &receipt.payload.outcomes {
+        for outcome in &receipt.payload().outcomes {
             assert_eq!(
                 outcome.disposition,
                 Disposition::Refused {
@@ -13893,11 +13896,11 @@ mod tests {
         let third_prev = second.payload.entry_hash();
         let carried = submit_bundle(&mut core, &[first, second], 1000);
         assert!(matches!(
-            carried.payload.outcomes[0].disposition,
+            carried.payload().outcomes[0].disposition,
             Disposition::Admitted { .. }
         ));
         assert_eq!(
-            carried.payload.outcomes[1].disposition,
+            carried.payload().outcomes[1].disposition,
             Disposition::Refused {
                 reason: RefusalReason::CertReturned
             }
@@ -13912,7 +13915,7 @@ mod tests {
             now,
         );
         assert_eq!(
-            expired.payload.outcomes[0].disposition,
+            expired.payload().outcomes[0].disposition,
             Disposition::Refused {
                 reason: RefusalReason::CertExpired
             }
@@ -13943,12 +13946,12 @@ mod tests {
 
         let early = submit(&mut core);
         assert_eq!(
-            early.payload.outcomes[0].disposition,
+            early.payload().outcomes[0].disposition,
             Disposition::Refused {
                 reason: RefusalReason::NotProposed
             }
         );
-        let record_hash = early.payload.outcomes[0].record_hash.to_bytes();
+        let record_hash = early.payload().outcomes[0].record_hash.to_bytes();
         let bob_key = bob.public_key().to_bytes();
         // Bob's device picks up the refusal and confirms its delivery.
         let env = envelope(&bob, "receipts_fetch", serde_json::json!({}));
@@ -13969,7 +13972,7 @@ mod tests {
         let later = submit(&mut core);
         assert!(
             matches!(
-                later.payload.outcomes[0].disposition,
+                later.payload().outcomes[0].disposition,
                 Disposition::Admitted { .. }
             ),
             "the same bytes are re-evaluated once the proposal has landed"
@@ -14012,7 +14015,7 @@ mod tests {
             1000,
         );
         assert!(matches!(
-            receipt.payload.outcomes[1].disposition,
+            receipt.payload().outcomes[1].disposition,
             Disposition::Admitted { .. }
         ));
         let bob_head = outbox_entry(&bob, 0, zero(), &first, 950)
@@ -14029,7 +14032,7 @@ mod tests {
             &[outbox_entry(&bob, 1, bob_head, &second, 960)],
             1000,
         );
-        assert_eq!(r.payload.outcomes[0].disposition, closed);
+        assert_eq!(r.payload().outcomes[0].disposition, closed);
 
         // Settle it, then a third confirmation.
         core.clock.advance(86_400 + 10);
@@ -14057,8 +14060,8 @@ mod tests {
         let decoded =
             receipt::decode_signed(&unhex(first_answer["receipt_hex"].as_str().unwrap()).unwrap())
                 .unwrap();
-        assert_eq!(decoded.payload.outcomes[0].disposition, closed);
-        let record_hash = decoded.payload.outcomes[0].record_hash.to_bytes();
+        assert_eq!(decoded.payload().outcomes[0].disposition, closed);
+        let record_hash = decoded.payload().outcomes[0].record_hash.to_bytes();
         assert!(
             DtnStore::new(&core.db)
                 .delivery_of(&record_hash, &bob.public_key().to_bytes())
@@ -14089,7 +14092,7 @@ mod tests {
             1000,
         );
         assert_eq!(
-            r.payload.outcomes[0].disposition,
+            r.payload().outcomes[0].disposition,
             Disposition::Refused {
                 reason: RefusalReason::NotProposed
             }
@@ -14134,7 +14137,7 @@ mod tests {
             receipt::decode_signed(&unhex(first["receipt_hex"].as_str().unwrap()).unwrap())
                 .unwrap();
         let dispositions: Vec<_> = decoded
-            .payload
+            .payload()
             .outcomes
             .iter()
             .map(|o| o.disposition)
@@ -14189,11 +14192,11 @@ mod tests {
 
         let receipt = submit_bundle(&mut core, &[entry_a.clone(), entry_b.clone()], 1000);
         assert!(matches!(
-            receipt.payload.outcomes[0].disposition,
+            receipt.payload().outcomes[0].disposition,
             Disposition::Admitted { .. }
         ));
         assert!(matches!(
-            receipt.payload.outcomes[1].disposition,
+            receipt.payload().outcomes[1].disposition,
             Disposition::Refused {
                 reason: RefusalReason::OutboxFork
             }
@@ -14288,7 +14291,7 @@ mod tests {
                 .expect("an answer opens for an author");
             let named: Vec<Hash> = opened
                 .receipt
-                .payload
+                .payload()
                 .outcomes
                 .iter()
                 .map(|o| o.record_hash)
@@ -14362,7 +14365,7 @@ mod tests {
         let proposal = member_proposal(&bob, &alice, 200, 0, 900, 900 + 1_000_000);
         let entry = outbox_entry(&bob, 0, zero(), &proposal, 900);
         let issued = submit_bundle(&mut core, std::slice::from_ref(&entry), 1000);
-        let record_hash = issued.payload.outcomes[0].record_hash.to_bytes();
+        let record_hash = issued.payload().outcomes[0].record_hash.to_bytes();
         let bob_key = bob.public_key().to_bytes();
         let bob_addr = Address::from_public_key(bob.public_key()).to_string();
 
@@ -14451,7 +14454,7 @@ mod tests {
         let proposal = member_proposal(&operator, &bob, 150, 0, 900, 900 + 1_000_000);
         let entry = outbox_entry(&operator, 0, zero(), &proposal, 900);
         let issued = submit_bundle(&mut core, std::slice::from_ref(&entry), 1000);
-        let record_hash = issued.payload.outcomes[0].record_hash;
+        let record_hash = issued.payload().outcomes[0].record_hash;
 
         // A member's record is not the operator's to confirm.
         let theirs = outbox_entry(
@@ -14462,7 +14465,7 @@ mod tests {
             900,
         );
         let theirs_hash = submit_bundle(&mut core, std::slice::from_ref(&theirs), 1000)
-            .payload
+            .payload()
             .outcomes[0]
             .record_hash
             .to_bytes();
@@ -14524,7 +14527,7 @@ mod tests {
 
         let receipt = submit_bundle(&mut core, std::slice::from_ref(&bad), 1000);
         assert!(matches!(
-            receipt.payload.outcomes[0].disposition,
+            receipt.payload().outcomes[0].disposition,
             Disposition::Refused {
                 reason: RefusalReason::BadSignature
             }
@@ -14554,7 +14557,7 @@ mod tests {
         let proposal = member_proposal(&bob, &alice, 200, 0, 900, 900 + 1_000_000);
         let entry = outbox_entry(&bob, 0, zero(), &proposal, 900);
         let issued = submit_bundle(&mut core, std::slice::from_ref(&entry), 1000);
-        let record_hash = issued.payload.outcomes[0].record_hash.to_bytes();
+        let record_hash = issued.payload().outcomes[0].record_hash.to_bytes();
 
         // Carol fetches over the channel — scoped to her own identity, so she gets
         // nothing, and Bob's row is left unconfirmed.
@@ -14590,7 +14593,7 @@ mod tests {
         let receipt = submit_bundle(&mut core, &[c_entry, p_entry], 1000);
         assert!(
             matches!(
-                receipt.payload.outcomes[0].disposition,
+                receipt.payload().outcomes[0].disposition,
                 Disposition::Refused {
                     reason: RefusalReason::NotProposed
                 }
@@ -14599,7 +14602,7 @@ mod tests {
         );
         assert!(
             matches!(
-                receipt.payload.outcomes[1].disposition,
+                receipt.payload().outcomes[1].disposition,
                 Disposition::Admitted { .. }
             ),
             "the proposal still admits"
@@ -14641,14 +14644,14 @@ mod tests {
         let receipt = submit_bundle(&mut core, &entries, now);
         assert!(
             matches!(
-                receipt.payload.outcomes[0].disposition,
+                receipt.payload().outcomes[0].disposition,
                 Disposition::Admitted { .. }
             ),
             "the proposal admits"
         );
         assert!(
             matches!(
-                receipt.payload.outcomes[1].disposition,
+                receipt.payload().outcomes[1].disposition,
                 Disposition::Refused {
                     reason: RefusalReason::Tier2Stake
                 }
@@ -14684,7 +14687,7 @@ mod tests {
             now,
         );
         assert!(matches!(
-            r.payload.outcomes[0].disposition,
+            r.payload().outcomes[0].disposition,
             Disposition::Admitted { .. }
         ));
         // The sender withdraws it: the transaction is closed.
@@ -14703,7 +14706,7 @@ mod tests {
             now,
         );
         assert_eq!(
-            r.payload.outcomes[0].disposition,
+            r.payload().outcomes[0].disposition,
             Disposition::Refused {
                 reason: RefusalReason::TransactionClosed
             }
@@ -19842,15 +19845,15 @@ mod tests {
         let receipt = submit_bundle(&mut core, &entries, 1000);
         // The two alice bindings admitted; the wrong-key one refused Rejected.
         assert!(matches!(
-            receipt.payload.outcomes[0].disposition,
+            receipt.payload().outcomes[0].disposition,
             Disposition::Admitted { .. }
         ));
         assert!(matches!(
-            receipt.payload.outcomes[1].disposition,
+            receipt.payload().outcomes[1].disposition,
             Disposition::Admitted { .. }
         ));
         assert!(matches!(
-            receipt.payload.outcomes[2].disposition,
+            receipt.payload().outcomes[2].disposition,
             Disposition::Refused {
                 reason: RefusalReason::Rejected
             }
@@ -20082,13 +20085,13 @@ mod tests {
             recv_prev = ce.payload.entry_hash();
             let r = submit_bundle(&mut core, &[pe, ce], 1000);
             assert!(matches!(
-                r.payload.outcomes[0].disposition,
+                r.payload().outcomes[0].disposition,
                 Disposition::Refused {
                     reason: RefusalReason::NotEnrolled
                 }
             ));
             assert!(matches!(
-                r.payload.outcomes[1].disposition,
+                r.payload().outcomes[1].disposition,
                 Disposition::Refused {
                     reason: RefusalReason::NotProposed
                 }
@@ -20125,7 +20128,7 @@ mod tests {
             outbox_entry(&receiver, 0, zero(), &c, 950),
         ];
         let r = submit_bundle(&mut core, &entries, 1000);
-        for o in &r.payload.outcomes {
+        for o in &r.payload().outcomes {
             assert!(matches!(o.disposition, Disposition::Admitted { .. }));
         }
         core.clock.set(1_000 + 3 * 86_400);
@@ -20151,7 +20154,7 @@ mod tests {
         let e1 = outbox_entry(&member, 1, e0.payload.entry_hash(), &sms, 100);
 
         let r = submit_bundle(&mut core, &[e0.clone(), e1.clone()], 1000);
-        for o in &r.payload.outcomes {
+        for o in &r.payload().outcomes {
             assert!(matches!(
                 o.disposition,
                 Disposition::Refused {
@@ -20166,7 +20169,7 @@ mod tests {
         for e in [e0, e1] {
             let r = submit_bundle(&mut core, &[e], 1000);
             assert!(matches!(
-                r.payload.outcomes[0].disposition,
+                r.payload().outcomes[0].disposition,
                 Disposition::Admitted { .. }
             ));
         }
@@ -20188,7 +20191,7 @@ mod tests {
         let entry = outbox_entry(&member, 0, zero(), &record, 100);
         let r = submit_bundle(&mut core, &[entry], 1000);
         assert!(matches!(
-            r.payload.outcomes[0].disposition,
+            r.payload().outcomes[0].disposition,
             Disposition::Refused {
                 reason: RefusalReason::UnroutableKind
             }
@@ -20484,7 +20487,7 @@ mod tests {
             1000,
         );
         assert!(matches!(
-            r.payload.outcomes[0].disposition,
+            r.payload().outcomes[0].disposition,
             Disposition::Refused {
                 reason: RefusalReason::NotEnrolled
             }
@@ -20777,7 +20780,7 @@ mod tests {
         ] {
             let receipt = submit_bundle(&mut core, std::slice::from_ref(&entry), now);
             assert!(matches!(
-                receipt.payload.outcomes[0].disposition,
+                receipt.payload().outcomes[0].disposition,
                 Disposition::Admitted { .. }
             ));
         }
@@ -21035,7 +21038,7 @@ mod tests {
 
     fn disposition_of(core: &mut Core, entry: &SignedOutboxEntry) -> Disposition {
         submit_bundle(core, std::slice::from_ref(entry), NOW)
-            .payload
+            .payload()
             .outcomes[0]
             .disposition
     }
