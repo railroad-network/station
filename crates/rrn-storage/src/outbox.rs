@@ -1,8 +1,9 @@
 //! Per-author outbox store (ADR-0020 §2).
 //!
 //! Durable, chain-checked persistence for a device's *own* outbox: the
-//! append-only, hash-chained run of already-signed records it has authored but
-//! not yet had admitted by the station. Entries are appended in position order,
+//! append-only, hash-chained run of already-signed records it carries (its own,
+//! and a payment made to it, ADR-0042) but has not yet had admitted by the
+//! station. Entries are appended in position order,
 //! assembled into bundles by a caller, marked acknowledged from station-signed
 //! delivery receipts, and pruned once the retained suffix is no longer needed.
 //!
@@ -476,6 +477,23 @@ impl<'a> OutboxStore<'a> {
         Ok(changed > 0)
     }
 
+    /// Puts an abandoned or refused row back among the pending, to be carried
+    /// again. Returns `false` — and writes nothing — for any other row.
+    pub fn reopen(&mut self, author: &[u8; 32], record_hash: &[u8; 32]) -> Result<bool> {
+        let changed = self.db.conn().execute(
+            "UPDATE outbox_entries \
+             SET acked_seq = NULL, acked_outcome = NULL, refusal_reason = NULL \
+             WHERE author = ?1 AND record_hash = ?2 AND acked_outcome IN (?3, ?4)",
+            rusqlite::params![
+                author.as_slice(),
+                record_hash.as_slice(),
+                AckOutcome::Refused.as_str(),
+                AckOutcome::Abandoned.as_str()
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Deletes acked rows below the retained suffix, keeping the chain
     /// contiguous. Returns the number of rows removed.
     ///
@@ -752,6 +770,42 @@ mod tests {
             store.apply_ack(&c.author, &r2, AckOutcome::Abandoned, None, None),
             Err(Error::ConflictingAck)
         ));
+    }
+
+    #[test]
+    fn reopen_makes_only_a_refused_or_abandoned_row_pending() {
+        let db = fresh_db();
+        let mut store = OutboxStore::new(&db);
+        let mut c = Chain::new(9);
+        for _ in 0..4 {
+            c.push(&mut store).unwrap();
+        }
+        let hash = |p| c.record_hash_at(p);
+        store
+            .apply_ack(&c.author, &hash(0), AckOutcome::Admitted, Some(1), None)
+            .unwrap();
+        store
+            .apply_ack(
+                &c.author,
+                &hash(1),
+                AckOutcome::Refused,
+                None,
+                Some("cert-expired"),
+            )
+            .unwrap();
+        store.abandon(&c.author, &hash(2)).unwrap();
+
+        let reopened: Vec<bool> = (0..4)
+            .map(|p| store.reopen(&c.author, &hash(p)).unwrap())
+            .collect();
+
+        assert_eq!(reopened, [false, true, true, false]);
+        let pending = store.pending(&c.author, None).unwrap();
+        assert_eq!(
+            pending.iter().map(|r| r.position).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!(pending[0].refusal_reason, None);
     }
 
     #[test]
