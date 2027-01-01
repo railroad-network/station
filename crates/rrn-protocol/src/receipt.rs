@@ -85,13 +85,14 @@ pub enum RefusalReason {
     /// amount is not a positive debit of the holder (ADR-0021 §3–§4).
     CertMisuse,
     /// A cert-backed proposal (or a certificate return) names a certificate the
-    /// station has never issued (ADR-0021 §3).
+    /// station has not issued to its signer (ADR-0021 §3).
     CertUnknown,
     /// A cert-backed proposal (or a return) names a certificate its member has
     /// already returned (ADR-0021 §2–§3).
     CertReturned,
-    /// A cert-backed proposal names a certificate belonging to a different member
-    /// than the proposal's sender (ADR-0021 §3).
+    /// No longer issued: another member's certificate answers
+    /// [`CertUnknown`](Self::CertUnknown). Kept so that an older receipt still
+    /// decodes.
     CertWrongMember,
     /// A cert-backed proposal arrived past its certificate's spend-admissibility
     /// boundary (validity + delivery grace + skew — ADR-0021 §4).

@@ -778,7 +778,9 @@ fn check_contract(
     }
     contract.validate()?;
 
-    let inquiry = inquiry.ok_or(ContractError::UnknownInquiry(contract.inquiry_id))?;
+    let inquiry = inquiry
+        .filter(|inquiry| inquiry.has_party(signer))
+        .ok_or(ContractError::UnknownInquiry(contract.inquiry_id))?;
 
     // The provider's grant of the inquiry is their acceptance; without it there
     // is no agreement for the buyer to commit to.
@@ -1002,7 +1004,8 @@ pub fn append_contract_termination(
 
 /// The admission check [`append_contract_termination`] runs, without the append:
 /// the contract exists, has no termination yet, and the signer is the party the
-/// termination names. Returns the contract's records when all three hold.
+/// termination names. Returns the contract's records when all three hold. To
+/// anyone but its two parties the contract does not exist.
 pub fn check_contract_termination(
     log: &AppendLog,
     signed: &SignedContractTermination,
@@ -1012,7 +1015,9 @@ pub fn check_contract_termination(
     let term = &signed.payload;
     let signer = Address::from_public_key(signed.signer);
 
-    let Some(records) = contract_records(log, &term.contract_id, station, admits)? else {
+    let Some(records) = contract_records(log, &term.contract_id, station, admits)?
+        .filter(|records| signer == records.buyer() || signer == records.provider())
+    else {
         return Err(ContractError::UnknownContract(term.contract_id).into());
     };
     if let Some(existing) = records.terminated {
@@ -1116,7 +1121,7 @@ pub enum ContractError {
         /// The limit.
         max: i64,
     },
-    /// No qualifying inquiry for the cited id — nothing to be born from.
+    /// No qualifying inquiry for the cited id that the signer has a part in.
     #[error("no inquiry {0} this contract could be born from")]
     UnknownInquiry(InquiryId),
     /// The cited inquiry is not agreed, so there is no acceptance to commit to.
@@ -1154,7 +1159,7 @@ pub enum ContractError {
         /// The inquiry already committed.
         inquiry_id: InquiryId,
     },
-    /// No contract with this id — nothing to terminate.
+    /// No contract with this id that the signer has a part in.
     #[error("no contract {0} on this log")]
     UnknownContract(ContractId),
     /// The contract is already terminating; a second request is refused.
@@ -1165,8 +1170,8 @@ pub enum ContractError {
         /// When the first termination was requested.
         requested_at: i64,
     },
-    /// A termination from someone who is neither the buyer nor the provider, or
-    /// whose claimed role disagrees with their signature.
+    /// A termination from a party whose claimed role disagrees with their
+    /// signature.
     #[error("{signer} may not terminate this contract")]
     TerminationNotPermitted {
         /// Who tried.
@@ -1779,7 +1784,7 @@ mod tests {
         append_service_contract(&mut log, signed, &station.public_key(), &admit_all(), NOW)
             .unwrap();
 
-        // A stranger cannot terminate.
+        // To a stranger there is no such contract.
         let err = append_contract_termination(
             &mut log,
             termination_of(
@@ -1795,7 +1800,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             err,
-            Error::Contract(ContractError::TerminationNotPermitted { .. })
+            Error::Contract(ContractError::UnknownContract(_))
         ));
 
         // Nor may the buyer claim the provider's role.

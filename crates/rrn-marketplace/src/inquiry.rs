@@ -531,6 +531,10 @@ impl InquiryRecords {
         self.listing.provider
     }
 
+    pub(crate) fn has_party(&self, who: &Address) -> bool {
+        *who == self.buyer() || *who == self.provider()
+    }
+
     /// Unix seconds of the latest activity — the open, or the last message.
     pub fn last_activity_at(&self) -> i64 {
         self.messages
@@ -986,7 +990,9 @@ pub fn append_inquiry_message(
         return Ok(held);
     }
 
-    let Some(records) = inquiry_records(log, &message.inquiry_id, station, admits)? else {
+    let Some(records) = inquiry_records(log, &message.inquiry_id, station, admits)?
+        .filter(|records| records.has_party(&signer))
+    else {
         return Err(InquiryError::UnknownInquiry(message.inquiry_id).into());
     };
     if let Some(closed) = records.closed {
@@ -995,9 +1001,6 @@ pub fn append_inquiry_message(
             closed_at: closed.closed_at,
         }
         .into());
-    }
-    if signer != records.buyer() && signer != records.provider() {
-        return Err(InquiryError::SenderNotParty { sender: signer }.into());
     }
     if let Some(offer) = message.counter_offer_centi {
         if !amount_sign_ok(&records.listing, offer) {
@@ -1023,7 +1026,9 @@ pub fn append_inquiry_closed(
     let close = signed.payload;
     let signer = Address::from_public_key(signed.signer);
 
-    let Some(records) = inquiry_records(log, &close.inquiry_id, station, admits)? else {
+    let Some(records) = inquiry_records(log, &close.inquiry_id, station, admits)?
+        .filter(|records| records.has_party(&signer) || signer.public_key() == station)
+    else {
         return Err(InquiryError::UnknownInquiry(close.inquiry_id).into());
     };
     if let Some(existing) = records.closed {
@@ -1142,7 +1147,7 @@ pub enum InquiryError {
     /// An inquiry with this id is already open on the log.
     #[error("inquiry {0} is already open")]
     AlreadyOpened(InquiryId),
-    /// No qualifying open for this id — nothing to message or close.
+    /// No qualifying open for this id that the signer may message or close.
     #[error("no inquiry {0} on this log")]
     UnknownInquiry(InquiryId),
     /// The inquiry is already closed; `Closed` is terminal.
@@ -1152,12 +1157,6 @@ pub enum InquiryError {
         inquiry_id: InquiryId,
         /// When it was closed.
         closed_at: i64,
-    },
-    /// A message from someone who is neither the buyer nor the provider.
-    #[error("{sender} is neither the buyer nor the provider of this inquiry")]
-    SenderNotParty {
-        /// Who tried to speak.
-        sender: Address,
     },
     /// This signer may not close the inquiry with this outcome.
     #[error("{signer} may not close an inquiry as {outcome:?}")]
@@ -1214,7 +1213,7 @@ rrn_reason::reasons! {
     wraps { Requirement }
     unassigned {
         SignerNotBuyer, SignerDisagreesWithContent, ListingMismatch, EmptyMessage,
-        UnknownInquiry, SenderNotParty, CloseNotPermitted, AgreedPriceNotAllowed,
+        UnknownInquiry, CloseNotPermitted, AgreedPriceNotAllowed,
         NegativeAmountNotAllowed, BuyerIsProvider,
     }
 }
@@ -1629,7 +1628,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             err,
-            Error::Inquiry(InquiryError::SenderNotParty { .. })
+            Error::Inquiry(InquiryError::UnknownInquiry(_))
         ));
 
         let records = inquiry_records(&log, &inquiry_id, &station.public_key(), &admit_all())
