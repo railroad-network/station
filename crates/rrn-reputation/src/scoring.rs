@@ -814,17 +814,12 @@ mod tests {
             let settled_at = at - (9 - w as i64) * WEEK;
             append_settled(&db, &buyers[0], &bob, &station, w, settled_at);
         }
+        // Every payment was confirmed at the same instant, so only when each was
+        // ruled on can tell them apart.
+        let confirmed_at = at - 2 * MONTH;
         for (nonce, &(buyer, ago)) in (10..).zip(rulings) {
-            let ruled_at = at - ago;
-            append_disputed_upheld(
-                &db,
-                &buyers[buyer],
-                &bob,
-                &station,
-                nonce,
-                ruled_at,
-                ruled_at,
-            );
+            let (buyer, ruled_at) = (&buyers[buyer], at - ago);
+            append_disputed_upheld(&db, buyer, &bob, &station, nonce, confirmed_at, ruled_at);
         }
         ReputationScorer::new(&db, &station.public_key())
             .score_raw_at(&addr(&bob), at)
@@ -834,7 +829,7 @@ mod tests {
 
     #[test]
     fn six_upheld_disputes_from_one_buyer_in_a_week_cost_one_penalty() {
-        let six: Vec<_> = (0..6).map(|i| (0, i * DAY)).collect();
+        let six: Vec<_> = (0..6).rev().map(|i| (0, i * DAY)).collect();
         assert_eq!(confirmer_after_rulings(&six), 4.5);
     }
 
@@ -852,6 +847,37 @@ mod tests {
             confirmer_after_rulings(&[(0, 12 * DAY), (0, 6 * DAY), (0, 0)]),
             4.0
         );
+    }
+
+    #[test]
+    fn a_penalty_against_one_of_a_pair_never_shields_the_other() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let [alice, bob, carol, dave] = std::array::from_fn(|_| Keypair::generate());
+        let at = 10 * MONTH;
+        // Each has confirmed two payments that stood.
+        for (a, b) in [(&alice, &bob), (&carol, &dave)] {
+            for (nonce, ago) in [(0, WEEK), (1, 0)] {
+                append_settled(&db, a, b, &station, nonce, at - ago);
+                append_settled(&db, b, a, &station, nonce, at - ago);
+            }
+        }
+        // The false confirmation of the first in each pair is ruled on before the
+        // second's.
+        for (proposer, confirmer, ago) in [
+            (&bob, &alice, DAY),
+            (&alice, &bob, 0),
+            (&carol, &dave, DAY),
+            (&dave, &carol, 0),
+        ] {
+            append_disputed_upheld(&db, proposer, confirmer, &station, 2, at - ago, at - ago);
+        }
+
+        let scorer = ReputationScorer::new(&db, &station.public_key());
+        for confirmer in [&alice, &bob, &carol, &dave] {
+            let profile = scorer.score_raw_at(&addr(confirmer), at).unwrap();
+            assert_eq!(profile.attestation_accuracy, 0.5);
+        }
     }
 
     #[test]

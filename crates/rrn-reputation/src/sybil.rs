@@ -57,6 +57,9 @@ pub const CREDITED_EVENTS_PER_WINDOW: u32 = 1;
 /// in the half-open window `(t − VELOCITY_WINDOW_SECS, t]`.
 ///
 /// A pure function of the multiset of times: the input order does not matter.
+///
+/// Upheld-dispute penalties are counted through the same window, separately for
+/// each pair of confirmer and proposer (ADR-0046).
 pub fn credited_events(times: &[i64]) -> Vec<i64> {
     let mut sorted = times.to_vec();
     sorted.sort_unstable();
