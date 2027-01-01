@@ -955,11 +955,11 @@ impl Station {
 /// SMS — paced money-first. Ingest stays the core's job (ADR-0020 single writer);
 /// this only carries bytes. Never fatal to the daemon.
 ///
-/// The log-derived sender registry (consulted only in `"paired"` mode) is a scan of
-/// the whole log, so it is **cached and refreshed only when the log grows** — the
-/// loop checks the cheap `log_tail` each tick and re-derives the registry only when
-/// the tail seq changed (a binding can only enter via a log append). An idle tick
-/// costs one indexed row read, not a full-log CBOR decode.
+/// The log-derived sender registry (consulted only in `"paired"` mode) reads every
+/// SMS binding on the log, so it is **cached and refreshed only when the log
+/// grows** — the loop checks the cheap `log_tail` each tick and re-derives the
+/// registry only when the tail seq changed (a binding can only enter via a log
+/// append). An idle tick costs one indexed row read and decodes no binding.
 ///
 /// The modem/HTTP-provider [`SmsGateway`](crate::sms::SmsGateway) this drives is
 /// not yet wired (`Station::open` does not spawn this loop until that backend

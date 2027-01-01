@@ -736,7 +736,7 @@ fn scan(
     let mut found: BTreeMap<InquiryId, InquiryRecords> = BTreeMap::new();
     let mut listing_cache: BTreeMap<ListingId, Option<Listing>> = BTreeMap::new();
 
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[OPENED_KIND, MESSAGE_KIND, CLOSED_KIND]) {
         let entry = entry?;
         let signer = Address::from_public_key(entry.payload.signer);
 
@@ -904,7 +904,7 @@ pub fn touched_inquiry(payload_bytes: &[u8]) -> Option<InquiryId> {
 /// content-addressed open is byte-identical to any duplicate, so this needs no
 /// `admits`: it only reports whether *this* buyer already opened *this* id.
 fn already_opened(log: &AppendLog, inquiry_id: &InquiryId) -> Result<bool> {
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[OPENED_KIND]) {
         let entry = entry?;
         let Ok(opened) = from_canonical_bytes::<InquiryOpened>(&entry.payload.bytes) else {
             continue;

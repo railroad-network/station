@@ -38,7 +38,7 @@ use rrn_identity::address::Address;
 use serde::{Deserialize, Serialize};
 
 /// Discriminant string for a contract-charge record's canonical CBOR.
-pub(crate) const CONTRACT_CHARGE_KIND: &str = "rrn.tx.contract_charge";
+pub const CONTRACT_CHARGE_KIND: &str = "rrn.tx.contract_charge";
 
 /// A reference to the marketplace service contract a charge is executing.
 ///

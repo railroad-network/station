@@ -7,10 +7,7 @@
 //! person (the log is append-only; nothing dedups) counts once, and the "N
 //! people" the mobile renders stays truthful.
 //!
-//! Like [`crate::history`] and [`crate::transaction_view`], this is a live scan
-//! of the append-only log — correctness now, without an index. The reputation crate's
-//! indexing will make it O(1); until then a linear scan is fine at Phase-0 log
-//! sizes and keeps the phone a renderer of numbers the station computes once.
+//! Both are derived from the vouch records on the append-only log at each call.
 
 use std::collections::HashSet;
 
@@ -19,7 +16,7 @@ use serde::Serialize;
 use rrn_crypto::hash::Hash;
 use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_identity::address::Address;
-use rrn_identity::vouch::Vouch;
+use rrn_identity::vouch::{Vouch, VOUCH_KIND_TAG};
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
@@ -35,7 +32,7 @@ pub struct VouchCounts {
     pub received: u64,
 }
 
-/// Scans the log and counts the distinct people `member` vouched for and was
+/// Reads the log's vouches and counts the distinct people `member` vouched for and was
 /// vouched for by.
 ///
 /// The voucher is a log entry's *signer*; the vouched-for key is the vouch
@@ -49,7 +46,7 @@ pub fn member_vouch_counts(db: &Database, member: &Address) -> rrn_storage::Resu
     let log = AppendLog::new(db);
     let mut vouched_for: HashSet<Address> = HashSet::new();
     let mut vouched_by: HashSet<Address> = HashSet::new();
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[VOUCH_KIND_TAG]) {
         let entry = entry?;
         let Ok(vouch) = from_canonical_bytes::<Vouch>(&entry.payload.bytes) else {
             continue;
@@ -101,7 +98,7 @@ pub struct VouchLists {
     pub received: Vec<VouchListRow>,
 }
 
-/// Scans the log for `member`'s vouches, split by direction and newest-first.
+/// Reads the log for `member`'s vouches, split by direction and newest-first.
 ///
 /// `given` = the member is the entry's signer (the voucher); `received` = the
 /// member is the attestation's subject. Unlike [`member_vouch_counts`], which
@@ -109,9 +106,7 @@ pub struct VouchLists {
 /// is a distinct attestation with its own statement, stake, and date, so a
 /// re-vouch for the same person appears as a separate row.
 ///
-/// `offset` then `limit` window each list independently after ordering. Like
-/// [`member_vouch_counts`] this is a live log scan (correctness without an
-/// index); the reputation crate's indexing will make it O(1).
+/// `offset` then `limit` window each list independently after ordering.
 pub fn member_vouches(
     db: &Database,
     member: &Address,
@@ -121,7 +116,7 @@ pub fn member_vouches(
     let log = AppendLog::new(db);
     let mut given: Vec<VouchListRow> = Vec::new();
     let mut received: Vec<VouchListRow> = Vec::new();
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[VOUCH_KIND_TAG]) {
         let entry = entry?;
         let Ok(vouch) = from_canonical_bytes::<Vouch>(&entry.payload.bytes) else {
             continue;

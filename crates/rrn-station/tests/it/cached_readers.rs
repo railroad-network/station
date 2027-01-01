@@ -1,5 +1,6 @@
-//! Standing, dispute and governance reads on a database handle that keeps
-//! caches, against the same reads on one that derives everything afresh.
+//! Standing, dispute, governance, marketplace, vouch and event reads on a
+//! database handle that keeps caches, against the same reads on one that
+//! derives everything afresh.
 //!
 //! One random script runs on two stores: the same records, through the same
 //! admission doors, at the same instants. After every step each reader must
@@ -37,6 +38,7 @@ use rrn_governance::tally::effective_charter;
 use rrn_governance::vote::{append_vote, Vote, VoteChoice};
 use rrn_identity::address::Address;
 use rrn_ledger::cache::ledger;
+use rrn_ledger::contract::{ContractCharge, ContractRef};
 use rrn_ledger::dispute::{dispute_responses, DisputeRecord, DisputeResponse};
 use rrn_ledger::engine::Engine;
 use rrn_ledger::enrollment::{append_enrollment, EnrollmentAction, EnrollmentBasis};
@@ -46,9 +48,28 @@ use rrn_ledger::escrow::{
 use rrn_ledger::settlement::{SettlementConfig, SettlementRecord};
 use rrn_ledger::state::TransactionState;
 use rrn_ledger::transaction::{TransactionConfirmation, TransactionId, TransactionProposal};
+use rrn_marketplace::contract::{
+    all_contract_records, append_contract_termination, append_service_contract, contract_records,
+    ContractId, ContractTermination, ContractTerms, ServiceContract, TerminatedBy,
+};
+use rrn_marketplace::inquiry::{
+    all_inquiry_records, append_inquiry_closed, append_inquiry_message, append_inquiry_opened,
+    inquiry_records, InquiryClosed, InquiryId, InquiryMessage, InquiryOpened, InquiryOutcome,
+};
+use rrn_marketplace::lifecycle::{
+    append_listing_closed, append_listing_created, append_listing_updated, append_stock_consumed,
+    compute_all, compute_state, CloseReason, ListingClosed, ListingPatch, ListingUpdated,
+    StockConsumed,
+};
+use rrn_marketplace::listing::{
+    Availability, AvailabilityStatus, Frequency, Listing, ListingId, Pricing, PricingModel,
+    RecurringTerms, Requirements, Surface,
+};
+use rrn_marketplace::need::{announced_needs, append_need_announced, Need};
 use rrn_reputation::context::ScoringContext;
 use rrn_reputation::testutil::{establish, WEEK};
-use rrn_station::{dispute_view, governance_view};
+use rrn_station::events::events_since;
+use rrn_station::{dispute_view, governance_view, marketplace_view, vouch_view};
 use rrn_storage::db::Database;
 use rrn_storage::log::{AppendLog, StoredPayload};
 use rrn_storage::migrations;
@@ -99,6 +120,7 @@ struct Script {
     proposals: Vec<ProposalId>,
     declarations: Vec<Hash>,
     lapses: Vec<Hash>,
+    market: Market,
 }
 
 /// What one step of the script does. An action listed twice in
@@ -993,6 +1015,406 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
     }
 }
 
+// The marketplace half of the script: listing, inquiry, contract and need
+// actions beside its steps, and the reads of what those actions leave.
+
+/// The marketplace records the script has written, the same on both stores.
+#[derive(Clone, Default)]
+struct Market {
+    listings: Vec<ListingId>,
+    inquiries: Vec<InquiryId>,
+    contracts: Vec<ContractId>,
+}
+
+fn admit_all(_: &Listing, _: &Address) -> bool {
+    true
+}
+
+/// A weekly service, or with `stock` a countable good.
+fn listing_of(provider: &Keypair, title: String, stock: Option<u32>, now: i64) -> Listing {
+    let listing = Listing::new(
+        addr(provider),
+        "commons".into(),
+        if stock.is_some() {
+            Surface::Goods
+        } else {
+            Surface::Services
+        },
+        if stock.is_some() { "food" } else { "education" }.into(),
+        title,
+        "text".into(),
+        Pricing {
+            amount_centi: 100,
+            model: PricingModel::Fixed,
+            negotiable: false,
+        },
+        Availability {
+            status: if stock.is_some() {
+                AvailabilityStatus::LimitedStock
+            } else {
+                AvailabilityStatus::Available
+            },
+            capacity: stock,
+            next_slot: stock.is_none().then_some(1_900_000_000),
+        },
+        Requirements {
+            min_reputation: 0.0,
+            community_member_only: false,
+            federation_only: false,
+        },
+        if stock.is_some() { 1 } else { 2 },
+        false,
+        now,
+        None,
+    )
+    .unwrap();
+    match stock {
+        Some(_) => listing,
+        None => listing.with_recurring(RecurringTerms {
+            frequency: Frequency::Weekly,
+            duration_periods: 4,
+            notice_period_days: 7,
+            early_termination_penalty_centi: 100,
+        }),
+    }
+}
+
+fn answered<T, E: std::fmt::Debug>(out: Result<T, E>) -> String {
+    format!("{:?}", out.map(|_| ()))
+}
+
+fn publish(
+    db: &Database,
+    script: &mut Script,
+    provider: &Keypair,
+    stock: Option<u32>,
+) -> (Listing, String) {
+    let listing = listing_of(
+        provider,
+        format!("offer {}", script.market.listings.len()),
+        stock,
+        script.now,
+    );
+    let out = append_listing_created(
+        &mut AppendLog::new(db),
+        SignedPayload::sign(listing.clone(), provider),
+        script.now,
+    );
+    script.market.listings.push(listing.id);
+    (listing, answered(out))
+}
+
+/// A service published, agreed at its price and signed as a contract.
+fn trade(db: &Database, cast: &Cast, script: &mut Script, from: u8) -> String {
+    let now = script.now;
+    let station = cast.station.public_key();
+    let provider = cast.member(from);
+    let buyer = cast.member(from.wrapping_add(1));
+    let (listing, published) = publish(db, script, provider, None);
+    let mut log = AppendLog::new(db);
+
+    let opened = InquiryOpened::new(listing.id, addr(buyer), "yes".into(), None, now).unwrap();
+    let inquiry = opened.inquiry_id;
+    let signed = SignedPayload::sign(opened, buyer);
+    let mut out = vec![published];
+    // Twice: the second is refused as already opened.
+    for _ in 0..2 {
+        out.push(answered(append_inquiry_opened(
+            &mut log,
+            signed.clone(),
+            &listing,
+            3.0,
+            true,
+            now,
+        )));
+    }
+    script.market.inquiries.push(inquiry);
+
+    let message = InquiryMessage {
+        inquiry_id: inquiry,
+        sender: addr(provider),
+        body: "when".into(),
+        counter_offer_centi: None,
+        sent_at: now,
+    };
+    out.push(answered(append_inquiry_message(
+        &mut log,
+        SignedPayload::sign(message, provider),
+        &station,
+        &admit_all,
+        now,
+    )));
+    let agreed = InquiryClosed {
+        inquiry_id: inquiry,
+        outcome: InquiryOutcome::Agreed {
+            final_price_centi: 100,
+        },
+        closed_at: now,
+    };
+    out.push(answered(append_inquiry_closed(
+        &mut log,
+        SignedPayload::sign(agreed, provider),
+        &station,
+        &admit_all,
+        now,
+    )));
+
+    let contract = ServiceContract::new(
+        inquiry,
+        listing.id,
+        addr(buyer),
+        addr(provider),
+        ContractTerms {
+            frequency: Frequency::Weekly,
+            duration_periods: 4,
+            commons_per_period_centi: 100,
+            performance_metrics: Default::default(),
+            notice_period_days: 7,
+            early_termination_penalty_centi: 100,
+        },
+        now,
+    )
+    .unwrap();
+    script.market.contracts.push(contract.contract_id);
+    out.push(answered(append_service_contract(
+        &mut log,
+        SignedPayload::sign(contract, buyer),
+        &station,
+        &admit_all,
+        now,
+    )));
+    out.join(",")
+}
+
+fn update_listing(db: &Database, cast: &Cast, script: &Script, pick_of: u8, by: u8) -> String {
+    let Some(&listing_id) = pick(&script.market.listings, pick_of) else {
+        return "no listing".into();
+    };
+    let member = cast.member(by);
+    let update = ListingUpdated {
+        listing_id,
+        patch: ListingPatch {
+            description: Some(format!("as of {}", script.now)),
+            ..ListingPatch::empty()
+        },
+        signed_by: addr(member),
+    };
+    answered(append_listing_updated(
+        &mut AppendLog::new(db),
+        SignedPayload::sign(update, member),
+        &cast.station.public_key(),
+        script.now,
+    ))
+}
+
+/// The station's attestation of a sale.
+fn sell(db: &Database, cast: &Cast, script: &Script, pick_of: u8) -> String {
+    let Some(&listing_id) = pick(&script.market.listings, pick_of) else {
+        return "no listing".into();
+    };
+    let now = script.now;
+    let station = &cast.station;
+    let consumed = StockConsumed {
+        listing_id,
+        tx_id: TransactionProposal::new(
+            addr(cast.member(pick_of)),
+            addr(&cast.stranger),
+            1,
+            None,
+            0,
+            now,
+            now,
+        )
+        .id,
+        consumed_at: now,
+    };
+    answered(append_stock_consumed(
+        &mut AppendLog::new(db),
+        SignedPayload::sign(consumed, station),
+        &station.public_key(),
+        now,
+    ))
+}
+
+/// The station's close of an expired listing.
+fn close_listing(db: &Database, cast: &Cast, script: &Script, pick_of: u8) -> String {
+    let Some(&listing_id) = pick(&script.market.listings, pick_of) else {
+        return "no listing".into();
+    };
+    let station = &cast.station;
+    let close = ListingClosed {
+        listing_id,
+        reason: CloseReason::ExpirationReached,
+        closed_at: script.now,
+    };
+    answered(append_listing_closed(
+        &mut AppendLog::new(db),
+        SignedPayload::sign(close, station),
+        &station.public_key(),
+        script.now,
+    ))
+}
+
+fn terminate(db: &Database, cast: &Cast, script: &Script, pick_of: u8, by_buyer: bool) -> String {
+    let Some(&contract_id) = pick(&script.market.contracts, pick_of) else {
+        return "no contract".into();
+    };
+    let station = cast.station.public_key();
+    let mut log = AppendLog::new(db);
+    let Some(records) = contract_records(&log, &contract_id, &station, &admit_all).unwrap() else {
+        return "refused contract".into();
+    };
+    let (who, terminated_by) = if by_buyer {
+        (records.buyer(), TerminatedBy::Buyer)
+    } else {
+        (records.provider(), TerminatedBy::Provider)
+    };
+    let key = key_of(cast, &who);
+    let termination = ContractTermination {
+        contract_id,
+        terminated_by,
+        requested_at: script.now,
+    };
+    answered(append_contract_termination(
+        &mut log,
+        SignedPayload::sign(termination, key),
+        &station,
+        &admit_all,
+        script.now,
+    ))
+}
+
+/// A need announced, and the station's charge for a contract's first period.
+fn need_and_charge(db: &Database, cast: &Cast, script: &Script, who: u8) -> String {
+    let now = script.now;
+    let mut log = AppendLog::new(db);
+    let member = cast.member(who);
+    let need = Need::new(addr(member), "food".into(), 1, None, now + 1_000).unwrap();
+    let announced = answered(append_need_announced(
+        &mut log,
+        SignedPayload::sign(need, member),
+        now,
+    ));
+    let Some(&contract_id) = pick(&script.market.contracts, who) else {
+        return announced;
+    };
+    let charge = ContractCharge {
+        contract_ref: ContractRef(contract_id.to_bytes()),
+        buyer: addr(member),
+        provider: addr(cast.member(who.wrapping_add(1))),
+        amount_centi: 100,
+        period_index: 0,
+        charged_at: now,
+    };
+    log.append(SignedPayload::sign(charge, &cast.station), now)
+        .unwrap();
+    announced
+}
+
+/// One of each marketplace record, so every reader has something to find from
+/// the first step.
+fn open_market(db: &Database, cast: &Cast, script: &mut Script) -> String {
+    let traded = [trade(db, cast, script, 0), trade(db, cast, script, 2)];
+    let (_, stocked) = publish(db, script, cast.member(1), Some(5));
+    [
+        traded.join(","),
+        stocked,
+        update_listing(db, cast, script, 2, 1),
+        sell(db, cast, script, 2),
+        close_listing(db, cast, script, 2),
+        terminate(db, cast, script, 0, true),
+        need_and_charge(db, cast, script, 1),
+    ]
+    .join(";")
+}
+
+fn market_step(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String {
+    match (step.b / 8 + step.gap) % 8 {
+        0 => publish(db, script, cast.member(step.a), Some(2)).1,
+        1 => update_listing(db, cast, script, step.c, step.a),
+        2 => sell(db, cast, script, step.c),
+        3 => close_listing(db, cast, script, step.c),
+        4 => trade(db, cast, script, step.a),
+        5 => terminate(db, cast, script, step.c, step.flag),
+        6 => need_and_charge(db, cast, script, step.a),
+        _ => "nothing".into(),
+    }
+}
+
+fn market_answers(db: &Database, cast: &Cast, script: &Script) -> Vec<(String, String)> {
+    let station = cast.station.public_key();
+    let now = script.now;
+    let log = AppendLog::new(db);
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut say = |label: String, value: String| out.push((label, value));
+
+    say(
+        "listings".into(),
+        format!("{:?}", compute_all(&log, &station, now)),
+    );
+    for id in script.market.listings.iter().rev().take(3) {
+        say(
+            format!("listing {id}"),
+            format!("{:?}", compute_state(&log, id, &station, now)),
+        );
+    }
+    say(
+        "inquiries".into(),
+        format!("{:?}", all_inquiry_records(&log, &station, &admit_all)),
+    );
+    for id in script.market.inquiries.iter().rev().take(2) {
+        say(
+            format!("inquiry {id}"),
+            format!("{:?}", inquiry_records(&log, id, &station, &admit_all)),
+        );
+    }
+    say(
+        "contracts".into(),
+        format!("{:?}", all_contract_records(&log, &station, &admit_all)),
+    );
+    for id in script.market.contracts.iter().rev().take(2) {
+        say(
+            format!("contract {id}"),
+            format!("{:?}", contract_records(&log, id, &station, &admit_all)),
+        );
+    }
+
+    let end = tail(db);
+    for (i, key) in cast.members.iter().enumerate() {
+        let who = addr(key);
+        say(
+            format!("needs of {i}"),
+            format!("{:?}", announced_needs(&log, &who)),
+        );
+        say(
+            format!("listings of {i}"),
+            format!(
+                "{:?}",
+                marketplace_view::my_listings(db, &who, &station, now, 3_600)
+            ),
+        );
+        say(
+            format!("vouch counts of {i}"),
+            format!("{:?}", vouch_view::member_vouch_counts(db, &who)),
+        );
+        say(
+            format!("vouches of {i}"),
+            format!(
+                "{:?} {:?}",
+                vouch_view::member_vouches(db, &who, None, 0),
+                vouch_view::member_vouches(db, &who, Some(1), 1)
+            ),
+        );
+        for after in [0, end / 2, end.saturating_sub(5), end + 3] {
+            say(
+                format!("events of {i} after {after}"),
+                format!("{:?}", events_since(db, &who, after, end, &station)),
+            );
+        }
+    }
+    out
+}
+
 /// A stranger's signature over the bytes of an earlier entry.
 fn wrong_signer_copy(db: &Database, cast: &Cast, pick: u8, now: i64) {
     let entries: Vec<_> = AppendLog::new(db)
@@ -1170,6 +1592,7 @@ fn answers(db: &Database, cast: &Cast, script: &Script, probes: &[u64]) -> Vec<(
             format!("{:?}", emergency::declaration_cosigners(db, hash)),
         );
     }
+    out.extend(market_answers(db, cast, script));
     out
 }
 
@@ -1226,6 +1649,7 @@ fn open_community(db: &Database, cast: &Cast) -> Script {
         proposals: Vec::new(),
         declarations: Vec::new(),
         lapses: Vec::new(),
+        market: Market::default(),
     };
     for (from, to) in [(0, 3), (4, 1)] {
         let (from, to) = (&cast.members[from], &cast.members[to]);
@@ -1296,7 +1720,11 @@ proptest! {
         let cast = Cast::new();
 
         let mut script = open_community(&cached, &cast);
-        open_community(&plain, &cast);
+        let mut same = open_community(&plain, &cast);
+        prop_assert_eq!(
+            open_market(&cached, &cast, &mut script),
+            open_market(&plain, &cast, &mut same)
+        );
         let opening = tail(&plain);
 
         for (i, (step, between)) in steps.iter().enumerate() {
@@ -1306,6 +1734,9 @@ proptest! {
             let answered = apply(&cached, &cast, &mut script, step);
             let expected = apply(&plain, &cast, &mut on_plain, step);
             prop_assert_eq!(&answered, &expected, "step {} {:?}", i, step);
+            let traded = market_step(&cached, &cast, &mut script, step);
+            let expected = market_step(&plain, &cast, &mut on_plain, step);
+            prop_assert_eq!(&traded, &expected, "market after step {} {:?}", i, step);
 
             match between {
                 Between::WrongSignerCopy => {

@@ -553,7 +553,8 @@ fn scan(
     station: &PublicKey,
 ) -> Result<BTreeMap<ListingId, ListingRecords>> {
     let mut found: BTreeMap<ListingId, ListingRecords> = BTreeMap::new();
-    for entry in log.iter_from(1) {
+    let kinds = [LISTING_KIND, UPDATED_KIND, CONSUMED_KIND, CLOSED_KIND];
+    for entry in log.iter_kinds(1, &kinds) {
         let entry = entry?;
         let signer = Address::from_public_key(entry.payload.signer);
 
@@ -796,7 +797,7 @@ pub fn touched_listing(payload_bytes: &[u8]) -> Option<ListingId> {
 
 /// Finds a listing's creation record without caring about its later history.
 fn find_created(log: &AppendLog, listing_id: &ListingId) -> Result<Option<Listing>> {
-    for entry in log.iter_from(1) {
+    for entry in log.iter_kinds(1, &[LISTING_KIND]) {
         let entry = entry?;
         let Ok(Some(listing)) =
             from_canonical_bytes_if_kind::<Listing>(&entry.payload.bytes, LISTING_KIND)
@@ -942,7 +943,7 @@ pub fn compute_state(
 /// Every listing on offer at `now`, in a deterministic order.
 ///
 /// One pass over the log for all listings, not one pass each: the browse index
-/// this feeds would otherwise replay the whole log once per listing on
+/// this feeds would otherwise replay the listing records once per listing on
 /// the station's single writer thread.
 ///
 /// Results are ordered by [`ListingId`], which is a content address — so two

@@ -169,8 +169,7 @@ pub struct ListingDetailView {
     /// Unix seconds it closed, when `state` is `closed`.
     pub closed_at: Option<i64>,
     /// How many members have vouched for the provider — the vouching context a
-    /// buyer weighs alongside the band. A live log scan, affordable because it
-    /// is one member on one tap (see [`crate::vouch_view`]).
+    /// buyer weighs alongside the band (see [`crate::vouch_view`]).
     pub provider_vouches_received: u64,
     /// Whether the *authenticated* caller may open an inquiry against this
     /// listing, computed against its [`Requirements`](rrn_marketplace::listing::Requirements).
@@ -340,8 +339,8 @@ pub fn capped_composite(db: &Database, member: &Address, now: i64, standing_max_
 /// Reads from the **log** rather than the index for the reason [`detail`] does,
 /// and one the index could not satisfy anyway: the index holds only what is on
 /// offer, and this list is mostly interesting for the entries that no longer are.
-/// One replay per call, which is what a provider's own list of a handful of
-/// listings costs — [`search`] is the path that had to be cheap.
+/// Each call replays every listing record, not only the provider's —
+/// [`search`] is the path that had to be cheap.
 pub fn my_listings(
     db: &Database,
     provider: &Address,
