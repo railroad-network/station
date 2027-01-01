@@ -6718,3 +6718,140 @@ async fn a_restored_home_with_a_queued_record_is_told_too() {
     a.shutdown().await;
     b.shutdown().await;
 }
+
+/// The state the station's log gives a payment.
+fn payment_state(h: &Harness, tx: &str) -> TransactionState {
+    let id = TransactionId(Hash::from_bytes(
+        rrn_station::core::unhex(tx).unwrap().try_into().unwrap(),
+    ));
+    station_ledger(h)
+        .get(&id)
+        .cloned()
+        .expect("a known payment")
+}
+
+/// The card `home` is sent for case `id`.
+async fn card(home: &Path, id: &str) -> serde_json::Value {
+    wjson(home, &["dispute", "list"]).await["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|card| card["case_id"] == id)
+        .cloned()
+        .unwrap_or(serde_json::Value::Null)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disputes_are_answered_judged_appealed_and_voted_from_wallets() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (j1, j1_addr) = init_wallet(dir.path(), "j1", &h.station_addr).await;
+    let (j2, j2_addr) = init_wallet(dir.path(), "j2", &h.station_addr).await;
+    let (j3, j3_addr) = init_wallet(dir.path(), "j3", &h.station_addr).await;
+    let (payer, payer_addr) = init_wallet(dir.path(), "p", &h.station_addr).await;
+    let (payee, payee_addr) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    charter_with_founders(&h, &[&j1, &j2, &j3]).await;
+    for (home, addr) in [
+        (&j1, &j1_addr),
+        (&j2, &j2_addr),
+        (&j3, &j3_addr),
+        (&payer, &payer_addr),
+        (&payee, &payee_addr),
+    ] {
+        pair_and_confirm(&h, home, addr).await;
+        wjson(home, &["sync"]).await;
+    }
+
+    // Two confirmed payments, both contested by the payer.
+    let mut txs = Vec::new();
+    for (amount, memo) in [("2.00", "firewood"), ("3.00", "eggs")] {
+        wjson(&payer, &["pay", &payee_addr, amount, "--memo", memo]).await;
+        let tx = pending_hashes(&payer).await.remove(0);
+        wjson(&payer, &["submit"]).await;
+        wjson(&payee, &["confirm", &tx]).await;
+        wjson(&payee, &["submit"]).await;
+        txs.push(tx);
+    }
+    let [firewood, eggs] = <[String; 2]>::try_from(txs).unwrap();
+    for (tx, reason) in [(&firewood, "never arrived"), (&eggs, "half were broken")] {
+        wjson(&payer, &["dispute", "raise", tx, reason]).await;
+    }
+    wjson(&payer, &["submit"]).await;
+
+    let synced = wjson(&payee, &["sync"]).await;
+    let asked: Vec<_> = synced["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| (w["case_id"].clone(), w["your_move"].clone()))
+        .collect();
+    for tx in [&firewood, &eggs] {
+        assert!(
+            asked.contains(&(tx.as_str().into(), "answer".into())),
+            "{synced}"
+        );
+        wjson(&payee, &["dispute", "respond", tx, "it was delivered"]).await;
+    }
+    wjson(&payee, &["submit"]).await;
+
+    assert_eq!(card(&j1, &firewood).await["your_move"], "rule");
+    let shown = wjson(&j1, &["dispute", "show", &firewood]).await;
+    assert_eq!(shown["payment"]["memo"], "firewood", "{shown}");
+    assert_eq!(shown["payment"]["amount_centi"], 200, "{shown}");
+    assert_eq!(shown["statements"][0]["text"], "never arrived", "{shown}");
+    assert_eq!(
+        shown["statements"][1]["text"], "it was delivered",
+        "{shown}"
+    );
+    assert_eq!(shown["votes_hidden"], true, "{shown}");
+    for other in [&j2_addr, &j3_addr] {
+        assert!(!shown.to_string().contains(other.as_str()), "{shown}");
+    }
+
+    let said = wsaid(&j1, &["dispute", "rule", &firewood, "cancel"]).await;
+    for part in [
+        "2.00 Commons",
+        "firewood",
+        "never arrived",
+        "it was delivered",
+    ] {
+        assert!(said.contains(part), "no {part:?} in: {said}");
+    }
+    let again = wfail(&j1, Some(PASS), &["dispute", "rule", &firewood, "cancel"]).await;
+    assert!(again.contains("already ruled"), "got: {again}");
+    let party = wfail(&payee, Some(PASS), &["dispute", "rule", &firewood, "stand"]).await;
+    assert!(party.contains("not been called"), "got: {party}");
+    // The protocol's word is taken too.
+    wjson(&j2, &["dispute", "rule", &firewood, "uphold"]).await;
+    wjson(&j1, &["dispute", "rule", &eggs, "cancel"]).await;
+    wjson(&j2, &["dispute", "rule", &eggs, "cancel"]).await;
+
+    // The payee appeals one ruling, and the community votes the appeal down.
+    assert_eq!(card(&payee, &eggs).await["your_move"], "appeal");
+    wjson(&payee, &["dispute", "appeal", &eggs]).await;
+    for juror in [&j1, &j2] {
+        assert_eq!(card(juror, &eggs).await["your_move"], "vote");
+        wjson(juror, &["dispute", "vote", &eggs, "cancel"]).await;
+    }
+    let voted = wjson(&j1, &["dispute", "show", &eggs]).await;
+    assert_eq!(voted["your_ballot"], "cancel", "{voted}");
+
+    let stranger = wfail(&j3, Some(PASS), &["dispute", "show", &"ab".repeat(32)]).await;
+    assert!(stranger.contains("no dispute"), "got: {stranger}");
+
+    let start = h.station.clock().now();
+    h.station.clock().set(start + 8 * 86_400);
+    socket_call(&h.client(), "dispute_resolve", serde_json::json!({})).await;
+    h.station.clock().set(start);
+
+    for tx in [&firewood, &eggs] {
+        assert!(
+            matches!(payment_state(&h, tx), TransactionState::Cancelled { .. }),
+            "{:?}",
+            payment_state(&h, tx)
+        );
+    }
+    let closed = wjson(&payer, &["dispute", "show", &eggs]).await;
+    assert_eq!(closed["outcome"], "cancelled", "{closed}");
+    h.shutdown().await;
+}
