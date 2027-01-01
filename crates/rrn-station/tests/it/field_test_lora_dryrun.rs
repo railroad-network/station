@@ -66,6 +66,22 @@ fn dry_run_sender_passes_every_stage() {
 }
 
 #[test]
+fn the_run_says_what_else_to_measure_about_airtime() {
+    let (ok, stdout, stderr) = run_dry_run(&["--role", "sender"]);
+    assert_all_pass(
+        &stdout,
+        &stderr,
+        ok,
+        &[
+            "radio airtime before",
+            "radio airtime after",
+            "airtime for one frame",
+            "what the radio does at its airtime limit",
+        ],
+    );
+}
+
+#[test]
 fn dry_run_receiver_passes_every_stage() {
     let (ok, stdout, stderr) = run_dry_run(&["--role", "receiver"]);
     assert_all_pass(
