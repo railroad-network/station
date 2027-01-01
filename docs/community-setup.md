@@ -160,7 +160,7 @@ Two practical notes:
   by hand (the app has an "Add by address" option for exactly this).
 
 **Running a read-replica (optional).** You can run a second station as a
-read-only *replica*: a warm second copy of the writer's chain, useful for a live
+read-only *replica*: a warm second copy of the writer's records, useful for a live
 off-site backup or an audit workstation. A replica pulls the writer's log and
 re-derives from it, but **admits nothing** — every attempt to write to it (a
 payment, a vouch, a courier bundle) is refused with a "this station is a
@@ -200,15 +200,27 @@ list the replica's VPN address. Upgrade the writer and its replicas
 together — a replica and a writer on different versions cannot copy the chain,
 and the writer shows as unreachable in the replica's `rrn status`.
 
+**Upgrading from a release that kept one record per content.** Delete each
+replica's log and let it pull again from the start: stop the replica, remove
+`station.db`, `station.db-wal` and `station.db-shm` from its data directory, and
+start it. Never do this on the writer. An older replica could keep a copy of a
+record, signed by someone else, in place of the genuine one. Pulling again over
+the old log adds the genuine record at the end, out of order. The replica still
+starts, but that log may no longer load under the community's key, which is what
+it is kept for.
+
 `station peers list` prints the role, the addresses the chain is served to, and
 the peers of whichever station you run it
 against, and `rrn status` shows the role at the top. A replica is **not** a
 failover standby — if the writer is lost, you recover it from the encrypted
 backup (§4.1), not by promoting a replica; writer succession is a later-phase
-feature. Because the writer signs its own settlement and governance records, a
-replica shows the *chain* faithfully but reads its own balance/governance views
-as empty (it cannot re-derive records signed by a different station's key) — use
-the replica for chain integrity and audit, and the writer for balances.
+feature. A replica's log is not an exact copy of the writer's: it keeps one of
+each record, in the order it received them, so its chain can differ from the
+writer's, and nothing compares the two. Because the writer signs its own
+settlement and governance records, a replica reads its own balance/governance
+views as empty (it cannot re-derive records signed by a different station's key)
+— use the replica for audit and as a spare set of records, and the writer for
+balances.
 
 ### 1.4 Run it
 
@@ -424,7 +436,9 @@ them, and the member applies the returned receipts with `rrn wallet receipts
 apply`. Online, `rrn wallet submit` does the whole round trip. A record the
 station refuses *for now* (a confirmation that arrived before its payment) stays
 pending and is retried on the next submit; `rrn wallet show --pending` says why.
-A refused payment is closed instead; see the note on refused payments in §6.2.
+A refused ordinary payment is closed instead; a certificate payment or the
+confirmation of a payment request stays pending. See the note on refused
+payments in §6.2.
 If a confirmation can never succeed — say the member confirmed a payment whose
 sender lost their laptop before sending it —
 `rrn wallet abandon <hash>` stops carrying it.
@@ -1298,16 +1312,27 @@ A laptop member who reaches the station's Wi-Fi again submits their own outbox
 with `rrn wallet submit`; you do not need to do anything at the console.
 
 A refused payment is not always dead: unless the reason is about the payment
-itself (`expired`, `tier-unsupported`), a signed copy may still be admitted
-until it expires. So `rrn wallet` remembers it, and `rrn wallet status` lists
-it. Until the station shows it dead or admitted, the wallet pays that receiver
-only without `--cert` and at the same number, or not at all, and confirms no
-payment request from them; `rrn wallet sync` asks the station. One the station
-turns out to hold shows in `rrn wallet show` as admitted after all: do not pay
-it again unless it says it paid nothing. Some cases it
-cannot see, and the member asks the receiver before paying again: a lost wallet,
-one restored from a backup, a certificate payment that was refused, or a payment
-request they confirmed that was refused (ADR-0041).
+itself (`expired`, `tier-unsupported`, `cert-expired`, `cert-overspent`,
+`cert-returned`), a signed copy may still be admitted. So `rrn wallet` remembers
+it, and `rrn wallet status` lists it. Until the station shows it dead or
+admitted, what the wallet will sign to that receiver depends on what was
+refused:
+
+| Refused | Still signed to that receiver | To clear it |
+|---|---|---|
+| A payment without `--cert` | one without `--cert` that gets the same number | `rrn wallet sync` |
+| A certificate payment (`pay --cert`) | nothing | `rrn wallet submit` (or carry it again), then `sync` |
+| Confirming their payment request | confirming that same request again | `rrn wallet sync` |
+
+There is no override. A refused certificate payment or confirmation stays
+pending and is carried again, so the member does not sign it again and does not
+pay it again. Abandoning the confirmation stops carrying it, revokes nothing and
+does not lift the block. One the station turns out to hold shows in
+`rrn wallet show` as admitted after all: do not pay it again unless it says it
+paid nothing. Some cases the wallet cannot see, and the member asks the receiver
+before paying again: a lost wallet, one restored from a backup, a second copy of
+one wallet, a payment that still shows as pending, and a payment request they
+confirmed and abandoned before the station answered (ADR-0041).
 
 Rules of thumb for members: **a receipt is proof; the absence of a receipt is
 not proof of anything.** Keep re-sending until the receipt comes back. Two

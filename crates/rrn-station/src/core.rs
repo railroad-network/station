@@ -3333,7 +3333,12 @@ impl Core {
                 }
             };
             let listing = touched_listing(&stored.bytes);
-            match log.append_raw(stored, now) {
+            let applied = match is_held_charter(&log, &stored.bytes) {
+                Ok(true) => Ok(None),
+                Ok(false) => log.append_raw(stored, now),
+                Err(e) => Err(e),
+            };
+            match applied {
                 Ok(Some(_)) => {
                     appended += 1;
                     if let Some(id) = listing {
@@ -6723,15 +6728,20 @@ impl Core {
         signed
             .verify()
             .map_err(|_| invalid_params("vouch signature does not verify"))?;
-        // A vouch is scored at its signed `issued_at`, so the door bounds it to
-        // the station clock, both ways (ADR-0038 §9). A phone whose clock is off
-        // by more than the tolerance cannot vouch until it is corrected.
         let now = self.clock.now();
-        check_issued_at(signed.payload.issued_at, now, CLOCK_SKEW_TOLERANCE_SECS)
-            .map_err(|_| invalid_params(VOUCH_ISSUED_AT_REFUSAL))?;
         let vouch_id = hex(&signed.payload_hash().to_bytes());
         let mut log = AppendLog::new(&self.db);
-        append_vouch(&mut log, signed, now).map_err(vouch_append_err)?;
+        // A vouch is scored at its signed `issued_at`, so the door bounds a new
+        // one to the station clock, both ways (ADR-0038 §9). A phone whose clock
+        // is off by more than the tolerance cannot vouch until it is corrected.
+        let held = log
+            .entry_signed_by(&signed.payload_hash(), &signed.signer)
+            .map_err(internal)?;
+        if held.is_none() {
+            check_issued_at(signed.payload.issued_at, now, CLOCK_SKEW_TOLERANCE_SECS)
+                .map_err(|_| invalid_params(VOUCH_ISSUED_AT_REFUSAL))?;
+            append_vouch(&mut log, signed, now).map_err(vouch_append_err)?;
+        }
         Ok(serde_json::json!({ "vouch_id": vouch_id }))
     }
 
@@ -8692,6 +8702,14 @@ fn charged_of(charged: &BTreeMap<ContractRef, ChargedPeriods>, id: &ContractId) 
         .unwrap_or_default()
 }
 
+/// Whether `bytes` are a charter this log already holds under any key. A charter
+/// names no author (its founders sign inside it) and readers take the latest one,
+/// so a second copy at the tail would bring an older one back.
+fn is_held_charter(log: &AppendLog, bytes: &[u8]) -> rrn_storage::Result<bool> {
+    Ok(from_canonical_bytes::<SignedCharter>(bytes).is_ok()
+        && log.admission_of(&Hash::of(bytes))?.is_some())
+}
+
 /// The station's current SMS sender registry, derived from the log's
 /// `rrn.net.sms_binding` records: the set of MSISDNs currently bound to an
 /// identity, latest-binding-wins per identity, so a member who rebinds to a new
@@ -9007,6 +9025,54 @@ mod tests {
         // Replaying the same good entry is deduped (idempotent).
         assert_eq!(core.do_append_entries(vec![good]), Some(0));
         assert_eq!(core.tail_seq(), 1);
+    }
+
+    #[test]
+    fn a_strangers_copy_of_a_pending_charter_does_not_unpublish_it() {
+        let mut core = test_core().with_role(crate::config::StationRole::Replica);
+        let (writer, f1, f2) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let charter = |signers: &[Keypair]| {
+            create_charter(
+                CharterParams {
+                    version: 1,
+                    community_id: "c".into(),
+                    founding_principles: vec![],
+                    rights_floor: vec![],
+                    governance_structure: Default::default(),
+                    amendment_rules: Default::default(),
+                    founders: vec![addr_of(&f1), addr_of(&f2)],
+                    created_at: 900,
+                    previous_hash: None,
+                },
+                signers,
+            )
+            .unwrap()
+        };
+        let wire = |charter: SignedCharter, publisher: &Keypair| {
+            let signed = SignedPayload::sign(charter, publisher);
+            WireEntry {
+                signer: signed.signer.to_bytes().to_vec(),
+                signature: signed.signature.to_bytes().to_vec(),
+                bytes: to_canonical_bytes(signed.payload),
+            }
+        };
+        let pending = charter(std::slice::from_ref(&f1));
+        let published = charter(&[f1.clone(), f2.clone()]);
+
+        assert_eq!(
+            core.do_append_entries(vec![
+                wire(pending.clone(), &writer),
+                wire(published, &writer),
+                wire(pending, &Keypair::generate()),
+            ]),
+            Some(2)
+        );
+        let latest = latest_charter(&core.db).unwrap().unwrap();
+        assert!(latest.verify_founders().is_ok());
     }
 
     #[test]
@@ -10310,6 +10376,33 @@ mod tests {
                 .is_empty()
         );
         assert!(rrn_reputation::staking::in_grace(&core.db, now, &station_pk).unwrap());
+    }
+
+    #[test]
+    fn a_resent_vouch_is_answered_and_recorded_once() {
+        let mut core = test_core();
+        let voucher = Keypair::generate();
+        let subject = kaddr(&Keypair::generate());
+        let issued_at = core.clock.now();
+        let v = create_vouch_at(&voucher, &subject, VOUCH_COMMUNITY, "known", 0, issued_at);
+        let frame = rpc_envelope::frame_signed_record(
+            &to_canonical_bytes(v.payload.clone()),
+            &v.signer,
+            &v.signature,
+        );
+        let env = envelope(
+            &voucher,
+            "submit_vouch",
+            serde_json::json!({ "signed_vouch": hex(&frame) }),
+        );
+
+        let first = core.route_channel_method(&env).unwrap();
+        let tail = core.tail_seq();
+        core.clock.advance(CLOCK_SKEW_TOLERANCE_SECS + 60);
+        let resent = core.route_channel_method(&env).unwrap();
+
+        assert_eq!(resent["vouch_id"], first["vouch_id"]);
+        assert_eq!(core.tail_seq(), tail);
     }
 
     #[test]

@@ -634,6 +634,17 @@ impl Station {
             }
         }
 
+        // The duty cycle becomes the radio's own airtime limit. The radio reads
+        // one below 0.01 % as no limit, and Reticulum refuses one above 100 %.
+        if config.lora.rnode.is_some() && !(0.01..=100.0).contains(&config.lora.duty_cycle_percent)
+        {
+            anyhow::bail!(
+                "config: [lora] duty_cycle_percent must be between 0.01 and 100 with a radio \
+                 configured (got {})",
+                config.lora.duty_cycle_percent
+            );
+        }
+
         // Supervised Reticulum sidecar (ADR-0013). Off unless the
         // operator opts in; when on, it runs `rnsd` as an appliance-style managed
         // child. A carrier only — its failures degrade to "sidecar unavailable"
@@ -653,7 +664,7 @@ impl Station {
                 restart_backoff: Duration::from_secs(config.sidecar.restart_backoff_secs.max(1)),
                 tcp_listen: config.sidecar.tcp_listen.clone(),
                 tcp_peers: config.sidecar.tcp_peers.clone(),
-                rnode: config.lora.rnode.clone(),
+                lora: config.lora.clone(),
                 shutdown_grace: Duration::from_secs(crate::sidecar::SHUTDOWN_GRACE_SECS),
                 env: crate::sidecar::ChildEnv::inherit(),
             };
@@ -746,10 +757,7 @@ impl Station {
         // Log-appending sweep timers run only on a writer (ADR-0020 §1/§7): each
         // of these admits station-signed records (settlement/cancellation,
         // listing/inquiry expiry, contract charges, governance enactment, dispute
-        // resolution) at the front door. On a replica they must not run — a
-        // replica that swept would fork its own chain under its own key rather
-        // than remain a faithful copy of the writer's. A replica re-derives all
-        // of this state by replaying the writer's chain instead (ADR-0018).
+        // resolution) at the front door. A replica admits nothing.
         if config.network.role.admits() {
             // Settlement sweep timer.
             tasks.push(tokio::spawn(sweep_timer(

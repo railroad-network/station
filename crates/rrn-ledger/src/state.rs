@@ -607,7 +607,7 @@ impl LedgerSnapshot {
                 let Ok(request) = CertificateRequest::try_from(cbor) else {
                     return Ok(());
                 };
-                self.apply_cert_request(request)
+                self.apply_cert_request(request, entry)
             }
             CERTIFICATE_KIND => {
                 let Ok(certificate) = HeadroomCertificate::try_from(cbor) else {
@@ -678,7 +678,7 @@ impl LedgerSnapshot {
             return self.apply_cancellation(cancellation, entry, station);
         }
         if let Ok(request) = from_canonical_bytes::<CertificateRequest>(bytes) {
-            return self.apply_cert_request(request);
+            return self.apply_cert_request(request, entry);
         }
         if let Ok(certificate) = from_canonical_bytes::<HeadroomCertificate>(bytes) {
             return self.apply_certificate(certificate, entry, station);
@@ -705,6 +705,9 @@ impl LedgerSnapshot {
     /// admission metadata, then advances the sender's nonce for an ordinary
     /// proposal or consumes a cert-backed spend from its certificate.
     fn apply_proposal(&mut self, proposal: TransactionProposal, entry: &LogEntry) -> Result<()> {
+        if !signed_by(entry, &proposal.sender) {
+            return Ok(());
+        }
         let stored = &entry.payload;
         // A cert-backed spend takes no number (ADR-0041): delivered ahead of
         // the sender's earlier proposals, it must not make them stale.
@@ -782,6 +785,9 @@ impl LedgerSnapshot {
         confirmation: TransactionConfirmation,
         entry: &LogEntry,
     ) -> Result<()> {
+        if !signed_by(entry, &confirmation.confirmer) {
+            return Ok(());
+        }
         let stored = &entry.payload;
         let signed = SignedConfirmation {
             payload: confirmation.clone(),
@@ -791,6 +797,9 @@ impl LedgerSnapshot {
         if let Some(TransactionState::Proposed { proposal }) =
             self.states.get(&confirmation.proposal_id).cloned()
         {
+            if confirmation.confirmer != proposal.payload.receiver {
+                return Ok(());
+            }
             self.states.insert(
                 confirmation.proposal_id,
                 TransactionState::Confirmed {
@@ -812,11 +821,10 @@ impl LedgerSnapshot {
     /// transaction to `Disputed` when the raiser is a party, recording the
     /// dispute's admission.
     fn apply_dispute(&mut self, dispute: DisputeRecord, entry: &LogEntry) -> Result<()> {
+        if !signed_by(entry, &dispute.raiser) {
+            return Ok(());
+        }
         let stored = &entry.payload;
-        // A dispute freezes a `Confirmed` transaction. Replay re-checks the
-        // one structural invariant that matters for the freeze — the raiser
-        // is a party — so a stranger's gossiped dispute can never freeze a
-        // transaction it has no standing in.
         if let Some(TransactionState::Confirmed {
             proposal,
             confirmation,
@@ -994,7 +1002,10 @@ impl LedgerSnapshot {
     /// consent and bumps the member's shared proposal/certificate nonce (ADR-0021
     /// §1). It reserves nothing on its own — only the certificate that honors it
     /// does — so a dangling request (the issuance crash window) is harmless.
-    fn apply_cert_request(&mut self, request: CertificateRequest) -> Result<()> {
+    fn apply_cert_request(&mut self, request: CertificateRequest, entry: &LogEntry) -> Result<()> {
+        if !signed_by(entry, &request.member) {
+            return Ok(());
+        }
         let nonce_key = request.member.public_key().to_bytes();
         let slot = self.max_nonce.entry(nonce_key).or_insert(request.nonce);
         *slot = (*slot).max(request.nonce);
@@ -1053,17 +1064,20 @@ impl LedgerSnapshot {
 
     /// Folds a decoded certificate return (`CERT_RETURN_KIND`): retires an
     /// Outstanding certificate to `Returned` with its declared amount (ADR-0040
-    /// §1). Replay re-checks the invariants the engine enforced — the return's
-    /// member is the certificate's member, and the declaration lies between what
-    /// was consumed and the cap — so a stranger's gossiped return cannot release
-    /// someone else's escrow and a hostile log copy cannot release more than the
-    /// engine would. A duplicate return keeps the first (tolerated at replay;
-    /// refused at the engine); a return of an unknown certificate is ignored.
+    /// §1). Replay re-checks the invariants the engine enforced — the member
+    /// signed it and holds the certificate, and the declaration lies between
+    /// what was consumed and the cap — so a hostile log copy cannot release
+    /// someone else's escrow, or more than the engine would. A duplicate return
+    /// keeps the first (tolerated at replay; refused at the engine); a return of
+    /// an unknown certificate is ignored.
     fn apply_cert_return(
         &mut self,
         return_record: CertificateReturn,
         entry: &LogEntry,
     ) -> Result<()> {
+        if !signed_by(entry, &return_record.member) {
+            return Ok(());
+        }
         if let Some(state) = self.certificates.get_mut(&return_record.cert_id) {
             let declared_centi = state.declared_by(return_record.spent_centi);
             if return_record.member == state.certificate.payload.member
@@ -1457,6 +1471,10 @@ impl LedgerSnapshot {
                 && !self.is_equivocation_overturned(&r.payload.equivocation_id)
         })
     }
+}
+
+fn signed_by(entry: &LogEntry, author: &Address) -> bool {
+    entry.payload.signer == *author.public_key()
 }
 
 #[cfg(test)]

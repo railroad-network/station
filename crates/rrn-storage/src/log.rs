@@ -187,14 +187,15 @@ impl<'a> AppendLog<'a> {
     /// `Into<CBOR>` (which would only round-trip for types we can name). The
     /// signature is verified before anything is written.
     ///
-    /// A payload's [`content_hash`](LogEntry::content_hash) is the Blake3 of its
-    /// `bytes` alone (independent of chain position), so the *same* payload has
-    /// the same `content_hash` on every replica. This method is therefore
-    /// idempotent across replicas: an entry whose `content_hash` is already in
-    /// the log is skipped and `Ok(None)` is returned; a genuinely new entry is
-    /// appended (chained to *this* replica's current tail) and returned as
-    /// `Ok(Some(entry))`. Two replicas thus converge on the same *set* of
-    /// payloads even though their hash chains link them in receipt order.
+    /// A payload whose bytes this log already holds under the same signer is
+    /// skipped and `Ok(None)` is returned; any other is appended (chained to
+    /// *this* replica's current tail) and returned as `Ok(Some(entry))`. The
+    /// signer counts because [`content_hash`](LogEntry::content_hash) covers
+    /// the bytes alone, and a copy signed by someone else must not keep the
+    /// genuine record out.
+    ///
+    /// A replica's chain links entries in the order it received them and holds
+    /// one of each, so it can differ from the chain it pulled from.
     ///
     /// `now` is this replica's own injected clock at the moment it admits the
     /// entry (the daemon threads it from `clock.rs`). Replicas re-stamp
@@ -206,7 +207,10 @@ impl<'a> AppendLog<'a> {
         payload.verify().map_err(|_| Error::InvalidSignature)?;
 
         let mut batch = self.begin_batch()?;
-        if self.contains(&Hash::of(&payload.bytes))? {
+        if self
+            .entry_signed_by(&Hash::of(&payload.bytes), &payload.signer)?
+            .is_some()
+        {
             return Ok(None);
         }
         let entry = batch.insert(payload.bytes, payload.signer, payload.signature, now)?;
@@ -214,34 +218,43 @@ impl<'a> AppendLog<'a> {
         Ok(Some(entry))
     }
 
-    /// Whether an entry with this `content_hash` is already in the log. Used by
-    /// [`append_raw`](Self::append_raw) to deduplicate replicated entries.
-    pub fn contains(&self, content_hash: &Hash) -> Result<bool> {
-        let found: Option<i64> = self
+    /// The earliest entry holding the bytes that hash to `content_hash` under
+    /// `signer`'s key, if any. The signature is not compared: one signer over
+    /// the same bytes is the same record.
+    pub fn entry_signed_by(
+        &self,
+        content_hash: &Hash,
+        signer: &PublicKey,
+    ) -> Result<Option<LogEntry>> {
+        let raw = self
             .db
             .conn()
             .query_row(
-                "SELECT 1 FROM log_entries WHERE content_hash = ?1 LIMIT 1",
-                [content_hash.to_bytes().as_slice()],
-                |row| row.get(0),
+                "SELECT seq, prev_hash, content_hash, payload, created_at \
+                 FROM log_entries \
+                 WHERE content_hash = ?1 AND substr(payload, 1, 32) = ?2 \
+                 ORDER BY seq LIMIT 1",
+                [
+                    content_hash.to_bytes().as_slice(),
+                    signer.to_bytes().as_slice(),
+                ],
+                row_to_raw,
             )
             .optional()?;
-        Ok(found.is_some())
+        raw.map(decode_entry).transpose()
     }
 
-    /// Admission metadata of the entry holding `content_hash`, if present:
-    /// `(seq, created_at)`. `created_at` is this station's admission-clock
-    /// reading for that entry (ADR-0022). Used by idempotent ingest, receipts,
-    /// and window re-anchoring to find when an entry was admitted here.
+    /// Admission metadata of the earliest entry holding `content_hash`, whoever
+    /// signed it: `(seq, created_at)`. Where the signer matters, use
+    /// [`entry_signed_by`](Self::entry_signed_by). `created_at` is this
+    /// station's admission-clock reading for that entry (ADR-0022).
     pub fn admission_of(&self, content_hash: &Hash) -> Result<Option<(u64, i64)>> {
         let row: Option<(i64, i64)> = self
             .db
             .conn()
             .query_row(
-                // ORDER BY seq: content_hash is not declared UNIQUE (append_raw's
-                // dedup keeps it one in practice, but not by schema constraint),
-                // so pin the result to the earliest — the admission that counts —
-                // rather than whichever row the planner happens to pick.
+                // ORDER BY seq: content_hash is not UNIQUE, so pin the result to
+                // the earliest rather than whichever row the planner picks.
                 "SELECT seq, created_at FROM log_entries WHERE content_hash = ?1 \
                  ORDER BY seq LIMIT 1",
                 [content_hash.to_bytes().as_slice()],
@@ -1052,6 +1065,25 @@ mod tests {
         assert!(dst.append_raw(s1, NOW).unwrap().is_none());
         assert!(dst.append_raw(s2, NOW).unwrap().is_none());
         assert_eq!(dst.tail().unwrap().unwrap().seq, 3);
+    }
+
+    #[test]
+    fn append_raw_keeps_the_same_bytes_under_each_signer() {
+        let db = fresh_log_db();
+        let mut log = AppendLog::new(&db);
+        let (author, stranger) = (Keypair::generate(), Keypair::generate());
+        let copy = SignedPayload::sign(Note(1), &stranger);
+        let genuine = SignedPayload::sign(Note(1), &author);
+        let raw = |signed: &SignedPayload<Note>| StoredPayload {
+            bytes: to_canonical_bytes(signed.payload.clone()),
+            signer: signed.signer,
+            signature: signed.signature,
+        };
+
+        assert!(log.append_raw(raw(&copy), NOW).unwrap().is_some());
+        assert!(log.append_raw(raw(&genuine), NOW).unwrap().is_some());
+        assert!(log.append_raw(raw(&genuine), NOW).unwrap().is_none());
+        assert_eq!(log.tail().unwrap().unwrap().seq, 2);
     }
 
     #[test]

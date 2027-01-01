@@ -412,7 +412,7 @@ fn build_offline_spend() -> Vec<OfflineSpendVector> {
             name: "expired-certificate".to_string(),
             station_pubkey: station_pk,
             receiver_address: receiver_addr,
-            now: "5001".to_string(), // past cert expires_at (5000), proposal still open
+            now: "5301".to_string(), // past cert expires_at (5000) and the skew, proposal still open
             cert_envelope_hex: cert_hex,
             proposal_envelope_hex: envelope_hex(&good),
             history_hex: vec![],

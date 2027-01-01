@@ -26,10 +26,11 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rrn_protocol::transport::{Endpoint, FrameTransport, TransportError, TransportProfile};
 
+use crate::log_drain::{LogDrain, LogSource};
 use crate::sidecar::{child_command, ChildEnv};
 
 type Inbox = Arc<Mutex<VecDeque<(Endpoint, Vec<u8>)>>>;
@@ -124,80 +125,20 @@ fn route_inbound(endpoint: String, frame: Vec<u8>) -> Inbound {
     }
 }
 
-const LOG_LINE_MAX_BYTES: usize = 512;
-/// The most adapter log lines the station records per [`LOG_WINDOW`]. A stranger
-/// on the radio can make Reticulum log, so the station's own log is rate limited.
-const LOG_LINES_PER_WINDOW: u32 = 20;
-const LOG_WINDOW: Duration = Duration::from_secs(10);
-
-struct LogRate {
-    window_start: Instant,
-    recorded: u32,
-    suppressed: u64,
-}
-
-impl LogRate {
-    fn new(now: Instant) -> Self {
-        Self {
-            window_start: now,
-            recorded: 0,
-            suppressed: 0,
-        }
-    }
-
-    fn record(&mut self, line: &[u8], now: Instant) {
-        if now.duration_since(self.window_start) >= LOG_WINDOW {
-            self.report_suppressed();
-            self.window_start = now;
-            self.recorded = 0;
-        }
-        if self.recorded == LOG_LINES_PER_WINDOW {
-            self.suppressed += 1;
-            return;
-        }
-        self.recorded += 1;
-        let line = String::from_utf8_lossy(line);
-        tracing::debug!(target: "lxmf_adapter", "{line:?}");
-    }
-
-    fn report_suppressed(&mut self) {
-        if self.suppressed > 0 {
-            tracing::debug!(
-                target: "lxmf_adapter",
-                suppressed = self.suppressed,
-                "adapter log lines not recorded"
-            );
-            self.suppressed = 0;
-        }
-    }
-}
-
 /// Reads the adapter's log stream to its end, whatever it holds, so the adapter
 /// never blocks writing to it.
 fn drain_log(mut stream: impl Read) {
     let mut chunk = [0u8; 4096];
-    let mut line = Vec::with_capacity(LOG_LINE_MAX_BYTES);
-    let mut rate = LogRate::new(Instant::now());
+    let mut log = LogDrain::new(LogSource::Adapter, Instant::now());
     loop {
-        let read = match stream.read(&mut chunk) {
+        match stream.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => n,
+            Ok(n) => log.feed(&chunk[..n], Instant::now()),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
-        };
-        for &byte in &chunk[..read] {
-            if byte == b'\n' {
-                rate.record(&line, Instant::now());
-                line.clear();
-            } else if line.len() < LOG_LINE_MAX_BYTES {
-                line.push(byte);
-            }
         }
     }
-    if !line.is_empty() {
-        rate.record(&line, Instant::now());
-    }
-    rate.report_suppressed();
+    log.finish(Instant::now());
 }
 
 /// The adapter supervisor's live state, mirrored into the `status` RPC's
@@ -442,6 +383,7 @@ impl FrameTransport for ReticulumTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log_drain::tests::{assert_bounded_and_escaped, captured_log, hostile_output};
 
     const MAX: usize = 4096;
 
@@ -724,6 +666,109 @@ class LXMRouter:
         threading.Thread(target=deliver, daemon=True).start()
 "#;
 
+    const ANNOUNCE_RNS: &str = r#"
+import sys, threading, time
+real_sleep = time.sleep
+pauses = [0]
+def record(line):
+    with open(sys.argv[2] + "/announce.log", "a") as log: log.write(line + "\n")
+def sleep(secs):
+    if threading.current_thread() is threading.main_thread(): return real_sleep(secs)
+    pauses[0] += 1
+    if pauses[0] > 40: real_sleep(3600)
+    record("pause %f" % secs)
+time.sleep = sleep
+class Reticulum:
+    TRUNCATED_HASHLENGTH = 128
+    def __init__(self, *a, **k): pass
+class Identity:
+    def to_file(self, path): open(path, "wb").close()
+"#;
+
+    const ANNOUNCE_LXMF: &str = r#"
+import types
+from RNS import record
+class LXMRouter:
+    def __init__(self, storagepath): pass
+    def register_delivery_identity(self, ident, display_name): return types.SimpleNamespace(hash=bytes(16))
+    def announce(self, h): record("announce")
+    def register_delivery_callback(self, cb): pass
+"#;
+
+    #[test]
+    fn the_production_adapter_announces_twice_at_start_and_then_about_every_ten_minutes() {
+        let Some(python) = python3_on_path() else {
+            eprintln!("skipped: no python3 on PATH to run the production adapter under stubs");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let transport = stubbed_adapter(python, dir.path(), ANNOUNCE_RNS, ANNOUNCE_LXMF);
+        let log = dir.path().join("announce.log");
+        let read = || std::fs::read_to_string(&log).unwrap_or_default();
+        wait_until(|| read().matches("pause").count() == 40);
+        transport.shutdown();
+        let log = read();
+        assert!(
+            log.lines().step_by(2).all(|line| line == "announce"),
+            "an announcement at start and after each pause: {log}"
+        );
+        let mut pauses: Vec<f64> = log
+            .lines()
+            .skip(1)
+            .step_by(2)
+            .map(|line| line.strip_prefix("pause ").unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(pauses.len(), 40, "{log}");
+        let repeat = pauses.remove(0);
+        assert!(
+            (1.0..=60.0).contains(&repeat),
+            "the start announcement is said again soon: {repeat}"
+        );
+        assert!(
+            pauses.iter().all(|p| (540.0..=660.0).contains(p)),
+            "about ten minutes apart: {pauses:?}"
+        );
+        assert!(
+            pauses.iter().any(|p| (p - pauses[0]).abs() > 1.0),
+            "spread, so neighbours do not stay in step: {pauses:?}"
+        );
+    }
+
+    fn stubbed_adapter(
+        python: std::path::PathBuf,
+        dir: &std::path::Path,
+        rns: &str,
+        lxmf: &str,
+    ) -> ReticulumTransport {
+        let adapter = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/reticulum/lxmf_adapter.py")
+            .canonicalize()
+            .unwrap();
+        std::fs::write(dir.join("RNS.py"), rns).unwrap();
+        std::fs::write(dir.join("LXMF.py"), lxmf).unwrap();
+        let runner = dir.join("run_adapter.py");
+        std::fs::write(
+            &runner,
+            format!(
+                "import runpy, sys\nsys.path.insert(0, {stubs:?})\n\
+                 runpy.run_path({adapter:?}, run_name=\"__main__\")\n",
+                stubs = dir.to_str().unwrap(),
+                adapter = adapter.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        ReticulumTransport::spawn(AdapterConfig {
+            python,
+            script: runner,
+            config_dir: dir.to_path_buf(),
+            identity_path: dir.join("identity"),
+            max_frame_bytes: 500,
+            sustained_bytes_per_sec: None,
+            env: ChildEnv::inherit(),
+        })
+        .unwrap()
+    }
+
     fn wait_until(mut done: impl FnMut() -> bool) -> bool {
         let start = std::time::Instant::now();
         while start.elapsed() < std::time::Duration::from_secs(10) {
@@ -742,33 +787,7 @@ class LXMRouter:
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let adapter = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../scripts/reticulum/lxmf_adapter.py")
-            .canonicalize()
-            .unwrap();
-        std::fs::write(dir.path().join("RNS.py"), CHATTY_RNS).unwrap();
-        std::fs::write(dir.path().join("LXMF.py"), CHATTY_LXMF).unwrap();
-        let runner = dir.path().join("run_adapter.py");
-        std::fs::write(
-            &runner,
-            format!(
-                "import runpy, sys\nsys.path.insert(0, {stubs:?})\n\
-                 runpy.run_path({adapter:?}, run_name=\"__main__\")\n",
-                stubs = dir.path().to_str().unwrap(),
-                adapter = adapter.to_str().unwrap(),
-            ),
-        )
-        .unwrap();
-        let transport = ReticulumTransport::spawn(AdapterConfig {
-            python,
-            script: runner,
-            config_dir: dir.path().to_path_buf(),
-            identity_path: dir.path().join("identity"),
-            max_frame_bytes: 500,
-            sustained_bytes_per_sec: None,
-            env: ChildEnv::inherit(),
-        })
-        .unwrap();
+        let transport = stubbed_adapter(python, dir.path(), CHATTY_RNS, CHATTY_LXMF);
         let mut received = Vec::new();
         wait_until(|| {
             received.extend(transport.poll_recv().unwrap());
@@ -799,58 +818,11 @@ class LXMRouter:
         .unwrap()
     }
 
-    fn captured_log(run: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl Write for Buf {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let writer = buf.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, run);
-        let bytes = buf.0.lock().unwrap().clone();
-        String::from_utf8(bytes).unwrap()
-    }
-
     #[test]
     fn adapter_log_text_is_escaped_cut_and_rate_limited() {
-        let mut stream = b"\x1b[2Jforged\rline\n".to_vec();
-        stream.extend(vec![b'a'; 100_000]);
-        stream.push(b'\n');
-        for _ in 0..1000 {
-            stream.extend_from_slice(b"again\n");
-        }
+        let stream = hostile_output();
         let log = captured_log(|| drain_log(std::io::Cursor::new(stream)));
-        assert!(log.contains(r"\u{1b}[2Jforged\rline"), "{log}");
-        assert!(!log.contains(['\x1b', '\r']));
-        assert_eq!(log.lines().count(), LOG_LINES_PER_WINDOW as usize + 1);
-        assert!(log.len() < 8192, "a long line is cut: {} bytes", log.len());
-        assert!(log.contains("suppressed=982"), "{log}");
-    }
-
-    #[test]
-    fn adapter_log_lines_are_recorded_again_in_the_next_window() {
-        let start = Instant::now();
-        let log = captured_log(|| {
-            let mut rate = LogRate::new(start);
-            for _ in 0..LOG_LINES_PER_WINDOW + 3 {
-                rate.record(b"early", start);
-            }
-            rate.record(b"later", start + LOG_WINDOW);
-        });
-        assert!(log.contains("suppressed=3"), "{log}");
-        assert!(log.contains("later"), "{log}");
+        assert_bounded_and_escaped(&log);
     }
 
     #[cfg(unix)]

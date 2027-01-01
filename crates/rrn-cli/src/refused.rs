@@ -2,10 +2,11 @@
 //! (ADR-0041 decision 3). Pure state: `wallet` loads a [`Numbering`] from its
 //! own store, tells it what the station said, and stores it again.
 //!
-//! An ordinary proposal refused for a reason that can change may still be
-//! admitted, by whoever holds a copy. The station admits at most one ordinary
-//! record per number, so a second payment to the same receiver is safe only if
-//! it carries the refused one's number.
+//! A payment refused for a reason that can change may still be admitted, by
+//! whoever holds a copy. A second payment to the same receiver is safe only if
+//! the station can never admit both: an ordinary proposal at the refused
+//! ordinary one's number, or a second confirmation of the same payment request.
+//! Nothing excludes a certificate-backed spend.
 
 use std::collections::BTreeSet;
 
@@ -14,20 +15,72 @@ use rrn_protocol::receipt::{Disposition, RefusalReason};
 use rrn_station::rpc_envelope::TIMESTAMP_SKEW_SECS;
 use serde::{Deserialize, Serialize};
 
-/// An ordinary proposal this wallet signed.
+/// A record of this wallet that pays someone.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Signed {
     /// The transaction id, hex.
     pub tx_id: String,
     /// Blake3 of the signed record, as a delivery receipt names it.
     pub record_hash: [u8; 32],
-    pub number: u64,
     pub receiver: String,
+    /// What the member pays, as a positive amount.
     pub amount_centi: i64,
-    pub expires_at: i64,
+    #[serde(flatten)]
+    pub kind: Kind,
 }
 
-/// The station's last word on a refused proposal it turned out to hold.
+/// Which record pays, and what bounds its admission. The order matters to the
+/// untagged decoding: each variant's fields include the next one's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Kind {
+    /// An ordinary proposal, at a number of this wallet's sequence.
+    Ordinary { number: u64, expires_at: i64 },
+    /// The confirmation of the receiver's payment request, which they numbered.
+    Request { expires_at: i64 },
+    /// A certificate-backed spend. It has no number, and only the station knows
+    /// how long it can still be admitted or confirmed.
+    Certificate {},
+}
+
+impl Signed {
+    /// The number of this wallet's sequence the record holds.
+    pub fn number(&self) -> Option<u64> {
+        match self.kind {
+            Kind::Ordinary { number, .. } => Some(number),
+            Kind::Request { .. } | Kind::Certificate {} => None,
+        }
+    }
+
+    /// Whether the station can never admit both this and `next`.
+    fn excludes(&self, next: Attempt) -> bool {
+        match (self.kind, next) {
+            (Kind::Ordinary { number, .. }, Attempt::Ordinary { number: n }) => number == n,
+            (Kind::Request { .. }, Attempt::Request { tx_id }) => tx_id == self.tx_id,
+            _ => false,
+        }
+    }
+
+    /// Whether both confirm one payment request.
+    fn same_request(&self, other: &Signed) -> bool {
+        matches!(self.kind, Kind::Request { .. }) && self.tx_id == other.tx_id
+    }
+}
+
+/// A payment the member asks the wallet to sign.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attempt<'a> {
+    Ordinary {
+        number: u64,
+    },
+    Certificate,
+    /// Confirming the receiver's payment request.
+    Request {
+        tx_id: &'a str,
+    },
+}
+
+/// The station's last word on a refused payment it turned out to hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Held {
     /// A receipt says the log has it.
@@ -39,27 +92,32 @@ pub enum Held {
     PaidNothing,
 }
 
-/// A proposal the station refused and the wallet has not seen die.
+/// A payment the station refused and the wallet has not seen die.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Refused {
     pub signed: Signed,
     /// The refusal slug the receipt gave.
     pub reason: String,
     /// Set once the station holds it. It then blocks nothing, and stays, to
-    /// say what its outbox row does not, until that row goes.
+    /// say what its outbox row does not, until it is finished and that row is
+    /// gone.
     pub held: Option<Held>,
 }
 
 impl Refused {
-    /// The last second, by the station's clock, at which it can be admitted.
-    pub fn admissible_until(&self) -> i64 {
-        self.signed
-            .expires_at
-            .saturating_add(CLOCK_SKEW_TOLERANCE_SECS)
+    /// The last second, by the station's clock, at which it can be admitted,
+    /// where the wallet can tell.
+    pub fn admissible_until(&self) -> Option<i64> {
+        match self.signed.kind {
+            Kind::Ordinary { expires_at, .. } | Kind::Request { expires_at } => {
+                Some(expires_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS))
+            }
+            Kind::Certificate {} => None,
+        }
     }
 }
 
-/// What settled a refused proposal.
+/// What settled a refused payment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// The station has it, in this state where the station said.
@@ -73,14 +131,22 @@ pub enum Outcome {
     Dead,
 }
 
-/// The station's word on the proposals it has and on the sender's sequence.
-/// `next` must be read before the transactions that `state` comes from, so that
+/// A transaction as the station lists it for this member.
+pub struct Listed {
+    pub state: String,
+    /// For a pending one, the station's own last second to confirm it, which
+    /// for a certificate-backed spend is its admissibility boundary.
+    pub confirmable_until: Option<i64>,
+}
+
+/// The station's word on the transactions it has and on the sender's sequence.
+/// `next` must be read before the transactions that `listed` answers from, so that
 /// a number seen as used includes whichever record used it.
 pub struct StationWord<'a> {
     /// The sender's next number.
     pub next: u64,
-    /// The state of a transaction the station lists for this member.
-    pub state: &'a dyn Fn(&str) -> Option<String>,
+    /// A transaction the station lists for this member.
+    pub listed: &'a dyn Fn(&str) -> Option<Listed>,
     /// A replica lags the writer, so only the writer's silence means anything.
     pub from_writer: bool,
     /// The wallet's clock when it asked. The sealed channel answers only a
@@ -88,7 +154,7 @@ pub struct StationWord<'a> {
     pub asked_at: i64,
 }
 
-/// The wallet's nonce cursor and the refused proposals it has not seen settled.
+/// The wallet's nonce cursor and the refused payments it has not seen settled.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Numbering {
     pub cursor: u64,
@@ -116,14 +182,12 @@ impl Numbering {
         number
     }
 
-    /// The refused proposal that forbids signing a new payment to `receiver`
-    /// at `number`. A payment that takes none of this wallet's numbers (a
-    /// cert-backed spend, or confirming the receiver's payment request) is
-    /// forbidden by any refused proposal to them that may still be admitted.
-    pub fn blocker(&self, receiver: &str, number: Option<u64>) -> Option<&Refused> {
-        self.refused.iter().find(|r| {
-            r.held.is_none() && r.signed.receiver == receiver && number != Some(r.signed.number)
-        })
+    /// The refused payment that forbids signing `next` to `receiver`: one to
+    /// them that may still be admitted, and that `next` does not exclude.
+    pub fn blocker(&self, receiver: &str, next: Attempt) -> Option<&Refused> {
+        self.refused
+            .iter()
+            .find(|r| r.held.is_none() && r.signed.receiver == receiver && !r.signed.excludes(next))
     }
 
     /// Records that an ordinary record was signed at `number`.
@@ -138,11 +202,11 @@ impl Numbering {
     }
 
     /// Applies a receipt, given by record hash, and returns the refused
-    /// proposals it settles. `pending` is the ordinary proposals this wallet
-    /// had not yet had an answer for.
+    /// payments it settles. `pending` is the payments whose outbox row still
+    /// awaits an answer.
     ///
-    /// Of a proposal already on record, only its admission counts: an old
-    /// refusal read again must not move the cursor back.
+    /// Of a payment already on record and no longer pending, only its admission
+    /// counts: an old refusal read again must not move the cursor back.
     pub fn receipt(
         &mut self,
         pending: &[Signed],
@@ -166,11 +230,31 @@ impl Numbering {
             .filter(|(_, disposition)| admits(disposition))
             .map(|(signed, _)| signed)
             .collect();
+        let uses_number_of = |signed: &Signed| {
+            signed
+                .number()
+                .is_some_and(|n| admitted.iter().any(|a| a.number() == Some(n)))
+        };
+        let mut dead = BTreeSet::new();
         for (signed, disposition) in &answers {
             let Disposition::Refused { reason } = disposition else {
                 continue;
             };
-            if !may_still_land(*reason) || admitted.iter().any(|a| a.number == signed.number) {
+            // `tx-closed` does not say the request went unpaid, since another
+            // confirmation of it may have paid: `sync` says.
+            let closed = *reason == RefusalReason::TransactionClosed;
+            if !may_still_land(*reason) && !closed {
+                dead.insert(signed.record_hash);
+                continue;
+            }
+            let on_record_as_held = self
+                .refused
+                .iter()
+                .any(|r| r.signed.record_hash == signed.record_hash && r.held.is_some());
+            if on_record_as_held
+                || uses_number_of(signed)
+                || (!closed && admitted.iter().any(|a| signed.same_request(a)))
+            {
                 continue;
             }
             self.refused
@@ -181,26 +265,26 @@ impl Numbering {
                 held: None,
             });
             self.refused
-                .sort_by_key(|r| (r.signed.number, r.signed.record_hash));
+                .sort_by_key(|r| (r.signed.number(), r.signed.record_hash));
             // A final reason here judges only the carriage, and may name a
             // record the log already holds, so `sync` sets the cursor.
             if !reason.is_final() && *reason != RefusalReason::NonceGap {
-                self.free(signed.number);
+                if let Some(number) = signed.number() {
+                    self.free(number);
+                }
             }
         }
-        for a in &admitted {
-            self.cursor = self.cursor.max(a.number.saturating_add(1));
+        for number in admitted.iter().filter_map(|a| a.number()) {
+            self.cursor = self.cursor.max(number.saturating_add(1));
         }
         self.settle(|r| {
             if admitted
                 .iter()
-                .any(|a| a.record_hash == r.signed.record_hash)
+                .any(|a| a.record_hash == r.signed.record_hash || r.signed.same_request(a))
             {
                 Some(Outcome::Admitted(None))
             } else {
-                admitted
-                    .iter()
-                    .any(|a| a.number == r.signed.number)
+                (uses_number_of(&r.signed) || dead.contains(&r.signed.record_hash))
                     .then_some(Outcome::Dead)
             }
         })
@@ -208,7 +292,7 @@ impl Numbering {
 
     /// The station issued a certificate for a request at `number`.
     pub fn request_admitted(&mut self, number: u64) -> Vec<(Refused, Outcome)> {
-        self.settle(|r| (r.signed.number == number).then_some(Outcome::Dead))
+        self.settle(|r| (r.signed.number() == Some(number)).then_some(Outcome::Dead))
     }
 
     /// Reconciles the cursor with the station's next number. A pending ordinary
@@ -221,30 +305,41 @@ impl Numbering {
         };
     }
 
-    /// Settles each refused proposal the station's word settles. The wallet's
+    /// Settles each refused payment the station's word settles. The wallet's
     /// own clock settles none: one may have been admitted before it expired.
     pub fn resolve(&mut self, word: &StationWord) -> Vec<(Refused, Outcome)> {
         self.settle(|r| {
+            let listed = (word.listed)(&r.signed.tx_id);
+            let station_until = listed.as_ref().and_then(|l| l.confirmable_until);
             // Past the expiry at the station, whatever this clock reads.
             let expired = word.from_writer
-                && word.asked_at > r.admissible_until().saturating_add(TIMESTAMP_SKEW_SECS);
-            if let Some(state) = (word.state)(&r.signed.tx_id) {
-                return Some(match state.as_str() {
-                    "cancelled" => Outcome::Cancelled,
-                    "pending" if expired => Outcome::Lapsed,
-                    _ => Outcome::Admitted(Some(state)),
-                });
+                && r.admissible_until()
+                    .or(station_until)
+                    .is_some_and(|until| word.asked_at > until.saturating_add(TIMESTAMP_SKEW_SECS));
+            if let Some(Listed { state, .. }) = listed {
+                return match state.as_str() {
+                    "cancelled" => Some(Outcome::Cancelled),
+                    // The request is listed whether or not it was confirmed.
+                    "pending" if matches!(r.signed.kind, Kind::Request { .. }) => {
+                        (r.held.is_none() && expired).then_some(Outcome::Dead)
+                    }
+                    "pending" if expired => Some(Outcome::Lapsed),
+                    _ => Some(Outcome::Admitted(Some(state))),
+                };
             }
-            let number_used = word.from_writer && word.next > r.signed.number;
+            let number_used = word.from_writer && r.signed.number().is_some_and(|n| word.next > n);
             (r.held.is_none() && (number_used || expired)).then_some(Outcome::Dead)
         })
     }
 
-    /// Drops the records of held proposals whose outbox row is gone, given the
-    /// record hashes of the rows that remain.
-    pub fn forget_gone(&mut self, rows: &BTreeSet<[u8; 32]>) {
-        self.refused
-            .retain(|r| r.held.is_none() || rows.contains(&r.signed.record_hash));
+    /// Drops the records of finished payments (confirmed, or paid nothing)
+    /// whose outbox row is gone, given the record hashes of the rows that
+    /// remain. One still waiting stays until `sync` settles it.
+    pub fn forget_finished(&mut self, rows: &BTreeSet<[u8; 32]>) {
+        self.refused.retain(|r| {
+            !matches!(r.held, Some(Held::Confirmed | Held::PaidNothing))
+                || rows.contains(&r.signed.record_hash)
+        });
     }
 
     /// Applies `outcome` to each record and returns those it has news of: that
@@ -296,7 +391,7 @@ fn admits(disposition: &Disposition) -> bool {
 /// Whether a record refused for `reason` can still be admitted. `outbox-fork`
 /// and `bad-signature` are final for the carriage that was presented, which
 /// whoever carries the record chooses, and say nothing about the record.
-fn may_still_land(reason: RefusalReason) -> bool {
+pub fn may_still_land(reason: RefusalReason) -> bool {
     !reason.is_final()
         || matches!(
             reason,
@@ -343,10 +438,12 @@ mod tests {
             signed: Signed {
                 tx_id: "ab".into(),
                 record_hash: [1; 32],
-                number,
                 receiver: "seller".into(),
                 amount_centi: 300,
-                expires_at: EXPIRES,
+                kind: Kind::Ordinary {
+                    number,
+                    expires_at: EXPIRES,
+                },
             },
             reason: "debt-floor".into(),
             held: None,
@@ -361,7 +458,7 @@ mod tests {
         numbering
             .resolve(&StationWord {
                 next,
-                state: &|_| None,
+                listed: &|_| None,
                 from_writer,
                 asked_at,
             })
@@ -385,7 +482,12 @@ mod tests {
         numbering
             .resolve(&StationWord {
                 next: 3,
-                state: &|_| Some(state.to_string()),
+                listed: &|_| {
+                    Some(Listed {
+                        state: state.to_string(),
+                        confirmable_until: None,
+                    })
+                },
                 from_writer: true,
                 asked_at,
             })
@@ -411,7 +513,7 @@ mod tests {
     fn an_unconfirmed_payment_past_its_expiry_paid_nothing() {
         let mut numbering = one_refused();
         assert_eq!(listed(&mut numbering, "pending", 0), [admitted("pending")]);
-        assert_eq!(numbering.blocker("seller", None), None);
+        assert_eq!(numbering.blocker("seller", Attempt::Certificate), None);
         assert_eq!(listed(&mut numbering, "pending", 0), [], "said once");
         assert_eq!(numbering.refused[0].held, Some(Held::Waiting));
         assert_eq!(listed(&mut numbering, "pending", LATE), [Outcome::Lapsed]);
@@ -432,14 +534,17 @@ mod tests {
     }
 
     #[test]
-    fn a_held_record_goes_with_its_row_and_a_live_one_does_not() {
+    fn only_a_finished_payment_goes_with_its_row() {
         let mut numbering = one_refused();
-        numbering.forget_gone(&BTreeSet::new());
+        numbering.forget_finished(&BTreeSet::new());
         assert_eq!(numbering.refused.len(), 1, "it may still be admitted");
+        listed(&mut numbering, "pending", 0);
+        numbering.forget_finished(&BTreeSet::new());
+        assert_eq!(numbering.refused.len(), 1, "it may still be confirmed");
         listed(&mut numbering, "confirmed", 0);
-        numbering.forget_gone(&BTreeSet::from([[1; 32]]));
+        numbering.forget_finished(&BTreeSet::from([[1; 32]]));
         assert_eq!(numbering.refused.len(), 1);
-        numbering.forget_gone(&BTreeSet::new());
+        numbering.forget_finished(&BTreeSet::new());
         assert_eq!(numbering.refused, []);
     }
 
@@ -517,6 +622,145 @@ mod tests {
         };
         assert_eq!(numbering.request_admitted(2), [(refused(2), Outcome::Dead)]);
         assert_eq!(numbering.refused, [refused(3)]);
+    }
+
+    fn of_kind(kind: Kind) -> Refused {
+        let mut r = refused(0);
+        r.signed.kind = kind;
+        r
+    }
+
+    #[test]
+    fn only_a_payment_the_station_cannot_admit_as_well_is_allowed() {
+        let next = [
+            Attempt::Ordinary { number: 2 },
+            Attempt::Certificate,
+            Attempt::Request { tx_id: "ab" },
+            Attempt::Request { tx_id: "cd" },
+        ];
+        let allowed = |kind| {
+            let numbering = Numbering {
+                cursor: 2,
+                refused: vec![of_kind(kind)],
+            };
+            next.map(|n| numbering.blocker("seller", n).is_none())
+        };
+        let ordinary = Kind::Ordinary {
+            number: 2,
+            expires_at: EXPIRES,
+        };
+        assert_eq!(allowed(ordinary), [true, false, false, false]);
+        let request = Kind::Request {
+            expires_at: EXPIRES,
+        };
+        assert_eq!(allowed(request), [false, false, true, false]);
+        assert_eq!(allowed(Kind::Certificate {}), [false, false, false, false]);
+    }
+
+    #[test]
+    fn every_kind_reads_back_as_itself() {
+        let stored = [
+            of_kind(Kind::Ordinary {
+                number: 2,
+                expires_at: EXPIRES,
+            }),
+            of_kind(Kind::Request {
+                expires_at: EXPIRES,
+            }),
+            of_kind(Kind::Certificate {}),
+        ];
+        let json = serde_json::to_string(&stored).unwrap();
+        assert_eq!(Numbering::load(0, Some(&json)).unwrap().refused, stored);
+    }
+
+    /// The station lists a cert-backed spend with its admissibility boundary,
+    /// and a payment request whether or not it was confirmed.
+    #[test]
+    fn a_listing_says_what_it_can_of_a_payment_with_no_number() {
+        let listed = |kind, state: &str, confirmable_until, asked_at| {
+            let mut numbering = Numbering {
+                cursor: 0,
+                refused: vec![of_kind(kind)],
+            };
+            let settled = numbering.resolve(&StationWord {
+                next: 9,
+                listed: &|_| {
+                    (!state.is_empty()).then(|| Listed {
+                        state: state.to_string(),
+                        confirmable_until,
+                    })
+                },
+                from_writer: true,
+                asked_at,
+            });
+            settled.into_iter().map(|(_, o)| o).next()
+        };
+        let cert = Kind::Certificate {};
+        assert_eq!(listed(cert, "", None, i64::MAX), None, "no number, no end");
+        let pending = Some(admitted("pending"));
+        assert_eq!(listed(cert, "pending", Some(LATE), LATE), pending);
+        assert_eq!(
+            listed(cert, "pending", Some(EXPIRES), LATE),
+            Some(Outcome::Lapsed)
+        );
+
+        let request = Kind::Request {
+            expires_at: EXPIRES,
+        };
+        assert_eq!(listed(request, "pending", None, 0), None, "not confirmed");
+        assert_eq!(listed(request, "pending", None, LATE), Some(Outcome::Dead));
+        assert_eq!(listed(request, "", None, LATE), Some(Outcome::Dead));
+        let confirmed = Some(admitted("confirmed"));
+        assert_eq!(listed(request, "confirmed", None, 0), confirmed);
+    }
+
+    #[test]
+    fn a_final_refusal_of_a_payment_still_pending_ends_it() {
+        let answer = |reason| Disposition::Refused { reason };
+        let mut on_record = of_kind(Kind::Certificate {});
+        on_record.reason = "rejected".into();
+        let signed = on_record.signed.clone();
+        for (reason, left) in [
+            (RefusalReason::Rejected, 1),
+            (RefusalReason::OutboxFork, 1),
+            (RefusalReason::TransactionClosed, 1),
+            (RefusalReason::CertExpired, 0),
+        ] {
+            let mut numbering = Numbering {
+                cursor: 2,
+                refused: vec![on_record.clone()],
+            };
+            numbering.receipt(std::slice::from_ref(&signed), &[([1; 32], answer(reason))]);
+            assert_eq!(numbering.refused.len(), left, "{reason:?}");
+            assert_eq!(numbering.cursor, 2, "it holds no number");
+        }
+    }
+
+    #[test]
+    fn a_confirmation_refused_as_closed_is_kept_until_the_station_says_if_it_paid() {
+        let request = Kind::Request {
+            expires_at: EXPIRES,
+        };
+        let signed = |n: u8| Signed {
+            record_hash: [n; 32],
+            ..of_kind(request).signed
+        };
+        let closed = Disposition::Refused {
+            reason: RefusalReason::TransactionClosed,
+        };
+        let mut alone = Numbering::default();
+        alone.receipt(&[signed(2)], &[([2; 32], closed)]);
+        assert!(alone.blocker("seller", Attempt::Certificate).is_some());
+
+        let mut beside_the_one_that_paid = Numbering::default();
+        beside_the_one_that_paid.receipt(
+            &[signed(1), signed(2)],
+            &[([1; 32], Disposition::Known { seq: 4 }), ([2; 32], closed)],
+        );
+        assert_eq!(
+            beside_the_one_that_paid.refused[0].held,
+            Some(Held::Admitted)
+        );
     }
 
     #[test]

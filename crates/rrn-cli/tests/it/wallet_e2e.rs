@@ -734,7 +734,7 @@ async fn last_record(home: &Path) -> OutboxEntry {
 
 /// Delivers the record in `entry`, and nothing before it, in a courier's own
 /// chain: an entry's author need not be its record's signer (ADR-0020).
-async fn courier_delivers(h: &Harness, entry: &OutboxEntry) {
+async fn courier_delivers(h: &Harness, entry: &OutboxEntry) -> String {
     let courier = Keypair::generate();
     let carried = OutboxEntry {
         author: Address::from_public_key(courier.public_key()),
@@ -744,12 +744,13 @@ async fn courier_delivers(h: &Harness, entry: &OutboxEntry) {
     };
     let signed = SignedPayload::sign(carried, &courier);
     let bytes = Bundle::new(vec![EntryEnvelope::from_signed(&signed)], now_secs()).encode();
-    socket_call(
+    let reply = socket_call(
         &h.client(),
         "bundle_submit",
         serde_json::json!({ "bundle_hex": hex(&bytes) }),
     )
     .await;
+    reply["receipt_hex"].as_str().unwrap().to_string()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1081,6 +1082,204 @@ async fn a_backup_carries_the_refused_payment() {
     let stderr = wfail(&r.home, Some(PASS), &["pay", station, "1.00"]).await;
     assert!(stderr.contains("not signed"), "got: {stderr}");
     r.h.shutdown().await;
+}
+
+/// A wallet command expected to succeed; returns what it said on stderr.
+async fn wsaid(home: &Path, args: &[&str]) -> String {
+    let home = home.to_path_buf();
+    let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let (ok, _, stderr) = tokio::task::spawn_blocking(move || {
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        run_wallet(&home, Some(PASS), &refs)
+    })
+    .await
+    .unwrap();
+    assert!(ok, "{stderr}");
+    stderr
+}
+
+/// The row is gone by the time the receipt says the station has the payment, and
+/// the listing is then all that says it went through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_the_station_holds_stays_listed_after_its_row_is_pruned() {
+    let r = Refusal::new("86400").await;
+    wjson(&r.home, &["cert", "return", &r.cert_id]).await;
+    wjson(&r.home, &["submit"]).await;
+    let receipt = r.dir.path().join("scanned-again.txt");
+    std::fs::write(&receipt, courier_delivers(&r.h, &r.copy).await).unwrap();
+    let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
+    wjson(&r.home, &apply).await;
+
+    let listed = wjson(&r.home, &["status"]).await["refused_payments"].clone();
+    assert_eq!(listed[0]["admitted"], true, "{listed}");
+    // Until `sync` settles it, which leaves one still unconfirmed listed.
+    wjson(&r.home, &["sync"]).await;
+    let listed = wjson(&r.home, &["status"]).await["refused_payments"].clone();
+    assert_eq!(listed[0]["admitted"], true, "{listed}");
+    r.h.shutdown().await;
+}
+
+/// A station whose clock is behind refuses the spend as future-dated, and takes
+/// it once the clock is right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_certificate_payment_refused_for_now_stays_pending_and_is_not_paid_again() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    let issued = wjson(&home, &["cert", "request", "10"]).await;
+    let cert_id = issued["cert_id"].as_str().unwrap().to_string();
+    let seller = someone_else();
+    wjson(&home, &["pay", &seller, "3.00", "--cert", &cert_id]).await;
+
+    let now = h.station.clock().now();
+    h.station.clock().set(now - 1_200);
+    let receipt = paper_receipt(&h, &home).await;
+    let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
+    let said = wsaid(&home, &apply).await;
+    assert!(said.contains("do not pay it again"), "got: {said}");
+    assert!(!said.contains("abandon"), "got: {said}");
+    assert_eq!(pending_rows(&home, &member), 1, "it is carried again");
+    assert_eq!(refused_on_record(&home).await, 1);
+
+    let ordinary = ["pay", &seller, "3.00"];
+    let certificate = ["pay", &seller, "3.00", "--cert", &cert_id];
+    for again in [&ordinary[..], &certificate[..]] {
+        let stderr = wfail(&home, Some(PASS), again).await;
+        assert!(stderr.contains("not signed"), "got: {stderr}");
+        assert!(!stderr.contains("abandon"), "got: {stderr}");
+    }
+    wjson(&home, &["pay", &someone_else(), "1.00", "--cert", &cert_id]).await;
+
+    h.station.clock().set(now);
+    wjson(&home, &["submit"]).await;
+    assert_eq!(station_ledger(&h).iter().count(), 2, "one for each bill");
+    wjson(&home, &ordinary).await;
+    h.shutdown().await;
+}
+
+/// Confirming a payment request pays it, under the requester's number, so
+/// nothing else the payer signs excludes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_confirmation_of_a_request_blocks_paying_its_requester() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    let (seller_home, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    pair_and_confirm(&h, &seller_home, &seller).await;
+    wjson(&home, &["sync"]).await;
+    let request = submit_hand_signed(&h, &seller_home, &member, -500).await;
+    wjson(&home, &["pay", &someone_else(), "18.00"]).await;
+    wjson(&home, &["submit"]).await;
+    let confirm = ["confirm", &request, "--accept-debit"];
+    wjson(&home, &confirm).await;
+
+    let said = wsaid(&home, &["submit"]).await;
+    assert!(said.contains("do not pay it again"), "got: {said}");
+    assert!(!said.contains("abandon"), "got: {said}");
+    assert_eq!(refused_on_record(&home).await, 1);
+    let stderr = wfail(&home, Some(PASS), &["pay", &seller, "5.00"]).await;
+    assert!(stderr.contains("not signed"), "got: {stderr}");
+
+    // Abandoning stops the wallet carrying it, and revokes nothing.
+    let rows = wjson(&home, &["show", "--pending"]).await["rows"].clone();
+    wjson(
+        &home,
+        &["abandon", rows[0]["record_hash"].as_str().unwrap()],
+    )
+    .await;
+    let stderr = wfail(&home, Some(PASS), &["pay", &seller, "5.00"]).await;
+    assert!(stderr.contains("not signed"), "got: {stderr}");
+    // The same request again is the same transaction, so it cannot pay twice.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    wjson(&home, &confirm).await;
+    h.shutdown().await;
+}
+
+/// `tx-closed` does not say the request went unpaid: here an earlier
+/// confirmation of it paid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_confirmation_refused_as_closed_is_not_paid_by_hand() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    let (seller_home, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    pair_and_confirm(&h, &seller_home, &seller).await;
+    wjson(&home, &["sync"]).await;
+    let request = submit_hand_signed(&h, &seller_home, &member, -500).await;
+    let confirm = ["confirm", &request, "--accept-debit"];
+    wjson(&home, &confirm).await;
+    wjson(&home, &["submit"]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    wjson(&home, &confirm).await;
+    wjson(&home, &["submit"]).await;
+
+    let stderr = wfail(&home, Some(PASS), &["pay", &seller, "5.00"]).await;
+    assert!(
+        stderr.contains("may already have been paid"),
+        "got: {stderr}"
+    );
+    let said = wsaid(&home, &["sync"]).await;
+    assert!(said.contains("Do not pay it again"), "got: {said}");
+    h.shutdown().await;
+}
+
+/// The station goes on answering `not-proposed` for a request it never got,
+/// however old.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_can_no_longer_be_confirmed_stops_being_carried() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    let (seller_home, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+
+    let kp = member_key(&seller_home);
+    let seller_addr: Address = seller.parse().unwrap();
+    let now = now_secs();
+    let amount = -500;
+    let request = TransactionProposal::new(
+        seller_addr,
+        member.parse().unwrap(),
+        amount,
+        None,
+        0,
+        now,
+        now + 86_400,
+    );
+    let tx_id = hex(&request.id.to_bytes());
+    let signed = SignedProposal::sign(request, &kp);
+    let entry = OutboxEntry::wrapping(seller_addr, 0, Hash::from_bytes([0u8; 32]), &signed, now);
+    let bundle = Bundle::new(
+        vec![EntryEnvelope::from_signed(&SignedPayload::sign(entry, &kp))],
+        now,
+    )
+    .encode();
+    let carried = dir.path().join("payload.bundle");
+    std::fs::write(&carried, bundle).unwrap();
+    let from = carried.to_str().unwrap();
+    wjson(
+        &home,
+        &["confirm", &tx_id, "--from", from, "--accept-debit"],
+    )
+    .await;
+    // The request as the wallet would see it a day and more later.
+    let key = format!("request:{tx_id}");
+    let facts = wallet_meta(&home, &key).unwrap();
+    let aged = facts.replace(&(now + 86_400).to_string(), &(now - 10_000).to_string());
+    set_wallet_meta(&home, &key, &aged);
+    wjson(&home, &["submit"]).await;
+    assert_eq!(refused_on_record(&home).await, 1);
+
+    wjson(&home, &["sync"]).await;
+    assert_eq!(refused_on_record(&home).await, 0);
+    assert_eq!(pending_rows(&home, &member), 0, "no longer carried");
+    wjson(&home, &["pay", &seller, "1.00"]).await;
+    h.shutdown().await;
 }
 
 /// Exports the pending bundle, gives it to the operator socket, and returns the
@@ -1470,7 +1669,7 @@ async fn confirm_refuses_an_ordinary_proposal_past_its_expiry() {
     let dir = tempfile::tempdir().unwrap();
     let (home_a, a) = init_wallet(dir.path(), "a", &h.station_addr).await;
     let (home_b, _b) = init_wallet(dir.path(), "b", &h.station_addr).await;
-    let paid = wjson(&home_b, &["pay", &a, "1.00", "--expires-in=-5"]).await;
+    let paid = wjson(&home_b, &["pay", &a, "1.00", "--expires-in=-301"]).await;
     let tx_id = paid["tx_id"].as_str().unwrap().to_string();
     let out = dir.path().join("sheet");
     wjson(&home_b, &["export", "qr", "--out", out.to_str().unwrap()]).await;
@@ -1487,6 +1686,28 @@ async fn confirm_refuses_an_ordinary_proposal_past_its_expiry() {
         "got: {stderr}"
     );
     assert_eq!(pending_rows(&home_a, &a), 0, "nothing was signed");
+    h.shutdown().await;
+}
+
+/// The station confirms up to five minutes past the expiry by its clock, so the
+/// wallet does not call one expired sooner by its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirm_allows_the_clock_difference_the_station_allows() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home_a, a) = init_wallet(dir.path(), "a", &h.station_addr).await;
+    let (home_b, _b) = init_wallet(dir.path(), "b", &h.station_addr).await;
+    let paid = wjson(&home_b, &["pay", &a, "1.00", "--expires-in=-200"]).await;
+    let tx_id = paid["tx_id"].as_str().unwrap().to_string();
+    let out = dir.path().join("sheet");
+    wjson(&home_b, &["export", "qr", "--out", out.to_str().unwrap()]).await;
+    let sheet = out.join("bundle.txt");
+
+    wjson(
+        &home_a,
+        &["confirm", &tx_id, "--from", sheet.to_str().unwrap()],
+    )
+    .await;
     h.shutdown().await;
 }
 

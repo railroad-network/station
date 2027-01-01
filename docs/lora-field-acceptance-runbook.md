@@ -82,7 +82,8 @@ both machines** (the human is relaying the same numbers to each):
 - `tx_power_dbm` — within the region's EIRP cap; start low (e.g. 7).
 - `bandwidth_hz`, `spreading_factor`, `coding_rate` — must match on both nodes; SF8 / 125 kHz
   / CR 4/5 is a robust default.
-- `duty_cycle_percent` for the airtime budget (EU-868 → `1.0`; US-915 → `10.0`).
+- `duty_cycle_percent` for the airtime budget and the radio's own limit (EU-868 → `1.0`;
+  US-915 → `10.0`).
 
 Also 🔴 **ASK THE HUMAN** for a station passphrase and (Machine A only) a wallet passphrase.
 Do not proceed until you have the radio parameters, confirmation the other machine uses the
@@ -158,13 +159,14 @@ window_seconds = 60              # short window so an optional bench settlement 
 
 [sidecar]
 enabled = true
+# rnsd_path is not needed here: the env file (§2) puts rnsd on the station's PATH.
 # Leave tcp_listen / tcp_peers UNSET: the generated Reticulum config then carries only the
 # radio interface, so the bundle can only cross LoRa — nothing routes over TCP/LAN.
 
 [lora]
 adapter_script = "<ABSOLUTE path to scripts/reticulum/lxmf_adapter.py>"
 adapter_python = "<the value of RRN_ADAPTER_PYTHON, written out>"
-raw_bytes_per_sec = 250          # starting preset; replace with your measured rate in F3
+raw_bytes_per_sec = 250          # starting preset; replace with the figure from F3
 duty_cycle_percent = 1.0         # ← human's value
 
 [lora.rnode]
@@ -178,7 +180,8 @@ tx_power_dbm = 7                 # ← human's value
 
 > If this station was **ever started before** you added `[lora.rnode]`, its generated
 > `"$B/reticulum/config"` has no radio and is never regenerated. Delete
-> `"$B/reticulum/config"` and restart, or add the `[[RNode LoRa Interface]]` stanza by hand.
+> `"$B/reticulum/config"` and restart, or add the `[[RNode LoRa Interface]]` stanza by hand,
+> with its `airtime_limit_long`, `airtime_limit_short` and `announce_cap` lines.
 
 ### R2. Start the writer and confirm the radio
 
@@ -347,7 +350,7 @@ an outbound frame when no path to the recipient is known yet, so pushing blind c
 
 ```sh
 source "$HOME/rrn-field.env"; export A="$HOME/rrn-sender"
-rnpath --config "$A/reticulum" <receiver-destination-hex>    # must print a path over LoRa; give it up to ~2 min after B announces
+rnpath --config "$A/reticulum" <receiver-destination-hex>    # must print a path over LoRa; it asks B, so give it up to ~2 min
 rnprobe --config "$A/reticulum" lxmf.delivery <receiver-destination-hex>   # ✅ record RSSI/SNR
 ```
 
@@ -396,12 +399,12 @@ Then re-run R4 (receiver) / S3 (sender) with `--bundle "$HOME/rrn-out-field/payl
 The field PASS requires **both** the receiver's Stage 3 green **and** a **new** push id on the
 sender. Record RSSI/SNR/latency/retransmits at distance.
 
-### F3. Measure the real rate and tune the budget
+### F3. Measure airtime and tune the budget
 
-From the delivered bundle size and the observed wall-clock, compute the **actual** sustained
-on-air bytes/sec at your settings, set `[lora] raw_bytes_per_sec` to it in **both**
-`config.toml` files, restart both stations, re-run, and confirm money-bearing records are
-paced ahead of bulk.
+Do the airtime checks in `docs/lora-radio-bringup.md §5`: that the radio took the limit,
+airtime per frame, and what the radio does at its limit. Record them in F5. Then set
+`[lora] raw_bytes_per_sec` as §5 says in **both** `config.toml` files, restart both stations,
+re-run, and confirm money-bearing records are paced ahead of bulk.
 
 ### F4. Soak (optional but recommended)
 
@@ -420,12 +423,15 @@ Fill this table and give it to the human to paste into the tracking issue.
 | SNR (dB) | | |
 | Push → receipt wall-clock | | |
 | Retransmit count | | |
+| Airtime limit the radio reported (%) | | |
+| Airtime per frame (s), bundle size and frames | | |
+| At the airtime limit: held / sent later / dropped, overshoot | | |
 | `field-test-lora.sh` result | PASS / FAIL | PASS / FAIL |
 | New push id on the sender (not a re-push) | | |
 | Bundle ingested on B (Stage 3 green) | yes / no | yes / no |
 | Receipt returned to A (`dtn status` delivered) | yes / no | yes / no |
 | Optional: settlement observed on writer (§R5) | yes / no / n/a | yes / no / n/a |
-| Measured sustained on-air B/s (F3) | | |
+| `raw_bytes_per_sec` set from F3 | | |
 | Soak: money-bearing record loss (F4) | none / __ | none / __ |
 
 ---

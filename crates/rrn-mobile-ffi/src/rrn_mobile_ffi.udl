@@ -108,7 +108,8 @@ namespace rrn_mobile_ffi {
     // spend is addressed to `receiver_address` (the verifier's own address), that
     // the amount is a positive debit, that the proposal is not otherwise
     // inadmissible (window/memo/tier), that the proposal and certificate are
-    // unexpired at `now` (the receiver's clock — testimony), that each
+    // unexpired at `now` (the receiver's clock — testimony — with the station's
+    // clock-skew tolerance), that each
     // presented-history entry verifies and references this certificate, and that
     // the amount fits the allowance left (cap − Σ history). Returns a verdict;
     // never throws.
