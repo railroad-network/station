@@ -23,9 +23,10 @@
 //!   transaction or another member: the vouches it signed (at `issued_at`), plus
 //!   the confirmations it signed as a receiver, credited once the transaction
 //!   settles (at `settled_at`). Each counts as accurate *unless later
-//!   proven wrong*: a dispute upheld against a confirmation (ADR-0014) both strips
-//!   its positive credit and levies a penalty, dragging the dimension below
-//!   neutral — the "proven wrong" negative event ADR-0009 always reserved for this
+//!   proven wrong*: a dispute upheld against a confirmation (ADR-0014) strips its
+//!   positive credit and, unless the confirmer raised the dispute, levies a
+//!   penalty, at most one a week for each member who proposed (ADR-0046). That is
+//!   the "proven wrong" negative event ADR-0009 always reserved for this
 //!   dimension, and the forfeiture the Tier-2 stake finally pays. A proven
 //!   equivocation zeroes this dimension too (ADR-0021 §5 / ADR-0025).
 //!
@@ -181,6 +182,7 @@ mod tests {
     use crate::testutil::WEEK;
 
     const MONTH: i64 = 30 * 86_400;
+    const DAY: i64 = 86_400;
 
     fn fresh_db() -> Database {
         let db = Database::open_in_memory().unwrap();
@@ -798,6 +800,87 @@ mod tests {
             .score_raw_at(&addr(&alice), t)
             .unwrap();
         assert!(approx(alice_p.attestation_accuracy, 0.0));
+    }
+
+    /// A confirmer's attestation accuracy after ten weekly confirmations that
+    /// stood and a ruling against them for each `(buyer index, seconds ago)`.
+    fn confirmer_after_rulings(rulings: &[(usize, i64)]) -> f32 {
+        let db = fresh_db();
+        let (bob, station) = (Keypair::generate(), Keypair::generate());
+        let buyers = [Keypair::generate(), Keypair::generate()];
+        let at = 10 * MONTH;
+        for w in 0..10 {
+            let settled_at = at - (9 - w as i64) * WEEK;
+            append_settled(&db, &buyers[0], &bob, &station, w, settled_at);
+        }
+        let all_confirmed_at = at - 2 * MONTH;
+        for (nonce, &(buyer, ago)) in (10..).zip(rulings) {
+            let (buyer, ruled_at) = (&buyers[buyer], at - ago);
+            append_disputed_upheld(
+                &db,
+                buyer,
+                &bob,
+                &station,
+                nonce,
+                all_confirmed_at,
+                ruled_at,
+            );
+        }
+        ReputationScorer::new(&db, &station.public_key())
+            .score_raw_at(&addr(&bob), at)
+            .unwrap()
+            .attestation_accuracy
+    }
+
+    #[test]
+    fn six_upheld_disputes_from_one_buyer_in_a_week_cost_one_penalty() {
+        let six: Vec<_> = (0..6).rev().map(|i| (0, i * DAY)).collect();
+        assert_eq!(confirmer_after_rulings(&six), 4.5);
+    }
+
+    #[test]
+    fn upheld_disputes_from_two_buyers_cost_two_penalties() {
+        assert_eq!(confirmer_after_rulings(&[(0, 0), (1, 0)]), 4.0);
+    }
+
+    #[test]
+    fn one_buyers_next_penalty_counts_a_week_after_the_last_that_did() {
+        assert_eq!(confirmer_after_rulings(&[(0, WEEK), (0, 1)]), 4.5);
+        assert_eq!(confirmer_after_rulings(&[(0, WEEK), (0, 0)]), 4.0);
+    }
+
+    #[test]
+    fn a_ruling_that_did_not_count_holds_nothing_off() {
+        let rulings = [(0, 12 * DAY), (0, 6 * DAY), (0, 0)];
+        assert_eq!(confirmer_after_rulings(&rulings), 4.0);
+    }
+
+    #[test]
+    fn a_penalty_against_one_of_a_pair_never_shields_the_other() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let [alice, bob, carol, dave] = std::array::from_fn(|_| Keypair::generate());
+        let at = 10 * MONTH;
+        for (a, b) in [(&alice, &bob), (&carol, &dave)] {
+            for (nonce, ago) in [(0, WEEK), (1, 0)] {
+                append_settled(&db, a, b, &station, nonce, at - ago);
+                append_settled(&db, b, a, &station, nonce, at - ago);
+            }
+        }
+        for (proposer, confirmer, ago) in [
+            (&bob, &alice, DAY),
+            (&alice, &bob, 0),
+            (&carol, &dave, DAY),
+            (&dave, &carol, 0),
+        ] {
+            append_disputed_upheld(&db, proposer, confirmer, &station, 2, at - ago, at - ago);
+        }
+
+        let scorer = ReputationScorer::new(&db, &station.public_key());
+        for confirmer in [&alice, &bob, &carol, &dave] {
+            let profile = scorer.score_raw_at(&addr(confirmer), at).unwrap();
+            assert_eq!(profile.attestation_accuracy, 0.5);
+        }
     }
 
     #[test]

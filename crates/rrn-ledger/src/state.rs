@@ -331,6 +331,8 @@ impl TransactionState {
 /// that produced the current state. Local and unsigned — for display and for
 /// window arithmetic on the admitting station only, never signed content (see
 /// ADR-0022 §1). Settlement and dispute windows are re-anchored onto these.
+/// [`dispute_raiser`](Self::dispute_raiser) is the exception: it is read from
+/// the signed dispute record, so every replay agrees on it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdmissionTimes {
     /// Log seq of the admitting proposal entry.
@@ -345,6 +347,8 @@ pub struct AdmissionTimes {
     pub dispute_seq: Option<u64>,
     /// Admission-clock reading of the dispute entry, once disputed.
     pub dispute_admitted_at: Option<i64>,
+    /// Who raised the dispute, once disputed.
+    pub dispute_raiser: Option<Address>,
     /// Log seq of the station-signed settlement entry that closed the
     /// transaction to `Settled`, once settled. Reputation reads it to score a
     /// member over a shorter prefix than the snapshot's (ADR-0038 §11).
@@ -892,6 +896,7 @@ impl LedgerSnapshot {
                 if let Some(admission) = self.admissions.get_mut(&dispute.proposal_id) {
                     admission.dispute_seq = Some(entry.seq);
                     admission.dispute_admitted_at = Some(entry.created_at);
+                    admission.dispute_raiser = Some(dispute.raiser);
                 }
             }
         }

@@ -77,10 +77,22 @@ impl Community {
     /// A payment from the buyer to the seller, confirmed and then disputed by
     /// `raiser` at `T`.
     fn dispute_by(&self, raiser: &Keypair) -> TransactionId {
+        self.disputed(&self.buyer, &self.seller, 300, raiser)
+    }
+
+    /// `sender`'s proposal of `amount_centi`, confirmed by `receiver` and then
+    /// disputed by `raiser` at `T`.
+    fn disputed(
+        &self,
+        sender: &Keypair,
+        receiver: &Keypair,
+        amount_centi: i64,
+        raiser: &Keypair,
+    ) -> TransactionId {
         let proposal = TransactionProposal::new(
-            addr(&self.buyer),
-            addr(&self.seller),
-            300,
+            addr(sender),
+            addr(receiver),
+            amount_centi,
             None,
             0,
             1,
@@ -88,14 +100,14 @@ impl Community {
         );
         let id = proposal.id;
         let mut log = AppendLog::new(&self.db);
-        log.append(SignedPayload::sign(proposal, &self.buyer), T)
+        log.append(SignedPayload::sign(proposal, sender), T)
             .unwrap();
         let confirmation = TransactionConfirmation {
             proposal_id: id,
-            confirmer: addr(&self.seller),
+            confirmer: addr(receiver),
             confirmed_at: T,
         };
-        log.append(SignedPayload::sign(confirmation, &self.seller), T)
+        log.append(SignedPayload::sign(confirmation, receiver), T)
             .unwrap();
         let dispute = DisputeRecord {
             proposal_id: id,
@@ -591,29 +603,50 @@ fn a_tied_appeal_vote_upholds() {
     assert_eq!(c.resolve(&tx, T + 7 * DAY), Resolution::EscalationUpheld);
 }
 
-#[test]
-fn an_upheld_dispute_counts_against_the_confirmer_even_when_they_raised_it() {
+fn parties_with_standing() -> Community {
     let mut c = Community::new(7);
     c.buyer = c.members[5].clone();
     c.seller = c.members[6].clone();
-    let standing = |c: &Community, of: &Keypair| {
-        ScoringContext::unbounded(&c.db, &c.station.public_key())
-            .unwrap()
-            .score_raw(&addr(of), T + 10 * DAY)
-            .attestation_accuracy
-    };
-    let seller_before = standing(&c, &c.seller);
-    let buyer_before = standing(&c, &c.buyer);
+    c
+}
 
-    let tx = c.dispute_by(&c.seller);
+fn accuracy(c: &Community, of: &Keypair) -> f32 {
+    ScoringContext::unbounded(&c.db, &c.station.public_key())
+        .unwrap()
+        .score_raw(&addr(of), T + 10 * DAY)
+        .attestation_accuracy
+}
+
+fn uphold(c: &Community, tx: &TransactionId) {
     let now = T + 2 * DAY;
-    let jury = c.jury(&tx, now);
-    c.rule(&tx, &jury[0], true, now).unwrap();
-    c.rule(&tx, &jury[1], true, now).unwrap();
-    assert_eq!(c.resolve(&tx, T + 5 * DAY), Resolution::Upheld);
+    let jury = c.jury(tx, now);
+    c.rule(tx, &jury[0], true, now).unwrap();
+    c.rule(tx, &jury[1], true, now).unwrap();
+    assert_eq!(c.resolve(tx, T + 5 * DAY), Resolution::Upheld);
+}
 
-    assert!(standing(&c, &c.seller) < seller_before);
-    assert_eq!(standing(&c, &c.buyer), buyer_before);
+#[test]
+fn a_cheated_payment_request_buyer_who_wins_keeps_their_standing() {
+    let c = parties_with_standing();
+    let before = (accuracy(&c, &c.buyer), accuracy(&c, &c.seller));
+
+    // The seller asks for the money and the buyer, confirming, pays.
+    let tx = c.disputed(&c.seller, &c.buyer, -300, &c.buyer);
+    uphold(&c, &tx);
+
+    assert_eq!((accuracy(&c, &c.buyer), accuracy(&c, &c.seller)), before);
+}
+
+#[test]
+fn a_false_confirmation_still_costs_the_confirmer() {
+    let c = parties_with_standing();
+    let (buyer, seller) = (accuracy(&c, &c.buyer), accuracy(&c, &c.seller));
+
+    let tx = c.dispute_by(&c.buyer);
+    uphold(&c, &tx);
+
+    assert!(accuracy(&c, &c.seller) < seller);
+    assert_eq!(accuracy(&c, &c.buyer), buyer);
 }
 
 // --- Equivocation cases ---------------------------------------------------------

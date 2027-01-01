@@ -24,6 +24,8 @@
 //!   trade before its confirmation's entry, voucher and subject before the
 //!   vouch's. A self-send earns nothing. A confirmation is credited to its
 //!   confirmer only once its transaction settles. Penalties are not gated.
+//! - **Upheld disputes (ADR-0046).** One costs the confirmer unless the
+//!   confirmer raised it, at most once a week for each proposer.
 //! - **Event times (§9).** Trades and confirmations count at the station-signed
 //!   `settled_at`; vouches at `issued_at`, which the live vouch doors bound to
 //!   the station clock. No event time is a log entry's `created_at`.
@@ -176,8 +178,9 @@ struct Evidence {
     /// Eligible attestation events per address: confirmations of settled
     /// transactions and eligible vouches written.
     attestation: HashMap<Address, Vec<Event>>,
-    /// Upheld-dispute penalties per confirmer, in ledger order.
-    dispute_penalties: HashMap<Address, Vec<Event>>,
+    /// Upheld disputes that cost a confirmer standing, by confirmer and then
+    /// by the proposer of the payment.
+    dispute_penalties: HashMap<Address, HashMap<Address, Vec<Event>>>,
     /// Verified/unverified equivocation records per member, in log order.
     equivocations_by_member: HashMap<Address, Vec<EquivEntry>>,
     /// Every `Overturn` verdict in the prefix.
@@ -196,7 +199,7 @@ impl Evidence {
     fn of_ledger(ledger: &LedgerSnapshot) -> Self {
         let mut trade: HashMap<Address, Vec<Event>> = HashMap::new();
         let mut attestation: HashMap<Address, Vec<Event>> = HashMap::new();
-        let mut dispute_penalties: HashMap<Address, Vec<Event>> = HashMap::new();
+        let mut dispute_penalties: HashMap<Address, HashMap<Address, Vec<Event>>> = HashMap::new();
         for (id, state) in ledger.iter() {
             let admission = ledger.admission(id).copied().unwrap_or_default();
             match state {
@@ -239,17 +242,27 @@ impl Evidence {
                     reason: CancelReason::DisputeUpheld,
                     cancelled_at,
                 } => {
+                    // Only a confirmation proven false costs standing, so a
+                    // confirmer who raised the dispute pays nothing, and the
+                    // sender, who confirmed nothing, never does (ADR-0046).
+                    let confirmer = proposal.payload.receiver;
+                    if admission.dispute_raiser == Some(confirmer) {
+                        continue;
+                    }
                     // Penalties are not gated on enrollment (ADR-0038 §8).
+                    let ruling = Event {
+                        time: *cancelled_at,
+                        // Always set by the cancellation that produced this
+                        // state; were it missing, counting the penalty in
+                        // every prefix errs toward lower standing.
+                        seq: admission.cancellation_seq.unwrap_or(0),
+                    };
                     dispute_penalties
-                        .entry(proposal.payload.receiver)
+                        .entry(confirmer)
                         .or_default()
-                        .push(Event {
-                            time: *cancelled_at,
-                            // Always set by the cancellation that produced this
-                            // state; were it missing, counting the penalty in
-                            // every prefix errs toward lower standing.
-                            seq: admission.cancellation_seq.unwrap_or(0),
-                        });
+                        .entry(proposal.payload.sender)
+                        .or_default()
+                        .push(ruling);
                 }
                 _ => {}
             }
@@ -640,15 +653,16 @@ impl ScoringContext {
                 attestation.record(e.time);
             }
         }
-        // Upheld-dispute penalties first, in ledger order.
-        for e in self
-            .evidence
-            .dispute_penalties
-            .get(address)
-            .into_iter()
-            .flatten()
-        {
-            if counts(e) {
+        // Upheld-dispute penalties: at most one a week for each proposer, over
+        // the window credit uses (ADR-0046).
+        let proposers = self.evidence.dispute_penalties.get(address);
+        for rulings in proposers.into_iter().flat_map(HashMap::values) {
+            let times: Vec<i64> = rulings
+                .iter()
+                .filter(|e| counts(e))
+                .map(|e| e.time)
+                .collect();
+            for _ in credited_events(&times) {
                 attestation.penalize();
             }
         }

@@ -306,3 +306,9 @@ does and the §6 penalty are unchanged.
 dispute: its parties, a juror from their call until it closes, and a voter while
 a community vote is open. Nobody sees another juror's ruling while the jury is
 out, and no member is told the jurors' names.
+
+## Amended by ADR-0046 (Accepted, 2027-01-01)
+
+[ADR-0046](0046-only-a-false-confirmation-costs-standing.md) changes the §6
+penalty. A confirmer who raised the dispute loses nothing, and one proposer can
+cost a confirmer at most one penalty a week.

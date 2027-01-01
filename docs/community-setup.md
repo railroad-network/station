@@ -1260,6 +1260,11 @@ and the payment freezes. Then (ADR-0043):
   that comes first. A ruling made near day 14 leaves little or no time.
 - **After 14 days with no two rulings that agree**, the case lapses and the
   payment stands. There is no community vote in its place.
+- **An upheld dispute can cost standing** to the member who accepted the payment
+  or the payment request, and to nobody if that member raised the dispute
+  (ADR-0046). The same two members can cost that member at most one such penalty
+  a week. A seller who cheats through a payment request loses the money and no
+  standing.
 
 Members with no tie to either side are called first, then those with a tie, then
 founders who are not established members. The station wallet is never one of

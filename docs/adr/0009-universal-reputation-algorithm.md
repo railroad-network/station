@@ -321,3 +321,9 @@ days (§10). Raw-composite anchoring judged at the scoring instant becomes a
 chain of trust from the `founder`-basis roots, with each edge judged once at the
 vouch's admission (§11). Only events between enrolled parties count, self-sends
 never count, and confirmations count at the station-signed `settled_at` (§7–§9).
+
+## Amended by ADR-0046 (Accepted, 2027-01-01)
+
+[ADR-0046](0046-only-a-false-confirmation-costs-standing.md) says whom an upheld
+dispute counts against in attestation accuracy, and counts at most one a week for
+each pair of confirmer and proposer. Weights, sizes and decay are unchanged.

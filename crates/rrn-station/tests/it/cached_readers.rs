@@ -49,7 +49,7 @@ use rrn_ledger::escrow::{
     CertificateRequest, EquivocationBasis, EquivocationRecord, EvidenceItem, VerdictDecision,
 };
 use rrn_ledger::settlement::{SettlementConfig, SettlementRecord};
-use rrn_ledger::state::TransactionState;
+use rrn_ledger::state::{CancelReason, TransactionState};
 use rrn_ledger::transaction::{TransactionConfirmation, TransactionId, TransactionProposal};
 use rrn_marketplace::contract::{
     all_contract_records, append_contract_termination, append_service_contract, contract_records,
@@ -159,6 +159,8 @@ enum Op {
     /// A new dispute, answered, two called jurors agreeing, a party's appeal and
     /// the electorate's ballots.
     AppealNewDispute,
+    /// A new payment, disputed by either party and upheld by its jury.
+    UpholdNewDispute,
     /// A rule proposed, co-signed and voted through.
     PassRule,
 }
@@ -207,6 +209,7 @@ fn step() -> impl Strategy<Value = Step> {
         Lapse,
         DisputeNewPayment,
         AppealNewDispute,
+        UpholdNewDispute,
         PassRule,
         DeclareWithAll,
     ];
@@ -885,31 +888,37 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
             );
             format!("{out:?}")
         }
-        Op::AppealNewDispute => {
+        Op::AppealNewDispute | Op::UpholdNewDispute => {
+            let upholding = matches!(step.op, Op::UpholdNewDispute);
             let (from, to) = (cast.member(step.a), other);
             let id = confirmed_payment(db, script, from, to);
+            let (raiser, answering) = if upholding && !step.flag {
+                (to, from)
+            } else {
+                (from, to)
+            };
             let record = DisputeRecord {
                 proposal_id: id,
-                raiser: addr(from),
+                raiser: addr(raiser),
                 reason: "never delivered".into(),
                 evidence_hash: None,
                 opened_at: now,
             };
             let raised = Engine::new(db, station.clone()).raise_dispute(
-                SignedPayload::sign(record, from),
+                SignedPayload::sign(record, raiser),
                 &SettlementConfig::uniform(1_000_000_000),
                 now,
             );
             // The other side answers, so the jury is called at once.
             let answer = DisputeResponse {
                 proposal_id: id,
-                responder: addr(to),
+                responder: addr(answering),
                 statement: "it was".into(),
                 evidence_hash: None,
                 responded_at: now,
             };
             let answered = Engine::new(db, station.clone())
-                .respond_to_dispute(SignedPayload::sign(answer, to), now);
+                .respond_to_dispute(SignedPayload::sign(answer, answering), now);
             let mut out = vec![format!("{raised:?} {answered:?}")];
             for seat in 0..2 {
                 let step = Step {
@@ -921,7 +930,7 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
                 let verdict = JurorVerdict {
                     proposal_id: id,
                     juror: addr(member),
-                    uphold: step.flag,
+                    uphold: upholding || step.flag,
                     cast_at: now,
                 };
                 out.push(format!(
@@ -936,6 +945,12 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
                         &station_pk,
                     )
                 ));
+            }
+            if upholding {
+                script.now += params.appeal_window_seconds + 1;
+                let resolved = resolve(db, &founders, station, &id, &params, &[], script.now);
+                out.push(format!("{resolved:?}"));
+                return out.join(",");
             }
             let initiator = party(&id);
             let record = EscalationRecord {
@@ -1624,6 +1639,22 @@ fn answers(db: &Database, cast: &Cast, script: &Script, probes: &[u64]) -> Vec<(
         }
     }
 
+    let books = ledger(db, &station).unwrap();
+    for (id, state) in books.iter() {
+        if matches!(
+            state,
+            TransactionState::Cancelled {
+                reason: CancelReason::DisputeUpheld,
+                ..
+            }
+        ) {
+            say(
+                format!("upheld {id:?}"),
+                format!("{:?}", books.admission(id)),
+            );
+        }
+    }
+
     let disputed = find_disputed(db, &station).unwrap();
     say("find_disputed".into(), format!("{disputed:?}"));
     say(
@@ -1857,6 +1888,43 @@ fn between() -> impl Strategy<Value = Between> {
         1 => Just(Between::ForeignCommit),
         1 => Just(Between::RolledBackBatch),
     ]
+}
+
+/// The random script seldom reaches an upheld dispute, so one raised by each
+/// party is upheld here.
+#[test]
+fn cached_reads_equal_fresh_reads_of_upheld_disputes() {
+    let mut cached = Database::open_in_memory().unwrap();
+    cached.keep_caches();
+    migrations::run(&cached).unwrap();
+    let plain = Database::open_in_memory().unwrap();
+    migrations::run(&plain).unwrap();
+    let cast = Cast::new();
+    let mut script = open_community(&cached, &cast);
+    let mut same = open_community(&plain, &cast);
+    let probes = [u64::MAX, tail(&plain)];
+    assert_eq!(
+        answers(&cached, &cast, &script, &probes),
+        answers(&plain, &cast, &same, &probes)
+    );
+
+    for flag in [true, false] {
+        let step = Step {
+            op: Op::UpholdNewDispute,
+            a: 0,
+            b: 0,
+            c: 0,
+            flag,
+            gap: 0,
+        };
+        let answered = apply(&cached, &cast, &mut script, &step);
+        assert_eq!(answered, apply(&plain, &cast, &mut same, &step));
+        assert!(answered.ends_with("Ok(Upheld)"), "{answered}");
+        assert_eq!(
+            answers(&cached, &cast, &script, &probes),
+            answers(&plain, &cast, &same, &probes)
+        );
+    }
 }
 
 proptest! {

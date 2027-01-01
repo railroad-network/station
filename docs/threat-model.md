@@ -1780,12 +1780,23 @@ it.
 - *Residual risk:* the stake now **bites through reputation, not through a
   locked balance** (ADR-0014): a dispute upheld against the confirmed
   transaction voids the transfer and folds "confirmation proven wrong" into the
-  confirmer's attestation-accuracy dimension on replay. There is no separate
-  forfeiture balance, and no penalty yet on a *raiser* who loses a dispute
+  confirmer's attestation-accuracy dimension on replay, unless the confirmer
+  raised the dispute (ADR-0046). There is no separate forfeiture balance, and no penalty yet on a *raiser* who loses a dispute
   opened in bad faith (deferred by ADR-0014). The bootstrap grace is a genuine
   window in which a small colluding founding group can attest to each other's
   Tier-2 transactions; it is bounded by the three-established-member sunset and
   accepted for bootstrap usability.
+
+- *Threat: grinding a member's standing down with many small disputes.* A
+  penalty is the same whatever the amount and never ages.
+- *Mitigation:* only a false confirmation costs standing, and one proposer can
+  cost a confirmer at most one penalty a week (ADR-0046). A member who disputes
+  their own confirmation and wins loses nothing.
+- *Residual risk:* several members acting together, or one person with several
+  identities the confirmer dealt with, can each cost one penalty a week. A seller
+  who cheats through a payment request confirmed nothing, so they lose the money
+  and no standing. A confirmer who disputes a false confirmation before the other
+  side does loses no standing either, since a payment takes one dispute.
 
 - *Threat: bilateral collusion.* The two counterparties (Tier 1 or Tier 2) simply
   agree to a fraudulent transaction; both "confirm" honestly from the protocol's
