@@ -18738,6 +18738,248 @@ mod tests {
         );
     }
 
+    // --- leaving a removed member's contract ----------------------
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Side {
+        Buyer,
+        Provider,
+    }
+
+    const SIDES: [Side; 2] = [Side::Buyer, Side::Provider];
+
+    impl Side {
+        fn other(self) -> Side {
+            match self {
+                Side::Buyer => Side::Provider,
+                Side::Provider => Side::Buyer,
+            }
+        }
+
+        fn key(self, deal: &TakenUp) -> &Keypair {
+            match self {
+                Side::Buyer => &deal.buyer,
+                Side::Provider => &deal.provider,
+            }
+        }
+
+        fn claim(self) -> TerminatedBy {
+            match self {
+                Side::Buyer => TerminatedBy::Buyer,
+                Side::Provider => TerminatedBy::Provider,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum PutOut {
+        Retired,
+        RevokedAsFake,
+        /// Two records signed at one outbox position.
+        Equivocated,
+    }
+
+    const WAYS_OUT: [PutOut; 3] = [PutOut::Retired, PutOut::RevokedAsFake, PutOut::Equivocated];
+
+    impl PutOut {
+        fn apply(self, core: &mut Core, who: &Keypair) {
+            let address = serde_json::json!({ "address": addr_of(who).to_string() });
+            match self {
+                PutOut::Retired => drop(call(core, "enroll_retire", address)),
+                PutOut::RevokedAsFake => drop(call(core, "enroll_revoke_fake", address)),
+                PutOut::Equivocated => {
+                    let payee = Keypair::generate();
+                    enroll(core, &payee);
+                    let now = core.clock.now();
+                    for amount in [100, 200] {
+                        let spend = member_proposal(who, &payee, amount, 0, now, now + 1_000_000);
+                        let entry = outbox_entry(who, 0, zero(), &spend, now);
+                        submit_bundle(core, &[entry], now);
+                    }
+                }
+            }
+        }
+
+        fn said_as(self) -> &'static str {
+            match self {
+                PutOut::Retired | PutOut::RevokedAsFake => "membership_ended",
+                PutOut::Equivocated => "equivocation",
+            }
+        }
+    }
+
+    fn contract_detail(core: &Core, who: &Keypair, contract_id: ContractId) -> serde_json::Value {
+        core.run_contract_detail(&hex(&contract_id.to_bytes()), addr_of(who))
+            .unwrap()
+    }
+
+    /// A contract with its first period charged, a hundred seconds on.
+    fn running_deal(core: &mut Core) -> TakenUp {
+        let deal = TakenUp::between_enrolled_members(core);
+        assert_eq!(core.do_charge_contracts(), 1);
+        core.clock.set(NOW + 100);
+        deal
+    }
+
+    fn leave(core: &mut Core, deal: &TakenUp, side: Side) {
+        end_by_channel(core, side.key(deal), deal.contract_id, side.claim());
+    }
+
+    /// Runs the sweep well past every notice period.
+    fn charge_out(core: &mut Core) {
+        core.clock.set(NOW + 10 * WEEK_SECS);
+        core.do_charge_contracts();
+    }
+
+    /// The contract ended when `leaver` asked, and charged nothing but its
+    /// first period.
+    fn assert_left_at_once(core: &Core, deal: &TakenUp, leaver: Side) {
+        for side in SIDES {
+            let detail = contract_detail(core, side.key(deal), deal.contract_id);
+            assert_eq!(detail["state"], "ended", "{leaver:?}: {detail}");
+            assert_eq!(detail["penalty_waived"], true, "{leaver:?}: {detail}");
+            assert!(detail["may_leave_at_once"].is_null(), "{detail}");
+        }
+        assert_eq!(deal.balances(core), (CONTRACT_PRICE, -CONTRACT_PRICE));
+    }
+
+    #[test]
+    fn the_other_side_may_leave_a_put_out_members_contract_at_once_with_no_fee() {
+        for way in WAYS_OUT {
+            for put_out in SIDES {
+                let mut core = test_core();
+                let deal = running_deal(&mut core);
+                way.apply(&mut core, put_out.key(&deal));
+                let stayer = put_out.other();
+                let shown = contract_detail(&core, stayer.key(&deal), deal.contract_id);
+                assert_eq!(shown["may_leave_at_once"], way.said_as(), "{way:?}");
+                let to_put_out = contract_detail(&core, put_out.key(&deal), deal.contract_id);
+                assert!(to_put_out["may_leave_at_once"].is_null(), "{to_put_out}");
+                assert_eq!(to_put_out["state"], "active", "nothing ends by itself");
+
+                leave(&mut core, &deal, stayer);
+
+                charge_out(&mut core);
+                assert_left_at_once(&core, &deal, stayer);
+            }
+        }
+    }
+
+    #[test]
+    fn a_put_out_member_leaves_only_with_notice_and_the_fee() {
+        let mut core = test_core();
+        let deal = running_deal(&mut core);
+        PutOut::Retired.apply(&mut core, &deal.provider);
+
+        leave(&mut core, &deal, Side::Provider);
+
+        let detail = contract_detail(&core, &deal.buyer, deal.contract_id);
+        assert_eq!(detail["state"], "terminating");
+        charge_out(&mut core);
+        assert_eq!(
+            deal.balances(&core),
+            (
+                2 * CONTRACT_PRICE - CONTRACT_PENALTY,
+                -2 * CONTRACT_PRICE + CONTRACT_PENALTY
+            )
+        );
+    }
+
+    #[test]
+    fn a_party_already_under_notice_may_still_leave_a_put_out_member_at_once() {
+        let mut core = test_core();
+        let deal = running_deal(&mut core);
+        leave(&mut core, &deal, Side::Buyer);
+        core.clock.advance(100);
+        PutOut::RevokedAsFake.apply(&mut core, &deal.provider);
+        let shown = contract_detail(&core, &deal.buyer, deal.contract_id);
+        assert_eq!(shown["may_leave_at_once"], "membership_ended", "{shown}");
+
+        leave(&mut core, &deal, Side::Buyer);
+
+        charge_out(&mut core);
+        assert_left_at_once(&core, &deal, Side::Buyer);
+    }
+
+    #[test]
+    fn a_put_out_members_own_notice_still_costs_them_the_fee() {
+        let mut core = test_core();
+        let deal = running_deal(&mut core);
+        leave(&mut core, &deal, Side::Provider);
+        core.clock.advance(100);
+        PutOut::Retired.apply(&mut core, &deal.provider);
+
+        leave(&mut core, &deal, Side::Buyer);
+
+        charge_out(&mut core);
+        let detail = contract_detail(&core, &deal.buyer, deal.contract_id);
+        assert_eq!(detail["state"], "ended");
+        assert_eq!(detail["penalty_waived"], false);
+        assert_eq!(
+            deal.balances(&core),
+            (
+                CONTRACT_PRICE - CONTRACT_PENALTY,
+                -CONTRACT_PRICE + CONTRACT_PENALTY
+            )
+        );
+    }
+
+    #[test]
+    fn a_termination_is_judged_by_what_the_log_held_when_it_was_admitted() {
+        let mut core = test_core();
+        // Left after the ending, then the member is enrolled again.
+        let left = running_deal(&mut core);
+        PutOut::Retired.apply(&mut core, &left.provider);
+        leave(&mut core, &left, Side::Buyer);
+        enroll(&core, &left.provider);
+        charge_out(&mut core);
+        assert_left_at_once(&core, &left, Side::Buyer);
+
+        // Gave notice before the ending, which changes nothing by itself.
+        let mut core = test_core();
+        let noticed = running_deal(&mut core);
+        leave(&mut core, &noticed, Side::Buyer);
+        PutOut::Retired.apply(&mut core, &noticed.provider);
+        let detail = contract_detail(&core, &noticed.buyer, noticed.contract_id);
+        assert_eq!(detail["state"], "terminating");
+        charge_out(&mut core);
+        assert_eq!(
+            noticed.balances(&core),
+            (
+                2 * CONTRACT_PRICE + CONTRACT_PENALTY,
+                -2 * CONTRACT_PRICE - CONTRACT_PENALTY
+            )
+        );
+    }
+
+    #[test]
+    fn unpairing_a_member_lets_nobody_leave_without_the_fee() {
+        let (mut core, dir) = core_on_disk();
+        core.paired = PairedMobiles::load(dir.path()).unwrap();
+        let (provider, buyer) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &provider);
+        enroll(&core, &buyer);
+        pair(&mut core, &provider);
+        let listing = recurring_listing(&provider);
+        core.clock.set(NOW);
+        let deal = TakenUp::through_the_channel(&mut core, provider, buyer, listing);
+        assert_eq!(core.do_charge_contracts(), 1);
+        core.clock.set(NOW + 100);
+
+        let removed = call(
+            &mut core,
+            "unpair",
+            serde_json::json!({ "address": addr_of(&deal.provider).to_string() }),
+        );
+        assert_eq!(removed["removed"], true);
+
+        let shown = contract_detail(&core, &deal.buyer, deal.contract_id);
+        assert!(shown["may_leave_at_once"].is_null(), "{shown}");
+        leave(&mut core, &deal, Side::Buyer);
+        let detail = contract_detail(&core, &deal.buyer, deal.contract_id);
+        assert_eq!(detail["state"], "terminating");
+    }
+
     // --- governance wiring ----------------------------------------
 
     const TEN_MONTHS: i64 = 10 * 30 * 86_400;
