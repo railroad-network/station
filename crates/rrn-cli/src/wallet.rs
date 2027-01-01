@@ -1245,6 +1245,14 @@ fn cmd_recover(
 // The opened wallet
 // ---------------------------------------------------------------------------
 
+/// What [`Wallet::queue_again`] found.
+enum Queued {
+    /// The entry is queued to be sent.
+    Again,
+    /// The station has the record.
+    Arrived,
+}
+
 struct Wallet {
     home: PathBuf,
     db: Database,
@@ -1548,7 +1556,13 @@ impl Wallet {
                     },
                 )
             })
-            .context("append to outbox")
+            .map_err(|e| match e.downcast_ref() {
+                Some(rrn_storage::Error::DuplicateRecord) => anyhow!(
+                    "this exact record is already in your outbox: it was signed a moment ago. \
+                     `rrn wallet show` lists it; run the command again to sign a new one"
+                ),
+                _ => e.context("append to outbox"),
+            })
     }
 
     // --- commands ---------------------------------------------------------
@@ -2464,26 +2478,91 @@ impl Wallet {
             let at = self.carry(&keypair, &proposal, now)?;
             self.reopen_confirmation(&tx_id, at)?
         };
+        let mut arrived_already = false;
         if !reopened {
-            self.append_record(&keypair, &signed, now, &pays)?;
+            let record_hash = Hash::of(&to_canonical_bytes(signed.payload.clone())).to_bytes();
+            match self.queue_again(&record_hash, &pays)? {
+                Some(Queued::Arrived) => arrived_already = true,
+                Some(Queued::Again) => {}
+                None => self.append_record(&keypair, &signed, now, &pays)?,
+            }
         }
         let direction = match p.amount_centi.signum() {
             -1 => "you-pay",
             1 => "you-receive",
             _ => "none",
         };
+        let (state, said) = if arrived_already {
+            (
+                "admitted",
+                format!("already confirmed {tx_id}: the station has it"),
+            )
+        } else {
+            ("pending", format!("confirmed {tx_id} (pending)"))
+        };
         crate::emit(
             fmt,
             &json!({
                 "tx_id": tx_id,
-                "state": "pending",
+                "state": state,
                 "direction": direction,
                 "proposal_amount_centi": p.amount_centi,
                 "counterparty": p.sender.to_string(),
                 "carried_proposal": carries,
             }),
-            |_| Ok(format!("confirmed {tx_id} (pending)")),
+            |_| Ok(said),
         )
+    }
+
+    /// Puts `signed`, which no station has answered, on record with the
+    /// refused payments, so that paying its receiver by hand is stopped.
+    fn guard_unanswered(&self, signed: Signed) -> Result<()> {
+        let mut numbering = self.numbering()?;
+        let on_record = numbering
+            .refused
+            .iter()
+            .any(|r| r.signed.record_hash == signed.record_hash);
+        if !on_record {
+            numbering.refused.push(Refused {
+                signed,
+                reason: refused::UNANSWERED.to_string(),
+                held: None,
+            });
+            self.store_numbering(&numbering)?;
+        }
+        Ok(())
+    }
+
+    /// For a record already in the outbox, which signing the same thing twice
+    /// within a second produces: queues that entry again where it may be sent.
+    /// `None` when the record has to be appended.
+    fn queue_again(
+        &self,
+        record_hash: &[u8; 32],
+        meta: &[(String, String)],
+    ) -> Result<Option<Queued>> {
+        let author = self.author()?;
+        let mut store = OutboxStore::new(&self.db);
+        let rows = store.all_rows(&author)?;
+        let Some(row) = rows.iter().find(|r| r.record_hash == *record_hash) else {
+            return Ok(None);
+        };
+        if arrived(row) {
+            return Ok(Some(Queued::Arrived));
+        }
+        // The station will not take a forked entry, and none takes a damaged
+        // one: the record goes in a new entry.
+        let forked = row.refusal_reason.as_deref() == Some(RefusalReason::OutboxFork.as_slug())
+            || self.is_forked_entry(row)?;
+        if below_anchor(row, &rows) || forked || !entry_verifies(row) {
+            store.supersede(&author, record_hash)?;
+            return Ok(None);
+        }
+        for (key, value) in meta {
+            self.set_meta(key, value)?;
+        }
+        store.reopen(&author, record_hash)?;
+        Ok(Some(Queued::Again))
     }
 
     /// Makes `proposal`, as its payer signed it, a pending record of this
@@ -2496,7 +2575,7 @@ impl Wallet {
         let mut store = OutboxStore::new(&self.db);
         let rows = store.all_rows(&author)?;
         if let Some(row) = rows.iter().find(|r| r.record_hash == record_hash) {
-            if arrived(row) || !below_anchor(row, &rows) {
+            if arrived(row) || (!below_anchor(row, &rows) && entry_verifies(row)) {
                 store.reopen(&author, &record_hash)?;
                 return Ok(row.position);
             }
@@ -2520,7 +2599,8 @@ impl Wallet {
             if arrived(row) || confirmed_id(row).as_deref() != Some(tx_id) {
                 continue;
             }
-            if row.position < payment_position || below_anchor(row, &rows) {
+            let unusable = below_anchor(row, &rows) || !entry_verifies(row);
+            if row.position < payment_position || unusable {
                 store.supersede(&author, &row.record_hash)?;
             } else if !reopened {
                 reopened = store.reopen(&author, &row.record_hash)?;
@@ -4219,9 +4299,34 @@ impl Wallet {
         let cap = max_entries
             .unwrap_or(MAX_BUNDLE_ENTRIES)
             .min(MAX_BUNDLE_ENTRIES);
-        let store = OutboxStore::new(&self.db);
+        let mut store = OutboxStore::new(&self.db);
+        let own = self.address()?;
         let mut rows = Vec::new();
         for row in store.pending(&author, None)? {
+            // A station refuses an entry it cannot verify each time it is sent,
+            // and a carried copy or a confirmation would stay to be sent again.
+            // Given up here, its record can be signed or carried afresh.
+            let replaceable = row.record_kind == rrn_ledger::transaction::CONFIRMATION_KIND
+                || carries_a_payment_from_another(&row, &own);
+            if replaceable && !entry_verifies(&row) {
+                // A copy sent earlier may still arrive, so where the entry still
+                // says which payment request it confirmed, that request stays
+                // guarded against being paid by hand. A damaged id matches no
+                // request on file.
+                if let Some(tx_id) = named_by_confirmation(&row) {
+                    if let Some(request) = self.request_payment(&row, tx_id)? {
+                        self.guard_unanswered(request)?;
+                    }
+                }
+                store.supersede(&author, &row.record_hash)?;
+                eprintln!(
+                    "{}: this wallet's entry for it is damaged, so no station would take it and \
+                     it is not sent. {}",
+                    short_hex(&row.record_hash),
+                    after_a_damaged_entry(&row)
+                );
+                continue;
+            }
             if rows.len() < cap && !self.is_forked_entry(&row)? {
                 rows.push(row);
             }
@@ -4854,6 +4959,65 @@ fn wrapped_entry(row: &OutboxRow) -> Option<OutboxEntry> {
     let envelope: EntryEnvelope =
         rrn_crypto::serialize::from_canonical_bytes(&row.envelope).ok()?;
     Some(envelope.to_signed().ok()?.payload)
+}
+
+/// Whether `row` carries a payment that somebody else signed to `own`.
+fn carries_a_payment_from_another(row: &OutboxRow, own: &Address) -> bool {
+    row.record_kind == rrn_ledger::transaction::PROPOSAL_KIND
+        && is_carried(row)
+        // The member's own, with the signer's name damaged, is not another's.
+        && carried_proposal(row).is_none_or(|p| p.sender != *own)
+}
+
+/// The payment the confirmation in `row` names, whoever the entry says signed
+/// it.
+fn named_by_confirmation(row: &OutboxRow) -> Option<String> {
+    let confirmation: TransactionConfirmation =
+        rrn_crypto::serialize::from_canonical_bytes(&wrapped_entry(row)?.record_bytes).ok()?;
+    Some(hex(&confirmation.proposal_id.0.to_bytes()))
+}
+
+/// [`named_by_confirmation`], only where the record is still the one stored, so
+/// that the id can be shown to the member.
+fn intact_confirmation(row: &OutboxRow) -> Option<String> {
+    let intact = Hash::of(&wrapped_entry(row)?.record_bytes).to_bytes() == row.record_hash;
+    named_by_confirmation(row).filter(|_| intact)
+}
+
+/// What a member does about a carried copy or a confirmation that was not sent.
+/// Another copy of it may have reached the station, so nothing here says that
+/// the payment went unpaid.
+fn after_a_damaged_entry(row: &OutboxRow) -> String {
+    let look = |tx_id: &str| {
+        format!("Look at `rrn wallet transactions`: if {tx_id} is not there, or is pending")
+    };
+    if row.record_kind != rrn_ledger::transaction::CONFIRMATION_KIND {
+        // A carried proposal's record hash is its transaction id.
+        return format!(
+            "{}, confirm from the voucher again, or ask the payer to deliver the payment.",
+            look(&hex(&row.record_hash))
+        );
+    }
+    match intact_confirmation(row) {
+        Some(tx_id) => format!(
+            "{}, run `rrn wallet confirm {tx_id}` again (with `--accept-debit` for a payment \
+             request, and `--from` and the file you used if the station does not have it). Do not \
+             pay a requester any other way.",
+            look(&tx_id)
+        ),
+        None => "It is too damaged to say which payment it confirmed: look at `rrn wallet \
+                 transactions` for one waiting for your confirmation, and confirm that again. If \
+                 it was a payment request, do not pay the requester any other way."
+            .to_string(),
+    }
+}
+
+/// Whether the entry `row` holds passes the check a station makes of it.
+fn entry_verifies(row: &OutboxRow) -> bool {
+    rrn_crypto::serialize::from_canonical_bytes::<EntryEnvelope>(&row.envelope)
+        .ok()
+        .and_then(|envelope| envelope.to_signed().ok())
+        .is_some_and(|signed| rrn_protocol::outbox::validate(&signed).is_ok())
 }
 
 /// The record `row` wraps, if another key signed it: the payer's proposal,
