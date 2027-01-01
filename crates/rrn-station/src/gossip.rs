@@ -770,7 +770,7 @@ mod tests {
         let subject = Address::from_public_key(Keypair::generate().public_key());
         AppendLog::new(&db)
             .append(
-                rrn_identity::vouch::create_vouch(&kp, &subject, "c", "hi", 0),
+                rrn_identity::vouch::create_vouch(&kp, &subject, "c", "hi"),
                 1_000,
             )
             .unwrap();

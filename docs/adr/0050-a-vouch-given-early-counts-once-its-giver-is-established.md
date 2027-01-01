@@ -163,3 +163,8 @@ of their events.
 - [ADR-0049](0049-a-lost-key-is-retired-not-revoked.md) — the two endings.
 - Threat model — "Sybil clusters and manufactured standing" and "Vouching
   surface".
+
+## Amended by ADR-0051 (Accepted, 2027-01-01)
+
+[ADR-0051](0051-vouching-for-a-fake-costs-standing.md) adds an entry to §1: a waiting vouch is judged again at an
+enrollment that lifts a cost from its voucher.

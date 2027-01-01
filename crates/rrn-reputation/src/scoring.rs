@@ -27,8 +27,10 @@
 //!   positive credit and, unless the confirmer raised the dispute, levies a
 //!   penalty, at most one a week for each member who proposed (ADR-0046). That is
 //!   the "proven wrong" negative event ADR-0009 always reserved for this
-//!   dimension, and the forfeiture the Tier-2 stake finally pays. A proven
-//!   equivocation zeroes this dimension too (ADR-0021 §5 / ADR-0025).
+//!   dimension, and the forfeiture the Tier-2 stake finally pays. A vouch for a
+//!   key the operator ends as a fake is wrong too: no credit, and a penalty
+//!   (ADR-0051). A proven equivocation zeroes this dimension too (ADR-0021 §5 /
+//!   ADR-0025).
 //!
 //! # The count-to-score mapping
 //!

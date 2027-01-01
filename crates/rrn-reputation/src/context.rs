@@ -26,6 +26,9 @@
 //!   confirmer only once its transaction settles. Penalties are not gated.
 //! - **Upheld disputes (ADR-0046).** One costs the confirmer unless the
 //!   confirmer raised it, at most once a week for each proposer.
+//! - **Fakes (ADR-0051).** While a key is ended as a fake, a vouch for it earns
+//!   its giver nothing and costs them what one upheld dispute does, once for the
+//!   key.
 //! - **Event times (§9).** Trades and confirmations count at the station-signed
 //!   `settled_at`; vouches at `issued_at`, which the live vouch doors bound to
 //!   the station clock. No event time is a log entry's `created_at`.
@@ -78,6 +81,11 @@ use crate::Result;
 /// decay. Protocol-locked (ADR-0009): 10 credited events reach [`DIMENSION_MAX`].
 pub(crate) const EVENT_INCREMENT: f32 = 0.5;
 
+/// What vouching for a key that is later ended as a fake costs the voucher, in
+/// attestation accuracy, once for each such key (ADR-0051): what one upheld
+/// dispute costs (ADR-0046).
+pub const FAKE_VOUCH_PENALTY: f32 = EVENT_INCREMENT;
+
 /// Penalty weight a proven equivocation levies on **each** of the two dimensions
 /// it dents (ADR-0021 §5, ADR-0009). **Maintainer-ratified 2026-09-04** (ADR-0025).
 ///
@@ -113,6 +121,7 @@ struct Event {
     time: i64,
     /// Log seq of the entry that brought the event into the prefix.
     seq: u64,
+    vouch_subject: Option<Address>,
 }
 
 /// One eligible vouch in the prefix (ADR-0038 §8): voucher and subject distinct,
@@ -268,6 +277,7 @@ impl Evidence {
                     let event = Event {
                         time: *settled_at,
                         seq: sseq,
+                        vouch_subject: None,
                     };
                     trade.entry(p.sender).or_default().push(event);
                     trade.entry(p.receiver).or_default().push(event);
@@ -295,6 +305,7 @@ impl Evidence {
                         // state; were it missing, counting the penalty in
                         // every prefix errs toward lower standing.
                         seq: admission.cancellation_seq.unwrap_or(0),
+                        vouch_subject: None,
                     };
                     dispute_penalties
                         .entry(confirmer)
@@ -331,6 +342,7 @@ impl Evidence {
         self.attestation.entry(voucher).or_default().push(Event {
             time: vouch.issued_at,
             seq,
+            vouch_subject: Some(vouch.subject),
         });
         self.vouches.push(VouchRef {
             voucher,
@@ -687,10 +699,23 @@ impl ScoringContext {
                 trade.record(e.time);
             }
         }
+        let mut fakes: HashSet<Address> = HashSet::new();
         for e in self.evidence.attestation.get(address).into_iter().flatten() {
-            if counts(e) {
-                attestation.record(e.time);
+            if !counts(e) {
+                continue;
             }
+            match e
+                .vouch_subject
+                .filter(|subject| self.is_fake(subject, before))
+            {
+                Some(fake) => {
+                    fakes.insert(fake);
+                }
+                None => attestation.record(e.time),
+            }
+        }
+        for _ in &fakes {
+            attestation.penalize_by(FAKE_VOUCH_PENALTY);
         }
         // Upheld-dispute penalties: at most one a week for each proposer, over
         // the window credit uses (ADR-0046).
@@ -720,6 +745,38 @@ impl ScoringContext {
 
         self.raw_memo.borrow_mut().insert(key, profile.clone());
         profile
+    }
+
+    fn is_fake(&self, address: &Address, before: u64) -> bool {
+        let events = self.evidence.enrollments.events(address);
+        let last = events.iter().rev().find(|e| e.seq < before);
+        last.is_some_and(|e| e.action == EnrollmentAction::Revoke && e.fake)
+    }
+
+    /// The attestation accuracy the giver of the vouch at `seq` loses if its
+    /// subject's key is ended as a fake (ADR-0051): none for a vouch that earned
+    /// no credit (ADR-0038 §8). An ending since the vouch does not change it.
+    pub fn fake_cost(&self, seq: u64) -> f32 {
+        let vouches = &self.evidence.vouches;
+        let earned = vouches.binary_search_by_key(&seq, |v| v.seq).ok();
+        let station = self.station_address;
+        match earned.map(|i| &vouches[i]) {
+            Some(v) if v.voucher != station && v.subject != station => FAKE_VOUCH_PENALTY,
+            _ => 0.0,
+        }
+    }
+
+    /// Everyone with an eligible vouch for `member` in the prefix: who an ending
+    /// of `member` as a fake charges (ADR-0051).
+    pub fn vouchers_of(&self, member: &Address) -> Vec<Address> {
+        let vouches = self.evidence.vouches.iter();
+        let mut vouchers: Vec<Address> = vouches
+            .filter(|v| v.subject == *member && v.voucher != self.station_address)
+            .map(|v| v.voucher)
+            .collect();
+        vouchers.sort_unstable_by_key(|a| a.public_key().to_bytes());
+        vouchers.dedup();
+        vouchers
     }
 
     /// The proven equivocations by `address` that count over the entries before
@@ -880,7 +937,8 @@ impl ScoringContext {
     /// Walks the prefix once, in log order. Each eligible vouch is judged at its
     /// own entry, over the entries before it; one that fails waits, and is judged
     /// again at each later entry that scores for its voucher, leaves them
-    /// anchored when they were not, or enrolls its subject. Every step reads only
+    /// anchored when they were not, enrolls its subject, or enrolls a former
+    /// fake its voucher had vouched for. Every step reads only
     /// entries up to its own, so the edges of a prefix are the same whatever the
     /// log holds after it.
     fn form_edges(&self) -> Vec<Edge> {
@@ -1159,6 +1217,7 @@ struct EdgeWalk<'a> {
     enrollment_seqs: Vec<u64>,
     /// Each voucher's trade and attestation events, by log seq.
     scored: HashMap<Address, [Vec<Scored>; 2]>,
+    vouchers_by_subject: HashMap<Address, Vec<Address>>,
     /// The last answer of [`ScoringContext::reach`], with how many edges and
     /// enrollment records lay before its position, which is all it read.
     reached: Option<((usize, usize), Rc<Reached>)>,
@@ -1212,6 +1271,7 @@ impl<'a> EdgeWalk<'a> {
             waiting: BTreeMap::new(),
             enrollment_seqs,
             scored,
+            vouchers_by_subject: HashMap::new(),
             reached: None,
         }
     }
@@ -1222,6 +1282,9 @@ impl<'a> EdgeWalk<'a> {
             self.look(voucher, seq, judged.at, None);
         }
         for member in &judged.enrolls {
+            if self.context.is_fake(member, seq) {
+                self.look_at_vouchers_of_former_fake(member, seq, judged.at);
+            }
             let waiting_on: Vec<Address> = self
                 .waiting
                 .values()
@@ -1237,6 +1300,15 @@ impl<'a> EdgeWalk<'a> {
         }
         if !judged.enrolls.is_empty() || self.edges.len() > formed {
             self.follow(seq, judged.at);
+        }
+    }
+
+    /// Enrolling a former fake again gives its vouchers their standing back,
+    /// which can bring any vouch of theirs to the bar.
+    fn look_at_vouchers_of_former_fake(&mut self, member: &Address, seq: u64, at: i64) {
+        let vouchers = self.vouchers_by_subject.get(member).cloned();
+        for voucher in vouchers.into_iter().flatten() {
+            self.look(voucher, seq, at, None);
         }
     }
 
@@ -1372,6 +1444,8 @@ impl<'a> EdgeWalk<'a> {
     /// A vouch, at its own entry: judged over the entries before it, so its own
     /// credit to the voucher does not count towards the bar.
     fn vouch(&mut self, vouch: &'a VouchRef) {
+        let vouchers = self.vouchers_by_subject.entry(vouch.subject).or_default();
+        vouchers.push(vouch.voucher);
         match self.qualified(&vouch.voucher, vouch.issued_at, vouch.seq) {
             Some(witness) => self.form(vouch, vouch.seq, vouch.issued_at, witness),
             None => self
@@ -1506,7 +1580,9 @@ mod tests {
     use crate::model::BAND_MEMBER_MIN;
     use crate::portability::{export_history_at, verify_history};
     use crate::sybil::ANCHOR_DIMENSION_CAP;
-    use crate::testutil::{enroll, establish_members, retire, revoke, settle_trade, vouch, WEEK};
+    use crate::testutil::{
+        enroll, establish_members, retire, revoke, revoke_fake, settle_trade, vouch, WEEK,
+    };
     use proptest::prelude::*;
 
     const MONTH: i64 = 30 * 86_400;
@@ -2160,6 +2236,186 @@ mod tests {
     }
 
     #[test]
+    fn vouching_for_a_key_ended_as_a_fake_costs_its_giver_once() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let root = establish_members(&db, &station, 2, GIVEN_AT).remove(0);
+        let [fake, lost, dropped] = [(); 3].map(|()| Keypair::generate());
+        for who in [&fake, &lost, &dropped] {
+            enrolled(&db, &station, who);
+            vouch(&db, &root, &addr(who), GIVEN_AT);
+            vouch(&db, &root, &addr(who), GIVEN_AT);
+        }
+        let attestation = |db: &Database| {
+            ctx(db, &station)
+                .score_raw(&addr(&root), GIVEN_AT)
+                .attestation_accuracy
+        };
+        assert!(approx(attestation(&db), DIMENSION_MAX));
+
+        retire(&db, &station, &addr(&lost), GIVEN_AT);
+        revoke(&db, &station, &addr(&dropped), GIVEN_AT);
+        assert!(approx(attestation(&db), DIMENSION_MAX));
+
+        revoke_fake(&db, &station, &addr(&fake), GIVEN_AT);
+        assert!(approx(attestation(&db), DIMENSION_MAX - EVENT_INCREMENT));
+
+        enrolled(&db, &station, &fake);
+        assert!(approx(attestation(&db), DIMENSION_MAX));
+    }
+
+    /// The giver of a received vouch can be off the anchor chain only because of
+    /// what a fake cost them, so the history has to carry that too.
+    #[test]
+    fn an_exported_history_carries_what_a_giver_paid_for_fakes() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let [giver, newcomer, first, second] = [(); 4].map(|()| Keypair::generate());
+        enroll(&db, &station, &addr(&giver), EnrollmentBasis::Founder, 0);
+        for who in [&newcomer, &first, &second] {
+            enrolled(&db, &station, who);
+        }
+        for w in 0..8 {
+            let at = GIVEN_AT - (7 - w as i64) * WEEK;
+            settle_trade(&db, &station, &newcomer, &giver, w, at);
+        }
+        for fake in [&first, &second] {
+            vouch(&db, &giver, &addr(fake), GIVEN_AT);
+            revoke_fake(&db, &station, &addr(fake), GIVEN_AT);
+        }
+        vouch(&db, &giver, &addr(&newcomer), GIVEN_AT);
+        let c = ctx(&db, &station);
+        assert!(!c.is_anchored(&addr(&newcomer), GIVEN_AT));
+        let history = export_history_at(&db, &addr(&newcomer), &station, GIVEN_AT).unwrap();
+        assert_eq!(
+            verify_history(&history).unwrap(),
+            c.score(&addr(&newcomer), GIVEN_AT)
+        );
+    }
+
+    /// A vouch for a former fake given after it was enrolled again was never
+    /// paid for. Carrying it would show a verifier a giver anchored by it who the
+    /// station saw anchored earlier, by somebody the history leaves out.
+    #[test]
+    fn an_exported_history_anchors_nobody_the_station_does_not() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let founders = establish_members(&db, &station, 2, GIVEN_AT);
+        let [giver, other] = &founders[..] else {
+            unreachable!()
+        };
+        let [subject, cleared] = [(); 2].map(|()| Keypair::generate());
+        vouch(&db, giver, &addr(&subject), GIVEN_AT);
+        enrolled(&db, &station, &subject);
+        enrolled(&db, &station, &cleared);
+        revoke_fake(&db, &station, &addr(&cleared), GIVEN_AT);
+        enroll(&db, &station, &addr(&cleared), EnrollmentBasis::Pairing, 1);
+        vouch(&db, other, &addr(&cleared), GIVEN_AT);
+        let mut nonce = 0;
+        for w in 0..10 {
+            let at = GIVEN_AT - (10 - w) * WEEK;
+            let paid = [Some(giver), (w >= 3).then_some(&cleared)];
+            for to in paid.into_iter().flatten() {
+                settle_trade(&db, &station, &subject, to, nonce, at);
+                nonce += 1;
+            }
+        }
+        vouch(&db, &cleared, &addr(&subject), GIVEN_AT);
+        vouch(&db, giver, &addr(&cleared), GIVEN_AT);
+        let c = ctx(&db, &station);
+        assert!(!c.is_anchored(&addr(&subject), GIVEN_AT));
+        let history = export_history_at(&db, &addr(&subject), &station, GIVEN_AT).unwrap();
+        assert_eq!(
+            verify_history(&history).unwrap(),
+            c.score(&addr(&subject), GIVEN_AT)
+        );
+    }
+
+    #[test]
+    fn who_pays_for_a_fake() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let founders = establish_members(&db, &station, 4, GIVEN_AT);
+        let [root, above, early, trader] = &founders[..] else {
+            unreachable!()
+        };
+        let fake = Keypair::generate();
+        vouch(&db, early, &addr(&fake), GIVEN_AT);
+        enrolled(&db, &station, &fake);
+        let newcomer = Keypair::generate();
+        enrolled(&db, &station, &newcomer);
+        vouch(&db, above, &addr(root), GIVEN_AT);
+        vouch(&db, root, &addr(&fake), GIVEN_AT);
+        let unproven = Keypair::generate();
+        enrolled(&db, &station, &unproven);
+        vouch(&db, &unproven, &addr(&fake), GIVEN_AT);
+        for w in 0..10 {
+            let at = GIVEN_AT - (9 - w as i64) * WEEK;
+            settle_trade(&db, &station, trader, &unproven, 100 + w, at);
+        }
+        vouch(&db, trader, &addr(&fake), GIVEN_AT);
+        let tail = AppendLog::new(&db).tail().unwrap().unwrap().seq;
+        let attestation = |c: &ScoringContext, who: &Keypair| {
+            c.score_raw(&addr(who), GIVEN_AT).attestation_accuracy
+        };
+        let everyone = [root, above, early, trader, &unproven];
+        let before: Vec<f32> = everyone
+            .map(|who| attestation(&ctx(&db, &station), who))
+            .to_vec();
+
+        revoke_fake(&db, &station, &addr(&fake), GIVEN_AT);
+        let c = ctx(&db, &station);
+        let lost: Vec<bool> = everyone
+            .iter()
+            .zip(&before)
+            .map(|(who, before)| attestation(&c, who) < *before)
+            .collect();
+        assert_eq!(lost, [true, false, false, true, true]);
+        let mut charged = c.vouchers_of(&addr(&fake));
+        charged.sort_unstable_by_key(|a| a.public_key().to_bytes());
+        let mut said: Vec<Address> = [root, trader, &unproven].map(addr).to_vec();
+        said.sort_unstable_by_key(|a| a.public_key().to_bytes());
+        assert_eq!(charged, said);
+
+        let past = ScoringContext::new(&db, &station.public_key(), tail).unwrap();
+        for (who, before) in everyone.iter().zip(&before) {
+            assert!(approx(attestation(&past, who), *before));
+        }
+        let history = export_history_at(&db, &addr(root), &station, GIVEN_AT).unwrap();
+        assert_eq!(
+            verify_history(&history).unwrap(),
+            c.score(&addr(root), GIVEN_AT)
+        );
+    }
+
+    #[test]
+    fn enrolling_a_former_fake_again_starts_what_the_charge_held_back() {
+        let w = waiting();
+        for n in 0..7 {
+            let at = GIVEN_AT + (n as i64 + 1) * WEEK;
+            settle_trade(&w.db, &w.station, &w.giver, &w.partner, n, at);
+        }
+        let fake = Keypair::generate();
+        enrolled(&w.db, &w.station, &fake);
+        vouch(&w.db, &w.giver, &addr(&fake), GIVEN_AT);
+        revoke_fake(&w.db, &w.station, &addr(&fake), GIVEN_AT);
+        for n in 0..3 {
+            let at = GIVEN_AT + (n as i64 + 8) * WEEK;
+            settle_trade(&w.db, &w.station, &w.partner, &w.giver, n, at);
+        }
+        let now = GIVEN_AT + 10 * WEEK;
+        assert!(!ctx(&w.db, &w.station).is_anchored(&addr(&w.newcomer), now));
+        enroll(
+            &w.db,
+            &w.station,
+            &addr(&fake),
+            EnrollmentBasis::Pairing,
+            now,
+        );
+        assert!(ctx(&w.db, &w.station).is_anchored(&addr(&w.newcomer), now));
+    }
+
+    #[test]
     fn a_vouch_that_can_never_count_says_so() {
         let db = fresh_db();
         let station = Keypair::generate();
@@ -2277,6 +2533,7 @@ mod tests {
         Vouch(usize, usize),
         Retire(usize),
         Revoke(usize),
+        Fake(usize),
         Enroll(usize),
         PaysNobody(usize),
     }
@@ -2286,6 +2543,7 @@ mod tests {
             8 => (0usize..6, 0usize..6).prop_map(|(a, b)| Happens::Vouch(a, b)),
             1 => (0usize..6).prop_map(Happens::Retire),
             1 => (0usize..6).prop_map(Happens::Revoke),
+            2 => (0usize..6).prop_map(Happens::Fake),
             2 => (0usize..6).prop_map(Happens::Enroll),
             6 => (0usize..6).prop_map(Happens::PaysNobody),
         ]
@@ -2353,6 +2611,7 @@ mod tests {
                         Happens::PaysNobody(m) => resting[m] = true,
                         Happens::Retire(m) => retire(&db, &station, &addr(&members[m]), now),
                         Happens::Revoke(m) => revoke(&db, &station, &addr(&members[m]), now),
+                        Happens::Fake(m) => revoke_fake(&db, &station, &addr(&members[m]), now),
                         Happens::Enroll(m) => {
                             enroll(
                                 &db,

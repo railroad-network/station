@@ -416,6 +416,7 @@ There are two endings, and you have to say which:
 | Use it for | A lost phone that cannot be recovered, a stolen one someone else can open (§4.3), someone who left, someone who died | A fake, or a second key for one person |
 | The key | Spends only what it holds, vouches for nobody, joins no electorate or jury pool drawn afterwards | The same |
 | The people it vouched for | **Keep their place** | Lose it, unless someone else's vouch holds them |
+| The people who vouched for it | Lose nothing | Lose standing |
 
 Both show what would change and then ask: the vouches the key gave in the last
 30 days, who would stop being established or be held to the newcomer limit
@@ -426,6 +427,28 @@ member's own stands after a retirement.
 
 `--revoke-fake` is your statement, on the community's log, that the key is not
 a real, separate person. Use it only when that is what you mean.
+
+**`--revoke-fake` costs everyone who vouched for the key** (ADR-0051). Each
+loses what one upheld dispute costs, 0.5 of attestation accuracy, and what those
+vouches earned. A vouch that had not started to count costs the same. The
+command lists them and marks who stops being established.
+
+- **Do not end a fake just before a vote opens** unless it cannot wait. In a
+  young community one ending can take the vote from several members and
+  founders, usually for a week or two, and a vote opened meanwhile goes on
+  without them. Waiting has its price too: a vote that opens first counts the
+  fake.
+- **A member cannot have themselves declared a fake.** Somebody who wants to
+  leave, or says they should not have joined, is retired. Their asking is no
+  evidence, and their vouchers would pay for it.
+- **If you were wrong, enroll the same key again** (`station enroll <addr>`).
+  The cost ends. The vouches the revocation voided do not come back, so people
+  need to vouch again.
+- **Tell the members it charges**, and why. Nothing else tells them.
+- **This is a large power in one pair of hands.** The log shows the key, that it
+  was ended as a fake, and when. It holds no reason and no evidence. Members
+  have no appeal in the app: they can ask you, and you can enroll the key again.
+  Agree with your organizers how you decide a key is a fake before you need to.
 
 **What an ending does not take away.** Either way:
 
@@ -720,6 +743,8 @@ trusted people, each with their own phone or wallet, is a good shape for a
 starts by itself once they are vouched for and reach 2.0 (ADR‑0050), so nobody
 has to vouch twice. Ask founders and members to vouch for the people they know
 as soon as those people are paired: a vouch given before pairing never counts.
+Tell them to vouch only for someone they know to be a real, separate person: a
+key you later end as a fake costs everyone who vouched for it (section 2.3).
 Nobody can open the door until a founder reaches 2.0, and standing comes from
 being paid as well as from paying, so **founders need to be paid most weeks,
 not only to pay**. `rrn wallet vouch` says whether a vouch counts yet; the

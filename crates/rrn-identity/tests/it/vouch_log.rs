@@ -22,7 +22,7 @@ fn identity_a_vouches_for_identity_b() {
     assert_eq!(log.verify_chain().unwrap(), 0, "log starts empty");
 
     // Alice vouches for Bob; the vouch is appended.
-    let vouch = create_vouch(&alice, &bob_addr, "demo-community", "known in person", 500);
+    let vouch = create_vouch(&alice, &bob_addr, "demo-community", "known in person");
     let entry = append_vouch(&mut log, vouch, 1_000).unwrap();
 
     // Exactly one entry, and the chain verifies.
@@ -38,5 +38,5 @@ fn identity_a_vouches_for_identity_b() {
     let decoded: Vouch = from_canonical_bytes(&stored.payload.bytes).unwrap();
     assert_eq!(decoded.subject, bob_addr);
     assert_eq!(decoded.body.community, "demo-community");
-    assert_eq!(decoded.body.reputation_stake_centi, 500);
+    assert_eq!(decoded.body.reputation_stake_centi, 0);
 }

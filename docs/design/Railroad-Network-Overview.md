@@ -368,6 +368,13 @@ Internal reputation model:
 | **Time and consistency** | A 4.5 score held over 3 years is worth more than a 4.8 score from last month. Naturally resists reputation laundering. |
 | **Vouching accuracy** | When you vouch for a new member who turns out to be fraudulent, your score is penalized. Incentivizes careful vouching. |
 
+> **Updated 2027-01-01 (ADR-0051).** Vouching accuracy and the reputation stake
+> of 5.4 are built in this form. When the operator ends a member's enrollment as
+> a fake, each member who had vouched for that key loses what one upheld dispute
+> costs, and what the vouch earned. The stake is that fixed cost: a voucher
+> chooses no amount. A fake is what the operator states it to be; no fraud
+> detection is built.
+
 ### 5.3 The Universal Scoring Algorithm
 
 **Critical design decision**: the reputation scoring algorithm is a protocol-level standard, not community-configurable. One algorithm runs the same everywhere. Communities cannot relax their standards to attract high-reputation members from other communities — this would create a race to the bottom and enable regulatory arbitrage.
@@ -422,11 +429,13 @@ When you join a community, existing members vouch for you by cryptographically s
   "vouched": "rrn1x9f2cw8...",
   "community": "blue_ridge_collective",
   "statement": "I attest this key belongs to a real, unique individual known to this community.",
-  "reputation_stake": 0.5,
+  "reputation_stake": 0,
   "timestamp": 1934961780,
   "signature": "8b3f..."
 }
 ```
+
+*(The stake field is signed as zero and read by nothing: ADR-0051.)*
 
 *(Example payloads in this document are shown as JSON for readability. The wire format is canonical CBOR (`dcbor`), identities are bech32m `rrn1...` addresses, and times are Unix seconds as signed 64-bit integers.)*
 

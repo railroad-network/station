@@ -185,7 +185,7 @@ async fn replica_converges_on_a_log_longer_than_one_page() {
             let voucher = Keypair::generate();
             let subject = Address::from_public_key(Keypair::generate().public_key());
             log.append(
-                create_vouch(&voucher, &subject, "c", &format!("seed {i}"), 0),
+                create_vouch(&voucher, &subject, "c", &format!("seed {i}")),
                 1_000,
             )
             .unwrap();

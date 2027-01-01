@@ -228,7 +228,7 @@ async fn run() {
     client
         .call(
             "vouch",
-            serde_json::json!({ "subject": b_addr.to_string(), "statement": "known good", "stake_centi": 0 }),
+            serde_json::json!({ "subject": b_addr.to_string(), "statement": "known good" }),
         )
         .await
         .unwrap();

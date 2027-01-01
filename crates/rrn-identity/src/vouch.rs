@@ -4,15 +4,16 @@
 //! individual — the social primitive the whole web-of-trust is built from. Per
 //! the design doc (§6.2.2) a vouch carries the voucher (the signer), the
 //! vouched-for key (the attestation `subject`), a community, a free-text
-//! statement, and a reputation stake.
+//! statement, and a reputation stake field.
 //!
 //! # Phase 0 scope
 //!
 //! `community` is just a string placeholder — community identity is fleshed out
-//! in Phase 1. `reputation_stake_centi` is recorded but not *enforced*: there is
-//! no reputation system yet, so a stake of 0 is accepted (a UI may warn). And
-//! vouches are append-only; revocation is a separate, future attestation kind,
-//! not a mutation of an existing vouch.
+//! in Phase 1. Nothing reads `reputation_stake_centi`: what vouching for a fake
+//! costs is fixed (ADR-0051). It stays in the record, so that vouches already
+//! signed with a value still decode and verify. Vouches are append-only;
+//! revocation is a separate, future attestation kind, not a mutation of an
+//! existing vouch.
 
 use dcbor::prelude::*;
 use rrn_crypto::keypair::Keypair;
@@ -41,12 +42,12 @@ pub struct VouchBody {
     /// The voucher's free-text statement about the vouched-for individual.
     pub statement: String,
     /// Reputation staked on this vouch, in centipoints (1 point = 100
-    /// centipoints). Recorded but not enforced in Phase 0.
+    /// centipoints). Signed as 0 and read by nothing (ADR-0051).
     pub reputation_stake_centi: u64,
 }
 
 /// A vouch attestation: who is vouched for (`subject`), in which community, with
-/// what statement and stake.
+/// what statement.
 pub type Vouch = Attestation<VouchKind, VouchBody>;
 
 /// A [`Vouch`] signed by the voucher.
@@ -128,21 +129,16 @@ pub fn check_issued_at(issued_at: i64, now: i64, tolerance_secs: i64) -> Result<
 /// `issued_at` is the current Unix time; the vouch does not expire
 /// (`expires_at = None`). A station stamps with its injected clock through
 /// [`create_vouch_at`] instead, so the instant it stamps is the one it checks.
+///
+/// The record's `reputation_stake_centi` is always signed as 0: what a vouch
+/// can cost is fixed, not chosen (ADR-0051).
 pub fn create_vouch(
     voucher: &Keypair,
     vouched: &Address,
     community: &str,
     statement: &str,
-    stake_centi: u64,
 ) -> SignedVouch {
-    create_vouch_at(
-        voucher,
-        vouched,
-        community,
-        statement,
-        stake_centi,
-        now_secs(),
-    )
+    create_vouch_at(voucher, vouched, community, statement, now_secs())
 }
 
 /// [`create_vouch`] with the issue time given rather than read from the
@@ -152,7 +148,6 @@ pub fn create_vouch_at(
     vouched: &Address,
     community: &str,
     statement: &str,
-    stake_centi: u64,
     issued_at: i64,
 ) -> SignedVouch {
     let vouch = Attestation {
@@ -160,7 +155,7 @@ pub fn create_vouch_at(
         body: VouchBody {
             community: community.to_string(),
             statement: statement.to_string(),
-            reputation_stake_centi: stake_centi,
+            reputation_stake_centi: 0,
         },
         subject: *vouched,
         issued_at,
@@ -260,7 +255,7 @@ mod tests {
     fn create_vouch_at_stamps_the_given_instant() {
         let kp = Keypair::generate();
         let subject = Address::from_public_key(Keypair::generate().public_key());
-        let v = create_vouch_at(&kp, &subject, "c", "s", 0, 42);
+        let v = create_vouch_at(&kp, &subject, "c", "s", 42);
         assert_eq!(v.payload.issued_at, 42);
     }
 
@@ -274,7 +269,7 @@ mod tests {
     fn create_sign_append_retrieve_verify() {
         let voucher = Keypair::generate();
         let vouched = Address::from_public_key(Keypair::generate().public_key());
-        let signed = create_vouch(&voucher, &vouched, "demo", "I know this person", 250);
+        let signed = create_vouch(&voucher, &vouched, "demo", "I know this person");
         assert!(signed.verify().is_ok());
 
         let db = fresh_log_db();
@@ -290,14 +285,14 @@ mod tests {
         let decoded: Vouch = from_canonical_bytes(&fetched.payload.bytes).unwrap();
         assert_eq!(decoded, signed.payload);
         assert_eq!(decoded.subject, vouched);
-        assert_eq!(decoded.body.reputation_stake_centi, 250);
+        assert_eq!(decoded.body.reputation_stake_centi, 0);
     }
 
     #[test]
     fn tampering_with_stored_body_breaks_verification() {
         let voucher = Keypair::generate();
         let vouched = Address::from_public_key(Keypair::generate().public_key());
-        let signed = create_vouch(&voucher, &vouched, "demo", "original", 0);
+        let signed = create_vouch(&voucher, &vouched, "demo", "original");
 
         let db = fresh_log_db();
         let mut log = AppendLog::new(&db);
@@ -315,7 +310,7 @@ mod tests {
         let voucher = Keypair::generate();
         let other = Keypair::generate();
         let vouched = Address::from_public_key(Keypair::generate().public_key());
-        let signed = create_vouch_at(&voucher, &vouched, "demo", "known", 0, 10);
+        let signed = create_vouch_at(&voucher, &vouched, "demo", "known", 10);
 
         let db = fresh_log_db();
         let mut log = AppendLog::new(&db);
@@ -323,7 +318,7 @@ mod tests {
         let resent = append_vouch(&mut log, signed, 1_060).unwrap();
         assert_eq!(resent.seq, first.seq);
 
-        let theirs = create_vouch_at(&other, &vouched, "demo", "known", 0, 10);
+        let theirs = create_vouch_at(&other, &vouched, "demo", "known", 10);
         assert_eq!(append_vouch(&mut log, theirs, 1_061).unwrap().seq, 2);
         assert_eq!(log.tail().unwrap().unwrap().seq, 2);
     }
@@ -332,7 +327,7 @@ mod tests {
     fn zero_stake_is_accepted() {
         let voucher = Keypair::generate();
         let vouched = Address::from_public_key(Keypair::generate().public_key());
-        let signed = create_vouch(&voucher, &vouched, "demo", "no stake", 0);
+        let signed = create_vouch(&voucher, &vouched, "demo", "no stake");
         assert!(signed.verify().is_ok());
     }
 }

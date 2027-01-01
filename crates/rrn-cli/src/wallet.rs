@@ -435,15 +435,16 @@ pub enum WalletCmd {
         cmd: WalletDisputeCmd,
     },
     /// Vouch for another member (online only — needs the station reachable).
+    ///
+    /// Vouch only for someone you know to be a real, separate person. If the
+    /// operator ends the key as a fake, you lose standing for having vouched,
+    /// and the reply says what this vouch could cost you (ADR-0051).
     Vouch {
         /// The `rrn1…` address to vouch for.
         address: String,
         /// The attestation statement.
         #[arg(long)]
         statement: String,
-        /// The reputation stake, in Commons.
-        #[arg(long)]
-        stake: String,
     },
     /// Headroom certificates (ADR-0021): request, import, list, return.
     Cert {
@@ -749,11 +750,9 @@ async fn run_wallet_cmd(
             choice,
         } => wallet.cmd_vote(fmt, &proposal_id, choice.into()),
         WalletCmd::Dispute { cmd } => wallet.cmd_dispute(fmt, cmd).await,
-        WalletCmd::Vouch {
-            address,
-            statement,
-            stake,
-        } => wallet.cmd_vouch(fmt, &address, &statement, &stake).await,
+        WalletCmd::Vouch { address, statement } => {
+            wallet.cmd_vouch(fmt, &address, &statement).await
+        }
         WalletCmd::Cert { cmd } => wallet.cmd_cert(fmt, cmd).await,
         WalletCmd::Equivocation { cmd } => wallet.cmd_equivocation(fmt, cmd).await,
         WalletCmd::Export {
@@ -2760,21 +2759,13 @@ impl Wallet {
         )
     }
 
-    async fn cmd_vouch(
-        &self,
-        fmt: Format,
-        address: &str,
-        statement: &str,
-        stake: &str,
-    ) -> Result<()> {
+    async fn cmd_vouch(&self, fmt: Format, address: &str, statement: &str) -> Result<()> {
         // Vouches are online-only and never chained into the outbox (ADR-0028):
         // a vouch is not nonce-tracked, and making it DTN-routable is a
         // reputation/sybil change out of scope here.
         let subject: Address = address
             .parse()
             .map_err(|_| anyhow!("invalid address {address:?}"))?;
-        let stake_centi = u64::try_from(crate::parse_amount(stake)?)
-            .map_err(|_| anyhow!("stake must be non-negative"))?;
         if statement.len() > MAX_VOUCH_STATEMENT_BYTES {
             bail!(
                 "vouch statement is {} bytes; the limit is {MAX_VOUCH_STATEMENT_BYTES}",
@@ -2782,7 +2773,7 @@ impl Wallet {
             );
         }
         let keypair = self.unlock()?;
-        let signed = create_vouch(&keypair, &subject, VOUCH_COMMUNITY, statement, stake_centi);
+        let signed = create_vouch(&keypair, &subject, VOUCH_COMMUNITY, statement);
         let frame = channel_frame(&signed);
         // Submit directly; refuse cleanly when offline.
         let client = self
@@ -2801,11 +2792,15 @@ impl Wallet {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        crate::say_why_a_vouch_does_not_count(fmt, &result);
-        let effect = result.get("effect").cloned().unwrap_or_default();
+        crate::say_what_a_vouch_does(fmt, &result);
+        let field = |key: &str| result.get(key).cloned().unwrap_or_default();
         crate::emit(
             fmt,
-            &json!({ "vouch_id": vouch_id, "effect": effect }),
+            &json!({
+                "vouch_id": vouch_id,
+                "effect": field("effect"),
+                "fake_cost_centi": field("fake_cost_centi"),
+            }),
             |v| Ok(crate::s(v, "vouch_id")),
         )
     }

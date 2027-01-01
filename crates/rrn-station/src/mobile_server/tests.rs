@@ -320,7 +320,6 @@ fn append_long_vouch(db: &Database, subject: Address, statement_bytes: usize) {
         &subject,
         "rrn-phase0",
         &"x".repeat(statement_bytes),
-        0,
         NOW,
     );
     AppendLog::new(db).append(vouch, NOW).unwrap();

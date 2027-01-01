@@ -726,7 +726,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
         .unwrap();
     assert_eq!(vouch_event["vouch"]["vouch_id"], vouch_id);
     assert_eq!(vouch_event["vouch"]["voucher_address"], mobile_addr);
-    assert_eq!(vouch_event["vouch"]["stake_centi"], 50);
+    assert!(vouch_event["vouch"].get("stake_centi").is_none());
     assert!(
         vouch_event.get("transaction").is_none(),
         "a vouch event carries no transaction row"
@@ -830,7 +830,7 @@ async fn authenticated_channel_happy_path_and_rejections() {
     assert_eq!(row["vouch_id"], vouch_id, "same content address as submit");
     assert_eq!(row["voucher_address"], mobile_addr);
     assert_eq!(row["subject_address"], receiver_addr.to_string());
-    assert_eq!(row["stake_centi"], 50);
+    assert!(row.get("stake_centi").is_none());
 
     // The subject lists the same vouch under `received`, nothing under `given`.
     let req = sealed_request(

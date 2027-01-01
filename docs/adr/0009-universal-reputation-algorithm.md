@@ -327,3 +327,9 @@ never count, and confirmations count at the station-signed `settled_at` (§7–�
 [ADR-0046](0046-only-a-false-confirmation-costs-standing.md) says whom an upheld
 dispute counts against in attestation accuracy, and counts at most one a week for
 each pair of confirmer and proposer. Weights, sizes and decay are unchanged.
+
+## Amended by ADR-0051 (Accepted, 2027-01-01)
+
+[ADR-0051](0051-vouching-for-a-fake-costs-standing.md) makes vouching for a key that is later ended as a fake cost
+the voucher attestation accuracy, and what those vouches earned. The stake a
+vouch record carries is read by nothing.
