@@ -62,6 +62,10 @@ pub const DEFAULT_PINNED_RNSD_VERSION: &str = "1.5";
 /// hold back a link handshake for the whole window, and the link can time out.
 const SHORT_AIRTIME_LIMIT_PERCENT: f64 = 33.0;
 
+/// Reticulum's default `announce_cap`, the percentage of an interface's bit rate
+/// it may spend repeating other stations' announcements.
+const DEFAULT_ANNOUNCE_CAP_PERCENT: f64 = 2.0;
+
 /// The generated Reticulum config file name within the sidecar's config dir.
 /// (`rnsd --config <dir>` reads `<dir>/config`.)
 pub const RETICULUM_CONFIG_FILE: &str = "config";
@@ -593,6 +597,9 @@ pub fn render_reticulum_config(
 
     let long = lora.duty_cycle_percent;
     let short = long.max(SHORT_AIRTIME_LIMIT_PERCENT);
+    // Half the limit at most, so that however many stations are heard their
+    // repeats cannot use up the radio's hour.
+    let announce_cap = (long / 2.0).min(DEFAULT_ANNOUNCE_CAP_PERCENT);
     match &lora.rnode {
         Some(r) => {
             // Physical LoRa radio (ADR-0013). RNS RNodeInterface keys, verified
@@ -610,7 +617,8 @@ pub fn render_reticulum_config(
                  spreadingfactor = {sf}\n    \
                  codingrate = {cr}\n    \
                  airtime_limit_long = {long}\n    \
-                 airtime_limit_short = {short}\n\n",
+                 airtime_limit_short = {short}\n    \
+                 announce_cap = {announce_cap}\n\n",
                 port = r.port,
                 freq = r.frequency_hz,
                 bw = r.bandwidth_hz,
@@ -641,7 +649,8 @@ pub fn render_reticulum_config(
                  #    spreadingfactor = 8\n  \
                  #    codingrate = 5\n  \
                  #    airtime_limit_long = {long}\n  \
-                 #    airtime_limit_short = {short}\n\n",
+                 #    airtime_limit_short = {short}\n  \
+                 #    announce_cap = {announce_cap}\n\n",
             ));
         }
     }
