@@ -10,6 +10,7 @@
 use std::collections::BTreeSet;
 
 use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::Keypair;
@@ -1937,13 +1938,12 @@ fn cached_reads_equal_fresh_reads_of_upheld_disputes() {
     }
 }
 
-proptest! {
-    #![proptest_config(cases(4))]
-
-    #[test]
-    fn cached_reads_equal_fresh_reads_at_every_prefix(
-        steps in proptest::collection::vec((step(), between()), 20..40),
-    ) {
+#[test]
+fn cached_reads_equal_fresh_reads_at_every_prefix() {
+    // Not `proptest!`, which lays `PROPTEST_CASES` back over the capped count.
+    let mut runner = TestRunner::new(cases(4));
+    let script = proptest::collection::vec((step(), between()), 20..40);
+    let outcome = runner.run(&script, |steps| {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("station.db");
         let mut cached = Database::open(&path).unwrap();
@@ -1962,8 +1962,8 @@ proptest! {
         let opening = tail(&plain);
 
         for (i, (step, between)) in steps.iter().enumerate() {
-            script.now += [60, 60, 60, 600, 3_600, 86_400, 3 * 86_400, 8 * 86_400]
-                [step.gap as usize];
+            script.now +=
+                [60, 60, 60, 600, 3_600, 86_400, 3 * 86_400, 8 * 86_400][step.gap as usize];
             let mut on_plain = script.clone();
             let answered = apply(&cached, &cast, &mut script, step);
             let expected = apply(&plain, &cast, &mut on_plain, step);
@@ -2036,5 +2036,9 @@ proptest! {
                 .collect()
         };
         prop_assert_eq!(payloads(&cached), payloads(&plain));
+        Ok(())
+    });
+    if let Err(failure) = outcome {
+        panic!("{failure}\n{runner}");
     }
 }

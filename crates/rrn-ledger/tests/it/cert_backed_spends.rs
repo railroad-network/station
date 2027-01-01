@@ -1045,7 +1045,7 @@ proptest! {
     // (`PROPTEST_CASES=1024 cargo nextest run -p rrn-ledger --test
     // cert_backed_spends`, run by `scripts/test-deep.sh`) still exercises the
     // full 1024-case acceptance budget. The case count is moved, never lowered:
-    // `PROPTEST_CASES=N` overrides this default for every property test.
+    // `PROPTEST_CASES=N` overrides this default.
     #![proptest_config(cases(32))]
 
     /// After every admitted operation, in any interleaving, every member's

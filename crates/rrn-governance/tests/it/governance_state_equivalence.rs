@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use dcbor::prelude::*;
 use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{Keypair, PublicKey, SecretKey};
 use rrn_crypto::serialize::from_canonical_bytes;
@@ -42,7 +43,20 @@ fn cases(default_cases: u32) -> ProptestConfig {
         .map_or(default_cases, |asked: u32| asked.min(MAX_CASES));
     ProptestConfig {
         cases,
+        source_file: Some(file!()),
         ..ProptestConfig::default()
+    }
+}
+
+/// Not `proptest!`, which lays `PROPTEST_CASES` back over the capped count.
+fn check<S: Strategy>(plans: S, test: impl Fn(S::Value)) {
+    let mut runner = TestRunner::new(cases(32));
+    let outcome = runner.run(&plans, |plan| {
+        test(plan);
+        Ok(())
+    });
+    if let Err(failure) = outcome {
+        panic!("{failure}\n{runner}");
     }
 }
 
@@ -1247,11 +1261,9 @@ fn probe_instants(world: &World) -> Vec<i64> {
     nows
 }
 
-proptest! {
-    #![proptest_config(cases(32))]
-
-    #[test]
-    fn state_matches_reference(plan in plan_strategy(6..16)) {
+#[test]
+fn state_matches_reference() {
+    check(plan_strategy(6..16), |plan| {
         let mut world = World::new(&plan);
         for op in &plan.ops {
             world.apply(op);
@@ -1259,10 +1271,12 @@ proptest! {
         world.finish(&plan);
         let state = GovernanceState::derive(&world.db, &world.st()).unwrap();
         assert_matches_reference(&world, &state, &probe_instants(&world));
-    }
+    });
+}
 
-    #[test]
-    fn memo_reuse_matches_a_fresh_derivation(plan in plan_strategy(8..20)) {
+#[test]
+fn memo_reuse_matches_a_fresh_derivation() {
+    check(plan_strategy(8..20), |plan| {
         let mut world = World::new(&plan);
         let (first, second) = plan.ops.split_at(plan.ops.len() / 2);
         for op in first {
@@ -1284,7 +1298,7 @@ proptest! {
         let fresh = GovernanceState::derive(&world.db, &st).unwrap();
         let memoized = GovernanceState::derive_with(&world.db, &st, later, &mut memo).unwrap();
         assert_same(&world, &memoized, &fresh, &[world.now, later]);
-    }
+    });
 }
 
 fn touch(state: &GovernanceState<'_>, now: i64) {
