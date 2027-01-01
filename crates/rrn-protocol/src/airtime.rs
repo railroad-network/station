@@ -114,27 +114,12 @@ pub fn bundle_priority(bundle: &crate::bundle::Bundle) -> Priority {
 /// The sustained rate and burst ceiling a [`PacedSender`] paces to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AirtimeBudget {
-    /// Long-run bytes/second the carrier may sustain (raw rate × duty cycle).
+    /// Long-run bytes/second the sender paces to.
     pub sustained_bytes_per_sec: f64,
     /// The token-bucket ceiling in bytes — the largest burst allowed after an
     /// idle period, and (necessarily) the largest single frame that can ever be
     /// sent on this budget.
     pub burst_bytes: u32,
-}
-
-impl AirtimeBudget {
-    /// Derives a budget from a raw carrier rate and a duty-cycle **percentage**
-    /// (`1.0` = 1%): `sustained = raw × duty / 100`. Burst is passed through.
-    pub fn from_duty_cycle(
-        raw_bytes_per_sec: f64,
-        duty_cycle_percent: f64,
-        burst_bytes: u32,
-    ) -> Self {
-        Self {
-            sustained_bytes_per_sec: raw_bytes_per_sec * duty_cycle_percent / 100.0,
-            burst_bytes,
-        }
-    }
 }
 
 /// Per-queue depth caps (in whole frames). Defaults are generous for the economic
@@ -574,14 +559,6 @@ mod tests {
         ] {
             assert_eq!(classify(k), Priority::Bulk, "{k}");
         }
-    }
-
-    #[test]
-    fn duty_cycle_derivation() {
-        // 250 raw B/s at 1% duty → 2.5 sustained B/s (the design's LoRa figure).
-        let b = AirtimeBudget::from_duty_cycle(250.0, 1.0, 500);
-        assert_eq!(b.sustained_bytes_per_sec, 2.5);
-        assert_eq!(b.burst_bytes, 500);
     }
 
     #[test]
