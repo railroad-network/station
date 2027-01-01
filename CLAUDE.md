@@ -93,7 +93,7 @@ station/
 │   ├── adr/                    # ADRs, MADR format — the locked-decision record
 │   ├── threat-model.md         # living STRIDE document, grown per milestone
 │   ├── security/               # audit-2026-08.md, audit-2026-10.md, phase-2-redteam.md
-│   ├── spec/                   # wire formats: qr-payloads, dtn-bundles, sms-carrier, vmk-boot-ceremony
+│   ├── spec/                   # wire formats: qr-payloads, dtn-bundles, sealed-delivery, sms-carrier, vmk-boot-ceremony
 │   ├── community-setup.md      # operator runbook (Parts 1–6 + command appendix)
 │   ├── background-reliability.md   # phones syncing when the app is closed, per vendor
 │   ├── lora-radio-bringup.md   # RNode LoRa radio from unflashed hardware to station traffic
@@ -108,7 +108,7 @@ station/
 │   ├── rrn-governance/         # ADR-0012 charter, proposals, statutes, votes, tally; emergency mode (ADR-0023/0027)
 │   ├── rrn-dispute/            # ADR-0014 sortition, panels, verdicts, escalation; equivocation cases (ADR-0025)
 │   ├── rrn-marketplace/        # ADR-0010 listings, needs, inquiries, contracts, search
-│   ├── rrn-protocol/           # ADR-0020 outbox chains, bundles, receipts, framing, airtime budget, paper codecs, net bindings
+│   ├── rrn-protocol/           # ADR-0020 outbox chains, bundles, receipts, framing, airtime budget, paper codecs, net bindings, sealed delivery (ADR-0047)
 │   ├── rrn-mobile-ffi/         # uniffi surface for the mobile repo: crypto/identity + DTN/bundles/certs + recovery ceremony
 │   ├── rrn-station/            # `station` daemon: core, RPC, mobile server, DTN loop, Reticulum sidecar, SMS relay, backup/recovery, at-rest encryption
 │   └── rrn-cli/                # `rrn` binary: operator console, `rrn paper` courier tools, `rrn wallet` member wallet (ADR-0028)

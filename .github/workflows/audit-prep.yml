@@ -40,6 +40,7 @@ jobs:
           - shamir_reconstruct
           - wallet_decrypt
           - address_parse
+          - sealed_delivery
     steps:
       - uses: actions/checkout@v7.0.1
       - run: rustup toolchain install --no-self-update

@@ -9,3 +9,4 @@ mod cross_platform_dtn;
 mod cross_platform_sms_binding;
 mod framing_proptests;
 mod paper_qr;
+mod sealed_delivery;
