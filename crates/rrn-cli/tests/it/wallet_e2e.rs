@@ -5768,7 +5768,7 @@ async fn a_fork_refusal_of_an_identical_confirmation_does_not_stop_this_one() {
     )
     .await;
     let receipt = o.dir.path().join("the-other-copys.txt");
-    std::fs::write(&receipt, answered["receipt_hex"].as_str().unwrap()).unwrap();
+    std::fs::write(&receipt, answered["answers_hex"][0].as_str().unwrap()).unwrap();
     wjson(
         &o.receiver,
         &["receipts", "apply", "--in", receipt.to_str().unwrap()],
@@ -5810,7 +5810,7 @@ impl ForkedByCourier {
         )
         .await;
         let receipt = o.dir.path().join("carried-back.txt");
-        std::fs::write(&receipt, answered["receipt_hex"].as_str().unwrap()).unwrap();
+        std::fs::write(&receipt, answered["answers_hex"][0].as_str().unwrap()).unwrap();
         let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
         let said = wsaid(&o.receiver, &apply).await;
         Self {
