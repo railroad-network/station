@@ -4127,8 +4127,13 @@ pipeline enforces.
   the station holds at most 256 in all. A reply carries at most 200 events or
   1 MiB of them, oldest first, and its cursor moves only past what it carries, so
   a phone long away catches up over several requests and a failed log read loses
-  nothing. A device unpaired while waiting is answered `401` with no events.
-  *Residual risk:* every waiting request re-reads the ledger on every append, so
+  nothing. A cursor past the end of the log, as after a restore from an older
+  backup, is answered with the end of the log. A device unpaired while waiting is
+  answered `401` with no events.
+  *Residual risk:* after such a restore, a phone is not sent what was appended
+  before its next request, and an app that refuses a lower cursor keeps asking
+  from its old place, so it misses what arrives between requests until the log
+  passes that place. Every waiting request re-reads the ledger on every append, so
   the cost of an append grows with the number waiting; and members beyond 64,
   each holding four, could fill the 256 places.
 - **Slow and large uploads.** *Threat:* the listener reads a body before it can

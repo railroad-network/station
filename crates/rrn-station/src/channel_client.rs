@@ -454,9 +454,11 @@ impl ChannelClient {
             let mut raw = Vec::new();
             let mut limited = (&mut stream).take(MAX_RESPONSE_BYTES);
             let read = limited.read_to_end(&mut raw).await;
-            // A station refusing a large body answers and closes while it is
-            // still being written, so an answer outranks the failed write.
-            if sent.is_err() && raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            // A station refusing a large body answers and closes with the rest
+            // of it unread, so either the write fails or the close arrives as a
+            // reset. A refusal already here outranks that error. A success
+            // reply cut short does not.
+            if (sent.is_err() || read.is_err()) && is_refusal(&raw) {
                 return Ok(raw);
             }
             sent?;
@@ -487,6 +489,13 @@ impl ChannelClient {
             .ok_or(ChannelClientError::Malformed)?;
         Ok((status, resp_body))
     }
+}
+
+/// Whether `raw` holds the whole head of a response other than `200`.
+fn is_refusal(raw: &[u8]) -> bool {
+    raw.starts_with(b"HTTP/1.1 ")
+        && !raw.starts_with(b"HTTP/1.1 200")
+        && raw.windows(4).any(|w| w == b"\r\n\r\n")
 }
 
 fn refusal(status: u16, body: &[u8]) -> ChannelClientError {

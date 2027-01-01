@@ -449,19 +449,26 @@ async fn a_large_body_is_refused_when_no_place_comes_free_in_time() {
 }
 
 #[tokio::test]
-async fn the_command_line_client_reads_a_refusal_sent_while_it_is_still_writing() {
+async fn the_command_line_client_reads_a_refusal_of_a_large_body() {
     let member = Keypair::generate();
     let rig = Disk::new().serve(&[], LONG_HOLD, limits(), |_| {}).await;
     let _stalled = stall_large(rig.addr).await;
     pause().await;
 
+    // The station closes with the body unread, which the client meets as a
+    // failed write or a reset read according to how much fitted in the socket
+    // buffers. That varies from call to call, so try several sizes often.
     let client = ChannelClient::new(rig.addr.to_string(), rig.station_pk);
-    let params = serde_json::json!({ "pad": "x".repeat(2_000_000) });
-    let refused = client.call(&member, "balance", &params, 1, NOW).await;
-    assert!(
-        matches!(refused, Err(ChannelClientError::Http { status: 503, .. })),
-        "{refused:?}"
-    );
+    for size in [300_000, 400_000, 500_000, 2_000_000] {
+        let params = serde_json::json!({ "pad": "x".repeat(size) });
+        for attempt in 0..10 {
+            let refused = client.call(&member, "balance", &params, 1, NOW).await;
+            assert!(
+                matches!(refused, Err(ChannelClientError::Http { status: 503, .. })),
+                "{size} bytes, attempt {attempt}: {refused:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

@@ -111,9 +111,13 @@ pub struct EventPage {
     /// The events, at most [`MAX_EVENTS_PER_REPLY`] of them.
     pub events: Vec<Event>,
     /// The log seq the member's cursor may move to: everything relevant to them
-    /// up to here is in this page or one before it. A cursor past the end of the
-    /// log, as after a station is restored from an older backup, comes back to
-    /// the end. It stays at `after_seq` when nothing could be read.
+    /// up to here is in this page or one before it. It stays at `after_seq` when
+    /// nothing could be read.
+    ///
+    /// The exception is a cursor past the end of the log, as after a station is
+    /// restored from an older backup: it comes back to the end, and what was
+    /// appended between the restore and this read is not sent. The number alone
+    /// cannot say where the restored log began.
     pub cursor: u64,
     /// Why the read fell short, if it did. Returned rather than logged because a
     /// parked subscriber reads again on every append.
