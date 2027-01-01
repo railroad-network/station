@@ -13982,6 +13982,99 @@ mod tests {
         );
     }
 
+    /// A bundle of two authors is answered to each with a receipt of their own
+    /// records alone, the same bytes on every path (ADR-0047).
+    #[test]
+    fn each_author_of_a_bundle_gets_only_their_own_outcomes() {
+        let mut core = test_core();
+        let alice = Keypair::generate();
+        let bob = Keypair::generate();
+        let courier = Keypair::generate();
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let pays = member_proposal(&alice, &bob, 300, 0, 900, 900 + 1_000_000);
+        let asks = member_proposal(&bob, &alice, 200, 0, 900, 900 + 1_000_000);
+        let entries = [
+            outbox_entry(&alice, 0, zero(), &pays, 900),
+            outbox_entry(&bob, 0, zero(), &asks, 900),
+        ];
+        let station = *core.wallet.address.public_key();
+        let records: Vec<Hash> = entries.iter().map(|e| e.payload.record_hash()).collect();
+        // Who an answer opens for, and the records its receipt names.
+        let read = |answer: &str| {
+            let answer = SealedAnswer::parse(unhex(answer).unwrap()).unwrap();
+            let (reader, opened) = [(0, &alice), (1, &bob)]
+                .into_iter()
+                .find_map(|(i, m)| Some((i, answer.open(m.secret_key(), &station).ok()?)))
+                .expect("an answer opens for an author");
+            let named: Vec<Hash> = opened
+                .receipt
+                .payload
+                .outcomes
+                .iter()
+                .map(|o| o.record_hash)
+                .collect();
+            assert_eq!(named, [records[reader]]);
+            (reader, hex(&opened.receipt_bytes))
+        };
+
+        // A third member carries it over the paired channel: answers to carry,
+        // and no receipt of anyone's.
+        let bundle_hex = encode_bundle(&entries, 1000);
+        let carry = envelope(
+            &courier,
+            "bundle_submit",
+            serde_json::json!({ "bundle_hex": bundle_hex }),
+        );
+        let reply = core.route_channel_method(&carry).unwrap();
+        assert!(reply.get("receipt_hex").is_none(), "{reply}");
+        let mut carried: Vec<(usize, String)> = reply["answers_hex"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| read(a.as_str().unwrap()))
+            .collect();
+        carried.sort();
+        assert_eq!(carried.len(), 2);
+
+        // The courier fetch seals the same two receipts.
+        let fetched = call(&mut core, "receipts_fetch", serde_json::json!({}));
+        let mut by_courier: Vec<(usize, String)> = fetched["answers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| read(a["answer_hex"].as_str().unwrap()))
+            .collect();
+        by_courier.sort();
+        assert_eq!(by_courier, carried);
+
+        // So does an author's own fetch, unsealed on their sealed channel.
+        for (reader, member) in [&alice, &bob].into_iter().enumerate() {
+            let env = envelope(member, "receipts_fetch", serde_json::json!({}));
+            let mine = core.route_channel_method(&env).unwrap();
+            assert_eq!(
+                mine["receipts_hex"],
+                serde_json::json!([carried[reader].1]),
+                "{mine}"
+            );
+        }
+
+        // An author who carries it gets their own receipt, and the other's
+        // answer to carry.
+        let own = envelope(
+            &alice,
+            "bundle_submit",
+            serde_json::json!({ "bundle_hex": bundle_hex }),
+        );
+        let reply = core.route_channel_method(&own).unwrap();
+        let receipt = unhex(reply["receipt_hex"].as_str().unwrap()).unwrap();
+        let outcomes = receipt::decode_signed(&receipt).unwrap().payload.outcomes;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].record_hash, records[0]);
+        assert_eq!(reply["answers_hex"].as_array().unwrap().len(), 1);
+        assert_eq!(read(reply["answers_hex"][0].as_str().unwrap()).0, 1);
+    }
+
     /// The receipt round trip (ADR-0020 §3): Bob signs a proposal offline;
     /// a **courier** (neither transacting party) submits the bundle and fetches
     /// the receipt to carry home — bumping the fetch count but leaving it
