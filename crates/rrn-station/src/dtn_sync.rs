@@ -225,10 +225,11 @@ fn backoff_secs(base: i64, doublings: u32) -> i64 {
 /// Tuning for a [`DtnSyncer`].
 #[derive(Clone, Copy, Debug)]
 pub struct SyncConfig {
-    /// The base wait (seconds) before the receiver asks for a payload's
+    /// The least base wait (seconds) before the receiver asks for a payload's
     /// still-missing chunks, counted from the last new one, and before the sender
-    /// pokes an un-acked payload; each unanswered retry doubles it, up to
-    /// [`MAX_REQUEST_BACKOFF_SECS`].
+    /// pokes an un-acked payload. [`DtnSyncer::new`] raises it to the time the
+    /// pace takes to send two full frames; each unanswered retry doubles it, up
+    /// to [`MAX_REQUEST_BACKOFF_SECS`].
     pub resend_interval_secs: i64,
     /// How long (seconds) the sender keeps a paced payload's chunks for
     /// retransmit before giving up, if never acked. Replies use
@@ -340,8 +341,11 @@ pub struct DtnSyncer<T: FrameTransport> {
 impl<T: FrameTransport> DtnSyncer<T> {
     /// Builds a syncer over `transport`, pacing to `budget`. The pacer's clock is
     /// seeded at `now`.
-    pub fn new(transport: T, budget: AirtimeBudget, config: SyncConfig, now: i64) -> Self {
+    pub fn new(transport: T, budget: AirtimeBudget, mut config: SyncConfig, now: i64) -> Self {
         let max_frame_bytes = transport.profile().max_frame_bytes;
+        let two_frames_secs =
+            (2.0 * max_frame_bytes as f64 / budget.sustained_bytes_per_sec).ceil() as i64;
+        config.resend_interval_secs = config.resend_interval_secs.max(two_frames_secs);
         DtnSyncer {
             sender: PacedSender::with_caps(budget, config.queue_caps, now),
             reassembler: Reassembler::new(config.reassembler),
@@ -1381,7 +1385,7 @@ mod tests {
 
         evil.send(&to_station, chunks[1].clone()).unwrap();
         let mut after_progress = 0;
-        for now in day + 1..=day + 120 {
+        for now in day + 1..=day + 600 {
             station.tick(now).unwrap();
             after_progress += requests_received(&evil);
         }
