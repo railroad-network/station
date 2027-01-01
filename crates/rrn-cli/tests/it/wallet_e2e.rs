@@ -14,21 +14,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::collections::BTreeMap;
 
+use dcbor::prelude::*;
+
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::Keypair;
+use rrn_crypto::serialize::to_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_identity::recovery::ceremony::{self, RecoveryRequest};
 use rrn_identity::recovery::flow::RecoveryPackage;
 use rrn_identity::wallet::WalletContents;
+use rrn_ledger::credit::DEFAULT_CERT_VALIDITY_SECS;
 use rrn_ledger::dispute::DisputeRecord;
 use rrn_ledger::engine::Engine;
-use rrn_ledger::escrow::CertId;
+use rrn_ledger::escrow::{
+    encode_certificate_envelope, CertId, CertificateRequest, SignedCertificateRequest,
+};
 use rrn_ledger::settlement::SettlementConfig;
 use rrn_ledger::state::{LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::{SignedProposal, TransactionId, TransactionProposal};
 use rrn_protocol::bundle::{Bundle, EntryEnvelope};
 use rrn_protocol::outbox::OutboxEntry;
+use rrn_protocol::paper::{self, PaperKind, SpendVoucher};
 use rrn_protocol::receipt::{self, DeliveryReceipt, Disposition, Outcome};
 use rrn_station::rpc_client::UnixClient;
 use rrn_station::station::{Station, StationParams};
@@ -4870,4 +4877,142 @@ async fn a_late_refusal_of_an_admitted_payment_says_nothing() {
     wjson(&o.receiver, &["submit"]).await;
     assert!(o.confirmed(&tx_id));
     o.h.shutdown().await;
+}
+
+/// A certificate-backed spend of `amount_centi` the payer signed in the
+/// certificate's last hour, as the voucher file they would have handed over.
+/// The certificate was issued at `issued`, on the station's clock.
+fn voucher_from_the_past(
+    h: &Harness,
+    payer: &Keypair,
+    receiver: &str,
+    amount_centi: i64,
+    issued: i64,
+    path: &Path,
+) -> String {
+    let payer_addr = Address::from_public_key(payer.public_key());
+    let db = Database::open(&h._dir.path().join("station.db")).unwrap();
+    let wallet =
+        WalletContents::load_from_file(&h._dir.path().join("wallet.rrnwallet"), STATION_PASS)
+            .unwrap();
+    let station = Keypair::from_secret(wallet.secret_key.clone());
+    let request = CertificateRequest::new(payer_addr, 500, 0, issued);
+    let cert = Engine::new(&db, station)
+        .submit_certificate_request(SignedCertificateRequest::sign(request, payer), issued)
+        .unwrap();
+    let spend = TransactionProposal::new(
+        payer_addr,
+        receiver.parse().unwrap(),
+        amount_centi,
+        None,
+        1,
+        cert.payload.expires_at - 3_600,
+        cert.payload.expires_at,
+    )
+    .with_certificate(cert.payload.cert_id);
+    let tx_id = hex(&spend.id.to_bytes());
+    let signed = SignedProposal::sign(spend, payer);
+    let mut envelope = dcbor::Map::new();
+    envelope.insert("signer", CBOR::to_byte_string(signed.signer.to_bytes()));
+    envelope.insert("sig", CBOR::to_byte_string(signed.signature.to_bytes()));
+    envelope.insert(
+        "body",
+        CBOR::to_byte_string(to_canonical_bytes(signed.payload.clone())),
+    );
+    let voucher = SpendVoucher {
+        proposal: CBOR::from(envelope).to_cbor_data(),
+        cert: encode_certificate_envelope(&cert),
+        history: Vec::new(),
+    };
+    let lines = paper::encode_chunks(PaperKind::SpendVoucher, &voucher.encode()).unwrap();
+    std::fs::write(path, lines.join("\n") + "\n").unwrap();
+    tx_id
+}
+
+/// The station takes a certificate-backed spend for a delivery grace past the
+/// certificate's expiry, which no wallet holds, so the receiver can still
+/// confirm a voucher they first see after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_voucher_first_seen_after_its_certificate_expired_is_confirmed_with_a_warning() {
+    let now = now_secs();
+    let issued = now - DEFAULT_CERT_VALIDITY_SECS - 86_400;
+    let h = Harness::start_at(false, issued).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (payer, payer_addr) = init_wallet(dir.path(), "b", &h.station_addr).await;
+    let (receiver, receiver_addr) = init_wallet(dir.path(), "c", &h.station_addr).await;
+    socket_call(
+        &h.client(),
+        "enroll",
+        serde_json::json!({ "address": payer_addr }),
+    )
+    .await;
+    let voucher = dir.path().join("voucher.txt");
+    let tx_id = voucher_from_the_past(
+        &h,
+        &member_key(&payer),
+        &receiver_addr,
+        200,
+        issued,
+        &voucher,
+    );
+    h.station.clock().set(now);
+    pair_and_confirm(&h, &receiver, &receiver_addr).await;
+    wjson(&receiver, &["sync"]).await;
+
+    let said = wsaid(&receiver, &["confirm", "--from", voucher.to_str().unwrap()]).await;
+
+    for needed in ["expired", "may refuse", "not paid until", "receipt"] {
+        assert!(said.contains(needed), "no {needed:?} in: {said}");
+    }
+    assert_eq!(pending_rows(&receiver, &receiver_addr), 2);
+    wjson(&receiver, &["submit"]).await;
+    let id = TransactionId(Hash::from_bytes(
+        rrn_station::core::unhex(&tx_id)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    ));
+    assert!(matches!(
+        station_ledger(&h).get(&id),
+        Some(TransactionState::Confirmed { .. } | TransactionState::Settled { .. })
+    ));
+    h.shutdown().await;
+}
+
+/// An expired certificate excuses the expiry only: the voucher's other checks
+/// still run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_voucher_over_its_cap_is_still_refused() {
+    let now = now_secs();
+    let issued = now - DEFAULT_CERT_VALIDITY_SECS - 86_400;
+    let h = Harness::start_at(false, issued).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (payer, payer_addr) = init_wallet(dir.path(), "b", &h.station_addr).await;
+    let (receiver, receiver_addr) = init_wallet(dir.path(), "c", &h.station_addr).await;
+    socket_call(
+        &h.client(),
+        "enroll",
+        serde_json::json!({ "address": payer_addr }),
+    )
+    .await;
+    let voucher = dir.path().join("voucher.txt");
+    voucher_from_the_past(
+        &h,
+        &member_key(&payer),
+        &receiver_addr,
+        600,
+        issued,
+        &voucher,
+    );
+
+    let stderr = wfail(
+        &receiver,
+        Some(PASS),
+        &["confirm", "--from", voucher.to_str().unwrap()],
+    )
+    .await;
+
+    assert!(stderr.contains("refused (overspent)"), "got: {stderr}");
+    assert_eq!(pending_rows(&receiver, &receiver_addr), 0);
+    h.shutdown().await;
 }

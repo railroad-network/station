@@ -1267,10 +1267,11 @@ and can run out while the buyer is still offline. The receiver has to reach the
 station, directly or by courier, within the certificate's validity plus the
 delivery grace. A receiver whose wallet says they have not been paid has not
 been. When it says to show the voucher to the operator, check the station's
-clock and what it answered for that payment. Confirming from the voucher again,
-with the same wallet, carries it again, also after the certificate expired. A
-wallet that never accepted the voucher refuses it from then on. The phone app cannot confirm from a voucher: a phone member
-who accepts one is paid only once the payer delivers it.
+clock and what it answered for that payment. Confirming from the voucher again
+carries it again. After the certificate expired `rrn wallet` still confirms from
+the voucher, and warns that the station may refuse it: the receiver is not paid
+until a station receipt says so. The phone app cannot confirm from a voucher: a
+phone member who accepts one is paid only once the payer delivers it.
 
 **How a juror rules from a laptop wallet.** An equivocation case seats three
 jurors from the jury pool, and two matching ballots decide it. A juror who uses

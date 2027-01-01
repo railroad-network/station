@@ -42,7 +42,7 @@ use dcbor::prelude::*;
 use serde_json::json;
 
 use rrn_crypto::hash::Hash;
-use rrn_crypto::keypair::Keypair;
+use rrn_crypto::keypair::{Keypair, PublicKey};
 use rrn_crypto::serialize::to_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
 use rrn_dispute::equivocation::{
@@ -58,8 +58,9 @@ use rrn_ledger::dispute::{DisputeRecord, MAX_DISPUTE_REASON_BYTES};
 use rrn_ledger::engine::CLOCK_SKEW_TOLERANCE_SECS;
 use rrn_ledger::escrow::{
     self, CertId, CertificateRequest, CertificateReturn, EquivocationId, SignedCertificateRequest,
+    SignedHeadroomCertificate,
 };
-use rrn_ledger::offline_spend::OfflineSpendVerdict;
+use rrn_ledger::offline_spend::{verify_offline_spend, OfflineSpendVerdict};
 use rrn_ledger::transaction::{
     SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionId,
     TransactionProposal, MAX_MEMO_BYTES,
@@ -2175,7 +2176,6 @@ impl Wallet {
         let record_hash = proposal.payload.id.to_bytes();
         let mut store = OutboxStore::new(&self.db);
         let rows = store.all_rows(&author)?;
-        self.set_meta(&accepted_key(&hex(&record_hash)), "1")?;
         if let Some(row) = rows.iter().find(|r| r.record_hash == record_hash) {
             if arrived(row) || !below_anchor(row, &rows) {
                 store.reopen(&author, &record_hash)?;
@@ -2327,19 +2327,19 @@ impl Wallet {
             })
             .collect();
         let pin = self.pin_address()?;
-        let verdict = rrn_ledger::offline_spend::verify_offline_spend(
-            &cert,
-            &proposal,
-            &history,
-            own,
-            pin.public_key(),
-            now,
-        );
-        let accepted = self.meta(&accepted_key(&hex(&id.to_bytes())))?.is_some();
-        if !voucher_passes(verdict, accepted) {
-            bail!(
-                "refused ({}): this voucher does not pass the receiver's offline check",
-                verdict.slug()
+        let expired = check_voucher(&cert, &proposal, &history, own, pin.public_key(), now)
+            .map_err(|verdict| {
+                anyhow!(
+                    "refused ({}): this voucher does not pass the receiver's offline check",
+                    verdict.slug()
+                )
+            })?;
+        if expired {
+            eprintln!(
+                "warning: this voucher's certificate expired {}. The station takes a payment for \
+                 a delivery grace after that, which this wallet cannot know, so it may refuse \
+                 this one. You are not paid until a station receipt says so.",
+                refused::utc(cert.payload.expires_at)
             );
         }
         Ok(proposal)
@@ -4020,11 +4020,6 @@ fn refused_since_key(record_hash: &[u8; 32]) -> String {
     format!("refused_since:{}", hex(record_hash))
 }
 
-/// Set for each spend this wallet has accepted from a voucher or bundle.
-fn accepted_key(tx_id: &str) -> String {
-    format!("accepted:{tx_id}")
-}
-
 /// The position a carried record was at when a receipt first refused it for
 /// good.
 fn refusal_read_key(record_hash: &[u8; 32], receipt: &Hash) -> String {
@@ -4049,14 +4044,29 @@ fn below_anchor(row: &OutboxRow, rows: &[OutboxRow]) -> bool {
         .any(|r| r.record_kind == ANCHOR_KIND && r.position > row.position)
 }
 
-/// Whether the receiver's check lets this voucher be confirmed. The station
-/// takes a payment for its delivery grace past the expiries, so one the wallet
-/// has `accepted` is confirmed again after them.
-fn voucher_passes(verdict: OfflineSpendVerdict, accepted: bool) -> bool {
+/// The receiver's check on a voucher (ADR-0042). `Ok(true)` means it passes
+/// but for its expiries: the station takes a payment for a delivery grace past
+/// them that no wallet holds.
+fn check_voucher(
+    cert: &SignedHeadroomCertificate,
+    proposal: &SignedProposal,
+    history: &[Option<SignedProposal>],
+    own: &Address,
+    station: &PublicKey,
+    now: i64,
+) -> std::result::Result<bool, OfflineSpendVerdict> {
+    use OfflineSpendVerdict::{CertExpired, ProposalExpired};
+    let check = |at| verify_offline_spend(cert, proposal, history, own, station, at);
+    let mut verdict = check(now);
+    let expired = matches!(verdict, ProposalExpired | CertExpired);
+    if expired {
+        // The history and cap checks come after the expiry ones, so run them
+        // as of the expiry.
+        verdict = check(cert.payload.expires_at);
+    }
     match verdict {
-        OfflineSpendVerdict::Ok { .. } => true,
-        OfflineSpendVerdict::ProposalExpired | OfflineSpendVerdict::CertExpired => accepted,
-        _ => false,
+        OfflineSpendVerdict::Ok { .. } => Ok(expired),
+        refused => Err(refused),
     }
 }
 
@@ -4560,17 +4570,6 @@ mod tests {
                 "local {local:?}, station {station:?}, guard {guard:?}"
             );
         }
-    }
-
-    #[test]
-    fn a_voucher_accepted_before_passes_again_past_its_expiry() {
-        use OfflineSpendVerdict::*;
-        for late in [ProposalExpired, CertExpired] {
-            assert!(voucher_passes(late, true), "{late:?}");
-            assert!(!voucher_passes(late, false), "{late:?}");
-        }
-        assert!(!voucher_passes(WrongReceiver, true));
-        assert!(!voucher_passes(SpendLimitReached, true));
     }
 
     #[test]
