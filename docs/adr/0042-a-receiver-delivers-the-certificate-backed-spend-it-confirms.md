@@ -47,15 +47,23 @@ confirmation.**
    nonces, is not among the carrier's refused payments (ADR-0041), and blocks no
    payment of theirs. The carrier may abandon it.
 4. **The wallet keeps carrying it while it may still arrive.** A refusal that can
-   change leaves it pending, as does `outbox-fork` or `bad-signature`, which
-   judge how it was presented. The confirmation is dropped only when the station
+   change leaves it pending. So does `outbox-fork` or `bad-signature`, which
+   judge how it was presented: the same entry gets the same answer, so the wallet
+   says to `sync` and confirm again. A refusal the wallet has already read from a
+   receipt, or one for a record the station has, changes nothing. The confirmation is dropped only when the station
    refuses the spend `cert-overspent`, `cert-returned` or `cert-expired`, after
    which it admits it no more, short of a wrong station clock. The wallet then tells the receiver they have not
    been paid, and, if the station had been refusing the spend before, since when,
    and to show the voucher to the operator. Any other final refusal leaves the
    confirmation pending and claims no such thing.
 5. **Confirming again carries again.** A carried proposal or confirmation the
-   member abandoned, or the station refused, goes back among the pending.
+   member abandoned, or the station refused, goes back among the pending. One
+   that sits below a restore anchor (ADR-0028 §7), or was refused for how it was
+   presented, is given up instead and its record signed into a new entry, so that
+   confirming again never presents an entry that would record an outbox fork. A
+   voucher the wallet has accepted before may be confirmed again past the
+   expiries its offline check reads, since the station takes the spend for the
+   delivery grace past them.
 6. **Anyone who holds a member-signed certificate-backed spend may deliver it.**
    The member's signature is the consent to admission. The station already
    accepted this; it is now relied on. Delivering it moves nothing on its own:
@@ -93,7 +101,9 @@ the station admits one payment in every order of delivery and answers the other
   the earlier ones hidden, is refused without a record, as ADR-0040 notes. The
   receiver's wallet keeps carrying it until it expires.
 - *Residual:* a receiver who loses the wallet before delivering needs the voucher
-  again, and a restored wallet of the same key, to carry it.
+  again and a restored wallet of the same key. Unless the restored copy already
+  holds the spend, it accepts the voucher only until the certificate expires,
+  though the station would take the spend for the delivery grace after that.
 
 ## Alternatives Considered
 

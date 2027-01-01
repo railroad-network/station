@@ -132,6 +132,9 @@ pub struct NewOutboxEntry<'e> {
     pub authored_at: i64,
 }
 
+/// The `record_kind` of a restore anchor ([`OutboxStore::anchor`]).
+pub const ANCHOR_KIND: &str = "anchor";
+
 /// A handle for reading and appending to one device's outbox over a borrowed
 /// [`Database`]. Mirrors [`crate::log::AppendLog`]'s `Database`-borrowing shape.
 pub struct OutboxStore<'a> {
@@ -285,7 +288,7 @@ impl<'a> OutboxStore<'a> {
                 entry_hash.as_slice(),
                 [0u8; 32].as_slice(),
                 [0u8; 32].as_slice(),
-                "anchor",
+                ANCHOR_KIND,
                 &[] as &[u8],
                 now,
                 AckOutcome::Known.as_str(),
@@ -488,6 +491,26 @@ impl<'a> OutboxStore<'a> {
                 author.as_slice(),
                 record_hash.as_slice(),
                 AckOutcome::Refused.as_str(),
+                AckOutcome::Abandoned.as_str()
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Gives up the entry holding `record_hash`, so that the record can be
+    /// appended again in a new one. The row keeps its position and entry hash
+    /// for the chain, and is never carried again. Returns `false` for an
+    /// unknown record.
+    pub fn supersede(&mut self, author: &[u8; 32], record_hash: &[u8; 32]) -> Result<bool> {
+        let changed = self.db.conn().execute(
+            "UPDATE outbox_entries \
+             SET record_hash = entry_hash, record_kind = 'superseded', envelope = x'', \
+                 acked_seq = NULL, acked_outcome = ?3, refusal_reason = NULL, \
+                 last_refusal_reason = NULL, last_refused_at = NULL \
+             WHERE author = ?1 AND record_hash = ?2",
+            rusqlite::params![
+                author.as_slice(),
+                record_hash.as_slice(),
                 AckOutcome::Abandoned.as_str()
             ],
         )?;
@@ -806,6 +829,33 @@ mod tests {
             [1, 2, 3]
         );
         assert_eq!(pending[0].refusal_reason, None);
+    }
+
+    #[test]
+    fn a_superseded_row_holds_its_place_and_frees_its_record() {
+        let db = fresh_db();
+        let mut store = OutboxStore::new(&db);
+        let mut c = Chain::new(10);
+        c.push(&mut store).unwrap();
+        let record = c.record_hash_at(0);
+
+        assert!(store.supersede(&c.author, &record).unwrap());
+        assert!(!store.supersede(&c.author, &record).unwrap());
+        store
+            .append(NewOutboxEntry {
+                author: c.author,
+                position: 1,
+                entry_hash: c.entry_hash_at(1),
+                prev_hash: c.entry_hash_at(0),
+                record_hash: record,
+                record_kind: "rrn.test.record",
+                envelope: b"again",
+                authored_at: 2,
+            })
+            .unwrap();
+
+        let pending = store.pending(&c.author, None).unwrap();
+        assert_eq!(pending.iter().map(|r| r.position).collect::<Vec<_>>(), [1]);
     }
 
     #[test]
