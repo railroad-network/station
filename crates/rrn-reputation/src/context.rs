@@ -34,7 +34,9 @@
 //!   event still counts as activity for decay.
 //! - **Anchoring (§11).** A chain of trust from the `founder`-basis roots. Each
 //!   anchoring edge is judged once, at the vouch, over the strictly shorter
-//!   prefix before it; a later revocation of either party voids it for good.
+//!   prefix before it; a later revocation of either party voids it for good. A
+//!   retirement voids nothing (ADR-0049): the retired key is no longer
+//!   anchored itself, and the vouches it gave still carry their subjects.
 //!   Decay never unanchors. The station identity is never anchored.
 //! - **Established (§12).** Enrolled at the prefix end, anchored, effective
 //!   composite at least the Member band, and not the station identity.
@@ -137,11 +139,12 @@ struct Edge {
     witness: Option<usize>,
 }
 
-/// The anchored set at the prefix end, as of one scoring instant: each anchored
-/// identity with the edge that first reached it (`None` for a root). Parent edges
-/// always point at an identity added earlier, so following them never cycles and
-/// always ends at a root.
-type AnchoredSet = HashMap<Address, Option<usize>>;
+/// What the founders' trust reaches at one position, as of one scoring instant:
+/// each identity with the edge that first reached it (`None` for a root). It is
+/// the anchored set plus any ended identity that further edges go on from. A
+/// retired founder carries its edges without being in here, and can be reached
+/// again through them, so following parent edges can cycle: guard the walk.
+type Reached = HashMap<Address, Option<usize>>;
 
 /// A station-signed equivocation record in the prefix, against one member.
 struct EquivEntry {
@@ -475,7 +478,7 @@ pub struct ScoringContext {
     /// Memoized raw profiles, keyed by `(address, at_time, before_seq)`.
     raw_memo: RefCell<HashMap<(Address, i64, u64), ReputationProfile>>,
     /// Memoized anchored sets at the prefix end, keyed by scoring instant.
-    anchored_memo: RefCell<HashMap<i64, Rc<AnchoredSet>>>,
+    reached_memo: RefCell<HashMap<i64, Rc<Reached>>>,
 }
 
 impl ScoringContext {
@@ -586,7 +589,7 @@ impl ScoringContext {
             evidence,
             known: known.into_iter().collect(),
             raw_memo: RefCell::new(HashMap::new()),
-            anchored_memo: RefCell::new(HashMap::new()),
+            reached_memo: RefCell::new(HashMap::new()),
         })
     }
 
@@ -753,6 +756,23 @@ impl ScoringContext {
             .any(|e| e.action == EnrollmentAction::Revoke && e.seq > after && e.seq < before)
     }
 
+    /// Whether `address` was retired while holding `founder` basis, strictly
+    /// between positions `after` and `before` (ADR-0049). A vouch it gave before
+    /// then still carries a founder's trust, though it is a root no longer.
+    fn retired_as_root_between(&self, address: &Address, after: u64, before: u64) -> bool {
+        self.evidence
+            .enrollments
+            .events(address)
+            .windows(2)
+            .any(|pair| {
+                let (held, ending) = (pair[0], pair[1]);
+                ending.action == EnrollmentAction::Retire
+                    && held.basis == EnrollmentBasis::Founder
+                    && ending.seq > after
+                    && ending.seq < before
+            })
+    }
+
     /// Whether `edge` is void at position `p`: either party was revoked after it
     /// formed and before `p`, even if later re-enrolled (ADR-0038 §11).
     fn is_void_at(&self, edge: &Edge, p: u64) -> bool {
@@ -760,18 +780,18 @@ impl ScoringContext {
             || self.revoked_between(&edge.subject, edge.seq, p)
     }
 
-    /// The anchored set at position `p` over `edges`, counting only edges formed
+    /// What trust reaches at position `p` over `edges`, counting only edges formed
     /// before `p`, not void at `p`, and issued at or before `at_time` — the least
     /// fixed point of ADR-0038 §11, grown from the roots at `p`. Each member maps
     /// to the edge that first reached it (`None` for a root).
-    fn reach(&self, edges: &[Edge], p: u64, at_time: i64) -> AnchoredSet {
+    fn reach(&self, edges: &[Edge], p: u64, at_time: i64) -> Reached {
         let live: Vec<usize> = (0..edges.len())
             .filter(|&i| {
                 let e = &edges[i];
                 e.seq < p && e.issued_at <= at_time && !self.is_void_at(e, p)
             })
             .collect();
-        let mut set = AnchoredSet::new();
+        let mut set = Reached::new();
         // Monotone over a finite set of identities: each pass either adds one
         // or stops.
         loop {
@@ -782,11 +802,13 @@ impl ScoringContext {
                     continue;
                 }
                 // A voucher not yet reached joins as a root, or the edge waits.
+                // A retired founder's earlier vouch carries without it.
                 if let std::collections::hash_map::Entry::Vacant(slot) = set.entry(e.voucher) {
-                    if !self.is_root(&e.voucher, p) {
+                    if self.is_root(&e.voucher, p) {
+                        slot.insert(None);
+                    } else if !self.retired_as_root_between(&e.voucher, e.seq, p) {
                         continue;
                     }
-                    slot.insert(None);
                 }
                 let parent = if self.is_root(&e.subject, p) {
                     None
@@ -842,27 +864,28 @@ impl ScoringContext {
         })
     }
 
-    /// The anchored set at the prefix end, counting edges issued at or before
+    /// [`reach`](Self::reach) at the prefix end, counting edges issued at or before
     /// `at_time`. Memoized per instant.
-    fn anchored_set(&self, at_time: i64) -> Rc<AnchoredSet> {
-        if let Some(set) = self.anchored_memo.borrow().get(&at_time) {
+    fn reached_at_end(&self, at_time: i64) -> Rc<Reached> {
+        if let Some(set) = self.reached_memo.borrow().get(&at_time) {
             return Rc::clone(set);
         }
         let set = Rc::new(self.reach(self.edges(), self.end, at_time));
-        self.anchored_memo
+        self.reached_memo
             .borrow_mut()
             .insert(at_time, Rc::clone(&set));
         set
     }
 
-    /// Whether `address` is anchored at the prefix end as of `at_time`: a root, or
-    /// reached from a root over non-void anchoring edges (ADR-0038 §11). The
-    /// station identity never is.
+    /// Whether `address` is anchored at the prefix end as of `at_time`: enrolled,
+    /// and a root or reached from one over non-void anchoring edges (ADR-0038
+    /// §11, ADR-0049). The station identity never is.
     pub fn is_anchored(&self, address: &Address, at_time: i64) -> bool {
         if *address == self.station_address {
             return false;
         }
-        self.is_root(address, self.end) || self.anchored_set(at_time).contains_key(address)
+        self.is_root(address, self.end)
+            || (self.is_enrolled(address) && self.reached_at_end(at_time).contains_key(address))
     }
 
     /// The member whose vouch anchors `address` on its chain to a root, as of
@@ -873,7 +896,7 @@ impl ScoringContext {
         if !self.is_anchored(address, at_time) || self.is_root(address, self.end) {
             return None;
         }
-        let parent = (*self.anchored_set(at_time).get(address)?)?;
+        let parent = (*self.reached_at_end(at_time).get(address)?)?;
         Some(self.edges()[parent].voucher)
     }
 
@@ -888,7 +911,7 @@ impl ScoringContext {
             return Vec::new();
         }
         let edges = self.edges();
-        let set = self.anchored_set(at_time);
+        let set = self.reached_at_end(at_time);
         let mut pending: Vec<usize> = Vec::new();
         let mut cursor = *address;
         let mut on_path: HashSet<Address> = HashSet::new();
@@ -1046,7 +1069,8 @@ mod tests {
     use rrn_storage::migrations;
 
     use crate::model::BAND_MEMBER_MIN;
-    use crate::testutil::{enroll, establish_members, revoke, settle_trade, vouch, WEEK};
+    use crate::testutil::{enroll, establish_members, retire, revoke, settle_trade, vouch, WEEK};
+    use proptest::prelude::*;
 
     const MONTH: i64 = 30 * 86_400;
 
@@ -1421,6 +1445,127 @@ mod tests {
         let c = ctx(&db, &station);
         assert!(c.score_raw(&addr(&founder), at_vouch).composite() >= ANCHOR_VOUCHER_MIN_COMPOSITE);
         assert!(!c.is_anchored(&addr(&subject), at_vouch));
+    }
+
+    #[test]
+    fn a_retired_voucher_keeps_anchoring_those_it_vouched_for() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let (partner, subject, late) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        for who in [&partner, &subject, &late] {
+            enrolled(&db, &station, who);
+        }
+        let t = 20 * WEEK;
+        let root = establish_members(&db, &station, 2, t).remove(0);
+        let link = raw_standing(&db, &station, &partner, 0, t);
+        vouch(&db, &root, &addr(&link), t);
+        vouch(&db, &link, &addr(&subject), t + 1);
+
+        retire(&db, &station, &addr(&root), t + 2);
+        retire(&db, &station, &addr(&link), t + 2);
+        let c = ctx(&db, &station);
+        for gone in [&root, &link] {
+            assert!(!c.is_enrolled(&addr(gone)));
+            assert!(!c.is_anchored(&addr(gone), t + 2));
+        }
+        assert!(c.is_anchored(&addr(&subject), t + 2));
+        assert_eq!(
+            c.anchoring_voucher(&addr(&subject), t + 2),
+            Some(addr(&link))
+        );
+        let chain: HashSet<Address> = c.anchor_chain(&addr(&subject), t + 2).into_iter().collect();
+        assert_eq!(chain, HashSet::from([addr(&link), addr(&root)]));
+
+        vouch(&db, &root, &addr(&late), t + 3);
+        vouch(&db, &link, &addr(&late), t + 3);
+        assert!(!ctx(&db, &station).is_anchored(&addr(&late), t + 3));
+
+        revoke(&db, &station, &addr(&link), t + 4);
+        assert!(!ctx(&db, &station).is_anchored(&addr(&subject), t + 4));
+    }
+
+    #[test]
+    fn a_retired_founder_who_returns_is_no_root_and_keeps_what_they_gave() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let (partner, early, late) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        for who in [&partner, &early, &late] {
+            enrolled(&db, &station, who);
+        }
+        let t = 20 * WEEK;
+        let root = establish_members(&db, &station, 2, t).remove(0);
+        vouch(&db, &root, &addr(&early), t);
+        retire(&db, &station, &addr(&root), t + 1);
+        enrolled(&db, &station, &root);
+        vouch(&db, &root, &addr(&late), t + 2);
+
+        let c = ctx(&db, &station);
+        assert!(!c.is_anchored(&addr(&root), t + 2));
+        assert!(c.is_anchored(&addr(&early), t + 2));
+        assert!(!c.is_anchored(&addr(&late), t + 2));
+    }
+
+    #[test]
+    fn a_retired_member_who_returns_is_anchored_as_before() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let subject = Keypair::generate();
+        enrolled(&db, &station, &subject);
+        let t = 20 * WEEK;
+        let root = establish_members(&db, &station, 2, t).remove(0);
+        vouch(&db, &root, &addr(&subject), t);
+        retire(&db, &station, &addr(&subject), t + 1);
+        assert!(!ctx(&db, &station).is_anchored(&addr(&subject), t + 1));
+        enrolled(&db, &station, &subject);
+        assert!(ctx(&db, &station).is_anchored(&addr(&subject), t + 1));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn retiring_takes_nothing_from_anyone_else(
+            vouches in proptest::collection::vec((0usize..6, 0usize..6), 1..14),
+            retired in proptest::collection::vec(0usize..6, 1..4),
+        ) {
+            let db = fresh_db();
+            let station = Keypair::generate();
+            let t = 30 * WEEK;
+            let mut members = establish_members(&db, &station, 2, t);
+            let partner = Keypair::generate();
+            enrolled(&db, &station, &partner);
+            for i in 0..4 {
+                members.push(raw_standing(&db, &station, &partner, 10 * i, t));
+            }
+            for (voucher, subject) in vouches {
+                if voucher != subject {
+                    vouch(&db, &members[voucher], &addr(&members[subject]), t);
+                }
+            }
+            for gone in retired {
+                let standing = |c: &ScoringContext| -> Vec<(bool, bool)> {
+                    members
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != gone)
+                        .map(|(_, m)| {
+                            (c.is_anchored(&addr(m), t), c.is_established(&addr(m), t))
+                        })
+                        .collect()
+                };
+                let before = standing(&ctx(&db, &station));
+                retire(&db, &station, &addr(&members[gone]), t);
+                prop_assert_eq!(standing(&ctx(&db, &station)), before);
+            }
+        }
     }
 
     #[test]

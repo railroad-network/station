@@ -1198,19 +1198,21 @@ could mint credit by generating throwaway keys, each taken to the floor
 - *Asset:* the walk-away bound ADR-0018 sets — at most one floor's worth of
   unrecoverable debt per person, not per key.
 - *The record:* `rrn.member.enrollment` (`rrn-ledger::enrollment`), station-signed,
-  with `member`, `action` (`enroll`/`revoke`), `basis` (`founder`/`pairing`/
+  with `member`, `action` (`enroll`/`revoke`/`retire`), `fake` (present only when
+  the operator states that a revoked key is not a real, separate person), `basis` (`founder`/`pairing`/
   `operator`) and a display-only `recorded_at`. The writer appends it at an
   in-person ceremony: at `pair_confirm` (before the paired list is written), at
   `station enroll <address>`, and for the root founder charter's founders in the
   same `LogBatch` as the append at which that charter first clears its threshold.
   An idempotent startup backfill enrolls the founders and paired addresses a log
-  written before enrollment never recorded. Only `station enroll --revoke`
-  revokes; unpairing does not. Canonical fixture:
+  written before enrollment never recorded. Only `station enroll <address>
+  --retire-key` and `--revoke-fake` end an enrollment; unpairing does not.
+  Canonical fixture:
   `crates/rrn-ledger/tests/fixtures/cross_platform_enrollment.json`.
 - *The pin:* replay derives the enrolled set from these records alone, in log
   order, and counts a record only when its envelope signer is the community
-  station key; any other signer, or a malformed record (a revoke whose basis is
-  not `operator`), is skipped — never a halt. The station's own identity is
+  station key; any other signer, or a malformed record (an ending whose basis is
+  not `operator`, or `fake` on anything but a revocation), is skipped — never a halt. The station's own identity is
   enrolled at every position by derivation and never has a record. A replica,
   deriving under its own key, reads the enrolled set as empty (the same
   loud-failure residual as every station-signed kind until ADR-0035 lineage
@@ -1243,12 +1245,59 @@ could mint credit by generating throwaway keys, each taken to the floor
   twice — two keys double that person's walk-away exposure; the only control is
   social (every enrollment is on the log, listed by `station enroll --list`).
 - *Residual:* a replaced key's debt stays on the old key — a member who lost a
-  phone with no recovery has the old key revoked and the new one enrolled; the
+  phone with no recovery has the old key retired and the new one enrolled; the
   old debt is ADR-0018's exit-with-debt residual, now bounded per person.
 - *Mitigation (shipped):* the recurring contract charge is floor-checked
   against its debtor before the sweep appends it (ADR-0018 Clarification
   (2026-10-12) point 2), so a revoked member's floor of zero holds for contract
   charges too: a charge that would take them below zero is held back.
+
+#### Ending an enrollment (ADR-0049)
+
+- *Assets:* the vote and jury seat of members somebody else vouched for, and the
+  community's ability to remove a fake.
+- *Denial of service — one ended key removes other people's votes.* A
+  revocation voids every vouch the key took part in. Used on an honest member
+  who lost a phone it could unseat most of a young community. *Mitigation:*
+  `--retire-key` voids no vouch; neither ending is the default; both show who
+  would lose their place and ask. *Residual:* the operator can still revoke
+  anyone, and an operator running altered software need not show anything. The
+  record is on the log.
+- *Elevation of privilege — a thief vouches before the operator acts.* Whoever
+  holds the phone signs as the member until it is unpaired, and a retirement
+  keeps those vouches. *Mitigation:* the runbook says to unpair first, and a
+  vouch is accepted only from a paired device; the command lists the last 30
+  days of vouches. *Residual:* the operator can miss one, and voiding it means
+  revoking the key, which voids every vouch it gave.
+- *Elevation of privilege — ten fakes brought in by one member.* One member
+  whose vouch anchors can, with in-person enrollments and seven weeks of trade
+  among the fakes, turn a nine-member electorate into nineteen with ten fakes.
+  Members get no notice. *Mitigation:* `station enroll --list` shows who is
+  established and whose vouch anchors them; `--revoke-fake` on each fake ends
+  them, and on the voucher it takes everyone they brought in. *Residual:* the operator is the only one who can see this
+  list or remove a fake, nothing raises it unasked, and an operator who takes
+  part in it is not stopped.
+- *Elevation of privilege — removed people still vote.* Electorates are fixed
+  when a proposal opens (ADR-0022), so a fake revoked while a vote runs keeps
+  its ballot, and one not yet cast can still be carried in. The same holds for
+  an open escalation vote, and for a stolen key after either ending. A dispute
+  already open keeps its calling order (ADR-0043), so an ended key can still be
+  called to its jury. An emergency's electorate is pinned at activation
+  (ADR-0023 §3c), so a key in it votes on emergency proposals opened after it
+  was ended. *Mitigation:* the preview lists the open proposals and says when an
+  emergency leaves the key a vote; the runbook tells organizers what to do.
+  *Residual:* accepted. Dropping voters mid-vote would let the operator change a
+  result by removing people.
+- *Elevation of privilege — a founder's ended key keeps its seat.* While fewer
+  than 3 members are established, a charter founder stays in the electorate and
+  jury pool after either ending (ADR-0038 §12), so a stolen founder phone can
+  still vote on new proposals by a carried record. *Mitigation:* the preview
+  says so. *Residual:* accepted until grace ends; removing a founding seat would
+  be a lever for the operator over the founding electorate.
+- *Tampering — an older station reads the log.* It cannot decode `retire`, skips
+  the record and treats the key as enrolled, with credit and a vote. It never
+  reads it as another ending. *Residual:* nothing stops an older build from
+  running on a newer log.
 
 #### Elevation of privilege — offline overspend and reserved headroom (ADR-0021)
 
@@ -3351,7 +3400,8 @@ inherited standing.
 - *Residual risk:* **a founder is a root of trust.** Whoever the root founder
   charter names anchors others once they have standing. The operator cannot
   mint a root — no console form grants basis `founder` — but the operator is the
-  enrollment authority, and a revoked founder stops being a root for good.
+  enrollment authority, and a revoked or retired founder stops being a root for
+  good.
 - *Residual risk:* **a corrupt established member can still anchor others** —
   each anchor still needs its own in-person enrollment and 49 days of capped,
   enrolled activity before it is established. Graph analysis remains the

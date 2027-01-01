@@ -1,0 +1,181 @@
+# 0049 — A lost key is retired, not revoked
+
+## Status
+
+Accepted
+
+Date: 2027-01-01
+
+Amends [ADR-0038](0038-enrollment-and-standing-accrual.md) §1, §5 and §11.
+
+## Context
+
+ADR-0038 gave the operator one way to end an enrollment. A revocation stops the
+member's credit and voids every vouch they gave or received, so everyone
+anchored only through them stops being anchored. For a fake that is the point.
+
+The same command was also the answer to a lost phone, a departure and a death.
+There it takes the vote from people who did nothing and whose voucher told the
+truth. In a young community, where a few members have vouched for the rest, one
+lost phone can unseat most of them and put the community back under its
+founders. Asking another established member to vouch for each of them first
+works only where such a member exists.
+
+## Decision
+
+### 1. There are two endings, and the operator names one
+
+| Ending | Record | Command | Socket method | For |
+|---|---|---|---|---|
+| Retirement | `action: retire` | `station enroll <addr> --retire-key` | `enroll_retire` | A real person's finished key: a lost phone that could not be recovered, a departure, a death |
+| Revocation of a fake | `action: revoke`, `fake: true` | `station enroll <addr> --revoke-fake` | `enroll_revoke_fake` | A key that is not a real, separate person: a fake, or a second key for one person |
+
+`retire` is a new value of `action` in `rrn.member.enrollment`. `fake` is a new
+field, present only when true and only on a revocation. Like `revoke`, both
+carry basis `operator`; a record with another basis, or with `fake` on another
+action, is malformed and skipped.
+
+The record says which of the two the operator stated, so nothing has to infer
+it. A `revoke` without `fake`, such as one written for a lost phone before this
+decision, states no reason and is never read as a claim that the key was a fake.
+
+Neither ending is the default, and `station enroll --revoke` now only says which
+two commands there are. `enroll_revoke_fake` replaces the `enroll_revoke`
+method.
+
+In the fold (§1):
+
+- a `retire` of an enrolled member takes effect, and of anyone else is a no-op;
+- a `revoke` of a retired member takes effect, so a fake retired by mistake can
+  still have its vouches voided;
+- an `enroll` of a retired member takes effect, as it does for a revoked one.
+
+### 2. What both endings do
+
+From the record on, the key is not enrolled. Its floor is the unenrolled floor
+(§4); it earns nothing; a vouch it signs, or one signed for it, counts for
+nothing; it is not anchored, not established, and in no electorate or jury pool
+drawn from the log after it, with the exceptions in §4. Debits already signed
+settle as usual, and certificates already issued are still honored (§5). A root
+founder charter appends no `founder` record for an ended key.
+
+### 3. What only a retirement keeps
+
+A retirement voids no anchoring edge.
+
+- Every vouch the key gave stands, and so does everything behind it. A retired
+  founder is no longer a root, but the edges they formed as one still carry a
+  founder's trust to their subjects.
+- The vouches the key received are kept too. Enrolling the same key again gives
+  back the place those vouches gave it. Root status is not given back: as after
+  a revocation, a founder is a root no longer (§5).
+- Jury order is unchanged. The retired key's vouches tie people to a party
+  exactly as before (ADR-0043, §11).
+
+### 4. What neither ending changes
+
+- **An open proposal keeps its electorate** (ADR-0022). An ended key that was in
+  it can still vote, including one revoked as a fake. A ballot already cast
+  still counts.
+- A dispute already open keeps the calling order drawn when it opened
+  (ADR-0043). An ended key in it can still be called to the jury days later,
+  and its ruling counts. A retired juror who cannot answer is replaced when
+  their time runs out.
+- An escalation vote already open keeps its electorate.
+- An emergency in force keeps the electorate pinned at its activation
+  (ADR-0023 §3c). A key in it can vote on every emergency proposal of that
+  emergency, **including ones opened after the ending**, and co-sign ending the
+  emergency.
+- Standing already earned from it by other people stays with them.
+- A founder named by the root founder charter keeps their seat while the
+  founders hold the electorate (ADR-0038 §12), on proposals and juries opened
+  afterwards too. No ending takes it: the operator must not be able to remove a
+  founder from the founding electorate. A dead founder's seat stays in the count
+  a quorum is measured against until enough members are established.
+
+### 5. Why edges may survive here
+
+ADR-0038 rejected edges that survive revocation because revoking the source of a
+set of fakes would leave every fake anchored. That reason is about the source
+being a fake. When an honest person loses a phone, nothing they said about
+anyone has become less true: each vouch was their own judgement, given in their
+own standing, about people they knew. Only the key is finished. So the edges
+stay, and revocation, unchanged, remains the answer when the source is not what
+it claimed to be.
+
+### 6. What a thief holding the key can do
+
+A stolen phone is the member until the operator acts. Until it is unpaired, the
+thief can do what the member could from it, **including vouching, if the member
+could anchor**, and a retirement leaves those vouches standing. So the operator
+unpairs first, which is where vouches stop: a vouch is accepted only from a
+paired device and is not carried in a bundle (§9).
+
+Unpairing does not stop records the key signs from being carried in by bundle,
+paper or radio. Only ending the enrollment holds the key at the unenrolled
+floor. After either ending the thief can still spend what the key holds, spend
+a certificate it already has, and use whatever §4 leaves the key: open votes
+and juries, an emergency's electorate, and a founder's seat.
+
+The command lists the vouches the key gave in the last 30 days. If one was not
+the member's own, only `--revoke-fake` voids it, and it voids all the others.
+
+### 7. What the operator is shown
+
+Both endings show, before asking: the vouches above; who else would stop being
+established and who would be held to the newcomer limit again (nobody, for a
+retirement); how many established members there are now and would be; whether
+the founders would hold the vote; and the open proposals the key is in the
+electorate of. They also say whether a phone is still paired under the key, and
+whether an emergency in force leaves it a vote. `--yes` skips the question. The
+station works the answer out by appending the record in a batch it rolls back,
+so it is the scoring's own.
+
+`station enroll --list` also shows who is established and whose vouch anchors
+them, so that many new voters arriving through one person can be seen. Both are
+the operator's view. No member method changes.
+
+### 8. Older logs, older stations, replicas
+
+A log with no `retire` record replays as it did before.
+
+A station built before this decision cannot decode `retire`, so it skips the
+record (§1). It never reads it as an enrollment or a revocation, but it goes on
+treating the key as enrolled. Do not run an older station on a log that holds
+one: nothing stops it. It does decode a revocation that carries `fake`, ignores
+the field and ends the enrollment.
+
+A replica stores the record with the rest of the chain. Its derived enrolled set
+is empty either way (§2), so it shows nobody enrolled, anchored or established.
+
+## Consequences
+
+- Losing a phone, leaving or dying costs nobody else their vote.
+- The operator has to say which it is. A fake retired by mistake leaves the
+  people it brought in standing until it is revoked. An honest member revoked by
+  mistake cannot have the voided vouches back: each needs a fresh one.
+- A retirement trusts the vouches the key gave, a thief's included, if the
+  operator does not look at the list.
+- `rrn.member.enrollment` has a new value and a new field, and its fixture two
+  new vectors. No member device signs or reads the record.
+
+## Alternatives Considered
+
+- **One ending with a warning to vouch again first.** It needs a second
+  established voucher for each person, which a young community may not have.
+- **Telling the two apart by a `basis` or a reason on one action.** They do
+  different things to the vouches, so they are different actions.
+- **A third `action` for the revocation of a fake.** It does to the vouches what
+  `revoke` does. An older station would skip it and leave the fake enrolled,
+  while it reads a `revoke` with an extra field correctly.
+- **Void only the vouches after the theft.** The operator would have to state
+  when the phone left its owner, which is often unknown, and the record would
+  carry that claim into every replay.
+- **Drop an ended key from open proposals.** The operator could then change the
+  result of a vote by removing people while it runs.
+
+## References
+
+- [ADR-0038](0038-enrollment-and-standing-accrual.md) — enrollment and anchoring.
+- [ADR-0043](0043-a-jury-nobody-chooses-and-that-can-finish.md) — jury order.
+- Threat model — "Ending an enrollment".

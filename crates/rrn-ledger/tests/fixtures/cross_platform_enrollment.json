@@ -1,5 +1,5 @@
 {
-  "_comment": "Enrollment wire fixture (ADR-0038 §1): the station-signed rrn.member.enrollment kind — a founder enroll, a pairing enroll and an operator revoke. `canonical_hex` is the record's canonical dCBOR (== From<T> for CBOR); `signature_hex` is the station's Ed25519 signature over those bytes. Station-only: no member device signs or verifies this kind, so the mobile repo keeps no copy. Deterministic (blake3-derived seeds, RFC 8032); regenerate with RRN_REGEN=1.",
+  "_comment": "Enrollment wire fixture (ADR-0038 §1): the station-signed rrn.member.enrollment kind — a founder enroll, a pairing enroll, an operator revoke, an operator retire and a revocation of a fake. `canonical_hex` is the record's canonical dCBOR (== From<T> for CBOR); `signature_hex` is the station's Ed25519 signature over those bytes. Station-only: no member device signs or verifies this kind, so the mobile repo keeps no copy. Deterministic (blake3-derived seeds, RFC 8032); regenerate with RRN_REGEN=1.",
   "station_seed": "c3d5e17e51159a31dc48123de64ed1c97adc4feaf92628f761f22476ce34e1cb",
   "station_pubkey": "20baba9be2328d3b404c04065cc9616b77adc0bc3a52e48da6e1d63125fbec1f",
   "vectors": [
@@ -26,6 +26,23 @@
       "recorded_at": "1700000200",
       "canonical_hex": "a5646b696e647572726e2e6d656d6265722e656e726f6c6c6d656e74656261736973686f70657261746f7266616374696f6e667265766f6b65666d656d6265725820a74943d67f1b796d7f2cba33c16e35de0c8af3f6bbfb88b4109a5ec3947e98af6b7265636f726465645f61741a6553f1c8",
       "signature_hex": "138501d1ef9414f35baf7860d209b8d2b8ea5ec36e5a43cf4fac75e78d09f6056c37f3fe1015d5b98d63cdf6d83b669a748bd65ea5d115ba7d9e6f4e8e78d40c"
+    },
+    {
+      "member_pubkey": "35bc89fcff96b2b6c1ebfcd4a324bedd46a4539edf7d5dc6d1aa2e13d8d9679e",
+      "action": "retire",
+      "basis": "operator",
+      "recorded_at": "1700000300",
+      "canonical_hex": "a5646b696e647572726e2e6d656d6265722e656e726f6c6c6d656e74656261736973686f70657261746f7266616374696f6e66726574697265666d656d626572582035bc89fcff96b2b6c1ebfcd4a324bedd46a4539edf7d5dc6d1aa2e13d8d9679e6b7265636f726465645f61741a6553f22c",
+      "signature_hex": "19af71b6e1a20c494504e522e1b2bf6ac74a77292619554ed352d524549c2bca6c7dc0d3f97cca07469fdc5957a07ea7a5591c6fd40e29ae9cd356c8334e7f06"
+    },
+    {
+      "member_pubkey": "892836b18c62ed2f09f5bb5fcac376777726d8b93b9cd40913c7a358f1bf7ee1",
+      "action": "revoke",
+      "basis": "operator",
+      "fake": true,
+      "recorded_at": "1700000400",
+      "canonical_hex": "a66466616b65f5646b696e647572726e2e6d656d6265722e656e726f6c6c6d656e74656261736973686f70657261746f7266616374696f6e667265766f6b65666d656d6265725820892836b18c62ed2f09f5bb5fcac376777726d8b93b9cd40913c7a358f1bf7ee16b7265636f726465645f61741a6553f290",
+      "signature_hex": "69a011309f40113a90f52d590fdbaa4f56ec5b1a0ccaca44495d92220d2aa4daeb03dfa1c6267cf9d2eca5359b501c46ba8f65fa41f79131f00d76ac58e89500"
     }
   ]
 }

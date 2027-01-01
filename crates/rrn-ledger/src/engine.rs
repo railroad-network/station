@@ -736,9 +736,7 @@ mod tests {
                 crate::enrollment::EnrollmentAction::Enroll => {
                     crate::enrollment::EnrollmentBasis::Pairing
                 }
-                crate::enrollment::EnrollmentAction::Revoke => {
-                    crate::enrollment::EnrollmentBasis::Operator
-                }
+                _ => crate::enrollment::EnrollmentBasis::Operator,
             };
             crate::enrollment::append_enrollment(
                 &mut AppendLog::new(self.db),

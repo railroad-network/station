@@ -569,6 +569,46 @@ impl<'a> GovernanceState<'a> {
         Ok(due)
     }
 
+    /// The authorized proposals still open at `now` whose electorate holds
+    /// `member`, in log order, each with whether its ballot is already counted.
+    pub fn open_to(
+        &self,
+        member: &Address,
+        now: i64,
+    ) -> Result<Vec<(Proposal, bool)>, ProposalError> {
+        let mut open = Vec::new();
+        for c in &self.candidates {
+            if now > c.proposal.voting_ends_at {
+                continue;
+            }
+            let Some(standing) = self.standing(c)? else {
+                continue;
+            };
+            let (pin_time, pin_seq) = self.ballot_pin(c);
+            if self
+                .electorate(pin_time, pin_seq)?
+                .eligible
+                .contains(member)
+            {
+                let voted = self.counted(c, &standing, u64::MAX)?.contains_key(member);
+                open.push((c.proposal.clone(), voted));
+            }
+        }
+        Ok(open)
+    }
+
+    /// Whether any emergency in force at `now` holds `member` in the electorate
+    /// it pinned at its activation (ADR-0023 §3c).
+    pub fn holds_emergency_vote(&self, member: &Address, now: i64) -> Result<bool, ProposalError> {
+        for emergency in self.emergencies.iter().filter(|e| e.is_active_at(now)) {
+            let pinned = self.electorate(emergency.activation_instant, emergency.activation_seq)?;
+            if pinned.eligible.contains(member) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn authorized(
         &self,
         id: &ProposalId,

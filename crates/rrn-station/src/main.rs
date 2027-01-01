@@ -20,6 +20,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use rrn_station::config::StationConfig;
+use rrn_station::enrollment_view::Ending;
 use rrn_station::rpc_client::UnixClient;
 use rrn_station::station::{DataDirLock, Station, StationParams, CONFIG_FILE, SOCKET_FILE};
 use rrn_station::storage::vmk::{self, UnlockSession};
@@ -65,7 +66,7 @@ enum Command {
     /// List the mobiles currently paired with this station.
     ListMobiles,
     /// Revoke a mobile's pairing by its bech32 address. The member stays
-    /// enrolled; use `station enroll --revoke` to end its credit.
+    /// enrolled; see `station enroll --retire-key` and `--revoke-fake`.
     Unpair {
         /// The mobile's bech32 address.
         address: String,
@@ -74,16 +75,39 @@ enum Command {
     /// same in-person check as pairing (ADR-0038). Only an enrolled member may
     /// go into debt; any other key can spend only what it holds. Pairing a
     /// phone enrolls it automatically.
+    ///
+    /// To end an enrollment, say which kind: `--retire-key` or `--revoke-fake`.
+    /// From then on the key spends only what it holds, vouches for nobody, and
+    /// joins no electorate or jury pool drawn afterwards; certificates already
+    /// issued to it are still honored. Votes and juries already open, an
+    /// emergency's electorate, and a charter founder's seat while the founders
+    /// hold the vote are unchanged. Both show what would change and ask first.
     #[command(group(clap::ArgGroup::new("enroll_mode").args(["address", "list"]).required(true)))]
+    #[command(group(
+        clap::ArgGroup::new("ending")
+            .args(["retire_key", "revoke_fake", "revoke"])
+            .requires("address")
+    ))]
     Enroll {
         /// The member's bech32 address.
         address: Option<String>,
-        /// Revoke the member's enrollment instead: from now on it can spend only
-        /// what it holds. Its outstanding certificates are still honored.
-        #[arg(long, requires = "address")]
+        /// End a real person's finished key: a lost phone that could not be
+        /// recovered, a departure, a death. The people they vouched for keep
+        /// their place.
+        #[arg(long)]
+        retire_key: bool,
+        /// Revoke a key that is not a real, separate person. Its vouches are
+        /// void, so the people it brought in lose their place too.
+        #[arg(long)]
+        revoke_fake: bool,
+        #[arg(long, hide = true)]
         revoke: bool,
-        /// List the enrolled members, with the basis and log position of each.
-        #[arg(long, conflicts_with_all = ["address", "revoke"])]
+        /// End the enrollment without asking, for scripts.
+        #[arg(long, requires = "ending")]
+        yes: bool,
+        /// List the enrolled members, who is established, and whose vouch
+        /// anchors each.
+        #[arg(long, conflicts_with_all = ["address", "ending"])]
         list: bool,
     },
     /// Write an encrypted backup of this station (wallet + ledger + config).
@@ -229,9 +253,33 @@ fn main() -> Result<()> {
         Command::Unpair { address } => cmd_unpair(&data_dir, address),
         Command::Enroll {
             address,
+            retire_key,
+            revoke_fake,
             revoke,
+            yes,
             list,
-        } => cmd_enroll(&data_dir, address, revoke, list),
+        } => {
+            if revoke {
+                anyhow::bail!(
+                    "say which ending you mean:\n  \
+                     --retire-key   a real person's finished key (lost phone, departure, death); \
+                     the people they vouched for keep their place\n  \
+                     --revoke-fake  not a real, separate person; the people it brought in lose \
+                     their place too"
+                );
+            }
+            let ending = match (retire_key, revoke_fake) {
+                (true, _) => Some(Ending::Retire),
+                (_, true) => Some(Ending::RevokeFake),
+                _ => None,
+            };
+            match (ending, address) {
+                (Some(ending), Some(address)) => {
+                    cmd_end_enrollment(&data_dir, &address, ending, yes)
+                }
+                (_, address) => cmd_enroll(&data_dir, address, list),
+            }
+        }
         Command::Backup { out } => cmd_backup(&data_dir, out),
         Command::Restore { archive, force } => cmd_restore(&data_dir, &archive, force),
         Command::Recovery { cmd } => match cmd {
@@ -748,14 +796,8 @@ fn cmd_unpair(data_dir: &std::path::Path, address: String) -> Result<()> {
     Ok(())
 }
 
-/// `station enroll <address>`, `station enroll --revoke <address>`, and
-/// `station enroll --list` — the operator's enrollment surface (ADR-0038).
-fn cmd_enroll(
-    data_dir: &std::path::Path,
-    address: Option<String>,
-    revoke: bool,
-    list: bool,
-) -> Result<()> {
+/// `station enroll <address>` and `station enroll --list` (ADR-0038).
+fn cmd_enroll(data_dir: &std::path::Path, address: Option<String>, list: bool) -> Result<()> {
     if list {
         let result = socket_call(data_dir, "list_enrolled", json!({}))?;
         let members = result["members"].as_array().cloned().unwrap_or_default();
@@ -767,24 +809,169 @@ fn cmd_enroll(
             let addr = entry["address"].as_str().unwrap_or("?");
             let basis = entry["basis"].as_str().unwrap_or("?");
             let seq = entry["seq"].as_u64().unwrap_or(0);
-            println!("{addr}   {basis}   (enrolled at log position {seq})");
+            let established = if entry["established"] == true {
+                "established"
+            } else {
+                "not established"
+            };
+            let anchor = match entry["anchored_by"].as_str() {
+                Some(voucher) => format!("anchored by {voucher}"),
+                None if entry["anchored"] == true => "a founder".to_string(),
+                None => "not anchored".to_string(),
+            };
+            println!(
+                "{addr}   {basis}   (enrolled at log position {seq})   {established}, {anchor}"
+            );
         }
         return Ok(());
     }
     let address = address.context("an address is required")?;
-    if revoke {
-        socket_call(data_dir, "enroll_revoke", json!({ "address": address }))?;
-        eprintln!("Revoked {address}: it can now spend only what it holds.");
+    let result = socket_call(data_dir, "enroll", json!({ "address": address }))?;
+    let basis = result["basis"].as_str().unwrap_or("?");
+    if result["appended"].as_bool().unwrap_or(false) {
+        eprintln!("Enrolled {address}.");
     } else {
-        let result = socket_call(data_dir, "enroll", json!({ "address": address }))?;
-        let basis = result["basis"].as_str().unwrap_or("?");
-        if result["appended"].as_bool().unwrap_or(false) {
-            eprintln!("Enrolled {address}.");
-        } else {
-            eprintln!("{address} was already enrolled ({basis}).");
+        eprintln!("{address} was already enrolled ({basis}).");
+    }
+    Ok(())
+}
+
+/// `station enroll <address> --retire-key` and `--revoke-fake`: show what the
+/// ending would change, ask unless `yes`, then record it.
+fn cmd_end_enrollment(
+    data_dir: &std::path::Path,
+    address: &str,
+    ending: Ending,
+    yes: bool,
+) -> Result<()> {
+    let preview = socket_call(
+        data_dir,
+        "enroll_preview",
+        json!({ "address": address, "ending": ending.as_str() }),
+    )?;
+    let address = preview["address"].as_str().unwrap_or(address);
+    print_ending_preview(address, ending, &preview);
+    if !yes {
+        use std::io::BufRead;
+        eprint!("\nEnd this enrollment? [y/N] ");
+        let mut answer = String::new();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut answer)
+            .context("read the answer")?;
+        if !["y", "yes"].contains(&answer.trim().to_ascii_lowercase().as_str()) {
+            eprintln!();
+            anyhow::bail!("nothing was changed");
+        }
+    }
+    let method = format!("enroll_{}", ending.as_str());
+    socket_call(data_dir, &method, json!({ "address": address }))?;
+    match ending {
+        Ending::Retire => eprintln!("Retired {address}. The vouches it gave stand."),
+        Ending::RevokeFake => {
+            eprintln!("Revoked {address} as a fake. The vouches it took part in are void.");
         }
     }
     Ok(())
+}
+
+/// Writes an `enroll_preview` reply for the operator.
+fn print_ending_preview(address: &str, ending: Ending, preview: &serde_json::Value) {
+    let list = |key: &str| preview[key].as_array().cloned().unwrap_or_default();
+    let number = |key: &str| preview[key].as_i64().unwrap_or(0);
+    let days = |seconds: i64| match seconds / 86_400 {
+        0 => "less than a day".to_string(),
+        1 => "1 day".to_string(),
+        n => format!("{n} days"),
+    };
+
+    let (verb, kind) = match ending {
+        Ending::Retire => ("Retiring", "a real person's finished key"),
+        Ending::RevokeFake => ("Revoking", "not a real, separate person"),
+    };
+    eprintln!(
+        "{verb} {address}: {kind}.\n\
+         It will spend only what it holds, vouch for nobody, and join no electorate or jury\n\
+         pool drawn from now on. A dispute already open keeps the jury order it was drawn with."
+    );
+    if preview["paired"] == true {
+        eprintln!("It is still paired. Unpair it first: station unpair {address}");
+    }
+
+    let vouches = list("recent_vouches");
+    eprintln!("\nVouches it gave in the last 30 days:");
+    for vouch in &vouches {
+        eprintln!(
+            "  {}   {} ago",
+            vouch["subject_address"].as_str().unwrap_or("?"),
+            days(number("now") - vouch["admitted_at"].as_i64().unwrap_or(0))
+        );
+    }
+    if vouches.is_empty() {
+        eprintln!("  (none)");
+    }
+    if number("older_vouches") > 0 {
+        eprintln!("  ({} older not listed)", number("older_vouches"));
+    }
+    if matches!(ending, Ending::Retire) {
+        eprintln!(
+            "These stand. One given by somebody else holding the phone can only be undone with\n\
+             --revoke-fake, which voids every other vouch too."
+        );
+    }
+
+    eprintln!();
+    for member in list("unseated") {
+        eprintln!(
+            "  {}   will stop being established (no vote, no jury duty)",
+            member.as_str().unwrap_or("?")
+        );
+    }
+    for member in list("unanchored") {
+        eprintln!(
+            "  {}   will be held to the newcomer limit again",
+            member.as_str().unwrap_or("?")
+        );
+    }
+    eprintln!(
+        "Established members: {} now, {} after.",
+        number("established_now"),
+        number("established_after")
+    );
+    if preview["founders_govern_after"] == true {
+        eprintln!("With fewer than 3 established, the founders hold the vote and the juries.");
+    }
+    if preview["charter_founder"] == true {
+        eprintln!(
+            "The charter names this key a founder. While the founders hold the vote it keeps its\n\
+             seat, on new proposals and juries too, and no ending removes that."
+        );
+    }
+
+    let proposals = list("open_proposals");
+    if preview["emergency_vote"] == true {
+        eprintln!(
+            "\nAn emergency is in force and the key is in its electorate: it can still vote on\n\
+             every emergency proposal opened before the emergency ends, until that vote closes,\n\
+             and co-sign ending the emergency."
+        );
+    }
+    if !proposals.is_empty() {
+        eprintln!("\nOpen proposals it keeps its vote on (an ending does not change that):");
+    }
+    for proposal in proposals {
+        let closes = proposal["voting_ends_at"].as_i64().unwrap_or(0) - number("now");
+        eprintln!(
+            "  \"{}\"   closes in {}{}",
+            proposal["title"].as_str().unwrap_or("?").escape_debug(),
+            days(closes),
+            if proposal["voted"] == true {
+                "; its ballot is already counted"
+            } else {
+                ""
+            }
+        );
+    }
 }
 
 /// `station backup [--out FILE]` — write an encrypted backup archive.

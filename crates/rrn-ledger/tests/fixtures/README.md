@@ -59,7 +59,8 @@ cp crates/rrn-ledger/tests/fixtures/cross_platform_certificates.json \
 ## `cross_platform_enrollment.json` — enrollment wire stability
 
 Locks the canonical dCBOR of the station-signed `rrn.member.enrollment` kind
-(ADR-0038 §1): a `founder` enroll, a `pairing` enroll and an `operator` revoke,
+(ADR-0038 §1): a `founder` enroll, a `pairing` enroll, an `operator` revoke, an
+`operator` retire and a revocation stating that the key is a fake (ADR-0049),
 each with its `canonical_hex` (== `From<EnrollmentRecord> for CBOR`) and the
 station's `signature_hex` over those bytes. **No member device signs or verifies
 this kind** — the writer appends it and replay pins it to the station key — so,

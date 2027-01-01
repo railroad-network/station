@@ -858,3 +858,12 @@ recusal. A party's voucher or vouchee is no longer left out: they are called
 after the members with no tie. A party's own vouch does not tie a founder, or a
 member who was already established when the vouch was admitted. Anchoring is
 unchanged, and party recusal is still never relaxed.
+
+## Amended by ADR-0049 (Accepted, 2027-01-01)
+
+[ADR-0049](0049-a-lost-key-is-retired-not-revoked.md) adds a second way to end an
+enrollment. A `retire` record ends it as a `revoke` does, but voids no anchoring
+edge: the vouches the key gave still carry their subjects. §5 and §11 are
+unchanged for a revocation, and a retired key can still be revoked. A revocation
+the operator records because the key is not a real, separate person now says so
+(`fake: true`).

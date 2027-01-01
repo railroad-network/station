@@ -422,7 +422,7 @@ async fn a_refusal_a_member_can_act_on_carries_its_reason_on_both_doors() {
     let me = Address::from_public_key(member.key.public_key()).to_string();
     let revoked = socket_call(
         &socket,
-        "enroll_revoke",
+        "enroll_revoke_fake",
         serde_json::json!({ "address": me }),
     )
     .await;

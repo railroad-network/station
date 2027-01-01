@@ -26,7 +26,7 @@ use rrn_ledger::escrow::{
 use rrn_ledger::state::TransactionState;
 use rrn_ledger::transaction::{TransactionConfirmation, TransactionId, TransactionProposal};
 use rrn_reputation::context::ScoringContext;
-use rrn_reputation::testutil::{earn_standing, enroll, establish, revoke, vouch, WEEK};
+use rrn_reputation::testutil::{earn_standing, enroll, establish, retire, revoke, vouch, WEEK};
 use rrn_station::dispute_view::{self, DisputeDetail};
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
@@ -449,6 +449,20 @@ fn a_member_a_party_brought_in_is_called_last() {
     let newcomer = key("newcomer");
     earn_standing(&c.db, &c.station, &newcomer, &key("partner"), T);
     vouch(&c.db, &c.buyer, &addr(&newcomer), T);
+    let tx = c.dispute();
+    let jury = c.jury(&tx, T + 13 * DAY);
+    assert_eq!(jury.len(), 5);
+    assert_eq!(jury[4], addr(&newcomer).to_string());
+}
+
+#[test]
+fn a_member_a_retired_party_brought_in_is_still_called_last() {
+    let mut c = Community::new(5);
+    c.buyer = c.members[0].clone();
+    let newcomer = key("newcomer");
+    earn_standing(&c.db, &c.station, &newcomer, &key("partner"), T);
+    vouch(&c.db, &c.buyer, &addr(&newcomer), T);
+    retire(&c.db, &c.station, &addr(&c.buyer), T);
     let tx = c.dispute();
     let jury = c.jury(&tx, T + 13 * DAY);
     assert_eq!(jury.len(), 5);
