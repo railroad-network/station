@@ -531,6 +531,7 @@ class LXMRouter:
     def register_delivery_identity(self, ident, display_name): return types.SimpleNamespace(hash=bytes(16))
     def announce(self, h): pass
     def register_delivery_callback(self, cb): threading.Thread(target=deliver, args=(cb,), daemon=True).start()
+    pending_outbound = []
     def handle_outbound(self, lxm): pass
 LXMF.LXMessage, LXMF.LXMRouter = LXMessage, LXMRouter
 sys.modules["RNS"], sys.modules["LXMF"] = RNS, LXMF
@@ -806,13 +807,14 @@ class LXMessage:
         self.content = content
         self.state = self.OUTBOUND
 class LXMRouter:
-    def __init__(self, storagepath): pass
+    def __init__(self, storagepath): self.pending_outbound = []
     def register_delivery_identity(self, ident, display_name): return types.SimpleNamespace(hash=bytes(16))
     def announce(self, h): pass
     def register_delivery_callback(self, cb): pass
     def handle_outbound(self, lxm):
         with open(sys.argv[2] + "/taken.log", "a") as log: log.write(lxm.content.decode() + "\n")
         if lxm.content.startswith(b"finished"): lxm.state = LXMessage.DELIVERED
+        if not lxm.content.startswith(b"given up"): self.pending_outbound.append(lxm)
 "#;
 
     #[test]
@@ -824,7 +826,9 @@ class LXMRouter:
         let dir = tempfile::tempdir().unwrap();
         let transport = stubbed_adapter(python, dir.path(), OUTBOUND_RNS, OUTBOUND_LXMF);
         let to = Endpoint::new("11".repeat(16));
-        for frame in ["waiting", "waiting", "finished", "finished", "last"] {
+        for frame in [
+            "waiting", "waiting", "finished", "finished", "given up", "given up", "last",
+        ] {
             transport.send(&to, frame.into()).unwrap();
         }
         let taken = || std::fs::read_to_string(dir.path().join("taken.log")).unwrap_or_default();
@@ -834,7 +838,11 @@ class LXMRouter:
             taken().contains("last") && !dropped.is_empty()
         });
         transport.shutdown();
-        assert_eq!(taken(), "waiting\nfinished\nfinished\nlast\n");
+        assert_eq!(
+            taken(),
+            "waiting\nfinished\nfinished\ngiven up\ngiven up\nlast\n",
+            "a message LXMF no longer holds does not block a new copy, whatever its state says"
+        );
         assert_eq!(
             dropped,
             vec![(to, b"waiting".to_vec())],
