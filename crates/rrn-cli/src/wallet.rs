@@ -3141,6 +3141,10 @@ impl Wallet {
             }
         }
         self.note_carried_refused(&rows, &carried, &old_news, &signed.payload.outcomes)?;
+        let confirms: std::collections::HashMap<[u8; 32], String> = rows
+            .iter()
+            .filter_map(|r| Some((r.record_hash, confirmed_id(r)?)))
+            .collect();
         let kind_of: std::collections::HashMap<[u8; 32], String> = rows
             .into_iter()
             .map(|r| (r.record_hash, r.record_kind))
@@ -3248,6 +3252,23 @@ impl Wallet {
                 Ok(matched) => {
                     if matched && pending_before.contains(&record_hash) {
                         applied += 1;
+                        let forked = matches!(
+                            outcome.disposition,
+                            Disposition::Refused {
+                                reason: RefusalReason::OutboxFork
+                            }
+                        );
+                        if let Some(tx_id) = confirms.get(&record_hash).filter(|_| forked) {
+                            eprintln!(
+                                "{}: the station did not take this confirmation (outbox-fork): \
+                                 another copy of your key signed at its position, and the station \
+                                 records that against you. Stop signing from more than one copy. \
+                                 Run `rrn wallet sync` and do what it says. Once this wallet can \
+                                 sign, run `rrn wallet confirm {tx_id}`, or confirm it from the \
+                                 other copy.",
+                                short_hex(&record_hash)
+                            );
+                        }
                     } else if matched
                         && abandoned_before.contains(&record_hash)
                         && matches!(ack, AckOutcome::Admitted | AckOutcome::Known)

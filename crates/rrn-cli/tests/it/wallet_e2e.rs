@@ -2365,23 +2365,34 @@ async fn restore_wallet(h: &Harness, home: &Path, backup: &Path) {
 /// Delivers one outbox entry for `key` at position 0 over the operator socket,
 /// as a carried bundle would.
 async fn seed_outbox_entry(h: &Harness, key: &Keypair) {
+    seed_outbox_chain(h, key, 1).await;
+}
+
+/// Delivers a chain of `len` outbox entries for `key`, from position 0, as
+/// another copy of the key that signed that far would.
+async fn seed_outbox_chain(h: &Harness, key: &Keypair, len: u64) {
     let addr = Address::from_public_key(key.public_key());
     let now = now_secs();
-    let prop = SignedProposal::sign(
-        TransactionProposal::new(
-            addr,
-            h.station_addr.parse().unwrap(),
-            100,
-            None,
-            0,
-            now,
-            now + 100_000,
-        ),
-        key,
-    );
-    let entry = OutboxEntry::wrapping(addr, 0, Hash::from_bytes([0u8; 32]), &prop, now);
-    let signed_entry = SignedPayload::sign(entry, key);
-    let bundle = Bundle::new(vec![EntryEnvelope::from_signed(&signed_entry)], now).encode();
+    let mut prev_hash = Hash::from_bytes([0u8; 32]);
+    let mut entries = Vec::new();
+    for position in 0..len {
+        let prop = SignedProposal::sign(
+            TransactionProposal::new(
+                addr,
+                h.station_addr.parse().unwrap(),
+                100,
+                None,
+                position,
+                now,
+                now + 100_000,
+            ),
+            key,
+        );
+        let entry = OutboxEntry::wrapping(addr, position, prev_hash, &prop, now);
+        prev_hash = entry.entry_hash();
+        entries.push(EntryEnvelope::from_signed(&SignedPayload::sign(entry, key)));
+    }
+    let bundle = Bundle::new(entries, now).encode();
     socket_call(
         &h.client(),
         "bundle_submit",
@@ -5014,5 +5025,56 @@ async fn an_expired_voucher_over_its_cap_is_still_refused() {
 
     assert!(stderr.contains("refused (overspent)"), "got: {stderr}");
     assert_eq!(pending_rows(&receiver, &receiver_addr), 0);
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmation_refused_as_a_fork_says_what_to_do() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home_a, a) = init_wallet(dir.path(), "a", &h.station_addr).await;
+    let (home_b, b) = init_wallet(dir.path(), "b", &h.station_addr).await;
+    pair_and_confirm(&h, &home_a, &a).await;
+    pair_and_confirm(&h, &home_b, &b).await;
+    wjson(&home_a, &["sync"]).await;
+    wjson(&home_b, &["sync"]).await;
+    let paid = wjson(&home_a, &["pay", &b, "1.00"]).await;
+    let tx_id = paid["tx_id"].as_str().unwrap().to_string();
+    wjson(&home_a, &["submit"]).await;
+    wjson(&home_b, &["confirm", &tx_id]).await;
+    // Another copy of B's key signed at the position that confirmation holds,
+    // and once past it.
+    seed_outbox_chain(&h, &member_key(&home_b), 2).await;
+
+    let said = wsaid(&home_b, &["submit"]).await;
+
+    let confirm_again = format!("rrn wallet confirm {tx_id}");
+    for needed in [
+        "outbox-fork",
+        "another copy of your key",
+        "rrn wallet sync",
+        &confirm_again,
+        "the other copy",
+    ] {
+        assert!(said.contains(needed), "no {needed:?} in: {said}");
+    }
+    assert_eq!(pending_rows(&home_b, &b), 0);
+
+    wjson(&home_b, &["sync"]).await;
+    let behind = wjson(&home_b, &["status"]).await;
+    assert_eq!(behind["unknown_reason"], "behind-station", "{behind}");
+    wjson(&home_b, &["sync"]).await;
+    wjson(&home_b, &["confirm", &tx_id]).await;
+    wjson(&home_b, &["submit"]).await;
+    let id = TransactionId(Hash::from_bytes(
+        rrn_station::core::unhex(&tx_id)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    ));
+    assert!(matches!(
+        station_ledger(&h).get(&id),
+        Some(TransactionState::Confirmed { .. } | TransactionState::Settled { .. })
+    ));
     h.shutdown().await;
 }
