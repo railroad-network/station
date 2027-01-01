@@ -140,6 +140,22 @@ fn pre_lock_daemon_live(boot_dir: &Path) -> bool {
     }
 }
 
+fn refuse_plaintext_dir_without_wallet(data_dir: &Path, config: &StationConfig) -> Result<()> {
+    let wallet_path = data_dir.join(WALLET_FILE);
+    if config.storage.at_rest != crate::config::AtRestProfile::Plaintext
+        || wallet_path
+            .try_exists()
+            .with_context(|| format!("look for {}", wallet_path.display()))?
+    {
+        return Ok(());
+    }
+    crate::backup::refuse_interrupted_restore(data_dir)?;
+    anyhow::bail!(
+        "no wallet at {}: run `station init` first",
+        wallet_path.display()
+    )
+}
+
 fn verify_log_at_startup(db: &Database) -> Result<()> {
     let started = std::time::Instant::now();
     let log = AppendLog::new(db);
@@ -240,6 +256,7 @@ impl Station {
         // here so a locked node can read it.
         let config = crate::storage::admin::load_config(&data_dir).context("load config")?;
         refuse_encrypted_artifacts_without_profile(&data_dir, &config)?;
+        refuse_plaintext_dir_without_wallet(&data_dir, &config)?;
         let data_dir_lock = DataDirLock::acquire(&data_dir)?;
         let config_path = data_dir.join(CONFIG_FILE);
         if !config_path.exists() {
@@ -985,9 +1002,9 @@ pub async fn sms_gateway_loop<G: crate::sms::SmsGateway + 'static>(
 /// Manages the Reticulum DTN transport: waits for the sidecar to be
 /// `Running`, spawns the LXMF adapter, then each second pumps the paced sender
 /// onto the carrier and drains arrivals — ingesting each completed bundle through
-/// the core's front door and sending its signed receipt back. If the adapter dies
-/// (an `rnsd` restart, a wedge), it is re-spawned with backoff; on shutdown the
-/// adapter is torn down cleanly. Never fatal to the daemon.
+/// the core's front door and sending its signed receipt back. An adapter that
+/// exits, or that the station can no longer hear, is re-spawned with backoff; on
+/// shutdown the adapter is torn down cleanly. Never fatal to the daemon.
 #[allow(clippy::too_many_arguments)]
 async fn reticulum_dtn_loop(
     adapter: crate::reticulum::AdapterConfig,
@@ -1000,7 +1017,11 @@ async fn reticulum_dtn_loop(
     mut outbound: mpsc::Receiver<DtnOutbound>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut backoff = 2u64;
+    use crate::reticulum::AdapterState;
+
+    const BASE_BACKOFF: Duration = Duration::from_secs(2);
+    let healthy_after = Duration::from_secs(crate::sidecar::HEALTHY_AFTER_SECS);
+    let mut attempt = 0u32;
     loop {
         if *shutdown.borrow() {
             break;
@@ -1010,58 +1031,68 @@ async fn reticulum_dtn_loop(
             connectivity.sidecar_snapshot(),
             crate::sidecar::SidecarState::Running { .. }
         ) {
+            connectivity.set_adapter(AdapterState::Waiting);
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
                 _ = shutdown.changed() => { if *shutdown.borrow() { break; } continue; }
             }
         }
 
-        let transport = match crate::reticulum::ReticulumTransport::spawn(adapter.clone()) {
-            Ok(t) => {
+        let cause = match crate::reticulum::ReticulumTransport::spawn(adapter.clone()) {
+            Ok(transport) => {
                 tracing::info!("Reticulum DTN transport started");
-                backoff = 2;
-                t
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "could not start the Reticulum DTN adapter; retrying");
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
-                    _ = shutdown.changed() => { if *shutdown.borrow() { break; } }
+                connectivity.set_adapter(AdapterState::Running);
+                let started = std::time::Instant::now();
+                let mut cause = None;
+                let stopped = run_dtn_syncer(
+                    transport,
+                    |t: &crate::reticulum::ReticulumTransport| t.is_alive(),
+                    |t: crate::reticulum::ReticulumTransport| {
+                        cause = t.down_cause();
+                        t.shutdown();
+                    },
+                    budget,
+                    &core,
+                    &clock,
+                    &mut outbound,
+                    push_ttl_secs,
+                    push_rescan_secs,
+                    &mut shutdown,
+                )
+                .await;
+                if stopped {
+                    break; // clean shutdown; the syncer already tore the adapter down
                 }
-                backoff = (backoff * 2).min(300);
-                continue;
+                if started.elapsed() >= healthy_after {
+                    attempt = 0;
+                }
+                cause.unwrap_or_else(|| "it stopped".to_string())
             }
+            Err(e) => format!("it could not be started: {e}"),
         };
 
-        let stopped = run_dtn_syncer(
-            transport,
-            |t: &crate::reticulum::ReticulumTransport| t.is_alive(),
-            |t: crate::reticulum::ReticulumTransport| t.shutdown(),
-            budget,
-            &core,
-            &clock,
-            &mut outbound,
-            push_ttl_secs,
-            push_rescan_secs,
-            &mut shutdown,
-        )
-        .await;
-        if stopped {
-            break; // clean shutdown; the syncer already tore the adapter down
-        }
-        // Adapter died: back off, then re-spawn (re-checking the sidecar).
-        tracing::warn!("Reticulum DTN adapter exited; will re-spawn after backoff");
+        attempt = attempt.saturating_add(1);
+        let backoff = crate::sidecar::backoff_for(attempt, BASE_BACKOFF);
+        tracing::warn!(
+            %cause,
+            backoff_secs = backoff.as_secs(),
+            "Reticulum DTN adapter is down; will re-spawn after backoff"
+        );
+        connectivity.set_adapter(AdapterState::Restarting {
+            attempt,
+            backoff_secs: backoff.as_secs(),
+            cause,
+        });
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+            _ = tokio::time::sleep(backoff) => {}
             _ = shutdown.changed() => { if *shutdown.borrow() { break; } }
         }
-        backoff = (backoff * 2).min(300);
     }
     tracing::info!("Reticulum DTN transport stopped");
 }
 
 /// Runs one carrier's [`DtnLoop`] until shutdown (returns `true`) or the carrier
-/// dies (returns `false`, `is_alive` gone). On either exit `shutdown_transport`
+/// is down (returns `false`, `is_alive` gone). On either exit `shutdown_transport`
 /// tears the carrier down. Generic over the carrier: the daemon instantiates it
 /// with the [`ReticulumTransport`](crate::reticulum::ReticulumTransport)
 /// (`is_alive` is its inherent liveness probe, not a trait method — hence the

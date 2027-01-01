@@ -16,12 +16,17 @@
 //! outbound frames to its stdin, and drains inbound frames a background reader
 //! thread collects from its stdout. The real end-to-end path (adapter ↔ `rnsd` ↔
 //! `rnsd` ↔ adapter) is exercised in the integration spike lane.
+//!
+//! The adapter's stdout carries frames and nothing else; its stderr is its log.
+//! An adapter the station can no longer read is down even while its process
+//! runs ([`ReticulumTransport::is_alive`]), and the daemon restarts it.
 
 use std::collections::VecDeque;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use rrn_protocol::transport::{Endpoint, FrameTransport, TransportError, TransportProfile};
 
@@ -119,6 +124,124 @@ fn route_inbound(endpoint: String, frame: Vec<u8>) -> Inbound {
     }
 }
 
+const LOG_LINE_MAX_BYTES: usize = 512;
+/// The most adapter log lines the station records per [`LOG_WINDOW`]. A stranger
+/// on the radio can make Reticulum log, so the station's own log is rate limited.
+const LOG_LINES_PER_WINDOW: u32 = 20;
+const LOG_WINDOW: Duration = Duration::from_secs(10);
+
+struct LogRate {
+    window_start: Instant,
+    recorded: u32,
+    suppressed: u64,
+}
+
+impl LogRate {
+    fn new(now: Instant) -> Self {
+        Self {
+            window_start: now,
+            recorded: 0,
+            suppressed: 0,
+        }
+    }
+
+    fn record(&mut self, line: &[u8], now: Instant) {
+        if now.duration_since(self.window_start) >= LOG_WINDOW {
+            self.report_suppressed();
+            self.window_start = now;
+            self.recorded = 0;
+        }
+        if self.recorded == LOG_LINES_PER_WINDOW {
+            self.suppressed += 1;
+            return;
+        }
+        self.recorded += 1;
+        let line = String::from_utf8_lossy(line);
+        tracing::debug!(target: "lxmf_adapter", "{line:?}");
+    }
+
+    fn report_suppressed(&mut self) {
+        if self.suppressed > 0 {
+            tracing::debug!(
+                target: "lxmf_adapter",
+                suppressed = self.suppressed,
+                "adapter log lines not recorded"
+            );
+            self.suppressed = 0;
+        }
+    }
+}
+
+/// Reads the adapter's log stream to its end, whatever it holds, so the adapter
+/// never blocks writing to it.
+fn drain_log(mut stream: impl Read) {
+    let mut chunk = [0u8; 4096];
+    let mut line = Vec::with_capacity(LOG_LINE_MAX_BYTES);
+    let mut rate = LogRate::new(Instant::now());
+    loop {
+        let read = match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        for &byte in &chunk[..read] {
+            if byte == b'\n' {
+                rate.record(&line, Instant::now());
+                line.clear();
+            } else if line.len() < LOG_LINE_MAX_BYTES {
+                line.push(byte);
+            }
+        }
+    }
+    if !line.is_empty() {
+        rate.record(&line, Instant::now());
+    }
+    rate.report_suppressed();
+}
+
+/// The adapter supervisor's live state, mirrored into the `status` RPC's
+/// connectivity block. Nothing here is signed or persisted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdapterState {
+    /// No adapter is configured, or the sidecar is off.
+    Disabled,
+    /// Waiting for the sidecar to be running.
+    Waiting,
+    /// Running, and the station is reading it.
+    Running,
+    /// Down, and waiting out a backoff before the next spawn.
+    Restarting {
+        /// The consecutive-failure count (1 = first restart).
+        attempt: u32,
+        /// Whole seconds of backoff before the next attempt.
+        backoff_secs: u64,
+        /// Why the last one counted as down.
+        cause: String,
+    },
+}
+
+impl AdapterState {
+    /// Flattens the state into `(tag, reason)` for the status wire form.
+    pub fn describe(&self) -> (&'static str, Option<String>) {
+        match self {
+            AdapterState::Disabled => ("disabled", None),
+            AdapterState::Waiting => ("waiting", None),
+            AdapterState::Running => ("running", None),
+            AdapterState::Restarting {
+                attempt,
+                backoff_secs,
+                cause,
+            } => (
+                "restarting",
+                Some(format!(
+                    "{cause}; attempt {attempt}, next in {backoff_secs}s"
+                )),
+            ),
+        }
+    }
+}
+
 /// How to launch the Reticulum LXMF adapter co-process.
 #[derive(Clone, Debug)]
 pub struct AdapterConfig {
@@ -143,9 +266,9 @@ pub struct AdapterConfig {
 ///
 /// Owns the adapter child: outbound [`send`](FrameTransport::send) writes to its
 /// stdin; a background thread drains its stdout into a queue that
-/// [`poll_recv`](FrameTransport::poll_recv) empties. A dead adapter surfaces as
-/// [`TransportError::Backend`] — a connectivity event the [`DtnSyncer`](crate::dtn_sync)
-/// tolerates, never a panic.
+/// [`poll_recv`](FrameTransport::poll_recv) empties. A write to an exited
+/// adapter surfaces as [`TransportError::Backend`], a connectivity event the
+/// [`DtnSyncer`](crate::dtn_sync) tolerates, never a panic.
 pub struct ReticulumTransport {
     child: Mutex<Child>,
     /// The adapter's stdin. `None` after shutdown takes it (dropping it EOFs the
@@ -155,6 +278,7 @@ pub struct ReticulumTransport {
     dropped: Inbox,
     profile: TransportProfile,
     reader: Option<std::thread::JoinHandle<()>>,
+    reader_end_cause: Arc<OnceLock<String>>,
 }
 
 impl ReticulumTransport {
@@ -177,15 +301,8 @@ impl ReticulumTransport {
         let mut stdout = child.stdout.take().expect("adapter stdout piped");
         let inbox: Inbox = Arc::new(Mutex::new(VecDeque::new()));
         let dropped: Inbox = Arc::new(Mutex::new(VecDeque::new()));
-        // Capture the adapter's stderr into tracing so its diagnostics are visible.
         if let Some(err) = child.stderr.take() {
-            std::thread::spawn(move || {
-                use std::io::BufRead;
-                let reader = std::io::BufReader::new(err);
-                for line in reader.lines().map_while(std::io::Result::ok) {
-                    tracing::debug!(target: "lxmf_adapter", "{line}");
-                }
-            });
+            std::thread::spawn(move || drain_log(err));
         }
         // Drain stdout messages into the inbox, capping each at the frame budget
         // plus a small endpoint/prefix allowance so a runaway adapter cannot make
@@ -193,16 +310,22 @@ impl ReticulumTransport {
         let inbox_reader = inbox.clone();
         let dropped_reader = dropped.clone();
         let max_body = cfg.max_frame_bytes.saturating_add(2 + 128);
+        let reader_end_cause = Arc::new(OnceLock::new());
+        let ended = reader_end_cause.clone();
         let reader = std::thread::spawn(move || {
-            // Ends on clean EOF or a read error: the adapter is gone, and
-            // send/poll then surface the failure as a Backend error.
-            while let Ok(Some((ep, frame))) = codec::read_message(&mut stdout, max_body) {
+            let cause = loop {
+                let (ep, frame) = match codec::read_message(&mut stdout, max_body) {
+                    Ok(Some(message)) => message,
+                    Ok(None) => break "it closed its output".to_string(),
+                    Err(e) => break format!("its output was not a frame: {e}"),
+                };
                 let (queue, item) = match route_inbound(ep, frame) {
                     Inbound::Frame { source, frame } => (&inbox_reader, (source, frame)),
                     Inbound::Dropped { dest, frame } => (&dropped_reader, (dest, frame)),
                 };
                 queue.lock().expect("adapter inbox mutex").push_back(item);
-            }
+            };
+            let _ = ended.set(cause);
         });
 
         Ok(Self {
@@ -216,16 +339,29 @@ impl ReticulumTransport {
                 lossy: true,
             },
             reader: Some(reader),
+            reader_end_cause,
         })
     }
 
-    /// Whether the adapter child is still running (a cheap, non-blocking check the
-    /// daemon loop polls to decide when to re-spawn).
+    /// Whether the adapter is running and the station can still hear it (a
+    /// cheap, non-blocking check the daemon loop polls to decide when to
+    /// re-spawn).
     pub fn is_alive(&self) -> bool {
-        self.child
-            .lock()
-            .map(|mut c| matches!(c.try_wait(), Ok(None)))
-            .unwrap_or(false)
+        self.down_cause().is_none()
+    }
+
+    /// Why the adapter counts as down, or `None` while it is up.
+    pub fn down_cause(&self) -> Option<String> {
+        match self.child.lock().expect("adapter child mutex").try_wait() {
+            Ok(None) => {}
+            Ok(Some(status)) => return Some(format!("it exited ({status})")),
+            Err(e) => return Some(format!("its process cannot be checked: {e}")),
+        }
+        if self.reader.as_ref().is_some_and(|r| r.is_finished()) {
+            let cause = self.reader_end_cause.get().cloned();
+            return Some(cause.unwrap_or_else(|| "its reader stopped".to_string()));
+        }
+        None
     }
 
     /// Stops the adapter: closes its stdin (EOF → it should exit), waits a bounded
@@ -554,6 +690,211 @@ runpy.run_path("__ADAPTER__", run_name="__main__")
             per_minute - 1,
             "distinct senders share one per-minute budget"
         );
+    }
+
+    const CHATTY_RNS: &str = r#"
+import os, subprocess, sys
+def chatter(when):
+    print(when, "print", flush=True)
+    sys.__stdout__.write(when + " sys.__stdout__\n")
+    sys.__stdout__.flush()
+    os.write(1, (when + " file descriptor 1\n").encode())
+    subprocess.run(["echo", when + " child process"], check=True)
+chatter("importing RNS")
+class Reticulum:
+    TRUNCATED_HASHLENGTH = 128
+    def __init__(self, *a, **k): chatter("attaching")
+class Identity:
+    def to_file(self, path): open(path, "wb").close()
+"#;
+
+    const CHATTY_LXMF: &str = r#"
+import threading, types
+from RNS import chatter
+chatter("importing LXMF")
+class LXMRouter:
+    def __init__(self, storagepath): pass
+    def register_delivery_identity(self, ident, display_name): return types.SimpleNamespace(hash=bytes(16))
+    def announce(self, h): chatter("announcing")
+    def register_delivery_callback(self, cb):
+        def deliver():
+            chatter("delivering")
+            cb(types.SimpleNamespace(source_hash=bytes.fromhex("33" * 16), content=b"validated", signature_validated=True, unverified_reason=None))
+            chatter("delivered")
+        threading.Thread(target=deliver, daemon=True).start()
+"#;
+
+    fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(10) {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        done()
+    }
+
+    #[test]
+    fn the_production_adapter_keeps_printed_text_out_of_the_frames() {
+        let Some(python) = python3_on_path() else {
+            eprintln!("skipped: no python3 on PATH to run the production adapter under stubs");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/reticulum/lxmf_adapter.py")
+            .canonicalize()
+            .unwrap();
+        std::fs::write(dir.path().join("RNS.py"), CHATTY_RNS).unwrap();
+        std::fs::write(dir.path().join("LXMF.py"), CHATTY_LXMF).unwrap();
+        let runner = dir.path().join("run_adapter.py");
+        std::fs::write(
+            &runner,
+            format!(
+                "import runpy, sys\nsys.path.insert(0, {stubs:?})\n\
+                 runpy.run_path({adapter:?}, run_name=\"__main__\")\n",
+                stubs = dir.path().to_str().unwrap(),
+                adapter = adapter.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        let transport = ReticulumTransport::spawn(AdapterConfig {
+            python,
+            script: runner,
+            config_dir: dir.path().to_path_buf(),
+            identity_path: dir.path().join("identity"),
+            max_frame_bytes: 500,
+            sustained_bytes_per_sec: None,
+            env: ChildEnv::inherit(),
+        })
+        .unwrap();
+        let mut received = Vec::new();
+        wait_until(|| {
+            received.extend(transport.poll_recv().unwrap());
+            !received.is_empty() || !transport.is_alive()
+        });
+        let alive = transport.is_alive();
+        transport.shutdown();
+        assert_eq!(
+            received,
+            vec![(Endpoint::new("33".repeat(16)), b"validated".to_vec())]
+        );
+        assert!(alive, "the adapter is still heard");
+    }
+
+    #[cfg(unix)]
+    fn shell_adapter(dir: &std::path::Path, body: &str) -> ReticulumTransport {
+        let script = dir.join("adapter.sh");
+        std::fs::write(&script, body).unwrap();
+        ReticulumTransport::spawn(AdapterConfig {
+            python: "/bin/sh".into(),
+            script,
+            config_dir: dir.to_path_buf(),
+            identity_path: dir.join("identity"),
+            max_frame_bytes: 500,
+            sustained_bytes_per_sec: None,
+            env: ChildEnv::inherit(),
+        })
+        .unwrap()
+    }
+
+    fn captured_log(run: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        let bytes = buf.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn adapter_log_text_is_escaped_cut_and_rate_limited() {
+        let mut stream = b"\x1b[2Jforged\rline\n".to_vec();
+        stream.extend(vec![b'a'; 100_000]);
+        stream.push(b'\n');
+        for _ in 0..1000 {
+            stream.extend_from_slice(b"again\n");
+        }
+        let log = captured_log(|| drain_log(std::io::Cursor::new(stream)));
+        assert!(log.contains(r"\u{1b}[2Jforged\rline"), "{log}");
+        assert!(!log.contains(['\x1b', '\r']));
+        assert_eq!(log.lines().count(), LOG_LINES_PER_WINDOW as usize + 1);
+        assert!(log.len() < 8192, "a long line is cut: {} bytes", log.len());
+        assert!(log.contains("suppressed=982"), "{log}");
+    }
+
+    #[test]
+    fn adapter_log_lines_are_recorded_again_in_the_next_window() {
+        let start = Instant::now();
+        let log = captured_log(|| {
+            let mut rate = LogRate::new(start);
+            for _ in 0..LOG_LINES_PER_WINDOW + 3 {
+                rate.record(b"early", start);
+            }
+            rate.record(b"later", start + LOG_WINDOW);
+        });
+        assert!(log.contains("suppressed=3"), "{log}");
+        assert!(log.contains("later"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_running_adapter_that_can_no_longer_be_heard_counts_as_down() {
+        for (case, output) in [
+            ("a log line", "echo '[Notice] something happened'"),
+            ("a short body", r"printf '\000\000\000\001x'"),
+            (
+                "an endpoint longer than its body",
+                r"printf '\000\000\000\002\000\011'",
+            ),
+            ("output that closes", "exec 1>&-"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let transport = shell_adapter(dir.path(), &format!("{output}\nexec cat >/dev/null\n"));
+            assert!(wait_until(|| !transport.is_alive()), "{case}");
+            transport.shutdown();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_log_output_stops_the_adapter_from_being_heard() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("frame"), codec::encode("ab", b"ok!")).unwrap();
+        let not_utf8 = "printf '\\377\\n' >&2";
+        let more_than_a_pipe_holds_without_a_newline = "head -c 4000000 /dev/zero >&2";
+        let transport = shell_adapter(
+            dir.path(),
+            &format!(
+                "config_dir=$2\n\
+                 {not_utf8}\n\
+                 {more_than_a_pipe_holds_without_a_newline} && cat \"$config_dir/frame\"\n\
+                 exec cat >/dev/null\n"
+            ),
+        );
+        let mut received = Vec::new();
+        wait_until(|| {
+            received.extend(transport.poll_recv().unwrap());
+            !received.is_empty()
+        });
+        transport.shutdown();
+        assert_eq!(received, vec![(Endpoint::new("ab"), b"ok!".to_vec())]);
     }
 
     #[test]

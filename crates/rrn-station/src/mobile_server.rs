@@ -162,10 +162,8 @@ async fn pair_finish(
         .map_err(pair_refusal)
 }
 
-/// A refused pairing request: a short reason the device shows to the user,
-/// with `410` for the retired route, `503` when the pairing table or the
-/// source's share of it is full or the core is shutting down, and `400`
-/// otherwise.
+/// A refused pairing request: a short fixed body, which a client may match but
+/// must not show, since nothing signs it (`docs/spec/pairing.md`).
 fn pair_refusal(e: PairError) -> (StatusCode, String) {
     let status = match e {
         PairError::Retired => StatusCode::GONE,

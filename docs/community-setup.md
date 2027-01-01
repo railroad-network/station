@@ -1115,7 +1115,9 @@ Watch it with `rrn status`: the `connectivity.sidecar` block reads `disabled`,
 `running` (with the version), `degraded` (with a reason — e.g. a version
 mismatch), or `restarting`. A degraded or crashed sidecar **never takes the
 station down** — its loss is a connectivity event, exactly like an unreachable
-peer.
+peer. When an adapter is configured, a `radio adapter` line reads `waiting` (for
+the sidecar), `running`, or `restarting` with the reason: the station restarts an
+adapter that exits or that it can no longer hear.
 
 ### When a member reports a problem
 

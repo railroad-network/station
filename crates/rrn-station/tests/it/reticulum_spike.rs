@@ -69,7 +69,7 @@ impl From<SpikeRecord> for CBOR {
 }
 
 /// Builds a real signed bundle of `len` chained outbox entries for one device.
-fn build_bundle(len: u64) -> Bundle {
+pub(crate) fn build_bundle(len: u64) -> Bundle {
     let device = Keypair::generate();
     let author = Address::from_public_key(device.public_key());
     // The "no previous" sentinel for the first entry is the all-zero hash.
