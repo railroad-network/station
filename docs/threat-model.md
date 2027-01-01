@@ -113,8 +113,9 @@ Deferred to Phase 3 (multi-community federation) and beyond:
 - The Rust compiler/toolchain and the cryptographic crates we depend on
   (`ed25519-dalek`, `blake3`, `chacha20poly1305`, `argon2`) are trusted to
   correctly implement their published algorithms. Supply-chain risk is
-  mitigated by lock files (`Cargo.lock`, `fuzz/Cargo.lock` and the workflow
-  action lock), by named versions of the tools CI installs, and by `cargo deny`,
+  mitigated by lock files (`Cargo.lock`, `fuzz/Cargo.lock`, the workflow action
+  lock and the hashed Reticulum list), by named versions of the tools CI
+  installs, and by `cargo deny`,
   which reports known advisories, including unsound and unmaintained crates.
 - The OS-provided CSPRNG (via `getrandom`) provides sufficient entropy
   for key generation and nonces.
@@ -4793,7 +4794,8 @@ now runs a second, unaudited runtime and process.
   Jamming degrades to a connectivity event, never a correctness one.
 
 **Distribution posture (open-source check, ADR-0013 → ADR-0026).** `rnsd` is a
-**separately operator-installed** runtime dependency (`pipx install rns`), never a
+**separately operator-installed** runtime dependency
+(`scripts/reticulum/install.sh`), never a
 Cargo dependency and never bundled or linked — so the hermetic, license-clean Rust
 workspace and its `cargo deny` allowlist are unaffected. It matters nonetheless
 that the reference code is under the non-OSI-approved **"Reticulum License"** (MIT
@@ -4801,6 +4803,17 @@ plus no-harm and no-AI-training field-of-use restrictions) whose conditions atta
 to any system that *uses* it; an operator who enables the sidecar runs
 field-restricted software. This is documented for operators, not resolved in code;
 see ADR-0026.
+
+**What gets installed.** *Threat:* a package is swapped or changed on the Python
+package index, or a dependency resolves to something nobody looked at.
+*Mitigation:* the install script takes only the files recorded with their SHA-256
+in `scripts/reticulum/requirements.txt`, resolves nothing, refuses a list that
+lacks a dependency, compiles nothing (so no unlisted build tool is fetched), and
+ignores pip settings from the environment and `pip.conf`. CI's Reticulum lane
+installs the same way. *Residual:* the hashes show these are the files that were
+recorded, not that they are safe. Python, the pip that comes with it and the
+operating system are trusted. The list moves only when someone regenerates it, so
+a security fix in one of these packages does not arrive by itself.
 
 ### DTN transport over a constrained carrier (station, ADR-0013/0026)
 
@@ -5498,8 +5511,7 @@ entry citing its ADR or the section that owns it.
 - **A lock shows which code ran, not that the code is safe.** A pull request
   also runs its own copy of the CI workflows, so review is the control on
   changes to CI, and merge rules are repository settings, not files here. The
-  runner image, its system packages, and the Python packages of the Reticulum
-  lane (named by version, not by hash) are not locked.
+  runner image and its system packages are not locked.
 
 ### Closed by Phase 2
 

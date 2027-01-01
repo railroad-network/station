@@ -19,8 +19,8 @@
 //! ## Running it
 //!
 //! ```sh
-//! python3 -m venv /tmp/rns && /tmp/rns/bin/pip install rns==1.5.2 lxmf==1.1.1
-//! RRN_SPIKE_RNSD=/tmp/rns/bin/rnsd RRN_SPIKE_PYTHON=/tmp/rns/bin/python \
+//! scripts/reticulum/install.sh /tmp/rns
+//! RRN_SPIKE_RNSD=/tmp/rns/venv/bin/rnsd RRN_SPIKE_PYTHON=/tmp/rns/venv/bin/python \
 //!   cargo test -p rrn-station --test it reticulum_spike -- --ignored --nocapture
 //! ```
 //!
@@ -387,7 +387,7 @@ fn write_station_config(data_dir: &Path, reticulum_dir: &Path) {
 ///
 /// Run it exactly like the integration spike (same pinned venv), with:
 /// ```sh
-/// RRN_SPIKE_RNSD=/tmp/rns/bin/rnsd RRN_SPIKE_PYTHON=/tmp/rns/bin/python \
+/// RRN_SPIKE_RNSD=/tmp/rns/venv/bin/rnsd RRN_SPIKE_PYTHON=/tmp/rns/venv/bin/python \
 ///   cargo test -p rrn-station --test it -- --ignored --nocapture --exact \
 ///   reticulum_spike::originate_receipt_round_trip_over_two_real_rnsd
 /// ```

@@ -50,9 +50,11 @@ jobs:
       - run: cargo install cargo-fuzz --locked --version 0.13.2
       - run: cargo fuzz build ${{ matrix.target }}
       - name: Fuzz ${{ matrix.target }}
+        env:
+          DURATION_SECS: ${{ github.event.inputs.duration_secs }}
         run: |
           cargo fuzz run ${{ matrix.target }} \
-            -- -max_total_time=${{ github.event.inputs.duration_secs }}
+            -- "-max_total_time=$DURATION_SECS"
       # Upload any crash inputs even when the run failed, so they can be
       # reproduced and minimized locally (see fuzz/README.md "Triaging a crash").
       - name: Upload crash artifacts
