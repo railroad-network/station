@@ -462,6 +462,45 @@ later time, and a replica that derives different standings lists the same ones.
 No signed record, wire format, fixture, or refusal code changes. In the inquiry
 views, the listed price is the price when the inquiry was opened.
 
+## Clarification (2027-01-01) — a provider's yes to a recurring service has an end
+
+*Decided by the maintainer on 2027-01-01. In force with the change that appends
+this section.*
+
+The clarification above left open how long an unused agreement stands. For a
+recurring service the provider is bound by their yes while the buyer owes
+nothing until they sign the contract, so the yes has an end:
+
+1. **A buyer can sign up within seven days of the station admitting the
+   provider's yes** (ADR-0022). After that the station refuses the contract
+   (`marketplace.contract.agreement_lapsed`), and a buyer who is late asks again.
+2. **Until a contract is signed on it, the provider can take the yes back**, by
+   closing the agreed inquiry as `declined_by_seller` with the close record that
+   already exists. The inquiry then reads as declined by the seller.
+3. **Between a contract and a take-back, log position decides.** A take-back
+   ahead of the contract stands, and the contract is not one. A take-back behind
+   it changes nothing, and the station refuses to admit it
+   (`marketplace.inquiry.already_signed_up`).
+4. **The seven days are checked when the station admits the contract and never on
+   replay.** A replica stamps its own admission times (ADR-0022 §1). Only the
+   one writer admits, so a contract signed too late is on no log.
+
+A one-off purchase is unchanged: the provider confirms each payment.
+
+No signed record or fixture changes. The inquiry thread reply gains two optional
+fields, both for an inquiry on a recurring service:
+
+- `sign_up_by`, Unix seconds by the station's clock: present while the yes
+  stands and no contract has been signed on it, including after that time has
+  passed.
+- `yes_taken_back_at`, Unix seconds: present when the provider took the yes
+  back. The outcome is then `declined_by_seller`.
+
+A client that shows an agreed recurring inquiry offers to sign up only until
+`sign_up_by`, and says the date to both parties. It says when a yes was taken
+back, and offers the provider a way to take one back while `sign_up_by` is
+present.
+
 ## Alternatives Considered
 
 - **Listings in a mutable SQLite table, log only the transactions.** The obvious

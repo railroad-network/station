@@ -353,7 +353,8 @@ enum Command {
         #[arg(long)]
         message: Option<String>,
     },
-    /// Close an inquiry: agree on a price, or decline.
+    /// Close an inquiry: agree on a price, or decline. On your own recurring
+    /// service, `declined` after your yes takes it back until the buyer signs up.
     InquiryClose {
         /// The hex inquiry id.
         inquiry_id: String,
@@ -373,7 +374,8 @@ enum Command {
         /// The hex id of the agreed inquiry.
         inquiry_id: String,
     },
-    /// Sign up to a recurring service, from an inquiry the provider has agreed.
+    /// Sign up to a recurring service, from an inquiry the provider has agreed,
+    /// within seven days of their yes.
     Contract {
         /// The hex id of the agreed inquiry.
         inquiry_id: String,
@@ -2641,6 +2643,12 @@ fn render_thread(v: &serde_json::Value, color: ColorMode) -> String {
     }
     if let Some(p) = i(v, "final_price_centi") {
         out.push(format!("{:<14}{}", "final_price", fmt_commons(p)));
+    }
+    if let Some(t) = i(v, "sign_up_by") {
+        out.push(format!("{:<14}{}", "sign_up_by", t));
+    }
+    if let Some(t) = i(v, "yes_taken_back_at") {
+        out.push(format!("{:<14}{}", "taken_back", t));
     }
     out.push(String::new());
 

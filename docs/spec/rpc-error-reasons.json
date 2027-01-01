@@ -370,6 +370,14 @@
     },
     {
       "methods": [
+        "submit_inquiry_close"
+      ],
+      "params": {},
+      "reason": "marketplace.inquiry.already_signed_up",
+      "sentence": "The buyer has already signed up. End the contract instead."
+    },
+    {
+      "methods": [
         "submit_contract"
       ],
       "params": {
@@ -378,6 +386,14 @@
       },
       "reason": "marketplace.contract.amount_out_of_range",
       "sentence": "A recurring service can charge at most {max_centi} each time. Agree a lower price."
+    },
+    {
+      "methods": [
+        "submit_contract"
+      ],
+      "params": {},
+      "reason": "marketplace.contract.agreement_lapsed",
+      "sentence": "The time to sign up has passed. Ask the seller again."
     },
     {
       "methods": [

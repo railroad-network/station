@@ -32,7 +32,8 @@
 //! buyer signs the [`ServiceContract`] *citing that agreed inquiry*, and
 //! [`append_service_contract`] refuses one whose cited inquiry is not
 //! [`Agreed`](crate::inquiry::InquiryOutcome::Agreed) for exactly this
-//! buyer + provider + listing. The cadence (frequency, duration, notice, penalty)
+//! buyer + provider + listing, or was agreed longer ago than the buyer has to
+//! sign up. The cadence (frequency, duration, notice, penalty)
 //! is the *listing's* standing terms; the per-period price is the *agreement's*
 //! `final_price_centi`; the contract snapshots both as its [`ContractTerms`], so a
 //! contract is self-contained on the log even if the listing later changes.
@@ -58,7 +59,9 @@ use rrn_storage::log::{AppendLog, LogEntry};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::inquiry::{inquiry_records, InquiriesSoFar, InquiryId, InquiryOutcome, InquiryRecords};
+use crate::inquiry::{
+    inquiry_records, InquiriesSoFar, InquiryId, InquiryOutcome, InquiryRecords, Yes,
+};
 use crate::listing::{
     Frequency, Listing, ListingId, RecurringTerms, MAX_CONTRACT_CHARGE_CENTI, MAX_DURATION_PERIODS,
     MAX_NOTICE_PERIOD_DAYS, MIN_CUSTOM_PERIOD_SECS,
@@ -761,9 +764,9 @@ fn terminator_entitled(
 ///
 /// The one function the write path and replay both run, so they reach the same
 /// verdict by construction. The duplicate-per-inquiry check is *not* here:
-/// [`scan`] handles it by first-write-wins, and [`append_service_contract`] by an
-/// explicit log scan.
-fn check_contract(
+/// [`scan`] handles it by first-write-wins, and [`append_service_contract`] by
+/// the yes already being signed up to.
+pub(crate) fn check_contract(
     contract: &ServiceContract,
     signer: &Address,
     inquiry: Option<&InquiryRecords>,
@@ -820,25 +823,6 @@ fn check_contract(
     Ok(inquiry.listing.clone())
 }
 
-/// Whether a *valid* contract for this inquiry already exists on the log, for the
-/// one-contract-per-agreement check. A single agreed inquiry authorizes a single
-/// standing order; a second signing over the same inquiry — even with different
-/// [`performance_metrics`](ContractTerms::performance_metrics), which would give
-/// it a different id — is refused.
-///
-/// It counts only contracts [`scan`] accepts, so a stranger's self-consistent but
-/// bogus contract citing the inquiry (its buyer never agreed it, so [`scan`] drops
-/// it) does not spuriously block the real buyer.
-fn inquiry_already_contracted(
-    log: &AppendLog,
-    inquiry_id: &InquiryId,
-    station: &PublicKey,
-) -> Result<bool> {
-    Ok(all_contract_records(log, station)?
-        .values()
-        .any(|records| records.contract.inquiry_id == *inquiry_id))
-}
-
 /// Collects the records for every contract in `scope` in one pass over the log.
 ///
 /// A contract is judged by the inquiry it cites as that stood at the contract's
@@ -854,11 +838,7 @@ fn scan(
         return Ok(found);
     }
     let mut inquiries = InquiriesSoFar::all();
-    let kinds = [
-        &InquiriesSoFar::KINDS[..],
-        &[CONTRACT_KIND, TERMINATION_KIND],
-    ]
-    .concat();
+    let kinds = [&InquiriesSoFar::KINDS[..], &[TERMINATION_KIND]].concat();
 
     for entry in log.iter_kinds(1, &kinds) {
         let entry = entry?;
@@ -876,11 +856,11 @@ fn scan(
                 let Ok(contract) = ServiceContract::try_from(cbor) else {
                     continue;
                 };
-                if !scope.wants(&contract.contract_id) {
+                // Every contract uses up its yes, whichever one is asked for.
+                let Some(listing) = inquiries.sign_up(&contract, &signer) else {
                     continue;
-                }
-                let cited = inquiries.get(&contract.inquiry_id);
-                if let Ok(listing) = check_contract(&contract, &signer, cited) {
+                };
+                if scope.wants(&contract.contract_id) {
                     // First valid signing wins; a duplicate id is the same contract
                     // stated twice, and `append_service_contract` refuses one.
                     found.entry(contract.contract_id).or_insert_with(|| {
@@ -903,7 +883,7 @@ fn scan(
                     records.termination_seq = Some(entry.seq);
                 }
             }
-            _ => inquiries.fold(&kind, cbor, &signer, station),
+            _ => inquiries.fold(&kind, cbor, &signer, station, entry.created_at),
         }
     }
     Ok(found)
@@ -971,8 +951,10 @@ fn check_admission_metrics_size(
 /// Rejects a contract whose signer is not its buyer, one that breaks its own
 /// rules, one whose cited inquiry is not `Agreed` for this buyer + provider +
 /// listing, one whose listing is not recurring, one whose terms do not match the
-/// listing and agreement, and a second contract over an inquiry already
-/// committed.
+/// listing and agreement, a second contract over an inquiry already committed,
+/// and one admitted after the time to sign up
+/// ([`SIGN_UP_WINDOW_SECS`](crate::inquiry::SIGN_UP_WINDOW_SECS)) has passed.
+/// That last is asked here alone, never on replay.
 pub fn append_service_contract(
     log: &mut AppendLog,
     signed: SignedServiceContract,
@@ -986,11 +968,21 @@ pub fn append_service_contract(
         .flatten();
     check_contract(contract, &signer, cited.as_ref())?;
     check_admission_metrics_size(&contract.terms.performance_metrics)?;
-    if inquiry_already_contracted(log, &contract.inquiry_id, station)? {
-        return Err(ContractError::AlreadyContracted {
-            inquiry_id: contract.inquiry_id,
+    if let Some(cited) = &cited {
+        if cited.yes == Some(Yes::SignedUp) {
+            return Err(ContractError::AlreadyContracted {
+                inquiry_id: contract.inquiry_id,
+            }
+            .into());
         }
-        .into());
+        // The time the log will stamp on this contract (ADR-0022).
+        let admitted_at = log.tail()?.map_or(now, |tail| now.max(tail.created_at));
+        if cited.sign_up_by().is_some_and(|by| admitted_at > by) {
+            return Err(ContractError::AgreementLapsed {
+                inquiry_id: contract.inquiry_id,
+            }
+            .into());
+        }
     }
     Ok(log.append(signed, now)?)
 }
@@ -1161,6 +1153,12 @@ pub enum ContractError {
         /// The contract.
         contract_id: ContractId,
     },
+    /// The provider's yes is older than the time a buyer has to sign up.
+    #[error("inquiry {inquiry_id}: the time to sign up has passed, so ask again")]
+    AgreementLapsed {
+        /// The inquiry.
+        inquiry_id: InquiryId,
+    },
     /// A contract for this inquiry already exists; one agreement, one contract.
     #[error("inquiry {inquiry_id} already has a contract")]
     AlreadyContracted {
@@ -1191,6 +1189,7 @@ rrn_reason::reasons! {
     ContractError = "marketplace.contract";
     coded {
         AmountOutOfRange { amount_centi, max_centi } => "amount_out_of_range",
+        AgreementLapsed => "agreement_lapsed",
         AlreadyContracted => "already_contracted",
         AlreadyTerminated => "already_terminated",
     }
@@ -2227,7 +2226,7 @@ mod tests {
 
         // The buyer claims the contract began at the epoch; the station admits it
         // at `ADMITTED`.
-        const ADMITTED: i64 = NOW + 3 * WEEK;
+        const ADMITTED: i64 = NOW + WEEK / 2;
         let contract = ServiceContract::new(
             inquiry_id,
             listing.id,

@@ -21,7 +21,7 @@
 use serde::Serialize;
 
 use rrn_identity::address::Address;
-use rrn_marketplace::inquiry::{InquiryOutcome, InquiryRecords, InquiryState};
+use rrn_marketplace::inquiry::{InquiryOutcome, InquiryRecords, InquiryState, Yes};
 
 use crate::marketplace_view::RecurringTermsView;
 
@@ -86,6 +86,15 @@ pub struct InquiryThreadView {
     /// Unix seconds it closed, when `state` is `closed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<i64>,
+    /// For a recurring service, the last moment by the station's clock that the
+    /// buyer can sign up: present while the provider's yes stands with no
+    /// contract on it, including once the moment has passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_up_by: Option<i64>,
+    /// Unix seconds the provider took back their yes, if they did. The outcome
+    /// is then `declined_by_seller`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yes_taken_back_at: Option<i64>,
     /// Unix seconds of the latest activity — for the inbox's ordering and a
     /// "last active" line.
     pub last_activity_at: i64,
@@ -165,6 +174,8 @@ pub fn thread(records: &InquiryRecords, now: i64) -> InquiryThreadView {
         outcome,
         final_price_centi,
         closed_at,
+        sign_up_by: records.sign_up_by(),
+        yes_taken_back_at: closed_at.filter(|_| records.yes == Some(Yes::TakenBack)),
         last_activity_at: records.last_activity_at(),
     }
 }

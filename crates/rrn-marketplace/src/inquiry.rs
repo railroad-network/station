@@ -44,6 +44,15 @@
 //! the whole thread, so a later edit or close of the listing changes nothing in
 //! it.
 //!
+//! # A yes to a recurring service has an end
+//!
+//! The provider is bound by an `Agreed` close while the buyer owes nothing until
+//! they sign a contract. So on a recurring service the buyer has
+//! [`SIGN_UP_WINDOW_SECS`] to sign, asked at the door alone, and until they do
+//! the provider may take the yes back with a `DeclinedBySeller` close (ADR-0010,
+//! Clarification 2027-01-01). Between a contract and a take-back, log position
+//! decides.
+//!
 //! # These checks are not the last line of defence
 //!
 //! As in [`lifecycle`](crate::lifecycle), the append helpers guard the *local*
@@ -64,6 +73,7 @@ use rrn_storage::log::{AppendLog, LogEntry};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::contract::{check_contract, ServiceContract, CONTRACT_KIND};
 use crate::lifecycle::ListingsSoFar;
 use crate::listing::{Listing, ListingId, Requirements, Surface};
 use crate::Result;
@@ -78,6 +88,10 @@ pub(crate) const CLOSED_KIND: &str = "rrn.marketplace.inquiry_closed.v1";
 /// closes it as [`Expired`](InquiryOutcome::Expired): seven days.
 /// Measured from the latest of the open and the last message.
 pub const INQUIRY_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// How long after the station admits a provider's yes to a recurring service the
+/// buyer can still sign the contract: seven days.
+pub const SIGN_UP_WINDOW_SECS: i64 = 7 * 24 * 60 * 60;
 
 /// Longest permitted message body (and opening message), in bytes of UTF-8.
 /// Log entries are permanent and replicated, so the length of a field any party
@@ -502,8 +516,26 @@ pub struct InquiryRecords {
     pub listing: Listing,
     /// Every message, in log order.
     pub messages: Vec<InquiryMessage>,
-    /// The close, if it has happened.
+    /// The close, if it has happened. A yes taken back is replaced by the
+    /// take-back.
     pub closed: Option<InquiryClosed>,
+    /// What has become of the provider's yes, on a recurring service. `None`
+    /// until there is one, and always for a one-off purchase.
+    pub yes: Option<Yes>,
+}
+
+/// What has become of a provider's yes to a recurring service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Yes {
+    /// No contract is signed on it.
+    Unsigned {
+        /// When the station admitted it (ADR-0022).
+        admitted_at: i64,
+    },
+    /// A contract is signed on it.
+    SignedUp,
+    /// The provider took it back.
+    TakenBack,
 }
 
 impl InquiryRecords {
@@ -513,7 +545,25 @@ impl InquiryRecords {
             listing,
             messages: Vec::new(),
             closed: None,
+            yes: None,
         }
+    }
+
+    /// The last moment the buyer can sign up, while no contract is signed on the
+    /// provider's yes. Still answered once it has passed.
+    pub fn sign_up_by(&self) -> Option<i64> {
+        match self.yes? {
+            Yes::Unsigned { admitted_at } => Some(admitted_at.saturating_add(SIGN_UP_WINDOW_SECS)),
+            Yes::SignedUp | Yes::TakenBack => None,
+        }
+    }
+
+    /// Whether a close with `outcome` from `signer` takes back a yes no contract
+    /// is signed on: the one way a closed inquiry is closed again.
+    fn takes_back(&self, outcome: InquiryOutcome, signer: &Address) -> bool {
+        outcome == InquiryOutcome::DeclinedBySeller
+            && *signer == self.provider()
+            && matches!(self.yes, Some(Yes::Unsigned { .. }))
     }
 
     /// The buyer.
@@ -724,13 +774,14 @@ pub(crate) struct InquiriesSoFar<'a> {
 
 impl<'a> InquiriesSoFar<'a> {
     /// Every kind [`fold`](Self::fold) has to be shown.
-    pub(crate) const KINDS: [&'static str; 6] = [
+    pub(crate) const KINDS: [&'static str; 7] = [
         ListingsSoFar::KINDS[0],
         ListingsSoFar::KINDS[1],
         ListingsSoFar::KINDS[2],
         OPENED_KIND,
         MESSAGE_KIND,
         CLOSED_KIND,
+        CONTRACT_KIND,
     ];
 
     fn new(scope: Scope<'a>) -> Self {
@@ -745,11 +796,14 @@ impl<'a> InquiriesSoFar<'a> {
         Self::new(Scope::All)
     }
 
-    pub(crate) fn get(&self, id: &InquiryId) -> Option<&InquiryRecords> {
-        self.found.get(id)
-    }
-
-    pub(crate) fn fold(&mut self, kind: &str, cbor: CBOR, signer: &Address, station: &PublicKey) {
+    pub(crate) fn fold(
+        &mut self,
+        kind: &str,
+        cbor: CBOR,
+        signer: &Address,
+        station: &PublicKey,
+        admitted_at: i64,
+    ) {
         match kind {
             OPENED_KIND => {
                 if let Ok(opened) = InquiryOpened::try_from(cbor) {
@@ -763,7 +817,12 @@ impl<'a> InquiriesSoFar<'a> {
             }
             CLOSED_KIND => {
                 if let Ok(close) = InquiryClosed::try_from(cbor) {
-                    self.fold_closed(close, signer, station);
+                    self.fold_closed(close, signer, station, admitted_at);
+                }
+            }
+            CONTRACT_KIND => {
+                if let Ok(contract) = ServiceContract::try_from(cbor) {
+                    self.sign_up(&contract, signer);
                 }
             }
             _ => self.listings.fold(kind, cbor, signer, station),
@@ -810,11 +869,33 @@ impl<'a> InquiriesSoFar<'a> {
         }
     }
 
-    fn fold_closed(&mut self, close: InquiryClosed, signer: &Address, station: &PublicKey) {
+    /// Marks the yes a contract is signed on and answers the listing it
+    /// subscribes to, or `None` for a contract that does not hold up.
+    pub(crate) fn sign_up(
+        &mut self,
+        contract: &ServiceContract,
+        signer: &Address,
+    ) -> Option<Listing> {
+        let records = self.found.get_mut(&contract.inquiry_id)?;
+        let listing = check_contract(contract, signer, Some(records)).ok()?;
+        records.yes = Some(Yes::SignedUp);
+        Some(listing)
+    }
+
+    fn fold_closed(
+        &mut self,
+        close: InquiryClosed,
+        signer: &Address,
+        station: &PublicKey,
+        admitted_at: i64,
+    ) {
         let Some(records) = self.found.get_mut(&close.inquiry_id) else {
             return;
         };
-        if records.closed.is_none()
+        if records.takes_back(close.outcome, signer) {
+            records.closed = Some(close);
+            records.yes = Some(Yes::TakenBack);
+        } else if records.closed.is_none()
             && closer_is_entitled(
                 close.outcome,
                 signer,
@@ -825,6 +906,11 @@ impl<'a> InquiriesSoFar<'a> {
             && agreed_price_ok(close.outcome, &records.listing)
             && agreed_is_buyers_offer(close.outcome, records)
         {
+            if matches!(close.outcome, InquiryOutcome::Agreed { .. })
+                && records.listing.recurring.is_some()
+            {
+                records.yes = Some(Yes::Unsigned { admitted_at });
+            }
             records.closed = Some(close);
         }
     }
@@ -851,7 +937,7 @@ fn scan(
             continue;
         };
         let signer = Address::from_public_key(entry.payload.signer);
-        so_far.fold(&kind, cbor, &signer, station);
+        so_far.fold(&kind, cbor, &signer, station, entry.created_at);
     }
     Ok(so_far.found)
 }
@@ -1058,7 +1144,8 @@ pub fn append_inquiry_message(
 ///
 /// `station` is passed explicitly because "is this the station" is not something
 /// the record can assert about itself. An `Agreed` close must respect the
-/// listing's negotiability.
+/// listing's negotiability. A closed inquiry is closed again only by a provider
+/// taking back a yes no contract is signed on.
 pub fn append_inquiry_closed(
     log: &mut AppendLog,
     signed: SignedInquiryClosed,
@@ -1073,7 +1160,16 @@ pub fn append_inquiry_closed(
     else {
         return Err(InquiryError::UnknownInquiry(close.inquiry_id).into());
     };
+    if records.takes_back(close.outcome, &signer) {
+        return Ok(log.append(signed, now)?);
+    }
     if let Some(existing) = records.closed {
+        if records.yes == Some(Yes::SignedUp)
+            && close.outcome == InquiryOutcome::DeclinedBySeller
+            && signer == records.provider()
+        {
+            return Err(InquiryError::AlreadySignedUp(close.inquiry_id).into());
+        }
         return Err(InquiryError::AlreadyClosed {
             inquiry_id: close.inquiry_id,
             closed_at: existing.closed_at,
@@ -1200,6 +1296,9 @@ pub enum InquiryError {
         /// When it was closed.
         closed_at: i64,
     },
+    /// The provider tried to take back a yes the buyer has signed up to.
+    #[error("inquiry {0}: the buyer has signed up, so end the contract instead")]
+    AlreadySignedUp(InquiryId),
     /// This signer may not close the inquiry with this outcome.
     #[error("{signer} may not close an inquiry as {outcome:?}")]
     CloseNotPermitted {
@@ -1251,6 +1350,7 @@ rrn_reason::reasons! {
         AlreadyOpened => "already_opened",
         AlreadyClosed => "already_closed",
         AgreedNotBuyersOffer => "agreed_not_buyers_offer",
+        AlreadySignedUp => "already_signed_up",
     }
     wraps { Requirement }
     unassigned {

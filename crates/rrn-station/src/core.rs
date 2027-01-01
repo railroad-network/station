@@ -2246,8 +2246,9 @@ impl Core {
     }
 
     /// `marketplace_inquiry_close` — end an inquiry the station is a party to:
-    /// agree on a price, or decline the station's own side. `expired` is not
-    /// available here — that outcome belongs to the sweep alone.
+    /// agree on a price, or decline the station's own side. A provider's decline
+    /// also takes back a yes nobody has signed up to. `expired` is not available
+    /// here — that outcome belongs to the sweep alone.
     fn m_marketplace_inquiry_close(
         &mut self,
         req: &rpc::Request,

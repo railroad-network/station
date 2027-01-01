@@ -469,14 +469,39 @@ async fn text_from_members_cannot_drive_the_terminal() {
     result.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn inquiry_close_names_the_price_it_agreed() {
-    use rrn_crypto::keypair::Keypair;
-    use rrn_identity::address::Address;
+/// Another member, whose inquiry the operator's socket cannot open, asks for
+/// `listing_id` at its listed price. Returns the inquiry id.
+fn another_member_asks(db_path: &Path, provider: &str, listing_id: &str) -> String {
     use rrn_marketplace::inquiry::{append_inquiry_opened, InquiryOpened};
     use rrn_marketplace::lifecycle::listing_records;
     use rrn_storage::{db::Database, log::AppendLog};
 
+    let db = Database::open(db_path).unwrap();
+    let mut log = AppendLog::new(&db);
+    let provider: Address = provider.parse().unwrap();
+    let id =
+        rrn_marketplace::listing::ListingId(rrn_crypto::hash::Hash::from_hex(listing_id).unwrap());
+    let listing = listing_records(&log, &id, provider.public_key())
+        .unwrap()
+        .created
+        .unwrap();
+    let buyer = Keypair::generate();
+    let opened = InquiryOpened::new(
+        listing.id,
+        Address::from_public_key(buyer.public_key()),
+        "one crate".into(),
+        None,
+        1_000,
+    )
+    .unwrap();
+    let inquiry_id = opened.inquiry_id.to_string();
+    let signed = rrn_crypto::signed::SignedPayload::sign(opened, &buyer);
+    append_inquiry_opened(&mut log, signed, &listing, 0.0, true, 1_000).unwrap();
+    inquiry_id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inquiry_close_names_the_price_it_agreed() {
     let dir = tempfile::tempdir().unwrap();
     Station::init(dir.path(), PASSPHRASE).unwrap();
     write_config(dir.path());
@@ -491,7 +516,7 @@ async fn inquiry_close_names_the_price_it_agreed() {
     let db_path = dir.path().join("station.db");
 
     let result = tokio::task::spawn_blocking(move || {
-        let me: Address = rrn(&socket, &["whoami"]).parse().unwrap();
+        let me = rrn(&socket, &["whoami"]);
         let listing_id = rrn(
             &socket,
             &[
@@ -506,31 +531,8 @@ async fn inquiry_close_names_the_price_it_agreed() {
                 "12",
             ],
         );
-        let db = Database::open(&db_path).unwrap();
-        let mut log = AppendLog::new(&db);
-        let parsed = rrn_marketplace::listing::ListingId(
-            rrn_crypto::hash::Hash::from_hex(&listing_id).unwrap(),
-        );
-        let listing = listing_records(&log, &parsed, me.public_key())
-            .unwrap()
-            .created
-            .unwrap();
-        let mut another_member_asks = || {
-            let buyer = Keypair::generate();
-            let opened = InquiryOpened::new(
-                listing.id,
-                Address::from_public_key(buyer.public_key()),
-                "one crate".into(),
-                None,
-                1_000,
-            )
-            .unwrap();
-            let id = opened.inquiry_id.to_string();
-            let signed = rrn_crypto::signed::SignedPayload::sign(opened, &buyer);
-            append_inquiry_opened(&mut log, signed, &listing, 0.0, true, 1_000).unwrap();
-            id
-        };
-        let (first, second) = (another_member_asks(), another_member_asks());
+        let ask = || another_member_asks(&db_path, &me, &listing_id);
+        let (first, second) = (ask(), ask());
         rrn(&socket, &["edit-listing", &listing_id, "--price", "9.00"]);
 
         assert_eq!(
@@ -595,4 +597,58 @@ fn dtn_push_takes_a_peer_address_typed_in_capitals() {
 
     let params = asked.join().unwrap();
     assert_eq!(params["rrn_address"], peer.as_str(), "{params}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operator_sees_the_sign_up_date_and_can_take_the_yes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    write_config(dir.path());
+    let station = Station::open(StationParams {
+        data_dir: dir.path().to_path_buf(),
+        passphrase: PASSPHRASE.into(),
+        clock: Clock::manual(1_000),
+    })
+    .await
+    .unwrap();
+    let socket = station.socket_path().to_path_buf();
+    let db_path = dir.path().join("station.db");
+
+    let result = tokio::task::spawn_blocking(move || {
+        let me = rrn(&socket, &["whoami"]);
+        let listing_id = rrn(
+            &socket,
+            &[
+                "list",
+                "services",
+                "Weekly clean",
+                "--price",
+                "5.00",
+                "--category",
+                "education",
+                "--every",
+                "weekly",
+                "--periods",
+                "4",
+            ],
+        );
+        let inquiry = another_member_asks(&db_path, &me, &listing_id);
+        rrn(&socket, &["inquiry-close", &inquiry, "--outcome", "agreed"]);
+        let agreed = rrn(&socket, &["show-inquiry", &inquiry]);
+        assert!(agreed.contains("sign_up_by    605800"), "{agreed}");
+
+        rrn(
+            &socket,
+            &["inquiry-close", &inquiry, "--outcome", "declined"],
+        );
+
+        let shown = rrn(&socket, &["show-inquiry", &inquiry]);
+        assert!(shown.contains("declined_by_seller"), "{shown}");
+        assert!(shown.contains("taken_back    1000"), "{shown}");
+        assert!(!shown.contains("sign_up_by"), "{shown}");
+    })
+    .await;
+
+    station.shutdown().await;
+    result.unwrap();
 }

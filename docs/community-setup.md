@@ -1437,6 +1437,26 @@ You, and anyone hosting a read-replica, can read every record, so you can try
 wordings of a dispute before you send one and see which jury each would call.
 Members cannot.
 
+### A yes to a regular service
+
+Someone who offers a weekly or monthly service says yes to each person who
+asks. That yes lasts **seven days**. The buyer sets up the contract in that
+time, or asks again. Until the buyer has set it up, the seller can take the yes
+back. Afterwards either side ends the contract, with its notice and any early
+exit fee. A one-off purchase is not affected: the seller confirms each payment.
+
+For a service the station itself offers:
+
+```sh
+rrn show-inquiry <inquiry-id>                      # sign_up_by, in Unix seconds
+rrn inquiry-close <inquiry-id> --outcome declined  # take back your yes
+```
+
+The phone app does not yet show the date or let a seller take a yes back. A
+buyer who tries after seven days is only told that it did not work; they should
+ask again. Tell sellers to say yes only when they mean to hold the place for a
+week.
+
 ### When a member reports a problem
 
 Every error the app hits is recorded on the phone, surviving restarts. Ask
