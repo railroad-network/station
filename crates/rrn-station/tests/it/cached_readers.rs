@@ -46,7 +46,7 @@ use rrn_ledger::escrow::{
     CertificateRequest, EquivocationBasis, EquivocationRecord, EvidenceItem, VerdictDecision,
 };
 use rrn_ledger::settlement::{SettlementConfig, SettlementRecord};
-use rrn_ledger::state::TransactionState;
+use rrn_ledger::state::{CancelReason, TransactionState};
 use rrn_ledger::transaction::{TransactionConfirmation, TransactionId, TransactionProposal};
 use rrn_marketplace::contract::{
     all_contract_records, append_contract_termination, append_service_contract, contract_records,
@@ -155,6 +155,8 @@ enum Op {
     /// A new dispute, answered, two called jurors agreeing, a party's appeal and
     /// the electorate's ballots.
     AppealNewDispute,
+    /// A new payment, disputed by either party and upheld by its jury.
+    UpholdNewDispute,
     /// A rule proposed, co-signed and voted through.
     PassRule,
 }
@@ -203,6 +205,7 @@ fn step() -> impl Strategy<Value = Step> {
         Lapse,
         DisputeNewPayment,
         AppealNewDispute,
+        UpholdNewDispute,
         PassRule,
         DeclareWithAll,
     ];
@@ -973,6 +976,67 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
             }
             out.join(",")
         }
+        Op::UpholdNewDispute => {
+            let (from, to) = (cast.member(step.a), other);
+            let id = confirmed_payment(db, script, from, to);
+            // The sender or the confirmer.
+            let (raiser, answering) = if step.flag { (from, to) } else { (to, from) };
+            let record = DisputeRecord {
+                proposal_id: id,
+                raiser: addr(raiser),
+                reason: "never delivered".into(),
+                evidence_hash: None,
+                opened_at: now,
+            };
+            let raised = Engine::new(db, station.clone()).raise_dispute(
+                SignedPayload::sign(record, raiser),
+                &SettlementConfig::uniform(1_000_000_000),
+                now,
+            );
+            let answer = DisputeResponse {
+                proposal_id: id,
+                responder: addr(answering),
+                statement: "it was".into(),
+                evidence_hash: None,
+                responded_at: now,
+            };
+            let answered = Engine::new(db, station.clone())
+                .respond_to_dispute(SignedPayload::sign(answer, answering), now);
+            let mut out = vec![format!("{raised:?} {answered:?}")];
+            for seat in 0..2 {
+                let step = Step {
+                    a: seat,
+                    b: 1,
+                    ..step.clone()
+                };
+                let member = juror(db, cast, &id, now, &step);
+                let verdict = JurorVerdict {
+                    proposal_id: id,
+                    juror: addr(member),
+                    uphold: true,
+                    cast_at: now,
+                };
+                out.push(format!(
+                    "{:?}",
+                    append_verdict(
+                        db,
+                        &founders,
+                        &params,
+                        &[],
+                        SignedPayload::sign(verdict, member),
+                        now,
+                        &station_pk,
+                    )
+                ));
+            }
+            // Past the time a party has to appeal.
+            script.now += 3 * 86_400;
+            out.push(format!(
+                "{:?}",
+                resolve(db, &founders, station, &id, &params, &[], script.now)
+            ));
+            out.join(",")
+        }
         Op::PassRule => put_statute(db, cast, script, step),
         Op::DeclareWithAll => declare(db, cast, script, cast.founder(step.a), ESTABLISHED),
         Op::SeatedEquivocationBallot => {
@@ -1485,6 +1549,24 @@ fn answers(db: &Database, cast: &Cast, script: &Script, probes: &[u64]) -> Vec<(
                     context.was_established_before(&who, now, max_seq / 2),
                     context.has_standing_equivocation(&who, now),
                 ),
+            );
+        }
+    }
+
+    // Who raised an upheld dispute is gone from the state, and decides who
+    // loses standing.
+    let books = ledger(db, &station).unwrap();
+    for (id, state) in books.iter() {
+        if matches!(
+            state,
+            TransactionState::Cancelled {
+                reason: CancelReason::DisputeUpheld,
+                ..
+            }
+        ) {
+            say(
+                format!("upheld {id:?}"),
+                format!("{:?}", books.admission(id)),
             );
         }
     }
