@@ -18098,7 +18098,10 @@ mod tests {
             listing.id,
             addr_of(buyer),
             provider,
-            seed_contract_terms(),
+            ContractTerms {
+                notice_period_days: listing.recurring.unwrap().notice_period_days,
+                ..seed_contract_terms()
+            },
             core.clock.now(),
         )
         .unwrap();
@@ -18924,6 +18927,39 @@ mod tests {
                 -CONTRACT_PRICE + CONTRACT_PENALTY
             )
         );
+    }
+
+    #[test]
+    fn leaving_at_once_puts_no_fee_on_a_notice_that_owed_none() {
+        for giver in SIDES {
+            let mut core = test_core();
+            let (provider, buyer) = (Keypair::generate(), Keypair::generate());
+            enroll(&core, &provider);
+            enroll(&core, &buyer);
+            let listing = recurring_listing(&provider);
+            let mut notice = listing.recurring.unwrap();
+            notice.notice_period_days = 14;
+            let listing = listing.with_recurring(notice);
+            let deal = TakenUp::through_the_channel(&mut core, provider, buyer, listing);
+            // Three of the four periods are due, and a fortnight's notice from
+            // here outlasts the contract.
+            core.clock.set(NOW + 2 * WEEK_SECS + 100);
+            while core.do_charge_contracts() > 0 {}
+            leave(&mut core, &deal, giver);
+            core.clock.advance(100);
+            PutOut::Retired.apply(&mut core, giver.key(&deal));
+
+            leave(&mut core, &deal, giver.other());
+
+            charge_out(&mut core);
+            let detail = contract_detail(&core, giver.key(&deal), deal.contract_id);
+            assert_eq!(detail["penalty_waived"], true, "{giver:?}: {detail}");
+            assert_eq!(
+                deal.balances(&core),
+                (3 * CONTRACT_PRICE, -3 * CONTRACT_PRICE),
+                "{giver:?}"
+            );
+        }
     }
 
     #[test]

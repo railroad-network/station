@@ -147,7 +147,8 @@ pub struct ContractRow {
 }
 
 /// Shapes one contract's records into the detail view at `now`, given how many
-/// periods the ledger has charged and whether the provider's penalty is waived.
+/// periods the ledger has charged, whether the penalty is waived, and why the
+/// reader may leave at once.
 /// The caller has already checked the viewer is a party; this only shapes.
 pub fn detail(
     records: &ContractRecords,

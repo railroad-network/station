@@ -3319,8 +3319,9 @@ credit and never delivers.
   counts for nothing.
 - *Residual risk:* nothing ends by itself, and the put-out member cannot stop
   their own charges: an unpaired phone can send no termination, and one that can
-  still pays notice and fee. A put-out buyer is charged from the Commons they
-  hold until the other side leaves or the contract runs out. An ending recorded
+  still pays notice and fee. Until the other side leaves or the contract runs
+  out, a buyer whose enrollment ended is charged from the Commons they hold, and
+  one with a proven equivocation down to the debt floor. An ending recorded
   by mistake, or an equivocation a jury has yet to overturn, opens the free exit,
   and a contract left by it stays left. A read replica pins these records to its
   own key, so it reads such a termination as an ordinary one.

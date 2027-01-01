@@ -1527,10 +1527,12 @@ says `may_leave_at_once` when they can. The phone app does not yet say it, so
 its warning about notice and a fee is wrong there; and it offers no button on a
 contract already under notice.
 
-The person you removed **cannot stop their own charges**. An unpaired phone can
+The person concerned **cannot stop their own charges**. An unpaired phone can
 send nothing, and one still paired pays the notice and the fee as before. A
-removed buyer is charged only from the Commons they still hold. You cannot end a
-contract between two other members: ask the other side to.
+buyer whose enrollment you ended is charged only from the Commons they still
+hold. One with a proven equivocation is still enrolled, so they can be charged
+down to the debt floor. You cannot end a contract between two other members: ask
+the other side to.
 
 Unpairing alone changes nothing here. A contract someone has left this way stays
 ended if you enroll the person again, or if a jury later overturns the case.

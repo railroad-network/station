@@ -444,7 +444,8 @@ impl TryFrom<CBOR> for TerminatedBy {
 }
 
 /// Either party's signed request to end a contract before its natural end. Takes
-/// effect after the contract's notice period (see [`ContractRecords::state`]).
+/// effect after the contract's notice period, or at once where the other party
+/// has been put out (see [`ContractRecords::state`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContractTermination {
     /// The contract being ended.
@@ -599,9 +600,14 @@ impl ContractRecords {
     /// the admission of a party's leaving at once. `None` if no termination has
     /// landed. The signer's `requested_at` enters no arithmetic (ADR-0022).
     pub fn termination_effective_at(&self) -> Option<i64> {
-        if let Some(left) = self.left_at_once {
-            return Some(left.admitted_at);
+        match self.left_at_once {
+            Some(left) => Some(left.admitted_at),
+            None => self.notice_ends_at(),
         }
+    }
+
+    /// When the notice given by the first termination runs out.
+    fn notice_ends_at(&self) -> Option<i64> {
         self.termination_admitted_at.map(|admitted_at| {
             admitted_at.saturating_add(
                 i64::from(self.contract.terms.notice_period_days).saturating_mul(SECS_PER_DAY),
@@ -645,8 +651,10 @@ impl ContractRecords {
     }
 
     /// Whether no early-termination penalty is levied: the side that would owe it
-    /// left a put-out member at once, or it is the provider and ended a contract
-    /// in arrears (ADR-0010 Clarification 2026-12-07).
+    /// left a put-out member at once; or a put-out member's notice ran to the
+    /// contract's end and owed none before the other side left; or it is the
+    /// provider and ended a contract in arrears (ADR-0010 Clarification
+    /// 2026-12-07).
     ///
     /// In arrears means a period was due and uncharged when the termination was
     /// admitted. The caller counts `charges_before_termination`, the real periods
@@ -654,8 +662,11 @@ impl ContractRecords {
     pub fn penalty_waived(&self, charges_before_termination: u32) -> bool {
         match (self.terminated, self.termination_admitted_at) {
             (Some(term), Some(admitted_at)) => {
+                let notice_owed_none = self
+                    .notice_ends_at()
+                    .is_some_and(|ends_at| ends_at >= self.natural_end_at());
                 self.left_at_once
-                    .is_some_and(|left| left.by == term.terminated_by)
+                    .is_some_and(|left| left.by == term.terminated_by || notice_owed_none)
                     || (term.terminated_by == TerminatedBy::Provider
                         && self
                             .next_due_charge(admitted_at, charges_before_termination)
@@ -1072,8 +1083,8 @@ pub fn check_service_contract(
 }
 
 /// Ends a contract early, signed by the buyer or the provider. Takes effect after
-/// the contract's notice period; the charge sweep bills through the window and
-/// applies the penalty if it ended early.
+/// the contract's notice period, or at once where the other party has been put
+/// out; the charge sweep bills up to then and applies any penalty.
 ///
 /// `station` is passed to read the contract's history, not to authorize the
 /// termination — either party may.
@@ -1088,9 +1099,10 @@ pub fn append_contract_termination(
 }
 
 /// The admission check [`append_contract_termination`] runs, without the append:
-/// the contract exists, has no termination yet, and the signer is the party the
-/// termination names. Returns the contract's records when all three hold. To
-/// anyone but its two parties the contract does not exist.
+/// the contract exists, the signer is the party the termination names, and there
+/// is no termination yet or the signer may now leave at once. Returns the
+/// contract's records when all three hold. To anyone but its two parties the
+/// contract does not exist.
 pub fn check_contract_termination(
     log: &AppendLog,
     signed: &SignedContractTermination,
@@ -1258,7 +1270,8 @@ pub enum ContractError {
     /// No contract with this id that the signer has a part in.
     #[error("no contract {0} on this log")]
     UnknownContract(ContractId),
-    /// The contract is already terminating; a second request is refused.
+    /// The contract is already terminating, and the signer may not leave it at
+    /// once.
     #[error("contract {contract_id} was already terminated at {requested_at}")]
     AlreadyTerminated {
         /// The contract.

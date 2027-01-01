@@ -10,8 +10,7 @@ use rrn_storage::log::LogEntry;
 
 use crate::enrollment::{EnrollmentAction, ENROLLMENT_KIND};
 use crate::escrow::{
-    VerdictDecision, CERTIFICATE_KIND, CERT_REQUEST_KIND, EQUIVOCATION_KIND,
-    EQUIVOCATION_VERDICT_KIND,
+    CERTIFICATE_KIND, CERT_REQUEST_KIND, EQUIVOCATION_KIND, EQUIVOCATION_VERDICT_KIND,
 };
 use crate::state::LedgerSnapshot;
 
@@ -72,13 +71,7 @@ impl Removals {
             return Some(Removal::MembershipEnded);
         }
         self.ledger
-            .equivocations()
-            .map(|record| &record.payload)
-            .any(|record| {
-                record.member == *member
-                    && self.ledger.equivocation_terminal(&record.equivocation_id)
-                        != Some(VerdictDecision::Overturn)
-            })
+            .has_active_equivocation(member)
             .then_some(Removal::Equivocation)
     }
 }

@@ -520,8 +520,9 @@ belong to an honest person who comes back with a new one; the rule is the same.
 3. **Nothing ends by itself.**
 4. **A party already serving a notice may still leave at once**, by a second
    termination; no other second termination counts. The penalty belongs to
-   whoever ended the contract first: waived if that was the leaver, still owed
-   if it was the put-out party.
+   whoever ended the contract first: waived if that was the leaver, and still
+   owed if it was the put-out party. Leaving puts no fee on a notice that owed
+   none, one that ran to the contract's end.
 5. **A termination is judged by the log up to its own position.** An ending or
    an equivocation recorded after it changes nothing, and neither does a later
    enrollment or overturn.
