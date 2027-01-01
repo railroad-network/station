@@ -6790,6 +6790,9 @@ async fn disputes_are_answered_judged_appealed_and_voted_from_wallets() {
             asked.contains(&(tx.as_str().into(), "answer".into())),
             "{synced}"
         );
+        let long = "x".repeat(3000);
+        let refused = wfail(&payee, Some(PASS), &["dispute", "respond", tx, &long]).await;
+        assert!(refused.contains("the limit is 2048"), "got: {refused}");
         wjson(&payee, &["dispute", "respond", tx, "it was delivered"]).await;
     }
     wjson(&payee, &["submit"]).await;
@@ -6826,6 +6829,12 @@ async fn disputes_are_answered_judged_appealed_and_voted_from_wallets() {
     wjson(&j1, &["dispute", "rule", &eggs, "cancel"]).await;
     wjson(&j2, &["dispute", "rule", &eggs, "cancel"]).await;
 
+    // The jury ruled the payer's way, so their appeal could only lose them that.
+    let won = wfail(&payer, Some(PASS), &["dispute", "appeal", &eggs]).await;
+    assert!(won.contains("ruled your way"), "got: {won}");
+    let early = wfail(&j3, Some(PASS), &["dispute", "vote", &eggs, "stand"]).await;
+    assert!(early.contains("no community vote is open"), "got: {early}");
+
     // The payee appeals one ruling, and the community votes the appeal down.
     assert_eq!(card(&payee, &eggs).await["your_move"], "appeal");
     wjson(&payee, &["dispute", "appeal", &eggs]).await;
@@ -6833,6 +6842,8 @@ async fn disputes_are_answered_judged_appealed_and_voted_from_wallets() {
         assert_eq!(card(juror, &eggs).await["your_move"], "vote");
         wjson(juror, &["dispute", "vote", &eggs, "cancel"]).await;
     }
+    let side = wfail(&payee, Some(PASS), &["dispute", "vote", &eggs, "stand"]).await;
+    assert!(side.contains("does not vote"), "got: {side}");
     let voted = wjson(&j1, &["dispute", "show", &eggs]).await;
     assert_eq!(voted["your_ballot"], "cancel", "{voted}");
 
@@ -6853,6 +6864,8 @@ async fn disputes_are_answered_judged_appealed_and_voted_from_wallets() {
     }
     let closed = wjson(&payer, &["dispute", "show", &eggs]).await;
     assert_eq!(closed["outcome"], "cancelled", "{closed}");
+    let late = wfail(&payee, Some(PASS), &["dispute", "appeal", &firewood]).await;
+    assert!(late.contains("has closed"), "got: {late}");
     h.shutdown().await;
 
     for live in [["rule", "cancel"], ["vote", "cancel"]] {

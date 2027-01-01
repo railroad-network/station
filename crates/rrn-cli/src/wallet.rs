@@ -55,7 +55,7 @@ use rrn_identity::address::Address;
 use rrn_identity::recovery::ceremony::RecoverySession;
 use rrn_identity::vouch::{create_vouch, MAX_VOUCH_STATEMENT_BYTES};
 use rrn_identity::wallet::WalletContents;
-use rrn_ledger::dispute::{DisputeRecord, MAX_DISPUTE_REASON_BYTES};
+use rrn_ledger::dispute::{DisputeRecord, DisputeResponse, MAX_DISPUTE_REASON_BYTES};
 use rrn_ledger::engine::CLOCK_SKEW_TOLERANCE_SECS;
 use rrn_ledger::escrow::{
     self, CertId, CertificateRequest, CertificateReturn, EquivocationId, SignedCertificateRequest,
@@ -1874,18 +1874,20 @@ impl Wallet {
         }
         // 6. The cases that ask something of this member. A replica derives
         // none.
-        let mut waiting = Vec::new();
-        if from_writer {
-            match self.waiting_cases(&client, &keypair).await {
-                Ok((cards, lines)) => {
-                    text.push_str(&lines);
-                    waiting = cards;
-                }
-                Err(_) => text.push_str(
-                    "\nnote: the cases that need you could not be read; ask with `rrn wallet \
-                     dispute list`.",
-                ),
-            }
+        let read = match from_writer {
+            true => self.waiting_cases(&client, &keypair).await.ok(),
+            false => None,
+        };
+        // `null`, not an empty list, where nobody could say.
+        let waiting = read.map(|(cards, lines)| {
+            text.push_str(&lines);
+            cards
+        });
+        if waiting.is_none() {
+            text.push_str(
+                "\nnote: the cases that need you could not be read from your community's writer; \
+                 ask with `rrn wallet dispute list`.",
+            );
         }
 
         crate::emit(
@@ -4682,6 +4684,12 @@ fn size_refusal(record: &[u8]) -> Option<String> {
             .filter(|d| !d.reason_within_bound())
             .map(|d| ("reason", d.reason.len(), MAX_DISPUTE_REASON_BYTES))
     };
+    let statement = || {
+        from_canonical_bytes::<DisputeResponse>(record)
+            .ok()
+            .filter(|r| !r.statement_within_bound())
+            .map(|r| ("statement", r.statement.len(), MAX_DISPUTE_REASON_BYTES))
+    };
     let whole = || {
         (record.len() > MAX_MEMBER_RECORD_BYTES).then_some((
             "record",
@@ -4689,7 +4697,7 @@ fn size_refusal(record: &[u8]) -> Option<String> {
             MAX_MEMBER_RECORD_BYTES,
         ))
     };
-    let (what, len, max) = memo.or_else(reason).or_else(whole)?;
+    let (what, len, max) = memo.or_else(reason).or_else(statement).or_else(whole)?;
     Some(format!("the {what} is {len} bytes; the limit is {max}"))
 }
 

@@ -1694,6 +1694,8 @@ while the case is open; the payments inside an equivocation's evidence.
   signed by one of that payment's two members and names that payment. `rule` and
   `vote` show the case first and sign nothing if the payment cannot be checked.
   Every ruling, ballot and appeal is signed over the id the member typed.
+  A case id the station lists is re-encoded from its bytes before it is printed
+  in a command to run, and dropped if it is not a hash.
 - *Residual:* the stage, the dates, the counts, the member's own seat and which
   statements are sent at all are the station's word, so it can leave one side's
   words out.
