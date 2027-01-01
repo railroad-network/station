@@ -18538,6 +18538,43 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_or_inquiry_the_station_already_holds_is_refused_with_its_code() {
+        let mut core = test_core();
+        let provider = Keypair::generate();
+        let buyer = Keypair::generate();
+        let listing = channel_listing(&provider, "Eggs");
+        let opened = InquiryOpened::new(
+            listing.id,
+            Address::from_public_key(buyer.public_key()),
+            "Two dozen, please.".into(),
+            None,
+            NOW,
+        )
+        .unwrap();
+        let publish = envelope(
+            &provider,
+            "submit_listing",
+            serde_json::json!({ "signed_listing": record_hex(listing, &provider) }),
+        );
+        let open = envelope(
+            &buyer,
+            "submit_inquiry",
+            serde_json::json!({ "signed_inquiry": record_hex(opened, &buyer) }),
+        );
+
+        for (env, slug) in [
+            (publish, "marketplace.lifecycle.already_created"),
+            (open, "marketplace.inquiry.already_opened"),
+        ] {
+            core.route_channel_method(&env).unwrap();
+
+            let refusal = core.route_channel_method(&env).unwrap_err();
+
+            assert_eq!(refusal.reason().map(|r| r.slug()), Some(slug));
+        }
+    }
+
+    #[test]
     fn a_refusal_the_station_words_itself_carries_its_code() {
         let mut core = established_core();
         let now = core.clock.now();

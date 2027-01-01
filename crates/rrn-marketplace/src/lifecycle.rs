@@ -1081,11 +1081,12 @@ pub enum LifecycleError {
 rrn_reason::reasons! {
     LifecycleError = "marketplace.lifecycle";
     coded {
+        AlreadyCreated => "already_created",
         AlreadyClosed => "already_closed",
     }
     unassigned {
-        SignerNotProvider, SignerDisagreesWithContent, AlreadyCreated, UnknownListing,
-        EmptyPatch, CloseNotPermitted, ConsumeNotPermitted,
+        SignerNotProvider, SignerDisagreesWithContent, UnknownListing, EmptyPatch,
+        CloseNotPermitted, ConsumeNotPermitted,
     }
 }
 
