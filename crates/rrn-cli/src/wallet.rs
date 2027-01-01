@@ -610,6 +610,66 @@ pub async fn cmd_wallet(
     home: Option<PathBuf>,
     cmd: WalletCmd,
 ) -> Result<()> {
+    let new_home = matches!(cmd, WalletCmd::Init { .. } | WalletCmd::Recover { .. });
+    run_wallet_cmd(fmt, color, home, cmd)
+        .await
+        .map_err(|e| plain_database_error(e, new_home))
+}
+
+/// A failure of the wallet's own database in words a member can act on, with the
+/// database's words kept for whoever helps them.
+fn plain_database_error(e: anyhow::Error, new_home: bool) -> anyhow::Error {
+    fn from_database(e: &rrn_storage::Error) -> bool {
+        match e {
+            rrn_storage::Error::Sqlite(_) => true,
+            // A value written with an outbox entry.
+            rrn_storage::Error::BeforeCommit(io) => io
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref())
+                .is_some_and(from_database),
+            _ => false,
+        }
+    }
+    let database = e
+        .chain()
+        .any(|cause| cause.downcast_ref().is_some_and(from_database));
+    if !database {
+        return e;
+    }
+    if new_home {
+        return anyhow!(
+            "the new wallet home could not be written. Nothing was signed. Check that the disk is \
+             not full, then run the command again with another, empty `--home`. If it fails \
+             again, give your operator this: {e:#}"
+        );
+    }
+    anyhow!(
+        "the wallet could not use its own database, so the command stopped, perhaps part-way. \
+         Keep this wallet home: what it has signed and not delivered is only there. Check that \
+         the disk is not full. Before you repeat a command that signs, see what is already queued \
+         with `rrn wallet show --pending`: a payment made again would be paid twice. If it fails \
+         again, give your operator this: {e:#}"
+    )
+}
+
+/// `sync` could not write the anchor. Nothing else has happened yet.
+fn not_re_anchored(e: rrn_storage::Error) -> anyhow::Error {
+    anyhow!(
+        "`sync` could not move this wallet's outbox up to the position your station has seen, so \
+         this wallet will not sign. Nothing was signed and nothing in the outbox changed. Keep \
+         this wallet home: what it has signed and not delivered is only there. Deliver nothing \
+         from it for now: a record signed at a position another copy of this key used is \
+         recorded as equivocation. Update `rrn` and run `rrn wallet sync` again. If it still \
+         fails, give your operator this: {e}"
+    )
+}
+
+async fn run_wallet_cmd(
+    fmt: Format,
+    color: ColorMode,
+    home: Option<PathBuf>,
+    cmd: WalletCmd,
+) -> Result<()> {
     let home = resolve_home(home);
 
     // `init` is the only verb allowed to run against an empty (or brand-new)
@@ -1150,8 +1210,16 @@ fn cmd_recover(
         ),
     })?;
     sync_dir(parent)?;
-    let db = Database::open(&home.join("wallet.db")).context("open wallet.db")?;
-    WalletMeta::new(&db).set(K_INSTANCE_BINDING, &instance_binding(home)?)?;
+    // The home is in place, so a database failure here must not report the
+    // recovery as failed. The next `sync` records the binding too.
+    let bound = || -> Result<()> {
+        let db = Database::open(&home.join("wallet.db"))?;
+        WalletMeta::new(&db).set(K_INSTANCE_BINDING, &instance_binding(home)?)?;
+        Ok(())
+    };
+    if let Err(e) = bound() {
+        eprintln!("note: this home's database file was not recorded ({e:#}); `sync` records it.");
+    }
 
     match &kept {
         Some((kept, true)) => {
@@ -1596,12 +1664,23 @@ impl Wallet {
         let mut blocked: Option<String> = None;
         let mut reanchored_over_other_device_at: Option<u64> = None;
 
+        // For two copies that signed one position. Not the head alone: a record
+        // below an abandoned one can conflict too.
+        let delivery_warning = if nothing_to_deliver {
+            ""
+        } else {
+            " Do not `submit` or `export` from this wallet home: what it has queued may conflict \
+             with what the other copy signed, and delivering a record that does would be recorded \
+             as equivocation."
+        };
+
         match (local, seen_position) {
             _ if let Witness::GuardConflict(pos) = witness => {
                 blocked = Some(format!(
                     "another copy of this key on this machine signed a different record at \
-                     position {pos}. Signing now would fork; do not sign. Keep the home that \
-                     signed last."
+                     position {pos}. Signing now would fork; do not sign.{delivery_warning} Use \
+                     the home whose record the station has, or the one that signed last if it has \
+                     neither."
                 ));
             }
             _ if (was_unknown || station_changed) && !from_writer => {
@@ -1617,9 +1696,16 @@ impl Wallet {
             // (a restore, or a fresh key a paper submit already reached the
             // writer with).
             (None, Some(pos)) => {
+                // A home that cannot be anchored must not go on to sign from
+                // where it is.
+                if self.chain_state()? != "unknown" {
+                    self.mark_unknown(UnknownReason::BehindStation)?;
+                }
                 let bytes =
                     seen_hash.ok_or_else(|| anyhow!("station returned a position with no hash"))?;
-                OutboxStore::new(&self.db).anchor(&author, pos, &bytes, now())?;
+                OutboxStore::new(&self.db)
+                    .anchor(&author, pos, &bytes, now())
+                    .map_err(not_re_anchored)?;
                 reanchored = true;
                 becomes = Some(Signable::Anchored);
             }
@@ -1646,7 +1732,9 @@ impl Wallet {
                     if was_unknown {
                         let bytes = seen_hash
                             .ok_or_else(|| anyhow!("station returned a position with no hash"))?;
-                        OutboxStore::new(&self.db).anchor_ahead(&author, pos, &bytes, now())?;
+                        OutboxStore::new(&self.db)
+                            .anchor_ahead(&author, pos, &bytes, now())
+                            .map_err(not_re_anchored)?;
                         reanchored = true;
                         if behind_another_device {
                             reanchored_over_other_device_at = Some(pos);
@@ -1667,8 +1755,8 @@ impl Wallet {
                     blocked = Some(format!(
                         "the station holds a different record at position {pos}, the head of \
                          your local outbox — another copy of this key signed it. Signing now \
-                         would fork; do not sign. Restore the current wallet home, or reach the \
-                         writer."
+                         would fork; do not sign.{delivery_warning} Use the other home, whose \
+                         record the station has."
                     ));
                     if !was_unknown {
                         self.mark_unknown(UnknownReason::BehindStation)?;
