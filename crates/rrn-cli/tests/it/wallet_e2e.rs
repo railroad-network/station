@@ -2909,12 +2909,70 @@ async fn a_record_pending_below_two_anchors_is_kept_and_named() {
             synced = wjson(&copy, &["sync"]).await;
         }
         assert_eq!(synced["reanchored"], true, "round {round}: {synced}");
-        if round == 1 {
-            let below = synced["pending_below_anchor"].as_array().unwrap();
-            assert_eq!(below.len(), 1, "{synced}");
-        }
+        let below = synced["pending_below_anchor"].as_array().unwrap();
+        assert_eq!(below.len(), 1, "round {round}: {synced}");
         assert_eq!(pending_rows(&copy, &member), 1, "round {round}");
     }
+    h.shutdown().await;
+}
+
+/// A home that has never signed, and cannot be anchored on what another copy
+/// signed, does not go on to sign from the start of the chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_home_that_cannot_be_anchored_does_not_sign() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(&dir.path().join("a"), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    let copy = dir.path().join("b").join("w");
+    copy_home(&home, &copy);
+    wjson(&copy, &["sync"]).await;
+    wjson(&copy, &["sync", "--start-new-chain"]).await;
+    wjson(&copy, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&copy, &["submit"]).await;
+
+    let db = rusqlite::Connection::open(home.join("wallet.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_anchor BEFORE INSERT ON outbox_entries \
+         WHEN NEW.record_kind = 'anchor' BEGIN SELECT RAISE(ABORT, 'injected'); END",
+    )
+    .unwrap();
+    wfail(&home, Some(PASS), &["sync"]).await;
+
+    let refused = wfail(&home, Some(PASS), &["pay", &h.station_addr, "1.00"]).await;
+    assert!(refused.contains("re-anchor"), "got: {refused}");
+    h.shutdown().await;
+}
+
+/// Two copies at one position, and the one left behind has nothing queued there:
+/// there is nothing to warn it off delivering.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_with_nothing_queued_does_not_warn_of_delivery() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(&dir.path().join("a"), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+    let copy = dir.path().join("b").join("w");
+    copy_home(&home, &copy);
+    wjson(&copy, &["sync"]).await;
+    let queued = wjson(&copy, &["vote", &"ab".repeat(32), "yes"]).await;
+    let shown = wjson(&copy, &["show", "--pending"]).await;
+    let hash = shown["rows"][0]["record_hash"].as_str();
+    assert!(hash.is_some(), "{queued} {shown}");
+    wjson(&copy, &["abandon", hash.unwrap()]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    wjson(&home, &["submit"]).await;
+
+    let level = wjson(&copy, &["sync"]).await;
+    let blocked = level["blocked"].as_str().unwrap_or_default();
+    assert!(
+        blocked.contains("do not sign") && !blocked.contains("`submit`"),
+        "{level}"
+    );
     h.shutdown().await;
 }
 
@@ -2960,6 +3018,23 @@ async fn a_sync_that_cannot_repair_the_chain_says_what_to_do() {
         said.starts_with("error: the wallet could not use its own database"),
         "got: {said}"
     );
+    sql("DROP TRIGGER no_entry");
+
+    // Written with the entry, and after it: the second leaves the payment queued.
+    for (key, queued) in [("open_payments", 0), ("nonce_cursor", 1)] {
+        sql(&format!(
+            "CREATE TRIGGER no_meta BEFORE INSERT ON wallet_meta WHEN NEW.key = '{key}' \
+             BEGIN SELECT RAISE(ABORT, 'injected'); END"
+        ));
+        let said = wfail(&copy, Some(PASS), &["pay", &h.station_addr, "1.00"]).await;
+        assert!(
+            said.starts_with("error: the wallet could not use its own database")
+                && said.contains("show --pending"),
+            "{key}: {said}"
+        );
+        assert_eq!(pending_rows(&copy, &member), queued, "{key}");
+        sql("DROP TRIGGER no_meta");
+    }
     h.shutdown().await;
 }
 
