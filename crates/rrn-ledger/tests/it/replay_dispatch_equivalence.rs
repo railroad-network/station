@@ -279,7 +279,7 @@ fn kinded_garbage(kind: &str) -> Vec<u8> {
 // --- generated plan -----------------------------------------------------------
 
 #[derive(Clone, Debug)]
-enum Action {
+pub(crate) enum Action {
     Settle {
         s: usize,
         r: usize,
@@ -413,7 +413,7 @@ fn action_strategy(n: usize) -> impl Strategy<Value = Action> {
     ]
 }
 
-fn plan_strategy() -> impl Strategy<Value = (usize, Vec<Action>)> {
+pub(crate) fn plan_strategy() -> impl Strategy<Value = (usize, Vec<Action>)> {
     (2usize..=6).prop_flat_map(|n| {
         proptest::collection::vec(action_strategy(n), 0..=24).prop_map(move |actions| (n, actions))
     })
@@ -445,7 +445,12 @@ const GARBAGE_KINDS: [&str; 9] = [
     "rrn.unknown.kind.v1", // unknown kind
 ];
 
-fn build_log(db: &Database, members: &[Keypair], station: &Keypair, plan: &[Action]) -> u64 {
+pub(crate) fn build_log(
+    db: &Database,
+    members: &[Keypair],
+    station: &Keypair,
+    plan: &[Action],
+) -> u64 {
     let mut nonces = Nonces::default();
     // The most recently issued certificate per member, so returns/spends have a
     // real target.

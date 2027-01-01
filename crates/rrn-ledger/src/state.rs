@@ -372,10 +372,10 @@ pub struct EnrollmentEvent {
 /// A point-in-time view of every transaction, derived by replaying the log.
 ///
 /// Replay is the only way to learn a transaction's state: the log is the source
-/// of truth (repository convention), so [`Engine`](crate::engine::Engine) and
-/// [`Settler`](crate::settlement::Settler) both build a snapshot on demand
-/// rather than trusting a mutable cache. Phase 0 logs are small, so a full
-/// replay per operation is fine.
+/// of truth (repository convention). [`Engine`](crate::engine::Engine) and
+/// [`Settler`](crate::settlement::Settler) read a snapshot per operation, and a
+/// [`LedgerCache`](crate::cache::LedgerCache) keeps one between operations,
+/// folding only what was appended since.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LedgerSnapshot {
     states: BTreeMap<TransactionId, TransactionState>,
@@ -445,6 +445,13 @@ pub struct LedgerSnapshot {
 }
 
 impl LedgerSnapshot {
+    pub(crate) fn empty(station: &PublicKey) -> Self {
+        LedgerSnapshot {
+            station_address: Some(Address::from_public_key(*station)),
+            ..LedgerSnapshot::default()
+        }
+    }
+
     /// Replays the whole log into a snapshot.
     ///
     /// `station` is the community's station public key (ADR-0020: one fixed key per
@@ -474,10 +481,7 @@ impl LedgerSnapshot {
     /// `station` pins station-signed records to the community key; see
     /// [`derive`](Self::derive).
     pub fn derive_to(log: &AppendLog, max_seq: u64, station: &PublicKey) -> Result<Self> {
-        let mut snapshot = LedgerSnapshot {
-            station_address: Some(Address::from_public_key(*station)),
-            ..LedgerSnapshot::default()
-        };
+        let mut snapshot = Self::empty(station);
         for entry in log.iter_from(1) {
             let entry = entry?;
             if entry.seq > max_seq {
@@ -496,10 +500,7 @@ impl LedgerSnapshot {
         max_seq: u64,
         station: &PublicKey,
     ) -> Result<(Self, Self)> {
-        let mut snapshot = LedgerSnapshot {
-            station_address: Some(Address::from_public_key(*station)),
-            ..LedgerSnapshot::default()
-        };
+        let mut snapshot = Self::empty(station);
         let mut prefix = None;
         for entry in log.iter_from(1) {
             let entry = entry?;
@@ -521,10 +522,7 @@ impl LedgerSnapshot {
     /// record (or the same skip) as trial decoding. Not used in production.
     #[doc(hidden)]
     pub fn derive_to_reference(log: &AppendLog, max_seq: u64, station: &PublicKey) -> Result<Self> {
-        let mut snapshot = LedgerSnapshot {
-            station_address: Some(Address::from_public_key(*station)),
-            ..LedgerSnapshot::default()
-        };
+        let mut snapshot = Self::empty(station);
         for entry in log.iter_from(1) {
             let entry = entry?;
             if entry.seq > max_seq {
@@ -553,7 +551,7 @@ impl LedgerSnapshot {
     /// signer is `station`; a mismatch is skipped, so a forged station-kind record
     /// is inert (it moves no balance, reserves no headroom, occupies no dedup slot,
     /// and lifts no penalty) and the genuine record still applies.
-    fn apply(&mut self, entry: &LogEntry, station: &PublicKey) -> Result<()> {
+    pub(crate) fn apply(&mut self, entry: &LogEntry, station: &PublicKey) -> Result<()> {
         // Parse the entry once and dispatch on the `kind` discriminator every
         // signed record carries (repository convention "Signed payloads"), instead of
         // trial-decoding each record type in turn — each of which would re-run
