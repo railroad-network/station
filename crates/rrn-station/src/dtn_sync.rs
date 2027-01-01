@@ -1106,6 +1106,7 @@ mod tests {
         air: LoopbackTransport,
         queue: Mutex<std::collections::VecDeque<(Endpoint, Vec<u8>)>>,
         chunks_taken: Mutex<usize>,
+        requests_taken: Mutex<usize>,
     }
 
     impl QueuedTransport {
@@ -1123,6 +1124,12 @@ mod tests {
         fn send(&self, to: &Endpoint, frame: Vec<u8>) -> Result<(), TransportError> {
             if framing::frame_ids(&frame).is_some() {
                 *self.chunks_taken.lock().unwrap() += 1;
+            }
+            if matches!(
+                ControlFrame::decode(&frame),
+                Some(ControlFrame::RequestMissing { .. })
+            ) {
+                *self.requests_taken.lock().unwrap() += 1;
             }
             self.queue.lock().unwrap().push_back((to.clone(), frame));
             Ok(())
@@ -1144,6 +1151,7 @@ mod tests {
                 air: net.endpoint(name),
                 queue: Mutex::default(),
                 chunks_taken: Mutex::default(),
+                requests_taken: Mutex::default(),
             };
             DtnSyncer::new(carrier, budget, SyncConfig::default(), 0)
         };
@@ -1173,6 +1181,45 @@ mod tests {
         assert_eq!(got.map(|c| c.bytes), Some(payload));
         assert_eq!(a.outbound_cached(), 0, "acked");
         assert_eq!(*a.transport().chunks_taken.lock().unwrap(), chunks);
+    }
+
+    #[test]
+    fn a_slow_radio_is_not_asked_for_chunks_it_has_had_no_time_to_send() {
+        let net = LoopbackNet::new(480);
+        // The default pace at SF12: a full frame every 84 s.
+        let budget = AirtimeBudget {
+            sustained_bytes_per_sec: 5.7,
+            burst_bytes: 500,
+        };
+        let station = |name: &str| {
+            let carrier = QueuedTransport {
+                air: net.endpoint(name),
+                queue: Mutex::default(),
+                chunks_taken: Mutex::default(),
+                requests_taken: Mutex::default(),
+            };
+            DtnSyncer::new(carrier, budget, SyncConfig::default(), 0)
+        };
+        let (mut a, mut b) = (station("a"), station("b"));
+        assert!(a.send(
+            &Endpoint::new("b"),
+            PayloadKind::Bundle,
+            &[7u8; 2_000],
+            Priority::Economic,
+            0
+        ));
+
+        let mut got = false;
+        for now in 1..=600 {
+            a.tick(now).unwrap();
+            got |= !b.tick(now).unwrap().is_empty();
+            a.transport().put_one_on_air();
+            b.transport().put_one_on_air();
+        }
+
+        assert!(got);
+        assert_eq!(*b.transport().requests_taken.lock().unwrap(), 0);
+        assert_eq!(*a.transport().chunks_taken.lock().unwrap(), 5);
     }
 
     #[test]
