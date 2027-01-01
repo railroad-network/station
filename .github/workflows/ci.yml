@@ -121,6 +121,12 @@ jobs:
     timeout-minutes: 120
     env:
       PROPTEST_CASES: "1024"
+      # How long one failing property may go on shrinking, in milliseconds.
+      # Some cases take seconds, so unbounded shrinking can use up the job
+      # before it prints anything. A passing run has taken about 80 of the 120
+      # minutes, its longest test 70: ten minutes leaves time to report, and is
+      # enough to shrink a property with cheap cases fully.
+      PROPTEST_MAX_SHRINK_TIME: "600000"
     steps:
       - uses: actions/checkout@v7.0.1
       - run: rustup toolchain install --no-self-update
