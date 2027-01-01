@@ -79,6 +79,12 @@ impl LedgerCache {
                 folded
             }
         };
+        // A commit by another connection between the version read and the log
+        // read can leave old entries folded beside new ones. One query reads a
+        // single view of the log, so a fresh derivation cannot.
+        if db.data_version()? != data_version {
+            return LedgerSnapshot::derive(&AppendLog::new(db), station).map(Arc::new);
+        }
         let snapshot = Arc::clone(&folded.snapshot);
         *self.kept.borrow_mut() = Some(folded);
         Ok(snapshot)
