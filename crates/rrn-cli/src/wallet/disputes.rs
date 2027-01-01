@@ -67,6 +67,9 @@ pub enum WalletDisputeCmd {
     /// Put a jury's ruling to the community, within two days of it. Needs the
     /// station.
     ///
+    /// Only the side the ruling went against can, and only while two members can
+    /// vote on it.
+    ///
     /// The ruling stands unless the votes against it outnumber those for it,
     /// number at least three (two where fewer than five can vote) and are at
     /// least 30% of those who can vote.
@@ -137,9 +140,11 @@ fn refusal_words(reason: &str) -> Option<&'static str> {
             "the time for this has passed. `rrn wallet dispute show <tx>` says where it stands."
         }
         "dispute.too_few_voters" => {
-            "too few members can vote yet to change anything, so the vote was not opened. Ask \
-             again later, while the dispute is open."
+            "too few members can vote to change anything, so no vote was opened. For an appeal \
+             that means there is none to make. Where no jury could be called, ask again later, \
+             while the dispute is open."
         }
+        "dispute.ruled_for_you" => "the jury ruled your way, so only the other side may appeal.",
         "dispute.not_disputed" | "ledger.not_disputed" => NO_PART,
         "dispute.already_escalated" => {
             "this dispute has already gone to the community, which it can do only once. \

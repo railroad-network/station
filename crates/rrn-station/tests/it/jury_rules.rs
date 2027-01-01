@@ -248,6 +248,20 @@ impl Community {
         self.escalate_by(&self.buyer, tx, reason, now)
     }
 
+    /// Puts an appeal on the log past the write gate, as an earlier station did.
+    fn append_appeal(&self, party: &Keypair, tx: &TransactionId, now: i64) {
+        let appeal: SignedEscalation = SignedPayload::sign(
+            EscalationRecord {
+                proposal_id: *tx,
+                initiator: addr(party),
+                reason: EscalationReason::Appeal,
+                opened_at: now,
+            },
+            party,
+        );
+        AppendLog::new(&self.db).append(appeal, now).unwrap();
+    }
+
     fn escalate_by(
         &self,
         party: &Keypair,
@@ -812,8 +826,10 @@ fn only_the_side_the_ruling_went_against_may_appeal() {
             (&c.seller, &c.buyer)
         };
 
-        let refused = c.escalate_by(winner, &tx, EscalationReason::Appeal, now);
-        assert!(refused.is_err(), "the winner appealed, upheld {uphold}");
+        assert!(matches!(
+            c.escalate_by(winner, &tx, EscalationReason::Appeal, now),
+            Err(rrn_dispute::Error::RuledForYou)
+        ));
         c.escalate_by(loser, &tx, EscalationReason::Appeal, now)
             .unwrap();
     }
@@ -849,9 +865,30 @@ fn no_appeal_is_opened_while_fewer_than_two_can_vote_on_it() {
         c.rule(&tx, &addr(founder).to_string(), true, now).unwrap();
     }
 
-    let refused = c.escalate_by(&c.seller, &tx, EscalationReason::Appeal, now);
-    assert!(refused.is_err(), "one vote can overturn nothing");
+    assert!(matches!(
+        c.escalate_by(&c.seller, &tx, EscalationReason::Appeal, now),
+        Err(rrn_dispute::Error::TooFewVoters { .. })
+    ));
     assert_eq!(c.resolve(&tx, now + 2 * DAY + 1), Resolution::Upheld);
+}
+
+#[test]
+fn a_winners_appeal_already_on_the_log_is_judged_as_before() {
+    let c = Community::new(6);
+    let tx = c.dispute();
+    let now = T + 2 * DAY;
+    let jury = c.jury(&tx, now);
+    c.rule(&tx, &jury[0], true, now).unwrap();
+    c.rule(&tx, &jury[1], true, now).unwrap();
+    c.append_appeal(&c.buyer, &tx, now);
+    for member in &c.members[..3] {
+        c.vote(&tx, member, false, now);
+    }
+
+    assert_eq!(
+        c.resolve(&tx, now + 5 * DAY + 1),
+        Resolution::EscalationRejected
+    );
 }
 
 #[test]
@@ -879,7 +916,7 @@ fn a_vote_no_one_could_win_is_not_opened_and_can_be_asked_for_later() {
     // One member can vote, and two must vote against the payment.
     assert!(matches!(
         c.escalate(&tx, EscalationReason::CannotSeat, T + DAY),
-        Err(rrn_dispute::Error::TooFewVoters)
+        Err(rrn_dispute::Error::TooFewVoters { .. })
     ));
     // Nor can it be asked after the jury's limit.
     assert!(matches!(
@@ -905,7 +942,7 @@ fn a_founder_counts_as_a_voter_while_the_community_is_bootstrapping() {
     let tx = c.dispute();
     assert!(matches!(
         c.escalate(&tx, EscalationReason::CannotSeat, T + DAY),
-        Err(rrn_dispute::Error::TooFewVoters)
+        Err(rrn_dispute::Error::TooFewVoters { .. })
     ));
 
     establish(&c.db, &c.station, &[other.clone(), c.buyer.clone()], T);
@@ -914,39 +951,6 @@ fn a_founder_counts_as_a_voter_while_the_community_is_bootstrapping() {
     c.vote(&tx, &founder, true, T + DAY);
     c.vote(&tx, &other, true, T + DAY);
     assert!(c.cancelled_after_resolving(&tx, T + 7 * DAY));
-}
-
-#[test]
-fn an_appeal_opens_even_where_one_member_can_vote() {
-    // Past bootstrap grace, a founder who is not established can rule as a
-    // reserve and cannot vote.
-    let mut c = Community::new(0);
-    let member = key("member");
-    let founder = key("founder");
-    establish(
-        &c.db,
-        &c.station,
-        &[member.clone(), c.buyer.clone(), c.seller.clone()],
-        T,
-    );
-    enroll(
-        &c.db,
-        &c.station,
-        &addr(&founder),
-        EnrollmentBasis::Founder,
-        T,
-    );
-    c.founders = vec![addr(&founder)];
-    c.members = vec![member, founder];
-    let tx = c.dispute();
-    let now = T + 2 * DAY;
-    for juror in &c.jury(&tx, now) {
-        c.rule(&tx, juror, true, now).unwrap();
-    }
-
-    c.escalate_by(&c.seller, &tx, EscalationReason::Appeal, now)
-        .unwrap();
-    assert!(c.cancelled_after_resolving(&tx, T + 8 * DAY));
 }
 
 #[test]

@@ -367,7 +367,8 @@ fn least_against(eligible: u32) -> u64 {
 }
 
 /// Whether `eligible` voters are enough for a vote to change anything.
-pub fn enough_voters(eligible: u32) -> bool {
+pub fn enough_voters(eligible: usize) -> bool {
+    let eligible = u32::try_from(eligible).unwrap_or(u32::MAX);
     u64::from(eligible) >= least_against(eligible)
 }
 

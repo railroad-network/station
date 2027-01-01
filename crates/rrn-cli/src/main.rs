@@ -551,8 +551,10 @@ enum DisputeCmd {
         /// The hex id of the disputed transaction.
         tx_id: String,
     },
-    /// Appeal a jury ruling to the electorate (station-signed; the wallet must be a
-    /// party).
+    /// Appeal a jury ruling to the electorate (station-signed; the wallet must be
+    /// the side the ruling went against).
+    ///
+    /// Refused while fewer than two members can vote on it (ADR-0045).
     ///
     /// Open for two days after the ruling, which is held meanwhile. The ruling
     /// stands unless the votes against it outnumber those for it, number at least

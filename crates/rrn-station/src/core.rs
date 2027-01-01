@@ -8847,7 +8847,8 @@ fn dispute_err(e: rrn_dispute::Error) -> Refusal {
         | NotAParty
         | BadBallot
         | NotEscalatable
-        | TooFewVoters
+        | RuledForYou
+        | TooFewVoters { .. }
         | AlreadyEscalated
         | PartyCannotVote
         | VoterNotEstablished

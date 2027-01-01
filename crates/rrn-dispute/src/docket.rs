@@ -26,7 +26,7 @@ use crate::escalation::{
     escalations_by_dispute,
 };
 use crate::panel::{can_decide, CalledJuror};
-use crate::resolution::{appeal_deadline, find_disputed, JuryRecord};
+use crate::resolution::{appeal_deadline, appeal_refusal, find_disputed, JuryRecord};
 use crate::sortition::{
     calling_order, closed_dispute, disputed_info_from_snapshot, ClosedDispute, DisputedInfo,
 };
@@ -382,24 +382,22 @@ impl Docket {
     ) -> Result<Cases> {
         // Who could vote on a vote admitted now, as the write gate would judge it
         // (ADR-0045), before the parties are taken out. Scored once, if asked.
-        let voters = OnceCell::new();
-        let could_overturn = |info: &DisputedInfo| -> Result<bool> {
-            let everyone: &Vec<Address> = match voters.get() {
+        let scored_once = OnceCell::new();
+        let voters_on = |info: &DisputedInfo| -> Result<usize> {
+            let everyone: &Vec<Address> = match scored_once.get() {
                 Some(everyone) => everyone,
                 None => {
                     let scored =
                         grace_electorate_asof(db, &self.founders, now, self.tail_seq, station)?;
-                    voters.get_or_init(|| scored)
+                    scored_once.get_or_init(|| scored)
                 }
             };
             let parties = [info.sender, info.receiver];
-            Ok(enough(
-                everyone.iter().filter(|v| !parties.contains(v)).count(),
-            ))
+            Ok(everyone.iter().filter(|v| !parties.contains(v)).count())
         };
         let mut cards = Vec::new();
         for case in &self.open {
-            cards.extend(case.card(who, &self.params, now, could_overturn)?);
+            cards.extend(case.card(who, &self.params, now, voters_on)?);
         }
         cards.extend(
             self.closed
@@ -415,17 +413,13 @@ impl Docket {
     }
 }
 
-fn enough(voters: usize) -> bool {
-    enough_voters(u32::try_from(voters).unwrap_or(u32::MAX))
-}
-
 impl OpenDispute {
     fn card(
         &self,
         who: &Address,
         params: &DisputeParams,
         now: i64,
-        could_overturn: impl Fn(&DisputedInfo) -> Result<bool>,
+        voters_on: impl Fn(&DisputedInfo) -> Result<usize>,
     ) -> Result<Option<Card>> {
         let info = &self.info;
         let jury = self.jury.at(info, params, now);
@@ -470,18 +464,20 @@ impl OpenDispute {
 
         let ask = match role {
             CardRole::Payer | CardRole::Payee => {
-                let loser = ruling.map(|ruling| info.losing_side(ruling.outcome));
                 let unanswered = info.opened_at.saturating_add(params.answer_seconds);
-                match appeal_by {
-                    Some(by) => (vote.is_none()
-                        && loser == Some(*who)
-                        && now <= by
-                        && could_overturn(info)?)
-                    .then_some((Move::Appeal, by)),
+                match ruling {
+                    Some(ruling) => {
+                        let by = appeal_deadline(ruling.at, params);
+                        let open = vote.is_none() && now <= by;
+                        (open
+                            && appeal_refusal(info, ruling.outcome, who, || voters_on(info))?
+                                .is_none())
+                        .then_some((Move::Appeal, by))
+                    }
                     None if *who == info.raiser => (vote.is_none()
                         && !can_decide(jury.pool_size, params)
                         && now <= closes_at
-                        && could_overturn(info)?)
+                        && enough_voters(voters_on(info)?))
                     .then_some((Move::AskCommunity, closes_at)),
                     None => (!self.jury.answered() && now <= ends_at).then_some((
                         Move::Answer,
@@ -494,7 +490,7 @@ impl OpenDispute {
                 }
             }
             CardRole::Voter => ballot
-                .filter(|(vote, _)| may_still_vote && enough(vote.electorate.len()))
+                .filter(|(vote, _)| may_still_vote && enough_voters(vote.electorate.len()))
                 .map(|(_, closes)| (Move::Vote, closes)),
             CardRole::Juror => called
                 .filter(|_| {

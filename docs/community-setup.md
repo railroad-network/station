@@ -1376,8 +1376,10 @@ those last founders, even when the Charter names it. A member is tied if they vo
 side, or if a side vouched for them before they were established and they are not
 a founder.
 
-Either side can appeal a ruling to all established members other than the two of
-them (ADR-0045):
+The side a ruling went against can appeal it to all established members other
+than the two of them (ADR-0045). The station refuses an appeal from the other
+side, and any appeal while fewer than two members can vote on it: there is then
+none to make.
 
 - **They have two days from the ruling to appeal**, and the vote runs five days
   from the appeal. Both run in full whatever day the ruling came, so a payment
