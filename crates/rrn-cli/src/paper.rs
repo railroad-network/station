@@ -1,7 +1,7 @@
 //! `rrn paper` — the operator/courier paper-fallback tools.
 //!
 //! Turns station-held payloads into printable QR sheets, and turns scanned QR
-//! *text* back into ingested bundles: the physical-credential leg of the
+//! *text* back into ingested deliveries: the physical-credential leg of the
 //! offline-first design (ADR-0020 §3 DTN receipts, ADR-0021 §4 offline spends,
 //! design overview "Class 4: paper fallback").
 //!
@@ -43,17 +43,16 @@ use rrn_ledger::engine::CLOCK_SKEW_TOLERANCE_SECS;
 use rrn_ledger::escrow::{self, HeadroomCertificate};
 use rrn_ledger::offline_spend::{verify_offline_spend, OfflineSpendVerdict};
 use rrn_ledger::transaction::{SignedProposal, TransactionProposal};
-use rrn_protocol::bundle::Bundle;
-use rrn_protocol::delivery::SealedAnswer;
-use rrn_protocol::outbox;
+use rrn_protocol::delivery::{DeliveryError, SealedAnswer, SealedDelivery};
 use rrn_protocol::paper::{
     self, classify, decode_certificate, decode_payment_note, decode_spend_voucher,
-    encode_certificate, encode_chunks, PaperKind, PaperPayloadKind, PaperReassembler, SpendVoucher,
+    encode_certificate, encode_chunks, PaperError, PaperKind, PaperPayloadKind, PaperReassembler,
+    SpendVoucher,
 };
 use rrn_protocol::receipt::{self, Disposition};
 use rrn_station::core::{hex, unhex};
 use rrn_station::rpc::{
-    BundleSubmitResult, CertExportResult, CertRequestResult, ReceiptsFetchResult, WhoamiResult,
+    CertExportResult, CertRequestResult, DeliverySubmitResult, ReceiptsFetchResult, WhoamiResult,
 };
 use rrn_station::rpc_client::UnixClient;
 
@@ -76,8 +75,9 @@ pub enum PaperCmd {
     /// reported verified only when its signer is the station given with
     /// `--station`; without it, the output says the signer was not checked. A
     /// spend voucher gets the receiver's full offline verdict only with both
-    /// `--station` and `--receiver`. A receipt is sealed to its member, so only
-    /// the sheet it answers is shown.
+    /// `--station` and `--receiver`. A delivery is sealed to its station, so
+    /// only that it is one is shown; a receipt is sealed to its member, so only
+    /// the sheet it answers.
     Show {
         /// Files of QR-text lines (one payload string per line). Repeatable.
         #[arg(long = "in", required = true)]
@@ -91,8 +91,8 @@ pub enum PaperCmd {
         #[arg(long)]
         receiver: Option<String>,
     },
-    /// Reassemble scanned QR text, submit carried bundles to the station, and
-    /// print each record's outcome. Re-ingesting the same input is idempotent.
+    /// Reassemble scanned QR text, give carried deliveries to the station, and
+    /// print whose each one was and each record's outcome. Re-ingesting the same input is idempotent.
     Ingest {
         /// Files of QR-text lines (one payload string per line). Repeatable.
         #[arg(long = "in", required = true)]
@@ -208,7 +208,7 @@ struct Payload {
 /// The resolved kind of a recovered payload.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PayloadKind {
-    Bundle,
+    Delivery,
     Receipt,
     Certificate,
     SpendVoucher,
@@ -223,7 +223,7 @@ enum PayloadKind {
 impl PayloadKind {
     fn label(self) -> &'static str {
         match self {
-            PayloadKind::Bundle => "bundle",
+            PayloadKind::Delivery => "delivery",
             PayloadKind::Receipt => "receipt",
             PayloadKind::Certificate => "certificate",
             PayloadKind::SpendVoucher => "spend-voucher",
@@ -241,38 +241,43 @@ impl PayloadKind {
 /// malformed line becomes a reported error payload rather than aborting the run —
 /// one mangled QR must never hide the good payloads beside it.
 fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
-    // Multi-part groups keyed by id8, in first-seen order.
-    let mut order: Vec<String> = Vec::new();
-    let mut groups: std::collections::HashMap<String, (PaperReassembler, usize)> =
+    // Multi-part groups in first-seen order, keyed by the whole header, which
+    // nothing checks: a misread one must not turn away the good pages.
+    let mut order: Vec<(char, String, usize)> = Vec::new();
+    let mut groups: std::collections::HashMap<(char, String, usize), PaperReassembler> =
         std::collections::HashMap::new();
-    // id8s already completed — later duplicate chunks for them are dropped, so a
-    // re-scanned sheet does not resurrect a phantom "incomplete" group.
-    let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Already completed, by kind and id8 — later duplicate chunks for them are
+    // dropped, so a re-scanned sheet is not given twice. The id8 does not cover
+    // the kind, so a misread letter must not complete the sheet for the others.
+    let mut done: std::collections::HashSet<(char, String)> = std::collections::HashSet::new();
     let mut out: Vec<Payload> = Vec::new();
 
     for file in files {
         let text =
             std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
         for raw in text.lines() {
-            let line = raw.trim();
+            // Some editors start a file with a byte-order mark.
+            let line = raw.trim_start_matches('\u{feff}').trim();
             if line.is_empty() {
                 continue;
             }
             match classify(line) {
                 PaperPayloadKind::Multipart => {
-                    let Some((_, id8, _, count)) = parse_multipart_header(line) else {
+                    let Some((letter, id8, _, count)) = parse_multipart_header(line) else {
                         out.push(error_payload(
                             paper::payload_id8(line.as_bytes()),
+                            PayloadKind::Unknown,
                             "malformed multipart chunk header",
                         ));
                         continue;
                     };
-                    if done.contains(&id8) {
+                    if done.contains(&(letter, id8.clone())) {
                         continue; // already reassembled; ignore the re-scan
                     }
-                    let (reass, _) = groups.entry(id8.clone()).or_insert_with(|| {
-                        order.push(id8.clone());
-                        (PaperReassembler::new(), count)
+                    let key = (letter, id8.clone(), count);
+                    let reass = groups.entry(key.clone()).or_insert_with(|| {
+                        order.push(key.clone());
+                        PaperReassembler::new()
                     });
                     match reass.accept(line) {
                         Ok(Some((kind, bytes))) => {
@@ -284,15 +289,22 @@ fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
                                 count,
                                 note: None,
                             });
-                            groups.remove(&id8);
-                            order.retain(|o| o != &id8);
-                            done.insert(id8);
+                            groups.remove(&key);
+                            done.insert((letter, id8));
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            out.push(error_payload(id8.clone(), &format!("chunk rejected: {e}")));
-                            groups.remove(&id8);
-                            order.retain(|o| o != &id8);
+                            let why = format!("chunk rejected: {e}");
+                            out.push(error_payload(id8, kind_claimed(letter), &why));
+                            if e == PaperError::ChunkConflict {
+                                // Either page may be the wrong one, so the newer
+                                // one is kept.
+                                *reass = PaperReassembler::new();
+                                let _ = reass.accept(line);
+                            } else if reass.missing().is_none() {
+                                // Nothing was read, or it did not add up to the id.
+                                groups.remove(&key);
+                            }
                         }
                     }
                 }
@@ -301,13 +313,13 @@ fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
         }
     }
 
-    // Any groups still open are incomplete — report their missing chunks. Their
-    // wire kind is unknown until completion, so report the group generically.
-    for id8 in order {
-        if let Some((re, count)) = groups.remove(&id8) {
+    // Any groups still open are incomplete — report their missing chunks.
+    for key in order {
+        if let Some(re) = groups.remove(&key) {
+            let (letter, id8, count) = key;
             out.push(Payload {
                 id8,
-                kind: PayloadKind::Unknown,
+                kind: kind_claimed(letter),
                 bytes: None,
                 missing: re.missing().unwrap_or_default(),
                 count,
@@ -315,14 +327,52 @@ fn read_payloads(files: &[PathBuf]) -> Result<Vec<Payload>> {
             });
         }
     }
-    Ok(out)
+    let completed = done.into_iter().map(|(_, id8)| id8).collect();
+    Ok(one_report_per_sheet(out, &completed))
+}
+
+/// The kind a multi-part header says it carries.
+fn kind_claimed(letter: char) -> PayloadKind {
+    PaperKind::from_letter(&letter.to_string()).map_or(PayloadKind::Unknown, kind_of)
+}
+
+/// Reports what went wrong with a sheet once, and not at all where it was
+/// completed. Lines that disagree on what a sheet is leave it unknown.
+fn one_report_per_sheet(
+    found: Vec<Payload>,
+    done: &std::collections::HashSet<String>,
+) -> Vec<Payload> {
+    let mut out: Vec<Payload> = Vec::new();
+    let mut failed = std::collections::HashMap::new();
+    for mut p in found {
+        if p.note.is_none() && p.missing.is_empty() {
+            out.push(p);
+        } else if !done.contains(&p.id8) {
+            let Some(&at) = failed.get(&p.id8) else {
+                failed.insert(p.id8.clone(), out.len());
+                out.push(p);
+                continue;
+            };
+            let kept: &mut Payload = &mut out[at];
+            if p.kind != kept.kind {
+                p.kind = PayloadKind::Unknown;
+                kept.kind = PayloadKind::Unknown;
+            }
+            // The group nearest to whole says best which pages to scan.
+            let nearer = kept.missing.is_empty() || p.missing.len() < kept.missing.len();
+            if !p.missing.is_empty() && nearer {
+                *kept = p;
+            }
+        }
+    }
+    out
 }
 
 /// A payload that could not be recovered from its line(s), carrying the reason.
-fn error_payload(id8: String, note: &str) -> Payload {
+fn error_payload(id8: String, kind: PayloadKind, note: &str) -> Payload {
     Payload {
         id8,
-        kind: PayloadKind::Unknown,
+        kind,
         bytes: None,
         missing: Vec::new(),
         count: 1,
@@ -333,7 +383,7 @@ fn error_payload(id8: String, note: &str) -> Payload {
 /// Maps a wire [`PaperKind`] to the resolved [`PayloadKind`].
 fn kind_of(k: PaperKind) -> PayloadKind {
     match k {
-        PaperKind::Bundle => PayloadKind::Bundle,
+        PaperKind::Bundle => PayloadKind::Delivery,
         PaperKind::Receipt => PayloadKind::Receipt,
         PaperKind::SpendVoucher => PayloadKind::SpendVoucher,
         PaperKind::PaymentNote => PayloadKind::PaymentNote,
@@ -348,15 +398,24 @@ fn single_payload(line: &str, kind: PaperPayloadKind) -> Payload {
     let (kind, bytes) = match kind {
         PaperPayloadKind::Certificate => match decode_certificate(line) {
             Ok(bytes) => (PayloadKind::Certificate, Some(bytes)),
-            Err(e) => return error_payload(id8, &format!("bad certificate QR: {e}")),
+            Err(e) => {
+                let why = format!("bad certificate QR: {e}");
+                return error_payload(id8, PayloadKind::Certificate, &why);
+            }
         },
         PaperPayloadKind::SpendVoucher => match decode_spend_voucher(line) {
             Ok(v) => (PayloadKind::SpendVoucher, Some(v.encode())),
-            Err(e) => return error_payload(id8, &format!("bad spend voucher QR: {e}")),
+            Err(e) => {
+                let why = format!("bad spend voucher QR: {e}");
+                return error_payload(id8, PayloadKind::SpendVoucher, &why);
+            }
         },
         PaperPayloadKind::PaymentNote => match decode_payment_note(line) {
             Ok(bytes) => (PayloadKind::PaymentNote, Some(bytes)),
-            Err(e) => return error_payload(id8, &format!("bad payment note QR: {e}")),
+            Err(e) => {
+                let why = format!("bad payment note QR: {e}");
+                return error_payload(id8, PayloadKind::PaymentNote, &why);
+            }
         },
         PaperPayloadKind::Address | PaperPayloadKind::AddressUri => {
             (PayloadKind::Address, Some(line.as_bytes().to_vec()))
@@ -419,7 +478,7 @@ struct ShowPins {
 /// `now` is this computer's clock — testimony, as on a phone (ADR-0022).
 fn inspect(p: &Payload, pins: &ShowPins, now: i64) -> Inspection {
     match (p.kind, &p.bytes) {
-        (PayloadKind::Bundle, Some(b)) => inspect_bundle(b),
+        (PayloadKind::Delivery, Some(b)) => inspect_delivery(b),
         (PayloadKind::Receipt, Some(b)) => inspect_receipt(b),
         (PayloadKind::Certificate, Some(b)) => inspect_certificate(b, pins, now),
         (PayloadKind::SpendVoucher, Some(b)) => inspect_spend_voucher(b, pins, now),
@@ -452,72 +511,24 @@ fn inspect(p: &Payload, pins: &ShowPins, now: i64) -> Inspection {
     }
 }
 
-fn inspect_bundle(bytes: &[u8]) -> Inspection {
-    let bundle = match Bundle::decode(bytes) {
-        Ok(b) => b,
-        Err(e) => return undecodable("bundle", &e.to_string()),
+fn inspect_delivery(bytes: &[u8]) -> Inspection {
+    let (kind, summary, note) = match SealedDelivery::parse(bytes.to_vec()) {
+        Ok(_) => (
+            "sealed-delivery",
+            "sealed delivery",
+            "only the station it was made for can open it: `rrn paper ingest`",
+        ),
+        Err(DeliveryError::NotSealed) => (
+            "unsealed-bundle",
+            "unsealed bundle",
+            "made by an older wallet and not sealed: a station does not take it on paper",
+        ),
+        Err(e) => return undecodable("sealed-delivery", &e.to_string()),
     };
-    let mut records = Vec::new();
-    let mut lines = vec![format!(
-        "bundle: {} record(s), assembled @ {}",
-        bundle.entries.len(),
-        bundle.assembled_at
-    )];
-    let mut all_ok = true;
-    let mut kinds: Vec<String> = Vec::new();
-    for (i, env) in bundle.entries.iter().enumerate() {
-        let signed = match env.to_signed() {
-            Ok(s) => s,
-            Err(e) => {
-                all_ok = false;
-                lines.push(format!("  [{i}] undecodable entry: {e}"));
-                continue;
-            }
-        };
-        let ok = outbox::validate(&signed).is_ok();
-        all_ok &= ok;
-        let entry = &signed.payload;
-        let kind = record_kind(&entry.record_bytes).unwrap_or_else(|| "?".to_string());
-        kinds.push(short_kind(&kind));
-        lines.push(format!(
-            "  [{i}] {} pos {} by {} record {} — {}",
-            kind,
-            entry.position,
-            short_addr(&entry.author),
-            short_hash(&hex(&entry.record_hash().to_bytes())),
-            if ok {
-                "signatures ok"
-            } else {
-                "SIGNATURE INVALID"
-            },
-        ));
-        records.push(json!({
-            "record_kind": kind,
-            "position": entry.position,
-            "author": entry.author.to_string(),
-            "record_hash": hex(&entry.record_hash().to_bytes()),
-            "verified": ok,
-        }));
-    }
-    lines.push(
-        "  entry signatures are checked against each entry's own author; whether the \
-         author is a member is decided by the station"
-            .to_string(),
-    );
-    let summary = format!(
-        "bundle · {} record(s) [{}]",
-        bundle.entries.len(),
-        kinds.join(", ")
-    );
     Inspection {
-        json: json!({
-            "kind": "bundle",
-            "assembled_at": bundle.assembled_at,
-            "records": records,
-            "verified": all_ok,
-        }),
-        text: display::rows(&lines),
-        summary,
+        json: json!({ "kind": kind }),
+        text: display::rows(&[summary.to_string(), format!("  {note}")]),
+        summary: summary.to_string(),
     }
 }
 
@@ -860,15 +871,6 @@ fn undecodable(kind: &str, why: &str) -> Inspection {
     }
 }
 
-/// Peeks the `kind` discriminator out of a signed record's canonical bytes.
-fn record_kind(record_bytes: &[u8]) -> Option<String> {
-    let cbor = checked_from_data(record_bytes).ok()?;
-    match cbor.into_case() {
-        CBORCase::Map(map) => map.extract::<&str, String>("kind").ok(),
-        _ => None,
-    }
-}
-
 /// Decodes the repo's house `{signer, sig, body}` signed-record envelope.
 /// Does not verify — the caller reconstructs the typed payload and verifies.
 fn decode_envelope(bytes: &[u8]) -> Option<(PublicKey, Signature, Vec<u8>)> {
@@ -913,11 +915,6 @@ fn disposition_text(d: &Disposition) -> (String, Option<u64>) {
         Disposition::Known { seq } => (format!("known (seq {seq})"), Some(*seq)),
         Disposition::Refused { reason } => (format!("refused ({})", reason.as_slug()), None),
     }
-}
-
-/// `rrn.tx.proposal` → `proposal`, `rrn.dtn.receipt` → `receipt`, etc.
-fn short_kind(kind: &str) -> String {
-    kind.rsplit('.').next().unwrap_or(kind).to_string()
 }
 
 fn short_addr(a: &Address) -> String {
@@ -1018,41 +1015,68 @@ async fn cmd_ingest(
     let mut results = Vec::new();
     let mut text = String::new();
     let mut carry_back: Vec<String> = Vec::new();
+    let mut not_taken = 0usize;
 
     for p in &payloads {
-        if !p.missing.is_empty() {
+        if !p.missing.is_empty() || p.note.is_some() {
+            let why = match &p.note {
+                Some(note) => {
+                    format!(
+                        "damaged ({note}). Scan it again, or have the member print or export again"
+                    )
+                }
+                None => format!(
+                    "incomplete: missing page(s) {:?} of {}. Scan them, or have the member print \
+                     or export again",
+                    p.missing, p.count
+                ),
+            };
             text.push_str(&format!(
-                "[{}] {} — INCOMPLETE, missing {:?} of {}; not ingested\n",
+                "[{}] {} — not ingested: {}\n",
                 display::one_line(&p.id8),
                 p.kind.label(),
-                p.missing,
-                p.count
+                display::one_line(&why)
             ));
-            results.push(json!({ "id8": p.id8, "ingested": false, "reason": "incomplete" }));
+            results.push(json!({ "id8": p.id8, "ingested": false, "reason": why }));
+            // A damaged card or receipt was never going to be ingested.
+            if matches!(p.kind, PayloadKind::Delivery | PayloadKind::Unknown) {
+                not_taken += 1;
+            }
             continue;
         }
         match p.kind {
-            PayloadKind::Bundle => {
-                let bytes = p.bytes.as_ref().expect("complete bundle has bytes");
-                let v = client
-                    .call("bundle_submit", json!({ "bundle_hex": hex(bytes) }))
-                    .await?;
-                let receipt_hex = v
-                    .get("receipt_hex")
-                    .and_then(|x| x.as_str())
-                    .ok_or_else(|| anyhow!("station returned no receipt"))?;
+            PayloadKind::Delivery => {
+                let bytes = p.bytes.as_ref().expect("complete delivery has bytes");
+                let reply = client
+                    .call("delivery_submit", json!({ "delivery_hex": hex(bytes) }))
+                    .await;
+                // One sheet the station does not take must not hide the rest.
+                let reply: DeliverySubmitResult = match reply {
+                    Ok(v) => parse(&v)?,
+                    Err(e) => {
+                        let why = e.to_string();
+                        text.push_str(&format!(
+                            "[{}] delivery — not ingested: {}\n",
+                            display::one_line(&p.id8),
+                            display::one_line(&why)
+                        ));
+                        results.push(json!({ "id8": p.id8, "ingested": false, "reason": why }));
+                        not_taken += 1;
+                        continue;
+                    }
+                };
                 let receipt_bytes =
-                    unhex(receipt_hex).ok_or_else(|| anyhow!("receipt_hex is not hex"))?;
+                    unhex(&reply.receipt_hex).ok_or_else(|| anyhow!("receipt_hex is not hex"))?;
                 let (verified, outcomes_json, outcomes_text) =
                     verify_and_render_receipt(&receipt_bytes, &station_addr)?;
-                let answers: BundleSubmitResult = parse(&v)?;
-                for answer in &answers.answers_hex {
+                for answer in &reply.answers_hex {
                     let answer = unhex(answer).ok_or_else(|| anyhow!("answer is not hex"))?;
                     carry_back.extend(encode_chunks(PaperKind::Receipt, &answer)?);
                 }
                 text.push_str(&format!(
-                    "[{}] bundle → {}\n{}\n",
+                    "[{}] delivery from {} → {}\n{}\n",
                     display::one_line(&p.id8),
+                    display::one_line(&reply.author),
                     if verified {
                         "receipt verified"
                     } else {
@@ -1063,6 +1087,7 @@ async fn cmd_ingest(
                 results.push(json!({
                     "id8": p.id8,
                     "ingested": true,
+                    "author": reply.author,
                     "receipt_verified": verified,
                     "outcomes": outcomes_json,
                 }));
@@ -1087,7 +1112,8 @@ async fn cmd_ingest(
                     display::one_line(&p.id8),
                     other.label()
                 ));
-                results.push(json!({ "id8": p.id8, "ingested": false, "reason": "not-a-bundle" }));
+                results
+                    .push(json!({ "id8": p.id8, "ingested": false, "reason": "not-a-delivery" }));
             }
         }
     }
@@ -1106,7 +1132,11 @@ async fn cmd_ingest(
     }
 
     let raw = json!({ "results": results });
-    emit(fmt, &raw, |_| Ok(text.trim_end().to_string()))
+    emit(fmt, &raw, |_| Ok(text.trim_end().to_string()))?;
+    if not_taken > 0 {
+        bail!("{not_taken} of the sheets here were not ingested");
+    }
+    Ok(())
 }
 
 /// Verifies a delivery receipt is signed by `station` and renders its outcomes.
@@ -1288,7 +1318,7 @@ fn cmd_render(fmt: Format, input: &Path, out: &Path) -> Result<()> {
     if lines.is_empty() {
         bail!("no QR-text lines in {}", input.display());
     }
-    let n = render_lines(out, &lines)?;
+    let n = render_lines(out, &lines, SHEET_PDF)?;
     let raw = json!({ "chunks": n, "out": out.display().to_string() });
     emit(fmt, &raw, |_| {
         Ok(format!(
@@ -1322,17 +1352,31 @@ fn clear_rendered(dir: &Path) {
 /// (`rrn wallet export`, ADR-0028): the wallet *calls* this render helper; this
 /// module never calls the wallet.
 pub(crate) fn write_lines_and_render(dir: &Path, basename: &str, lines: &[String]) -> Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let txt = dir.join(format!("{basename}.txt"));
-    std::fs::write(&txt, format!("{}\n", lines.join("\n")))
-        .with_context(|| format!("write {}", txt.display()))?;
-    render_lines(dir, lines)?;
+    write_text(dir, basename, lines)?;
+    render_lines(dir, lines, SHEET_PDF)?;
     Ok(())
 }
 
+/// [`write_lines_and_render`] for a sealed delivery, whose sheet is named for it
+/// as the text file is.
+pub(crate) fn write_delivery(dir: &Path, basename: &str, lines: &[String]) -> Result<()> {
+    write_text(dir, basename, lines)?;
+    render_lines(dir, lines, &format!("{basename}.pdf"))?;
+    Ok(())
+}
+
+const SHEET_PDF: &str = "sheet.pdf";
+
+fn write_text(dir: &Path, basename: &str, lines: &[String]) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let txt = dir.join(format!("{basename}.txt"));
+    std::fs::write(&txt, format!("{}\n", lines.join("\n")))
+        .with_context(|| format!("write {}", txt.display()))
+}
+
 /// Renders each line to `chunk_NN_of_MM.png` and all lines to a captioned
-/// `sheet.pdf`. Returns the number of QRs rendered.
-fn render_lines(dir: &Path, lines: &[String]) -> Result<usize> {
+/// `pdf`. Returns the number of QRs rendered.
+fn render_lines(dir: &Path, lines: &[String], pdf_name: &str) -> Result<usize> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     // Clear any stale sheet from a previous, larger export so an old
     // `chunk_03_of_03.png` can't be printed beside a fresh `chunk_01_of_02.png`.
@@ -1361,8 +1405,12 @@ fn render_lines(dir: &Path, lines: &[String]) -> Result<usize> {
             ],
         });
     }
-    let pdf = render_sheet_pdf(&items)?;
-    let sheet = dir.join("sheet.pdf");
+    // A delivery says nothing of whose it is, so the courier writes that.
+    let delivery = lines.iter().any(|line| {
+        parse_multipart_header(line).is_some_and(|(kind, ..)| kind == PaperKind::Bundle.letter())
+    });
+    let pdf = render_sheet_pdf(&items, delivery.then_some(FROM_LINE))?;
+    let sheet = dir.join(pdf_name);
     std::fs::write(&sheet, &pdf).with_context(|| format!("write {}", sheet.display()))?;
     Ok(count)
 }
@@ -1597,8 +1645,11 @@ fn gray_png(w: u32, h: u32, pixels: &[u8]) -> Vec<u8> {
 const PAGE_W: f64 = 612.0; // US Letter, points
 const PAGE_H: f64 = 792.0;
 
+/// Printed at the head of each page of a delivery, for the courier to fill in.
+const FROM_LINE: &str = "From: ________________________________";
+
 /// A captioned grid of QR codes across as many Letter pages as needed.
-fn render_sheet_pdf(items: &[SheetItem]) -> Result<Vec<u8>> {
+fn render_sheet_pdf(items: &[SheetItem], head: Option<&str>) -> Result<Vec<u8>> {
     const COLS: usize = 2;
     const ROWS: usize = 3;
     const PER_PAGE: usize = COLS * ROWS;
@@ -1610,6 +1661,9 @@ fn render_sheet_pdf(items: &[SheetItem]) -> Result<Vec<u8>> {
     let mut pages = Vec::new();
     for page in items.chunks(PER_PAGE) {
         let mut ops = String::new();
+        if let Some(head) = head {
+            draw_text(&mut ops, MARGIN, PAGE_H - MARGIN + 10.0, 12.0, head);
+        }
         for (i, item) in page.iter().enumerate() {
             let col = i % COLS;
             let row = i / COLS;

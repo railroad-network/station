@@ -17,7 +17,7 @@ const K_SHEETS: &str = "sheets";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Sheet {
-    /// The delivery id, hex: Blake3 of the bundle's bytes.
+    /// The delivery id, hex: Blake3 of the bytes carried or submitted.
     id: String,
     written_at: i64,
     /// The records handed to a courier, hex. None for a submit, which the
@@ -44,34 +44,27 @@ impl Wallet {
         }
     }
 
-    /// Remembers that this wallet made the delivery `bundle`. `carried` is true
-    /// when a courier takes it, so that it is listed until it is answered.
-    pub(super) fn remember_delivery(&self, bundle: &[u8], carried: bool) -> Result<()> {
-        let records: Vec<String> = if carried {
-            Bundle::decode(bundle)
-                .context("read the bundle just written")?
-                .entries
-                .iter()
-                .filter_map(|e| Some(hex(&e.to_signed().ok()?.payload.record_hash().to_bytes())))
-                .collect()
-        } else {
-            Vec::new()
-        };
+    /// Remembers that this wallet made the delivery `id`. `carried` is what a
+    /// courier takes, so that it is listed until it is answered.
+    pub(super) fn remember_delivery(&self, id: Hash, carried: Option<&Bundle>) -> Result<()> {
+        let records: Vec<String> = carried
+            .iter()
+            .flat_map(|bundle| &bundle.entries)
+            .filter_map(|e| Some(hex(&e.to_signed().ok()?.payload.record_hash().to_bytes())))
+            .collect();
         let unfinished = self.unfinished_records()?;
         let mut sheets = self.sheets()?;
         for sheet in &mut sheets {
             sheet.records.retain(|r| unfinished.contains(r));
         }
-        let id = hex(&Hash::of(bundle).to_bytes());
-        // The same bytes written again within a second are the same delivery.
-        match sheets.iter_mut().find(|s| s.id == id) {
-            Some(made) if made.records.is_empty() => made.records = records,
-            Some(_) => {}
-            None => sheets.push(Sheet {
+        let id = hex(&id.to_bytes());
+        // The same bytes submitted again within a second are the same delivery.
+        if !sheets.iter().any(|s| s.id == id) {
+            sheets.push(Sheet {
                 id,
                 written_at: now(),
                 records,
-            }),
+            });
         }
         self.store_sheets(&sheets)
     }

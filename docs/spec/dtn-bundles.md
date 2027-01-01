@@ -90,6 +90,12 @@ A **bundle** carries a run of signed outbox entries from one or more devices.
 It is **not** a signed record — integrity lives on each entry (ADR-0013
 dumb-carrier), so any device or peer may carry any bundle.
 
+**On a carrier a bundle travels sealed** to the station, with the entries of one
+signer ([`sealed-delivery.md`](sealed-delivery.md#3-delivery), ADR-0047): paper,
+files, text messages and the radio take no other form. The bytes below go as they
+are only over a member's paired channel, which takes that member's own entries,
+and over the station's operator socket.
+
 `Bundle` CBOR map:
 
 | key | type | meaning |
@@ -281,20 +287,6 @@ either rejects a receipt carrying that slug.
   `cross_platform_dtn.json` byte-identically.
 - Paper/QR encodings of bundles and certificates.
 
-## 6. Future (out of scope here)
-
-- **Sealed deliveries.** The records in a bundle are signed and not encrypted.
-  A bundle shows every record it carries to whoever holds it, including who paid
-  whom, how much and the note, which the station otherwise shows only to the two
-  parties unless the payment is disputed or is evidence in a case. Paper, SMS and
-  a courier add no encryption. Reticulum encrypts the link between
-  two stations' adapters, which this project does not count as a protection
-  boundary (ADR-0013). The form that seals a bundle to its reader is specified in
-  [`sealed-delivery.md`](sealed-delivery.md) (ADR-0047). No carrier writes or
-  reads it yet.
-
----
-
 ## 7. Constrained-carrier transport (ADR-0013, ADR-0026)
 
 When bundles and receipts move over a *constrained* carrier — the Reticulum
@@ -390,9 +382,8 @@ settings carry; under a `duty_cycle_percent`, that share of what a second on air
 carries, and never more than the default; an operator's own figure takes the
 percentage off), drained in
 **strict priority**: `Economic` (tx/cert/receipt) before `Governance`
-(gov/dispute) before `Bulk` (everything else). A bundle is paced at the highest
-priority among its records, so a station assembles single-class bundles for a
-constrained carrier. Economic traffic is never dropped (backpressure is surfaced)
+(gov/dispute) before `Bulk` (everything else). A sealed delivery shows no record
+kinds, so it is paced as `Economic`. Economic traffic is never dropped (backpressure is surfaced)
 and never starved; bulk yields (oldest-dropped, starvable) by design.
 
 A fourth queue, the **control lane**, carries `RequestMissing` and `Ack` frames and
@@ -415,7 +406,9 @@ tie, the destination served last loses. Every
 control frame is regenerable. A receipt is re-obtainable by re-presenting the
 bundle (ADR-0020 §3): the live carrier forgets a completed payload when its
 reply's 1 h lifetime ends, so a re-sent bundle is rebuilt and the station
-re-issues its stored receipt, with the original `received_at`. A delayed receipt costs latency, never money. Station-originated pushes keep their record-class priority.
+re-issues its stored receipt, with the original `received_at`. A delayed receipt costs latency, never money. A station-originated push goes in
+the `Economic` class: it is sealed to its reader, so the sender cannot see what it
+holds.
 
 When the carrier drops a frame before transmission (the LXMF adapter cannot
 recall the destination identity), it reports the frame back and the station

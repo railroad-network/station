@@ -188,7 +188,7 @@ echo "Proposed transaction: $TX_ID"
 # --- 5. Bob confirms OFFLINE; the confirmation reaches the writer on paper ---
 
 say "Bob confirms OFFLINE on the phone (no station in reach)"
-"$PHONE" sign-confirmation "$PHONE_KEY" "$TX_ID" "$WORKDIR/payload.txt"
+"$PHONE" sign-confirmation "$PHONE_KEY" "$TX_ID" "$WRITER_ADDR" "$WORKDIR/payload.txt"
 
 say "A courier carries the paper confirmation to the writer (a file copy stands in)"
 cp "$WORKDIR/payload.txt" "$CARRIED/payload.txt"

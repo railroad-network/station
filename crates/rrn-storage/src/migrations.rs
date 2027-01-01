@@ -94,6 +94,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "receipt_owners",
         sql: include_str!("../migrations/0014_receipt_owners.sql"),
     },
+    Migration {
+        version: 15,
+        name: "push_record_hashes",
+        sql: include_str!("../migrations/0015_push_record_hashes.sql"),
+    },
 ];
 
 /// Applies every migration that has not yet been recorded, in order.
@@ -264,6 +269,38 @@ mod tests {
             golden,
             "schema drifted from tests/schema.golden.sql; regenerate it from this output"
         );
+    }
+
+    #[test]
+    fn an_unsealed_push_still_waiting_is_dropped() {
+        let db = Database::open_in_memory().unwrap();
+        run_through(&db, 14).unwrap();
+        // A plain bundle starts with a CBOR map, a sealed delivery with 0x01.
+        for (id, bundle, answer) in [
+            (1, [0xa3_u8], None),
+            (2, [0xa3], Some([2_u8])),
+            (3, [0x01], None),
+        ] {
+            db.conn()
+                .execute(
+                    "INSERT INTO dtn_pushes \
+                     (push_id, peer, bundle, record_hashes, priority, queued_at, receipt) \
+                     VALUES (?1, 'p', ?2, x'', 0, 0, ?3)",
+                    rusqlite::params![[id as u8; 32], bundle, answer],
+                )
+                .unwrap();
+        }
+        run(&db).unwrap();
+        let mut left = db
+            .conn()
+            .prepare("SELECT push_id FROM dtn_pushes ORDER BY push_id")
+            .unwrap();
+        let left: Vec<Vec<u8>> = left
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(left, [vec![2; 32], vec![3; 32]]);
     }
 
     /// Regenerates `tests/schema.golden.sql` from the live schema. Run with

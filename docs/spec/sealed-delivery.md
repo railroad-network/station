@@ -1,9 +1,9 @@
 # Sealed deliveries and answers
 
-**Status:** implemented in `rrn_protocol::delivery`. **Answers** are carried
-sealed on paper, in files, by text message and over the radio. **Deliveries are
-not yet**: bundles still travel unsealed, as
-[`dtn-bundles.md`](dtn-bundles.md) describes. · **ADR:**
+**Status:** implemented in `rrn_protocol::delivery`, and what paper, files, text
+messages and the radio carry. A member's own paired channel and the station's
+operator socket take bundles as
+[`dtn-bundles.md`](dtn-bundles.md) describes them. · **ADR:**
 [0047](../adr/0047-a-delivery-and-its-answer-open-only-to-their-reader.md)
 
 A sealed **delivery** is a [bundle](dtn-bundles.md#2-bundle--carriage-envelope-unsigned)
@@ -79,9 +79,15 @@ Entry signatures are checked at ingest, as for an unsealed bundle.
 
 A producer for paper must keep the **sealed** delivery within the 46,080 bytes a
 multi-part payload carries, which leaves 46,006 bytes for the bundle. The
-largest delivery is also over the 4 MiB a frame reassembler allows by default, so
-a carrier that reassembles deliveries allows 4,194,480 plus its payload-kind tag
-(one byte, [`dtn-bundles.md`](dtn-bundles.md#71-payload-kind-tag) §7.1).
+largest delivery is over the 4 MiB of the largest bundle, so a frame reassembler
+allows 4,194,480 plus the payload-kind tag (one byte,
+[`dtn-bundles.md`](dtn-bundles.md#71-payload-kind-tag) §7.1) by default. Its
+4096-chunk limit binds first at radio frame sizes.
+
+A station takes a delivery from a carrier only in this form. Handed anything
+else, it says which of these it may be, for the operator: a bundle that was never
+sealed, a delivery it cannot open (another station's, or an altered one), a form
+it does not read, a station's answer, or a damaged one.
 
 ## 4. Answer
 
@@ -94,7 +100,8 @@ travels as (`receipt::encode_signed`). The station's signature on it is the
 **only** signature an answer has.
 
 - **`delivery id`** names the delivery answered: Blake3 of the bytes that were
-  carried, a sealed delivery or, until deliveries are sealed, the bundle itself.
+  carried, a sealed delivery, or the bundle itself where one went over a paired
+  channel or the operator socket.
   It is 32 zero bytes when the receipt answers none. It is outside the box and
   **nothing signs it**. It is a hint for
   whoever carries or relays the answer, never proof that a delivery was
@@ -137,7 +144,9 @@ step (499 bytes): `cert-wrong-member`, `declaration-expired` and
 
 The version byte, the length, an answer's delivery id, and whatever the carrier
 itself shows (a sheet's grouping id and page count, radio addresses, phone
-numbers, times). A length shows roughly how many records a delivery holds and
+numbers, times). What a payer hands a receiver is not sealed at all: a voucher
+and a payment note show the payment to whoever holds them. A certificate card and
+a recovery piece are not sealed either. A length shows roughly how many records a delivery holds and
 how many outcomes an answer holds. From about five outcomes up, an answer's
 length can also tell admissions from refusals: five admitted outcomes make 691
 bytes and five `debt-floor` refusals 787. Nothing outside the box of a delivery names

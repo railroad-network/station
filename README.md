@@ -108,8 +108,8 @@ in [`scripts/`](scripts/) or an integration test.
   `rrn paper` courier tools (inspect, ingest, print receipts and cards).
 - **A self-custody command-line wallet** (`rrn wallet`, ADR-0028): a member
   with a computer and no phone holds their own key, signs offline into a
-  durable outbox, carries records on paper or as a bundle, and syncs over the
-  sealed channel. Includes member key recovery from a circle of holders
+  durable outbox, carries records on paper or as a file sealed to the station,
+  and syncs over the sealed channel. Includes member key recovery from a circle of holders
   (`rrn wallet recover`, ADR-0016).
 - **Reticulum and LoRa** (ADR-0013, ADR-0026): a supervised `rnsd` sidecar,
   strictly a dumb carrier, with an airtime budget and an RNode radio interface
@@ -150,11 +150,12 @@ here:
 - **A replica holds the writer's records; it is not a second balance oracle, nor
   an exact copy.** Station-signed records are pinned to the writer's key on replay, so a
   replica's derived balances read zero. The pilot runs a single writer.
-- **Only receipts are sealed in carriage.** A bundle, a voucher or a payment
-  note, on paper, in a file or in a text message, shows who paid whom, how much
-  and the memo to whoever holds it, although members cannot otherwise read each other's payments
-  unless one is disputed or is evidence in a case. Over Reticulum only its own
-  link encryption covers them.
+- **Not everything carried is sealed.** A delivery is sealed to the station and
+  a receipt to its member, on paper, in files, by text message and over the
+  radio. A voucher, a payment note, a certificate card and a recovery piece are
+  readable by whoever holds them; a voucher or a note shows who paid whom, how
+  much and the memo. There is no forward secrecy: whoever later gets the
+  station's key opens every delivery they kept.
 - **No per-member rate limiting** on any surface. Accepted at pilot scale
   behind the pairing gate.
 - **Android only, sideloaded. No iOS. No release binaries or crates.io

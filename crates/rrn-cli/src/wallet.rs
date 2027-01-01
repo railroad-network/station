@@ -66,8 +66,10 @@ use rrn_ledger::transaction::{
     SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionId,
     TransactionProposal, MAX_MEMO_BYTES,
 };
-use rrn_protocol::bundle::{Bundle, EntryEnvelope, MAX_BUNDLE_BYTES, MAX_BUNDLE_ENTRIES};
-use rrn_protocol::delivery::{DeliveryError, OpenedAnswer, SealedAnswer};
+use rrn_protocol::bundle::{Bundle, EntryEnvelope, MAX_BUNDLE_ENTRIES};
+use rrn_protocol::delivery::{
+    DeliveryError, OpenedAnswer, SealedAnswer, SealedDelivery, MAX_DELIVERY_BYTES,
+};
 use rrn_protocol::outbox::OutboxEntry;
 use rrn_protocol::paper::{
     self, classify, PaperKind, PaperPayloadKind, PaperReassembler, SpendVoucher,
@@ -208,7 +210,7 @@ pub enum Carrier {
 pub enum ExportFormat {
     /// Printable QR sheets (`rrnp:` chunks + PNG + PDF), for `rrn paper ingest`.
     Qr,
-    /// A single `payload.bundle` of raw bytes, for `rrn dtn push --bundle`.
+    /// A single `delivery-<id>.sealed` file, for `rrn dtn push --bundle`.
     Bundle,
 }
 
@@ -453,14 +455,15 @@ pub enum WalletCmd {
         #[command(subcommand)]
         cmd: WalletEquivocationCmd,
     },
-    /// Export pending outbox entries as QR sheets or a raw bundle (offline path).
+    /// Export pending outbox entries as QR sheets or a raw file, sealed to the
+    /// station so that whoever carries them cannot read them (offline path).
     /// A payment you carry for its payer is left out once a `submit` is told
     /// `outbox-fork`.
     ///
     /// The encoding is a positional argument (`qr` or `bundle`): the global
     /// `--format json|text` already owns `--format`, so this cannot reuse it.
     Export {
-        /// `qr` (printable sheets) or `bundle` (raw `payload.bundle`).
+        /// `qr` (printable sheets) or `bundle` (one raw file).
         #[arg(value_enum)]
         encoding: ExportFormat,
         /// The output directory.
@@ -469,6 +472,10 @@ pub enum WalletCmd {
         /// Cap the number of pending entries carried.
         #[arg(long)]
         max_entries: Option<usize>,
+        /// Seal to this station instead of the one the wallet names. Only the
+        /// holder of its key can open what is written.
+        #[arg(long)]
+        to: Option<String>,
     },
     /// Submit pending entries online: bundle → channel → apply receipts. A
     /// payment you carry for its payer is left out once a `submit` is told
@@ -694,7 +701,8 @@ pub async fn cmd_wallet(
             encoding,
             out,
             max_entries,
-        } => wallet.cmd_export(fmt, &out, encoding, max_entries),
+            to,
+        } => wallet.cmd_export(fmt, &out, encoding, max_entries, to.as_deref()),
         WalletCmd::Submit { max_entries } => wallet.cmd_submit(fmt, max_entries).await,
         WalletCmd::Receipts { cmd } => match cmd {
             WalletReceiptsCmd::Apply { input } => wallet.cmd_receipts_apply(fmt, &input),
@@ -2411,8 +2419,8 @@ impl Wallet {
     /// Reads the proposal to confirm from a carried file: a spend voucher, which
     /// must also pass the receiver's offline check against the pinned station and
     /// this wallet, or a payment note, which nothing backs. Returns whether it
-    /// came from a note. A whole bundle is not read: it holds every pending
-    /// payment of its author.
+    /// came from a note. A whole delivery is not read: it holds every pending
+    /// payment of its author, and only their station can open it.
     fn read_carried_proposal(
         &self,
         path: &Path,
@@ -2421,7 +2429,7 @@ impl Wallet {
         now: i64,
     ) -> Result<(SignedProposal, bool)> {
         let raw = read_carried_file(path)?;
-        let mut whole_bundle = Bundle::decode(&raw).is_ok();
+        let mut whole_delivery = SealedDelivery::parse(raw.clone()).is_ok();
         // One entry per signed payment, with its certificate if any code has it.
         let mut found: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
         let mut reass = PaperReassembler::new();
@@ -2432,7 +2440,7 @@ impl Wallet {
                     Ok(Some((PaperKind::SpendVoucher, bytes))) => Some(Carried::voucher(&bytes)?),
                     Ok(Some((PaperKind::PaymentNote, bytes))) => Some(Carried::note(bytes)),
                     Ok(Some((PaperKind::Bundle, _))) => {
-                        whole_bundle = true;
+                        whole_delivery = true;
                         None
                     }
                     _ => None,
@@ -2453,11 +2461,12 @@ impl Wallet {
                 *cert = cert.take().or(carried.cert);
             }
         }
-        if found.is_empty() && whole_bundle {
+        if found.is_empty() && whole_delivery {
             bail!(
-                "{} is a whole bundle, which holds every pending payment of its author, so it is \
-                 not read here. Ask the payer for the payment note (`rrn wallet note <tx_id> --out \
-                 <file>`), or for the voucher of a certificate payment (`rrn wallet voucher`)",
+                "{} is a whole delivery, which holds every pending payment of its author and only \
+                 their station can open. Ask the payer for the payment note (`rrn wallet note \
+                 <tx_id> --out <file>`), or for the voucher of a certificate payment (`rrn wallet \
+                 voucher`)",
                 path.display()
             );
         }
@@ -3021,47 +3030,78 @@ impl Wallet {
         out: &Path,
         format: ExportFormat,
         max_entries: Option<usize>,
+        to: Option<&str>,
     ) -> Result<()> {
-        let (bundle_bytes, count) = self.pending_bundle(max_entries)?;
+        let pin = self.pin_address()?;
+        let to = match to {
+            Some(given) => given
+                .parse::<Address>()
+                .map_err(|_| anyhow!("--to is not a valid rrn1… address"))?,
+            None => pin,
+        };
+        let bundle = self.pending_bundle(max_entries)?;
+        let count = bundle.entries.len();
         if count == 0 {
             return Err(self.nothing_to_send("export")?);
         }
+        let delivery = SealedDelivery::seal(&bundle, to.public_key())
+            .map_err(|e| anyhow!("seal the delivery: {e}"))?;
         std::fs::create_dir_all(out).context("create export directory")?;
-        if self.station_proof()?.is_none() {
+        if to != pin {
             eprintln!(
-                "Nothing has shown that {} is your station: no pairing, and no certificate or \
-                 receipt it signed. Check the address with your operator; `rrn wallet station` \
-                 changes it.",
-                self.pin_address()?
+                "This is sealed to {to}, which is not the station this wallet names. If that \
+                 address is wrong, nobody can open it. This wallet reads an answer only from a \
+                 station it names."
+            );
+        } else if self.station_proof()?.is_none() {
+            eprintln!(
+                "Nothing has shown that {pin} is your station: no pairing, and no certificate or \
+                 receipt it signed. This is sealed to it, so if the address is wrong nobody can \
+                 open it. Check it with your operator; `rrn wallet station` changes it."
             );
         }
+        // The id its pages print and its answer names, and nothing of whose it is.
+        let sheet = paper::payload_id8(delivery.as_bytes());
+        let name = format!("delivery-{sheet}");
         match format {
             ExportFormat::Bundle => {
-                let path = out.join("payload.bundle");
-                std::fs::write(&path, &bundle_bytes).context("write payload.bundle")?;
-                self.remember_delivery(&bundle_bytes, true)?;
+                let path = out.join(format!("{name}.sealed"));
+                std::fs::write(&path, delivery.as_bytes())
+                    .with_context(|| format!("write {}", path.display()))?;
+                self.remember_delivery(delivery.id(), Some(&bundle))?;
                 crate::emit(
                     fmt,
-                    &json!({ "entries": count, "path": path.to_string_lossy() }),
+                    &json!({
+                        "entries": count,
+                        "sheet": sheet,
+                        "path": path.to_string_lossy(),
+                    }),
                     |_| {
                         Ok(format!(
-                            "exported {count} entr(y/ies) to {}",
+                            "exported {count} entr(y/ies) as sheet {sheet} to {}",
                             path.display()
                         ))
                     },
                 )
             }
             ExportFormat::Qr => {
-                let lines = paper::encode_chunks(PaperKind::Bundle, &bundle_bytes)
-                    .map_err(|e| anyhow!("chunk bundle: {e}"))?;
-                crate::paper::write_lines_and_render(out, "bundle", &lines)?;
-                self.remember_delivery(&bundle_bytes, true)?;
+                let lines = paper::encode_chunks(PaperKind::Bundle, delivery.as_bytes())
+                    .map_err(|e| anyhow!("chunk delivery: {e}"))?;
+                crate::paper::write_delivery(out, &name, &lines)?;
+                self.remember_delivery(delivery.id(), Some(&bundle))?;
+                let path = out.join(format!("{name}.txt"));
                 crate::emit(
                     fmt,
-                    &json!({ "entries": count, "chunks": lines.len(), "out": out.to_string_lossy() }),
+                    &json!({
+                        "entries": count,
+                        "sheet": sheet,
+                        "chunks": lines.len(),
+                        "path": path.to_string_lossy(),
+                        "out": out.to_string_lossy(),
+                    }),
                     |_| {
                         Ok(format!(
-                            "exported {count} entr(y/ies) as {} QR chunk(s) to {}",
+                            "exported {count} entr(y/ies) as sheet {sheet}, {} QR chunk(s), to {}",
                             lines.len(),
                             out.display()
                         ))
@@ -3073,13 +3113,15 @@ impl Wallet {
 
     async fn cmd_submit(&self, fmt: Format, max_entries: Option<usize>) -> Result<()> {
         let keypair = self.unlock()?;
-        let (bundle_bytes, count) = self.pending_bundle(max_entries)?;
+        let bundle = self.pending_bundle(max_entries)?;
+        let count = bundle.entries.len();
         if count == 0 {
             return Err(self.nothing_to_send("submit")?);
         }
+        let bundle_bytes = bundle.encode();
         let client = self.client()?;
         // The receipt of this submit may also come back sealed, by courier.
-        self.remember_delivery(&bundle_bytes, false)?;
+        self.remember_delivery(Hash::of(&bundle_bytes), None)?;
         // Call the raw client here (not the anyhow-mapping helper) so the typed
         // READ_REPLICA method error can be recognized and re-couriered.
         let nonce = self.next_transport_nonce(now_millis())?;
@@ -3128,12 +3170,20 @@ impl Wallet {
         let answers = self.read_answers(files)?;
         let mut applied = 0usize;
         let mut for_another_member = 0usize;
+        let mut refused = Vec::new();
         if !answers.is_empty() {
             let keypair = self.unlock()?;
             for answer in answers {
-                let Some(receipt) = self.open_answer(&answer, &keypair)? else {
-                    for_another_member += 1;
-                    continue;
+                let receipt = match self.open_answer(&answer, &keypair)? {
+                    Opening::Mine(receipt) => receipt,
+                    Opening::AnotherMembers => {
+                        for_another_member += 1;
+                        continue;
+                    }
+                    Opening::Refused(why) => {
+                        refused.push(why);
+                        continue;
+                    }
                 };
                 self.note_unknown_delivery(&answer, &receipt.receipt)?;
                 applied += self.apply_receipt_bytes(&receipt.receipt_bytes, Answers::Unknown)?;
@@ -3151,27 +3201,45 @@ impl Wallet {
         }
         crate::emit(
             fmt,
-            &json!({ "applied": applied, "for_another_member": for_another_member }),
+            &json!({
+                "applied": applied,
+                "for_another_member": for_another_member,
+                "refused": refused.len(),
+            }),
             |_| Ok(format!("{applied} receipt outcome(s) applied")),
-        )
+        )?;
+        if !refused.is_empty() {
+            let count = refused.len();
+            refused.sort();
+            refused.dedup();
+            bail!(
+                "{count} receipt(s) here were not applied: {}",
+                refused.join("; ")
+            );
+        }
+        Ok(())
     }
 
-    /// What a carried answer holds, if it is sealed to this member, checked
-    /// against the station this wallet names or one it named before.
-    fn open_answer(&self, answer: &SealedAnswer, key: &Keypair) -> Result<Option<OpenedAnswer>> {
+    /// Opens a carried answer, checking it against the station this wallet names
+    /// and any it named before.
+    fn open_answer(&self, answer: &SealedAnswer, key: &Keypair) -> Result<Opening> {
         let mut stations = vec![self.pin_address()?];
         for previous in self.previous_stations()? {
             stations.push(previous.parse().context("read a previous station")?);
         }
         for station in &stations {
             match answer.open(key.secret_key(), station.public_key()) {
-                Ok(opened) => return Ok(Some(opened)),
-                Err(DeliveryError::NotForThisKey) => return Ok(None),
+                Ok(opened) => return Ok(Opening::Mine(opened)),
+                Err(DeliveryError::NotForThisKey) => return Ok(Opening::AnotherMembers),
                 Err(DeliveryError::NotFromStation) => {}
-                Err(e) => bail!("malformed delivery receipt: {e}"),
+                Err(e) => return Ok(Opening::Refused(format!("malformed delivery receipt: {e}"))),
             }
         }
-        bail!("receipt is not signed by the pinned station")
+        Ok(Opening::Refused(
+            "receipt is not signed by the pinned station. If you exported with `--to`, only a \
+             wallet that names that station reads its answer"
+                .into(),
+        ))
     }
 
     /// Says so when a refusal of one of this wallet's records answers a delivery
@@ -4056,8 +4124,8 @@ impl Wallet {
     /// Builds a bundle from the pending outbox entries still sent, capped at
     /// `max_entries` (and always the wire caps). Round-trips through
     /// `Bundle::decode` so an over-size export never diverges from an online
-    /// submit. Returns the encoded bytes and the entry count.
-    fn pending_bundle(&self, max_entries: Option<usize>) -> Result<(Vec<u8>, usize)> {
+    /// submit.
+    fn pending_bundle(&self, max_entries: Option<usize>) -> Result<Bundle> {
         let author = self.author()?;
         let cap = max_entries
             .unwrap_or(MAX_BUNDLE_ENTRIES)
@@ -4075,11 +4143,10 @@ impl Wallet {
                 .map_err(|_| anyhow!("corrupt outbox envelope at position {}", r.position))?;
             entries.push(env);
         }
-        let count = entries.len();
-        let encoded = Bundle::new(entries, now()).encode();
+        let bundle = Bundle::new(entries, now());
         // Prove the station will structurally accept it (same bound both paths).
-        Bundle::decode(&encoded).map_err(|e| anyhow!("bundle would be rejected: {e}"))?;
-        Ok((encoded, count))
+        Bundle::decode(&bundle.encode()).map_err(|e| anyhow!("bundle would be rejected: {e}"))?;
+        Ok(bundle)
     }
 
     // --- certificate storage helpers -------------------------------------
@@ -4350,14 +4417,14 @@ impl From<SpendVoucher> for Carried {
     }
 }
 
-/// Reads a carried file, refusing one larger than any bundle before it is held
-/// in memory.
+/// Reads a carried file, refusing one larger than any delivery before it is
+/// held in memory.
 fn read_carried_file(path: &Path) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
     std::fs::File::open(path)
-        .and_then(|f| f.take(MAX_BUNDLE_BYTES as u64 + 1).read_to_end(&mut raw))
+        .and_then(|f| f.take(MAX_DELIVERY_BYTES as u64 + 1).read_to_end(&mut raw))
         .with_context(|| format!("read {}", path.display()))?;
-    if raw.len() > MAX_BUNDLE_BYTES {
+    if raw.len() > MAX_DELIVERY_BYTES {
         bail!("{} is too large to be a carried file", path.display());
     }
     Ok(raw)
@@ -4652,6 +4719,14 @@ fn signed_record_envelope<T: Clone + Into<CBOR>>(signed: &SignedPayload<T>) -> V
         CBOR::to_byte_string(to_canonical_bytes(signed.payload.clone())),
     );
     CBOR::from(m).to_cbor_data()
+}
+
+/// A carried answer, as far as this wallet can read it.
+enum Opening {
+    Mine(OpenedAnswer),
+    AnotherMembers,
+    /// Sealed to this member and not to be applied, with why.
+    Refused(String),
 }
 
 /// Which presentation a receipt answers.

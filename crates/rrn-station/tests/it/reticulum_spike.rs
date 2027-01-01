@@ -43,10 +43,11 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use rrn_crypto::keypair::Keypair;
+use rrn_crypto::keypair::{Keypair, PublicKey};
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_protocol::bundle::{Bundle, EntryEnvelope};
+use rrn_protocol::delivery::SealedDelivery;
 use rrn_protocol::outbox::OutboxEntry;
 use rrn_protocol::transport::{Endpoint, FrameTransport};
 use rrn_station::gossip::ConnectivityState;
@@ -86,6 +87,12 @@ pub(crate) fn build_bundle(len: u64) -> Bundle {
         envelopes.push(EntryEnvelope::from_signed(&signed));
     }
     Bundle::new(envelopes, 1_700_000_900)
+}
+
+/// [`build_bundle`] sealed to `reader`, as a push carries it.
+pub(crate) fn sealed_delivery(len: u64, reader: &PublicKey) -> Vec<u8> {
+    let delivery = SealedDelivery::seal(&build_bundle(len), reader).unwrap();
+    delivery.as_bytes().to_vec()
 }
 
 fn rnsd_bin() -> String {
@@ -467,14 +474,14 @@ async fn originate_receipt_round_trip_over_two_real_rnsd() {
     tokio::time::sleep(Duration::from_secs(8)).await;
 
     let client_a = UnixClient::new(station_a.socket_path());
-    let bundle = build_bundle(2);
-    let bundle_hex = hex_encode(&bundle.encode());
+    let station_b_address: Address = station_b.address().parse().unwrap();
+    let delivery_hex = hex_encode(&sealed_delivery(2, station_b_address.public_key()));
 
     // A originates the push to B's destination through the production RPC path.
     let queued = client_a
         .call(
             "dtn_push",
-            serde_json::json!({ "bundle_hex": bundle_hex, "endpoint_hex": b_hash }),
+            serde_json::json!({ "delivery_hex": delivery_hex, "endpoint_hex": b_hash }),
         )
         .await
         .expect("dtn_push");
@@ -492,7 +499,7 @@ async fn originate_receipt_round_trip_over_two_real_rnsd() {
         if let Some(rows) = status["pushes"].as_array() {
             if rows.iter().any(|p| {
                 p["push_id_hex"] == serde_json::Value::String(push_id.clone())
-                    && p["state"] == "delivered"
+                    && p["state"] == "answered"
             }) {
                 delivered = true;
                 break;

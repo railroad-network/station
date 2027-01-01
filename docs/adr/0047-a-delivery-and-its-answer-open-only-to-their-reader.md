@@ -15,6 +15,12 @@ Touches [ADR-0035](0035-writer-succession-and-lineage-pinning.md) §2.
 **This decides the format and the rule. The format is built; no carrier uses it
 yet.** Until the carriers do, what is carried is readable.
 
+**Update 2027-01-01.** The carriers use it: paper, files, text messages and the
+radio take deliveries and answers sealed, and no plain form. One point of
+decision 5 is now narrower than written: a member's own paired channel takes the
+bundle of that member's own entries and no other member's. The station's
+operator socket is unchanged.
+
 ## Context
 
 Balances and payments are private between members: the station answers a member

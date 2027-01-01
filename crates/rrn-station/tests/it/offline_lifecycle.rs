@@ -42,6 +42,7 @@ use rrn_ledger::transaction::{
     SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionId, TransactionProposal,
 };
 use rrn_protocol::bundle::{Bundle, EntryEnvelope};
+use rrn_protocol::delivery::SealedDelivery;
 use rrn_protocol::outbox::{OutboxEntry, SignedOutboxEntry};
 use rrn_protocol::receipt::{self, Disposition, SignedReceipt};
 use rrn_storage::db::Database;
@@ -486,10 +487,11 @@ async fn replica_run() {
         "a replica with an unreachable writer admits nothing"
     );
 
-    // The transport half of "a replica never admits": a DTN bundle handed to the
+    // The transport half of "a replica never admits": a delivery handed to the
     // core directly (the code path both the Reticulum and SMS inbound loops use)
-    // is dropped — no receipt, nothing appended. Even a well-formed bundle whose
-    // records would pass a writer's front door is refused before ingest.
+    // is dropped — no receipt, nothing appended. Even a well-formed delivery
+    // sealed to this station whose records would pass a writer's front door is
+    // refused before ingest.
     let sender = Keypair::generate();
     let receiver = Keypair::generate();
     let proposal = SignedProposal::sign(
@@ -505,11 +507,19 @@ async fn replica_run() {
         &sender,
     );
     let entry = outbox_entry(&sender, 0, Hash::from_bytes([0u8; 32]), &proposal, START);
-    let bundle = Bundle::new(vec![EntryEnvelope::from_signed(&entry)], START).encode();
-    let answers = station.core().ingest_bundle_bytes(bundle).await;
+    let bundle = Bundle::new(vec![EntryEnvelope::from_signed(&entry)], START);
+    let delivery = SealedDelivery::seal(
+        &bundle,
+        station.address().parse::<Address>().unwrap().public_key(),
+    )
+    .unwrap();
+    let answers = station
+        .core()
+        .ingest_delivery_bytes(delivery.as_bytes().to_vec())
+        .await;
     assert!(
         answers.is_empty(),
-        "a replica returns no answer for a DTN bundle"
+        "a replica returns no answer for a delivery"
     );
     assert_eq!(
         verify_chain(&dir.path().join(DB_FILE)),

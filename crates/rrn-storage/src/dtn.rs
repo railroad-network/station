@@ -706,10 +706,8 @@ pub struct PushRow {
     /// The 32-byte address key the push was addressed to, when resolved from a
     /// transport binding; `None` for a bare-endpoint push.
     pub expected_station: Option<[u8; 32]>,
-    /// The encoded bundle bytes, re-sent verbatim on retransmit.
+    /// The sealed delivery's bytes, re-sent verbatim on retransmit.
     pub bundle: Vec<u8>,
-    /// The presented record hashes concatenated (32·n, in presented order).
-    pub record_hashes: Vec<u8>,
     /// The airtime class the bundle is paced at (Economic=0/Governance=1/Bulk=2).
     pub priority: i64,
     /// Admission-clock reading when first queued (testimony).
@@ -760,21 +758,19 @@ impl<'a> PushStore<'a> {
         peer: &str,
         expected_station: Option<&[u8; 32]>,
         bundle: &[u8],
-        record_hashes: &[u8],
         priority: i64,
         now: i64,
     ) -> Result<bool> {
         let changed = self.db.conn().execute(
             "INSERT INTO dtn_pushes \
-             (push_id, peer, expected_station, bundle, record_hashes, priority, queued_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             (push_id, peer, expected_station, bundle, priority, queued_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
              ON CONFLICT(push_id) DO NOTHING",
             rusqlite::params![
                 push_id.as_slice(),
                 peer,
                 expected_station.map(|s| s.as_slice()),
                 bundle,
-                record_hashes,
                 priority,
                 now
             ],
@@ -787,7 +783,7 @@ impl<'a> PushStore<'a> {
         self.db
             .conn()
             .query_row(
-                "SELECT push_id, peer, expected_station, bundle, record_hashes, priority, \
+                "SELECT push_id, peer, expected_station, bundle, priority, \
                  queued_at, last_sent_at, attempts, delivered_at, receipt, abandoned_at \
                  FROM dtn_pushes WHERE push_id = ?1",
                 [push_id.as_slice()],
@@ -801,7 +797,7 @@ impl<'a> PushStore<'a> {
     /// then oldest first — the rows the outbound loop re-sends.
     pub fn pending(&self) -> Result<Vec<PushRow>> {
         self.query_rows(
-            "SELECT push_id, peer, expected_station, bundle, record_hashes, priority, \
+            "SELECT push_id, peer, expected_station, bundle, priority, \
              queued_at, last_sent_at, attempts, delivered_at, receipt, abandoned_at \
              FROM dtn_pushes WHERE delivered_at IS NULL AND abandoned_at IS NULL \
              ORDER BY priority ASC, queued_at ASC",
@@ -811,7 +807,7 @@ impl<'a> PushStore<'a> {
     /// Every push row, newest first — the `rrn dtn status` view.
     pub fn all(&self) -> Result<Vec<PushRow>> {
         self.query_rows(
-            "SELECT push_id, peer, expected_station, bundle, record_hashes, priority, \
+            "SELECT push_id, peer, expected_station, bundle, priority, \
              queued_at, last_sent_at, attempts, delivered_at, receipt, abandoned_at \
              FROM dtn_pushes ORDER BY queued_at DESC, push_id ASC",
         )
@@ -871,14 +867,13 @@ fn row_to_push(row: &rusqlite::Row) -> rusqlite::Result<Result<PushRow>> {
     let peer: String = row.get(1)?;
     let expected_station: Option<Vec<u8>> = row.get(2)?;
     let bundle: Vec<u8> = row.get(3)?;
-    let record_hashes: Vec<u8> = row.get(4)?;
-    let priority: i64 = row.get(5)?;
-    let queued_at: i64 = row.get(6)?;
-    let last_sent_at: Option<i64> = row.get(7)?;
-    let attempts: i64 = row.get(8)?;
-    let delivered_at: Option<i64> = row.get(9)?;
-    let receipt: Option<Vec<u8>> = row.get(10)?;
-    let abandoned_at: Option<i64> = row.get(11)?;
+    let priority: i64 = row.get(4)?;
+    let queued_at: i64 = row.get(5)?;
+    let last_sent_at: Option<i64> = row.get(6)?;
+    let attempts: i64 = row.get(7)?;
+    let delivered_at: Option<i64> = row.get(8)?;
+    let receipt: Option<Vec<u8>> = row.get(9)?;
+    let abandoned_at: Option<i64> = row.get(10)?;
     Ok((|| {
         Ok(PushRow {
             push_id: to_hash("dtn_pushes.push_id", push_id)?,
@@ -887,7 +882,6 @@ fn row_to_push(row: &rusqlite::Row) -> rusqlite::Result<Result<PushRow>> {
                 .map(|s| to_hash("dtn_pushes.expected_station", s))
                 .transpose()?,
             bundle,
-            record_hashes,
             priority,
             queued_at,
             last_sent_at,
@@ -1369,11 +1363,11 @@ mod tests {
         let mut s = PushStore::new(&db);
         let id = h(1);
         assert!(s
-            .insert(&id, "peerhex", Some(&h(9)), b"bundle", &[0u8; 32], 0, 100)
+            .insert(&id, "peerhex", Some(&h(9)), b"bundle", 0, 100)
             .unwrap());
         // Re-inserting the same push_id does nothing and reports "not new".
         assert!(!s
-            .insert(&id, "peerhex", Some(&h(9)), b"bundle", &[0u8; 32], 0, 200)
+            .insert(&id, "peerhex", Some(&h(9)), b"bundle", 0, 200)
             .unwrap());
         let row = s.get(&id).unwrap().unwrap();
         assert_eq!(row.queued_at, 100, "first queued_at kept");
@@ -1389,7 +1383,7 @@ mod tests {
         let db = store_db();
         let mut s = PushStore::new(&db);
         let id = h(2);
-        s.insert(&id, "p", None, b"b", &[0u8; 32], 0, 10).unwrap();
+        s.insert(&id, "p", None, b"b", 0, 10).unwrap();
         s.mark_sent(&id, 20).unwrap();
         s.mark_sent(&id, 30).unwrap();
         let row = s.get(&id).unwrap().unwrap();
@@ -1403,7 +1397,7 @@ mod tests {
         let db = store_db();
         let mut s = PushStore::new(&db);
         let id = h(3);
-        s.insert(&id, "p", None, b"b", &[0u8; 32], 0, 10).unwrap();
+        s.insert(&id, "p", None, b"b", 0, 10).unwrap();
         assert!(s.mark_delivered(&id, b"receipt", 50).unwrap(), "first wins");
         // A second (re-sent) receipt is a no-op, not an error, and does not
         // overwrite the stored receipt/timestamp.
@@ -1419,15 +1413,13 @@ mod tests {
         let db = store_db();
         let mut s = PushStore::new(&db);
         // Bulk (2) queued first, economic (0) second: economic must come first.
-        s.insert(&h(1), "p", None, b"b", &[0u8; 32], 2, 10).unwrap();
-        s.insert(&h(2), "p", None, b"b", &[0u8; 32], 0, 20).unwrap();
+        s.insert(&h(1), "p", None, b"b", 2, 10).unwrap();
+        s.insert(&h(2), "p", None, b"b", 0, 20).unwrap();
         let delivered = h(3);
-        s.insert(&delivered, "p", None, b"b", &[0u8; 32], 0, 5)
-            .unwrap();
+        s.insert(&delivered, "p", None, b"b", 0, 5).unwrap();
         s.mark_delivered(&delivered, b"r", 6).unwrap();
         let abandoned = h(4);
-        s.insert(&abandoned, "p", None, b"b", &[0u8; 32], 0, 5)
-            .unwrap();
+        s.insert(&abandoned, "p", None, b"b", 0, 5).unwrap();
         s.mark_abandoned(&abandoned, 6).unwrap();
 
         let pending = s.pending().unwrap();
@@ -1443,7 +1435,7 @@ mod tests {
         let db = store_db();
         let mut s = PushStore::new(&db);
         let id = h(5);
-        s.insert(&id, "p", None, b"b", &[0u8; 32], 0, 10).unwrap();
+        s.insert(&id, "p", None, b"b", 0, 10).unwrap();
         s.mark_abandoned(&id, 40).unwrap();
         assert!(
             !s.mark_delivered(&id, b"r", 50).unwrap(),

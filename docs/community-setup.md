@@ -485,8 +485,10 @@ A script can read it without echo first — `read -rs RRN_WALLET_PASSPHRASE`
 As with a phone, confirming the pair enrolls them.
 The member then runs `rrn wallet sync` to pull their nonce, balance, and any
 receipts. To pay offline they `rrn wallet pay …` and `rrn wallet export qr
---out <dir>` (or `rrn wallet export bundle --out <dir>` for a raw bundle a
-radio can carry); a courier carries the sheets to you, you `rrn paper ingest`
+--out <dir>` (or `rrn wallet export bundle --out <dir>` for one raw file a
+radio can carry). Both are sealed to the station the wallet names, so whoever
+carries them cannot read them, and both are named for the sheet's id
+(`delivery-<id>.…`). A courier carries the sheets to you, you `rrn paper ingest`
 them, and the member applies the returned receipts with `rrn wallet receipts
 apply`. Each receipt is sealed to its member (ADR-0047), so this asks for their
 passphrase. `rrn wallet status` lists each sheet, by the id its pages print, that
@@ -663,9 +665,10 @@ Tell each member this before they join.
   outbox, which a restored or copied wallet can do by accident. Then the proof is
   whatever those two records are: a vote or a dispute as much as a payment, even
   a payment another member signed and this one was carrying.
-- **A record on its way to the station is not private.** Paper, a bundle file,
-  a voucher and a text message are not encrypted, so whoever holds one can read
-  it (Part 5, §6.3).
+- **A record on its way to the station is sealed to the station.** Paper, a
+  file, a text message and the radio carry it so that only the station opens it.
+  A voucher, a payment note, a certificate card and a recovery piece are **not**
+  sealed, so whoever holds one can read it (Part 5, §6.3).
 - **Standing is public.** Every member can see another's band, their score
   rounded down to a half point, and every listing with its price.
 - **Whoever runs the station can read everything:** every balance, payment and
@@ -1232,12 +1235,14 @@ The operator commands (all under `rrn paper`):
 rrn paper ingest --in scanned.txt --out carryback/
 #   → prints each carried record's outcome (admitted / known / refused) and
 #     writes the station's delivery receipts to carryback/ for the return trip,
-#     each sealed to its member.
+#     each sealed to its member. Only your station can open a delivery, so this
+#     is also where you learn whose each sheet was.
 
 # Inspect a sheet without ingesting (works with the daemon stopped). Pass your
 # station's address: a certificate is reported verified only when the station
-# signed it — without --station, show says the signer was not checked. A receipt
-# is sealed to its member, so show says only which sheet it answers:
+# signed it — without --station, show says the signer was not checked. A
+# delivery is sealed, so show says only that it is one; a receipt is sealed to
+# its member, so show says only which sheet it answers:
 rrn paper show --station rrn1… --in scanned.txt
 
 # Export pending receipts for a member to carry home. Your screen lists the sheet
@@ -1260,22 +1265,39 @@ Each `--out` directory gets individual `chunk_NN_of_MM.png` files, a captioned
 `sheet.pdf` (every QR labelled with its payload id and index, so a dropped page
 is identifiable by eye), and a `*.txt` of the raw strings (the no-printer path).
 
-**Courier handling.** A sheet of records is not encrypted. Whoever carries, finds
-or photographs one can read it. A receipt is sealed to its member:
+**A sheet `ingest` does not take.** It says which of these it may be, takes the
+others in the same pile, and ends with an error:
 
-- A **bundle**, a **voucher** or a **payment note** shows who paid whom, how
-  much, and the memo. A bundle also shows every other record in it, such as a
-  vote or a dispute. A voucher holds one payment and its certificate, and a
-  payment note one payment (§6.1).
-- A **receipt** can be read only by the member it answers. Others see which sheet
-  it answers (the id printed on that sheet) and its size. Write the member's name
-  on each sheet of records you take, so its receipt finds its way back.
+- **Made for another station** (or altered on the way). The member runs `rrn
+  wallet status`, compares the station address with yours, corrects it with `rrn
+  wallet station` if it differs, and exports again.
+- **Made by an older wallet and not sealed.** The member updates `rrn` and
+  exports again.
+- **Damaged** or **missing pages**. Scan the sheet again, every page of it; if
+  that does not help, the member prints or exports again.
+- In a **form your station does not read**. Update the station; the member
+  exports again if the sheet was damaged.
+
+Their wallet still holds the records, so nothing is lost but the trip.
+
+**Courier handling.** A delivery says nothing of whose it is. **Write the
+member's name on the `From:` line** of every sheet you take, so that its receipt,
+or a sheet the station cannot open, finds its way back.
+
+- A **delivery** or a **receipt** sheet is sealed. Others see its size, and of a
+  receipt which sheet it answers (the id printed on that sheet). Only the
+  station opens a delivery, and only its member a receipt.
+- A **voucher** or a **payment note** is not sealed: it shows who paid whom, how
+  much, and the memo (§6.1).
 - A **certificate** card shows the member's address and the cap.
 - A **credential** card shows a member's address, and their name if you gave
   one with `--name`.
 
-Tell members to fold each sheet, seal it in an envelope, and choose a courier
-they are content to show it to. A courier cannot forge or alter a record, and
+A **recovery** piece is not sealed either: it shows whose key it is, who holds
+it and how many are needed.
+
+Tell members to fold a voucher, a note or a card, seal it in an envelope, and
+choose a courier they are content to show it to. A courier cannot forge or alter a record, and
 losing a sheet is a **delay, not a loss of funds**. Re-scanning the same sheet
 is safe: the station recognizes it and never admits a payment twice. If a
 receipt sheet goes missing, just run `export-receipts` again; the receipt is
@@ -1571,14 +1593,18 @@ A **courier** is anyone who physically moves records between a cut-off member
 and the station: a neighbour walking to the community hall, the person who
 drives to town, a bicycle. A courier needs no trust to deliver — every record is
 signed by its author and the station re-checks every signature. A courier can
-lose, delay, or duplicate what they carry; they cannot forge or alter it. They
-can read it (Part 5), so a member chooses one they are content to show it to.
+lose, delay, or duplicate what they carry; they cannot forge or alter it. Nor
+can they read a delivery or a receipt. They can read a voucher, a payment note, a
+certificate card and a recovery piece (Part 5).
 
 The three kinds of thing a courier carries:
 
-- **A bundle**: one or more members' signed records, going *to* the station.
-  From a laptop member this is `rrn wallet export bundle` (raw, for a radio or
-  a USB stick) or `rrn wallet export qr` (a printed sheet).
+- **A delivery**: one member's signed records, sealed, going *to* the station.
+  From a laptop member this is `rrn wallet export qr` (a printed sheet, whose
+  `.txt` also travels on a USB stick to `rrn paper ingest`) or `rrn wallet export
+  bundle` (one file, for a radio). `--to rrn1…` seals to another station; nobody
+  else can open what it writes, and the wallet reads an answer only from a station
+  it names.
 - **Delivery receipts**: the station's signed answer, going *back* to each
   author, saying per record whether it was admitted, was already known, or was
   refused and why. Each is sealed to its author, and names the sheet it answers.
@@ -1626,7 +1652,7 @@ confirmed and abandoned before the station answered (ADR-0041).
 
 Rules of thumb for members: **a receipt is proof; the absence of a receipt is
 not proof of anything.** Keep re-sending until the receipt comes back. Two
-couriers carrying the same bundle is fine. A refused record names its reason;
+couriers carrying the same delivery is fine. A refused record names its reason;
 the commonest are `nonce-gap` (an earlier record has not arrived yet — wait) and
 `debt-floor` (the payer was at their credit limit and had no certificate).
 
@@ -1635,9 +1661,10 @@ the commonest are `nonce-gap` (an earlier record has not arrived yet — wait) a
 Two electronic carriers sit between "Wi-Fi to the station" and "paper":
 
 - **LoRa radio via Reticulum** — the station supervises a Reticulum daemon and,
-  with an RNode-class radio attached, can push bundles to another station's
-  radio and receive them from it, kilometres away with no infrastructure. A
-  member has no radio tool: they hand a bundle file to the operator of a station
+  with an RNode-class radio attached, can push sealed deliveries to another
+  station's radio and receive them from it, kilometres away with no
+  infrastructure. A member has no radio tool: they hand a delivery file to the
+  operator of a station
   that has a radio, who sends it with `rrn dtn push`.
   Bring-up, frequency and power (your responsibility, per region), and the field
   acceptance checklist are in [the LoRa radio bring-up
@@ -1658,14 +1685,14 @@ Two electronic carriers sit between "Wi-Fi to the station" and "paper":
 
 Neither one can forge or alter a record. They differ in what others can read:
 
-- **Radio.** Reticulum encrypts between the two stations' radio adapters, so a
-  listener or a relay node cannot read what is sent. A listener can still tell
-  when a station transmits and how much, can find the transmitter, and hears it
+- **Radio.** A delivery and a receipt are sealed, and Reticulum encrypts between
+  the two stations' radio adapters besides. A listener can still tell when a
+  station transmits and how much, can find the transmitter, and hears it
   announce itself by the name `rrn-station`. The operator of the station that
-  sends a member's file can read the file.
-- **SMS.** The phone network can read the whole message, including who paid
-  whom, how much, and the memo, and it sees which numbers text the station and
-  when.
+  sends a member's file cannot read it.
+- **SMS.** The phone network cannot read a delivery or a receipt. It sees which
+  numbers text the station, when, and how much. A voucher or a note that a member
+  texts by hand it can read.
 
 A community under surveillance pressure should prefer paper (Part 5), sealed in
 an envelope, for sensitive traffic; the honest trade is spelled out in the
@@ -1784,11 +1811,12 @@ members; four hours. Take a `station backup` first.
    standing drops to nothing, and a jury case opens. Going over a
    certificate's limit cannot be drilled this way: `rrn wallet` refuses to
    sign it.
-2. Hand a courier a bundle with one record deleted (expect: the rest lands,
-   the author re-sends the missing one later).
+2. Lose one member's sheet on the way (expect: the others land; that member's
+   `rrn wallet status` still lists the sheet, and they export again).
 3. Re-scan the same sheet twice (expect: same receipt, nothing double-counted).
-4. Edit one character of a QR payload line before ingest (expect: refused,
-   `bad-signature`).
+4. Edit one character near the end of a one-page sheet's QR payload line before
+   ingest (expect: that sheet is not ingested and is called damaged; the others
+   are).
 5. Try to co-sign the emergency declaration with a phone that is not in the
    electorate (expect: refused).
 

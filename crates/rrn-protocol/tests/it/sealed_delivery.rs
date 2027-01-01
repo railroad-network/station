@@ -471,6 +471,19 @@ struct Vectors {
     sealed_answer_hex: String,
 }
 
+/// A carrier puts one byte before a delivery to say what follows.
+#[test]
+fn the_largest_delivery_reassembles_behind_its_tag() {
+    let payload = vec![7; MAX_DELIVERY_BYTES + 1];
+    let mut reassembler = framing::Reassembler::new(framing::ReassemblerConfig::default());
+    let mut whole = None;
+    // Frames large enough that the chunk count is not the limit.
+    for frame in framing::chunk(&payload, 4096).unwrap() {
+        whole = reassembler.accept(&frame, 0).unwrap().or(whole);
+    }
+    assert!(whole == Some(payload));
+}
+
 fn fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/cross_platform_sealed_delivery.json")

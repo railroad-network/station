@@ -15,8 +15,8 @@ consume the format defined here.
 
 SMS is a **carrier for already-signed payloads** — nothing more. The format lets
 a paired phone encode its DTN outbox into text chunks and text them to the
-station's number; the station decodes, ingests each carried bundle through the *same* front door every
-other carrier uses (ADR-0020 §3), and texts the station-signed delivery receipt
+station's number; the station decodes, opens and ingests each sealed delivery through the *same* front
+door every other carrier uses (ADR-0020 §3), and texts the station-signed delivery receipt
 back, sealed to its author (ADR-0047). Neither end of this path is in use yet: the phone app composes no texts,
 and no modem gateway is built. Integrity and authenticity live in the
 per-record signatures inside the carried bytes (ADR-0008/0013), never in SMS.
@@ -36,7 +36,7 @@ SMS carries the **exact** multi-part chunk grammar of the paper/QR path
 rrnp:<kind>/<payload_id8>/<index>/<count>/<data>
 ```
 
-- `<kind>` — `b` bundle · `r` sealed receipt · `s` spend voucher · `n` payment note
+- `<kind>` — `b` sealed delivery · `r` sealed receipt · `s` spend voucher · `n` payment note
   (one letter). The station reads only `b`.
 - `<payload_id8>` — first 8 base64url chars of the payload's Blake3 hash (a
   human-checkable grouping key, **not** an integrity proof).
@@ -141,7 +141,7 @@ model is re-send driven, exactly like paper:
   bytes; the reassembler waits.
 - The sender **re-sends** its outbox until the delivery receipt returns. A re-send
   need **not** be byte-identical: re-encoding an outbox produces a fresh
-  `payload_id8` (the bundle's `assembled_at` is in the bytes), so the station relay
+  `payload_id8` (each sealing is randomized), so the station relay
   treats the re-sent payload as a *new* one — it supersedes any stalled partial from
   that sender rather than colliding with it. The station **never admits twice**
   (ADR-0020 §3 and its 2026-10-13 Clarification): a presentation with the same entry
@@ -158,16 +158,13 @@ model is re-send driven, exactly like paper:
 
 - **A sender number is forgeable.** The registry is spam control; the security
   boundary is the per-record signature re-verified at ingest. A spoofed sender can at
-  most re-carry a signed bundle they got hold of (never a second admission; a
-  copy under a different outer signature is a different presentation with its own
-  receipt and delivery row, so it cannot answer for the genuine one) or send junk
-  (refused).
-- **SMS is cleartext to the carrier.** The carrier sees the sender/recipient numbers,
-  the timing, and the payload bytes. The records in them are signed
-  and nothing is encrypted. A bundle shows who paid whom, how much and the note, which the station otherwise
-  shows only to the two parties unless the payment is disputed or is evidence in
-  a case. A receipt is sealed to its author (ADR-0047): the network sees its
-  length and the delivery it names, not the hashes and outcomes in it. The
+  most re-send a delivery they got hold of, which they cannot open or change
+  (never a second admission), or send junk (refused).
+- **SMS hides nothing of who texts whom.** The phone network sees the
+  sender and recipient numbers, the timing, and the payload bytes. A delivery is
+  sealed to the station and a receipt to its author (ADR-0047), so of the bytes
+  the network reads their lengths and the delivery a receipt names, and no
+  payment. A payment note or a voucher texted by hand is not sealed. The
   **metadata**
   (a number's association with a Railroad community and its activity pattern) is
   exposed too, and none of this has a transport-layer fix. **SMS trades privacy

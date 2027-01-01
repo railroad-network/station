@@ -243,10 +243,10 @@ Alongside the Reticulum tools, the station reports its own view:
 - `rrn status` — the daemon's health, including the connectivity block: whether the
   sidecar is running, whether the station currently believes it has a path out,
   and whether the radio adapter is running or `restarting` (with the reason).
-- `rrn dtn status` — every tracked outbound push: peer, sheet id, record count,
+- `rrn dtn status` — every tracked outbound push: peer, sheet id,
   state (`pending` / `answered, not checked` / `abandoned`) and attempt count. This
-  is where you watch a record you pushed cross the radio and an answer come back.
-  The answer is sealed to the member who wrote the bundle; `rrn dtn answers
+  is where you watch a delivery you pushed cross the radio and an answer come back.
+  The answer is sealed to the member who wrote the delivery; `rrn dtn answers
   --out <dir>` writes it out for them.
 
 ### The scripted acceptance run
@@ -270,21 +270,21 @@ scripts/field-test-lora.sh --dry-run
 # On the receiver machine — prints its LXMF destination hex, then waits:
 scripts/field-test-lora.sh --role receiver --data-dir /path/to/station-data
 
-# On the sender machine — push a bundle to the receiver's destination hex:
+# On the sender machine — push a sealed delivery to the receiver's destination hex:
 scripts/field-test-lora.sh --role sender --data-dir /path/to/station-data \
-    --peer <receiver-destination-hex> --bundle ./payload.bundle
+    --peer <receiver-destination-hex> --bundle ./delivery-<id>.sealed
 ```
 
 Run the **receiver** first: its Stage 2 prints this station's LXMF destination hex
 (derived from `<data_dir>/reticulum/adapter.identity`, the value the adapter
 announces on the air). Copy that hex to the sender's `--peer`. The sender then
-pushes the bundle (`rrn dtn push`) and polls `rrn dtn status` until the push shows
-**answered**; the receiver waits for the bundle to arrive and ingest (the station
+pushes the delivery (`rrn dtn push`) and polls `rrn dtn status` until the push shows
+**answered**; the receiver waits for the delivery to arrive and ingest (the station
 returns its answer automatically). Timeouts
 are minute-scale because radio is slow.
 
 > Passing an `rrn1…` address to `--peer` instead of the hex only works once the
-> peer's transport binding has reached this station inside an ingested bundle;
+> peer's transport binding has reached this station inside an ingested delivery;
 > across two fresh stations, use the destination hex the receiver prints.
 
 > **Two machines, not one host.** Two `rnsd` instances cannot share one host's
@@ -294,16 +294,16 @@ are minute-scale because radio is slow.
 > run avoids that entirely.)
 
 > **Scope — what crosses the radio here.** This run verifies the DTN
-> bundle-push + receipt path: a signed record travels A → B over LoRa and its
+> delivery-push + receipt path: a signed record travels A → B over LoRa and its
 > receipt returns. The member-side outbox export a full payment round-trip needs
 > now exists — `rrn wallet` (ADR-0028). The sending member runs
 > `rrn wallet pay … --carrier slow` (the two-week expiry survives a slow carrier)
-> and `rrn wallet export bundle --out .`, and the sender station pushes the
-> resulting `payload.bundle` with `rrn dtn push --peer <hex> --bundle
-> payload.bundle`. The receiving member confirms with their own `rrn wallet`.
+> and `rrn wallet export bundle --out .`, which seals to the receiving station,
+> and the sender station pushes the resulting `delivery-<id>.sealed` with `rrn
+> dtn push --peer <hex> --bundle delivery-<id>.sealed`. The receiving member confirms with their own `rrn wallet`.
 >
 > **Carrying the receipt back.** The answer that comes back is sealed to the
-> member who wrote the bundle (ADR-0047). The sender's station cannot read it, so
+> member who wrote the delivery (ADR-0047). The sender's station cannot read it, so
 > `rrn dtn status` says only that an answer came, and has not checked it.
 > `rrn dtn answers --out <dir>` writes the answers as sheets for their members,
 > who apply them with `rrn wallet receipts apply`. A member can also get the
