@@ -112,8 +112,9 @@ jobs:
 
   deep:
     name: deep (proptest 1024 cases)
-    # The deep property lane: every proptest at 1024 cases (PROPTEST_CASES
-    # overrides the fast per-test defaults, matching scripts/test-deep.sh).
+    # The deep property lane: proptests at 1024 cases (PROPTEST_CASES
+    # overrides the fast per-test defaults, matching scripts/test-deep.sh), or
+    # at their own MAX_CASES where 1024 would not fit the time limit.
     # Slow by design — schedule/dispatch only, never on the PR path.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest

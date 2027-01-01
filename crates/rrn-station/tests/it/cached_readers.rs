@@ -1862,11 +1862,16 @@ fn tail(db: &Database) -> u64 {
     AppendLog::new(db).tail().unwrap().unwrap().seq
 }
 
+/// One of the two stores derives everything afresh after every step, so a case
+/// takes up to a minute on CI's runner, and the deep lane's 1,024 would outlast
+/// its job many times over.
+const MAX_CASES: u32 = 48;
+
 fn cases(default: u32) -> ProptestConfig {
     let cases = std::env::var("PROPTEST_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(default);
+        .map_or(default, |asked: u32| asked.min(MAX_CASES));
     ProptestConfig {
         cases,
         failure_persistence: None,

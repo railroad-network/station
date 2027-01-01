@@ -31,11 +31,15 @@ const DAY: i64 = 86_400;
 const WEEK: i64 = 7 * DAY;
 const T0: i64 = 20 * WEEK;
 
+/// A case takes 2 to 4 seconds on CI's runner, so at the deep lane's 1,024 one
+/// test here can run for over an hour by itself.
+const MAX_CASES: u32 = 512;
+
 fn cases(default_cases: u32) -> ProptestConfig {
     let cases = std::env::var("PROPTEST_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(default_cases);
+        .map_or(default_cases, |asked: u32| asked.min(MAX_CASES));
     ProptestConfig {
         cases,
         ..ProptestConfig::default()
