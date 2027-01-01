@@ -1645,7 +1645,7 @@ while the case is open; the payments inside an equivocation's evidence.
 #### Appealing a ruling to the community (ADR-0045)
 
 Either party may put a jury's ruling to the established members, and where fewer
-than two can be called may ask them at once. **Assets:** that losing and then
+than two can be called may ask them instead, once two can vote. **Assets:** that losing and then
 appealing wins nothing by itself; that the losing side always has time to appeal;
 that no payment moves while it can still be contested.
 
@@ -1658,6 +1658,13 @@ that no payment moves while it can still be contested.
 - *Threat: a late ruling leaves no time to appeal or vote.*
 - *Mitigation:* two days to appeal from the ruling and five to vote from the
   appeal, whatever the day, and nothing is enacted until they have passed.
+- *Threat: a party uses up the dispute's one vote while nobody could win it.*
+- *Mitigation:* the vote with no ruling behind it is not opened while fewer than
+  two can vote, and may be asked again until day 14.
+- *Residual:* until two can vote, neither side can end the dispute early, and the
+  payment stays frozen until day 14.
+- *Residual:* the side that wants the payment through can still open it once two
+  can vote, before more become able to, and both must then vote to cancel.
 - *Residual:* no client lists a vote for the member who could cast it, so today
   even a clearly wrong ruling is hard to overturn. Friends of a party who meet
   the count overturn a ruling if the others stay away: two of four voters, three
@@ -1666,9 +1673,7 @@ that no payment moves while it can still be contested.
   dispute sees the running count of the vote. A station stopped through the
   appeal window gives nobody the chance to appeal. The vote with no ruling behind
   it needs two votes, so a community that could not seat a jury can usually not
-  cancel the payment either. Either party can open it at once and a dispute
-  escalates only once, so the side that wants the payment through can open it
-  while one member can vote, before others become able to.
+  cancel the payment either.
 
 #### Equivocation jury (ADR-0025)
 

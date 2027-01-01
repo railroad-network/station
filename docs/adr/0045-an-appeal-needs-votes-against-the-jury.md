@@ -127,3 +127,23 @@ Equivocation cases (ADR-0025) have no appeal, and nothing about them changes.
 - [ADR-0043](0043-a-jury-nobody-chooses-and-that-can-finish.md) — who is called,
   and the jury's limit.
 - Threat model — "Appealing a ruling to the community".
+
+## Clarification (2027-01-01) — the vote with no ruling behind it waits for voters
+
+A dispute escalates once. While fewer than two members can vote, nothing can be
+overturned, so a vote opened then could only use up the one the dispute gets, and
+the side that wanted the payment through could open it for that.
+
+The station does not open the vote of §3 until enough members can vote for it to
+change something: two, the least §1 ever needs against. It refuses with
+`dispute.too_few_voters`, records nothing, and either party may ask again until
+the jury's limit. The voters are counted at the log position the vote would take,
+as they are when it is tallied. Appeals are not affected, and a vote already on a
+log replays as before.
+
+The cost: until two can vote, neither side can end the dispute early. The
+payment stays frozen until the jury's limit, where a vote nobody could win used
+to free it five days after it was opened.
+
+This replaces what "Consequences" says about opening that vote while one member
+can vote.

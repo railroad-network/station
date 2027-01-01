@@ -533,7 +533,8 @@ enum DisputeCmd {
     /// (station-signed; the wallet must be a party).
     ///
     /// The payment is cancelled only if the votes to uphold meet the count that
-    /// overturns a ruling (ADR-0045).
+    /// overturns a ruling. Not opened while fewer than two can vote; ask again
+    /// later, before the dispute's window closes (ADR-0045).
     Escalate {
         /// The hex id of the disputed transaction.
         tx_id: String,

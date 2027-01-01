@@ -8659,6 +8659,7 @@ fn dispute_err(e: rrn_dispute::Error) -> Refusal {
         | NotAParty
         | BadBallot
         | NotEscalatable
+        | TooFewVoters
         | AlreadyEscalated
         | PartyCannotVote
         | VoterNotEstablished
@@ -9601,15 +9602,25 @@ mod tests {
         assert_eq!(err.code, rpc::INVALID_PARAMS);
     }
 
-    /// Drives the escalation surface over RPC. This bare core seats no
-    /// jury (no established members), so a raised dispute is a genuine cannot-seat
-    /// case: the station (a party) escalates it to the electorate, and with nobody
-    /// to vote it fails open — the transaction settles. The
-    /// electorate-vote paths need reputation seeding and are covered in
-    /// `rrn-dispute`'s tests.
+    /// Two members established as of now. Called after a dispute is raised, they
+    /// can vote on it without having been in its jury pool.
+    fn establish_voters(core: &Core) {
+        rrn_reputation::testutil::establish_members(
+            &core.db,
+            &core.station_keypair(),
+            2,
+            core.clock.now(),
+        );
+    }
+
+    /// Drives the escalation surface over RPC. Nobody is established when the
+    /// dispute is raised, so it is a genuine cannot-seat case. The station (a
+    /// party) cannot put it to the electorate until two members can vote, and
+    /// with no ballots it then fails open and the transaction settles. The
+    /// electorate-vote paths are covered in `rrn-dispute`'s tests.
     #[test]
     fn escalation_lifecycle_over_rpc_cannot_seat_then_lapses() {
-        let mut core = test_core();
+        let mut core = established_core();
         let station = core.station_keypair();
         let bob = Keypair::generate();
         let bob_addr = Address::from_public_key(bob.public_key());
@@ -9644,7 +9655,17 @@ mod tests {
         );
         assert_eq!(err.code, rpc::INVALID_PARAMS);
 
-        // With no eligible jurors, a cannot-seat escalation is valid.
+        // With nobody to vote, the vote is not opened.
+        let err = call_err(
+            &mut core,
+            "dispute_escalate",
+            serde_json::json!({ "tx_id": tx_id, "reason": "cannot_seat" }),
+        );
+        assert_eq!(err.code, rpc::INVALID_PARAMS);
+        assert!(err.message.contains("ask again later"), "{}", err.message);
+
+        // Once two can, the same request is accepted.
+        establish_voters(&core);
         let escalated = call(
             &mut core,
             "dispute_escalate",
@@ -15475,11 +15496,12 @@ mod tests {
 
     #[test]
     fn a_purchase_settled_by_a_lapsed_escalation_consumes_one_unit() {
-        let mut core = test_core();
+        let mut core = established_core();
         let provider = Keypair::generate();
         let (listing, inquiry_id) = seed_station_inquiry_until(&core, &provider, Some(400), None);
         let tx = settle_and_confirm(&mut core, &provider, &inquiry_id);
         dispute_as_station(&mut core, tx);
+        establish_voters(&core);
         call(
             &mut core,
             "dispute_escalate",

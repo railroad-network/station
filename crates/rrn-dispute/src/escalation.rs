@@ -325,6 +325,20 @@ pub fn count_escalation(
     }
 }
 
+/// The fewest votes against that overturn anything among `eligible` voters: at
+/// least three, or two where fewer than five can vote, and at least
+/// [`OVERTURN_SHARE_PCT`] of those who can.
+fn least_against(eligible: u32) -> u64 {
+    let floor = if eligible < 5 { 2 } else { 3 };
+    let share = (u64::from(eligible) * u64::from(OVERTURN_SHARE_PCT)).div_ceil(100);
+    share.max(floor)
+}
+
+/// Whether `eligible` voters are enough for a vote to change anything.
+pub fn enough_voters(eligible: u32) -> bool {
+    u64::from(eligible) >= least_against(eligible)
+}
+
 /// What a vote must overturn: the jury's `ruling`, or with none the payment,
 /// which stands as confirmed (ADR-0045).
 pub fn standing(ruling: Option<DisputeOutcome>) -> DisputeOutcome {
@@ -342,10 +356,8 @@ impl EscalationTally {
     /// or two where fewer than five can vote, and at least
     /// [`OVERTURN_SHARE_PCT`] of those who can.
     pub fn enough_against(&self, standing: DisputeOutcome) -> bool {
-        let floor = if self.eligible < 5 { 2 } else { 3 };
-        let share = (u64::from(self.eligible) * u64::from(OVERTURN_SHARE_PCT)).div_ceil(100);
         let (_, against) = self.split(standing);
-        u64::from(against) >= share.max(floor)
+        u64::from(against) >= least_against(self.eligible)
     }
 
     /// Whether the vote overturns `standing`: enough voted against it, and more
@@ -394,6 +406,13 @@ mod tests {
                 assert!(tally(standing, 0, least, eligible).overturns(standing));
             }
         }
+    }
+
+    #[test]
+    fn a_vote_needs_two_voters_to_change_anything() {
+        assert!(!enough_voters(0));
+        assert!(!enough_voters(1));
+        assert!((2..1000).all(enough_voters));
     }
 
     #[test]

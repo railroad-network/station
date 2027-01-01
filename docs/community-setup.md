@@ -1299,8 +1299,9 @@ them (ADR-0045):
   changes nothing.
 
 Where fewer than two members can be called, either side may ask the established
-members at once. The same three conditions apply to cancelling the payment, so
-with one member who can vote it is never cancelled.
+members, and the same three conditions apply to cancelling the payment. A dispute
+goes to them only once, so the station does not open the vote while fewer than
+two members can vote. Ask again once two can, until day 14.
 
 **Appeals can be opened but rarely voted on for now.** A side can appeal from the
 dispute screen of its own payment in the phone app, or with `rrn dispute appeal`
