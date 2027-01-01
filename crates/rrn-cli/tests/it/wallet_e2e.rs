@@ -4790,7 +4790,8 @@ async fn a_forked_payment_is_carried_anew_only_after_a_re_anchor() {
 
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
     o.confirm(&voucher).await;
-    wjson(&o.receiver, &["submit"]).await;
+    let said = wsaid(&o.receiver, &["submit"]).await;
+    assert!(said.contains("rrn wallet sync"), "said again: {said:?}");
     assert_eq!(equivocations(&o.h), recorded);
 
     wjson(&o.receiver, &["sync"]).await;

@@ -3124,15 +3124,20 @@ impl Wallet {
             if !carried.contains_key(&record_hash) {
                 continue;
             }
+            let Some(row) = rows.iter().find(|r| r.record_hash == record_hash) else {
+                continue;
+            };
             let key = refusal_read_key(&record_hash, &receipt_id);
-            if rows
-                .iter()
-                .any(|r| r.record_hash == record_hash && arrived(r))
-                || self.meta(&key)?.is_some()
-            {
+            let position = row.position.to_string();
+            // The station answers the same entries with the same receipt, and a
+            // refusal that leaves the row pending still stands for its entry.
+            let stale = self
+                .meta(&key)?
+                .is_some_and(|read_at| !may_still_land(reason) || read_at != position);
+            if arrived(row) || stale {
                 old_news.insert(record_hash);
             } else if reason.is_final() {
-                first_read.push(key);
+                first_read.push((key, position));
             }
         }
         self.note_carried_refused(&rows, &carried, &old_news, &signed.payload.outcomes)?;
@@ -3265,8 +3270,8 @@ impl Wallet {
                 Err(e) => return Err(e.into()),
             }
         }
-        for key in first_read {
-            self.set_meta(&key, "1")?;
+        for (key, position) in first_read {
+            self.set_meta(&key, &position)?;
         }
         // Reclaim the acked prefix, keeping the chain contiguous.
         store.prune_acked(&author)?;
@@ -4020,7 +4025,8 @@ fn accepted_key(tx_id: &str) -> String {
     format!("accepted:{tx_id}")
 }
 
-/// Set once a receipt has refused a carried record for good.
+/// The position a carried record was at when a receipt first refused it for
+/// good.
 fn refusal_read_key(record_hash: &[u8; 32], receipt: &Hash) -> String {
     format!(
         "refusal_read:{}:{}",
