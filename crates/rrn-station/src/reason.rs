@@ -12,6 +12,9 @@ pub enum StationReason {
     ConfirmationNeedsStanding,
     /// A founder signature for a charter that already has enough.
     CharterAlreadyPublished,
+    /// A paired device asked for another member's balance, payments or next
+    /// number.
+    OwnLedgerOnly,
 }
 
 rrn_reason::reasons! {
@@ -21,5 +24,6 @@ rrn_reason::reasons! {
         ListingNotOnOffer => "listing_not_on_offer",
         ConfirmationNeedsStanding => "confirmation_needs_standing",
         CharterAlreadyPublished => "charter_already_published",
+        OwnLedgerOnly => "own_ledger_only",
     }
 }

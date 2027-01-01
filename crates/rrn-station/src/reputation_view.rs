@@ -31,9 +31,9 @@ use rrn_crypto::keypair::PublicKey;
 use rrn_identity::address::Address;
 use rrn_reputation::context::ScoringContext;
 use rrn_reputation::model::{
-    max_composite_now, ReputationBand, ReputationProfile, DIMENSION_MAX, DORMANT_DIMENSIONS,
-    WEIGHT_ATTESTATION_ACCURACY, WEIGHT_COMMUNITY_CONTRIBUTION, WEIGHT_DOMAIN_COMPETENCE,
-    WEIGHT_GOVERNANCE_PARTICIPATION, WEIGHT_TRADE_RELIABILITY,
+    max_composite_now, public_composite, ReputationBand, ReputationProfile, DIMENSION_MAX,
+    DORMANT_DIMENSIONS, WEIGHT_ATTESTATION_ACCURACY, WEIGHT_COMMUNITY_CONTRIBUTION,
+    WEIGHT_DOMAIN_COMPETENCE, WEIGHT_GOVERNANCE_PARTICIPATION, WEIGHT_TRADE_RELIABILITY,
 };
 use rrn_reputation::snapshot::{get_cached_profile, refresh_snapshot};
 use rrn_reputation::sybil::ANCHOR_DIMENSION_CAP;
@@ -112,11 +112,13 @@ pub struct DomainRow {
 pub struct BandView {
     /// The scored identity's bech32m `rrn1…` address.
     pub address: String,
-    /// The ADR-0009 weighted composite, `0.0..=5.0`.
+    /// The ADR-0009 weighted composite, `0.0..=5.0`, rounded down to a half point
+    /// when the address is not the caller's.
     pub composite: f32,
     /// The band name: `New`, `Member`, `Trusted`, `Senior`.
     pub band: &'static str,
-    /// Unix seconds the underlying profile was computed as of.
+    /// Unix seconds the underlying profile was computed as of, cut to the hour
+    /// when the address is not the caller's.
     pub computed_at: i64,
 }
 
@@ -145,20 +147,31 @@ pub fn member_reputation(
     Ok(view_of(&profile, anchored, voucher))
 }
 
-/// The band for any address: the stored one, of any age. An address with no
-/// stored profile reads `New`, computed at 0. Never scores and never writes.
+/// The band of `address` as `viewer` is shown it: from the stored profile, of any
+/// age. An address with no stored profile reads `New`, computed at 0. Never scores
+/// and never writes.
 ///
 /// Any paired mobile may ask about any address: a band is what one member shows
-/// another to be worth trading with, so it is readable by design (ADR-0009 puts
-/// no local policy on who may see a score).
-pub fn address_band(db: &Database, address: &Address) -> rrn_reputation::Result<BandView> {
+/// another to be worth trading with. About another member the score is the
+/// [`public_composite`] and the time is cut to the hour.
+pub fn address_band(
+    db: &Database,
+    viewer: &Address,
+    address: &Address,
+) -> rrn_reputation::Result<BandView> {
     let profile = get_cached_profile(db, address, i64::MAX)?
         .unwrap_or_else(|| ReputationProfile::empty(*address));
+    let (composite, computed_at) = if viewer == address {
+        (profile.composite(), profile.last_updated)
+    } else {
+        let hour = profile.last_updated - profile.last_updated.rem_euclid(3_600);
+        (public_composite(profile.composite()), hour)
+    };
     Ok(BandView {
         address: profile.address.to_string(),
-        composite: profile.composite(),
+        composite,
         band: band_name(profile.band()),
-        computed_at: profile.last_updated,
+        computed_at,
     })
 }
 
@@ -313,7 +326,8 @@ mod tests {
         let stranger = addr(&Keypair::generate());
 
         // A listing card for someone with no history still has to render.
-        let view = address_band(&db, &stranger).unwrap();
+        let viewer = addr(&Keypair::generate());
+        let view = address_band(&db, &viewer, &stranger).unwrap();
         assert_eq!(view.band, "New");
         assert_eq!(view.composite, 0.0);
         assert_eq!(view.address, stranger.to_string());

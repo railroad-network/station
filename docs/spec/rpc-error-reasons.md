@@ -23,6 +23,7 @@ sends.
 | `station.listing_not_on_offer` |  | `submit_inquiry` | This listing is no longer on offer. |
 | `station.confirmation_needs_standing` |  | `submit_confirmation` | Confirming a payment this large needs Member standing. Build your standing first. |
 | `station.charter_already_published` |  | `governance_submit_charter_signature` | The charter already has enough signatures. |
+| `station.own_ledger_only` |  | `balance`, `transactions`, `next_nonce` | You can only see your own balance and payments. |
 | `ledger.bad_nonce` | `expected` (count), `got` (count) | `submit_proposal`, `cert_request` | This arrived out of order. Try again. If that fails, send anything still waiting, sync with your station, then try again. |
 | `ledger.expired` |  | `submit_confirmation` | This request has expired. Ask the sender to make it again. |
 | `ledger.tier_not_supported` | `tier` (count), `max` (count) | `submit_proposal` | This amount is too large for one payment. |

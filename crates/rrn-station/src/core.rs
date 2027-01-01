@@ -86,6 +86,7 @@ use rrn_marketplace::lifecycle::{
 use rrn_marketplace::listing::{Listing, ListingId, Surface};
 use rrn_marketplace::search::{SearchIndex, SearchQuery};
 use rrn_reason::HasReason;
+use rrn_reputation::model::public_composite;
 use rrn_storage::db::Database;
 use rrn_storage::dtn::{DtnStore, NoteOutcome, PushStore};
 use rrn_storage::log::{AppendLog, StoredPayload};
@@ -1853,7 +1854,7 @@ impl Core {
         } else {
             parse_params(req)?
         };
-        self.run_marketplace_search(params)
+        self.run_marketplace_search(params, false)
     }
 
     /// `marketplace_listing` — one listing in full, for the CLI.
@@ -4954,11 +4955,13 @@ impl Core {
     /// checks it, so what it shows is what the id names.
     ///
     /// Serves only `rrn.tx.proposal`, `rrn.gov.proposal` and
-    /// `rrn.credit.equivocation`; an unknown id and a record of another kind
-    /// get the same answer, so the read is no oracle for which other ids exist.
-    /// Any paired member may read it — the audience of the `transactions`,
-    /// `dispute` and `governance_proposal` reads. No write, no cache row. A read:
-    /// served on a replica, which holds the pulled log.
+    /// `rrn.credit.equivocation`. A payment proposal goes to its sender and its
+    /// receiver, and to any paired member while it is disputed, which is the
+    /// audience of the `dispute` read. The other two kinds go to any paired
+    /// member. An unknown id, a record of another kind and another member's
+    /// payment get the same answer, so the read is no oracle for which other ids
+    /// exist. No write, no cache row. A read: served on a replica, which holds the
+    /// pulled log.
     fn channel_signed_record(
         &mut self,
         envelope: &RequestEnvelope,
@@ -4988,6 +4991,21 @@ impl Core {
             Some(k) if SERVED_KINDS.contains(&k.as_str()) => k,
             _ => return Err(not_servable()),
         };
+        if kind == rrn_ledger::transaction::PROPOSAL_KIND {
+            let proposal: TransactionProposal =
+                from_canonical_bytes(&entry.payload.bytes).map_err(internal)?;
+            let member = Address::from_public_key(envelope.signer);
+            if member != proposal.sender && member != proposal.receiver {
+                let ledger = self.ledger().map_err(internal)?;
+                let disputed = matches!(
+                    ledger.get(&proposal.id),
+                    Some(TransactionState::Disputed { .. })
+                );
+                if !disputed {
+                    return Err(not_servable());
+                }
+            }
+        }
         Ok(serde_json::json!({
             "kind": kind,
             "body_hex": hex(&entry.payload.bytes),
@@ -6572,6 +6590,7 @@ impl Core {
             // proposal, by content id, so a member signing over that id checks
             // the bytes hash to it first. A read; served on a replica.
             "signed_record" => self.channel_signed_record(envelope),
+            "balance" | "transactions" | "next_nonce" => self.channel_own_ledger_read(envelope),
             // Live headroom-certificate issuance (ADR-0021 §1, ADR-0028 §4): a
             // member submits their own signed request and gets the station-signed
             // certificate back. Issuance is a live round-trip (refused over DTN),
@@ -6585,9 +6604,6 @@ impl Core {
             "submit_equivocation_ballot" => self.channel_submit_equivocation_ballot(envelope),
             "submit_equivocation_reseat" => self.channel_submit_equivocation_reseat(envelope),
             "whoami"
-            | "balance"
-            | "transactions"
-            | "next_nonce"
             | "governance_charter"
             | "governance_pending_charter"
             | "governance_proposals"
@@ -6610,6 +6626,40 @@ impl Core {
                 "method not available to mobiles: {other}"
             ))),
         }
+    }
+
+    /// `balance`, `transactions` and `next_nonce` for the authenticated member.
+    /// An absent `address` means the caller; another member's is refused.
+    fn channel_own_ledger_read(
+        &mut self,
+        envelope: &RequestEnvelope,
+    ) -> Result<serde_json::Value, Refusal> {
+        #[derive(serde::Deserialize)]
+        struct OwnLedgerParams {
+            address: Option<String>,
+        }
+        let member = Address::from_public_key(envelope.signer);
+        let mut request = rpc::Request {
+            id: envelope.nonce.to_string(),
+            method: envelope.method.clone(),
+            params: serde_json::from_str(&envelope.params)
+                .map_err(|e| invalid_params(format!("params not valid JSON: {e}")))?,
+        };
+        // The address is written into the params below, which takes an object.
+        if !request.params.is_object() {
+            return Err(invalid_params("params must be a JSON object"));
+        }
+        let OwnLedgerParams { address } = parse_params(&request)?;
+        if let Some(asked) = address {
+            if parse_addr(&asked)? != member {
+                return Err(invalid_params(
+                    "a paired device reads only its own balance, transactions and next number",
+                )
+                .explained_by(&StationReason::OwnLedgerOnly));
+            }
+        }
+        request.params["address"] = member.to_string().into();
+        self.handle_call(&request)
     }
 
     /// `submit_proposal` — accept a mobile-signed [`SignedProposal`] and append
@@ -7186,10 +7236,11 @@ impl Core {
     }
 
     /// `reputation_band` — the band for an arbitrary `address` param, which is
-    /// what a marketplace listing card shows about its lister. Only the
-    /// band and composite, never the dimension breakdown: what one member needs
-    /// about another is whether to trade with them, not an audit of their
-    /// history. An address with no history answers `New` rather than erroring.
+    /// what a marketplace listing card shows about its lister. Only the band and
+    /// composite (rounded for another member), never the dimension breakdown:
+    /// what one member needs about another is whether to trade with them, not an
+    /// audit of their history. An address with no history answers `New` rather
+    /// than erroring.
     fn channel_reputation_band(
         &mut self,
         envelope: &RequestEnvelope,
@@ -7201,7 +7252,8 @@ impl Core {
         let params: Params = serde_json::from_str(&envelope.params)
             .map_err(|e| invalid_params(format!("params not valid JSON: {e}")))?;
         let address = parse_addr(&params.address)?;
-        let view = reputation_view::address_band(&self.db, &address).map_err(internal)?;
+        let viewer = Address::from_public_key(envelope.signer);
+        let view = reputation_view::address_band(&self.db, &viewer, &address).map_err(internal)?;
         serde_json::to_value(view).map_err(internal)
     }
 
@@ -7225,7 +7277,7 @@ impl Core {
             serde_json::from_str(&envelope.params)
         }
         .map_err(|e| invalid_params(format!("params not valid JSON: {e}")))?;
-        self.run_marketplace_search(params)
+        self.run_marketplace_search(params, true)
     }
 
     /// `marketplace_listing` — one listing in full, by hex `listing_id`.
@@ -7248,11 +7300,12 @@ impl Core {
     }
 
     /// The browse read itself, shared by the mobile channel and the CLI socket.
-    /// One query with one meaning however it arrived — the transports
-    /// differ in who is asking, not in what browse is.
+    /// A member reads each provider's standing as `public_standing` rounds it;
+    /// the operator reads it exactly.
     fn run_marketplace_search(
         &self,
         params: rpc::SearchParams,
+        public_standing: bool,
     ) -> Result<serde_json::Value, Refusal> {
         // An unknown surface is refused rather than ignored: silently dropping
         // the filter would answer a question the caller did not ask.
@@ -7272,6 +7325,7 @@ impl Core {
             category: params.category,
             max_price_centi: params.max_price_centi,
             min_provider_reputation: params.min_provider_reputation,
+            public_standing,
             limit: params.limit.unwrap_or(default.limit),
             offset: params.offset.unwrap_or(default.offset),
         };
@@ -7306,6 +7360,7 @@ impl Core {
                 // (the operator socket) leaves it out.
                 if let Some(viewer) = viewer {
                     view.viewer_eligible = Some(self.viewer_eligibility(&view, &viewer, now));
+                    view.card.provider_composite = public_composite(view.card.provider_composite);
                 }
                 ok(&view)
             }
@@ -10241,6 +10296,303 @@ mod tests {
         let r = core.route_channel_method(&env).unwrap();
         assert_eq!(r["kind"], "rrn.tx.proposal");
         assert!(channel_method_is_replica_safe("signed_record"));
+    }
+
+    fn ask(
+        core: &mut Core,
+        who: &Keypair,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, Refusal> {
+        core.route_channel_method(&envelope(who, method, params))
+    }
+
+    fn wall_clock(core: &mut Core) -> i64 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        core.clock.set(now);
+        now
+    }
+
+    fn half_point_below(score: f64) -> f64 {
+        (score * 2.0).floor() / 2.0
+    }
+
+    #[test]
+    fn a_member_reads_only_their_own_money() {
+        let mut core = test_core();
+        let station = core.station_keypair();
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        rrn_reputation::testutil::settle_trade(&core.db, &station, &alice, &bob, 0, NOW);
+        let alices = serde_json::json!({ "address": addr_of(&alice).to_string() });
+        let stations = serde_json::json!({ "address": core.wallet.address.to_string() });
+
+        for method in ["balance", "transactions", "next_nonce"] {
+            let refusal = ask(&mut core, &bob, method, alices.clone())
+                .expect_err("another member's money is refused");
+            assert_eq!(refusal.code(), rpc::INVALID_PARAMS, "{method}");
+            assert_eq!(
+                refusal.reason().map(|r| r.slug()),
+                Some("station.own_ledger_only"),
+                "{method}"
+            );
+
+            let named = ask(&mut core, &alice, method, alices.clone()).unwrap();
+            assert_ne!(
+                call(&mut core, method, stations.clone()),
+                named,
+                "{method}: an answer for the station wallet is told from Alice's"
+            );
+            for params in [
+                serde_json::json!({}),
+                serde_json::json!({ "address": null }),
+            ] {
+                let unnamed = ask(&mut core, &alice, method, params).unwrap();
+                assert_eq!(unnamed, named, "{method} with no address");
+            }
+            assert_eq!(
+                call(&mut core, method, alices.clone()),
+                named,
+                "the operator reads any member's {method}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_money_read_takes_nothing_but_an_object_naming_an_address() {
+        let mut core = test_core();
+        let member = Keypair::generate();
+        let other = addr_of(&Keypair::generate()).to_string();
+
+        for method in ["balance", "transactions", "next_nonce"] {
+            for params in [
+                serde_json::json!([other]),
+                serde_json::json!(null),
+                serde_json::json!({ "address": 7 }),
+                serde_json::json!({ "address": "" }),
+            ] {
+                let refusal = ask(&mut core, &member, method, params.clone())
+                    .expect_err("not a readable request");
+                assert_eq!(refusal.code(), rpc::INVALID_PARAMS, "{method} {params}");
+            }
+        }
+    }
+
+    #[test]
+    fn signed_record_serves_a_payment_to_its_parties_and_to_others_while_disputed() {
+        let mut core = test_core();
+        let station = core.station_keypair();
+        let (alice, bob, carol) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let proposal = member_proposal(&alice, &bob, 100, 0, NOW, NOW + 86_400);
+        let tx_id = proposal.payload.id;
+        AppendLog::new(&core.db)
+            .append(proposal.clone(), NOW)
+            .unwrap();
+        let read = |core: &mut Core, who: &Keypair, id: String| {
+            ask(core, who, "signed_record", serde_json::json!({ "id": id }))
+                .map(|r| r["kind"].clone())
+                .map_err(wire)
+        };
+        let id = hex(&tx_id.to_bytes());
+        let served = Ok(serde_json::json!("rrn.tx.proposal"));
+
+        let unknown = read(&mut core, &carol, hex(&[0x42; 32]));
+        assert_eq!(
+            read(&mut core, &carol, id.clone()),
+            unknown,
+            "a third member is told no more than about an unknown id"
+        );
+        assert_eq!(read(&mut core, &alice, id.clone()), served);
+        assert_eq!(read(&mut core, &bob, id.clone()), served);
+
+        let mut engine = Engine::new(&core.db, station.clone());
+        engine
+            .submit_confirmation(member_confirmation(&bob, &proposal, NOW), NOW)
+            .unwrap();
+        let dispute = DisputeRecord {
+            proposal_id: tx_id,
+            raiser: addr_of(&alice),
+            reason: "never delivered".into(),
+            evidence_hash: None,
+            opened_at: NOW,
+        };
+        engine
+            .raise_dispute(SignedDispute::sign(dispute, &alice), &core.settlement, NOW)
+            .unwrap();
+
+        assert_eq!(
+            read(&mut core, &carol, id),
+            served,
+            "a juror or an appeal voter checks the bytes before signing"
+        );
+    }
+
+    #[test]
+    fn another_members_band_carries_a_rounded_score() {
+        let mut core = test_core();
+        let now = wall_clock(&mut core);
+        let station = core.station_keypair();
+        let member =
+            rrn_reputation::testutil::establish_members(&core.db, &station, 3, now).remove(0);
+        rrn_reputation::snapshot::refresh_snapshot(
+            &core.db,
+            &addr_of(&member),
+            now,
+            &station.public_key(),
+        )
+        .unwrap();
+        let params = serde_json::json!({ "address": addr_of(&member).to_string() });
+
+        let own = ask(&mut core, &member, "reputation_band", params.clone()).unwrap();
+        let exact = own["composite"].as_f64().unwrap();
+        let rounded = half_point_below(exact);
+        assert_ne!(exact, rounded, "the fixture sits between two half points");
+        assert_eq!(own["computed_at"], now);
+
+        let theirs = ask(&mut core, &Keypair::generate(), "reputation_band", params).unwrap();
+        assert_eq!(theirs["composite"].as_f64(), Some(rounded));
+        assert_eq!(theirs["band"], own["band"]);
+        assert_eq!(theirs["computed_at"], now - now % 3_600);
+    }
+
+    struct ScoredListing {
+        provider: Keypair,
+        listing: Listing,
+        exact_composite: f64,
+    }
+
+    fn scored_listing(core: &mut Core) -> ScoredListing {
+        let now = wall_clock(core);
+        let station = core.station_keypair();
+        let (provider, buyer) = (Keypair::generate(), Keypair::generate());
+        for member in [&provider, &buyer] {
+            rrn_reputation::testutil::enroll(
+                &core.db,
+                &station,
+                &addr_of(member),
+                EnrollmentBasis::Pairing,
+                0,
+            );
+        }
+        let traded = now - rrn_reputation::testutil::WEEK;
+        rrn_reputation::testutil::settle_trade(&core.db, &station, &provider, &buyer, 0, traded);
+        let exact = rrn_reputation::snapshot::refresh_snapshot(
+            &core.db,
+            &addr_of(&provider),
+            now,
+            &station.public_key(),
+        )
+        .unwrap()
+        .composite();
+        assert!(exact > 0.0 && exact < 0.5, "got {exact}");
+        let listing = test_listing(&provider, "Eggs", None);
+        publish(core, &provider, &listing);
+        ScoredListing {
+            provider,
+            listing,
+            exact_composite: f64::from(exact),
+        }
+    }
+
+    /// A listing of `provider`'s that sorts before `other` where two results tie
+    /// and the listing id decides.
+    fn listing_winning_the_id_tie(provider: &Keypair, other: &Listing) -> Listing {
+        (0..)
+            .map(|n| test_listing(provider, &format!("Eggs {n}"), None))
+            .find(|l| l.id < other.id)
+            .unwrap()
+    }
+
+    #[test]
+    fn listing_cards_carry_a_rounded_score_to_members_and_the_exact_one_to_the_operator() {
+        let mut core = test_core();
+        let ScoredListing {
+            provider,
+            listing,
+            exact_composite: exact,
+        } = scored_listing(&mut core);
+        let id = serde_json::json!({ "listing_id": hex(&listing.id.to_bytes()) });
+        let viewer = Keypair::generate();
+
+        let browse = ask(
+            &mut core,
+            &viewer,
+            "marketplace_search",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        let detail = ask(&mut core, &viewer, "marketplace_listing", id.clone()).unwrap();
+        assert_eq!(
+            browse["listings"][0]["provider_composite"].as_f64(),
+            Some(0.0)
+        );
+        assert_eq!(detail["provider_composite"].as_f64(), Some(0.0));
+
+        let browse = call(&mut core, "marketplace_search", serde_json::json!({}));
+        let detail = call(&mut core, "marketplace_listing", id);
+        assert_eq!(
+            browse["listings"][0]["provider_composite"].as_f64(),
+            Some(exact)
+        );
+        assert_eq!(detail["provider_composite"].as_f64(), Some(exact));
+
+        let mine = ask(
+            &mut core,
+            &provider,
+            "marketplace_my_listings",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        assert_eq!(
+            mine["listings"][0]["provider_composite"].as_f64(),
+            Some(exact)
+        );
+    }
+
+    #[test]
+    fn a_members_search_filters_and_ranks_by_the_rounded_score() {
+        let mut core = test_core();
+        let ScoredListing {
+            listing: scored,
+            exact_composite: exact,
+            ..
+        } = scored_listing(&mut core);
+        let unscored_provider = Keypair::generate();
+        let unscored = listing_winning_the_id_tie(&unscored_provider, &scored);
+        publish(&mut core, &unscored_provider, &unscored);
+        let viewer = Keypair::generate();
+        let ids = |reply: serde_json::Value| -> Vec<String> {
+            reply["listings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l["listing_id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let (scored, unscored) = (hex(&scored.id.to_bytes()), hex(&unscored.id.to_bytes()));
+
+        let all = ask(
+            &mut core,
+            &viewer,
+            "marketplace_search",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        assert_eq!(ids(all), [unscored.clone(), scored.clone()]);
+        let floor = serde_json::json!({ "min_provider_reputation": exact });
+        let filtered = ask(&mut core, &viewer, "marketplace_search", floor.clone()).unwrap();
+        assert_eq!(ids(filtered), Vec::<String>::new());
+
+        let all = call(&mut core, "marketplace_search", serde_json::json!({}));
+        assert_eq!(ids(all), [scored.clone(), unscored]);
+        let filtered = call(&mut core, "marketplace_search", floor);
+        assert_eq!(ids(filtered), [scored]);
     }
 
     // --- DTN bundle ingest (ADR-0020) -------------------------------
