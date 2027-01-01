@@ -35,6 +35,7 @@ thiserror = "1"
 tracing = "0.1"
 
 [dev-dependencies]
+proptest = "1"
 # Cross-platform wire fixtures for the equivocation ballot / re-seat record kinds
 # (ADR-0025): JSON vectors the mobile repo verifies byte-identically, following the
 # repo's `cross_platform_*.json` regenerate-and-committed convention.

@@ -2,8 +2,6 @@
 //! gating, majority enactment (uphold voids / reject settles), no-show redraw, and
 //! the fail-open lapse.
 
-use std::collections::HashMap;
-
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{Keypair, SecretKey};
 use rrn_crypto::signed::SignedPayload;
@@ -26,12 +24,12 @@ use rrn_dispute::escalation::{
     escalation_ballots, escalation_electorate, escalation_of, EscalationBallot, EscalationReason,
     EscalationRecord, SignedEscalation, SignedEscalationBallot,
 };
-use rrn_dispute::panel::resolve_panel;
+use rrn_dispute::panel::{resolve_panel, Ruling, Start};
 use rrn_dispute::resolution::{
     append_escalation_ballot, append_verdict, find_disputed, open_escalation, resolve, Resolution,
 };
 use rrn_dispute::sortition::{
-    disputed_info, draw_sequence, eligible_pool, sortition_seed, DisputedInfo,
+    calling_order, disputed_info, eligible_pool, sortition_seed, DisputedInfo, Pool,
 };
 use rrn_dispute::verdict::{verdicts, JurorVerdict, SignedVerdict};
 use rrn_dispute::DisputeParams;
@@ -128,6 +126,7 @@ fn params() -> DisputeParams {
     DisputeParams {
         window_seconds: 1000,
         juror_response_seconds: 500,
+        answer_seconds: 0,
         panel_size: 3,
         // No appeal delay: these jury-only tests enact a ruling immediately.
         appeal_window_seconds: 0,
@@ -137,12 +136,11 @@ fn params() -> DisputeParams {
     }
 }
 
-/// The deterministic seating order for a dispute.
-fn sequence(db: &Database, tx_id: &TransactionId, p: &DisputeParams) -> Vec<Address> {
+/// The deterministic calling order for a dispute.
+fn sequence(db: &Database, tx_id: &TransactionId) -> Vec<Address> {
     let station = test_station().public_key();
     let info = disputed_info(db, tx_id, &station).unwrap();
-    let pool = eligible_pool(db, &[], &info, info.opened_at, info.opened_seq, p, &station).unwrap();
-    draw_sequence(&pool, sortition_seed(tx_id, ANCHOR))
+    calling_order(db, &[], tx_id, &info, ANCHOR, &station).unwrap()
 }
 
 fn kp_for<'a>(members: &'a [Keypair], who: &Address) -> &'a Keypair {
@@ -169,6 +167,14 @@ fn signed_verdict(
     )
 }
 
+/// `juror`'s ruling as `(uphold, admitted_at)`.
+fn ruling_of(rulings: &[Ruling], juror: &Address) -> Option<(bool, i64)> {
+    rulings
+        .iter()
+        .find(|r| r.juror == *juror)
+        .map(|r| (r.uphold, r.admitted_at))
+}
+
 // --- Escalation setup ---------------------------------------------------------
 
 /// Params with a real appeal window and escalation sub-window, both comfortably
@@ -177,6 +183,7 @@ fn esc_params() -> DisputeParams {
     DisputeParams {
         window_seconds: 100_000,
         juror_response_seconds: 500,
+        answer_seconds: 0,
         panel_size: 3,
         appeal_window_seconds: 1000,
         escalation_window_seconds: 5000,
@@ -243,10 +250,9 @@ fn the_draw_is_deterministic_and_covers_the_pool() {
     let members = establish_members(&db, &test_station(), 5, T);
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(&db, &alice, &bob, 300, T);
-    let p = params();
 
-    let seq1 = sequence(&db, &tx, &p);
-    let seq2 = sequence(&db, &tx, &p);
+    let seq1 = sequence(&db, &tx);
+    let seq2 = sequence(&db, &tx);
     assert_eq!(seq1, seq2, "the draw must be a pure function of the log");
     // Every established member (none is a party) appears exactly once.
     assert_eq!(seq1.len(), members.len());
@@ -256,12 +262,13 @@ fn the_draw_is_deterministic_and_covers_the_pool() {
 }
 
 #[test]
-fn party_opened_at_is_ignored_for_the_draw_and_window() {
+fn party_opened_at_is_ignored_for_the_pool_and_window() {
     // The raiser signs an `opened_at` far from the truth in both directions; the
     // station admits the dispute at the real time `T`. `disputed_info` must report
-    // the admitted time, and the sortition draw must be identical to an honest
-    // dispute admitted at the same instant — a lying party cannot shift the jury
-    // or the resolution window (ADR-0022).
+    // the admitted time, and the pool and its weights must be those of an honest
+    // dispute admitted at the same instant — a lying party cannot shift who is
+    // eligible or the resolution window (ADR-0022). The signed value is part of
+    // the record, so it does change the digest the order is drawn from.
     for lie in [T - 5_000_000, T + 5_000_000] {
         let honest = fresh_db();
         let liar = fresh_db();
@@ -283,17 +290,22 @@ fn party_opened_at_is_ignored_for_the_draw_and_window() {
             "opened_at must be the admitted time, not the party's signed lie ({lie})"
         );
 
-        let p = params();
+        let pool = |db: &Database, tx: &TransactionId| {
+            let station = test_station().public_key();
+            let info = disputed_info(db, tx, &station).unwrap();
+            let pool = eligible_pool(db, &[], &info, info.opened_at, info.opened_seq, &station);
+            sorted(pool.unwrap())
+        };
         assert_eq!(
-            sequence(&liar, &tx_liar, &p),
-            sequence(&honest, &tx_honest, &p),
-            "the draw must not depend on the party's signed opened_at ({lie})"
+            pool(&liar, &tx_liar),
+            pool(&honest, &tx_honest),
+            "the pool must not depend on the party's signed opened_at ({lie})"
         );
     }
 }
 
 #[test]
-fn parties_and_their_vouchers_are_recused() {
+fn a_partys_voucher_is_called_after_everyone_untied() {
     let db = fresh_db();
     let members = establish_members(&db, &test_station(), 5, T);
     // Make one established member a party, and have another vouch for that party.
@@ -301,7 +313,6 @@ fn parties_and_their_vouchers_are_recused() {
     let bob = Keypair::generate();
     vouch(&db, &members[1], &addr(&alice), T); // members[1] vouches for the party
     let tx = append_disputed(&db, &alice, &bob, 300, T);
-    let p = params();
 
     let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
     let pool = eligible_pool(
@@ -310,49 +321,33 @@ fn parties_and_their_vouchers_are_recused() {
         &info,
         info.opened_at,
         info.opened_seq,
-        &p,
         &test_station().public_key(),
     )
     .unwrap();
-    let pool_addrs: Vec<Address> = pool.iter().map(|(a, _)| *a).collect();
 
-    // The party (members[0]) and its voucher (members[1]) are both excluded;
-    // the other three remain.
-    assert!(!pool_addrs.contains(&addr(&alice)));
-    assert!(!pool_addrs.contains(&addr(&members[1])));
-    assert_eq!(pool_addrs.len(), 3);
+    // The party (members[0]) is out; its voucher (members[1]) is tied.
+    assert!(!pool_has(&pool, &addr(&alice)));
+    assert_eq!(pool.tied.len(), 1);
+    assert_eq!(pool.tied[0].0, addr(&members[1]));
+    assert_eq!(pool.untied.len(), 3);
+    assert_eq!(sequence(&db, &tx)[3], addr(&members[1]));
 }
 
 #[test]
-fn voucher_recusal_relaxes_before_the_panel_goes_unseated() {
+fn a_panel_is_filled_from_the_tied_when_no_one_else_is_left() {
     let db = fresh_db();
-    // Exactly enough established members that recusing a party's voucher would
-    // drop the pool below the panel size, forcing the relaxation.
     let members = establish_members(&db, &test_station(), 4, T);
     let alice = members[0].clone();
     let bob = Keypair::generate();
-    // Everyone else vouches for the party, so strict recusal leaves 0 eligible.
+    // Everyone else vouches for the party, so nobody is untied.
     vouch(&db, &members[1], &addr(&alice), T);
     vouch(&db, &members[2], &addr(&alice), T);
     vouch(&db, &members[3], &addr(&alice), T);
     let tx = append_disputed(&db, &alice, &bob, 300, T);
-    let p = params();
 
-    let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
-    let pool = eligible_pool(
-        &db,
-        &[],
-        &info,
-        info.opened_at,
-        info.opened_seq,
-        &p,
-        &test_station().public_key(),
-    )
-    .unwrap();
-    let pool_addrs: Vec<Address> = pool.iter().map(|(a, _)| *a).collect();
-    // Relaxed pool = established minus the party only: the three vouchers return.
-    assert_eq!(pool_addrs.len(), 3);
-    assert!(!pool_addrs.contains(&addr(&alice)));
+    let order = sequence(&db, &tx);
+    assert_eq!(order.len(), 3);
+    assert!(!order.contains(&addr(&alice)));
 }
 
 #[test]
@@ -362,7 +357,7 @@ fn two_uphold_verdicts_void_the_transfer() {
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(&db, &alice, &bob, 300, T);
     let p = params();
-    let seq = sequence(&db, &tx, &p);
+    let seq = sequence(&db, &tx);
     let station = test_station();
 
     // The first two seated jurors uphold.
@@ -408,7 +403,7 @@ fn two_reject_verdicts_settle_the_transaction() {
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(&db, &alice, &bob, 300, T);
     let p = params();
-    let seq = sequence(&db, &tx, &p);
+    let seq = sequence(&db, &tx);
     let station = test_station();
 
     append_verdict(
@@ -448,7 +443,7 @@ fn two_reject_verdicts_settle_the_transaction() {
 }
 
 #[test]
-fn a_silent_juror_is_redrawn_around() {
+fn a_silent_juror_stays_called_and_one_more_joins() {
     let db = fresh_db();
     let members = establish_members(&db, &test_station(), 6, T);
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
@@ -457,13 +452,14 @@ fn a_silent_juror_is_redrawn_around() {
     let p = DisputeParams {
         window_seconds: 1000,
         juror_response_seconds: 10,
+        answer_seconds: 0,
         panel_size: 3,
         appeal_window_seconds: 0,
         escalation_window_seconds: 500,
         escalation_quorum_pct: 30,
         escalation_approval_pct: 50,
     };
-    let seq = sequence(&db, &tx, &p);
+    let seq = sequence(&db, &tx);
 
     // seq[0] votes in time; seq[1] and seq[2] go silent past their deadline.
     append_verdict(
@@ -477,22 +473,19 @@ fn a_silent_juror_is_redrawn_around() {
     )
     .unwrap();
 
-    // After the deadline, the panel redraws seq[1]/seq[2] to seq[3]/seq[4].
+    // After the deadline, one more is called for each of seq[1] and seq[2].
     let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
     let existing = verdicts(&db, &tx, info.opened_seq).unwrap();
-    let panel = resolve_panel(&seq, &existing, T, &p, T + 15);
-    assert!(
-        panel.seat_of(&seq[0]).is_some(),
-        "the responder keeps the seat"
-    );
-    assert!(
-        panel.seat_of(&seq[1]).is_none(),
-        "the no-show was redrawn around"
-    );
-    assert!(panel.seat_of(&seq[3]).is_some(), "a replacement was seated");
+    let start = Start {
+        at: T,
+        after_seq: info.opened_seq,
+    };
+    let panel = resolve_panel(&seq, &existing, start, T + 1000, &p, T + 15);
+    let called: Vec<Address> = panel.called.iter().map(|c| c.juror).collect();
+    assert_eq!(called, seq[..5]);
+    assert!(panel.may_rule(&seq[1]), "a late juror may still rule");
 
-    // A redrawn juror can now cast a valid verdict within its own window, and a
-    // second uphold reaches the majority.
+    // A juror called late rules, and a second uphold reaches the majority.
     append_verdict(
         &db,
         &[],
@@ -540,7 +533,7 @@ fn a_non_juror_verdict_is_refused() {
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(&db, &alice, &bob, 300, T);
     let p = params();
-    let seq = sequence(&db, &tx, &p);
+    let seq = sequence(&db, &tx);
 
     // seq[3] is in the redraw queue, not on the initial panel, so before any
     // no-show it holds no live seat.
@@ -575,7 +568,7 @@ fn a_second_verdict_from_a_juror_is_refused() {
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(&db, &alice, &bob, 300, T);
     let p = params();
-    let seq = sequence(&db, &tx, &p);
+    let seq = sequence(&db, &tx);
 
     let j0 = kp_for(&members, &seq[0]);
     append_verdict(
@@ -787,7 +780,7 @@ fn a_party_appeals_a_jury_ruling_and_the_electorate_overturns_it() {
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(&db, &alice, &bob, 300, T);
     let p = esc_params();
-    let seq = sequence(&db, &tx, &p);
+    let seq = sequence(&db, &tx);
     let station = test_station();
 
     // The jury upholds the dispute (2 of 3).
@@ -859,7 +852,7 @@ fn an_unappealed_jury_ruling_enacts_once_the_appeal_window_closes() {
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(&db, &alice, &bob, 300, T);
     let p = esc_params();
-    let seq = sequence(&db, &tx, &p);
+    let seq = sequence(&db, &tx);
     let station = test_station();
 
     append_verdict(
@@ -1078,9 +1071,8 @@ fn find_disputed_lists_the_frozen_transaction() {
     );
 
     // No verdicts cast yet.
-    let empty: HashMap<Address, (bool, i64)> = HashMap::new();
     let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
-    assert_eq!(verdicts(&db, &tx, info.opened_seq).unwrap(), empty);
+    assert!(verdicts(&db, &tx, info.opened_seq).unwrap().is_empty());
 }
 
 // --- Bootstrap grace (ADR-0015) ---------------------------------------------
@@ -1098,6 +1090,7 @@ fn grace_seats_founders_in_the_jury_pool() {
     let info = DisputedInfo {
         sender: addr(&sender),
         receiver: addr(&receiver),
+        raiser: addr(&sender),
         opened_at: T,
         // No real dispute entry in this synthetic case; the pool is bounded by the
         // explicit `max_seq` argument below, so a whole-log bound stands in.
@@ -1113,7 +1106,6 @@ fn grace_seats_founders_in_the_jury_pool() {
         &info,
         T,
         u64::MAX,
-        &p,
         &test_station().public_key(),
     )
     .unwrap();
@@ -1122,20 +1114,11 @@ fn grace_seats_founders_in_the_jury_pool() {
     for f in &founder_addrs {
         assert!(members.contains(f));
     }
-    assert!(pool.len() >= p.panel_size);
+    assert!(pool.iter().count() >= p.panel_size);
 
     // Without founders (the steady-state call), the fresh community seats no one.
-    let empty = eligible_pool(
-        &db,
-        &[],
-        &info,
-        T,
-        u64::MAX,
-        &p,
-        &test_station().public_key(),
-    )
-    .unwrap();
-    assert!(empty.is_empty());
+    let empty = eligible_pool(&db, &[], &info, T, u64::MAX, &test_station().public_key()).unwrap();
+    assert_eq!(empty, Pool::default());
 }
 
 #[test]
@@ -1150,10 +1133,10 @@ fn grace_still_recuses_a_party_who_is_a_founder() {
     let info = DisputedInfo {
         sender: addr(&founders[0]),
         receiver: addr(&receiver),
+        raiser: addr(&founders[0]),
         opened_at: T,
         opened_seq: u64::MAX,
     };
-    let p = params();
 
     let pool = eligible_pool(
         &db,
@@ -1161,7 +1144,6 @@ fn grace_still_recuses_a_party_who_is_a_founder() {
         &info,
         T,
         u64::MAX,
-        &p,
         &test_station().public_key(),
     )
     .unwrap();
@@ -1186,12 +1168,24 @@ fn kp(label: &str) -> Keypair {
     Keypair::from_secret(SecretKey::from_bytes(Hash::of(label.as_bytes()).to_bytes()))
 }
 
-fn pool_has(pool: &[(Address, u64)], a: &Address) -> bool {
+fn pool_has(pool: &Pool, a: &Address) -> bool {
     pool.iter().any(|(x, _)| x == a)
 }
 
-fn pool_weight(pool: &[(Address, u64)], a: &Address) -> u64 {
+fn pool_weight(pool: &Pool, a: &Address) -> u64 {
     pool.iter().find(|(x, _)| x == a).map(|(_, w)| *w).unwrap()
+}
+
+fn pool_size(pool: &Pool) -> usize {
+    pool.iter().count()
+}
+
+/// The pool with each group in public-key order, to compare two of them.
+fn sorted(mut pool: Pool) -> Pool {
+    for group in [&mut pool.untied, &mut pool.tied, &mut pool.founders] {
+        group.sort_by_key(|(a, _)| a.public_key().to_bytes());
+    }
+    pool
 }
 
 #[test]
@@ -1210,7 +1204,6 @@ fn a_back_dated_vouch_cannot_pack_the_jury_pool() {
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(&db, &alice, &bob, 300, T);
     let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
-    let p = params();
 
     let pool_before = eligible_pool(
         &db,
@@ -1218,14 +1211,13 @@ fn a_back_dated_vouch_cannot_pack_the_jury_pool() {
         &info,
         info.opened_at,
         info.opened_seq,
-        &p,
         &test_station().public_key(),
     )
     .unwrap();
-    let draw_before = sequence(&db, &tx, &p);
+    let draw_before = sequence(&db, &tx);
     assert!(!pool_has(&pool_before, &addr(&newcomer)));
     assert_eq!(
-        pool_before.len(),
+        pool_size(&pool_before),
         4,
         "the four jurors; both parties recused"
     );
@@ -1242,15 +1234,14 @@ fn a_back_dated_vouch_cannot_pack_the_jury_pool() {
         &info,
         info.opened_at,
         info.opened_seq,
-        &p,
         &test_station().public_key(),
     )
     .unwrap();
     assert!(!pool_has(&pool_after, &addr(&newcomer)));
-    assert_eq!(pool_after.len(), 4);
+    assert_eq!(pool_size(&pool_after), 4);
     assert_eq!(
         draw_before,
-        sequence(&db, &tx, &p),
+        sequence(&db, &tx),
         "the drawn panel is byte-identical after the back-dated vouch lands"
     );
 
@@ -1261,7 +1252,6 @@ fn a_back_dated_vouch_cannot_pack_the_jury_pool() {
         &info,
         info.opened_at,
         u64::MAX,
-        &p,
         &test_station().public_key(),
     )
     .unwrap();
@@ -1269,7 +1259,7 @@ fn a_back_dated_vouch_cannot_pack_the_jury_pool() {
         pool_has(&unbounded, &addr(&newcomer)),
         "the back-dated vouch anchors the newcomer in the unbounded pool"
     );
-    assert_eq!(unbounded.len(), 5);
+    assert_eq!(pool_size(&unbounded), 5);
 }
 
 #[test]
@@ -1292,20 +1282,18 @@ fn a_back_dated_settlement_does_not_shift_a_draw_weight() {
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(&db, &alice, &bob, 300, T);
     let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
-    let p = params();
 
-    let seed = sortition_seed(&tx, ANCHOR);
+    let seed = sortition_seed(&tx, &Hash::of(b"a log"), ANCHOR);
     let pool_before = eligible_pool(
         &db,
         &founder_addrs,
         &info,
         info.opened_at,
         info.opened_seq,
-        &p,
         &test_station().public_key(),
     )
     .unwrap();
-    let draw_before = draw_sequence(&pool_before, seed);
+    let draw_before = pool_before.calling_order(seed);
     assert_eq!(
         pool_weight(&pool_before, &addr(&founders[0])),
         1,
@@ -1333,7 +1321,6 @@ fn a_back_dated_settlement_does_not_shift_a_draw_weight() {
         &info,
         info.opened_at,
         info.opened_seq,
-        &p,
         &test_station().public_key(),
     )
     .unwrap();
@@ -1344,7 +1331,7 @@ fn a_back_dated_settlement_does_not_shift_a_draw_weight() {
     );
     assert_eq!(
         draw_before,
-        draw_sequence(&pool_after, seed),
+        pool_after.calling_order(seed),
         "the draw is unchanged"
     );
 
@@ -1355,7 +1342,6 @@ fn a_back_dated_settlement_does_not_shift_a_draw_weight() {
         &info,
         info.opened_at,
         u64::MAX,
-        &p,
         &test_station().public_key(),
     )
     .unwrap();
@@ -1366,15 +1352,14 @@ fn a_back_dated_settlement_does_not_shift_a_draw_weight() {
 }
 
 #[test]
-fn a_voucher_admitted_after_the_open_neither_recuses_nor_seats() {
-    // Invariant 5: recusal graph and pool agree on one prefix. A vouch from a juror
-    // for a party, admitted after the dispute opened, must not recuse that juror.
+fn a_voucher_admitted_after_the_open_does_not_tie() {
+    // Invariant 5: ties and pool agree on one prefix. A vouch from a juror for a
+    // party, admitted after the dispute opened, must not tie that juror.
     let db = fresh_db();
     let jurors = establish_members(&db, &test_station(), 4, T);
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(&db, &alice, &bob, 300, T);
     let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
-    let p = params();
 
     let pool_before = eligible_pool(
         &db,
@@ -1382,7 +1367,6 @@ fn a_voucher_admitted_after_the_open_neither_recuses_nor_seats() {
         &info,
         info.opened_at,
         info.opened_seq,
-        &p,
         &test_station().public_key(),
     )
     .unwrap();
@@ -1391,40 +1375,34 @@ fn a_voucher_admitted_after_the_open_neither_recuses_nor_seats() {
     // jurors[0] vouches for a party (alice) *after* the dispute opened, back-dated.
     vouch(&db, &jurors[0], &addr(&alice), T);
 
-    // Bounded at the dispute seq, jurors[0] is still eligible (not recused).
+    // Bounded at the dispute seq, jurors[0] is still untied.
     let pool_after = eligible_pool(
         &db,
         &[],
         &info,
         info.opened_at,
         info.opened_seq,
-        &p,
         &test_station().public_key(),
     )
     .unwrap();
     assert!(
-        pool_has(&pool_after, &addr(&jurors[0])),
-        "a vouch admitted after the open does not recuse the voucher"
+        pool_after.tied.is_empty(),
+        "a vouch admitted after the open does not tie the voucher"
     );
-    assert_eq!(pool_after.len(), 4);
+    assert_eq!(pool_size(&pool_after), 4);
 
-    // Unbounded, the same vouch recuses jurors[0] (proof the bound bites): with four
-    // jurors, strict recusal leaves exactly a panel of three, so no relaxation.
+    // Unbounded, the same vouch ties jurors[0] (proof the bound bites).
     let unbounded = eligible_pool(
         &db,
         &[],
         &info,
         info.opened_at,
         u64::MAX,
-        &p,
         &test_station().public_key(),
     )
     .unwrap();
-    assert!(
-        !pool_has(&unbounded, &addr(&jurors[0])),
-        "unbounded, the voucher of a party is recused"
-    );
-    assert_eq!(unbounded.len(), 3);
+    assert_eq!(unbounded.tied.len(), 1);
+    assert_eq!(unbounded.tied[0].0, addr(&jurors[0]));
 }
 
 #[test]
@@ -1443,7 +1421,7 @@ fn two_replicas_with_post_open_back_dated_evidence_draw_the_same_panel() {
         let tx = append_disputed(&db, &alice, &bob, 300, T);
         // Post-open, back-dated anchoring vouch — inert under the bound on both.
         vouch(&db, &jurors[0], &addr(&newcomer), T);
-        sequence(&db, &tx, &params())
+        sequence(&db, &tx)
     };
     let (a, b) = (build(), build());
     assert_eq!(a, b, "two identical chains draw the identical panel");
@@ -1542,7 +1520,6 @@ fn a_tail_anchored_dispute_bounds_to_the_whole_log() {
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(&db, &alice, &bob, 300, T); // the dispute is the tail
     let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
-    let p = params();
     // Nothing is admitted after the dispute, so opened_seq is exactly the tail.
     assert_eq!(
         info.opened_seq,
@@ -1555,7 +1532,6 @@ fn a_tail_anchored_dispute_bounds_to_the_whole_log() {
         &info,
         info.opened_at,
         info.opened_seq,
-        &p,
         &test_station().public_key(),
     )
     .unwrap();
@@ -1565,22 +1541,17 @@ fn a_tail_anchored_dispute_bounds_to_the_whole_log() {
         &info,
         info.opened_at,
         u64::MAX,
-        &p,
         &test_station().public_key(),
     )
     .unwrap();
 
-    // Same members and weights (compare as pubkey-sorted vectors), and same draw.
-    let sort = |mut v: Vec<(Address, u64)>| {
-        v.sort_by_key(|(a, _)| a.public_key().to_bytes());
-        v
-    };
-    assert_eq!(sort(bounded.clone()), sort(whole.clone()));
+    // Same members, groups and weights (compared pubkey-sorted), so the same draw.
+    assert_eq!(sorted(bounded.clone()), sorted(whole.clone()));
     assert_eq!(
-        draw_sequence(&bounded, sortition_seed(&tx, ANCHOR)),
-        draw_sequence(&whole, sortition_seed(&tx, ANCHOR)),
+        pool_size(&bounded),
+        5,
+        "the five jurors; both parties recused"
     );
-    assert_eq!(bounded.len(), 5, "the five jurors; both parties recused");
 }
 
 // --- Admission-clock anchoring of verdicts and ballots (ADR-0022 §1, §3, §5) -----
@@ -1591,6 +1562,7 @@ fn late_juror_params() -> DisputeParams {
     DisputeParams {
         window_seconds: 1000,
         juror_response_seconds: 10,
+        answer_seconds: 0,
         panel_size: 3,
         appeal_window_seconds: 0,
         escalation_window_seconds: 500,
@@ -1599,18 +1571,18 @@ fn late_juror_params() -> DisputeParams {
     }
 }
 
-/// Seats a panel and lets two jurors lapse: `seq[0]` upholds at T+5, `seq[1]` and
-/// `seq[2]` stay silent past their T+10 deadline, and their replacements `seq[3]`
-/// and `seq[4]` reject at T+12 and T+13 — a 2–1 rejection. Returns the members, the
-/// sortition order, and the disputed transaction.
-fn lapsed_seat_setup(
+/// `seq[0]` upholds at T+5, `seq[1]` and `seq[2]` stay silent past T+10, and the
+/// reserves `seq[3]` and `seq[4]` reject at T+12 and T+13: three rulings, a 2–1
+/// rejection. Returns the members, the calling order, and the disputed
+/// transaction.
+fn reserves_fill_the_jury(
     db: &Database,
     p: &DisputeParams,
 ) -> (Vec<Keypair>, Vec<Address>, TransactionId) {
     let members = establish_members(db, &test_station(), 6, T);
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(db, &alice, &bob, 300, T);
-    let seq = sequence(db, &tx, p);
+    let seq = sequence(db, &tx);
     for (who, uphold, at) in [(0, true, T + 5), (3, false, T + 12), (4, false, T + 13)] {
         append_verdict(
             db,
@@ -1627,14 +1599,13 @@ fn lapsed_seat_setup(
 }
 
 #[test]
-fn a_late_juror_cannot_backdate_a_verdict_into_their_lapsed_seat() {
+fn a_late_juror_cannot_backdate_a_verdict_ahead_of_the_jury() {
     let db = fresh_db();
     let p = late_juror_params();
-    let (members, seq, tx) = lapsed_seat_setup(&db, &p);
+    let (members, seq, tx) = reserves_fill_the_jury(&db, &p);
 
-    // seq[1] let their seat lapse at T+10 and was redrawn around. At T+15 they sign
-    // an uphold dated T+8 — inside their old window. The gate judges the admission
-    // (T+15), by which time they hold no seat.
+    // At T+15 seq[1] signs an uphold dated T+8, before the reserves ruled. The gate
+    // judges the admission (T+15), by which time the jury has its three.
     let err = append_verdict(
         &db,
         &[],
@@ -1658,7 +1629,7 @@ fn a_late_juror_cannot_backdate_a_verdict_into_their_lapsed_seat() {
 fn a_raw_appended_backdated_verdict_is_inert_on_replay() {
     let db = fresh_db();
     let p = late_juror_params();
-    let (members, seq, tx) = lapsed_seat_setup(&db, &p);
+    let (members, seq, tx) = reserves_fill_the_jury(&db, &p);
 
     // The same backdated verdict, put on the log directly (bypassing the gate, as a
     // hostile or buggy writer could). Replay reads its admission time, T+15.
@@ -1670,7 +1641,7 @@ fn a_raw_appended_backdated_verdict_is_inert_on_replay() {
         .unwrap();
     let info = disputed_info(&db, &tx, &test_station().public_key()).unwrap();
     let cast = verdicts(&db, &tx, info.opened_seq).unwrap();
-    assert_eq!(cast.get(&seq[1]), Some(&(true, T + 15)));
+    assert_eq!(ruling_of(&cast, &seq[1]), Some((true, T + 15)));
 
     let station = test_station();
     assert_eq!(
@@ -1686,7 +1657,7 @@ fn jurors_cannot_backdate_a_ruling_to_erase_the_appeal_window() {
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(&db, &alice, &bob, 300, T);
     let p = esc_params();
-    let seq = sequence(&db, &tx, &p);
+    let seq = sequence(&db, &tx);
     let station = test_station();
 
     // Two jurors uphold, both dating their verdicts T+1, both admitted at T+400.
@@ -1780,7 +1751,7 @@ fn a_future_dated_verdict_is_refused_and_an_old_one_is_admitted() {
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(&db, &alice, &bob, 300, T);
     let p = params();
-    let seq = sequence(&db, &tx, &p);
+    let seq = sequence(&db, &tx);
     let now = T + 10;
 
     // Dated beyond the clock-skew tolerance: refused.
@@ -1836,7 +1807,7 @@ fn a_verdict_entry_before_the_dispute_does_not_count() {
 
     // So a seated juror's verdict is their first, not a duplicate.
     let p = params();
-    let seq = sequence(&db, &tx, &p);
+    let seq = sequence(&db, &tx);
     append_verdict(
         &db,
         &[],
@@ -1856,7 +1827,7 @@ fn a_verdict_signed_by_someone_other_than_the_named_juror_is_ignored() {
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(&db, &alice, &bob, 300, T);
     let p = params();
-    let seq = sequence(&db, &tx, &p);
+    let seq = sequence(&db, &tx);
     let (juror, forger) = (kp_for(&members, &seq[0]), kp_for(&members, &seq[1]));
 
     // A verdict naming `seq[0]` but signed by `seq[1]`, put on the log directly.
@@ -1885,8 +1856,8 @@ fn a_verdict_signed_by_someone_other_than_the_named_juror_is_ignored() {
     )
     .unwrap();
     assert_eq!(
-        verdicts(&db, &tx, info.opened_seq).unwrap().get(&seq[0]),
-        Some(&(false, T + 6))
+        ruling_of(&verdicts(&db, &tx, info.opened_seq).unwrap(), &seq[0]),
+        Some((false, T + 6))
     );
 }
 
@@ -2024,7 +1995,7 @@ fn a_refused_verdict_names_its_cause() {
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(&db, &alice, &bob, 300, T);
     let p = params();
-    let juror = kp_for(&members, &sequence(&db, &tx, &p)[0]);
+    let juror = kp_for(&members, &sequence(&db, &tx)[0]);
     let verdict = |cast_at: i64, now: i64| {
         refusal(append_verdict(
             &db,
@@ -2104,7 +2075,7 @@ fn a_refused_escalation_names_its_cause() {
         not_right_now
     );
 
-    let seq = sequence(&db, &tx, &p);
+    let seq = sequence(&db, &tx);
     for juror in &seq[..2] {
         append_verdict(
             &db,
@@ -2137,7 +2108,7 @@ fn an_appeal_from_a_slightly_fast_clock_is_accepted_up_to_the_tolerance() {
     let (alice, bob) = (Keypair::generate(), Keypair::generate());
     let tx = append_disputed(&db, &alice, &bob, 300, T);
     let p = esc_params();
-    let seq = sequence(&db, &tx, &p);
+    let seq = sequence(&db, &tx);
     for juror in &seq[..2] {
         append_verdict(
             &db,

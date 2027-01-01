@@ -14690,6 +14690,8 @@ mod tests {
         let (listing, inquiry_id) = seed_station_inquiry_until(core, &provider, Some(400), None);
         let tx = settle_and_confirm(core, &provider, &inquiry_id);
         dispute_as_station(core, tx);
+        // The provider has not answered, so the jury waits for them first.
+        core.clock.advance(rrn_dispute::DEFAULT_ANSWER_SECONDS);
         rule_as(core, &jurors[0], tx, uphold);
         rule_as(core, &jurors[1], tx, uphold);
         core.clock

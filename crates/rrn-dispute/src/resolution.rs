@@ -2,11 +2,12 @@
 //! ballot, and enacting (or lapsing) a dispute.
 //!
 //! [`append_verdict`] is the jury write gate: it accepts a signed verdict only from
-//! a juror who holds a live seat as of the verdict's admission (ADR-0022 §5). [`open_escalation`]
+//! a juror who has been called as of the verdict's admission, while the jury has
+//! room (ADR-0043 §4). [`open_escalation`]
 //! and [`append_escalation_ballot`] are the escalation write gates (ADR-0014 §5): a
 //! party opens an escalation when the jury cannot seat a panel or to appeal its
 //! ruling, and established members vote on it. [`resolve`] is the read-then-enact
-//! sweep: it recomputes the jury panel and, layered on top, any escalation, and on
+//! sweep: it recomputes the [`jury`] and, layered on top, any escalation, and on
 //! a terminal outcome calls the ledger primitive that closes the freeze —
 //! [`Engine::uphold_dispute`](rrn_ledger::engine::Engine::uphold_dispute) to void the
 //! transfer, or [`Settler::settle`](rrn_ledger::settlement::Settler::settle) to let
@@ -16,6 +17,7 @@
 use rrn_crypto::keypair::{Keypair, PublicKey};
 use rrn_identity::address::Address;
 use rrn_ledger::cache::ledger;
+use rrn_ledger::dispute::response_admitted;
 use rrn_ledger::engine::{Engine, CLOCK_SKEW_TOLERANCE_SECS};
 use rrn_ledger::settlement::{SettlementConfig, Settler};
 use rrn_ledger::state::TransactionState;
@@ -27,8 +29,8 @@ use crate::escalation::{
     count_escalation, escalation_ballots, escalation_electorate, escalation_of, EscalationReason,
     EscalationRecord, SignedEscalation, SignedEscalationBallot,
 };
-use crate::panel::{resolve_panel, ruling_reached_at, tally, DisputeOutcome};
-use crate::sortition::{disputed_info, draw_sequence, eligible_pool, sortition_seed, DisputedInfo};
+use crate::panel::{resolve_panel, Decision, DisputeOutcome, Panel, Start};
+use crate::sortition::{calling_order, disputed_info, DisputedInfo};
 use crate::verdict::{verdicts, SignedVerdict};
 use crate::{admission_instant, DisputeParams, Error, Result};
 
@@ -68,9 +70,58 @@ pub fn find_disputed(db: &Database, station: &PublicKey) -> Result<Vec<Transacti
         .collect())
 }
 
-/// Records a juror's signed verdict, after checking they hold a live seat.
+/// A dispute's jury as of an instant.
+#[derive(Clone, Debug)]
+pub struct Jury {
+    /// The members called so far and the ruling, if one has formed.
+    pub panel: Panel,
+    /// How many members can be called.
+    pub pool_size: usize,
+}
+
+/// The [`Jury`] of a dispute as of `now` — the one derivation the write gates,
+/// the resolve sweep and the views share.
 ///
-/// Seats and windows are judged at the verdict's **admission** instant — the time
+/// The jury is first called when the other party's answer is admitted, or
+/// [`answer_seconds`](DisputeParams::answer_seconds) after the dispute, whichever
+/// is first (ADR-0043 §3).
+#[allow(clippy::too_many_arguments)]
+pub fn jury(
+    db: &Database,
+    founders: &[Address],
+    tx_id: &TransactionId,
+    info: &DisputedInfo,
+    params: &DisputeParams,
+    anchor: &[u8],
+    now: i64,
+    station: &PublicKey,
+) -> Result<Jury> {
+    let order = calling_order(db, founders, tx_id, info, anchor, station)?;
+    let unanswered = info.opened_at.saturating_add(params.answer_seconds);
+    let start = match response_admitted(db, tx_id, &info.other_side(), info.opened_seq)? {
+        Some((seq, at)) if at < unanswered => Start { at, after_seq: seq },
+        _ => Start {
+            at: unanswered,
+            after_seq: info.opened_seq,
+        },
+    };
+    let panel = resolve_panel(
+        &order,
+        &verdicts(db, tx_id, info.opened_seq)?,
+        start,
+        info.closes_at(params),
+        params,
+        now,
+    );
+    Ok(Jury {
+        panel,
+        pool_size: order.len(),
+    })
+}
+
+/// Records a juror's signed verdict, after checking they have been called.
+///
+/// Calls and windows are judged at the verdict's **admission** instant — the time
 /// the log will stamp it with — never the juror-signed `cast_at`, which is
 /// testimony (ADR-0022 §1, §3, §5). An old `cast_at` is legal (a verdict may be
 /// carried late); a late *admission* is not.
@@ -78,9 +129,8 @@ pub fn find_disputed(db: &Database, station: &PublicKey) -> Result<Vec<Transacti
 /// Errors — without writing — on a bad signature or signer/juror mismatch, a
 /// transaction that is not disputed, a second verdict from the same juror, a
 /// verdict admitted after the resolution window closed, a `cast_at` dated into the
-/// future beyond the clock-skew tolerance, or a juror who does not occupy a live
-/// seat as of the admission (never drawn, already redrawn around, or past their
-/// own response deadline).
+/// future beyond the clock-skew tolerance, or a juror who cannot rule as of the
+/// admission (not called yet, or the jury already has its rulings).
 pub fn append_verdict(
     db: &Database,
     founders: &[Address],
@@ -112,30 +162,28 @@ pub fn append_verdict(
         return Err(Error::FutureDated);
     }
 
-    let existing = verdicts(db, &proposal_id, info.opened_seq)?;
-    if existing.contains_key(&juror) {
+    if verdicts(db, &proposal_id, info.opened_seq)?
+        .iter()
+        .any(|ruling| ruling.juror == juror)
+    {
         return Err(Error::AlreadyVoted);
     }
 
-    // Re-derive the panel as of the verdict's admission. The juror must occupy a
-    // seat that is still awaiting a verdict then — which also proves they are
-    // within their response window (a lapsed occupant would have been redrawn).
-    // Replay reads the same admission time from the log entry, so a verdict this
-    // gate admits counts identically on replay.
-    let pool = eligible_pool(
+    // Re-derive the jury as of the verdict's admission. Replay reads the same
+    // admission time from the log entry, so a verdict this gate admits counts
+    // identically on replay.
+    let jury = jury(
         db,
         founders,
+        &proposal_id,
         &info,
-        info.opened_at,
-        info.opened_seq,
         params,
+        anchor,
+        admitted_at,
         station,
     )?;
-    let sequence = draw_sequence(&pool, sortition_seed(&proposal_id, anchor));
-    let panel = resolve_panel(&sequence, &existing, info.opened_at, params, admitted_at);
-    match panel.seat_of(&juror) {
-        Some(seat) if seat.verdict.is_none() => {}
-        _ => return Err(Error::NotSeated),
+    if !jury.panel.may_rule(&juror) {
+        return Err(Error::NotSeated);
     }
 
     AppendLog::new(db).append(verdict, now)?;
@@ -184,7 +232,7 @@ pub fn open_escalation(
         return Err(Error::FutureDated);
     }
 
-    let jury = jury_view(
+    let jury = jury(
         db,
         founders,
         &record.proposal_id,
@@ -195,8 +243,8 @@ pub fn open_escalation(
         station,
     )?;
     if !escalation_applies(&record, admitted_at, &info, &jury, params) {
-        let deadline = match (record.reason, jury.ruled_at) {
-            (EscalationReason::Appeal, Some(ruled_at)) => appeal_deadline(ruled_at, &info, params),
+        let deadline = match (record.reason, jury.panel.decision) {
+            (EscalationReason::Appeal, Some(ruling)) => appeal_deadline(ruling.at, &info, params),
             _ => info.opened_at.saturating_add(params.window_seconds),
         };
         return Err(if admitted_at > deadline {
@@ -328,7 +376,7 @@ fn decide(
 ) -> Result<Resolution> {
     let info = disputed_info(db, tx_id, station)?;
     let main_close = info.opened_at.saturating_add(params.window_seconds);
-    let jury = jury_view(db, founders, tx_id, &info, params, anchor, now, station)?;
+    let jury = jury(db, founders, tx_id, &info, params, anchor, now, station)?;
 
     // A validly-opened escalation governs the outcome; a bogus or inapplicable one
     // is ignored, and the jury path resumes.
@@ -350,13 +398,12 @@ fn decide(
         }
     }
 
-    match jury.outcome {
-        Some(outcome) => {
+    match jury.panel.decision {
+        Some(Decision { outcome, at }) => {
             // A ruling is not enacted until its appeal window closes, giving a party
             // the chance to escalate it — bounded, like everything, by the main
             // window.
-            let ruled_at = jury.ruled_at.expect("a terminal tally has a ruling time");
-            if now <= appeal_deadline(ruled_at, &info, params) {
+            if now <= appeal_deadline(at, &info, params) {
                 Ok(Resolution::AwaitingAppeal)
             } else {
                 Ok(match outcome {
@@ -370,52 +417,6 @@ fn decide(
     }
 }
 
-/// The jury as of a given instant — the shared view [`resolve`] and
-/// [`open_escalation`] both key off: the tallied outcome (if a majority has formed),
-/// when that ruling formed, the eligible-pool size, and the majority threshold.
-struct JuryView {
-    /// The tallied outcome, once a majority of seated jurors agree.
-    outcome: Option<DisputeOutcome>,
-    /// When the ruling formed (the deciding verdict's admission time), if it has.
-    ruled_at: Option<i64>,
-    /// How many members were eligible for the draw.
-    pool_len: usize,
-    /// Votes needed for a majority of the panel.
-    majority: usize,
-}
-
-/// Derives the [`JuryView`] for a dispute as of `now`.
-#[allow(clippy::too_many_arguments)]
-fn jury_view(
-    db: &Database,
-    founders: &[Address],
-    tx_id: &TransactionId,
-    info: &DisputedInfo,
-    params: &DisputeParams,
-    anchor: &[u8],
-    now: i64,
-    station: &PublicKey,
-) -> Result<JuryView> {
-    let pool = eligible_pool(
-        db,
-        founders,
-        info,
-        info.opened_at,
-        info.opened_seq,
-        params,
-        station,
-    )?;
-    let sequence = draw_sequence(&pool, sortition_seed(tx_id, anchor));
-    let existing = verdicts(db, tx_id, info.opened_seq)?;
-    let panel = resolve_panel(&sequence, &existing, info.opened_at, params, now);
-    Ok(JuryView {
-        outcome: tally(&panel, params),
-        ruled_at: ruling_reached_at(&panel, &existing, params),
-        pool_len: pool.len(),
-        majority: params.panel_size / 2 + 1,
-    })
-}
-
 /// Whether an escalation record is applicable given the dispute's state, judged at
 /// the escalation's **admission time** (`admitted_at`), never the initiator's signed
 /// `opened_at` (ADR-0022 §5). On the sole-writer station (ADR-0020) the admission
@@ -424,23 +425,20 @@ fn escalation_applies(
     escalation: &EscalationRecord,
     admitted_at: i64,
     info: &DisputedInfo,
-    jury: &JuryView,
+    jury: &Jury,
     params: &DisputeParams,
 ) -> bool {
     let main_close = info.opened_at.saturating_add(params.window_seconds);
     match escalation.reason {
         // An appeal is valid only against a live jury ruling, and only inside that
         // ruling's appeal window.
-        EscalationReason::Appeal => match (jury.outcome, jury.ruled_at) {
-            (Some(_), Some(ruled_at)) => {
-                admitted_at >= ruled_at && admitted_at <= appeal_deadline(ruled_at, info, params)
-            }
-            _ => false,
-        },
+        EscalationReason::Appeal => jury.panel.decision.is_some_and(|ruling| {
+            admitted_at >= ruling.at && admitted_at <= appeal_deadline(ruling.at, info, params)
+        }),
         // A cannot-seat escalation is valid only while the pool genuinely cannot
         // reach a majority, inside the overall window.
         EscalationReason::CannotSeat => {
-            jury.pool_len < jury.majority
+            jury.pool_size < params.panel_size / 2 + 1
                 && admitted_at >= info.opened_at
                 && admitted_at <= main_close
         }

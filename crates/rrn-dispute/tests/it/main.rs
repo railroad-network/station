@@ -7,3 +7,4 @@
 mod cross_platform_equivocation_jury;
 mod equivocation;
 mod jury;
+mod panel;

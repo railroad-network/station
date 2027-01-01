@@ -2187,12 +2187,16 @@ fn render_dispute_detail(v: &serde_json::Value) -> String {
         out.push_str(&format!("\n  evidence: {hash}"));
     }
     if d.panel.is_empty() {
-        out.push_str("\n  seats:    (no jury seated — pool too small)");
+        out.push_str(if d.eligible_pool_size == 0 {
+            "\n  juror:    (nobody is eligible to judge this)"
+        } else {
+            "\n  juror:    (nobody called yet)"
+        });
     } else {
         for seat in &d.panel {
             let short: String = seat.juror.chars().take(16).collect();
             out.push_str(&format!(
-                "\n  seat:     {}…  {}  (seated {})",
+                "\n  juror:    {}…  {}  (called {})",
                 short, seat.verdict, seat.seated_at
             ));
         }
@@ -2270,11 +2274,11 @@ fn render_equivocation_case(c: &serde_json::Value) -> String {
     }
     let seats = c["panel"].as_array().map(Vec::as_slice).unwrap_or_default();
     if seats.is_empty() {
-        out.push_str("\n  seats:      (no jury seated — pool too small)");
+        out.push_str("\n  juror:      (nobody is eligible to judge this)");
     }
     for seat in seats {
         out.push_str(&format!(
-            "\n  seat:       {}  {}  (seated {})",
+            "\n  juror:      {}  {}  (called {})",
             s(seat, "juror"),
             s(seat, "verdict"),
             seat["seated_at"],
@@ -2900,7 +2904,7 @@ mod tests {
         assert!(!shown.contains("position:"), "{shown}");
         assert!(shown.contains("\n  re-seat:    round 1"), "{shown}");
         assert!(
-            shown.ends_with("\n  seat:       rrn1juror  overturn  (seated 1000)"),
+            shown.ends_with("\n  juror:      rrn1juror  overturn  (called 1000)"),
             "{shown}"
         );
     }

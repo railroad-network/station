@@ -19,9 +19,9 @@ use rrn_dispute::escalation::{
     escalation_ballots, escalation_of, EscalationBallot, EscalationReason, EscalationRecord,
 };
 use rrn_dispute::resolution::{
-    append_escalation_ballot, append_verdict, find_disputed, open_escalation, resolve,
+    append_escalation_ballot, append_verdict, find_disputed, jury, open_escalation, resolve,
 };
-use rrn_dispute::sortition::{disputed_info, vouchees_of_until, vouchers_of_until};
+use rrn_dispute::sortition::{calling_order, disputed_info, eligible_pool};
 use rrn_dispute::verdict::{verdicts, JurorVerdict};
 use rrn_dispute::DisputeParams;
 use rrn_governance::charter::{
@@ -130,8 +130,8 @@ enum Op {
     Lapse,
     /// A confirmed payment, disputed by its sender.
     DisputeNewPayment,
-    /// A new dispute, two seated jurors agreeing, a party's appeal and the
-    /// electorate's ballots.
+    /// A new dispute, answered, two called jurors agreeing, a party's appeal and
+    /// the electorate's ballots.
     AppealNewDispute,
     /// A rule proposed, co-signed and voted through.
     PassRule,
@@ -229,7 +229,7 @@ fn key_of<'a>(cast: &'a Cast, who: &Address) -> &'a Keypair {
     cast.members.iter().find(|k| addr(k) == *who).unwrap()
 }
 
-/// A seated juror of the dispute `id`, or now and then any member.
+/// A called juror of the dispute `id`, or now and then any member.
 fn juror<'a>(
     db: &Database,
     cast: &'a Cast,
@@ -874,7 +874,17 @@ fn apply(db: &Database, cast: &Cast, script: &mut Script, step: &Step) -> String
                 &SettlementConfig::uniform(1_000_000_000),
                 now,
             );
-            let mut out = vec![format!("{raised:?}")];
+            // The other side answers, so the jury is called at once.
+            let answer = DisputeResponse {
+                proposal_id: id,
+                responder: addr(to),
+                statement: "it was".into(),
+                evidence_hash: None,
+                responded_at: now,
+            };
+            let answered = Engine::new(db, station.clone())
+                .respond_to_dispute(SignedPayload::sign(answer, to), now);
+            let mut out = vec![format!("{raised:?} {answered:?}")];
             for seat in 0..2 {
                 let step = Step {
                     a: seat,
@@ -1043,13 +1053,15 @@ fn answers(db: &Database, cast: &Cast, script: &Script, probes: &[u64]) -> Vec<(
             say(
                 format!("standing of {i}@{max_seq}"),
                 format!(
-                    "{:?} {:?} {} {} {:?} {}",
+                    "{:?} {:?} {} {} {:?} {} {} {}",
                     context.score(&who, now),
                     context.score_raw(&who, now),
                     context.is_enrolled(&who),
                     context.is_anchored(&who, now),
                     context.anchoring_voucher(&who, now),
                     sorted(context.anchor_chain(&who, now)),
+                    context.was_established_before(&who, now, max_seq / 2),
+                    context.has_standing_equivocation(&who, now),
                 ),
             );
         }
@@ -1078,12 +1090,33 @@ fn answers(db: &Database, cast: &Cast, script: &Script, probes: &[u64]) -> Vec<(
             format!("responses {id:?}"),
             format!("{:?}", dispute_responses(db, id)),
         );
-        let mut cast_verdicts: Vec<_> = verdicts(db, id, info.opened_seq)
-            .unwrap()
-            .into_iter()
-            .collect();
-        cast_verdicts.sort_by_key(|(a, _)| a.public_key().to_bytes());
+        let cast_verdicts = verdicts(db, id, info.opened_seq).unwrap();
         say(format!("verdicts {id:?}"), format!("{cast_verdicts:?}"));
+        say(
+            format!("calling order {id:?}"),
+            format!(
+                "{:?}",
+                calling_order(db, &founders, id, &info, &[], &station)
+            ),
+        );
+        let sitting = jury(db, &founders, id, &info, &params, &[], now, &station).unwrap();
+        say(format!("jury {id:?}"), format!("{sitting:?}"));
+        // The three groups as of each probed position, whose ties and standing
+        // are judged there and not at the tail.
+        for &max_seq in probes {
+            let mut pool =
+                eligible_pool(db, &founders, &info, info.opened_at, max_seq, &station).unwrap();
+            for group in [&mut pool.untied, &mut pool.tied, &mut pool.founders] {
+                group.sort_by_key(|(a, _)| a.public_key().to_bytes());
+            }
+            say(
+                format!("pool of {id:?}@{max_seq}"),
+                format!(
+                    "{pool:?} {}",
+                    AppendLog::new(db).digest_through(max_seq).unwrap()
+                ),
+            );
+        }
         let escalation = escalation_of(db, id, info.opened_seq).unwrap();
         say(format!("escalation {id:?}"), format!("{escalation:?}"));
         if let Some((_, _, seq)) = escalation {
@@ -1093,18 +1126,6 @@ fn answers(db: &Database, cast: &Cast, script: &Script, probes: &[u64]) -> Vec<(
                 .collect();
             ballots.sort_by_key(|(a, _)| a.public_key().to_bytes());
             say(format!("ballots {id:?}"), format!("{ballots:?}"));
-        }
-        for party in [info.sender, info.receiver] {
-            let vouchers = vouchers_of_until(db, &party, info.opened_seq).unwrap();
-            let vouchees = vouchees_of_until(db, &party, info.opened_seq).unwrap();
-            say(
-                format!("vouches around {party:?}"),
-                format!(
-                    "{} {}",
-                    sorted(vouchers.into_iter().collect()),
-                    sorted(vouchees.into_iter().collect())
-                ),
-            );
         }
     }
 

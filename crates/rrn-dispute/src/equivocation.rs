@@ -6,9 +6,9 @@
 //! contested statement; it voids no transfer; and it must fail to a different
 //! default than a transaction dispute. So per ADR-0025 it is adjudicated by the
 //! **same** ADR-0014 sortition primitives — [`eligible_pool_excluding`],
-//! [`draw_sequence`], [`resolve_panel`], [`tally`] — reused verbatim, but with its
-//! own case derivation, seed, recusal set, ballot record, and enactment, leaving
-//! the transaction-dispute path (and its shipped wire formats) untouched.
+//! [`Pool::calling_order`](crate::sortition::Pool::calling_order) and
+//! [`resolve_panel`] — reused verbatim, but with its own case derivation, seed,
+//! excluded set, ballot record, and enactment.
 //!
 //! # What differs from the transaction jury
 //!
@@ -16,12 +16,14 @@
 //!   `(subject, basis, cert_id | fork position)`, so two proofs of one overspend
 //!   are one case with one penalty, never two (ADR-0025 §1).
 //! - **Admission-anchored seed.** The accused authors the evidence, so the draw is
-//!   seeded from the *admission log position* of the round's opening record, never
-//!   from accused-authored content — closing a panel-grinding vector (ADR-0025 §2).
-//! - **Recusal by subject and injured payees.** The excluded set is
-//!   `{subject} ∪ vouchers_of(subject) ∪ payees(conflicting commitments)`, computed
-//!   at the round's admission position; voucher-recusal relaxes first, exactly as
-//!   ADR-0014 does (ADR-0025 §3).
+//!   seeded from the log through the round's opening record (ADR-0043 §1), never
+//!   from accused-authored content alone — closing a panel-grinding vector
+//!   (ADR-0025 §2).
+//! - **Exclusion of subject and injured payees.** Neither is ever called; members
+//!   with a tie to the subject are called after the rest (ADR-0025 §3,
+//!   ADR-0043 §2).
+//! - **No answer to wait for.** The accused files no response, so a round's jury
+//!   is called when the round opens.
 //! - **Jurors sign [`EquivocationBallot`]s** (a new kind); on a majority the
 //!   *station* appends the terminal, station-signed
 //!   [`EquivocationVerdictRecord`](rrn_ledger::escrow::EquivocationVerdictRecord)
@@ -45,7 +47,7 @@
 //! (`rrn.dispute.equivocation_ballot`) that reputation never decodes, so a juror's
 //! ballot can never be mistaken for the terminal ruling.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use dcbor::prelude::*;
 use rrn_crypto::hash::Hash;
@@ -65,16 +67,14 @@ use rrn_reputation::staking::grace_electorate_asof;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
-use crate::panel::{resolve_panel, tally, DisputeOutcome, Panel};
-use crate::sortition::{
-    draw_sequence, eligible_pool_excluding, vouchees_of_until, vouchers_of_until,
-};
+use crate::panel::{resolve_panel, DisputeOutcome, Panel, Ruling, Start};
+use crate::sortition::eligible_pool_excluding;
 use crate::{admission_instant, DisputeParams, Error, Result};
 
 /// Domain-separation tag mixed into an equivocation case's sortition seed, kept
 /// distinct from the transaction-dispute tag so the two case kinds can never draw
 /// a colliding seed.
-const EQUIV_SORTITION_DOMAIN: &[u8] = b"rrn.dispute.equivocation.sortition.v1";
+const EQUIV_SORTITION_DOMAIN: &[u8] = b"rrn.dispute.equivocation.sortition.v2";
 
 /// Discriminant string carried in an [`EquivocationBallot`]'s canonical CBOR.
 pub(crate) const EQUIV_BALLOT_KIND: &str = "rrn.dispute.equivocation_ballot";
@@ -94,7 +94,7 @@ pub struct EquivocationBallot {
     /// A record id attached to the case being ruled on (any of the case's attached
     /// records; the derivation resolves it to the case identity).
     pub equivocation_id: EquivocationId,
-    /// The juror casting the ballot (must hold a live seat in `round`'s panel).
+    /// The juror casting the ballot (must have been called in `round`).
     pub juror: Address,
     /// Which round of the case this ballot is cast in — a `Lapsed` case re-opens in
     /// a later round, and a ballot counts only in the round it names.
@@ -268,22 +268,21 @@ pub struct EquivCase {
 }
 
 impl EquivCase {
-    /// The hard-recused set for this case: the subject and the injured payees, who
-    /// are never eligible to judge it (ADR-0025 §3). Vouchers are the *soft* set,
-    /// added per round from the round's admission position.
-    fn hard_excluded(&self) -> HashSet<Address> {
+    /// The subject and the injured payees, who are never eligible to judge this
+    /// case (ADR-0025 §3).
+    fn excluded(&self) -> HashSet<Address> {
         let mut set = self.payees.clone();
         set.insert(self.subject);
         set
     }
 
-    /// The sortition seed for a round anchored at `anchor_seq` in community
-    /// `anchor` (ADR-0025 §2): `Blake3(domain ‖ subject ‖ basis ‖ cert|position ‖
-    /// anchor_seq ‖ community)`. Depends only on the offence identity and an
-    /// admission log position — never on accused-authored content.
-    fn seed(&self, anchor_seq: u64, anchor: &[u8]) -> [u8; 32] {
+    /// The sortition seed for a round in community `anchor` (ADR-0025 §2,
+    /// ADR-0043 §1): `Blake3(domain ‖ subject ‖ basis ‖ cert|position ‖
+    /// log_digest ‖ community)`, where `log_digest` covers the log through the
+    /// record that opened the round.
+    fn seed(&self, log_digest: &Hash, anchor: &[u8]) -> [u8; 32] {
         let mut buf =
-            Vec::with_capacity(EQUIV_SORTITION_DOMAIN.len() + 32 + 1 + 32 + 8 + anchor.len());
+            Vec::with_capacity(EQUIV_SORTITION_DOMAIN.len() + 32 + 1 + 32 + 32 + anchor.len());
         buf.extend_from_slice(EQUIV_SORTITION_DOMAIN);
         buf.extend_from_slice(&self.subject.public_key().to_bytes());
         buf.push(basis_byte(self.basis));
@@ -297,7 +296,7 @@ impl EquivCase {
                 buf.extend_from_slice(&self.position.unwrap_or(0).to_le_bytes());
             }
         }
-        buf.extend_from_slice(&anchor_seq.to_le_bytes());
+        buf.extend_from_slice(&log_digest.to_bytes());
         buf.extend_from_slice(anchor);
         Hash::of(&buf).to_bytes()
     }
@@ -480,12 +479,10 @@ impl CaseRecords {
     }
 }
 
-/// A round's seating order and the size of the pool it was drawn from. Fixed
-/// once the round opens, and the costly part of a panel: the pool is a scoring
-/// replay of the log prefix the round anchors at.
+/// A round's calling order. Fixed once the round opens, and the costly part of a
+/// panel: the pool is a scoring replay of the log prefix the round anchors at.
 struct Draw {
-    sequence: Vec<Address>,
-    pool_size: usize,
+    order: Vec<Address>,
 }
 
 /// The rounds a case has opened, in order, as of `now`, each with its draw —
@@ -509,10 +506,7 @@ fn rounds(
         anchor_seq: case.anchor_seq0,
         opened_at: case.opened_at0,
     };
-    let mut rounds = vec![(
-        round0,
-        draw(db, founders, case, &round0, params, anchor, station)?,
-    )];
+    let mut rounds = vec![(round0, draw(db, founders, case, &round0, anchor, station)?)];
 
     for admitted in &records.reseats {
         let reseat = &admitted.record;
@@ -538,7 +532,7 @@ fn rounds(
             continue;
         }
         let panel = seat(case, records, cur, cur_draw, params, admitted.created_at);
-        if decision(&panel, params).is_some() {
+        if decision(&panel).is_some() {
             continue;
         }
         // The requester must be an established, non-subject member at admission,
@@ -561,7 +555,7 @@ fn rounds(
             anchor_seq: admitted.seq,
             opened_at: admitted.created_at,
         };
-        let drawn = draw(db, founders, case, &round, params, anchor, station)?;
+        let drawn = draw(db, founders, case, &round, anchor, station)?;
         rounds.push((round, drawn));
     }
     Ok(rounds)
@@ -590,24 +584,19 @@ fn reseat_eligible(
     Ok(grace_electorate_asof(db, founders, at_time, max_seq, station)?.contains(requester))
 }
 
-/// Draws one round's jury: the eligible pool and its standing-weighted seating
+/// Draws one round's jury: the eligible pool and its standing-weighted calling
 /// order (ADR-0025 §2).
 fn draw(
     db: &Database,
     founders: &[Address],
     case: &EquivCase,
     round: &Round,
-    params: &DisputeParams,
     anchor: &[u8],
     station: &PublicKey,
 ) -> Result<Draw> {
-    let hard = case.hard_excluded();
-    // The subject's vouchers and vouchees, one soft tier (ADR-0038 §11).
-    let mut soft = vouchers_of_until(db, &case.subject, round.anchor_seq)?;
-    soft.extend(vouchees_of_until(db, &case.subject, round.anchor_seq)?);
-    // The pool's electorate and weights are bounded to the round's own anchoring
-    // admission position — the same prefix the recusal graph above is read at
-    // (ADR-0022 §5 / ADR-0025 §2) — so a juror established, or a weight lifted, by
+    // The pool's electorate, ties and weights are bounded to the round's own
+    // anchoring admission position (ADR-0022 §5 / ADR-0025 §2), so a juror
+    // established, or a weight lifted, by
     // evidence admitted after this round opened cannot enter the round's panel,
     // whatever timestamp that evidence back-dates to.
     let pool = eligible_pool_excluding(
@@ -615,18 +604,17 @@ fn draw(
         founders,
         round.opened_at,
         round.anchor_seq,
-        params,
-        &hard,
-        &soft,
+        &case.excluded(),
+        &HashSet::from([case.subject]),
         station,
     )?;
+    let digest = AppendLog::new(db).digest_through(round.anchor_seq)?;
     Ok(Draw {
-        sequence: draw_sequence(&pool, case.seed(round.anchor_seq, anchor)),
-        pool_size: pool.len(),
+        order: pool.calling_order(case.seed(&digest, anchor)),
     })
 }
 
-/// The panel seated for `round` as of `now`: its draw, with every ballot
+/// The panel called for `round` as of `now`: its draw, with every ballot
 /// admitted in that round — the derivation the ballot gate and every view key
 /// off.
 fn seat(
@@ -638,35 +626,41 @@ fn seat(
     now: i64,
 ) -> Panel {
     let ballots = round_ballots(case, records, round, params);
-    resolve_panel(&draw.sequence, &ballots, round.opened_at, params, now)
+    let start = Start {
+        at: round.opened_at,
+        after_seq: round.anchor_seq,
+    };
+    // A ballot counts only before the round closes.
+    let until = round.closes_at(params).saturating_sub(1);
+    resolve_panel(&draw.order, &ballots, start, until, params, now)
 }
 
 /// The decision a panel has reached, if a majority has formed — mapping the
-/// shared [`tally`] onto the equivocation verdict space (`Upheld` ⇒ `Overturn`,
+/// shared outcome onto the equivocation verdict space (`Upheld` ⇒ `Overturn`,
 /// `Rejected` ⇒ `Confirm`). `None` while the jury is short of a majority.
-fn decision(panel: &Panel, params: &DisputeParams) -> Option<VerdictDecision> {
-    tally(panel, params).map(|o| match o {
+fn decision(panel: &Panel) -> Option<VerdictDecision> {
+    panel.decision.map(|ruling| match ruling.outcome {
         DisputeOutcome::Upheld => VerdictDecision::Overturn,
         DisputeOutcome::Rejected => VerdictDecision::Confirm,
     })
 }
 
-/// Every juror's ballot in `round` of the case, keyed by juror, as
-/// `(is_overturn, admitted_at)` — the map [`resolve_panel`] consumes. The time is
-/// the ballot's **admission** `created_at`, never the juror-asserted `cast_at`
-/// (ADR-0022): a party-signed timestamp must not enter seat-window or ordering
-/// arithmetic, or a juror past their deadline could backdate a ballot inside their
-/// window and flip (or, via `rounds()`, retroactively invalidate) a round. Keeps
-/// the first ballot each juror was *admitted* with (a ballot is final), and only
-/// from a signer who is the juror they name. A ballot admitted at or after the
-/// round's close is skipped: it stays on the log and counts nowhere.
+/// Every juror's ballot in `round` of the case, in log order, as the rulings
+/// [`resolve_panel`] consumes (`uphold` meaning overturn). The time is the
+/// ballot's **admission** `created_at`, never the juror-asserted `cast_at`
+/// (ADR-0022): a party-signed timestamp must not enter window or ordering
+/// arithmetic. Keeps the first ballot each juror was *admitted* with (a ballot is
+/// final), and only from a signer who is the juror they name. A ballot admitted
+/// at or after the round's close is skipped: it stays on the log and counts
+/// nowhere.
 fn round_ballots(
     case: &EquivCase,
     records: &CaseRecords,
     round: &Round,
     params: &DisputeParams,
-) -> HashMap<Address, (bool, i64)> {
-    let mut out: HashMap<Address, (bool, i64)> = HashMap::new();
+) -> Vec<Ruling> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
     for admitted in &records.ballots {
         let ballot = &admitted.record;
         if ballot.round != round.index || !case.attached.contains(&ballot.equivocation_id) {
@@ -679,16 +673,20 @@ fn round_ballots(
         if admitted.signer != ballot.juror {
             continue;
         }
-        out.entry(ballot.juror).or_insert((
-            ballot.decision == VerdictDecision::Overturn,
-            admitted.created_at,
-        ));
+        if seen.insert(ballot.juror) {
+            out.push(Ruling {
+                juror: ballot.juror,
+                uphold: ballot.decision == VerdictDecision::Overturn,
+                seq: admitted.seq,
+                admitted_at: admitted.created_at,
+            });
+        }
     }
     out
 }
 
 /// Where a case stands as of `now`: its current round and that round's window,
-/// the panel seated for it, the eligible pool it was drawn from, and what a
+/// the panel called for it, the eligible pool it was drawn from, and what a
 /// resolution pass would return. Read-only; what a client reads to sign a ballot
 /// or re-seat with the right `round`.
 #[derive(Clone, Debug)]
@@ -700,8 +698,8 @@ pub struct EquivCaseStatus {
     /// When the current round's window closes: `round_opened_at` plus the case
     /// window.
     pub round_closes_at: i64,
-    /// The current round's seated panel. A seat's `Some(true)` verdict is an
-    /// overturn ballot, `Some(false)` a confirm.
+    /// The current round's called jury. A `Some(true)` ruling is an overturn
+    /// ballot, `Some(false)` a confirm.
     pub panel: Panel,
     /// How many members were eligible for the current round's draw.
     pub eligible_pool_size: usize,
@@ -774,7 +772,7 @@ fn status_of(
         .expect("round 0 is always present");
     let panel = seat(case, records, &cur, &draw, params, now);
     let round_closes_at = cur.closes_at(params);
-    let resolution = match terminal_of(snapshot, case).or_else(|| decision(&panel, params)) {
+    let resolution = match terminal_of(snapshot, case).or_else(|| decision(&panel)) {
         Some(VerdictDecision::Overturn) => EquivResolution::Overturned,
         Some(VerdictDecision::Confirm) => EquivResolution::Confirmed,
         None if now >= round_closes_at => EquivResolution::Lapsed,
@@ -785,7 +783,7 @@ fn status_of(
         round_opened_at: cur.opened_at,
         round_closes_at,
         panel,
-        eligible_pool_size: draw.pool_size,
+        eligible_pool_size: draw.order.len(),
         resolution,
     })
 }
@@ -855,13 +853,13 @@ pub fn resolve_equivocation(
     Ok(outcome)
 }
 
-/// Records a juror's signed [`EquivocationBallot`], after checking they hold a live
-/// seat in the named round (ADR-0025 §4).
+/// Records a juror's signed [`EquivocationBallot`], after checking they have been
+/// called in the named round (ADR-0025 §4, ADR-0043 §4).
 ///
 /// Errors — without writing — on a bad signature or signer/juror mismatch
 /// ([`Error::BadEquivocationBallot`]); no case for the named record
 /// ([`Error::NoEquivocationCase`]); a ballot in an unknown round, or from a juror
-/// who does not hold a live seat at its admission ([`Error::NotSeated`]); one
+/// who cannot rule at its admission ([`Error::NotSeated`]); one
 /// admitted at or after its round's close ([`Error::WindowClosed`]); a `cast_at`
 /// dated into the future beyond the clock-skew tolerance
 /// ([`Error::FutureDated`]); or a second ballot from the same juror in that round
@@ -910,20 +908,19 @@ pub fn append_equivocation_ballot(
         return Err(Error::FutureDated);
     }
 
-    if round_ballots(&case, &records, round_anchor, params).contains_key(&juror) {
+    if round_ballots(&case, &records, round_anchor, params)
+        .iter()
+        .any(|ruling| ruling.juror == juror)
+    {
         return Err(Error::AlreadyVoted);
     }
 
-    // Seat the juror as of the ballot's **admission** instant (`admitted_at`), never
-    // its asserted `cast_at` (ADR-0022): the juror must occupy a seat still awaiting
-    // a ruling as of the admission. A juror whose response window already closed has
-    // had their seat redrawn, so this fails — a late ballot cannot be backdated in.
-    // `cast_at` is retained on the record as testimony; beyond the future-dating
-    // bound above it enters no arithmetic.
+    // Call the jury as of the ballot's **admission** instant (`admitted_at`), never
+    // its asserted `cast_at` (ADR-0022), which is retained on the record as
+    // testimony: beyond the future-dating bound above it enters no arithmetic.
     let panel = seat(&case, &records, round_anchor, draw, params, admitted_at);
-    match panel.seat_of(&juror) {
-        Some(seat) if seat.verdict.is_none() => {}
-        _ => return Err(Error::NotSeated),
+    if !panel.may_rule(&juror) {
+        return Err(Error::NotSeated);
     }
 
     AppendLog::new(db).append(ballot, now)?;

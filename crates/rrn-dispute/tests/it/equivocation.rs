@@ -23,6 +23,7 @@ use rrn_dispute::equivocation::{
     equivocation_case_statuses, equivocation_cases, preview_equivocation, resolve_equivocation,
     EquivCaseStatus, EquivResolution, EquivocationBallot, EquivocationReseat,
 };
+use rrn_dispute::panel::CalledJuror;
 use rrn_dispute::{DisputeParams, Error};
 use rrn_reputation::scoring::ReputationScorer;
 use rrn_reputation::testutil::{earn_standing, establish, vouch};
@@ -61,6 +62,7 @@ fn params() -> DisputeParams {
     DisputeParams {
         window_seconds: WINDOW,
         juror_response_seconds: 1000,
+        answer_seconds: 0,
         panel_size: 3,
         appeal_window_seconds: 0,
         escalation_window_seconds: 1000,
@@ -695,10 +697,10 @@ fn overturn_neutralizes_every_attached_proof() {
 }
 
 #[test]
-fn a_small_pool_relaxes_voucher_recusal() {
+fn a_tied_member_is_called_when_the_untied_cannot_fill_a_panel() {
     // A four-member ring; the payee is members[0] and members[1] is the subject's
-    // voucher. Strict recusal leaves only members[2..4] (2 < panel 3), so the
-    // voucher-recusal relaxes and members[1] is seated — exactly as ADR-0014 does.
+    // voucher. Only members[2..4] are untied (2 < panel 3), so members[1] is
+    // called with them.
     let db = fresh_db();
     // The community station is the shared one every settlement is signed by, so the
     // certificate and equivocation record this test writes pin consistently.
@@ -725,8 +727,8 @@ fn a_small_pool_relaxes_voucher_recusal() {
         T,
     );
 
-    // The voucher (members[1]) is seated only because the strict pool cannot fill a
-    // panel; the payee (members[0]) stays recused.
+    // The voucher (members[1]) is called after the untied two; the payee
+    // (members[0]) is never called.
     assert!(cast(
         &db,
         id,
@@ -959,7 +961,7 @@ fn the_case_list_agrees_with_each_case_read() {
         .members
         .iter()
         .chain([&fx.subject])
-        .filter(|k| status.panel.seat_of(&addr(k)).is_some())
+        .filter(|k| call_of(&status, k).is_some())
         .collect();
     for juror in jurors {
         cast(
@@ -1005,8 +1007,8 @@ fn the_case_list_agrees_with_each_case_read() {
 
 const CLOSE: i64 = T + WINDOW;
 const RESPONSE: i64 = 300;
-/// With every seated juror a no-show, the third redraw.
-const LAST_REDRAW: i64 = T + 3 * RESPONSE;
+/// With every called juror silent, when the last members are called.
+const LAST_CALL: i64 = T + 3 * RESPONSE;
 
 fn short_response() -> DisputeParams {
     DisputeParams {
@@ -1025,7 +1027,7 @@ struct LateFixture {
 fn late_setup() -> LateFixture {
     let db = fresh_db();
     let station = test_station();
-    let members: Vec<Keypair> = (0..13)
+    let members: Vec<Keypair> = (0..12)
         .map(|i| kp(&format!("equiv:late:member:{i}")))
         .collect();
     establish(&db, &station, &members, T);
@@ -1049,18 +1051,24 @@ fn late_setup() -> LateFixture {
         id,
     };
     assert_eq!(fx.status(T).eligible_pool_size, 11);
-    let live_at_close = fx
+    let last_called = fx
         .status(CLOSE)
         .panel
-        .seats
+        .called
         .iter()
-        .filter(|s| s.seated_at == LAST_REDRAW)
+        .filter(|c| c.called_at == LAST_CALL)
         .count();
-    assert_eq!(
-        live_at_close, 2,
-        "seats redrawn last are live past the close"
-    );
+    assert_eq!(last_called, 2, "the last called are awaited past the close");
     fx
+}
+
+fn call_of(status: &EquivCaseStatus, juror: &Keypair) -> Option<CalledJuror> {
+    status
+        .panel
+        .called
+        .iter()
+        .find(|c| c.juror == addr(juror))
+        .copied()
 }
 
 impl LateFixture {
@@ -1084,25 +1092,21 @@ impl LateFixture {
     }
 
     fn verdict_of(&self, juror: &Keypair, now: i64) -> Option<bool> {
-        self.status(now)
-            .panel
-            .seat_of(&addr(juror))
-            .expect("juror holds a seat")
-            .verdict
+        call_of(&self.status(now), juror)
+            .expect("juror was called")
+            .ruling
     }
 
-    fn redrawn_late(&self, now: i64) -> Vec<&Keypair> {
-        let panel = self.status(now).panel;
+    fn called_last(&self, now: i64) -> Vec<&Keypair> {
+        let status = self.status(now);
         let late: Vec<&Keypair> = self
             .members
             .iter()
             .filter(|m| {
-                panel
-                    .seat_of(&addr(m))
-                    .is_some_and(|s| s.seated_at == LAST_REDRAW && s.verdict.is_none())
+                call_of(&status, m).is_some_and(|c| c.called_at == LAST_CALL && c.ruling.is_none())
             })
             .collect();
-        assert_eq!(late.len(), 2, "two unvoted seats from the last redraw");
+        assert_eq!(late.len(), 2, "two silent jurors from the last call");
         late
     }
 
@@ -1189,7 +1193,7 @@ impl LateFixture {
 fn a_ballot_admitted_after_the_round_closed_is_refused() {
     let fx = late_setup();
     assert_eq!(fx.resolution(CLOSE + 50), EquivResolution::Lapsed);
-    for juror in fx.redrawn_late(CLOSE + 50) {
+    for juror in fx.called_last(CLOSE + 50) {
         let refused = fx.cast(juror, CLOSE + 100);
         assert!(
             matches!(refused, Err(Error::WindowClosed)),
@@ -1205,7 +1209,7 @@ fn a_ballot_admitted_after_the_round_closed_is_refused() {
 #[test]
 fn a_late_ballot_already_on_the_log_is_inert_on_replay() {
     let fx = late_setup();
-    for juror in fx.redrawn_late(CLOSE + 50) {
+    for juror in fx.called_last(CLOSE + 50) {
         fx.append_ungated(juror, CLOSE + 100);
     }
     assert_eq!(fx.resolution(CLOSE + 150), EquivResolution::Lapsed);
@@ -1224,7 +1228,7 @@ fn a_late_ballot_already_on_the_log_is_inert_on_replay() {
 #[test]
 fn a_ballot_at_the_close_is_refused_and_one_a_second_before_counts() {
     let fx = late_setup();
-    let late = fx.redrawn_late(CLOSE - 1);
+    let late = fx.called_last(CLOSE - 1);
     fx.cast(late[0], CLOSE - 1).unwrap();
     let refused = fx.cast(late[1], CLOSE);
     assert!(
@@ -1238,7 +1242,7 @@ fn a_ballot_at_the_close_is_refused_and_one_a_second_before_counts() {
 #[test]
 fn the_round_close_is_judged_at_the_admission_instant() {
     let fx = late_setup();
-    let juror = fx.redrawn_late(CLOSE - 5)[0];
+    let juror = fx.called_last(CLOSE - 5)[0];
     fx.push_log_tail_to(CLOSE);
     let refused = fx.cast(juror, CLOSE - 5);
     assert!(
@@ -1250,7 +1254,7 @@ fn the_round_close_is_judged_at_the_admission_instant() {
 #[test]
 fn a_raw_ballot_at_the_close_is_inert_and_one_a_second_before_counts() {
     let fx = late_setup();
-    let late = fx.redrawn_late(CLOSE - 1);
+    let late = fx.called_last(CLOSE - 1);
     fx.append_ungated(late[0], CLOSE - 1);
     fx.append_ungated(late[1], CLOSE);
     assert_eq!(fx.verdict_of(late[0], CLOSE), Some(true));
@@ -1260,7 +1264,7 @@ fn a_raw_ballot_at_the_close_is_inert_and_one_a_second_before_counts() {
 #[test]
 fn late_ballots_in_a_reseated_round_are_refused() {
     let fx = late_setup();
-    let late = fx.redrawn_late(CLOSE + 50);
+    let late = fx.called_last(CLOSE + 50);
     fx.reseat(&fx.members[5], 1, CLOSE + 50).unwrap();
     for juror in late {
         let refused = fx.cast(juror, CLOSE + 100);
@@ -1279,7 +1283,7 @@ fn late_ballots_in_a_reseated_round_are_refused() {
 #[test]
 fn a_refused_equivocation_ballot_names_its_cause() {
     let fx = late_setup();
-    let juror = fx.redrawn_late(CLOSE - 5)[0];
+    let juror = fx.called_last(CLOSE - 5)[0];
     let ahead = CLOSE - 5 + CLOCK_SKEW_TOLERANCE_SECS + 1;
     let future_dated = append_equivocation_ballot(
         &fx.db,

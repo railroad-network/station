@@ -5,11 +5,11 @@
 //! exposed none of it to a reader. This module is that read path: it turns the log-derived dispute
 //! state into the flat, JSON-shaped views the `rrn dispute` CLI prints and the
 //! mobile renders, so a party can see a dispute's grievance and responses, and a
-//! juror (or anyone) can see the seated panel, the verdicts so far, and where the
-//! dispute stands.
+//! juror (or anyone) can see who has been called, the verdicts so far, and where
+//! the dispute stands.
 //!
 //! Everything here is derived from the log on demand — the eligible pool, the
-//! drawn sequence, the seated panel, and the tally are all *recomputed*, exactly
+//! calling order, the called jury, and the tally are all *recomputed*, exactly
 //! as [`rrn_dispute::resolution::resolve`] recomputes them before it enacts. A
 //! view is therefore a read-only snapshot at the `now` it is asked for: its
 //! `resolution` field says what a resolve pass *would* do at that instant
@@ -27,12 +27,9 @@ use rrn_dispute::equivocation::{
 use rrn_dispute::escalation::{
     count_escalation, escalation_ballots, escalation_electorate, escalation_of, EscalationReason,
 };
-use rrn_dispute::panel::{resolve_panel, SeatedJuror};
-use rrn_dispute::resolution::{preview, Resolution};
-use rrn_dispute::sortition::{
-    disputed_info_from_snapshot, draw_sequence, eligible_pool, sortition_seed,
-};
-use rrn_dispute::verdict::verdicts;
+use rrn_dispute::panel::CalledJuror;
+use rrn_dispute::resolution::{jury, preview, Resolution};
+use rrn_dispute::sortition::disputed_info_from_snapshot;
 use rrn_dispute::DisputeParams;
 use rrn_identity::address::Address;
 use rrn_ledger::cache::ledger;
@@ -64,7 +61,7 @@ pub struct DisputeSummary {
     /// Unix seconds the resolution window closes; past it, an unresolved dispute
     /// lapses to the confirmed status quo.
     pub window_ends_at: i64,
-    /// The seated jury's counts so far and the outcome a resolve pass would enact.
+    /// The jury's counts so far.
     pub tally: DisputeTallyView,
     /// The outcome a resolve pass would enact right now: `pending` (jury out, window
     /// open), `awaiting_appeal` (jury ruled, appeal window open), `upheld`,
@@ -73,7 +70,7 @@ pub struct DisputeSummary {
     pub resolution: String,
 }
 
-/// One dispute in full: the summary, the parties' responses, and the seated jury.
+/// One dispute in full: the summary, the parties' responses, and the jury.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DisputeDetail {
     /// The browse-row fields.
@@ -81,11 +78,11 @@ pub struct DisputeDetail {
     pub summary: DisputeSummary,
     /// The responses each party filed, in the order they were made.
     pub responses: Vec<ResponseView>,
-    /// The jury as seated right now: the occupied seats, each juror with their
-    /// verdict if they have cast one.
+    /// The jurors who have ruled and, while the jury has room, those called and
+    /// still awaited, in the order they were called.
     pub panel: Vec<PanelSeatView>,
-    /// How many members were eligible for the draw (the pool the jury was seated
-    /// from). A pool short of the panel size is why a jury may sit unfilled.
+    /// How many members can be called. A pool short of the panel size is why a
+    /// jury may sit unfilled.
     pub eligible_pool_size: u32,
     /// The escalation to the electorate, if a party has opened one (ADR-0014 §5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,33 +129,33 @@ pub struct ResponseView {
     pub responded_at: i64,
 }
 
-/// One occupied seat on the jury as of the view's `now`.
+/// One juror on the jury as of the view's `now`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PanelSeatView {
-    /// The juror in this seat, `rrn1…`.
+    /// The juror, `rrn1…`.
     pub juror: String,
-    /// Unix seconds they took the seat (the dispute's open time for the initial
-    /// panel, or the moment the juror they replaced timed out).
+    /// Unix seconds they were called: when the jury started, or when the time of
+    /// an earlier juror ran out.
     pub seated_at: i64,
     /// Their verdict: `uphold`, `reject`, or `awaiting` (no valid verdict yet).
     pub verdict: String,
 }
 
-/// The seated jury's verdict counts, flattened for the wire.
+/// The jury's verdict counts, flattened for the wire.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DisputeTallyView {
-    /// Seated jurors who have voted to uphold.
+    /// Jurors who have voted to uphold.
     pub uphold: u32,
-    /// Seated jurors who have voted to reject.
+    /// Jurors who have voted to reject.
     pub reject: u32,
-    /// Seated jurors yet to cast a valid verdict.
+    /// How many more rulings the jury can take from those called.
     pub awaiting: u32,
     /// The panel size a majority is measured against (3 in Phase 1).
     pub panel_size: u32,
 }
 
 /// Every disputed transaction as browse rows, most-recent-first (log order,
-/// reversed), each with its live panel and the outcome a resolve pass would enact.
+/// reversed), each with its live jury and the outcome a resolve pass would enact.
 pub fn disputes_view(
     db: &Database,
     founders: &[Address],
@@ -207,37 +204,12 @@ pub fn dispute_view(
         })
         .collect();
 
-    // Re-derive the seated jury exactly as resolution does, for display — keyed
-    // on the admitted dispute time, never the party's signed `opened_at`
-    // (ADR-0022), so this view cannot drift from the resolution path. Reuses the
-    // snapshot already derived above rather than replaying the log again.
+    // The jury exactly as resolution derives it — keyed on the admitted dispute
+    // time, never the party's signed `opened_at` (ADR-0022), so this view cannot
+    // drift from the resolution path.
     let info = disputed_info_from_snapshot(&snapshot, tx_id)?;
-    let pool = eligible_pool(
-        db,
-        founders,
-        &info,
-        info.opened_at,
-        info.opened_seq,
-        params,
-        station,
-    )?;
-    let sequence = draw_sequence(&pool, sortition_seed(tx_id, anchor));
-    let cast = verdicts(db, tx_id, info.opened_seq)?;
-    let panel = resolve_panel(&sequence, &cast, info.opened_at, params, now);
-    let panel = panel
-        .seats
-        .iter()
-        .map(|s| PanelSeatView {
-            juror: s.juror.to_string(),
-            seated_at: s.seated_at,
-            verdict: match s.verdict {
-                Some(true) => "uphold",
-                Some(false) => "reject",
-                None => "awaiting",
-            }
-            .to_string(),
-        })
-        .collect();
+    let jury = jury(db, founders, tx_id, &info, params, anchor, now, station)?;
+    let panel = jury.panel.sitting().map(dispute_seat).collect();
 
     // An open, applicable escalation, with its live electorate tally. Keyed on the
     // escalation's admission time, never the initiator's signed `opened_at`
@@ -275,7 +247,7 @@ pub fn dispute_view(
         summary,
         responses,
         panel,
-        eligible_pool_size: pool.len() as u32,
+        eligible_pool_size: jury.pool_size as u32,
         escalation,
     }))
 }
@@ -306,32 +278,9 @@ fn summarize(
     // (ADR-0022), so the summary matches the resolution path exactly. Reuses the
     // caller's snapshot rather than replaying the log again.
     let info = disputed_info_from_snapshot(snapshot, tx_id)?;
-    let pool = eligible_pool(
-        db,
-        founders,
-        &info,
-        info.opened_at,
-        info.opened_seq,
-        params,
-        station,
-    )?;
-    let sequence = draw_sequence(&pool, sortition_seed(tx_id, anchor));
-    let cast = verdicts(db, tx_id, info.opened_seq)?;
-    let panel = resolve_panel(&sequence, &cast, info.opened_at, params, now);
+    let panel = jury(db, founders, tx_id, &info, params, anchor, now, station)?.panel;
 
-    let uphold = panel
-        .seats
-        .iter()
-        .filter(|s| s.verdict == Some(true))
-        .count() as u32;
-    let reject = panel
-        .seats
-        .iter()
-        .filter(|s| s.verdict == Some(false))
-        .count() as u32;
-    let awaiting = panel.seats.iter().filter(|s| s.verdict.is_none()).count() as u32;
-
-    let window_ends_at = info.opened_at.saturating_add(params.window_seconds);
+    let window_ends_at = info.closes_at(params);
     // The full layered outcome — jury, appeal window, and any escalation — exactly
     // as a resolve pass would decide it, without enacting.
     let resolution =
@@ -347,9 +296,9 @@ fn summarize(
         opened_at: info.opened_at,
         window_ends_at,
         tally: DisputeTallyView {
-            uphold,
-            reject,
-            awaiting,
+            uphold: panel.count(true) as u32,
+            reject: panel.count(false) as u32,
+            awaiting: panel.awaiting() as u32,
             panel_size: params.panel_size as u32,
         },
         resolution,
@@ -445,7 +394,8 @@ pub struct EquivocationCaseView {
     pub round_opened_at: i64,
     /// Unix seconds the current round's window closes.
     pub round_closes_at: i64,
-    /// The current round's seated jury. A seat's verdict is `overturn`,
+    /// The current round's jurors, as in [`DisputeDetail::panel`]. A verdict is
+    /// `overturn`,
     /// `confirm`, or `awaiting`.
     pub panel: Vec<PanelSeatView>,
     /// How many members were eligible for the current round's draw.
@@ -506,7 +456,7 @@ fn equivocation_case_view(case: &EquivCase, status: EquivCaseStatus) -> Equivoca
         round: status.round,
         round_opened_at: status.round_opened_at,
         round_closes_at: status.round_closes_at,
-        panel: status.panel.seats.iter().map(equivocation_seat).collect(),
+        panel: status.panel.sitting().map(equivocation_seat).collect(),
         eligible_pool_size: status.eligible_pool_size as u32,
         resolution: status.resolution.into(),
         next_reseat_round: (status.resolution == EquivResolution::Lapsed)
@@ -514,13 +464,22 @@ fn equivocation_case_view(case: &EquivCase, status: EquivCaseStatus) -> Equivoca
     }
 }
 
-fn equivocation_seat(s: &SeatedJuror) -> PanelSeatView {
+fn dispute_seat(called: &CalledJuror) -> PanelSeatView {
+    seat_view(called, ["uphold", "reject"])
+}
+
+fn equivocation_seat(called: &CalledJuror) -> PanelSeatView {
+    seat_view(called, ["overturn", "confirm"])
+}
+
+/// A called juror on the wire, `ruled` naming the two verdicts.
+fn seat_view(called: &CalledJuror, ruled: [&str; 2]) -> PanelSeatView {
     PanelSeatView {
-        juror: s.juror.to_string(),
-        seated_at: s.seated_at,
-        verdict: match s.verdict {
-            Some(true) => "overturn",
-            Some(false) => "confirm",
+        juror: called.juror.to_string(),
+        seated_at: called.called_at,
+        verdict: match called.ruling {
+            Some(true) => ruled[0],
+            Some(false) => ruled[1],
             None => "awaiting",
         }
         .to_string(),
