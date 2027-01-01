@@ -627,16 +627,6 @@ impl ScoringContext {
         }
         let counts = |e: &Event| e.time <= at_time && e.seq < before;
 
-        // The set of cases whose penalty has been lifted by a jury as of the
-        // scoring instant (ADR-0021 §5).
-        let overturned: HashSet<EquivocationId> = self
-            .evidence
-            .overturns
-            .iter()
-            .filter(|o| o.decided_at <= at_time && o.seq < before)
-            .map(|o| o.equivocation_id)
-            .collect();
-
         let mut trade = DimensionTally::default();
         let mut attestation = DimensionTally::default();
 
@@ -664,21 +654,9 @@ impl ScoringContext {
         }
         // Then equivocation penalties, in log order: a proven, un-overturned
         // equivocation zeroes both live dimensions (ADR-0025).
-        for e in self
-            .evidence
-            .equivocations_by_member
-            .get(address)
-            .into_iter()
-            .flatten()
-        {
-            if e.recorded_at > at_time || e.seq >= before || overturned.contains(&e.equivocation_id)
-            {
-                continue;
-            }
-            if e.verified {
-                trade.penalize_by(EQUIVOCATION_WEIGHT);
-                attestation.penalize_by(EQUIVOCATION_WEIGHT);
-            }
+        for _ in self.standing_equivocations(address, at_time, before) {
+            trade.penalize_by(EQUIVOCATION_WEIGHT);
+            attestation.penalize_by(EQUIVOCATION_WEIGHT);
         }
 
         let mut profile = ReputationProfile::empty(*address);
@@ -689,6 +667,58 @@ impl ScoringContext {
 
         self.raw_memo.borrow_mut().insert(key, profile.clone());
         profile
+    }
+
+    /// The proven equivocations by `address` that count over the entries before
+    /// log position `before`, as of `at_time`: those no jury has overturned
+    /// (ADR-0021 §5).
+    fn standing_equivocations(
+        &self,
+        address: &Address,
+        at_time: i64,
+        before: u64,
+    ) -> impl Iterator<Item = &EquivEntry> {
+        let overturned: HashSet<EquivocationId> = self
+            .evidence
+            .overturns
+            .iter()
+            .filter(|o| o.decided_at <= at_time && o.seq < before)
+            .map(|o| o.equivocation_id)
+            .collect();
+        self.evidence
+            .equivocations_by_member
+            .get(address)
+            .into_iter()
+            .flatten()
+            .filter(move |e| {
+                e.verified
+                    && e.recorded_at <= at_time
+                    && e.seq < before
+                    && !overturned.contains(&e.equivocation_id)
+            })
+    }
+
+    /// Whether a proven equivocation by `address` stands at the end of the
+    /// prefix as of `at_time`.
+    pub fn has_standing_equivocation(&self, address: &Address, at_time: i64) -> bool {
+        self.standing_equivocations(address, at_time, self.end)
+            .next()
+            .is_some()
+    }
+
+    /// Whether `address` was established as of `at_time` over the entries
+    /// strictly before log position `before` (ADR-0038 §12): what judges a
+    /// member at a vouch made for them. `before` at or past the prefix end is
+    /// the whole prefix.
+    pub fn was_established_before(&self, address: &Address, at_time: i64, before: u64) -> bool {
+        let before = before.min(self.end);
+        *address != self.station_address
+            && self.evidence.enrollments.is_enrolled_at(address, before)
+            && (self.is_root(address, before)
+                || self
+                    .reach(self.edges(), before, at_time)
+                    .contains_key(address))
+            && self.score_raw_before(address, at_time, before).composite() >= BAND_MEMBER_MIN
     }
 
     /// Whether `address` is a root at log position `p`: enrolled there with
@@ -1263,6 +1293,36 @@ mod tests {
         assert_eq!(c.anchoring_voucher(&addr(&b), t + 2), Some(addr(&a)));
         let chain: HashSet<Address> = c.anchor_chain(&addr(&b), t + 2).into_iter().collect();
         assert_eq!(chain, HashSet::from([addr(&a), addr(&root)]));
+    }
+
+    #[test]
+    fn standing_before_a_position_is_what_the_shorter_prefix_says() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let t = 30 * WEEK;
+        let members = establish_members(&db, &station, 3, t);
+        let partner = Keypair::generate();
+        enrolled(&db, &station, &partner);
+        // Over the band raw, established only once a vouch anchors them.
+        let newcomer = raw_standing(&db, &station, &partner, 20, t);
+        vouch(&db, &members[0], &addr(&newcomer), t);
+        revoke(&db, &station, &addr(&members[1]), t);
+
+        let whole = ctx(&db, &station);
+        let tail = AppendLog::new(&db).tail().unwrap().unwrap().seq;
+        let everyone = [&members[0], &members[1], &members[2], &partner, &newcomer];
+        let mut answers = HashSet::new();
+        for before in 1..=tail + 1 {
+            let prefix = ScoringContext::new(&db, &station.public_key(), before - 1).unwrap();
+            let established = prefix.established_members(t);
+            for who in everyone.map(addr) {
+                let was = whole.was_established_before(&who, t, before);
+                assert_eq!(was, established.contains(&who), "before {before}");
+                answers.insert((who, was));
+            }
+        }
+        assert!(answers.contains(&(addr(&newcomer), false)));
+        assert!(answers.contains(&(addr(&newcomer), true)));
     }
 
     #[test]
