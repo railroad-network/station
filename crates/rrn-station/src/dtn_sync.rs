@@ -1254,7 +1254,10 @@ mod tests {
         let [(last, _), (poke, _)] = arrived[4..6] else {
             panic!("no poke: {arrived:?}");
         };
-        assert!(poke - last >= 30, "{arrived:?}");
+        assert!(
+            poke - last >= 48,
+            "two full frames at this pace take 48 s: {arrived:?}"
+        );
     }
 
     #[test]

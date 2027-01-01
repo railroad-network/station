@@ -531,7 +531,7 @@ class LXMRouter:
     def register_delivery_identity(self, ident, display_name): return types.SimpleNamespace(hash=bytes(16))
     def announce(self, h): pass
     def register_delivery_callback(self, cb): threading.Thread(target=deliver, args=(cb,), daemon=True).start()
-    pending_outbound = []
+    pending_outbound, pending_deferred_stamps = [], {}
     def handle_outbound(self, lxm): pass
 LXMF.LXMessage, LXMF.LXMRouter = LXMessage, LXMRouter
 sys.modules["RNS"], sys.modules["LXMF"] = RNS, LXMF
@@ -807,14 +807,15 @@ class LXMessage:
         self.content = content
         self.state = self.OUTBOUND
 class LXMRouter:
-    def __init__(self, storagepath): self.pending_outbound = []
+    def __init__(self, storagepath): self.pending_outbound, self.pending_deferred_stamps = [], {}
     def register_delivery_identity(self, ident, display_name): return types.SimpleNamespace(hash=bytes(16))
     def announce(self, h): pass
     def register_delivery_callback(self, cb): pass
     def handle_outbound(self, lxm):
         with open(sys.argv[2] + "/taken.log", "a") as log: log.write(lxm.content.decode() + "\n")
         if lxm.content.startswith(b"finished"): lxm.state = LXMessage.DELIVERED
-        if not lxm.content.startswith(b"given up"): self.pending_outbound.append(lxm)
+        if lxm.content.startswith(b"stamped"): self.pending_deferred_stamps[id(lxm)] = lxm
+        elif not lxm.content.startswith(b"given up"): self.pending_outbound.append(lxm)
 "#;
 
     #[test]
@@ -827,7 +828,8 @@ class LXMRouter:
         let transport = stubbed_adapter(python, dir.path(), OUTBOUND_RNS, OUTBOUND_LXMF);
         let to = Endpoint::new("11".repeat(16));
         for frame in [
-            "waiting", "waiting", "finished", "finished", "given up", "given up", "last",
+            "waiting", "waiting", "finished", "finished", "given up", "given up", "stamped",
+            "stamped", "last",
         ] {
             transport.send(&to, frame.into()).unwrap();
         }
@@ -835,17 +837,17 @@ class LXMRouter:
         let mut dropped = Vec::new();
         wait_until(|| {
             dropped.extend(transport.poll_dropped().unwrap());
-            taken().contains("last") && !dropped.is_empty()
+            taken().contains("last") && dropped.len() == 2
         });
         transport.shutdown();
         assert_eq!(
             taken(),
-            "waiting\nfinished\nfinished\ngiven up\ngiven up\nlast\n",
+            "waiting\nfinished\nfinished\ngiven up\ngiven up\nstamped\nlast\n",
             "a message LXMF no longer holds does not block a new copy, whatever its state says"
         );
         assert_eq!(
             dropped,
-            vec![(to, b"waiting".to_vec())],
+            vec![(to.clone(), b"waiting".to_vec()), (to, b"stamped".to_vec())],
             "the station is told, so it gets the copy's airtime back"
         );
     }
