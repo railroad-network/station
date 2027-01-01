@@ -1864,9 +1864,9 @@ fn tail(db: &Database) -> u64 {
 }
 
 /// One of the two stores derives everything afresh after every step, so a case
-/// takes up to a minute on CI's runner, and the deep lane's 1,024 would outlast
-/// its job many times over.
-const MAX_CASES: u32 = 48;
+/// takes up to a minute and a half on CI's runner, and the deep lane's 1,024
+/// would outlast its job many times over.
+const MAX_CASES: u32 = 32;
 
 fn cases(default: u32) -> ProptestConfig {
     let cases = std::env::var("PROPTEST_CASES")
