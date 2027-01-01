@@ -36,7 +36,8 @@ SMS carries the **exact** multi-part chunk grammar of the paper/QR path
 rrnp:<kind>/<payload_id8>/<index>/<count>/<data>
 ```
 
-- `<kind>` — `b` bundle · `r` receipt · `s` spend voucher (one letter).
+- `<kind>` — `b` bundle · `r` receipt · `s` spend voucher · `n` payment note
+  (one letter). The station reads only `b`.
 - `<payload_id8>` — first 8 base64url chars of the payload's Blake3 hash (a
   human-checkable grouping key, **not** an integrity proof).
 - `<index>`/`<count>` — 1-based sheet number and total (canonical decimals, no

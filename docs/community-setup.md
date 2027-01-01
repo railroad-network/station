@@ -454,9 +454,21 @@ sender lost their laptop before sending it —
 `rrn wallet confirm` shows who pays whom before it signs; a payment *request* —
 you pay — needs `--accept-debit`. It signs only a proposal it has checked: by id
 against the station's copy when online, or straight from the payer's carried
-voucher or exported bundle with `--from <file>` when not.
-Confirmed that way, a certificate payment travels with the confirmation, so it
-reaches the station even if the payer never delivers it (§6.1).
+voucher or payment note with `--from <file>` when not. It does not read a whole
+bundle, which holds every pending payment of its author. The payer writes the
+paper for one payment while it is still pending:
+
+```sh
+rrn wallet note <tx_id> --out note.txt            # a payment without --cert
+rrn wallet confirm --from note.txt --unbacked     # the receiver's side
+rrn wallet voucher <tx_id> --out voucher.txt      # a --cert payment (§6.1)
+```
+
+A **payment note** is not a voucher and not money. No certificate backs it, so
+the receiver is paid only if the payer also delivers the payment and has the
+credit (§6.1).
+A certificate payment confirmed from its voucher travels with the confirmation,
+so it reaches the station even if the payer never delivers it (§6.1).
 That is not a revocation: a copy already carried can still be admitted.
 Before upgrading a station whose log already holds a certificate return or an
 unconfirmed certificate-backed payment, check that each such certificate has
@@ -1129,7 +1141,7 @@ phone is on the right Wi‑Fi is what's worth investigating.
 When a member cannot reach the station by any means — no Wi‑Fi, no mesh, no
 radio — a payment can still travel on **paper**. The member confirms (or spends)
 offline, which produces QR codes — a confirmation is checked first against the
-payer's carried voucher or exported bundle (`rrn wallet confirm --from`), since
+payer's carried voucher or payment note (`rrn wallet confirm --from`), since
 the station's copy is out of reach; those get printed or photographed, physically
 carried to the station, scanned back to text, and ingested. The station's
 delivery receipt makes the return trip the same way. Today the member side of
@@ -1179,9 +1191,10 @@ is identifiable by eye), and a `*.txt` of the raw strings (the no-printer path).
 **Courier handling.** A sheet is not encrypted. Whoever carries, finds or
 photographs one can read it:
 
-- A **bundle** or a **voucher** shows who paid whom, how much, and the note. A
-  bundle also shows every other record in it, such as a vote or a dispute. A
-  voucher holds one payment and its certificate (§6.1).
+- A **bundle**, a **voucher** or a **payment note** shows who paid whom, how
+  much, and the memo. A bundle also shows every other record in it, such as a
+  vote or a dispute. A voucher holds one payment and its certificate, and a
+  payment note one payment (§6.1).
 - A **receipt** names no member and shows no amount. It lists a hash for each
   record, whether the station admitted it, and why it refused one. Someone who
   knows whose sheet it is can learn from a `debt-floor` refusal that the member
@@ -1398,6 +1411,15 @@ carries it again. After the certificate expired `rrn wallet` still confirms from
 the voucher, even for the first time, and warns that the station may refuse it:
 the receiver is not paid until a station receipt says so. The phone app cannot confirm from a voucher: a
 phone member who accepts one is paid only once the payer delivers it.
+
+**Tell members: a payment note promises nothing.** A payer without a certificate
+can hand over a payment note (`rrn wallet note`) so the receiver can confirm
+without the station. The station takes the payment only if the payer also
+delivers it and has the credit for it when it arrives. A receiver who hands over
+goods against a note is trusting the payer. `rrn wallet confirm` signs one only
+with `--unbacked`, and `rrn paper show` reports it `no-certificate`, never `ok`.
+Where a seller needs more than trust, the buyer reserves a certificate before
+going offline and pays with a voucher.
 
 **How a juror rules from a laptop wallet.** An equivocation case calls three
 members from the jury pool, and one more for each who has not ruled after three
@@ -1711,6 +1733,7 @@ scripts/drill-seizure-recovery.sh --profile plaintext|encrypted
 
 # resilience (Part 6)
 rrn cert request <commons> | list [<addr>]                # headroom certificates (§6.1)
+rrn wallet note | voucher <tx_id> --out <file>            # one payment for its receiver (§2.4)
 rrn paper ingest --in <txt> --out <dir>                   # courier arrival (§6.2, Part 5)
 rrn paper export-receipts --author <addr> --out <dir>     # receipts to carry back
 rrn dtn push --peer <hex|addr> --bundle <file> | status | bind --destination <32-hex>

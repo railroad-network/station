@@ -1,7 +1,7 @@
 # QR Payload Formats
 
 **Status:** current · §§1–4 date from the vouching flow (Phase 1); §§5–7 were
-added with the paper fallback (ADR-0020, ADR-0021)
+added with the paper fallback (ADR-0020, ADR-0021), §8 with the payment note
 
 This document locks the formats of the QR codes the Railroad Network apps render
 and scan, so they stay stable and interoperable across the mobile app and the
@@ -10,8 +10,8 @@ station CLI. It describes what ships **today**; forward-looking forms are marked
 
 A QR code carries a text string. The scanner decodes the string; the app decides
 what kind of payload it is by its shape (a bech32 `rrn1…` prefix, or a `rrn:` /
-`rrnrecovery:` / `rrnp:` / `rrncert:` / `rrnspend:` scheme prefix) and parses
-accordingly. An unrecognized string is rejected, not guessed at. The Rust
+`rrnrecovery:` / `rrnp:` / `rrncert:` / `rrnspend:` / `rrnnote:` scheme prefix)
+and parses accordingly. An unrecognized string is rejected, not guessed at. The Rust
 `rrn_protocol::paper::classify` is the one prefix-dispatch that routes every form
 below to its parser.
 
@@ -140,6 +140,7 @@ The scanner routes by prefix, so every prefix is a reserved namespace. Allocated
 | `rrnp:`         | multi-part paper chunk (§5)         | implemented |
 | `rrncert:`      | single-QR certificate (§6)          | implemented |
 | `rrnspend:`     | spend voucher (§7)                  | implemented |
+| `rrnnote:`      | payment note (§8)                   | implemented |
 
 ---
 
@@ -154,7 +155,8 @@ rrnp:<kind>/<payload_id8>/<index>/<count>/<data>
 ```
 
 - `kind` — one letter: `b` (bundle) · `r` (receipt envelope) · `s` (spend
-  voucher too large for a single §7 QR).
+  voucher too large for a single §7 QR) · `n` (payment note too large for a
+  single §8 QR).
 - `payload_id8` — the first **8 base64url characters** of `Blake3(payload)`. A
   human-checkable grouping key ("all sheets say `A6k9QzTw`"), **not** an
   integrity proof; the full hash is recomputed and checked on reassembly (below),
@@ -254,12 +256,41 @@ Rust reference: `rrn_protocol::paper` (`SpendVoucher`, `encode_spend_voucher`,
 
 ---
 
-## Mobile reference (paper forms §§5–7)
+## 8. Payment note — prefix `rrnnote:`
+
+One ordinary payment, handed by the **payer** to its receiver so that the
+receiver can confirm it without the station and without the payer's bundle, which
+holds every pending payment of theirs:
+
+```
+rrnnote:<base64url of the signed proposal envelope>
+```
+
+The envelope is the portable `{signer, sig, body}` triple whose `body` is the
+`TransactionProposal`'s canonical dCBOR. base64url without padding. Past the
+single-QR budget (740 bytes) the same bytes are carried as §5 `rrnp:` chunks
+with `kind` letter `n`.
+
+A note is **not a voucher**. No certificate backs it, so the receiver is paid
+only if the payer delivers the payment and the station admits it. `rrn paper
+show` checks the sender's signature, the receiver when `--receiver` is given, and
+the expiry, and never answers `ok`: a note that passes them reads
+`no-certificate`. `rrn wallet confirm --from` signs one only with `--unbacked`,
+delivers nothing for the payer, and refuses a note whose proposal spends a
+certificate. A note is not encrypted.
+
+Rust reference: `rrn_protocol::paper` (`encode_payment_note`,
+`decode_payment_note`).
+
+---
+
+## Mobile reference (paper forms §§5–8)
 
 To be implemented in the mobile repo — see the mobile FFI and paper-codec handoff. The Rust
 codecs in `rrn_protocol::paper` are canonical; the mobile parser must produce
 byte-identical strings, verified against the committed vectors in
 `crates/rrn-protocol/tests/fixtures/paper/` (`multipart_bundle.txt`,
-`certificate.txt`, `spend_voucher.txt`, and `voucher_multipart.txt` — the
-`kind` `s` multipart voucher route). `spend_voucher_v1.txt` is a version `1`
-voucher that a parser must still read.
+`certificate.txt`, `spend_voucher.txt`, `voucher_multipart.txt` — the `kind`
+`s` multipart voucher route — `payment_note.txt` and
+`payment_note_multipart.txt`). `spend_voucher_v1.txt` is a version `1` voucher
+that a parser must still read.

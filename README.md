@@ -103,7 +103,7 @@ in [`scripts/`](scripts/) or an integration test.
   headroom certificates reserved before a partition, certificate-backed
   spends, and double-spends recorded as provable equivocation that zeroes the
   member's standing and opens a jury case.
-- **Paper fallback**: `rrnp:`, `rrncert:`, and `rrnspend:` QR formats and the
+- **Paper fallback**: `rrnp:`, `rrncert:`, `rrnspend:`, and `rrnnote:` QR formats and the
   `rrn paper` courier tools (inspect, ingest, print receipts and cards).
 - **A self-custody command-line wallet** (`rrn wallet`, ADR-0028): a member
   with a computer and no phone holds their own key, signs offline into a
@@ -149,9 +149,9 @@ here:
 - **A replica holds the writer's records; it is not a second balance oracle, nor
   an exact copy.** Station-signed records are pinned to the writer's key on replay, so a
   replica's derived balances read zero. The pilot runs a single writer.
-- **Nothing carried is encrypted by the station.** A bundle or a voucher, on
-  paper, in a file or in a text message, shows who paid whom, how much and the
-  note to whoever holds it, although members cannot otherwise read each other's payments
+- **Nothing carried is encrypted by the station.** A bundle, a voucher or a
+  payment note, on paper, in a file or in a text message, shows who paid whom,
+  how much and the memo to whoever holds it, although members cannot otherwise read each other's payments
   unless one is disputed or is evidence in a case. Over Reticulum only its own
   link encryption covers them.
 - **No per-member rate limiting** on any surface. Accepted at pilot scale

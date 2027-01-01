@@ -8,8 +8,8 @@
 # the sealed channel, checks a payment against the station's copy and confirms
 # it, prints the confirmation to QR sheets, a courier carries them to the station
 # (a file copy), the station ingests them and hands back a delivery receipt the
-# member applies, and finally the member pays some of it back online. Both
-# balances settle.
+# member applies, then pays some of it back online. Last, the member pays a
+# neighbour offline with a payment note. All balances settle.
 #
 # This is the human acceptance path for the CLI member wallet. macOS + Linux
 # only; it does the release build for you.
@@ -40,6 +40,7 @@ OP_DIR="$WORKDIR/operator"
 OP_SOCK="$OP_DIR/station.sock"
 OP_PID=""
 MEMBER="$WORKDIR/member"          # the laptop member's wallet home
+NEIGHBOUR="$WORKDIR/neighbour"    # a second laptop member
 PRINTED="$WORKDIR/printed"        # QR sheets the member prints
 CARRIED="$WORKDIR/carried"        # what the courier physically moves
 BACK="$WORKDIR/carryback"         # receipts headed back to the member
@@ -93,6 +94,7 @@ wait_for_balance() {
 }
 
 wallet() { "$RRN" wallet --home "$MEMBER" "$@"; }
+neighbour() { "$RRN" wallet --home "$NEIGHBOUR" "$@"; }
 
 # --- 0. build ---------------------------------------------------------------
 
@@ -176,14 +178,38 @@ say "The operator (the receiver) confirms the member's payment over its socket"
 say "Waiting out the settlement window for the return payment"
 wait_for_balance "$MEMBER_ADDR" "2.00 Commons" "the member's balance after paying 1 back"
 
-# --- 6. report --------------------------------------------------------------
+# --- 6. an offline payment to a neighbour ------------------------------------
+
+say "A neighbour creates a wallet and pairs with the station"
+NEIGHBOUR_ADDR="$(neighbour init --station "$OP_ADDR")"
+PAIR_OUT="$(neighbour pair --url "127.0.0.1:${MOBILE_PORT}")"
+PAIR_CODE="$(printf '%s\n' "$PAIR_OUT" | sed -n 's/^code: //p')"
+"$STATION" pair-mobile "$NEIGHBOUR_ADDR" --code "$PAIR_CODE" --data-dir "$OP_DIR"
+neighbour sync
+
+say "The member pays the neighbour 0.50 offline and writes the payment note"
+TX3="$(wallet pay "$NEIGHBOUR_ADDR" 0.50 --memo "eggs")"
+wallet note "$TX3" --out "$CARRIED/note.txt"
+
+say "The neighbour checks the note (no certificate, so never 'ok') and accepts the risk"
+"$RRN" paper show --receiver "$NEIGHBOUR_ADDR" --in "$CARRIED/note.txt"
+neighbour confirm --from "$CARRIED/note.txt" --unbacked
+
+say "Both deliver: the neighbour is paid only because the member's payment arrives too"
+wallet submit
+neighbour submit
+wait_for_balance "$NEIGHBOUR_ADDR" "0.50 Commons" "the neighbour's balance"
+
+# --- 7. report --------------------------------------------------------------
 
 say "Final balances"
-printf 'Operator = %s\nMember   = %s\n' \
+printf 'Operator  = %s\nMember    = %s\nNeighbour = %s\n' \
   "$("$RRN" --socket "$OP_SOCK" balance "$OP_ADDR")" \
-  "$("$RRN" --socket "$OP_SOCK" balance "$MEMBER_ADDR")"
+  "$("$RRN" --socket "$OP_SOCK" balance "$MEMBER_ADDR")" \
+  "$("$RRN" --socket "$OP_SOCK" balance "$NEIGHBOUR_ADDR")"
 
 echo
 echo "CLI member-wallet demo complete: a member with no phone held their own key,"
-echo "checked and confirmed a payment, carried it on paper, applied the receipt, and"
-echo "paid some back online — operator -2.00, member +2.00 Commons."
+echo "checked and confirmed a payment, carried it on paper, applied the receipt, paid"
+echo "some back online and paid a neighbour by payment note — operator -2.00, member"
+echo "+1.50, neighbour +0.50 Commons."
