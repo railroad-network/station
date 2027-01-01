@@ -6018,6 +6018,72 @@ async fn a_fork_refusal_of_the_other_copys_entry_does_not_stop_this_one() {
     o.h.shutdown().await;
 }
 
+/// Whether `said` warns of an open payment with `memo`.
+fn warned_of(said: &str, amount: &str, memo: &str) -> bool {
+    said.lines()
+        .any(|line| line.starts_with("warning:") && line.contains(amount) && line.contains(memo))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paying_again_says_what_is_still_open_until_it_is_confirmed() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (payer, payer_addr) = init_wallet(dir.path(), "p", &h.station_addr).await;
+    let (receiver, receiver_addr) = init_wallet(dir.path(), "r", &h.station_addr).await;
+    pair_and_confirm(&h, &payer, &payer_addr).await;
+    pair_and_confirm(&h, &receiver, &receiver_addr).await;
+    wjson(&payer, &["sync"]).await;
+    wjson(&receiver, &["sync"]).await;
+    let pay = |memo: &'static str| ["pay", &receiver_addr, "2.00", "--memo", memo];
+
+    let said = wsaid(&payer, &pay("eggs")).await;
+    assert!(!said.contains("warning:"), "nothing is open yet: {said}");
+    let tx = pending_hashes(&payer).await.remove(0);
+
+    // Held here, not delivered.
+    let said = wsaid(&payer, &pay("bread")).await;
+    assert!(warned_of(&said, "2.00 Commons", "eggs"), "{said}");
+    let elsewhere = ["pay", &someone_else(), "1.00"];
+    assert!(!wsaid(&payer, &elsewhere).await.contains("warning:"));
+
+    // Delivered, not confirmed, and no sync since.
+    wjson(&payer, &["submit"]).await;
+    let said = wsaid(&payer, &pay("milk")).await;
+    assert!(warned_of(&said, "2.00 Commons", "eggs"), "{said}");
+    assert!(warned_of(&said, "2.00 Commons", "bread"), "{said}");
+    wjson(&payer, &["submit"]).await;
+
+    wjson(&receiver, &["confirm", &tx]).await;
+    wjson(&receiver, &["submit"]).await;
+    wjson(&payer, &["sync"]).await;
+    let said = wsaid(&payer, &pay("honey")).await;
+    assert!(!said.contains("eggs"), "it was confirmed: {said}");
+    assert!(warned_of(&said, "2.00 Commons", "bread"), "{said}");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_another_copy_made_is_said_after_a_sync() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (first, payer_addr) = init_wallet(dir.path(), "p", &h.station_addr).await;
+    let (_, receiver_addr) = init_wallet(dir.path(), "r", &h.station_addr).await;
+    pair_and_confirm(&h, &first, &payer_addr).await;
+    wjson(&first, &["sync"]).await;
+    let pay = ["pay", &receiver_addr, "3.00", "--memo", "firewood"];
+    wjson(&first, &pay).await;
+    wjson(&first, &["submit"]).await;
+
+    let second = dir.path().join("other-machine").join("p");
+    restore_wallet(&h, &second, &first.join("member.rrnwallet")).await;
+    pair_and_confirm(&h, &second, &payer_addr).await;
+    wjson(&second, &["sync"]).await;
+    let said = wsaid(&second, &["pay", &receiver_addr, "3.00"]).await;
+
+    assert!(warned_of(&said, "3.00 Commons", "firewood"), "{said}");
+    h.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_voucher_path_that_cannot_be_written_signs_nothing() {
     let o = Offline::new().await;
