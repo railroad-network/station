@@ -57,6 +57,9 @@ DEST_HASH_BYTES = RNS.Reticulum.TRUNCATED_HASHLENGTH // 8
 # either side hears a peer it has forgotten or never heard.
 ANNOUNCE_INTERVAL_SECS = 10 * 60
 ANNOUNCE_SPREAD_SECS = 60
+# rnsd 1.5.2 can drop the first announcement it sees from a destination: it may
+# try to send it before it has recorded the path. So the start one is said twice.
+ANNOUNCE_REPEAT_SECS = 20
 
 # A path request for an unknown sender goes out on every rnsd interface, and
 # anyone can pose as an unknown sender.
@@ -177,15 +180,16 @@ def main():
     router.register_delivery_callback(on_delivery)
 
     def announce_loop():
+        pause = ANNOUNCE_REPEAT_SECS
         while True:
-            time.sleep(
-                ANNOUNCE_INTERVAL_SECS
-                + random.uniform(-ANNOUNCE_SPREAD_SECS, ANNOUNCE_SPREAD_SECS)
-            )
+            time.sleep(pause)
             try:
                 router.announce(source.hash)
             except Exception:
                 pass
+            pause = ANNOUNCE_INTERVAL_SECS + random.uniform(
+                -ANNOUNCE_SPREAD_SECS, ANNOUNCE_SPREAD_SECS
+            )
 
     threading.Thread(target=announce_loop, daemon=True).start()
 

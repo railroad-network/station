@@ -583,13 +583,14 @@ fn start_adapter(config_dir: &Path, script: PathBuf) -> ReticulumTransport {
     .expect("spawn the adapter")
 }
 
-/// The production adapter, changed only to announce once, at start. A peer
-/// running it cannot be heard through an announcement that happened to be due.
-fn adapter_announcing_once(dir: &Path) -> PathBuf {
+/// The production adapter, changed only to stop announcing once it has started.
+/// A peer running it cannot be heard through an announcement that happened to be
+/// due.
+fn adapter_announcing_at_start_only(dir: &Path) -> PathBuf {
     let source = std::fs::read_to_string(adapter_script()).unwrap();
     let interval = "ANNOUNCE_INTERVAL_SECS = 10 * 60";
     assert!(source.contains(interval), "the adapter names its interval");
-    let path = dir.join("adapter_announcing_once.py");
+    let path = dir.join("adapter_announcing_at_start_only.py");
     std::fs::write(
         &path,
         source.replace(interval, "ANNOUNCE_INTERVAL_SECS = 10**9"),
@@ -650,7 +651,8 @@ async fn a_peer_is_heard_within_about_a_minute_of_a_station_restart() {
         adapter_destination(&link.dir_a).await,
         adapter_destination(&link.dir_b).await,
     );
-    let [station, peer] = station_then_peer(&link, adapter_announcing_once(work.path())).await;
+    let [station, peer] =
+        station_then_peer(&link, adapter_announcing_at_start_only(work.path())).await;
     heard(&peer, &b, &station, &a, Duration::from_secs(75))
         .await
         .expect("first contact");
@@ -689,7 +691,8 @@ async fn a_peer_that_was_silent_for_a_long_time_is_heard_when_it_sends() {
         adapter_destination(&link.dir_a).await,
         adapter_destination(&link.dir_b).await,
     );
-    let [station, peer] = station_then_peer(&link, adapter_announcing_once(work.path())).await;
+    let [station, peer] =
+        station_then_peer(&link, adapter_announcing_at_start_only(work.path())).await;
     heard(&peer, &b, &station, &a, Duration::from_secs(75))
         .await
         .expect("first contact");
@@ -742,7 +745,7 @@ async fn a_new_sender_is_heard_while_forged_senders_flood_the_station() {
     .expect("the forged messages never reached the station");
     let flood = tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
 
-    let sender = start_adapter(&link.dir_b, adapter_announcing_once(work.path()));
+    let sender = start_adapter(&link.dir_b, adapter_script());
     let after = heard(&sender, &b, &station, &a, Duration::from_secs(75)).await;
     let _ = forger.kill().await;
     flood.abort();
