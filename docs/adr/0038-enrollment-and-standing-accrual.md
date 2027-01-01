@@ -867,3 +867,12 @@ edge: the vouches the key gave still carry their subjects. §5 and §11 are
 unchanged for a revocation, and a retired key can still be revoked. A revocation
 the operator records because the key is not a real, separate person now says so
 (`fake: true`).
+
+## Amended by ADR-0050 (Accepted, 2027-01-01)
+
+[ADR-0050](0050-a-vouch-given-early-counts-once-its-giver-is-established.md)
+changes §11's "a vouch that forms no edge is never judged again". Such a vouch
+now waits, and forms its edge at the first later entry at which its voucher is
+anchored and at the bar. A formed edge is still never judged again, which is
+what keeps the decay that the rejected alternative "Judge each voucher at the
+scoring instant" would have brought.

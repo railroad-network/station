@@ -938,6 +938,7 @@ async fn run(cli: Cli) -> Result<()> {
                 "stake_centi": stake_centi as u64,
             });
             let v = client.call("vouch", params).await?;
+            say_why_a_vouch_does_not_count(fmt, &v);
             emit(fmt, &v, |v| {
                 let r: VouchResult = parse(v)?;
                 Ok(r.vouch_id)
@@ -1932,6 +1933,31 @@ fn cmd_init() -> Result<()> {
          self-custody wallet instead: `rrn wallet init --station rrn1…`."
     );
     Ok(())
+}
+
+/// Tells the voucher, on standard error so that standard output stays the
+/// vouch's id, why the vouch a reply answers for does not count (ADR-0050).
+fn say_why_a_vouch_does_not_count(fmt: Format, reply: &serde_json::Value) {
+    if matches!(fmt, Format::Json) {
+        return;
+    }
+    let why = match reply.get("effect").and_then(|e| e.as_str()) {
+        Some("waiting") => {
+            "This vouch does not count yet. It starts by itself once you are vouched for\n\
+             and your standing reaches 2.0; if both are true already, with your next\n\
+             settled trade or vouch. Nobody has to do anything again."
+        }
+        Some("not_enrolled") => {
+            "This vouch never counts: one of you was not enrolled when it was given. Once\n\
+             the operator has enrolled them, vouch again."
+        }
+        Some("never") => {
+            "This vouch never counts. The station's own key cannot vouch, nobody vouches\n\
+             for themselves, and a revocation voids the vouches before it."
+        }
+        _ => return,
+    };
+    eprintln!("{why}");
 }
 
 /// Prints either the raw JSON result (json mode) or the text rendering.

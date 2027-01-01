@@ -436,6 +436,11 @@ a real, separate person. Use it only when that is what you mean.
 - the member keeps what they hold, and certificates already issued to them are
   still honored.
 
+A vouch the key gave that has **not started to count** is the exception: after
+either ending it does not start (a retired key's would if you enrolled that key
+again). The command says how many there are. Have somebody else vouch for those
+people.
+
 **If you revoke a fake while a vote is open**, tell your organizers at once:
 which proposals the command listed, when they close, and that the fake's ballot
 counts whether it is already in or arrives before the vote closes. Organizers:
@@ -700,6 +705,15 @@ early community — for at least those first 49 days — and the app shows a
 banner while this grace is active. Choose founders accordingly: three to five
 trusted people, each with their own phone or wallet, is a good shape for a
 ~20-person pilot.
+
+**Vouch early.** A vouch from someone who has no standing yet waits, and
+starts by itself once they are vouched for and reach 2.0 (ADR‑0050), so nobody
+has to vouch twice. Ask founders and members to vouch for the people they know
+as soon as those people are paired: a vouch given before pairing never counts.
+Nobody can open the door until a founder reaches 2.0, and standing comes from
+being paid as well as from paying, so **founders need to be paid most weeks,
+not only to pay**. `rrn wallet vouch` says whether a vouch counts yet; the
+phone app does not.
 
 ### Option A — solo bootstrap (station is the only founder; trials only)
 

@@ -86,6 +86,13 @@ pub struct VouchListRow {
     pub stake_centi: u64,
     /// Unix seconds when the vouch was issued.
     pub issued_at: i64,
+    /// What the vouch does for its subject (ADR-0050). Said to its giver only,
+    /// so a received row carries none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effect: Option<&'static str>,
+    /// Log seq of the vouch's entry.
+    #[serde(skip)]
+    pub seq: u64,
 }
 
 /// A member's vouches split by direction: `given` are the ones they signed,
@@ -138,6 +145,8 @@ pub fn member_vouches(
             statement: vouch.body.statement,
             stake_centi: vouch.body.reputation_stake_centi,
             issued_at: vouch.issued_at,
+            effect: None,
+            seq: entry.seq,
         };
         if is_given {
             given.push(row.clone());

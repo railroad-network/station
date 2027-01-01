@@ -913,9 +913,20 @@ fn print_ending_preview(address: &str, ending: Ending, preview: &serde_json::Val
     if number("older_vouches") > 0 {
         eprintln!("  ({} older not listed)", number("older_vouches"));
     }
+    let waiting = number("waiting_vouches");
+    if waiting > 0 {
+        eprintln!(
+            "{waiting} of its vouches have not started, and {}. Unless somebody else's vouch\n\
+             holds those people, they need one.",
+            match ending {
+                Ending::Retire => "will not while the key is retired",
+                Ending::RevokeFake => "never will",
+            }
+        );
+    }
     if matches!(ending, Ending::Retire) {
         eprintln!(
-            "These stand. One given by somebody else holding the phone can only be undone with\n\
+            "Those that count stand. One given by somebody else holding the phone can only be undone with\n\
              --revoke-fake, which voids every other vouch too."
         );
     }

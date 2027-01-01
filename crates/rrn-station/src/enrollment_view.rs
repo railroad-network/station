@@ -15,7 +15,7 @@ use rrn_identity::vouch::{Vouch, VOUCH_KIND_TAG};
 use rrn_ledger::enrollment::{
     sign_enrollment, sign_fake_revocation, EnrollmentAction, EnrollmentBasis, SignedEnrollment,
 };
-use rrn_reputation::context::ScoringContext;
+use rrn_reputation::context::{ScoringContext, VouchEffect};
 use rrn_reputation::staking::BOOTSTRAP_GRACE_THRESHOLD;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
@@ -105,6 +105,9 @@ pub struct EndingPreview {
     pub recent_vouches: Vec<RecentVouch>,
     /// How many vouches the member gave before that.
     pub older_vouches: usize,
+    /// How many of all their vouches have not started (ADR-0050). After the
+    /// ending they do not start, unless a retired key is enrolled again.
+    pub waiting_vouches: usize,
 }
 
 /// An open proposal the member is in the electorate of.
@@ -173,6 +176,7 @@ pub fn ending_preview(
 
     let mut recent_vouches = Vec::new();
     let mut older_vouches = 0;
+    let mut waiting_vouches = 0;
     for entry in AppendLog::new(db).iter_kinds(1, &[VOUCH_KIND_TAG]) {
         let entry = entry?;
         if entry.payload.signer != *member.public_key() {
@@ -181,6 +185,10 @@ pub fn ending_preview(
         let Ok(vouch) = from_canonical_bytes::<Vouch>(&entry.payload.bytes) else {
             continue;
         };
+        let effect = before.vouch_effect(&member, &vouch.subject, entry.seq, now);
+        if effect == VouchEffect::Waiting && !before.has_started(entry.seq) {
+            waiting_vouches += 1;
+        }
         if entry.created_at < now - RECENT_VOUCH_SECS {
             older_vouches += 1;
             continue;
@@ -209,6 +217,7 @@ pub fn ending_preview(
         emergency_vote: governance.holds_emergency_vote(&member, now)?,
         recent_vouches,
         older_vouches,
+        waiting_vouches,
     })
 }
 

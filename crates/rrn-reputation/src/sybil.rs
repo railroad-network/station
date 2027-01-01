@@ -13,9 +13,9 @@
 //!   takes at least seven weeks of activity with enrolled counterparties.
 //! - **Identity anchoring** — a fresh identity's dimensions are capped at
 //!   [`ANCHOR_DIMENSION_CAP`] until it is anchored: reached by a chain of
-//!   vouches from the founders, each judged once at the vouch (ADR-0038 §11). A
-//!   Sybil cluster cannot bootstrap standing purely among itself; it has to
-//!   corrupt an anchored member.
+//!   vouches from the founders, each formed once and never re-judged (ADR-0038
+//!   §11, ADR-0050). A Sybil cluster cannot bootstrap standing purely among
+//!   itself; it has to corrupt an anchored member.
 //!
 //! # Credit is capped; penalties are never automatic
 //!
@@ -227,16 +227,16 @@ pub fn is_anchored_bounded(
 ///
 /// # How an anchoring edge is judged
 ///
-/// An eligible vouch forms an edge once, at the vouch: its voucher must have
-/// been anchored, and held a **raw** composite of at least
-/// [`ANCHOR_VOUCHER_MIN_COMPOSITE`] at the vouch's `issued_at`, over the prefix
-/// strictly before the vouch (ADR-0038 §11). The raw composite keeps the rule
-/// computable — it does not depend on anchoring — and judging on the shorter
-/// prefix makes it well-founded. An edge is never re-judged: decay never
-/// unanchors anyone, and a vouch that formed no edge never forms one later. A
-/// revocation of either party voids the edge for good. Because a voucher must
-/// itself be anchored, a colluding pair of enrolled members cannot anchor each
-/// other; see the threat model, "Sybil clusters and manufactured standing".
+/// An eligible vouch forms an edge once its voucher is anchored and holds a
+/// **raw** composite of at least [`ANCHOR_VOUCHER_MIN_COMPOSITE`]: at the vouch,
+/// judged over the prefix strictly before it, or else at the first later entry at
+/// which the voucher is found so (ADR-0038 §11, ADR-0050). The raw composite
+/// keeps the rule computable — it does not depend on anchoring — and judging each
+/// entry on the log up to it makes it well-founded. An edge is never re-judged:
+/// decay never unanchors anyone. A revocation of either party voids the edge for
+/// good. Because a voucher must itself be anchored, a colluding pair of enrolled
+/// members cannot anchor each other; see the threat model, "Sybil clusters and
+/// manufactured standing".
 pub fn anchoring_voucher(
     db: &Database,
     address: &Address,

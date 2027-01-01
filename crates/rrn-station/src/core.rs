@@ -1842,9 +1842,15 @@ impl Core {
             .map_err(|_| invalid_params(VOUCH_ISSUED_AT_REFUSAL))?;
         let vouch_id = hex(&vouch.payload_hash().to_bytes());
         let mut log = AppendLog::new(&self.db);
-        append_vouch(&mut log, vouch, now).map_err(vouch_append_err)?;
+        let entry = append_vouch(&mut log, vouch, now).map_err(vouch_append_err)?;
+        let standing =
+            ScoringContext::unbounded(&self.db, &self.station_pubkey()).map_err(internal)?;
+        let effect = standing.vouch_effect(&self.wallet.address, &subject, entry.seq, now);
 
-        ok(&rpc::VouchResult { vouch_id })
+        ok(&rpc::VouchResult {
+            vouch_id,
+            effect: effect.as_str().to_string(),
+        })
     }
 
     // --- operator marketplace --------------------------------------
@@ -7046,12 +7052,20 @@ impl Core {
         let held = log
             .entry_signed_by(&signed.payload_hash(), &signed.signer)
             .map_err(internal)?;
-        if held.is_none() {
-            check_issued_at(signed.payload.issued_at, now, CLOCK_SKEW_TOLERANCE_SECS)
-                .map_err(|_| invalid_params(VOUCH_ISSUED_AT_REFUSAL))?;
-            append_vouch(&mut log, signed, now).map_err(vouch_append_err)?;
-        }
-        Ok(serde_json::json!({ "vouch_id": vouch_id }))
+        let voucher = Address::from_public_key(signed.signer);
+        let subject = signed.payload.subject;
+        let entry = match held {
+            Some(entry) => entry,
+            None => {
+                check_issued_at(signed.payload.issued_at, now, CLOCK_SKEW_TOLERANCE_SECS)
+                    .map_err(|_| invalid_params(VOUCH_ISSUED_AT_REFUSAL))?;
+                append_vouch(&mut log, signed, now).map_err(vouch_append_err)?
+            }
+        };
+        let standing =
+            ScoringContext::unbounded(&self.db, &self.station_pubkey()).map_err(internal)?;
+        let effect = standing.vouch_effect(&voucher, &subject, entry.seq, now);
+        Ok(serde_json::json!({ "vouch_id": vouch_id, "effect": effect.as_str() }))
     }
 
     /// `submit_listing` — accept a mobile-signed [`SignedListing`] and publish it.
@@ -7475,8 +7489,20 @@ impl Core {
         };
         let limit = params.get("limit").and_then(|v| v.as_u64());
         let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
-        let lists =
+        let mut lists =
             vouch_view::member_vouches(&self.db, &member, limit, offset).map_err(internal)?;
+        // A replica pins station records to its own key and so derives nobody
+        // as enrolled: any effect it worked out would be wrong.
+        if !lists.given.is_empty() && self.role.admits() {
+            let now = self.clock.now();
+            let standing =
+                ScoringContext::unbounded(&self.db, &self.station_pubkey()).map_err(internal)?;
+            for row in &mut lists.given {
+                let subject = parse_addr(&row.subject_address)?;
+                let effect = standing.vouch_effect(&member, &subject, row.seq, now);
+                row.effect = Some(effect.as_str());
+            }
+        }
         serde_json::to_value(lists).map_err(internal)
     }
 
@@ -20417,6 +20443,63 @@ mod tests {
         let said = call(&mut core, "enroll_preview", shouted);
         assert_eq!(said["paired"], true);
         assert_eq!(said["address"], address);
+    }
+
+    #[test]
+    fn only_the_giver_of_a_vouch_is_told_what_it_does() {
+        use rrn_reputation::testutil::{enroll, vouch};
+        let (mut core, founders, now) = founded_core();
+        let station = core.station_keypair();
+        let (giver, newcomer) = (Keypair::generate(), Keypair::generate());
+        for who in [&giver, &newcomer] {
+            enroll(
+                &core.db,
+                &station,
+                &addr_of(who),
+                EnrollmentBasis::Pairing,
+                now,
+            );
+        }
+        vouch(&core.db, &founders[0], &addr_of(&giver), now);
+
+        let mut submit = |by: &Keypair, subject: &Keypair| {
+            let signed = create_vouch_at(by, &addr_of(subject), VOUCH_COMMUNITY, "", 0, now);
+            let env = envelope(
+                by,
+                "submit_vouch",
+                serde_json::json!({ "signed_vouch": record_hex(signed.payload, by) }),
+            );
+            core.route_channel_method(&env).unwrap()["effect"].clone()
+        };
+        assert_eq!(submit(&giver, &newcomer), "waiting");
+        assert_eq!(submit(&founders[0], &newcomer), "counts");
+        assert_eq!(submit(&giver, &Keypair::generate()), "not_enrolled");
+
+        let mut list = |who: &Keypair| {
+            let env = envelope(who, "list_vouches", serde_json::json!({}));
+            core.route_channel_method(&env).unwrap()
+        };
+        let mine = list(&giver);
+        let given: BTreeSet<&str> = mine["given"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["effect"].as_str().unwrap())
+            .collect();
+        assert_eq!(given, BTreeSet::from(["not_enrolled", "waiting"]));
+        assert!(mine["received"][0].get("effect").is_none(), "{mine}");
+        let theirs = list(&newcomer);
+        let received = theirs["received"].as_array().unwrap();
+        assert_eq!(received.len(), 2);
+        assert!(received.iter().all(|row| row.get("effect").is_none()));
+
+        assert_eq!(preview(&mut core, &giver, "retire")["waiting_vouches"], 1);
+
+        // A replica derives nobody as enrolled, so it says nothing about effects.
+        core = core.with_role(crate::config::StationRole::Replica);
+        let env = envelope(&giver, "list_vouches", serde_json::json!({}));
+        let copied = core.route_channel_method(&env).unwrap();
+        assert!(copied["given"][0].get("effect").is_none(), "{copied}");
     }
 
     #[test]

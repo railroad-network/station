@@ -3434,7 +3434,9 @@ inherited standing.
   are the identities enrolled with basis `founder`, which only the root founder
   charter grants. A vouch forms an anchoring edge only if, over the log before
   it, the voucher was itself anchored and held a raw composite of at least 2.0;
-  the edge is judged once and never re-judged, so decay never unanchors anyone,
+  a vouch that fails waits and forms its edge at the first later entry at which
+  its voucher passes (ADR-0050); a formed edge is never re-judged, so decay
+  never unanchors anyone,
   and a revocation of either party voids it for good, cascading to everyone
   anchored only through it. The station identity is never anchored or
   established. A colluding pair of enrolled members no longer anchors itself.
@@ -5717,6 +5719,21 @@ label for a person; the correctness of the community a vouch is stamped into.
   both the signature and the id (inherited from `rrn-identity` *Tampering* and
   `rrn-storage`). Submission rides the sealed, signed transport, so on-wire tampering
   fails there too ([Mobile–station transport](#mobilestation-transport)).
+- **A vouch that takes effect later (elevation of privilege).** *Threat:* a
+  vouch given before its voucher has standing starts by itself weeks later
+  (ADR-0050), so a member can place vouches for many prepared keys early, and
+  all of them anchor in the entry at which that member reaches the bar. Nothing
+  shows the operator a waiting vouch until then, and its giver cannot take it
+  back. *Mitigation (shipped):* each subject still needs its own enrollment and
+  49 days of its own activity before it is established; `station enroll --list`
+  shows who anchors whom once it starts; revoking either party before then voids
+  the vouch. *Residual risk:* accepted. A voucher who has changed their mind
+  has to ask the operator, whose only tool ends an enrollment.
+- **What a vouch's effect tells its giver.** The given rows of `list_vouches`
+  carry `counts`, `waiting`, `not_enrolled` or `never` (ADR-0050), so a voucher
+  can learn that the enrollment of someone they vouched for has ended. Nobody
+  else is told, and received rows carry nothing. *Residual risk:* accepted; the
+  voucher named that person themself.
 - **Disclosing the vouch social graph.** *Threat:* the read and push surfaces let
   one member enumerate *others'* vouch relationships — a privacy-sensitive social
   graph. *Mitigation (shipped):* the reads are **member-scoped

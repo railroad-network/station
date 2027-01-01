@@ -128,6 +128,7 @@ async fn cli_drives_daemon() {
         );
         let v: serde_json::Value = serde_json::from_str(&j).expect("valid json");
         assert!(v["vouch_id"].as_str().unwrap().len() == 64);
+        assert_eq!(v["effect"], "never", "the station's key cannot vouch");
 
         assert_eq!(
             rrn(&socket, &["dispute", "equivocation", "list"]),

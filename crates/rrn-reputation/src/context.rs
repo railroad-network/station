@@ -32,21 +32,23 @@
 //! - **The velocity cap (§10).** Each dimension credits at most one event per
 //!   trailing week ([`crate::sybil::credited_events`]); an uncredited eligible
 //!   event still counts as activity for decay.
-//! - **Anchoring (§11).** A chain of trust from the `founder`-basis roots. Each
-//!   anchoring edge is judged once, at the vouch, over the strictly shorter
-//!   prefix before it; a later revocation of either party voids it for good. A
-//!   retirement voids nothing (ADR-0049): the retired key is no longer
+//! - **Anchoring (§11, ADR-0050).** A chain of trust from the `founder`-basis
+//!   roots. A vouch is judged at its own entry, over the entries before it; one
+//!   that fails waits, and forms its anchoring edge at the first later entry at
+//!   which its voucher is found anchored and at the bar. An edge, once formed, is
+//!   never re-judged; a revocation of either party after the vouch voids it for
+//!   good. A retirement voids nothing (ADR-0049): the retired key is no longer
 //!   anchored itself, and the vouches it gave still carry their subjects.
 //!   Decay never unanchors. The station identity is never anchored.
 //! - **Established (§12).** Enrolled at the prefix end, anchored, effective
 //!   composite at least the Member band, and not the station identity.
 //!
-//! To judge an edge "over the prefix before the vouch", every piece of evidence
-//! carries the log position at which it entered the prefix, and a raw profile can
-//! be taken over any shorter prefix ([`ScoringContext::score_raw_before`]).
+//! To judge an edge over a shorter prefix, every piece of evidence carries the
+//! log position at which it entered the prefix, and a raw profile can be taken
+//! over any shorter prefix ([`ScoringContext::score_raw_before`]).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -67,7 +69,9 @@ use rrn_storage::log::{AppendLog, LogEntry};
 use crate::decay::decayed;
 use crate::model::{ReputationProfile, BAND_MEMBER_MIN, DIMENSION_MAX};
 use crate::staking::BOOTSTRAP_GRACE_THRESHOLD;
-use crate::sybil::{anchored_profile, credited_events, ANCHOR_VOUCHER_MIN_COMPOSITE};
+use crate::sybil::{
+    anchored_profile, credited_events, ANCHOR_VOUCHER_MIN_COMPOSITE, VELOCITY_WINDOW_SECS,
+};
 use crate::Result;
 
 /// Points one credited event contributes to its dimension, before capping and
@@ -124,19 +128,23 @@ struct VouchRef {
     seq: u64,
 }
 
-/// An anchoring edge (ADR-0038 §11): an eligible vouch whose voucher, over the
-/// prefix strictly before the vouch, was anchored and held a raw composite of at
-/// least [`ANCHOR_VOUCHER_MIN_COMPOSITE`] at the vouch's `issued_at`. Judged once,
-/// when formed; never re-judged.
+/// An anchoring edge (ADR-0038 §11, ADR-0050): an eligible vouch, formed at the
+/// first position at which its voucher was found anchored with a raw composite of
+/// at least [`ANCHOR_VOUCHER_MIN_COMPOSITE`]. Never re-judged once formed.
 struct Edge {
     voucher: Address,
     subject: Address,
-    issued_at: i64,
-    seq: u64,
-    /// The edge through which the voucher was anchored when this edge formed, or
-    /// `None` when the voucher was a root then — the chain a portable history
-    /// must carry for a verifier to form this edge the same way.
-    witness: Option<usize>,
+    /// The scoring instant from which the edge counts: that of the entry it
+    /// formed at, and never before the vouch's `issued_at`.
+    since: i64,
+    /// Log seq of the entry the edge formed at: the vouch's own, or a later one.
+    formed_seq: u64,
+    /// Log seq of the vouch.
+    vouch_seq: u64,
+    /// The edges that anchored the voucher when this one formed, from them up to
+    /// a root: empty when they were a root. A portable history carries them, so
+    /// that a verifier forms this edge too.
+    witness: Vec<usize>,
 }
 
 /// What the founders' trust reaches at one position, as of one scoring instant:
@@ -145,6 +153,34 @@ struct Edge {
 /// retired founder carries its edges without being in here, and can be reached
 /// again through them, so following parent edges can cycle: guard the walk.
 type Reached = HashMap<Address, Option<usize>>;
+
+/// What one vouch does for its subject, as its giver is told (ADR-0050).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VouchEffect {
+    /// It anchors its subject to a root.
+    Counts,
+    /// It will once its voucher is anchored and, if the vouch has formed no edge
+    /// yet, holds a raw composite of at least
+    /// [`ANCHOR_VOUCHER_MIN_COMPOSITE`]. The subject has nothing to do.
+    Waiting,
+    /// One of the two was not enrolled when it was given, or is not now.
+    NotEnrolled,
+    /// It never will: a self-vouch, the station's key on either side, or a
+    /// revocation of either party since.
+    Never,
+}
+
+impl VouchEffect {
+    /// The wire form in a station reply.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VouchEffect::Counts => "counts",
+            VouchEffect::Waiting => "waiting",
+            VouchEffect::NotEnrolled => "not_enrolled",
+            VouchEffect::Never => "never",
+        }
+    }
+}
 
 /// A station-signed equivocation record in the prefix, against one member.
 struct EquivEntry {
@@ -776,19 +812,30 @@ impl ScoringContext {
     /// Whether `edge` is void at position `p`: either party was revoked after it
     /// formed and before `p`, even if later re-enrolled (ADR-0038 §11).
     fn is_void_at(&self, edge: &Edge, p: u64) -> bool {
-        self.revoked_between(&edge.voucher, edge.seq, p)
-            || self.revoked_between(&edge.subject, edge.seq, p)
+        self.either_revoked_between(&edge.voucher, &edge.subject, edge.formed_seq, p)
+    }
+
+    /// Whether either party to a vouch was revoked strictly between positions
+    /// `after` and `before`.
+    fn either_revoked_between(
+        &self,
+        voucher: &Address,
+        subject: &Address,
+        after: u64,
+        before: u64,
+    ) -> bool {
+        self.revoked_between(voucher, after, before) || self.revoked_between(subject, after, before)
     }
 
     /// What trust reaches at position `p` over `edges`, counting only edges formed
-    /// before `p`, not void at `p`, and issued at or before `at_time` — the least
+    /// before `p`, not void at `p`, and counting from `at_time` or earlier — the least
     /// fixed point of ADR-0038 §11, grown from the roots at `p`. Each member maps
     /// to the edge that first reached it (`None` for a root).
     fn reach(&self, edges: &[Edge], p: u64, at_time: i64) -> Reached {
         let live: Vec<usize> = (0..edges.len())
             .filter(|&i| {
                 let e = &edges[i];
-                e.seq < p && e.issued_at <= at_time && !self.is_void_at(e, p)
+                e.formed_seq < p && e.since <= at_time && !self.is_void_at(e, p)
             })
             .collect();
         let mut set = Reached::new();
@@ -806,7 +853,7 @@ impl ScoringContext {
                 if let std::collections::hash_map::Entry::Vacant(slot) = set.entry(e.voucher) {
                     if self.is_root(&e.voucher, p) {
                         slot.insert(None);
-                    } else if !self.retired_as_root_between(&e.voucher, e.seq, p) {
+                    } else if !self.retired_as_root_between(&e.voucher, e.formed_seq, p) {
                         continue;
                     }
                 }
@@ -824,47 +871,127 @@ impl ScoringContext {
         }
     }
 
-    /// The anchoring edges, formed in log order on first use. An eligible vouch
-    /// forms an edge when, over the prefix strictly before it, its voucher was
-    /// anchored and held a raw composite of at least
-    /// [`ANCHOR_VOUCHER_MIN_COMPOSITE`] at the vouch's `issued_at` (ADR-0038 §11).
-    /// Whether an edge forms depends only on earlier edges, so this is
-    /// well-founded.
+    /// The anchoring edges, in the order they formed, worked out on first use
+    /// (ADR-0038 §11, ADR-0050).
     fn edges(&self) -> &[Edge] {
-        self.evidence.edges.get_or_init(|| {
-            let mut edges: Vec<Edge> = Vec::new();
-            for v in &self.evidence.vouches {
-                if v.voucher == self.station_address || v.subject == self.station_address {
-                    continue;
-                }
-                let witness = if self.is_root(&v.voucher, v.seq) {
-                    None
-                } else {
-                    match self.reach(&edges, v.seq, i64::MAX).get(&v.voucher) {
-                        Some(&parent) => parent,
-                        None => continue,
-                    }
-                };
-                if self
-                    .score_raw_before(&v.voucher, v.issued_at, v.seq)
-                    .composite()
-                    < ANCHOR_VOUCHER_MIN_COMPOSITE
-                {
-                    continue;
-                }
-                edges.push(Edge {
-                    voucher: v.voucher,
-                    subject: v.subject,
-                    issued_at: v.issued_at,
-                    seq: v.seq,
-                    witness,
-                });
-            }
-            edges
-        })
+        self.evidence.edges.get_or_init(|| self.form_edges())
     }
 
-    /// [`reach`](Self::reach) at the prefix end, counting edges issued at or before
+    /// Walks the prefix once, in log order. Each eligible vouch is judged at its
+    /// own entry, over the entries before it; one that fails waits, and is judged
+    /// again at each later entry that scores for its voucher, leaves them
+    /// anchored when they were not, or enrolls its subject. Every step reads only
+    /// entries up to its own, so the edges of a prefix are the same whatever the
+    /// log holds after it.
+    fn form_edges(&self) -> Vec<Edge> {
+        let vouches: Vec<&VouchRef> = self
+            .evidence
+            .vouches
+            .iter()
+            .filter(|v| v.voucher != self.station_address && v.subject != self.station_address)
+            .collect();
+        let mut walk = EdgeWalk::new(self, &vouches);
+        for (seq, entry) in self.entries_to_judge_at(&vouches) {
+            walk.entry(seq, entry, &vouches);
+        }
+        walk.edges
+    }
+
+    /// The entries [`form_edges`](Self::form_edges) has something to do at.
+    fn entries_to_judge_at(&self, vouches: &[&VouchRef]) -> BTreeMap<u64, Judged> {
+        let vouchers: HashSet<Address> = vouches.iter().map(|v| v.voucher).collect();
+        let subjects = vouches.iter().map(|v| v.subject);
+        let parties: HashSet<Address> = vouchers.iter().copied().chain(subjects).collect();
+
+        let mut entries: BTreeMap<u64, Judged> = BTreeMap::new();
+        for &voucher in &vouchers {
+            let scored = [&self.evidence.trade, &self.evidence.attestation]
+                .into_iter()
+                .filter_map(|table| table.get(&voucher))
+                .flatten();
+            for event in scored {
+                Judged::at(&mut entries, event.seq, event.time)
+                    .look
+                    .push(voucher);
+            }
+            let cases = self.evidence.equivocations_by_member.get(&voucher);
+            for case in cases.into_iter().flatten() {
+                for verdict in &self.evidence.overturns {
+                    if verdict.equivocation_id == case.equivocation_id {
+                        Judged::at(&mut entries, verdict.seq, verdict.decided_at)
+                            .look
+                            .push(voucher);
+                    }
+                }
+            }
+        }
+        for member in &parties {
+            for event in self.evidence.enrollments.events(member) {
+                if event.action != EnrollmentAction::Enroll {
+                    continue;
+                }
+                Judged::at(&mut entries, event.seq, event.recorded_at)
+                    .enrolls
+                    .push(*member);
+            }
+        }
+        for (i, v) in vouches.iter().enumerate() {
+            Judged::at(&mut entries, v.seq, v.issued_at).vouch = Some(i);
+        }
+        // The order settles which of two edges formed at one entry is listed
+        // first, so it must not vary.
+        for judged in entries.values_mut() {
+            for members in [&mut judged.look, &mut judged.enrolls] {
+                members.sort_unstable_by_key(|a| a.public_key().to_bytes());
+                members.dedup();
+            }
+        }
+        entries
+    }
+
+    /// Whether the vouch admitted at `seq` has formed its edge, counting or not.
+    pub fn has_started(&self, seq: u64) -> bool {
+        self.edges().iter().any(|e| e.vouch_seq == seq)
+    }
+
+    /// What the vouch `voucher` gave `subject` in the entry at `seq` does at the
+    /// prefix end, as of `at_time`.
+    pub fn vouch_effect(
+        &self,
+        voucher: &Address,
+        subject: &Address,
+        seq: u64,
+        at_time: i64,
+    ) -> VouchEffect {
+        let station = &self.station_address;
+        if voucher == subject || voucher == station || subject == station {
+            return VouchEffect::Never;
+        }
+        let enrollments = &self.evidence.enrollments;
+        if !enrollments.is_enrolled_at(voucher, seq) || !enrollments.is_enrolled_at(subject, seq) {
+            return VouchEffect::NotEnrolled;
+        }
+        if self.either_revoked_between(voucher, subject, seq, self.end) {
+            return VouchEffect::Never;
+        }
+        if !self.is_enrolled(voucher) || !self.is_enrolled(subject) {
+            return VouchEffect::NotEnrolled;
+        }
+        // A vouch's own time may be a little ahead of the clock asking.
+        let carries = self.edges().iter().any(|e| {
+            let at = at_time.max(e.since);
+            e.vouch_seq == seq
+                && (self.is_anchored(voucher, at)
+                    || self.retired_as_root_between(voucher, e.formed_seq, self.end))
+        });
+        if carries {
+            VouchEffect::Counts
+        } else {
+            VouchEffect::Waiting
+        }
+    }
+
+    /// [`reach`](Self::reach) at the prefix end, counting edges that count from
     /// `at_time`. Memoized per instant.
     fn reached_at_end(&self, at_time: i64) -> Rc<Reached> {
         if let Some(set) = self.reached_memo.borrow().get(&at_time) {
@@ -933,9 +1060,7 @@ impl ScoringContext {
             if seen.insert(voucher) {
                 chain.push(voucher);
             }
-            if let Some(w) = edges[i].witness {
-                pending.push(w);
-            }
+            pending.extend_from_slice(&edges[i].witness);
         }
         chain
     }
@@ -987,6 +1112,315 @@ impl ScoringContext {
         }
         electorate
     }
+}
+
+/// What one log entry gives the walk over the prefix to do.
+struct Judged {
+    /// The entry's signed time, the scoring instant it is judged at.
+    at: i64,
+    /// Vouchers the entry scores for, to judge again.
+    look: Vec<Address>,
+    /// The vouch the entry is, by index.
+    vouch: Option<usize>,
+    /// The parties to vouches that the entry enrolls.
+    enrolls: Vec<Address>,
+}
+
+impl Judged {
+    fn at(entries: &mut BTreeMap<u64, Judged>, seq: u64, at: i64) -> &mut Judged {
+        entries.entry(seq).or_insert_with(|| Judged {
+            at,
+            look: Vec::new(),
+            vouch: None,
+            enrolls: Vec::new(),
+        })
+    }
+}
+
+/// A voucher's events of one dimension up to one of them, in log order.
+#[derive(Clone, Copy)]
+struct Scored {
+    /// Log seq of the event's entry.
+    seq: u64,
+    /// The latest scoring instant among the events so far.
+    latest: i64,
+    /// How many distinct velocity windows they fall in. Two credited events are
+    /// at least a window apart (ADR-0038 §10), so no more than this many are.
+    windows: u32,
+}
+
+/// The state of one walk over the prefix, forming edges.
+struct EdgeWalk<'a> {
+    context: &'a ScoringContext,
+    edges: Vec<Edge>,
+    /// Vouches that have not formed an edge and still could, by voucher.
+    waiting: BTreeMap<[u8; 32], (Address, Vec<&'a VouchRef>)>,
+    /// Every enrollment record of a party to a vouch, by log seq.
+    enrollment_seqs: Vec<u64>,
+    /// Each voucher's trade and attestation events, by log seq.
+    scored: HashMap<Address, [Vec<Scored>; 2]>,
+    /// The last answer of [`ScoringContext::reach`], with how many edges and
+    /// enrollment records lay before its position, which is all it read.
+    reached: Option<((usize, usize), Rc<Reached>)>,
+}
+
+impl<'a> EdgeWalk<'a> {
+    fn new(context: &'a ScoringContext, vouches: &[&'a VouchRef]) -> Self {
+        let parties: HashSet<Address> = vouches
+            .iter()
+            .flat_map(|v| [v.voucher, v.subject])
+            .collect();
+        let mut enrollment_seqs: Vec<u64> = parties
+            .iter()
+            .flat_map(|p| context.evidence.enrollments.events(p))
+            .map(|e| e.seq)
+            .collect();
+        enrollment_seqs.sort_unstable();
+        let scored = vouches
+            .iter()
+            .map(|v| {
+                let tables = [&context.evidence.trade, &context.evidence.attestation];
+                let events = tables.map(|table| {
+                    let mut events: Vec<(u64, i64)> = table
+                        .get(&v.voucher)
+                        .into_iter()
+                        .flatten()
+                        .map(|e| (e.seq, e.time))
+                        .collect();
+                    events.sort_unstable();
+                    let mut latest = i64::MIN;
+                    let mut windows = HashSet::new();
+                    events
+                        .into_iter()
+                        .map(|(seq, time)| {
+                            latest = latest.max(time);
+                            windows.insert(time.div_euclid(VELOCITY_WINDOW_SECS));
+                            Scored {
+                                seq,
+                                latest,
+                                windows: windows.len() as u32,
+                            }
+                        })
+                        .collect()
+                });
+                (v.voucher, events)
+            })
+            .collect();
+        Self {
+            context,
+            edges: Vec::new(),
+            waiting: BTreeMap::new(),
+            enrollment_seqs,
+            scored,
+            reached: None,
+        }
+    }
+
+    fn entry(&mut self, seq: u64, judged: Judged, vouches: &[&'a VouchRef]) {
+        let formed = self.edges.len();
+        for voucher in judged.look {
+            self.look(voucher, seq, judged.at, None);
+        }
+        for member in &judged.enrolls {
+            let waiting_on: Vec<Address> = self
+                .waiting
+                .values()
+                .filter(|(_, vouches)| vouches.iter().any(|v| v.subject == *member))
+                .map(|(voucher, _)| *voucher)
+                .collect();
+            for voucher in waiting_on {
+                self.look(voucher, seq, judged.at, Some(member));
+            }
+        }
+        if let Some(i) = judged.vouch {
+            self.vouch(vouches[i]);
+        }
+        if !judged.enrolls.is_empty() || self.edges.len() > formed {
+            self.follow(seq, judged.at);
+        }
+    }
+
+    /// Looks at every waiting voucher the entry at `seq` has left anchored who
+    /// was not anchored before it, however far down a chain, until no more edges
+    /// form.
+    fn follow(&mut self, seq: u64, at: i64) {
+        loop {
+            let formed = self.edges.len();
+            let waiting: Vec<Address> = self.waiting.values().map(|(v, _)| *v).collect();
+            let unanchored: Vec<Address> = waiting
+                .into_iter()
+                .filter(|v| self.anchor(v, seq).is_none())
+                .collect();
+            for voucher in unanchored {
+                if self.anchor(&voucher, seq + 1).is_some() {
+                    self.look(voucher, seq, at, None);
+                }
+            }
+            if self.edges.len() == formed {
+                return;
+            }
+        }
+    }
+
+    /// The edge that anchors `member` at log position `p`: `None` if nothing
+    /// does, `Some(None)` for a root.
+    fn anchor(&mut self, member: &Address, p: u64) -> Option<Option<usize>> {
+        if self.context.is_root(member, p) {
+            return Some(None);
+        }
+        if !self.context.evidence.enrollments.is_enrolled_at(member, p) {
+            return None;
+        }
+        // Edges are pushed in log order.
+        let over = (
+            self.edges.partition_point(|e| e.formed_seq < p),
+            self.enrollment_seqs.partition_point(|&seq| seq < p),
+        );
+        let reached = match &self.reached {
+            Some((kept, reached)) if *kept == over => Rc::clone(reached),
+            _ => {
+                let reached = Rc::new(self.context.reach(&self.edges, p, i64::MAX));
+                self.reached = Some((over, Rc::clone(&reached)));
+                reached
+            }
+        };
+        reached.get(member).copied()
+    }
+
+    /// Whether `voucher` is anchored and at the bar, judged at `at` over the
+    /// entries before `before`: if so, the chain of edges anchoring them.
+    fn qualified(&mut self, voucher: &Address, at: i64, before: u64) -> Option<Vec<usize>> {
+        let anchor = self.anchor(voucher, before)?;
+        // Scoring reads the voucher's whole history, so rule out first what no
+        // history of this size and age could reach: everything but penalties.
+        let mut most = ReputationProfile::empty(*voucher);
+        let [trade, attestation] = self.scored.get(voucher)?;
+        let cap = |events: &[Scored]| {
+            held(events, before).map_or(0.0, |last| {
+                let earned = (EVENT_INCREMENT * last.windows as f32).min(DIMENSION_MAX);
+                decayed(earned, last.latest, at)
+            })
+        };
+        most.trade_reliability = cap(trade);
+        most.attestation_accuracy = cap(attestation);
+        if most.composite() < ANCHOR_VOUCHER_MIN_COMPOSITE {
+            return None;
+        }
+        let raw = self.context.score_raw_before(voucher, at, before);
+        (raw.composite() >= ANCHOR_VOUCHER_MIN_COMPOSITE).then(|| self.chain(anchor))
+    }
+
+    /// The edges from the one anchoring a voucher up to a root, over the set
+    /// [`anchor`](Self::anchor) just read.
+    fn chain(&self, anchor: Option<usize>) -> Vec<usize> {
+        let mut chain = Vec::new();
+        let mut next = anchor;
+        while let Some(edge) = next.filter(|edge| !chain.contains(edge)) {
+            chain.push(edge);
+            let above = &self.edges[edge].voucher;
+            let reached = self.reached.as_ref();
+            next = reached.and_then(|(_, set)| set.get(above).copied().flatten());
+        }
+        chain
+    }
+
+    /// `at`, or the latest scoring instant of an event, penalty or verdict on
+    /// `voucher` before `before` if that is later: the log holds it, so it
+    /// counts.
+    fn not_before(&self, voucher: &Address, at: i64, before: u64) -> i64 {
+        let events = self.scored.get(voucher).into_iter().flatten();
+        let scored = events
+            .filter_map(|events| held(events, before))
+            .map(|last| last.latest);
+        let evidence = &self.context.evidence;
+        let disputes = evidence.dispute_penalties.get(voucher).into_iter();
+        let disputed = disputes
+            .flat_map(HashMap::values)
+            .flatten()
+            .filter(|e| e.seq < before)
+            .map(|e| e.time);
+        let cases = evidence.equivocations_by_member.get(voucher);
+        let cases = cases.map_or(&[][..], Vec::as_slice);
+        let equivocated = cases
+            .iter()
+            .filter(|e| e.seq < before)
+            .map(|e| e.recorded_at);
+        let overturned = evidence
+            .overturns
+            .iter()
+            .filter(|o| o.seq < before)
+            .filter(|o| cases.iter().any(|c| c.equivocation_id == o.equivocation_id))
+            .map(|o| o.decided_at);
+        scored
+            .chain(disputed)
+            .chain(equivocated)
+            .chain(overturned)
+            .fold(at, i64::max)
+    }
+
+    fn form(&mut self, vouch: &VouchRef, seq: u64, since: i64, witness: Vec<usize>) {
+        self.edges.push(Edge {
+            voucher: vouch.voucher,
+            subject: vouch.subject,
+            since,
+            formed_seq: seq,
+            vouch_seq: vouch.seq,
+            witness,
+        });
+    }
+
+    /// A vouch, at its own entry: judged over the entries before it, so its own
+    /// credit to the voucher does not count towards the bar.
+    fn vouch(&mut self, vouch: &'a VouchRef) {
+        match self.qualified(&vouch.voucher, vouch.issued_at, vouch.seq) {
+            Some(witness) => self.form(vouch, vouch.seq, vouch.issued_at, witness),
+            None => self
+                .waiting
+                .entry(vouch.voucher.public_key().to_bytes())
+                .or_insert_with(|| (vouch.voucher, Vec::new()))
+                .1
+                .push(vouch),
+        }
+    }
+
+    /// Forms what `voucher` has waiting, for `only` that subject if given, if
+    /// the entry at `seq` leaves them qualified.
+    fn look(&mut self, voucher: Address, seq: u64, at: i64, only: Option<&Address>) {
+        let context = self.context;
+        let key = voucher.public_key().to_bytes();
+        let Some((_, vouches)) = self.waiting.get_mut(&key) else {
+            return;
+        };
+        // A revocation since the vouch voids it, edge or not.
+        vouches.retain(|v| !context.either_revoked_between(&voucher, &v.subject, v.seq, seq + 1));
+        let due = |v: &&VouchRef| {
+            let enrollments = &context.evidence.enrollments;
+            only.is_none_or(|subject| v.subject == *subject)
+                && enrollments.is_enrolled_at(&v.subject, seq + 1)
+        };
+        if !vouches.iter().any(due) {
+            return;
+        }
+        let at = self.not_before(&voucher, at, seq + 1);
+        let Some(witness) = self.qualified(&voucher, at, seq + 1) else {
+            return;
+        };
+        let mut ready = Vec::new();
+        if let Some((_, vouches)) = self.waiting.get_mut(&key) {
+            let (now, later) = std::mem::take(vouches).into_iter().partition(due);
+            ready = now;
+            *vouches = later;
+        }
+        for vouch in ready {
+            self.form(vouch, seq, at.max(vouch.issued_at), witness.clone());
+        }
+    }
+}
+
+/// The last of `events` that a prefix ending before position `before` holds.
+fn held(events: &[Scored], before: u64) -> Option<Scored> {
+    let count = events.partition_point(|e| e.seq < before);
+    count.checked_sub(1).map(|last| events[last])
 }
 
 /// The (sender, receiver) of a transaction state. Every lifecycle state carries
@@ -1062,13 +1496,16 @@ mod tests {
     use rrn_crypto::keypair::Keypair;
     use rrn_crypto::signed::SignedPayload;
     use rrn_ledger::escrow::{
-        CertificateRequest, EquivocationBasis, EvidenceItem, HeadroomCertificate,
+        CertificateRequest, EquivocationBasis, EquivocationVerdictRecord, EvidenceItem,
+        HeadroomCertificate, VerdictDecision,
     };
     use rrn_ledger::settlement::SettlementRecord;
     use rrn_ledger::transaction::{TransactionConfirmation, TransactionId, TransactionProposal};
     use rrn_storage::migrations;
 
     use crate::model::BAND_MEMBER_MIN;
+    use crate::portability::{export_history_at, verify_history};
+    use crate::sybil::ANCHOR_DIMENSION_CAP;
     use crate::testutil::{enroll, establish_members, retire, revoke, settle_trade, vouch, WEEK};
     use proptest::prelude::*;
 
@@ -1314,22 +1751,14 @@ mod tests {
         assert!(!c.is_anchored(&addr(&a), t));
         assert!(!c.is_anchored(&addr(&b), t));
 
-        // An established root vouches for `a`: anchored.
         let root = establish_members(&db, &station, 2, t).remove(0);
         vouch(&db, &root, &addr(&a), t + 1);
         let c = ctx(&db, &station);
         assert!(c.is_anchored(&addr(&a), t + 1));
         assert_eq!(c.anchoring_voucher(&addr(&a), t + 1), Some(addr(&root)));
-        // `a`'s earlier vouch for `b` was made before `a` qualified: it is never
-        // judged again, so `b` stays unanchored.
-        assert!(!c.is_anchored(&addr(&b), t + 1));
-
-        // A fresh vouch from the now-anchored `a` forms the second link.
-        vouch(&db, &a, &addr(&b), t + 2);
-        let c = ctx(&db, &station);
-        assert!(c.is_anchored(&addr(&b), t + 2));
-        assert_eq!(c.anchoring_voucher(&addr(&b), t + 2), Some(addr(&a)));
-        let chain: HashSet<Address> = c.anchor_chain(&addr(&b), t + 2).into_iter().collect();
+        assert!(c.is_anchored(&addr(&b), t + 1));
+        assert_eq!(c.anchoring_voucher(&addr(&b), t + 1), Some(addr(&a)));
+        let chain: HashSet<Address> = c.anchor_chain(&addr(&b), t + 1).into_iter().collect();
         assert_eq!(chain, HashSet::from([addr(&a), addr(&root)]));
     }
 
@@ -1364,7 +1793,7 @@ mod tests {
     }
 
     #[test]
-    fn a_root_anchors_only_once_established() {
+    fn a_vouch_given_early_starts_to_count_when_its_giver_is_established() {
         let db = fresh_db();
         let station = Keypair::generate();
         let (founder, partner, newcomer) = (
@@ -1376,29 +1805,25 @@ mod tests {
         enrolled(&db, &station, &partner);
         enrolled(&db, &station, &newcomer);
         let t0 = 6 * MONTH;
-        // A founder is a root, but with no standing yet its vouch forms no edge.
         vouch(&db, &founder, &addr(&newcomer), t0);
-        let c = ctx(&db, &station);
-        assert!(c.is_anchored(&addr(&founder), t0));
-        assert!(!c.is_anchored(&addr(&newcomer), t0));
+        assert!(ctx(&db, &station).is_anchored(&addr(&founder), t0));
+        assert!(!ctx(&db, &station).is_anchored(&addr(&newcomer), t0));
 
-        // The founder earns standing over ten weeks...
+        let mut weeks = Vec::new();
         for w in 0..10 {
-            settle_trade(
-                &db,
-                &station,
-                &partner,
-                &founder,
-                w,
-                t0 + (w as i64 + 1) * WEEK,
-            );
+            let now = t0 + (w as i64 + 1) * WEEK;
+            settle_trade(&db, &station, &partner, &founder, w, now);
+            let tail = AppendLog::new(&db).tail().unwrap().unwrap().seq;
+            let c = ctx(&db, &station);
+            weeks.push((tail, now, c.is_anchored(&addr(&newcomer), now)));
         }
-        let t1 = t0 + 10 * WEEK;
-        // ...which does not revive the earlier vouch.
-        assert!(!ctx(&db, &station).is_anchored(&addr(&newcomer), t1));
-        // A fresh vouch does anchor.
-        vouch(&db, &founder, &addr(&newcomer), t1);
-        assert!(ctx(&db, &station).is_anchored(&addr(&newcomer), t1));
+        let first = weeks.iter().position(|w| w.2).expect("the vouch started");
+        assert!(first > 0, "not before the founder reaches the bar");
+        assert!(weeks[first..].iter().all(|w| w.2), "and then for good");
+        for (tail, now, anchored) in weeks {
+            let past = ScoringContext::new(&db, &station.public_key(), tail).unwrap();
+            assert_eq!(past.is_anchored(&addr(&newcomer), now), anchored);
+        }
     }
 
     #[test]
@@ -1411,7 +1836,7 @@ mod tests {
         let root = establish_members(&db, &station, 2, t).remove(0);
         vouch(&db, &root, &addr(&subject), t);
         // Thirty months on, the root's standing has decayed below the anchoring
-        // bar, but the edge was judged at the vouch and stands.
+        // bar, but the edge was formed and stands.
         let later = t + 30 * MONTH;
         let c = ctx(&db, &station);
         assert!(c.score_raw(&addr(&root), later).composite() < ANCHOR_VOUCHER_MIN_COMPOSITE);
@@ -1419,10 +1844,11 @@ mod tests {
     }
 
     #[test]
-    fn an_edge_is_judged_over_the_prefix_before_the_vouch() {
+    fn an_edge_is_judged_over_what_the_log_holds_at_that_entry() {
         // The founder's trades are confirmed before its vouch but settled only
         // after it, with settlement times that precede the vouch's `issued_at`.
-        // At the vouch the founder had no standing on the log, so no edge forms.
+        // At the vouch the founder had no standing on the log, so the vouch
+        // waits for the settlements, whatever their times say.
         let db = fresh_db();
         let station = Keypair::generate();
         let (founder, partner, subject) = (
@@ -1437,14 +1863,564 @@ mod tests {
         let ids: Vec<TransactionId> = (0..10)
             .map(|w| propose_and_confirm(&db, &partner, &founder, w, t0))
             .collect();
+        for w in 0..10 {
+            settle_trade(
+                &db,
+                &station,
+                &partner,
+                &subject,
+                20 + w,
+                t0 + w as i64 * WEEK,
+            );
+        }
         let at_vouch = t0 + 10 * WEEK;
         vouch(&db, &founder, &addr(&subject), at_vouch);
+        let vouched = AppendLog::new(&db).tail().unwrap().unwrap().seq;
         for (w, id) in ids.into_iter().enumerate() {
             settle(&db, &station, id, &partner, &founder, t0 + w as i64 * WEEK);
         }
         let c = ctx(&db, &station);
         assert!(c.score_raw(&addr(&founder), at_vouch).composite() >= ANCHOR_VOUCHER_MIN_COMPOSITE);
-        assert!(!c.is_anchored(&addr(&subject), at_vouch));
+        assert!(c.is_anchored(&addr(&subject), at_vouch));
+        assert!(!c.is_anchored(&addr(&subject), at_vouch - 1));
+        let then = ScoringContext::new(&db, &station.public_key(), vouched).unwrap();
+        assert!(!then.is_anchored(&addr(&subject), at_vouch));
+        assert!(!c.was_established_before(&addr(&subject), at_vouch, vouched + 1));
+        assert!(c.was_established_before(&addr(&subject), at_vouch, u64::MAX));
+    }
+
+    /// A vouched-for giver with no standing, and so a waiting vouch of theirs.
+    struct Waiting {
+        db: Database,
+        station: Keypair,
+        giver: Keypair,
+        newcomer: Keypair,
+        partner: Keypair,
+        vouch_seq: u64,
+    }
+
+    const GIVEN_AT: i64 = 20 * WEEK;
+
+    fn waiting() -> Waiting {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let (giver, newcomer, partner) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        for who in [&giver, &newcomer, &partner] {
+            enrolled(&db, &station, who);
+        }
+        let root = establish_members(&db, &station, 2, GIVEN_AT).remove(0);
+        vouch(&db, &root, &addr(&giver), GIVEN_AT);
+        vouch(&db, &giver, &addr(&newcomer), GIVEN_AT);
+        let vouch_seq = AppendLog::new(&db).tail().unwrap().unwrap().seq;
+        Waiting {
+            db,
+            station,
+            giver,
+            newcomer,
+            partner,
+            vouch_seq,
+        }
+    }
+
+    impl Waiting {
+        fn the_giver_reaches_the_bar(&self) -> i64 {
+            for w in 0..10 {
+                let at = GIVEN_AT + (w as i64 + 1) * WEEK;
+                settle_trade(&self.db, &self.station, &self.partner, &self.giver, w, at);
+            }
+            GIVEN_AT + 10 * WEEK
+        }
+
+        fn effect(&self, now: i64) -> (VouchEffect, bool) {
+            let c = ctx(&self.db, &self.station);
+            let (giver, newcomer) = (addr(&self.giver), addr(&self.newcomer));
+            (
+                c.vouch_effect(&giver, &newcomer, self.vouch_seq, now),
+                c.is_anchored(&newcomer, now),
+            )
+        }
+    }
+
+    #[test]
+    fn a_waiting_vouch_starts_when_its_giver_trades_to_the_bar() {
+        let w = waiting();
+        assert_eq!(w.effect(GIVEN_AT), (VouchEffect::Waiting, false));
+        let now = w.the_giver_reaches_the_bar();
+        assert_eq!(w.effect(now), (VouchEffect::Counts, true));
+    }
+
+    #[test]
+    fn a_waiting_vouch_of_a_retired_giver_starts_only_if_the_key_returns() {
+        let w = waiting();
+        retire(&w.db, &w.station, &addr(&w.giver), GIVEN_AT);
+        assert_eq!(w.effect(GIVEN_AT), (VouchEffect::NotEnrolled, false));
+
+        enrolled(&w.db, &w.station, &w.giver);
+        assert_eq!(w.effect(GIVEN_AT), (VouchEffect::Waiting, false));
+        let now = w.the_giver_reaches_the_bar();
+        assert_eq!(w.effect(now), (VouchEffect::Counts, true));
+    }
+
+    #[test]
+    fn a_waiting_vouch_of_a_giver_removed_as_a_fake_never_starts() {
+        let w = waiting();
+        revoke(&w.db, &w.station, &addr(&w.giver), GIVEN_AT);
+        assert_eq!(w.effect(GIVEN_AT), (VouchEffect::Never, false));
+
+        enrolled(&w.db, &w.station, &w.giver);
+        let root = establish_members(&w.db, &w.station, 2, GIVEN_AT).remove(0);
+        vouch(&w.db, &root, &addr(&w.giver), GIVEN_AT);
+        let now = w.the_giver_reaches_the_bar();
+        assert_eq!(w.effect(now), (VouchEffect::Never, false));
+    }
+
+    #[test]
+    fn a_waiting_vouch_for_a_retired_member_starts_when_both_are_ready() {
+        let w = waiting();
+        retire(&w.db, &w.station, &addr(&w.newcomer), GIVEN_AT);
+        let now = w.the_giver_reaches_the_bar();
+        assert_eq!(w.effect(now), (VouchEffect::NotEnrolled, false));
+        enroll(
+            &w.db,
+            &w.station,
+            &addr(&w.newcomer),
+            EnrollmentBasis::Pairing,
+            now,
+        );
+        assert_eq!(w.effect(now), (VouchEffect::Counts, true));
+    }
+
+    /// A new vouch can give an old chain its anchor back, and everyone down it.
+    #[test]
+    fn a_waiting_vouch_starts_when_its_giver_is_anchored_again_from_further_up() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let founders = establish_members(&db, &station, 2, GIVEN_AT);
+        let partner = Keypair::generate();
+        enrolled(&db, &station, &partner);
+        let middle = raw_standing(&db, &station, &partner, 0, GIVEN_AT);
+        let giver = raw_standing(&db, &station, &partner, 10, GIVEN_AT);
+        let newcomer = Keypair::generate();
+        enrolled(&db, &station, &newcomer);
+        vouch(&db, &founders[0], &addr(&middle), GIVEN_AT);
+        vouch(&db, &middle, &addr(&giver), GIVEN_AT);
+        revoke(&db, &station, &addr(&founders[0]), GIVEN_AT);
+        vouch(&db, &giver, &addr(&newcomer), GIVEN_AT);
+        assert!(!ctx(&db, &station).is_anchored(&addr(&newcomer), GIVEN_AT));
+
+        vouch(&db, &founders[1], &addr(&middle), GIVEN_AT);
+        assert!(ctx(&db, &station).is_anchored(&addr(&newcomer), GIVEN_AT));
+    }
+
+    #[test]
+    fn an_entry_signed_earlier_than_what_the_log_holds_still_counts_all_of_it() {
+        let w = waiting();
+        let founder = establish_members(&w.db, &w.station, 2, GIVEN_AT).remove(0);
+        let giver = Keypair::generate();
+        enrolled(&w.db, &w.station, &giver);
+        vouch(&w.db, &giver, &addr(&w.newcomer), GIVEN_AT);
+        for n in 0..10 {
+            let at = GIVEN_AT + (n as i64 + 1) * WEEK;
+            settle_trade(&w.db, &w.station, &w.partner, &giver, 100 + n, at);
+        }
+        // Signed before the weeks of trade above, admitted after them.
+        vouch(&w.db, &founder, &addr(&giver), GIVEN_AT);
+        let c = ctx(&w.db, &w.station);
+        assert!(c.is_anchored(&addr(&w.newcomer), GIVEN_AT + 10 * WEEK));
+    }
+
+    /// A giver whose own vouch carries them to the bar waits for their next
+    /// scoring entry. Somebody else vouching for them, who are anchored already,
+    /// is not one, and a history without that member says the same.
+    #[test]
+    fn a_vouch_from_somebody_off_the_chain_starts_nothing() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let founders = establish_members(&db, &station, 2, GIVEN_AT);
+        let (partner, giver, newcomer) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        for who in [&partner, &giver, &newcomer] {
+            enrolled(&db, &station, who);
+        }
+        vouch(&db, &founders[0], &addr(&giver), GIVEN_AT);
+        for w in 0..10 {
+            let at = GIVEN_AT + w as i64 * WEEK;
+            settle_trade(&db, &station, &partner, &newcomer, 100 + w, at);
+            if w < 7 {
+                settle_trade(&db, &station, &partner, &giver, w, at);
+            }
+        }
+        // Seven weeks is just under the bar; the vouch itself is the eighth.
+        let now = GIVEN_AT + 7 * WEEK;
+        vouch(&db, &giver, &addr(&newcomer), now);
+        vouch(&db, &founders[1], &addr(&giver), now);
+
+        let later = GIVEN_AT + 10 * WEEK;
+        let c = ctx(&db, &station);
+        assert!(!c.is_anchored(&addr(&newcomer), later));
+        let history = export_history_at(&db, &addr(&newcomer), &station, later).unwrap();
+        assert_eq!(
+            verify_history(&history).unwrap(),
+            c.score(&addr(&newcomer), later)
+        );
+    }
+
+    /// The live vouch doors take a time a few minutes ahead of the station's.
+    #[test]
+    fn a_vouch_dated_just_ahead_of_the_clock_already_counts() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let root = establish_members(&db, &station, 2, GIVEN_AT).remove(0);
+        let newcomer = Keypair::generate();
+        enrolled(&db, &station, &newcomer);
+        vouch(&db, &root, &addr(&newcomer), GIVEN_AT + 60);
+        let seq = AppendLog::new(&db).tail().unwrap().unwrap().seq;
+        let effect = ctx(&db, &station).vouch_effect(&addr(&root), &addr(&newcomer), seq, GIVEN_AT);
+        assert_eq!(effect, VouchEffect::Counts);
+    }
+
+    /// Nothing a later entry says may form an edge at an earlier one.
+    #[test]
+    fn an_enrollment_starts_only_the_vouches_already_waiting_on_that_member() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let (giver, partner, newcomer, later) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        enroll(
+            &db,
+            &station,
+            &addr(&giver),
+            EnrollmentBasis::Founder,
+            GIVEN_AT,
+        );
+        for who in [&partner, &newcomer] {
+            enrolled(&db, &station, who);
+        }
+        for w in 0..7 {
+            let at = GIVEN_AT + w as i64 * WEEK;
+            settle_trade(&db, &station, &partner, &giver, w, at);
+        }
+        // The vouch itself carries the giver to the bar, so it waits.
+        let now = GIVEN_AT + 7 * WEEK;
+        vouch(&db, &giver, &addr(&newcomer), now);
+        enroll(&db, &station, &addr(&later), EnrollmentBasis::Pairing, now);
+        retire(&db, &station, &addr(&giver), now);
+        enrolled(&db, &station, &giver);
+        vouch(&db, &giver, &addr(&later), now);
+        assert!(!ctx(&db, &station).is_anchored(&addr(&newcomer), now));
+    }
+
+    /// The history carries the chain that anchored a giver when their waiting
+    /// vouch started, even once another chain anchors them instead.
+    #[test]
+    fn export_carries_the_chain_that_anchored_a_giver_when_the_vouch_started() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        // Founders of separate rings, so that none brings another's trades.
+        let first = establish_members(&db, &station, 2, GIVEN_AT).remove(0);
+        let reviver = establish_members(&db, &station, 2, GIVEN_AT).remove(0);
+        let last = establish_members(&db, &station, 2, GIVEN_AT).remove(0);
+        let partner = Keypair::generate();
+        enrolled(&db, &station, &partner);
+        let middle = raw_standing(&db, &station, &partner, 0, GIVEN_AT);
+        let giver = raw_standing(&db, &station, &partner, 10, GIVEN_AT);
+        let newcomer = Keypair::generate();
+        enrolled(&db, &station, &newcomer);
+        vouch(&db, &first, &addr(&middle), GIVEN_AT);
+        vouch(&db, &middle, &addr(&giver), GIVEN_AT);
+        revoke(&db, &station, &addr(&first), GIVEN_AT);
+        vouch(&db, &giver, &addr(&newcomer), GIVEN_AT);
+        vouch(&db, &reviver, &addr(&middle), GIVEN_AT);
+
+        // Months on, a third founder vouches for the giver, who has decayed.
+        let later = GIVEN_AT + 80 * WEEK;
+        for w in 0..10 {
+            let at = later - (9 - w as i64) * WEEK;
+            settle_trade(&db, &station, &partner, &last, 20 + w, at);
+            settle_trade(&db, &station, &partner, &newcomer, 40 + w, at);
+        }
+        vouch(&db, &last, &addr(&giver), later);
+
+        let c = ctx(&db, &station);
+        let expected = c.score(&addr(&newcomer), later);
+        assert!(expected.composite() > ANCHOR_DIMENSION_CAP, "anchored");
+        let history = export_history_at(&db, &addr(&newcomer), &station, later).unwrap();
+        assert_eq!(verify_history(&history).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_vouch_that_can_never_count_says_so() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let root = establish_members(&db, &station, 2, GIVEN_AT).remove(0);
+        let late = Keypair::generate();
+        let tail = || AppendLog::new(&db).tail().unwrap().unwrap().seq;
+
+        vouch(&db, &root, &addr(&late), GIVEN_AT);
+        let early = tail();
+        enrolled(&db, &station, &late);
+        vouch(&db, &station, &addr(&late), GIVEN_AT);
+        let by_station = tail();
+
+        let c = ctx(&db, &station);
+        assert_eq!(
+            c.vouch_effect(&addr(&root), &addr(&late), early, GIVEN_AT),
+            VouchEffect::NotEnrolled
+        );
+        assert_eq!(
+            c.vouch_effect(&addr(&station), &addr(&late), by_station, GIVEN_AT),
+            VouchEffect::Never
+        );
+        assert!(!c.is_anchored(&addr(&late), GIVEN_AT));
+    }
+
+    /// Records that `member` overspent a certificate, paying `payee`.
+    fn equivocate(
+        db: &Database,
+        station: &Keypair,
+        member: &Keypair,
+        payee: Address,
+        now: i64,
+    ) -> EquivocationId {
+        let request = CertificateRequest::new(addr(member), 500, 10, now);
+        let certificate =
+            HeadroomCertificate::new(addr(member), 500, request.request_id, now, now + MONTH);
+        let evidence = [11, 12]
+            .into_iter()
+            .map(|nonce| {
+                let spend = TransactionProposal::new(
+                    addr(member),
+                    payee,
+                    300,
+                    None,
+                    nonce,
+                    now,
+                    now + MONTH,
+                )
+                .with_certificate(certificate.cert_id);
+                EvidenceItem::from_signed(&SignedPayload::sign(spend, member))
+            })
+            .collect();
+        let record = EquivocationRecord::new(
+            addr(member),
+            EquivocationBasis::CertOverspend,
+            Some(certificate.cert_id),
+            evidence,
+            now,
+        );
+        let case = record.equivocation_id;
+        let mut log = AppendLog::new(db);
+        log.append(SignedPayload::sign(request, member), now)
+            .unwrap();
+        log.append(SignedPayload::sign(certificate, station), now)
+            .unwrap();
+        log.append(SignedPayload::sign(record, station), now)
+            .unwrap();
+        case
+    }
+
+    fn overturn(db: &Database, station: &Keypair, case: EquivocationId, at: i64) {
+        let verdict = EquivocationVerdictRecord {
+            equivocation_id: case,
+            decision: VerdictDecision::Overturn,
+            decided_at: at,
+        };
+        AppendLog::new(db)
+            .append(SignedPayload::sign(verdict, station), at)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_overturned_equivocation_starts_what_was_waiting() {
+        let db = fresh_db();
+        let station = Keypair::generate();
+        let root = establish_members(&db, &station, 2, GIVEN_AT).remove(0);
+        let newcomer = Keypair::generate();
+        enrolled(&db, &station, &newcomer);
+
+        let now = GIVEN_AT;
+        let case = equivocate(&db, &station, &root, addr(&newcomer), now);
+        vouch(&db, &root, &addr(&newcomer), now);
+        assert!(!ctx(&db, &station).is_anchored(&addr(&newcomer), now));
+
+        overturn(&db, &station, case, now + 1);
+        assert!(ctx(&db, &station).is_anchored(&addr(&newcomer), now + 1));
+    }
+
+    /// The live vouch doors take a time a few minutes behind the station's.
+    #[test]
+    fn a_vouch_dated_just_before_a_verdict_is_judged_with_the_verdict() {
+        let w = waiting();
+        let founder = establish_members(&w.db, &w.station, 2, GIVEN_AT).remove(0);
+        let giver = raw_standing(&w.db, &w.station, &w.partner, 100, GIVEN_AT);
+        vouch(&w.db, &giver, &addr(&w.newcomer), GIVEN_AT);
+        let case = equivocate(&w.db, &w.station, &giver, addr(&w.partner), GIVEN_AT);
+        let decided = GIVEN_AT + 3 * 86_400;
+        overturn(&w.db, &w.station, case, decided);
+        vouch(&w.db, &founder, &addr(&giver), decided - 60);
+        assert!(ctx(&w.db, &w.station).is_anchored(&addr(&w.newcomer), decided));
+    }
+
+    #[derive(Clone, Debug)]
+    enum Happens {
+        Vouch(usize, usize),
+        Retire(usize),
+        Revoke(usize),
+        Enroll(usize),
+        PaysNobody(usize),
+    }
+
+    fn happens() -> impl Strategy<Value = Happens> {
+        prop_oneof![
+            8 => (0usize..6, 0usize..6).prop_map(|(a, b)| Happens::Vouch(a, b)),
+            1 => (0usize..6).prop_map(Happens::Retire),
+            1 => (0usize..6).prop_map(Happens::Revoke),
+            2 => (0usize..6).prop_map(Happens::Enroll),
+            6 => (0usize..6).prop_map(Happens::PaysNobody),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(12))]
+
+        #[test]
+        fn a_vouch_that_starts_later_changes_no_past_answer(
+            weeks in proptest::collection::vec(
+                proptest::collection::vec(happens(), 0..5),
+                14..18,
+            ),
+            founding in proptest::collection::vec((0usize..2, 2usize..6), 1..4),
+        ) {
+            let db = fresh_db();
+            let station = Keypair::generate();
+            let members: Vec<Keypair> = (0..6).map(|_| Keypair::generate()).collect();
+            let founders = [addr(&members[0]), addr(&members[1])];
+            for (i, m) in members.iter().enumerate().take(4) {
+                let basis = if i < 2 {
+                    EnrollmentBasis::Founder
+                } else {
+                    EnrollmentBasis::Pairing
+                };
+                enroll(&db, &station, &addr(m), basis, GIVEN_AT);
+            }
+            for (a, b) in founding {
+                vouch(&db, &members[a], &addr(&members[b]), GIVEN_AT);
+            }
+
+            let answers = |c: &ScoringContext, now: i64| {
+                let standing: Vec<(bool, f32, Option<Address>)> = members
+                    .iter()
+                    .map(|m| {
+                        let who = addr(m);
+                        (
+                            c.is_anchored(&who, now),
+                            c.score(&who, now).composite(),
+                            c.anchoring_voucher(&who, now),
+                        )
+                    })
+                    .collect();
+                let mut electorate = c.grace_electorate(&founders, now);
+                electorate.sort_by_key(|a| a.public_key().to_bytes());
+                (standing, electorate)
+            };
+
+            let mut nonces = [0u64; 6];
+            let mut marks = Vec::new();
+            for (w, happenings) in weeks.iter().enumerate() {
+                let week = GIVEN_AT + (w as i64 + 1) * WEEK;
+                let tail = || AppendLog::new(&db).tail().unwrap().unwrap().seq;
+                let mut resting = [false; 6];
+                // Each record gets its own second: two alike in every field are one
+                // record to a log that replays them.
+                for (i, h) in happenings.iter().enumerate() {
+                    let now = week + i as i64;
+                    match *h {
+                        Happens::Vouch(a, b) if a != b => {
+                            vouch(&db, &members[a], &addr(&members[b]), now);
+                        }
+                        Happens::Vouch(..) => {}
+                        Happens::PaysNobody(m) => resting[m] = true,
+                        Happens::Retire(m) => retire(&db, &station, &addr(&members[m]), now),
+                        Happens::Revoke(m) => revoke(&db, &station, &addr(&members[m]), now),
+                        Happens::Enroll(m) => {
+                            enroll(
+                                &db,
+                                &station,
+                                &addr(&members[m]),
+                                EnrollmentBasis::Pairing,
+                                now,
+                            );
+                        }
+                    }
+                    marks.push((tail(), now, answers(&ctx(&db, &station), now)));
+                }
+                let now = week + happenings.len() as i64;
+                for a in (0..6).filter(|&a| !resting[a]) {
+                    settle_trade(
+                        &db,
+                        &station,
+                        &members[a],
+                        &members[(a + 1) % 6],
+                        nonces[a],
+                        now,
+                    );
+                    nonces[a] += 1;
+                }
+                let c = ctx(&db, &station);
+                let member = &members[w % 6];
+                let history = export_history_at(&db, &addr(member), &station, now).unwrap();
+                prop_assert_eq!(
+                    verify_history(&history).unwrap(),
+                    c.score(&addr(member), now),
+                    "week {}", w
+                );
+                marks.push((tail(), now, answers(&c, now)));
+            }
+            let whole = ctx(&db, &station);
+            let formed = |c: &ScoringContext, upto: u64| -> Vec<(Address, Address, u64, i64, u64)> {
+                c.edges()
+                    .iter()
+                    .filter(|e| e.formed_seq <= upto)
+                    .map(|e| (e.voucher, e.subject, e.formed_seq, e.since, e.vouch_seq))
+                    .collect()
+            };
+            if let Some(&(_, now, _)) = marks.last() {
+                for m in &members {
+                    let who = addr(m);
+                    let history = export_history_at(&db, &who, &station, now).unwrap();
+                    prop_assert_eq!(
+                        verify_history(&history).unwrap(),
+                        whole.score(&who, now),
+                        "at the end"
+                    );
+                }
+            }
+            for (tail, now, answered) in marks {
+                let past = ScoringContext::new(&db, &station.public_key(), tail).unwrap();
+                prop_assert_eq!(answers(&past, now), answered, "at position {}", tail);
+                prop_assert_eq!(formed(&past, tail), formed(&whole, tail), "edges at {}", tail);
+                let established = past.established_members(now);
+                for m in &members {
+                    let who = addr(m);
+                    prop_assert_eq!(
+                        whole.was_established_before(&who, now, tail + 1),
+                        established.contains(&who),
+                        "before position {}", tail + 1
+                    );
+                }
+            }
+        }
     }
 
     #[test]
