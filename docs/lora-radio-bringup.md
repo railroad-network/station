@@ -131,7 +131,10 @@ config directly; the station leaves an operator's edits alone.)
 > first), that generated config is now on disk and will **not** be regenerated when
 > you add `[lora.rnode]` — so no radio appears. Either delete
 > `<data_dir>/reticulum/config` (the station rewrites it on the next start) or add
-> the `[[RNode LoRa Interface]]` stanza to it by hand.
+> the `[[RNode LoRa Interface]]` stanza to it by hand. A setup made with an
+> earlier version may also still limit the radio: remove any `airtime_limit_*`
+> and `announce_cap` lines from that file, and `raw_bytes_per_sec = 250` from
+> `config.toml`.
 
 ### Frequency and power
 
@@ -155,7 +158,8 @@ Sources to check (the table summarizes them and can lag rule changes):
 - US: FCC Part 15.247 (902–928 MHz) and the LoRa Alliance regional parameters.
 
 The station limits no airtime by default. If you have to follow a local transmit
-rule, set `[lora] duty_cycle_percent` (for example `1.0` for the EU 868 MHz band).
+rule, set `[lora] duty_cycle_percent` (for example `1.0` where the limit is 1 %,
+as on the common EU 868 MHz sub-bands).
 
 The station then slows its pace to that share of time on air and writes the
 radio's own limits (`airtime_limit_long`, `airtime_limit_short`, `announce_cap`)

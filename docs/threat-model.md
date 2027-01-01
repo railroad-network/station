@@ -5016,7 +5016,8 @@ correctness of identity→destination routing.
   starve another peer's receipt or ack. A receipt lost to an outage is
   re-obtained: once the reply's 1 h lifetime ends, a re-sent bundle is rebuilt
   and answered again. A stalled
-  partial is re-requested once 30 s pass without a new chunk, then with
+  partial is re-requested once 30 s, or two frames' time at the station's pace if
+  longer, pass without a new chunk, then with
   exponential backoff (at most every 30 minutes) and at most eight times; live radio partials expire after 6 h (at most 32 tracked),
   and at the cap the source holding the most partials loses its oldest, so one
   identity's forged partials cannot evict a sender that holds fewer.

@@ -318,16 +318,18 @@ the round-trip test surfaced): (a) the sender **dedups** in-flight data chunks a
 outstanding `RequestMissing` frames, so a receiver re-requesting faster than the
 carrier can drain cannot pile duplicate frames into the pacer (queued acks are
 deduped the same way); (b) the sender
-**pokes** the first chunk of any un-acked payload once `resend_interval_secs`
-(30 s) pass after it last handed the carrier a chunk of it, which rescues a
-payload whose only/first chunk was lost — the receiver never saw it, so it cannot
+**pokes** the first chunk of any un-acked payload once the same wait passes after
+it last handed the carrier a chunk of it, which rescues a payload whose
+only/first chunk was lost — the receiver never saw it, so it cannot
 request it. `Ack` lets the sender free its retransmit cache promptly.
 
 Three bounds keep a forger from turning these frames into an airtime sink:
 
 - **Request backoff and cap.** The receiver asks for a partial's missing
-  chunks once `resend_interval_secs` (30 s) pass without a new one, since a
-  chunk queued behind a busy carrier is late, not lost. It doubles the wait after each
+  chunks once it has waited without a new one for `resend_interval_secs` (30 s),
+  or for the time its own pace takes to send two full frames if that is longer,
+  since a chunk queued behind a busy or slow carrier is late, not lost. It
+  doubles the wait after each
   request that brought no new chunk, up to 30 minutes
   (`MAX_REQUEST_BACKOFF_SECS`). After eight requests with no progress
   (`MAX_REQUESTS_PER_PAYLOAD`) it stops asking but keeps tracking the partial, so
@@ -365,7 +367,9 @@ format is unchanged.
 
 Outbound frames pass through a token-bucket **`PacedSender`** at the carrier's
 sustained rate (`[lora] raw_bytes_per_sec`, by default half of what the radio
-settings carry, times `duty_cycle_percent` only if one is set), drained in
+settings carry; under a `duty_cycle_percent`, that share of what a second on air
+carries, and never more than the default; an operator's own figure takes the
+percentage off), drained in
 **strict priority**: `Economic` (tx/cert/receipt) before `Governance`
 (gov/dispute) before `Bulk` (everything else). A bundle is paced at the highest
 priority among its records, so a station assembles single-class bundles for a

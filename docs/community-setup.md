@@ -1380,7 +1380,8 @@ Two electronic carriers sit between "Wi-Fi to the station" and "paper":
   acceptance checklist are in [the LoRa radio bring-up
   guide](lora-radio-bringup.md). Watch a push cross with `rrn dtn status`.
   The station limits no airtime by default; if you have to follow a local
-  transmit rule, set `[lora] duty_cycle_percent` (`1.0` for the EU 868 MHz band).
+  transmit rule, set `[lora] duty_cycle_percent` (`1.0` where the limit is 1 %,
+  as on the common EU 868 MHz sub-bands).
   The radio is **off unless you configure it** (`[lora.rnode]` has no default
   frequency or power, on purpose).
 - **SMS** — a phone with cellular text but no data can text its records to the

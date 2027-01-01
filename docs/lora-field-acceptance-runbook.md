@@ -180,6 +180,8 @@ tx_power_dbm = 7                 # ← human's value
 > If this station was **ever started before** you added `[lora.rnode]`, its generated
 > `"$B/reticulum/config"` has no radio and is never regenerated. Delete
 > `"$B/reticulum/config"` and restart, or add the `[[RNode LoRa Interface]]` stanza by hand.
+> Delete it too if it is left from an earlier run with `airtime_limit_long` lines you did not
+> ask for, on either machine.
 
 ### R2. Start the writer and confirm the radio
 
