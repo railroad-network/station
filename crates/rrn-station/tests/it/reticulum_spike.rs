@@ -519,9 +519,9 @@ struct Link {
     rnsd_b: Node,
 }
 
-async fn link(work: &Path, tag: &str, shared_port: u16) -> Link {
+async fn link(work: &Path, tag: &str) -> Link {
     let (dir_a, dir_b) = (work.join("a"), work.join("b"));
-    let port = free_port();
+    let [port, shared_a, control_a, shared_b, control_b] = free_ports();
     write_spike_config(
         &dir_a,
         &format!("{tag}-a"),
@@ -529,7 +529,7 @@ async fn link(work: &Path, tag: &str, shared_port: u16) -> Link {
             "  [[Spike TCP Server]]\n    type = TCPServerInterface\n    \
              interface_enabled = True\n    listen_ip = 127.0.0.1\n    listen_port = {port}",
         ),
-        shared_port,
+        [shared_a, control_a],
     );
     write_spike_config(
         &dir_b,
@@ -538,7 +538,7 @@ async fn link(work: &Path, tag: &str, shared_port: u16) -> Link {
             "  [[Spike TCP Client]]\n    type = TCPClientInterface\n    \
              interface_enabled = True\n    target_host = 127.0.0.1\n    target_port = {port}",
         ),
-        shared_port + 2,
+        [shared_b, control_b],
     );
     let rnsd_a = boot_rnsd(dir_a.clone());
     let rnsd_b = boot_rnsd(dir_b.clone());
@@ -639,7 +639,7 @@ async fn send_until_heard(
 #[ignore = "non-hermetic: needs pinned rnsd + lxmf; run in the reticulum-spike CI lane"]
 async fn a_peer_is_heard_within_about_a_minute_of_a_station_restart() {
     let work = tempfile::tempdir().unwrap();
-    let mut link = link(work.path(), "restart", 37440).await;
+    let mut link = link(work.path(), "restart").await;
     let (a, b) = (
         new_adapter_identity(&link.dir_a).await,
         new_adapter_identity(&link.dir_b).await,
@@ -677,7 +677,7 @@ async fn a_peer_that_was_silent_for_a_long_time_is_heard_when_it_sends() {
             .unwrap_or(60),
     );
     let work = tempfile::tempdir().unwrap();
-    let link = link(work.path(), "silent", 37444).await;
+    let link = link(work.path(), "silent").await;
     let (a, b) = (
         new_adapter_identity(&link.dir_a).await,
         new_adapter_identity(&link.dir_b).await,
@@ -704,7 +704,7 @@ async fn a_peer_that_was_silent_for_a_long_time_is_heard_when_it_sends() {
 #[ignore = "non-hermetic: needs pinned rnsd + lxmf; run in the reticulum-spike CI lane"]
 async fn a_new_sender_is_heard_while_forged_senders_flood_the_station() {
     let work = tempfile::tempdir().unwrap();
-    let link = link(work.path(), "forged", 37448).await;
+    let link = link(work.path(), "forged").await;
     let (a, b) = (
         new_adapter_identity(&link.dir_a).await,
         new_adapter_identity(&link.dir_b).await,
