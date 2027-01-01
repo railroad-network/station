@@ -140,7 +140,7 @@ pub struct Listed {
 }
 
 /// The station's word on the transactions it has and on the sender's sequence.
-/// `next` must be read before the transactions that `state` comes from, so that
+/// `next` must be read before the transactions that `listed` answers from, so that
 /// a number seen as used includes whichever record used it.
 pub struct StationWord<'a> {
     /// The sender's next number.
@@ -335,7 +335,7 @@ impl Numbering {
     /// Drops the records of finished payments (confirmed, or paid nothing)
     /// whose outbox row is gone, given the record hashes of the rows that
     /// remain. One still waiting stays until `sync` settles it.
-    pub fn forget_gone(&mut self, rows: &BTreeSet<[u8; 32]>) {
+    pub fn forget_finished(&mut self, rows: &BTreeSet<[u8; 32]>) {
         self.refused.retain(|r| {
             !matches!(r.held, Some(Held::Confirmed | Held::PaidNothing))
                 || rows.contains(&r.signed.record_hash)
@@ -536,15 +536,15 @@ mod tests {
     #[test]
     fn only_a_finished_payment_goes_with_its_row() {
         let mut numbering = one_refused();
-        numbering.forget_gone(&BTreeSet::new());
+        numbering.forget_finished(&BTreeSet::new());
         assert_eq!(numbering.refused.len(), 1, "it may still be admitted");
         listed(&mut numbering, "pending", 0);
-        numbering.forget_gone(&BTreeSet::new());
+        numbering.forget_finished(&BTreeSet::new());
         assert_eq!(numbering.refused.len(), 1, "it may still be confirmed");
         listed(&mut numbering, "confirmed", 0);
-        numbering.forget_gone(&BTreeSet::from([[1; 32]]));
+        numbering.forget_finished(&BTreeSet::from([[1; 32]]));
         assert_eq!(numbering.refused.len(), 1);
-        numbering.forget_gone(&BTreeSet::new());
+        numbering.forget_finished(&BTreeSet::new());
         assert_eq!(numbering.refused, []);
     }
 

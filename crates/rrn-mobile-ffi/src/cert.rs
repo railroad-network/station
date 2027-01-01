@@ -438,6 +438,7 @@ fn decode_proposal(bytes: &[u8]) -> Option<SignedPayload<TransactionProposal>> {
 mod tests {
     use super::*;
     use rrn_crypto::keypair::Keypair as CoreKeypair;
+    use rrn_ledger::engine::CLOCK_SKEW_TOLERANCE_SECS;
     use rrn_ledger::escrow::RequestId;
 
     /// A station-signed certificate for `member` with `cap`, and its envelope.
@@ -711,7 +712,7 @@ mod tests {
     fn an_expired_certificate_is_refused() {
         let s = scene();
         // A proposal whose own window comfortably outlasts the certificate, so it
-        // is the *certificate* expiry that fires at now = 5001 (> cert 5000).
+        // is the *certificate* expiry that fires past its 5000 and the skew.
         let proposal = proposal_sign_with_certificate(
             s.member.clone(),
             s.receiver.to_string(),
@@ -729,7 +730,7 @@ mod tests {
             vec![],
             s.receiver.to_string(),
             s.station_pk(),
-            5_301,
+            5_000 + CLOCK_SKEW_TOLERANCE_SECS + 1,
         );
         assert!(matches!(verdict, OfflineSpendVerdict::CertExpired));
     }
@@ -737,9 +738,9 @@ mod tests {
     #[test]
     fn a_proposal_past_its_own_expiry_is_refused() {
         let s = scene();
-        // The default `spend` helper sets expires_at = 9000; at now = 9301, past
-        // the clock-skew tolerance, the proposal itself has elapsed even though the certificate is still valid,
-        // so the station would refuse it — reported distinctly from CertExpired.
+        // The default `spend` helper sets expires_at = 9000. Past that and the
+        // clock-skew tolerance the proposal itself has elapsed, which is
+        // reported before the certificate's expiry.
         let proposal = spend(&s.member, &s.receiver, &s.cert.cert_id, 200, 0);
         let verdict = offline_spend_verify(
             s.cert_bytes.clone(),
@@ -747,7 +748,7 @@ mod tests {
             vec![],
             s.receiver.to_string(),
             s.station_pk(),
-            9_301,
+            9_000 + CLOCK_SKEW_TOLERANCE_SECS + 1,
         );
         assert!(matches!(verdict, OfflineSpendVerdict::ProposalExpired));
     }

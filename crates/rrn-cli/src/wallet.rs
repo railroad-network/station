@@ -3129,7 +3129,7 @@ impl Wallet {
         // Reclaim the acked prefix, keeping the chain contiguous.
         store.prune_acked(&author)?;
         let mut numbering = self.numbering()?;
-        numbering.forget_gone(
+        numbering.forget_finished(
             &store
                 .all_rows(&author)?
                 .iter()
@@ -3211,8 +3211,6 @@ impl Wallet {
         self.set_meta(K_NONCE_CURSOR, &numbering.cursor.to_string())
     }
 
-    /// The rows that pay someone: a proposal of either sort, or a confirmation
-    /// of a payment request.
     fn payments(&self, rows: &[OutboxRow]) -> Result<Vec<Payment>> {
         let mut payments = Vec::new();
         for row in rows {
@@ -3224,14 +3222,13 @@ impl Wallet {
                 payments.push(Payment {
                     signed,
                     // An abandoned copy already carried can still be admitted.
-                    open: matches!(row.acked_outcome, None | Some(AckOutcome::Abandoned)),
+                    unanswered: matches!(row.acked_outcome, None | Some(AckOutcome::Abandoned)),
                 });
             }
         }
         Ok(payments)
     }
 
-    /// What the confirmation in `row` pays, if it confirms a payment request.
     fn request_payment(&self, row: &OutboxRow, tx_id: String) -> Result<Option<Signed>> {
         let Some(json) = self.meta(&request_key(&tx_id))? else {
             return Ok(None);
@@ -3263,7 +3260,7 @@ impl Wallet {
     ) -> Result<()> {
         let (never, pending): (Vec<Signed>, Vec<Signed>) = payments
             .iter()
-            .filter(|p| p.open)
+            .filter(|p| p.unanswered)
             .map(|p| p.signed.clone())
             .partition(|s| oversize.contains_key(&s.record_hash));
         let outcomes: Vec<([u8; 32], Disposition)> = outcomes
@@ -3736,14 +3733,11 @@ fn signed_record_envelope<T: Clone + Into<CBOR>>(signed: &SignedPayload<T>) -> V
     CBOR::from(m).to_cbor_data()
 }
 
-/// A paying record of this wallet.
 struct Payment {
     signed: Signed,
-    /// Its row still awaits the station's answer.
-    open: bool,
+    unanswered: bool,
 }
 
-/// What a confirmation of a payment request pays.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RequestFacts {
     receiver: String,
@@ -3751,24 +3745,20 @@ struct RequestFacts {
     expires_at: i64,
 }
 
-/// The wallet-meta key for the [`RequestFacts`] of the request `tx_id`.
 fn request_key(tx_id: &str) -> String {
     format!("request:{tx_id}")
 }
 
-/// The record an outbox row wraps, as its canonical bytes.
 fn wrapped_record(row: &OutboxRow) -> Option<Vec<u8>> {
     let envelope: EntryEnvelope =
         rrn_crypto::serialize::from_canonical_bytes(&row.envelope).ok()?;
     Some(envelope.to_signed().ok()?.payload.record_bytes)
 }
 
-/// The proposal an outbox row wraps, if it wraps one.
 fn proposal_of(row: &OutboxRow) -> Option<TransactionProposal> {
     rrn_crypto::serialize::from_canonical_bytes(&wrapped_record(row)?).ok()
 }
 
-/// The transaction an outbox row's confirmation confirms, if it is one.
 fn confirmed_id(row: &OutboxRow) -> Option<String> {
     let confirmation: TransactionConfirmation =
         rrn_crypto::serialize::from_canonical_bytes(&wrapped_record(row)?).ok()?;
@@ -3792,7 +3782,6 @@ fn signed_facts(row: &OutboxRow, proposal: &TransactionProposal) -> Signed {
     }
 }
 
-/// What the member can do about a refused payment that blocks a new one.
 fn lifts_when(blocker: &Refused) -> String {
     match blocker.signed.kind {
         Kind::Ordinary { number, .. } => format!(
@@ -3829,7 +3818,6 @@ fn blocked_message(blocker: &Refused, remedy: &str, now: i64) -> String {
     )
 }
 
-/// Which sort of payment a refused one was.
 fn which(r: &Refused) -> String {
     match r.signed.kind {
         Kind::Ordinary { number, .. } => format!("number {number}"),

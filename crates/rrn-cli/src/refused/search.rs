@@ -74,8 +74,8 @@ impl Scene {
     /// what stops the second.
     fn cap(self) -> i64 {
         match self {
-            Scene::SlowClock => 600,
-            _ => 300,
+            Scene::SlowClock => 2 * AMOUNTS[0],
+            _ => AMOUNTS[0],
         }
     }
 }
