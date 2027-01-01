@@ -2208,8 +2208,8 @@ impl Wallet {
         // Last, once everything is kept, and never fatal: a payment reported as
         // failed because nothing read the warning would be paid again.
         if amount_centi > 0 {
-            for earlier in open.iter().filter(|o| o.receiver == receiver_text) {
-                let _ = writeln!(std::io::stderr(), "{}", earlier.warning());
+            for line in open_payments::warnings(&open, &receiver_text) {
+                let _ = writeln!(std::io::stderr(), "{line}");
             }
         }
 
@@ -3899,13 +3899,17 @@ impl Wallet {
             .map(|p| hex(&p.id.to_bytes()))
             .collect();
         open.retain(|o| {
+            let on_record = numbering.refused.iter().find(|r| r.signed.tx_id == o.tx_id);
+            // The station took it after all, though its row still says refused
+            // and the guard no longer blocks.
+            let held = on_record.is_some_and(|r| r.held.is_some());
             // The refused-payment guard speaks for an ordinary one. A
             // certificate-backed one it holds can still be admitted and
             // confirmed, so it stays.
-            let guarded = numbering.refused.iter().any(|r| {
-                r.held.is_none() && r.signed.number().is_some() && r.signed.tx_id == o.tx_id
-            });
-            o.is_live(now) && (o.at_station || !(guarded || refused_rows.contains(&o.tx_id)))
+            let guarded =
+                on_record.is_some_and(|r| r.held.is_none() && r.signed.number().is_some());
+            o.is_live(now)
+                && (o.at_station || held || !(guarded || refused_rows.contains(&o.tx_id)))
         });
         Ok(open)
     }

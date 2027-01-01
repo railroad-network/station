@@ -6128,6 +6128,40 @@ async fn a_payment_the_station_refused_for_good_is_not_named() {
     h.shutdown().await;
 }
 
+/// The refused row goes on saying refused after the station takes a carried
+/// copy, and the refused-payment guard no longer blocks then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_payment_the_station_then_takes_is_named_before_any_sync() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    let copy = last_record(&home).await;
+    // Refused while the member is not enrolled.
+    let refused = paper_receipt(&h, &home).await;
+    wjson(
+        &home,
+        &["receipts", "apply", "--in", refused.to_str().unwrap()],
+    )
+    .await;
+    assert_eq!(refused_on_record(&home).await, 1);
+
+    pair_and_confirm(&h, &home, &member).await;
+    let taken = dir.path().join("taken.txt");
+    let answer = courier_delivers(&h, &copy).await;
+    std::fs::write(&taken, sealed_to(&home, &answer)).unwrap();
+    wjson(
+        &home,
+        &["receipts", "apply", "--in", taken.to_str().unwrap()],
+    )
+    .await;
+
+    let said = wsaid(&home, &["pay", &h.station_addr, "2.00"]).await;
+
+    assert!(warned_of(&said, "1.00 Commons", "warning"), "{said}");
+    h.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_payment_another_copy_made_is_said_after_a_sync() {
     let h = Harness::start(false).await;

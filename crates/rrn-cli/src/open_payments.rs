@@ -19,6 +19,26 @@ use serde::{Deserialize, Serialize};
 use crate::display;
 use crate::refused::utc;
 
+/// The most payments one `pay` names, and the most of a memo it repeats. A
+/// standard error nobody is reading must not fill and stall a signed payment.
+const NAMED: usize = 5;
+const MEMO_SHOWN: usize = 80;
+
+/// What `pay` says after signing another payment to `receiver`: the newest
+/// payments to them still open, then how many more there are.
+pub(crate) fn warnings(open: &[Open], receiver: &str) -> Vec<String> {
+    let mut theirs: Vec<&Open> = open.iter().filter(|o| o.receiver == receiver).collect();
+    theirs.sort_by_key(|o| std::cmp::Reverse(o.signed_at));
+    let more = theirs.len().saturating_sub(NAMED);
+    let mut lines: Vec<String> = theirs.into_iter().take(NAMED).map(Open::warning).collect();
+    if more > 0 {
+        lines.push(format!(
+            "warning: and {more} more payments to them with no confirmation this wallet knows of."
+        ));
+    }
+    lines
+}
+
 /// One payment with no confirmation this wallet knows of.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Open {
@@ -57,10 +77,13 @@ impl Open {
         now <= self.expires_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS)
     }
 
-    /// What `pay` says of it after signing another payment to its receiver.
-    pub(crate) fn warning(&self) -> String {
+    fn warning(&self) -> String {
         let memo = self.memo.as_deref().map_or_else(String::new, |memo| {
-            format!(", memo \"{}\"", display::one_line(memo))
+            let mut shown: String = memo.chars().take(MEMO_SHOWN).collect();
+            if shown.len() < memo.len() {
+                shown.push('…');
+            }
+            format!(", memo \"{}\"", display::one_line(&shown))
         });
         let standing = if self.at_station {
             "was still unconfirmed at your last sync"
@@ -100,4 +123,35 @@ pub(crate) fn synced(rows: &[TransactionRow], undelivered: Vec<Open>) -> Vec<Ope
         .into_iter()
         .filter(|open| !listed.contains(open.tx_id.as_str()));
     at_station.chain(on_the_way).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(receiver: &str, signed_at: i64, memo: &str) -> Open {
+        Open {
+            tx_id: signed_at.to_string(),
+            receiver: receiver.to_string(),
+            amount_centi: 100,
+            memo: Some(memo.to_string()),
+            signed_at,
+            expires_at: i64::MAX,
+            at_station: false,
+        }
+    }
+
+    #[test]
+    fn the_warning_stays_small_however_much_is_open() {
+        let long = "\u{202e}".repeat(2_000);
+        let listed: Vec<Open> = (0..500).map(|at| open("them", at, &long)).collect();
+
+        let lines = warnings(&listed, "them");
+
+        assert_eq!(lines.len(), NAMED + 1);
+        assert!(lines[NAMED].contains("and 495 more"), "{}", lines[NAMED]);
+        let bytes: usize = lines.iter().map(String::len).sum();
+        assert!(bytes < 8_192, "{bytes}");
+        assert!(warnings(&listed, "someone else").is_empty());
+    }
 }
