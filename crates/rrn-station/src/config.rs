@@ -84,8 +84,8 @@ pub struct StationConfig {
     /// default, ADR-0013).
     #[serde(default)]
     pub sidecar: SidecarSection,
-    /// LoRa airtime budget for the Reticulum transport (optional; defaults to the
-    /// design's ~250 B/s raw at 1% duty).
+    /// LoRa airtime budget for the Reticulum transport (optional; by default the
+    /// pace follows the radio settings, with no duty cycle).
     #[serde(default)]
     pub lora: LoraSection,
     /// SMS carrier (optional; disabled by default). A member's paired phone
@@ -261,21 +261,22 @@ impl SmsSection {
 
 /// `[lora]` — the airtime budget the Reticulum transport paces to.
 ///
-/// LoRa's honest ceiling is ~250 raw bytes/second, and regional duty-cycle rules
-/// cut *sustained* throughput far lower (design overview §10.3). The station paces
-/// to `sustained = raw_bytes_per_sec × duty_cycle_percent / 100`, prioritizing
-/// money over governance over bulk (`rrn_protocol::airtime`). Code takes numbers;
-/// the per-geography duty-cycle table is the operator runbook's job.
+/// The station paces the frames it hands Reticulum, money before governance
+/// before bulk (`rrn_protocol::airtime`), so the radio's queue does not
+/// overflow. No duty cycle limits it unless the operator sets one (ADR-0013).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LoraSection {
-    /// Raw carrier throughput in bytes/second before the duty cycle. Defaults to
-    /// 250 (the design's LoRa figure).
-    #[serde(default = "default_raw_bytes_per_sec")]
-    pub raw_bytes_per_sec: f64,
-    /// Duty-cycle **percentage** (`1.0` = 1%). Defaults to 1.0 — the conservative
-    /// EU-868-style ceiling; a laxer region raises it.
-    #[serde(default = "default_duty_cycle_percent")]
-    pub duty_cycle_percent: f64,
+    /// Frame bytes a second the station paces to, before any duty cycle. Absent,
+    /// it is worked out from `[lora.rnode]`'s spreading factor, bandwidth and
+    /// coding rate, or their defaults without a radio section.
+    #[serde(default)]
+    pub raw_bytes_per_sec: Option<f64>,
+    /// The share of time the radio may be on air, as a **percentage** (`1.0` =
+    /// 1%). For an operator who has to follow a local transmit rule: it slows
+    /// the pace and becomes the radio's own airtime limit in a Reticulum config
+    /// the station generates. Absent, there is no limit.
+    #[serde(default)]
+    pub duty_cycle_percent: Option<f64>,
     /// Token-bucket burst ceiling in bytes — the largest catch-up burst after an
     /// idle period, and the largest single frame the budget can ever pass. Must be
     /// ≥ the carrier's frame size. Defaults to 500.
@@ -369,12 +370,6 @@ fn default_push_ttl_secs() -> i64 {
     7 * 24 * 60 * 60
 }
 
-fn default_raw_bytes_per_sec() -> f64 {
-    250.0
-}
-fn default_duty_cycle_percent() -> f64 {
-    1.0
-}
 fn default_burst_bytes() -> u32 {
     500
 }
@@ -385,8 +380,8 @@ fn default_lora_frame_bytes() -> usize {
 impl Default for LoraSection {
     fn default() -> Self {
         Self {
-            raw_bytes_per_sec: default_raw_bytes_per_sec(),
-            duty_cycle_percent: default_duty_cycle_percent(),
+            raw_bytes_per_sec: None,
+            duty_cycle_percent: None,
             burst_bytes: default_burst_bytes(),
             frame_bytes: default_lora_frame_bytes(),
             adapter_script: None,
@@ -402,11 +397,31 @@ impl LoraSection {
     /// The [`AirtimeBudget`](rrn_protocol::airtime::AirtimeBudget) this section
     /// describes.
     pub fn budget(&self) -> rrn_protocol::airtime::AirtimeBudget {
-        rrn_protocol::airtime::AirtimeBudget::from_duty_cycle(
-            self.raw_bytes_per_sec,
-            self.duty_cycle_percent,
-            self.burst_bytes,
-        )
+        let percent = self.duty_cycle_percent.unwrap_or(100.0);
+        let sustained_bytes_per_sec = match self.raw_bytes_per_sec {
+            Some(raw) => raw * percent / 100.0,
+            None => {
+                let rates = self.frame_rates();
+                (rates.on_air_bytes_per_sec * percent / 100.0)
+                    .min(rates.shared_channel_bytes_per_sec)
+            }
+        };
+        rrn_protocol::airtime::AirtimeBudget {
+            sustained_bytes_per_sec,
+            burst_bytes: self.burst_bytes,
+        }
+    }
+
+    fn frame_rates(&self) -> crate::lora_airtime::FrameRates {
+        let (spreading_factor, bandwidth_hz, coding_rate) = self.rnode.as_ref().map_or(
+            (
+                default_lora_spreading_factor(),
+                default_lora_bandwidth_hz(),
+                default_lora_coding_rate(),
+            ),
+            |r| (r.spreading_factor, r.bandwidth_hz, r.coding_rate),
+        );
+        crate::lora_airtime::frame_rates(spreading_factor, bandwidth_hz, coding_rate)
     }
 }
 
@@ -1249,26 +1264,50 @@ mod tests {
         );
     }
 
-    #[test]
-    fn lora_defaults_and_budget() {
-        let text = r#"
-            [network]
-            listen = "127.0.0.1:7411"
-        "#;
-        let cfg = StationConfig::parse(text, &p()).unwrap();
-        assert_eq!(cfg.lora.raw_bytes_per_sec, 250.0);
-        assert_eq!(cfg.lora.duty_cycle_percent, 1.0);
-        assert_eq!(cfg.lora.burst_bytes, 500);
-        assert_eq!(cfg.lora.frame_bytes, 480);
-        // 250 raw × 1% = 2.5 sustained B/s.
-        assert_eq!(cfg.lora.budget().sustained_bytes_per_sec, 2.5);
+    fn lora_pace(lora: &str) -> f64 {
+        let text = format!("[network]\nlisten = \"127.0.0.1:7411\"\n{lora}");
+        let cfg = StationConfig::parse(&text, &p()).unwrap();
+        cfg.lora.budget().sustained_bytes_per_sec
+    }
 
-        let overridden = StationConfig::parse(
-            "[network]\nlisten = \"127.0.0.1:7411\"\n[lora]\nduty_cycle_percent = 10.0\nraw_bytes_per_sec = 300.0\n",
-            &p(),
+    fn radio(spreading_factor: u8) -> String {
+        format!(
+            "[lora.rnode]\nport = \"/dev/ttyUSB0\"\nfrequency_hz = 915000000\n\
+             tx_power_dbm = 5\nspreading_factor = {spreading_factor}\n"
         )
-        .unwrap();
-        assert_eq!(overridden.lora.budget().sustained_bytes_per_sec, 30.0);
+    }
+
+    #[test]
+    fn by_default_the_station_paces_to_what_its_radio_settings_carry() {
+        let default = lora_pace("");
+        assert!((74.0..75.0).contains(&default), "{default}");
+        assert_eq!(lora_pace(&radio(8)), default);
+        let (fast, slow) = (lora_pace(&radio(7)), lora_pace(&radio(12)));
+        assert!((129.0..130.0).contains(&fast), "{fast}");
+        assert!((5.0..6.0).contains(&slow), "{slow}");
+    }
+
+    #[test]
+    fn a_duty_cycle_takes_its_share_of_the_radios_time() {
+        let one_percent = lora_pace("[lora]\nduty_cycle_percent = 1.0\n");
+        assert!((1.86..1.88).contains(&one_percent), "{one_percent}");
+    }
+
+    #[test]
+    fn a_duty_cycle_never_makes_the_station_faster() {
+        assert_eq!(
+            lora_pace("[lora]\nduty_cycle_percent = 100.0\n"),
+            lora_pace("")
+        );
+    }
+
+    #[test]
+    fn the_operators_own_rate_wins() {
+        assert_eq!(lora_pace("[lora]\nraw_bytes_per_sec = 300.0\n"), 300.0);
+        assert_eq!(
+            lora_pace("[lora]\nduty_cycle_percent = 10.0\nraw_bytes_per_sec = 300.0\n"),
+            30.0
+        );
     }
 
     #[test]

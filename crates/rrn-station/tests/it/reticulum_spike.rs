@@ -355,9 +355,8 @@ fn adapter_script() -> PathBuf {
 
 /// Writes a station `config.toml` that supervises `rnsd` against a **pre-written**
 /// Reticulum config dir and runs the DTN transport over the production adapter.
-/// The airtime budget is a wire-speed one: at the LoRa default (2.5 B/s) the
-/// bundle alone takes about four minutes to pace out, so the test would measure
-/// the pacer instead of the Reticulum round trip.
+/// The airtime budget is a wire-speed one: at a radio's pace the test would
+/// measure the pacer instead of the Reticulum round trip.
 fn write_station_config(data_dir: &Path, reticulum_dir: &Path) {
     let text = format!(
         "[network]\nlisten = \"127.0.0.1:0\"\n\n\

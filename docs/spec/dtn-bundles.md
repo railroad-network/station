@@ -279,7 +279,8 @@ either rejects a receipt carrying that slug.
 ## 7. Constrained-carrier transport (ADR-0013, ADR-0026)
 
 When bundles and receipts move over a *constrained* carrier — the Reticulum
-sidecar, and behind it LoRa at ~250 B/s — three things ride on top of the framing
+sidecar, and behind it LoRa, from a few bytes to a few thousand a second — three
+things ride on top of the framing
 layer (`rrn_protocol::framing`). All of this is carrier-agnostic: it moves
 opaque frames and never inspects a sealed/signed payload.
 
@@ -317,16 +318,20 @@ the round-trip test surfaced): (a) the sender **dedups** in-flight data chunks a
 outstanding `RequestMissing` frames, so a receiver re-requesting faster than the
 carrier can drain cannot pile duplicate frames into the pacer (queued acks are
 deduped the same way); (b) the sender
-**pokes** the first chunk of any un-acked payload on a timer, which rescues a
-payload whose only/first chunk was lost — the receiver never saw it, so it cannot
+**pokes** the first chunk of any un-acked payload once it has waited since it
+last handed the carrier a chunk of it (as long as the first request wait below),
+which rescues a payload whose only/first chunk was lost — the receiver never saw it, so it cannot
 request it. `Ack` lets the sender free its retransmit cache promptly.
 
 Three bounds keep a forger from turning these frames into an airtime sink:
 
-- **Request backoff and cap.** The receiver re-asks for a partial's missing
-  chunks after `resend_interval_secs` (30 s), doubling the wait after each
+- **Request backoff and cap.** The receiver asks for a partial's missing
+  chunks once it has waited without a new one for `resend_interval_secs` (30 s),
+  or for the time its own pace takes to send two full frames if that is longer,
+  since a chunk queued behind a busy or slow carrier is late, not lost. It
+  doubles the wait after each
   request that brought no new chunk, up to 30 minutes
-  (`MAX_REQUEST_BACKOFF_SECS`). After eight requests with no progress
+  (`MAX_REQUEST_BACKOFF_SECS`, which also caps the first wait). After eight requests with no progress
   (`MAX_REQUESTS_PER_PAYLOAD`) it stops asking but keeps tracking the partial, so
   a duplicate chunk cannot re-arm it; a new chunk resets the count. A request
   that never went on air does not count: one the control queue dropped is always
@@ -361,7 +366,10 @@ format is unchanged.
 ### 7.3 Airtime pacing
 
 Outbound frames pass through a token-bucket **`PacedSender`** at the carrier's
-sustained rate (`[lora] raw_bytes_per_sec × duty_cycle_percent`), drained in
+sustained rate (`[lora] raw_bytes_per_sec`, by default half of what the radio
+settings carry; under a `duty_cycle_percent`, that share of what a second on air
+carries, and never more than the default; an operator's own figure takes the
+percentage off), drained in
 **strict priority**: `Economic` (tx/cert/receipt) before `Governance`
 (gov/dispute) before `Bulk` (everything else). A bundle is paced at the highest
 priority among its records, so a station assembles single-class bundles for a
@@ -370,7 +378,7 @@ and never starved; bulk yields (oldest-dropped, starvable) by design.
 
 A fourth queue, the **control lane**, carries `RequestMissing` and `Ack` frames and
 every receipt sent in reply to an inbound bundle. All four share the one token
-bucket, so the duty-cycle ceiling is unchanged. A control credit meter gains
+bucket, so the sustained rate is unchanged. A control credit meter gains
 `CONTROL_SHARE_PERCENT` (20 %) of the tokens each refill adds to the bucket,
 capped at the burst. The
 control head goes first when the bucket holds enough tokens and either the credit
@@ -393,6 +401,10 @@ re-issues its stored receipt, with the original `received_at`. A delayed receipt
 When the carrier drops a frame before transmission (the LXMF adapter cannot
 recall the destination identity), it reports the frame back and the station
 refunds its airtime and clears its in-flight key, so the retry is not suppressed.
+The adapter does the same for a copy of a frame LXMF has not finished sending: on
+a busy channel the station's re-send often arrives while the first copy still
+waits, and a second would only spend airtime. Once LXMF gives a message up, the
+next re-send is taken.
 
 ### 7.4 Transport binding — `rrn.net.binding`
 

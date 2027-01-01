@@ -224,3 +224,27 @@ rather than an imagined one.
 - [`docs/threat-model.md`](../threat-model.md) — to gain a Reticulum-transport
   section (initiator anonymity, truncated-hash addressing, unaudited transport
   crypto, announce-budget) when integration lands
+
+## Clarification (2026-12-31) — by default nothing limits the radio
+
+The network is meant to work where no authority is left to set or enforce a
+transmit rule, so by default a station uses all the radio time the channel can
+carry: its generated Reticulum config sets no airtime limit, and its pace takes
+no percentage off. `[lora] duty_cycle_percent` stays, for an operator who has to
+follow a local rule; set, it slows the station's pace and becomes the radio's own
+airtime limit.
+
+What stays is what the shared channel needs whatever any rule says:
+
+- **Announcements about every ten minutes**, so that others learn the way to a
+  station. More often would spend time that payments need.
+- **Money before governance before bulk**, so a listing never delays a payment.
+- **Destinations taking turns** in the control lane, so one peer cannot hold up
+  another's receipt.
+- **Bounded logs**, since anyone in range can make Reticulum write one.
+- **Bounds on what a stranger can make the station send** (the control lane's
+  share, capped requests and re-sends, limited path requests, Reticulum's cap on
+  repeated announcements), because the channel is shared and inventing a
+  stranger costs nothing.
+- **A pace worked out from the radio settings**, because a radio drops in
+  silence what is handed to it faster than it can send.

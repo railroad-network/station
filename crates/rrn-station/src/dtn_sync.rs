@@ -200,7 +200,7 @@ pub const MAX_REQUESTS_PER_PAYLOAD: u32 = 8;
 /// The ceiling on the doubling retry interval for requests and pokes.
 pub const MAX_REQUEST_BACKOFF_SECS: i64 = 1_800;
 /// How long a partial received over the live carrier is kept: 6 h is about
-/// 54 KB at the 2.5 B/s LoRa default, more than any radio-sized bundle.
+/// 40 KB at SF8 held to a 1 % duty cycle, more than any radio-sized bundle.
 /// Courier and paper reassembly keep [`ReassemblerConfig::default`]'s 7 days.
 pub const LIVE_PARTIAL_TTL_SECS: i64 = 21_600;
 /// The most partials tracked at once over the live carrier.
@@ -225,9 +225,11 @@ fn backoff_secs(base: i64, doublings: u32) -> i64 {
 /// Tuning for a [`DtnSyncer`].
 #[derive(Clone, Copy, Debug)]
 pub struct SyncConfig {
-    /// The base interval (seconds) at which the receiver re-asks for a payload's
-    /// still-missing chunks and the sender pokes an un-acked payload; each
-    /// unanswered retry doubles it, up to [`MAX_REQUEST_BACKOFF_SECS`].
+    /// The least base wait (seconds) before the receiver asks for a payload's
+    /// still-missing chunks, counted from the last new one, and before the sender
+    /// pokes an un-acked payload. [`DtnSyncer::new`] raises it to the time the
+    /// pace takes to send two full frames. Each unanswered retry doubles it, and
+    /// no wait goes past [`MAX_REQUEST_BACKOFF_SECS`].
     pub resend_interval_secs: i64,
     /// How long (seconds) the sender keeps a paced payload's chunks for
     /// retransmit before giving up, if never acked. Replies use
@@ -275,29 +277,28 @@ struct CachedSend {
     /// that has gone silent is *eventually* abandoned. Our own pokes do **not**
     /// refresh it (or the cache would live forever — a real bug).
     last_activity_at: i64,
-    /// When we last poked (re-sent the first chunk of) this payload — the poke
-    /// cadence anchor, distinct from the TTL anchor above.
-    last_poke_at: i64,
+    last_sent_or_considered_at: i64,
     pokes: u32,
 }
 
 struct InboundState {
     source: Endpoint,
-    last_request_at: i64,
+    last_progress_or_request_at: i64,
     requests_since_progress: u32,
     carrier_drops_given_back: u32,
-    missing_at_last_request: usize,
+    missing_seen: usize,
 }
 
 impl InboundState {
-    /// Restarts the request count when chunks arrived since the last request.
     /// Only a shrinking `missing` counts: a duplicate chunk does not re-arm a
     /// payload that has spent its cap.
-    fn reset_on_progress(&mut self, missing_now: usize) {
-        if missing_now < self.missing_at_last_request {
+    fn restart_wait_on_progress(&mut self, missing_now: usize, now: i64) {
+        if missing_now < self.missing_seen {
             self.requests_since_progress = 0;
             self.carrier_drops_given_back = 0;
+            self.last_progress_or_request_at = now;
         }
+        self.missing_seen = missing_now;
     }
 
     /// Returns a request that never went on air to the count. A request the
@@ -340,8 +341,11 @@ pub struct DtnSyncer<T: FrameTransport> {
 impl<T: FrameTransport> DtnSyncer<T> {
     /// Builds a syncer over `transport`, pacing to `budget`. The pacer's clock is
     /// seeded at `now`.
-    pub fn new(transport: T, budget: AirtimeBudget, config: SyncConfig, now: i64) -> Self {
+    pub fn new(transport: T, budget: AirtimeBudget, mut config: SyncConfig, now: i64) -> Self {
         let max_frame_bytes = transport.profile().max_frame_bytes;
+        let two_frames_secs =
+            (2.0 * max_frame_bytes as f64 / budget.sustained_bytes_per_sec).ceil() as i64;
+        config.resend_interval_secs = config.resend_interval_secs.max(two_frames_secs);
         DtnSyncer {
             sender: PacedSender::with_caps(budget, config.queue_caps, now),
             reassembler: Reassembler::new(config.reassembler),
@@ -501,7 +505,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
                 chunks: chunks.clone(),
                 lane,
                 last_activity_at: now,
-                last_poke_at: now,
+                last_sent_or_considered_at: now,
                 pokes: 0,
             },
         );
@@ -551,6 +555,11 @@ impl<T: FrameTransport> DtnSyncer<T> {
             .pump(now, |to, frame| outgoing.push((to, frame)));
         for (to, frame) in outgoing {
             self.forget_in_flight(&to, &frame);
+            if let Some(cached) = framing::frame_payload_id(&frame)
+                .and_then(|pid| self.outbound.get_mut(&(to.clone(), pid)))
+            {
+                cached.last_sent_or_considered_at = now;
+            }
             let _ = self.transport.send(&to, frame);
         }
         for (to, frame) in self.transport.poll_dropped()? {
@@ -596,10 +605,10 @@ impl<T: FrameTransport> DtnSyncer<T> {
                                 {
                                     self.inbound.entry(pid).or_insert(InboundState {
                                         source: from.clone(),
-                                        last_request_at: i64::MIN,
+                                        last_progress_or_request_at: now,
                                         requests_since_progress: 0,
                                         carrier_drops_given_back: 0,
-                                        missing_at_last_request: usize::MAX,
+                                        missing_seen: usize::MAX,
                                     });
                                 }
                             }
@@ -740,8 +749,8 @@ impl<T: FrameTransport> DtnSyncer<T> {
                     continue;
                 }
             };
-            state.reset_on_progress(missing.len());
-            let due = now.saturating_sub(state.last_request_at)
+            state.restart_wait_on_progress(missing.len(), now);
+            let due = now.saturating_sub(state.last_progress_or_request_at)
                 >= backoff_secs(interval, state.requests_since_progress);
             if state.requests_since_progress >= MAX_REQUESTS_PER_PAYLOAD
                 || !due
@@ -751,9 +760,8 @@ impl<T: FrameTransport> DtnSyncer<T> {
             {
                 continue;
             }
-            state.last_request_at = now;
+            state.last_progress_or_request_at = now;
             state.requests_since_progress += 1;
-            state.missing_at_last_request = missing.len();
             missing.truncate(cap);
             requests.push((state.source.clone(), *pid, missing));
         }
@@ -772,7 +780,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
     }
 
     fn poke_due(&self, c: &CachedSend, now: i64) -> bool {
-        now.saturating_sub(c.last_poke_at)
+        now.saturating_sub(c.last_sent_or_considered_at)
             >= backoff_secs(self.config.resend_interval_secs, c.pokes)
     }
 
@@ -798,7 +806,7 @@ impl<T: FrameTransport> DtnSyncer<T> {
                 }
             }
             if let Some(c) = self.outbound.get_mut(&(to, pid)) {
-                c.last_poke_at = now;
+                c.last_sent_or_considered_at = now;
                 if poked {
                     c.pokes = c.pokes.saturating_add(1);
                 }
@@ -1019,6 +1027,15 @@ mod tests {
         let mut got = None;
         let mut a_acked = false;
         for now in 1..=20000 {
+            if got.is_none() && now % LoraSection::default().push_rescan_secs == 0 {
+                assert!(a.send(
+                    &ep_b,
+                    PayloadKind::Bundle,
+                    &payload,
+                    Priority::Economic,
+                    now
+                ));
+            }
             for c in a.tick(now).unwrap() {
                 let _ = c;
             }
@@ -1089,6 +1106,160 @@ mod tests {
         );
     }
 
+    struct QueuedTransport {
+        air: LoopbackTransport,
+        queue: Mutex<std::collections::VecDeque<(Endpoint, Vec<u8>)>>,
+        chunks_taken: Mutex<usize>,
+        requests_taken: Mutex<usize>,
+    }
+
+    impl QueuedTransport {
+        fn put_one_on_air(&self) {
+            if let Some((to, frame)) = self.queue.lock().unwrap().pop_front() {
+                self.air.send(&to, frame).unwrap();
+            }
+        }
+    }
+
+    impl FrameTransport for QueuedTransport {
+        fn profile(&self) -> TransportProfile {
+            self.air.profile()
+        }
+        fn send(&self, to: &Endpoint, frame: Vec<u8>) -> Result<(), TransportError> {
+            if framing::frame_ids(&frame).is_some() {
+                *self.chunks_taken.lock().unwrap() += 1;
+            }
+            if matches!(
+                ControlFrame::decode(&frame),
+                Some(ControlFrame::RequestMissing { .. })
+            ) {
+                *self.requests_taken.lock().unwrap() += 1;
+            }
+            self.queue.lock().unwrap().push_back((to.clone(), frame));
+            Ok(())
+        }
+        fn poll_recv(&self) -> Result<Vec<(Endpoint, Vec<u8>)>, TransportError> {
+            self.air.poll_recv()
+        }
+    }
+
+    #[test]
+    fn chunks_still_queued_in_the_carrier_are_not_sent_again() {
+        let net = LoopbackNet::new(480);
+        let budget = AirtimeBudget {
+            sustained_bytes_per_sec: 1_000.0,
+            burst_bytes: 500,
+        };
+        let station = |name: &str| {
+            let carrier = QueuedTransport {
+                air: net.endpoint(name),
+                queue: Mutex::default(),
+                chunks_taken: Mutex::default(),
+                requests_taken: Mutex::default(),
+            };
+            DtnSyncer::new(carrier, budget, SyncConfig::default(), 0)
+        };
+        let (mut a, mut b) = (station("a"), station("b"));
+        let payload = vec![7u8; 2_000];
+        assert!(a.send(
+            &Endpoint::new("b"),
+            PayloadKind::Bundle,
+            &payload,
+            Priority::Economic,
+            0
+        ));
+        let chunks = framing::chunk(&[&[0x01][..], &payload].concat(), 480)
+            .unwrap()
+            .len();
+
+        let mut got = None;
+        for now in 1..=120 {
+            a.tick(now).unwrap();
+            got = b.tick(now).unwrap().pop().or(got);
+            if now % 4 == 0 {
+                a.transport().put_one_on_air();
+                b.transport().put_one_on_air();
+            }
+        }
+
+        assert_eq!(got.map(|c| c.bytes), Some(payload));
+        assert_eq!(a.outbound_cached(), 0, "acked");
+        assert_eq!(*a.transport().chunks_taken.lock().unwrap(), chunks);
+    }
+
+    #[test]
+    fn a_slow_radio_is_not_asked_for_chunks_it_has_had_no_time_to_send() {
+        let net = LoopbackNet::new(480);
+        // The default pace at SF12: a full frame every 84 s.
+        let budget = AirtimeBudget {
+            sustained_bytes_per_sec: 5.7,
+            burst_bytes: 500,
+        };
+        let station = |name: &str| {
+            let carrier = QueuedTransport {
+                air: net.endpoint(name),
+                queue: Mutex::default(),
+                chunks_taken: Mutex::default(),
+                requests_taken: Mutex::default(),
+            };
+            DtnSyncer::new(carrier, budget, SyncConfig::default(), 0)
+        };
+        let (mut a, mut b) = (station("a"), station("b"));
+        assert!(a.send(
+            &Endpoint::new("b"),
+            PayloadKind::Bundle,
+            &[7u8; 2_000],
+            Priority::Economic,
+            0
+        ));
+
+        let mut got = false;
+        for now in 1..=600 {
+            a.tick(now).unwrap();
+            got |= !b.tick(now).unwrap().is_empty();
+            a.transport().put_one_on_air();
+            b.transport().put_one_on_air();
+        }
+
+        assert!(got);
+        assert_eq!(*b.transport().requests_taken.lock().unwrap(), 0);
+        assert_eq!(*a.transport().chunks_taken.lock().unwrap(), 5);
+    }
+
+    #[test]
+    fn a_payload_is_not_poked_until_its_last_chunk_has_been_quiet() {
+        let net = LoopbackNet::new(480);
+        let budget = AirtimeBudget {
+            sustained_bytes_per_sec: 20.0,
+            burst_bytes: 500,
+        };
+        let mut a = DtnSyncer::new(net.endpoint("a"), budget, SyncConfig::default(), 0);
+        let gone = net.endpoint("gone");
+        assert!(a.send(
+            &Endpoint::new("gone"),
+            PayloadKind::Bundle,
+            &[7u8; 2_000],
+            Priority::Economic,
+            0
+        ));
+
+        let mut arrived = Vec::new();
+        for now in 1..=300 {
+            a.tick(now).unwrap();
+            for (_, frame) in gone.poll_recv().unwrap() {
+                arrived.push((now, framing::frame_ids(&frame).unwrap().1));
+            }
+        }
+
+        let [(last, _), (poke, _)] = arrived[4..6] else {
+            panic!("no poke: {arrived:?}");
+        };
+        assert!(
+            poke - last >= 48,
+            "two full frames at this pace take 48 s: {arrived:?}"
+        );
+    }
+
     #[test]
     fn control_frame_roundtrips() {
         let req = ControlFrame::RequestMissing {
@@ -1113,15 +1284,23 @@ mod tests {
         assert_eq!(PayloadKind::from_tag(0xFF), None);
     }
 
+    fn scarce_lora() -> LoraSection {
+        LoraSection {
+            raw_bytes_per_sec: Some(250.0),
+            duty_cycle_percent: Some(1.0),
+            ..LoraSection::default()
+        }
+    }
+
     fn lora_station(cfg: SyncConfig) -> (DtnSyncer<LoopbackTransport>, LoopbackNet) {
-        let lora = LoraSection::default();
+        let lora = scarce_lora();
         let net = LoopbackNet::new(lora.frame_bytes);
         let station = DtnSyncer::new(net.endpoint("station"), lora.budget(), cfg, 0);
         (station, net)
     }
 
     fn chunks_of_20kb(n: u8) -> Vec<Vec<u8>> {
-        framing::chunk(&[n; 20_000], LoraSection::default().frame_bytes).unwrap()
+        framing::chunk(&[n; 20_000], scarce_lora().frame_bytes).unwrap()
     }
 
     fn requests_received(at: &LoopbackTransport) -> usize {
@@ -1142,7 +1321,7 @@ mod tests {
         let (mut station, net) = lora_station(SyncConfig::default());
         let mut peer = DtnSyncer::new(
             net.endpoint("peer"),
-            LoraSection::default().budget(),
+            scarce_lora().budget(),
             SyncConfig::default(),
             0,
         );
@@ -1209,7 +1388,7 @@ mod tests {
 
         evil.send(&to_station, chunks[1].clone()).unwrap();
         let mut after_progress = 0;
-        for now in day + 1..=day + 120 {
+        for now in day + 1..=day + 600 {
             station.tick(now).unwrap();
             after_progress += requests_received(&evil);
         }
@@ -1310,7 +1489,7 @@ mod tests {
         let evil = net.endpoint("evil");
         let honest = net.endpoint("honest");
         let to_station = Endpoint::new("station");
-        let chunks = framing::chunk(&[5; 1_200], LoraSection::default().frame_bytes).unwrap();
+        let chunks = framing::chunk(&[5; 1_200], scarce_lora().frame_bytes).unwrap();
         assert!(chunks.len() >= 3);
         honest.send(&to_station, chunks[0].clone()).unwrap();
         let mut during = 0;
@@ -1328,7 +1507,7 @@ mod tests {
     }
 
     fn one_chunk_payload(n: i64) -> Vec<u8> {
-        framing::chunk(&n.to_be_bytes(), LoraSection::default().frame_bytes)
+        framing::chunk(&n.to_be_bytes(), scarce_lora().frame_bytes)
             .unwrap()
             .swap_remove(0)
     }
@@ -1337,7 +1516,7 @@ mod tests {
         flood: impl Fn(i64) -> Option<Vec<u8>>,
     ) -> (Option<i64>, Option<i64>) {
         let (mut station, net) = lora_station(SyncConfig::default());
-        let lora = LoraSection::default();
+        let lora = scarce_lora();
         let mut honest = DtnSyncer::new(
             net.endpoint("honest"),
             lora.budget(),
@@ -1395,7 +1574,7 @@ mod tests {
         let (mut station, net) = lora_station(SyncConfig::default());
         let mut honest = DtnSyncer::new(
             net.endpoint("honest"),
-            LoraSection::default().budget(),
+            scarce_lora().budget(),
             SyncConfig::default(),
             0,
         );
@@ -1412,7 +1591,7 @@ mod tests {
         for now in 1..=3_600 {
             if period.is_some_and(|p| now % p == 0) {
                 let three_chunks = now.to_be_bytes().repeat(150);
-                let forged = framing::chunk(&three_chunks, LoraSection::default().frame_bytes)
+                let forged = framing::chunk(&three_chunks, scarce_lora().frame_bytes)
                     .unwrap()
                     .swap_remove(0);
                 evil.send(&to_station, forged).unwrap();
@@ -1444,7 +1623,7 @@ mod tests {
     fn one_chunk_bundle(n: i64) -> Vec<u8> {
         let mut tagged = vec![PayloadKind::Bundle.tag()];
         tagged.extend_from_slice(&n.to_be_bytes().repeat(8));
-        framing::chunk(&tagged, LoraSection::default().frame_bytes)
+        framing::chunk(&tagged, scarce_lora().frame_bytes)
             .unwrap()
             .swap_remove(0)
     }
@@ -1469,7 +1648,7 @@ mod tests {
                 self.inner.poll_recv()
             }
         }
-        let lora = LoraSection::default();
+        let lora = scarce_lora();
         let net = LoopbackNet::new(lora.frame_bytes);
         let gate = Gate {
             inner: net.endpoint("station"),
@@ -1531,7 +1710,7 @@ mod tests {
     fn a_completed_payload_flood_does_not_starve_a_reply_receipt() {
         let (_, quiet) = honest_ack_and_receipt_under(|_| None);
         let quiet = quiet.expect("unflooded receipt");
-        let lora = LoraSection::default();
+        let lora = scarce_lora();
         let one_frame_secs =
             (lora.frame_bytes as f64 / lora.budget().sustained_bytes_per_sec).ceil();
         for flood_every in [1, 5] {
@@ -1549,7 +1728,7 @@ mod tests {
     fn a_reply_earning_flood_from_one_peer_does_not_starve_an_honest_peer() {
         let (quiet_ack, quiet) = honest_ack_and_receipt_under(|_| None);
         let (quiet_ack, quiet) = (quiet_ack.unwrap(), quiet.unwrap());
-        let lora = LoraSection::default();
+        let lora = scarce_lora();
         let one_frame_secs =
             (lora.frame_bytes as f64 / lora.budget().sustained_bytes_per_sec).ceil() as i64;
         for flood_every in [1, 5] {
@@ -1640,12 +1819,12 @@ mod tests {
         let (mut station, net) = lora_station(SyncConfig::default());
         let mut peer = DtnSyncer::new(
             net.endpoint("peer"),
-            LoraSection::default().budget(),
+            scarce_lora().budget(),
             SyncConfig::default(),
             0,
         );
         let evil = net.endpoint("evil");
-        let done = framing::chunk(&[9; 10], LoraSection::default().frame_bytes)
+        let done = framing::chunk(&[9; 10], scarce_lora().frame_bytes)
             .unwrap()
             .swap_remove(0);
         let ballot = vec![0x6b; 1_000];
@@ -1703,7 +1882,7 @@ mod tests {
     #[test]
     fn an_adapter_drop_notice_refunds_the_budget() {
         fn first_arrival_at_peer(ghost_traffic: bool) -> i64 {
-            let lora = LoraSection::default();
+            let lora = scarce_lora();
             let net = LoopbackNet::new(lora.frame_bytes);
             let transport = DropsGhost {
                 inner: net.endpoint("station"),
@@ -1749,7 +1928,7 @@ mod tests {
 
     #[test]
     fn requests_the_carrier_keeps_dropping_stop_at_the_give_back_cap() {
-        let lora = LoraSection::default();
+        let lora = scarce_lora();
         let net = LoopbackNet::new(lora.frame_bytes);
         let transport = DropsGhost {
             inner: net.endpoint("station"),

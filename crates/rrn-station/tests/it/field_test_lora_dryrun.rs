@@ -76,7 +76,7 @@ fn the_run_says_what_else_to_measure_about_airtime() {
             "radio airtime before",
             "radio airtime after",
             "airtime per frame",
-            "what the radio does at its airtime limit",
+            "how much two stations can send in an hour",
         ],
     );
 }

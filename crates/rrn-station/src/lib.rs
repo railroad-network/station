@@ -50,6 +50,7 @@ pub mod inquiry_view;
 pub mod ledger_view;
 pub mod limits;
 mod log_drain;
+mod lora_airtime;
 pub mod marketplace_view;
 pub mod mdns;
 pub mod mobile_server;

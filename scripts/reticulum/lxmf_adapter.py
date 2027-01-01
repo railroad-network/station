@@ -191,6 +191,8 @@ def main():
 
     threading.Thread(target=announce_loop, daemon=True).start()
 
+    held_by_lxmf = {}
+
     # Outbound loop: drain stdin, send each frame over LXMF.
     stdin = sys.stdin.buffer
     while True:
@@ -216,10 +218,22 @@ def main():
             )
             report_dropped(dest_hash, frame)
             continue
+        # A message's state is no guide: LXMF can set one it gave up on back to
+        # queued, so only its own queues say what it will still send.
+        queued = [*router.pending_outbound, *router.pending_deferred_stamps.values()]
+        held_by_lxmf = {
+            k: m
+            for k, m in held_by_lxmf.items()
+            if m in queued and m.state != LXMF.LXMessage.DELIVERED
+        }
+        if (dest_hash, frame) in held_by_lxmf:
+            report_dropped(dest_hash, frame)
+            continue
         dest = RNS.Destination(
             recipient, RNS.Destination.OUT, RNS.Destination.SINGLE, "lxmf", "delivery"
         )
         lxm = LXMF.LXMessage(dest, source, frame, desired_method=LXMF.LXMessage.DIRECT)
+        held_by_lxmf[(dest_hash, frame)] = lxm
         router.handle_outbound(lxm)
 
 
