@@ -868,8 +868,8 @@ pub struct InquiryCloseParams {
     /// `agreed` or `declined` — how it ended. (`expired` is the station sweep's
     /// alone.)
     pub outcome: String,
-    /// The agreed price in centicommons; required for `agreed`, ignored
-    /// otherwise. `None` on `agreed` takes the listing's listed price.
+    /// The agreed price in centicommons, for `agreed`; ignored otherwise. `None`
+    /// takes the listed price when the buyer asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_price_centi: Option<i64>,
 }

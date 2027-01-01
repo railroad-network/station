@@ -51,16 +51,14 @@ use std::collections::BTreeMap;
 use dcbor::prelude::*;
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::PublicKey;
-use rrn_crypto::serialize::{from_canonical_bytes, to_canonical_bytes};
+use rrn_crypto::serialize::{decode_kinded, from_canonical_bytes, to_canonical_bytes, KindedCbor};
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_storage::log::{AppendLog, LogEntry};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::inquiry::{
-    all_inquiry_records, inquiry_records, InquiryId, InquiryOutcome, InquiryRecords,
-};
+use crate::inquiry::{inquiry_records, InquiriesSoFar, InquiryId, InquiryOutcome, InquiryRecords};
 use crate::listing::{
     Frequency, Listing, ListingId, RecurringTerms, MAX_CONTRACT_CHARGE_CENTI, MAX_DURATION_PERIODS,
     MAX_NOTICE_PERIOD_DAYS, MIN_CUSTOM_PERIOD_SECS,
@@ -500,7 +498,7 @@ pub type SignedContractTermination = SignedPayload<ContractTermination>;
 pub struct ContractRecords {
     /// The signing record.
     pub contract: ServiceContract,
-    /// The listing as it read when the contract was validated — carried so the
+    /// The listing as it read when the cited inquiry was opened — carried so the
     /// provider and price are on hand without a second scan.
     pub listing: Listing,
     /// The termination, if one has landed.
@@ -835,75 +833,90 @@ fn inquiry_already_contracted(
     log: &AppendLog,
     inquiry_id: &InquiryId,
     station: &PublicKey,
-    admits: &dyn Fn(&Listing, &Address) -> bool,
 ) -> Result<bool> {
-    Ok(all_contract_records(log, station, admits)?
+    Ok(all_contract_records(log, station)?
         .values()
         .any(|records| records.contract.inquiry_id == *inquiry_id))
 }
 
 /// Collects the records for every contract in `scope` in one pass over the log.
 ///
-/// `admits` is the listing-requirements gate the inquiry resolution behind each
-/// contract needs. Every rule — the buyer's signature, the agreed-inquiry
-/// provenance, the terms match, the termination entitlement — is settled here, so
-/// replay and the append guards reach the same verdict by construction.
+/// A contract is judged by the inquiry it cites as that stood at the contract's
+/// own position.
 fn scan(
     log: &AppendLog,
     scope: Scope<'_>,
     station: &PublicKey,
-    admits: &dyn Fn(&Listing, &Address) -> bool,
 ) -> Result<BTreeMap<ContractId, ContractRecords>> {
     let mut found: BTreeMap<ContractId, ContractRecords> = BTreeMap::new();
-    let mut inquiries: Option<BTreeMap<InquiryId, InquiryRecords>> = None;
+    // Without a contract there is nothing to judge, and no inquiry worth reading.
+    if log.iter_kinds(1, &[CONTRACT_KIND]).next().is_none() {
+        return Ok(found);
+    }
+    let mut inquiries = InquiriesSoFar::all();
+    let kinds = [
+        &InquiriesSoFar::KINDS[..],
+        &[CONTRACT_KIND, TERMINATION_KIND],
+    ]
+    .concat();
 
-    for entry in log.iter_kinds(1, &[CONTRACT_KIND, TERMINATION_KIND]) {
+    for entry in log.iter_kinds(1, &kinds) {
         let entry = entry?;
+        let Ok(KindedCbor {
+            kind: Some(kind),
+            cbor,
+        }) = decode_kinded(&entry.payload.bytes)
+        else {
+            continue;
+        };
         let signer = Address::from_public_key(entry.payload.signer);
 
-        if let Ok(contract) = from_canonical_bytes::<ServiceContract>(&entry.payload.bytes) {
-            if !scope.wants(&contract.contract_id) {
-                continue;
+        match kind.as_str() {
+            CONTRACT_KIND => {
+                let Ok(contract) = ServiceContract::try_from(cbor) else {
+                    continue;
+                };
+                if !scope.wants(&contract.contract_id) {
+                    continue;
+                }
+                let cited = inquiries.get(&contract.inquiry_id);
+                if let Ok(listing) = check_contract(&contract, &signer, cited) {
+                    // First valid signing wins; a duplicate id is the same contract
+                    // stated twice, and `append_service_contract` refuses one.
+                    found.entry(contract.contract_id).or_insert_with(|| {
+                        ContractRecords::new(contract, listing, entry.created_at)
+                    });
+                }
             }
-            let inquiries = match &mut inquiries {
-                Some(read) => read,
-                unread => unread.insert(all_inquiry_records(log, station, admits)?),
-            };
-            let cited = inquiries.get(&contract.inquiry_id);
-            if let Ok(listing) = check_contract(&contract, &signer, cited) {
-                // First valid signing wins; a duplicate id is the same contract
-                // stated twice, and `append_service_contract` refuses one.
-                found
-                    .entry(contract.contract_id)
-                    .or_insert_with(|| ContractRecords::new(contract, listing, entry.created_at));
+            TERMINATION_KIND => {
+                let Ok(term) = ContractTermination::try_from(cbor) else {
+                    continue;
+                };
+                let Some(records) = found.get_mut(&term.contract_id) else {
+                    continue;
+                };
+                if records.terminated.is_none()
+                    && terminator_entitled(&term, &signer, &records.contract)
+                {
+                    records.terminated = Some(term);
+                    records.termination_admitted_at = Some(entry.created_at);
+                    records.termination_seq = Some(entry.seq);
+                }
             }
-            continue;
-        }
-        if let Ok(term) = from_canonical_bytes::<ContractTermination>(&entry.payload.bytes) {
-            let Some(records) = found.get_mut(&term.contract_id) else {
-                continue;
-            };
-            if records.terminated.is_none()
-                && terminator_entitled(&term, &signer, &records.contract)
-            {
-                records.terminated = Some(term);
-                records.termination_admitted_at = Some(entry.created_at);
-                records.termination_seq = Some(entry.seq);
-            }
+            _ => inquiries.fold(&kind, cbor, &signer, station),
         }
     }
     Ok(found)
 }
 
 /// Collects every record for `contract_id` in one pass, or `None` if this log has
-/// no valid signing for it. See [`scan`] for what `admits` decides.
+/// no valid signing for it.
 pub fn contract_records(
     log: &AppendLog,
     contract_id: &ContractId,
     station: &PublicKey,
-    admits: &dyn Fn(&Listing, &Address) -> bool,
 ) -> Result<Option<ContractRecords>> {
-    Ok(scan(log, Scope::One(contract_id), station, admits)?.remove(contract_id))
+    Ok(scan(log, Scope::One(contract_id), station)?.remove(contract_id))
 }
 
 /// Every contract this log has seen, keyed by content address. What the station's
@@ -911,9 +924,8 @@ pub fn contract_records(
 pub fn all_contract_records(
     log: &AppendLog,
     station: &PublicKey,
-    admits: &dyn Fn(&Listing, &Address) -> bool,
 ) -> Result<BTreeMap<ContractId, ContractRecords>> {
-    scan(log, Scope::All, station, admits)
+    scan(log, Scope::All, station)
 }
 
 /// Which contract a log payload concerns, or `None` for a payload that is not one
@@ -960,23 +972,21 @@ fn check_admission_metrics_size(
 /// rules, one whose cited inquiry is not `Agreed` for this buyer + provider +
 /// listing, one whose listing is not recurring, one whose terms do not match the
 /// listing and agreement, and a second contract over an inquiry already
-/// committed. `admits` is the listing-requirements gate the inquiry resolution
-/// needs.
+/// committed.
 pub fn append_service_contract(
     log: &mut AppendLog,
     signed: SignedServiceContract,
     station: &PublicKey,
-    admits: &dyn Fn(&Listing, &Address) -> bool,
     now: i64,
 ) -> Result<LogEntry> {
     let contract = &signed.payload;
     let signer = Address::from_public_key(signed.signer);
-    let cited = inquiry_records(log, &contract.inquiry_id, station, admits)
+    let cited = inquiry_records(log, &contract.inquiry_id, station)
         .ok()
         .flatten();
     check_contract(contract, &signer, cited.as_ref())?;
     check_admission_metrics_size(&contract.terms.performance_metrics)?;
-    if inquiry_already_contracted(log, &contract.inquiry_id, station, admits)? {
+    if inquiry_already_contracted(log, &contract.inquiry_id, station)? {
         return Err(ContractError::AlreadyContracted {
             inquiry_id: contract.inquiry_id,
         }
@@ -989,16 +999,15 @@ pub fn append_service_contract(
 /// the contract's notice period; the charge sweep bills through the window and
 /// applies the penalty if it ended early.
 ///
-/// `station` is passed to read the contract's history (the inquiry behind it is
-/// resolved with `admits`), not to authorize the termination — either party may.
+/// `station` is passed to read the contract's history, not to authorize the
+/// termination — either party may.
 pub fn append_contract_termination(
     log: &mut AppendLog,
     signed: SignedContractTermination,
     station: &PublicKey,
-    admits: &dyn Fn(&Listing, &Address) -> bool,
     now: i64,
 ) -> Result<LogEntry> {
-    check_contract_termination(log, &signed, station, admits)?;
+    check_contract_termination(log, &signed, station)?;
     Ok(log.append(signed, now)?)
 }
 
@@ -1010,12 +1019,11 @@ pub fn check_contract_termination(
     log: &AppendLog,
     signed: &SignedContractTermination,
     station: &PublicKey,
-    admits: &dyn Fn(&Listing, &Address) -> bool,
 ) -> Result<ContractRecords> {
     let term = &signed.payload;
     let signer = Address::from_public_key(signed.signer);
 
-    let Some(records) = contract_records(log, &term.contract_id, station, admits)?
+    let Some(records) = contract_records(log, &term.contract_id, station)?
         .filter(|records| signer == records.buyer() || signer == records.provider())
     else {
         return Err(ContractError::UnknownContract(term.contract_id).into());
@@ -1200,7 +1208,7 @@ mod tests {
     const NOW: i64 = 1_800_000_000;
     use super::*;
     use crate::inquiry::{
-        all_inquiry_records, append_inquiry_closed, append_inquiry_opened, Admits, InquiryClosed,
+        all_inquiry_records, append_inquiry_closed, append_inquiry_opened, InquiryClosed,
         InquiryOpened, SignedInquiryClosed, SignedInquiryOpened,
     };
     use crate::lifecycle::{
@@ -1228,12 +1236,6 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         migrations::run(&db).unwrap();
         db
-    }
-
-    /// A predicate that admits everyone — requirements enforcement is the
-    /// inquiry's concern and has its own tests there.
-    fn admit_all() -> Box<Admits> {
-        Box::new(|_, _| true)
     }
 
     fn recurring_terms() -> RecurringTerms {
@@ -1328,7 +1330,6 @@ mod tests {
             log,
             agreed_close(provider, inquiry_id, listing.pricing.amount_centi),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap();
@@ -1439,10 +1440,9 @@ mod tests {
 
         let signed = contract_of(&buyer, &provider, inquiry_id, &listing, terms(PRICE));
         let contract_id = signed.payload.contract_id;
-        append_service_contract(&mut log, signed, &station.public_key(), &admit_all(), NOW)
-            .unwrap();
+        append_service_contract(&mut log, signed, &station.public_key(), NOW).unwrap();
 
-        let records = contract_records(&log, &contract_id, &station.public_key(), &admit_all())
+        let records = contract_records(&log, &contract_id, &station.public_key())
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -1458,7 +1458,7 @@ mod tests {
     }
 
     #[test]
-    fn inquiries_either_side_of_an_edit_and_a_close_are_judged_by_the_listing_as_it_reads_now() {
+    fn an_agreement_outlives_an_edit_and_a_close_of_its_listing() {
         let db = open_log_db();
         let mut log = AppendLog::new(&db);
         let provider = Keypair::generate();
@@ -1476,7 +1476,7 @@ mod tests {
             terms(PRICE),
         );
         let early_contract = signed.payload.contract_id;
-        append_service_contract(&mut log, signed, &station_pk, &admit_all(), NOW).unwrap();
+        append_service_contract(&mut log, signed, &station_pk, NOW).unwrap();
 
         let update = ListingUpdated {
             listing_id: listing.id,
@@ -1512,23 +1512,24 @@ mod tests {
             terms(PRICE + 100),
         );
         let late_contract = signed.payload.contract_id;
-        append_service_contract(&mut log, signed, &station_pk, &admit_all(), NOW).unwrap();
+        append_service_contract(&mut log, signed, &station_pk, NOW).unwrap();
 
-        let inquiries = all_inquiry_records(&log, &station_pk, &admit_all()).unwrap();
-        assert_eq!(inquiries[&agreed_at_old_price].listing, edited);
+        let inquiries = all_inquiry_records(&log, &station_pk).unwrap();
+        assert_eq!(inquiries[&agreed_at_old_price].listing, listing);
         assert_eq!(inquiries[&agreed_at_new_price].listing, edited);
-        assert!(inquiries[&agreed_at_old_price].closed.is_none());
+        assert!(inquiries[&agreed_at_old_price].closed.is_some());
         assert!(inquiries[&agreed_at_new_price].closed.is_some());
-        let contracts = all_contract_records(&log, &station_pk, &admit_all()).unwrap();
-        assert_eq!(contracts.keys().collect::<Vec<_>>(), [&late_contract]);
+        let contracts = all_contract_records(&log, &station_pk).unwrap();
+        assert_eq!(contracts.len(), 2);
+        assert_eq!(contracts[&early_contract].listing, listing);
         assert_eq!(contracts[&late_contract].listing, edited);
 
         for id in [agreed_at_old_price, agreed_at_new_price] {
-            let one = inquiry_records(&log, &id, &station_pk, &admit_all()).unwrap();
+            let one = inquiry_records(&log, &id, &station_pk).unwrap();
             assert_eq!(format!("{:?}", one), format!("{:?}", inquiries.get(&id)));
         }
         for id in [early_contract, late_contract] {
-            let one = contract_records(&log, &id, &station_pk, &admit_all()).unwrap();
+            let one = contract_records(&log, &id, &station_pk).unwrap();
             assert_eq!(format!("{:?}", one), format!("{:?}", contracts.get(&id)));
         }
     }
@@ -1558,7 +1559,6 @@ mod tests {
             &mut log,
             SignedPayload::sign(contract, &impostor),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap_err();
@@ -1584,8 +1584,7 @@ mod tests {
 
         let signed = contract_of(&buyer, &provider, inquiry_id, &listing, terms(PRICE));
         let err =
-            append_service_contract(&mut log, signed, &station.public_key(), &admit_all(), NOW)
-                .unwrap_err();
+            append_service_contract(&mut log, signed, &station.public_key(), NOW).unwrap_err();
         assert!(matches!(
             err,
             Error::Contract(ContractError::InquiryNotAgreed { .. })
@@ -1639,8 +1638,7 @@ mod tests {
 
         let signed = contract_of(&buyer, &provider, inquiry_id, &one_off, terms(PRICE));
         let err =
-            append_service_contract(&mut log, signed, &station.public_key(), &admit_all(), NOW)
-                .unwrap_err();
+            append_service_contract(&mut log, signed, &station.public_key(), NOW).unwrap_err();
         assert!(matches!(
             err,
             Error::Contract(ContractError::ListingNotRecurring(_))
@@ -1659,14 +1657,8 @@ mod tests {
 
         // A price other than the agreed one is refused.
         let wrong_price = contract_of(&buyer, &provider, inquiry_id, &listing, terms(PRICE + 1));
-        let err = append_service_contract(
-            &mut log,
-            wrong_price,
-            &station.public_key(),
-            &admit_all(),
-            NOW,
-        )
-        .unwrap_err();
+        let err =
+            append_service_contract(&mut log, wrong_price, &station.public_key(), NOW).unwrap_err();
         assert!(matches!(
             err,
             Error::Contract(ContractError::TermsMismatch { .. })
@@ -1677,8 +1669,7 @@ mod tests {
         wrong_cadence.duration_periods = PERIODS + 1;
         let signed = contract_of(&buyer, &provider, inquiry_id, &listing, wrong_cadence);
         let err =
-            append_service_contract(&mut log, signed, &station.public_key(), &admit_all(), NOW)
-                .unwrap_err();
+            append_service_contract(&mut log, signed, &station.public_key(), NOW).unwrap_err();
         assert!(matches!(
             err,
             Error::Contract(ContractError::TermsMismatch { .. })
@@ -1699,7 +1690,6 @@ mod tests {
             &mut log,
             contract_of(&buyer, &provider, inquiry_id, &listing, terms(PRICE)),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap();
@@ -1714,7 +1704,6 @@ mod tests {
             &mut log,
             contract_of(&buyer, &provider, inquiry_id, &listing, other),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap_err();
@@ -1742,7 +1731,7 @@ mod tests {
             contract_of(&buyer, &provider, inquiry_id, &listing, t)
         };
         let append = |log: &mut AppendLog, signed| {
-            append_service_contract(log, signed, &station.public_key(), &admit_all(), NOW)
+            append_service_contract(log, signed, &station.public_key(), NOW)
         };
 
         for (count, key, value) in [(17, 2, 1), (1, 65, 1), (1, 2, 257)] {
@@ -1760,11 +1749,9 @@ mod tests {
         let oversize = contract_of(&other, &provider, inquiry_id, &listing, t);
         let contract_id = oversize.payload.contract_id;
         log.append(oversize, NOW).unwrap();
-        assert!(
-            contract_records(&log, &contract_id, &station.public_key(), &admit_all())
-                .unwrap()
-                .is_some()
-        );
+        assert!(contract_records(&log, &contract_id, &station.public_key())
+            .unwrap()
+            .is_some());
     }
 
     // --- termination + state machine -------------------------------------
@@ -1781,8 +1768,7 @@ mod tests {
         let inquiry_id = agree_inquiry(&mut log, &buyer, &provider, &station, &listing);
         let signed = contract_of(&buyer, &provider, inquiry_id, &listing, terms(PRICE));
         let contract_id = signed.payload.contract_id;
-        append_service_contract(&mut log, signed, &station.public_key(), &admit_all(), NOW)
-            .unwrap();
+        append_service_contract(&mut log, signed, &station.public_key(), NOW).unwrap();
 
         // To a stranger there is no such contract.
         let err = append_contract_termination(
@@ -1794,7 +1780,6 @@ mod tests {
                 STARTED_AT + WEEK,
             ),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap_err();
@@ -1813,7 +1798,6 @@ mod tests {
                 STARTED_AT + WEEK,
             ),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap_err();
@@ -1832,7 +1816,6 @@ mod tests {
                 STARTED_AT + WEEK,
             ),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap();
@@ -1847,7 +1830,6 @@ mod tests {
                 STARTED_AT + 2 * WEEK,
             ),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap_err();
@@ -1868,10 +1850,9 @@ mod tests {
         let inquiry_id = agree_inquiry(&mut log, &buyer, &provider, &station, &listing);
         let signed = contract_of(&buyer, &provider, inquiry_id, &listing, terms(PRICE));
         let contract_id = signed.payload.contract_id;
-        append_service_contract(&mut log, signed, &station.public_key(), &admit_all(), NOW)
-            .unwrap();
+        append_service_contract(&mut log, signed, &station.public_key(), NOW).unwrap();
 
-        let records = contract_records(&log, &contract_id, &station.public_key(), &admit_all())
+        let records = contract_records(&log, &contract_id, &station.public_key())
             .unwrap()
             .unwrap();
 
@@ -1908,11 +1889,10 @@ mod tests {
             &mut log,
             termination_of(&buyer, contract_id, TerminatedBy::Buyer, STARTED_AT + WEEK),
             &station.public_key(),
-            &admit_all(),
             NOW + WEEK,
         )
         .unwrap();
-        let records = contract_records(&log, &contract_id, &station.public_key(), &admit_all())
+        let records = contract_records(&log, &contract_id, &station.public_key())
             .unwrap()
             .unwrap();
         let effective_at = STARTED_AT + WEEK + i64::from(NOTICE_DAYS) * 86_400;
@@ -1950,10 +1930,9 @@ mod tests {
         let inquiry_id = agree_inquiry(&mut log, &buyer, &provider, &station, &listing);
         let signed = contract_of(&buyer, &provider, inquiry_id, &listing, terms(PRICE));
         let contract_id = signed.payload.contract_id;
-        append_service_contract(&mut log, signed, &station.public_key(), &admit_all(), NOW)
-            .unwrap();
+        append_service_contract(&mut log, signed, &station.public_key(), NOW).unwrap();
 
-        let records = contract_records(&log, &contract_id, &station.public_key(), &admit_all())
+        let records = contract_records(&log, &contract_id, &station.public_key())
             .unwrap()
             .unwrap();
 
@@ -1975,11 +1954,10 @@ mod tests {
             &mut log,
             termination_of(&buyer, contract_id, TerminatedBy::Buyer, STARTED_AT),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap();
-        let records = contract_records(&log, &contract_id, &station.public_key(), &admit_all())
+        let records = contract_records(&log, &contract_id, &station.public_key())
             .unwrap()
             .unwrap();
         // Notice is 7 days: the window closes exactly when period 1 falls due, so
@@ -2146,7 +2124,6 @@ mod tests {
             &mut log,
             SignedPayload::sign(contract.clone(), &buyer),
             &station.public_key(),
-            &admit_all(),
             NOW,
         )
         .unwrap_err();
@@ -2158,19 +2135,14 @@ mod tests {
         // Appended raw, as gossip would carry it: replay drops it.
         log.append(SignedPayload::sign(contract.clone(), &buyer), NOW)
             .unwrap();
-        assert!(contract_records(
-            &log,
-            &contract.contract_id,
-            &station.public_key(),
-            &admit_all()
-        )
-        .unwrap()
-        .is_none());
         assert!(
-            all_contract_records(&log, &station.public_key(), &admit_all())
+            contract_records(&log, &contract.contract_id, &station.public_key())
                 .unwrap()
-                .is_empty()
+                .is_none()
         );
+        assert!(all_contract_records(&log, &station.public_key())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -2200,11 +2172,10 @@ mod tests {
             &mut log,
             SignedPayload::sign(contract, &buyer),
             &station.public_key(),
-            &admit_all(),
             ADMITTED,
         )
         .unwrap();
-        let records = contract_records(&log, &contract_id, &station.public_key(), &admit_all())
+        let records = contract_records(&log, &contract_id, &station.public_key())
             .unwrap()
             .unwrap();
         assert_eq!(records.admitted_at, ADMITTED);
@@ -2226,11 +2197,10 @@ mod tests {
             &mut log,
             termination_of(&buyer, contract_id, TerminatedBy::Buyer, 0),
             &station.public_key(),
-            &admit_all(),
             ADMITTED + WEEK,
         )
         .unwrap();
-        let records = contract_records(&log, &contract_id, &station.public_key(), &admit_all())
+        let records = contract_records(&log, &contract_id, &station.public_key())
             .unwrap()
             .unwrap();
         let effective_at = ADMITTED + WEEK + i64::from(NOTICE_DAYS) * 86_400;
@@ -2271,20 +2241,16 @@ mod tests {
             .unwrap();
 
         // Its buyer never agreed an inquiry, so replay drops it.
-        assert!(contract_records(
-            &log,
-            &contract.contract_id,
-            &station.public_key(),
-            &admit_all()
-        )
-        .unwrap()
-        .is_none());
+        assert!(
+            contract_records(&log, &contract.contract_id, &station.public_key())
+                .unwrap()
+                .is_none()
+        );
 
         // A real contract, then a stranger's termination bypassing the guard.
         let signed = contract_of(&buyer, &provider, inquiry_id, &listing, terms(PRICE));
         let contract_id = signed.payload.contract_id;
-        append_service_contract(&mut log, signed, &station.public_key(), &admit_all(), NOW)
-            .unwrap();
+        append_service_contract(&mut log, signed, &station.public_key(), NOW).unwrap();
         log.append(
             termination_of(
                 &impostor,
@@ -2296,7 +2262,7 @@ mod tests {
         )
         .unwrap();
 
-        let records = contract_records(&log, &contract_id, &station.public_key(), &admit_all())
+        let records = contract_records(&log, &contract_id, &station.public_key())
             .unwrap()
             .unwrap();
         assert!(records.terminated.is_none());
@@ -2315,8 +2281,7 @@ mod tests {
         let inquiry_id = agree_inquiry(&mut log, &buyer, &provider, &station, &listing);
         let signed = contract_of(&buyer, &provider, inquiry_id, &listing, terms(PRICE));
         let contract_id = signed.payload.contract_id;
-        append_service_contract(&mut log, signed, &station.public_key(), &admit_all(), NOW)
-            .unwrap();
+        append_service_contract(&mut log, signed, &station.public_key(), NOW).unwrap();
         let charge = |period_index: u32, at: i64| {
             SignedPayload::sign(
                 ContractCharge {
@@ -2342,14 +2307,13 @@ mod tests {
                 terminated_at,
             ),
             &station.public_key(),
-            &admit_all(),
             terminated_at,
         )
         .unwrap();
         log.append(charge(1, NOW + 2 * WEEK), NOW + 2 * WEEK)
             .unwrap();
 
-        let records = contract_records(&log, &contract_id, &station.public_key(), &admit_all())
+        let records = contract_records(&log, &contract_id, &station.public_key())
             .unwrap()
             .unwrap();
         let termination_seq = records.termination_seq.unwrap();

@@ -466,3 +466,92 @@ async fn text_from_members_cannot_drive_the_terminal() {
     station.shutdown().await;
     result.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inquiry_close_names_the_price_it_agreed() {
+    use rrn_crypto::keypair::Keypair;
+    use rrn_identity::address::Address;
+    use rrn_marketplace::inquiry::{append_inquiry_opened, InquiryOpened};
+    use rrn_marketplace::lifecycle::listing_records;
+    use rrn_storage::{db::Database, log::AppendLog};
+
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    write_config(dir.path());
+    let station = Station::open(StationParams {
+        data_dir: dir.path().to_path_buf(),
+        passphrase: PASSPHRASE.into(),
+        clock: Clock::manual(1_000),
+    })
+    .await
+    .unwrap();
+    let socket = station.socket_path().to_path_buf();
+    let db_path = dir.path().join("station.db");
+
+    let result = tokio::task::spawn_blocking(move || {
+        let me: Address = rrn(&socket, &["whoami"]).parse().unwrap();
+        let listing_id = rrn(
+            &socket,
+            &[
+                "list",
+                "goods",
+                "Squash",
+                "--price",
+                "5.00",
+                "--category",
+                "food",
+                "--capacity",
+                "12",
+            ],
+        );
+        let db = Database::open(&db_path).unwrap();
+        let mut log = AppendLog::new(&db);
+        let parsed = rrn_marketplace::listing::ListingId(
+            rrn_crypto::hash::Hash::from_hex(&listing_id).unwrap(),
+        );
+        let listing = listing_records(&log, &parsed, me.public_key())
+            .unwrap()
+            .created
+            .unwrap();
+        let mut another_member_asks = || {
+            let buyer = Keypair::generate();
+            let opened = InquiryOpened::new(
+                listing.id,
+                Address::from_public_key(buyer.public_key()),
+                "one crate".into(),
+                None,
+                1_000,
+            )
+            .unwrap();
+            let id = opened.inquiry_id.to_string();
+            let signed = rrn_crypto::signed::SignedPayload::sign(opened, &buyer);
+            append_inquiry_opened(&mut log, signed, &listing, 0.0, true, 1_000).unwrap();
+            id
+        };
+        let (first, second) = (another_member_asks(), another_member_asks());
+        rrn(&socket, &["edit-listing", &listing_id, "--price", "9.00"]);
+
+        assert_eq!(
+            rrn(&socket, &["inquiry-close", &first, "--outcome", "agreed"]),
+            "closed at 5.00 Commons"
+        );
+        let j = rrn(
+            &socket,
+            &[
+                "--format",
+                "json",
+                "inquiry-close",
+                &second,
+                "--outcome",
+                "agreed",
+            ],
+        );
+        let v: serde_json::Value = serde_json::from_str(&j).expect("valid json");
+        assert_eq!(v["final_price_centi"], 500);
+        assert_eq!(v["state"], "closed");
+    })
+    .await;
+
+    station.shutdown().await;
+    result.unwrap();
+}

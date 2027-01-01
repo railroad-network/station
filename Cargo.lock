@@ -1845,6 +1845,7 @@ dependencies = [
  "rrn-governance",
  "rrn-identity",
  "rrn-ledger",
+ "rrn-marketplace",
  "rrn-protocol",
  "rrn-station",
  "rrn-storage",

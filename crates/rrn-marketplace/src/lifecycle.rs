@@ -403,8 +403,8 @@ pub type SignedStockConsumed = SignedPayload<StockConsumed>;
 pub struct ListingRecords {
     /// The creation record, absent if the listing was never published here.
     pub created: Option<Listing>,
-    /// Every update, in log order.
-    pub updates: Vec<ListingUpdated>,
+    /// The listing with every update folded so far applied.
+    current: Option<Listing>,
     /// Every station-attested sale, in log order.
     pub consumed: Vec<StockConsumed>,
     /// The close, if it has happened.
@@ -417,14 +417,7 @@ impl ListingRecords {
     /// consumed by sales is applied in [`state_of`], not here, so this stays the
     /// provider's own view of the listing.
     pub fn current(&self) -> Option<Listing> {
-        let created = self.created.as_ref()?;
-        Some(
-            self.updates
-                .iter()
-                .fold(created.clone(), |listing, update| {
-                    update.patch.apply_to(&listing)
-                }),
-        )
+        self.current.clone()
     }
 
     /// Units taken by settled sales, counted over **distinct** transactions so a
@@ -471,11 +464,11 @@ fn fold_created(
     if scope.wants(&listing.id) && *signer == listing.provider && listing.validate().is_ok() {
         // First creation wins; a later duplicate id is not a second listing, and
         // `append_listing_created` refuses to write one.
-        found
-            .entry(listing.id)
-            .or_default()
-            .created
-            .get_or_insert(listing);
+        found.entry(listing.id).or_insert_with(|| ListingRecords {
+            created: Some(listing.clone()),
+            current: Some(listing),
+            ..ListingRecords::default()
+        });
     }
 }
 
@@ -495,7 +488,9 @@ fn fold_updated(
         return;
     };
     if records.closed.is_none() && update.signed_by == provider && *signer == update.signed_by {
-        records.updates.push(update);
+        if let Some(current) = &mut records.current {
+            *current = update.patch.apply_to(current);
+        }
     }
 }
 
@@ -537,6 +532,58 @@ fn fold_closed(
     }
 }
 
+/// Folds one listing record of the given `kind` into `found`; any other kind, or
+/// a value that does not fit its kind, is ignored.
+fn fold_record(
+    found: &mut BTreeMap<ListingId, ListingRecords>,
+    scope: &Scope<'_>,
+    kind: &str,
+    cbor: CBOR,
+    signer: &Address,
+    station: &PublicKey,
+) {
+    match kind {
+        LISTING_KIND => {
+            if let Ok(listing) = Listing::try_from(cbor) {
+                fold_created(found, scope, listing, signer);
+            }
+        }
+        UPDATED_KIND => {
+            if let Ok(update) = ListingUpdated::try_from(cbor) {
+                fold_updated(found, update, signer);
+            }
+        }
+        CONSUMED_KIND => {
+            if let Ok(consumed) = StockConsumed::try_from(cbor) {
+                fold_consumed(found, consumed, signer, station);
+            }
+        }
+        CLOSED_KIND => {
+            if let Ok(close) = ListingClosed::try_from(cbor) {
+                fold_closed(found, close, signer, station);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every listing as it reads at the log position a replay has reached.
+#[derive(Default)]
+pub(crate) struct ListingsSoFar(BTreeMap<ListingId, ListingRecords>);
+
+impl ListingsSoFar {
+    /// The kinds that decide how a listing reads. A sale only counts down stock.
+    pub(crate) const KINDS: [&'static str; 3] = [LISTING_KIND, UPDATED_KIND, CLOSED_KIND];
+
+    pub(crate) fn fold(&mut self, kind: &str, cbor: CBOR, signer: &Address, station: &PublicKey) {
+        fold_record(&mut self.0, &Scope::All, kind, cbor, signer, station);
+    }
+
+    pub(crate) fn get(&self, id: &ListingId) -> Option<&Listing> {
+        self.0.get(id)?.current.as_ref()
+    }
+}
+
 /// Collects the records for every listing in `scope` in **one** pass.
 ///
 /// A payload that is not one of the three marketplace kinds is skipped, as are
@@ -572,29 +619,7 @@ fn scan(
         else {
             continue;
         };
-        match kind.as_str() {
-            LISTING_KIND => {
-                if let Ok(listing) = Listing::try_from(cbor) {
-                    fold_created(&mut found, &scope, listing, &signer);
-                }
-            }
-            UPDATED_KIND => {
-                if let Ok(update) = ListingUpdated::try_from(cbor) {
-                    fold_updated(&mut found, update, &signer);
-                }
-            }
-            CONSUMED_KIND => {
-                if let Ok(consumed) = StockConsumed::try_from(cbor) {
-                    fold_consumed(&mut found, consumed, &signer, station);
-                }
-            }
-            CLOSED_KIND => {
-                if let Ok(close) = ListingClosed::try_from(cbor) {
-                    fold_closed(&mut found, close, &signer, station);
-                }
-            }
-            _ => {}
-        }
+        fold_record(&mut found, &scope, &kind, cbor, &signer, station);
     }
     Ok(found)
 }
@@ -610,16 +635,6 @@ pub fn listing_records(
     Ok(scan(log, Scope::One(listing_id), station)?
         .remove(listing_id)
         .unwrap_or_default())
-}
-
-pub(crate) fn current_listings(
-    log: &AppendLog,
-    station: &PublicKey,
-) -> Result<BTreeMap<ListingId, Listing>> {
-    Ok(scan(log, Scope::All, station)?
-        .into_iter()
-        .filter_map(|(id, records)| Some((id, records.current()?)))
-        .collect())
 }
 
 /// Whether this signer may close the listing for this reason: the provider may
@@ -1797,7 +1812,7 @@ mod tests {
         .unwrap();
 
         let records = listing_records(&log, &listing.id, &station.public_key()).unwrap();
-        assert!(records.updates.is_empty());
+        assert_eq!(records.current(), records.created);
         assert!(records.closed.is_none());
         assert_eq!(records.current(), Some(listing));
     }
@@ -1930,8 +1945,8 @@ mod tests {
 
     fn records_with(listing: Listing, consumed: Vec<StockConsumed>) -> ListingRecords {
         ListingRecords {
-            created: Some(listing),
-            updates: vec![],
+            created: Some(listing.clone()),
+            current: Some(listing),
             consumed,
             closed: None,
         }

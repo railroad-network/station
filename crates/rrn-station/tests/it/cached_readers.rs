@@ -7,7 +7,7 @@
 //! answer alike, at the tail and at earlier positions, and at the end the two
 //! logs must hold the same bytes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
@@ -1059,10 +1059,6 @@ struct Market {
     contracts: Vec<ContractId>,
 }
 
-fn admit_all(_: &Listing, _: &Address) -> bool {
-    true
-}
-
 /// A weekly service, or with `stock` a countable good.
 fn listing_of(provider: &Keypair, title: String, stock: Option<u32>, now: i64) -> Listing {
     let listing = Listing::new(
@@ -1202,7 +1198,6 @@ fn deal(
         &mut log,
         SignedPayload::sign(message, provider),
         &station,
-        &admit_all,
         now,
     )));
     let agreed = InquiryClosed {
@@ -1216,7 +1211,6 @@ fn deal(
         &mut log,
         SignedPayload::sign(agreed, provider),
         &station,
-        &admit_all,
         now,
     )));
 
@@ -1241,7 +1235,6 @@ fn deal(
         &mut log,
         SignedPayload::sign(contract, buyer),
         &station,
-        &admit_all,
         now,
     )));
     out.join(",")
@@ -1353,7 +1346,7 @@ fn terminate(db: &Database, cast: &Cast, script: &Script, pick_of: u8, by_buyer:
     };
     let station = cast.station.public_key();
     let mut log = AppendLog::new(db);
-    let Some(records) = contract_records(&log, &contract_id, &station, &admit_all).unwrap() else {
+    let Some(records) = contract_records(&log, &contract_id, &station).unwrap() else {
         return "refused contract".into();
     };
     let (who, terminated_by) = if by_buyer {
@@ -1371,7 +1364,6 @@ fn terminate(db: &Database, cast: &Cast, script: &Script, pick_of: u8, by_buyer:
         &mut log,
         SignedPayload::sign(termination, key),
         &station,
-        &admit_all,
         script.now,
     ))
 }
@@ -1453,6 +1445,72 @@ fn signed_by_buyer_and_still_agreed(
         })
 }
 
+/// The listing an inquiry is about as it read at the open's own log position,
+/// worked out here from the records themselves.
+fn listing_when_opened(db: &Database, cast: &Cast, id: &InquiryId) -> Option<Listing> {
+    use rrn_marketplace::lifecycle::ListingUpdated;
+    let station = addr(&cast.station);
+    let log = AppendLog::new(db);
+    let opened = log.iter_from(1).find_map(|entry| {
+        from_canonical_bytes::<InquiryOpened>(&entry.unwrap().payload.bytes)
+            .ok()
+            .filter(|opened| opened.inquiry_id == *id)
+    })?;
+    let (mut listing, mut closed) = (None::<Listing>, false);
+    for entry in log.iter_from(1) {
+        let payload = entry.unwrap().payload;
+        let signer = Address::from_public_key(payload.signer);
+        if let Ok(created) = from_canonical_bytes::<Listing>(&payload.bytes) {
+            if created.id == opened.listing_id && signer == created.provider && listing.is_none() {
+                listing = Some(created);
+            }
+        } else if let Ok(update) = from_canonical_bytes::<ListingUpdated>(&payload.bytes) {
+            if update.listing_id == opened.listing_id && !closed {
+                listing = listing.map(|l| {
+                    if signer == l.provider && update.signed_by == l.provider {
+                        update.patch.apply_to(&l)
+                    } else {
+                        l
+                    }
+                });
+            }
+        } else if let Ok(close) = from_canonical_bytes::<ListingClosed>(&payload.bytes) {
+            let withdrawn = close.reason == CloseReason::ProviderClosed;
+            closed |= close.listing_id == opened.listing_id
+                && listing.as_ref().is_some_and(|l| {
+                    (withdrawn && signer == l.provider) || (!withdrawn && signer == station)
+                });
+        } else if from_canonical_bytes::<InquiryOpened>(&payload.bytes)
+            .is_ok_and(|o| o.inquiry_id == *id)
+        {
+            return listing;
+        }
+    }
+    None
+}
+
+/// What each inquiry agreed and each contract committed to, as read now.
+fn agreements(db: &Database, cast: &Cast) -> BTreeMap<String, String> {
+    let station = cast.station.public_key();
+    let log = AppendLog::new(db);
+    let inquiries = all_inquiry_records(&log, &station).unwrap();
+    let contracts = all_contract_records(&log, &station).unwrap();
+    let agreed = inquiries.into_iter().filter_map(|(id, records)| {
+        let closed = records.closed?;
+        matches!(closed.outcome, InquiryOutcome::Agreed { .. }).then(|| {
+            (
+                format!("inquiry {id}"),
+                format!("{:?}", (closed, records.listing)),
+            )
+        })
+    });
+    let committed = contracts.into_iter().map(|(id, records)| {
+        let said = (records.contract, records.listing);
+        (format!("contract {id:?}"), format!("{said:?}"))
+    });
+    agreed.chain(committed).collect()
+}
+
 fn lists_agree_with_single_reads(
     db: &Database,
     cast: &Cast,
@@ -1461,27 +1519,27 @@ fn lists_agree_with_single_reads(
     let station = cast.station.public_key();
     let log = AppendLog::new(db);
 
-    let inquiries = all_inquiry_records(&log, &station, &admit_all).unwrap();
+    let inquiries = all_inquiry_records(&log, &station).unwrap();
     for id in &script.market.inquiries {
-        let one = inquiry_records(&log, id, &station, &admit_all).unwrap();
+        let one = inquiry_records(&log, id, &station).unwrap();
         prop_assert_eq!(
             format!("{:?}", inquiries.get(id)),
             format!("{:?}", one.as_ref())
         );
         if let Some(one) = one {
-            let now = listing_now(db, cast, &one.opened.listing_id);
-            prop_assert_eq!(Some(one.listing), now);
+            let then = listing_when_opened(db, cast, id);
+            prop_assert_eq!(Some(one.listing), then);
         }
     }
 
-    let contracts = all_contract_records(&log, &station, &admit_all).unwrap();
+    let contracts = all_contract_records(&log, &station).unwrap();
     let mut should_be_listed = BTreeSet::new();
     for entry in log.iter_from(1) {
         let payload = entry.unwrap().payload;
         let Ok(contract) = from_canonical_bytes::<ServiceContract>(&payload.bytes) else {
             continue;
         };
-        let cited = inquiry_records(&log, &contract.inquiry_id, &station, &admit_all).unwrap();
+        let cited = inquiry_records(&log, &contract.inquiry_id, &station).unwrap();
         let signer = Address::from_public_key(payload.signer);
         if signed_by_buyer_and_still_agreed(&contract, signer, cited) {
             should_be_listed.insert(contract.contract_id);
@@ -1492,14 +1550,14 @@ fn lists_agree_with_single_reads(
         should_be_listed
     );
     for id in &script.market.contracts {
-        let one = contract_records(&log, id, &station, &admit_all).unwrap();
+        let one = contract_records(&log, id, &station).unwrap();
         prop_assert_eq!(
             format!("{:?}", contracts.get(id)),
             format!("{:?}", one.as_ref())
         );
         if let Some(one) = one {
-            let now = listing_now(db, cast, &one.contract.listing_id);
-            prop_assert_eq!(Some(one.listing), now);
+            let then = listing_when_opened(db, cast, &one.contract.inquiry_id);
+            prop_assert_eq!(Some(one.listing), then);
         }
     }
     Ok(())
@@ -1524,22 +1582,22 @@ fn market_answers(db: &Database, cast: &Cast, script: &Script) -> Vec<(String, S
     }
     say(
         "inquiries".into(),
-        format!("{:?}", all_inquiry_records(&log, &station, &admit_all)),
+        format!("{:?}", all_inquiry_records(&log, &station)),
     );
     for id in script.market.inquiries.iter().rev().take(2) {
         say(
             format!("inquiry {id}"),
-            format!("{:?}", inquiry_records(&log, id, &station, &admit_all)),
+            format!("{:?}", inquiry_records(&log, id, &station)),
         );
     }
     say(
         "contracts".into(),
-        format!("{:?}", all_contract_records(&log, &station, &admit_all)),
+        format!("{:?}", all_contract_records(&log, &station)),
     );
     for id in script.market.contracts.iter().rev().take(2) {
         say(
             format!("contract {id}"),
-            format!("{:?}", contract_records(&log, id, &station, &admit_all)),
+            format!("{:?}", contract_records(&log, id, &station)),
         );
     }
 
@@ -2044,6 +2102,7 @@ fn cached_reads_equal_fresh_reads_at_every_prefix() {
             open_market(&plain, &cast, &mut same)
         );
         let opening = tail(&plain);
+        let mut agreed = agreements(&plain, &cast);
 
         for (i, (step, between)) in steps.iter().enumerate() {
             script.now +=
@@ -2072,6 +2131,11 @@ fn cached_reads_equal_fresh_reads_at_every_prefix() {
             let end = tail(&plain);
             prop_assert_eq!(tail(&cached), end);
             lists_agree_with_single_reads(&cached, &cast, &script)?;
+            let still = agreements(&plain, &cast);
+            for (id, said) in &agreed {
+                prop_assert_eq!(still.get(id), Some(said), "after step {} {:?}", i, step);
+            }
+            agreed = still;
             // One position that recurs, so a kept answer is read again, and two
             // that move.
             let probes = [

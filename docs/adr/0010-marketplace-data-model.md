@@ -431,6 +431,37 @@ re-stamps admission times (ADR-0022 §1) and counts no charge the writer signed
 waived. Only the writer's view is authoritative. The ledger effect, a penalty
 charge or its absence, is on the chain and replays everywhere.
 
+## Clarification (2027-01-01) — an agreement is judged by the log up to it
+
+This ADR rests on a buyer being able to "prove what an offer said when they
+acted on it". It did not say at which point a listing, or a buyer's standing,
+is read when an inquiry or a contract is derived. The station read both as they
+were at the time of asking, so a later price change, or a fall in the buyer's
+standing, made an agreement, and any contract born from it, read as never made.
+
+1. **An inquiry is judged by its listing as it read at the inquiry's own log
+   position.** The price, and whether offers are invited, are fixed there for
+   the whole thread: for the offer a buyer makes by naming no price, for every
+   counter-offer, and for the price a provider may grant. A later change to the
+   listing applies to later inquiries.
+2. **A contract is judged by its inquiry as that stood at the contract's own
+   log position.**
+3. **A listing's requirements are asked once, when the station admits the
+   inquiry.** They decide who may approach a provider. They are not asked again
+   by a replay, by a reader, or when a message, a grant, a contract, or a
+   termination is admitted, so the minimum standing is not asked again when the
+   provider says yes. Only the community's one writer admits (ADR-0020), and
+   nothing binds a provider until the provider signs the grant.
+4. **A change to or close of the listing, a fall in either party's standing, or
+   a standing that cannot be read does not end an agreed inquiry or a running
+   contract.** This does not decide how long an unused agreement stands, or what
+   happens to a contract when the community revokes or unpairs a party.
+
+A replay of the same log therefore gives the same inquiries and contracts at any
+later time, and a replica that derives different standings lists the same ones.
+No signed record, wire format, fixture, or refusal code changes. In the inquiry
+views, the listed price is the price when the inquiry was opened.
+
 ## Alternatives Considered
 
 - **Listings in a mutable SQLite table, log only the transactions.** The obvious
