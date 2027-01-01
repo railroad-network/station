@@ -701,3 +701,11 @@ a new `rrn-federation` heading, plus additions to `rrn-station`):
   `crates/rrn-storage/src/dtn.rs`, `crates/rrn-station/src/{gossip,dtn_sync,dtn_loop,reticulum}.rs`
 - [`docs/threat-model.md`](../threat-model.md) — to gain the `rrn-federation`
   section listed under Consequences
+
+## Amended by ADR-0047 (Accepted, 2027-01-01)
+
+[ADR-0047](0047-a-delivery-and-its-answer-open-only-to-their-reader.md) seals
+bundles and receipts carried by §6 items 2 to 4 (Reticulum, propagation nodes,
+paper and USB) to their reader, so §7's conductor can delay what it carries and
+no longer read it. Direct TCP (§6 item 1) is unchanged. The carriers do not seal
+yet.

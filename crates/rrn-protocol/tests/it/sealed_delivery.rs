@@ -192,7 +192,8 @@ fn what_is_not_a_sealed_delivery_says_why() {
     let refused = |bytes: Vec<u8>| SealedDelivery::parse(bytes).unwrap_err();
 
     assert_eq!(refused(plain), DeliveryError::NotSealed);
-    assert_eq!(refused(vec![2; 240]), DeliveryError::UnknownVersion(2));
+    assert_eq!(refused(vec![3; 240]), DeliveryError::UnknownVersion(3));
+    assert_eq!(refused(vec![2; 240]), DeliveryError::WrongForm);
     assert_eq!(refused(vec![1; 40]), DeliveryError::TooShort);
     assert_eq!(refused(Vec::new()), DeliveryError::TooShort);
     assert!(matches!(
@@ -385,7 +386,7 @@ fn a_receipt_padded_with_extra_fields_is_refused() {
     let mut content = CBOR::from(envelope).to_cbor_data();
     content.push(0x80);
     let boxed = sealed::seal(&member.public_key(), &content, ANSWER_CONTEXT).unwrap();
-    let bytes = [&[1u8][..], &[0; 32], &boxed.to_bytes()].concat();
+    let bytes = [&[2u8][..], &[0; 32], &boxed.to_bytes()].concat();
 
     let error = SealedAnswer::parse(bytes)
         .unwrap()
@@ -413,6 +414,30 @@ fn an_answers_delivery_id_is_a_hint() {
         .is_ok());
 }
 
+/// Paper and radio name what they carry. A bare file does not, so the two forms
+/// tell themselves apart.
+#[test]
+fn an_answer_is_not_taken_for_a_delivery_or_the_reverse() {
+    let (member, station) = (keypair("member"), keypair("station"));
+    let delivery = SealedDelivery::seal(
+        &bundle(vec![entry(&member, 0, "eggs")]),
+        &station.public_key(),
+    )
+    .unwrap();
+    let signed = receipt(&station, &[Disposition::Admitted { seq: 1 }]);
+    let answer = SealedAnswer::seal(&signed, &member.public_key(), None).unwrap();
+
+    assert_ne!(answer.as_bytes()[0], delivery.as_bytes()[0]);
+    assert_eq!(
+        SealedDelivery::parse(answer.as_bytes().to_vec()).unwrap_err(),
+        DeliveryError::WrongForm
+    );
+    assert_eq!(
+        SealedAnswer::parse(delivery.as_bytes().to_vec()).unwrap_err(),
+        DeliveryError::WrongForm
+    );
+}
+
 #[test]
 fn the_largest_receipt_fits_the_answer_cap() {
     let (member, station) = (keypair("member"), keypair("station"));
@@ -423,7 +448,7 @@ fn the_largest_receipt_fits_the_answer_cap() {
     assert!(SealedAnswer::parse(answer.as_bytes().to_vec()).is_ok());
 
     assert!(matches!(
-        SealedAnswer::parse(vec![1; MAX_ANSWER_BYTES + 1]).unwrap_err(),
+        SealedAnswer::parse(vec![2; MAX_ANSWER_BYTES + 1]).unwrap_err(),
         DeliveryError::TooLarge { .. }
     ));
 }

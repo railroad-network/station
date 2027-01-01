@@ -169,3 +169,9 @@ pending. A payment without a certificate is handed over as a payment note
 (`rrnnote:`, `docs/spec/qr-payloads.md` §8), which holds the signed proposal and
 nothing else. The wallet signs one only with `--unbacked`, refuses a note whose
 proposal spends a certificate, and, as decision 2 says, carries nothing for it.
+
+## Amended by ADR-0047 (Accepted, 2027-01-01)
+
+[ADR-0047](0047-a-delivery-and-its-answer-open-only-to-their-reader.md) seals a
+delivery to the station, so the consequence that a receiver's couriers can read
+the payment ends once the carriers seal. They do not yet.

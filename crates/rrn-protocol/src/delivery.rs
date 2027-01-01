@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! delivery = 01 ‖ box( bundle ‖ 80 ‖ 00… )
-//! answer   = 01 ‖ delivery id ‖ box( signed receipt ‖ 80 ‖ 00… )
+//! answer   = 02 ‖ delivery id ‖ box( signed receipt ‖ 80 ‖ 00… )
 //! ```
 //!
 //! The box says nothing of who sealed it. A delivery's entries carry their own
@@ -23,10 +23,10 @@ use crate::bundle::{Bundle, MAX_BUNDLE_BYTES};
 use crate::framing::HEADER_LEN;
 use crate::receipt::{self, SignedReceipt};
 
-/// The first byte of a sealed delivery.
-pub const DELIVERY_VERSION: u8 = 1;
+/// The first byte of a sealed delivery: which form it is, at its first version.
+pub const DELIVERY_FIRST_BYTE: u8 = 0x01;
 /// The first byte of a sealed answer.
-pub const ANSWER_VERSION: u8 = 1;
+pub const ANSWER_FIRST_BYTE: u8 = 0x02;
 
 /// The sealed-box context of a delivery.
 pub const DELIVERY_CONTEXT: &str = "railroad-network sealed delivery v1 \
@@ -65,9 +65,12 @@ pub enum DeliveryError {
     /// A CBOR map: a bundle or receipt that was never sealed.
     #[error("not sealed")]
     NotSealed,
-    /// The first byte names a version this code does not read.
-    #[error("unknown sealed version {0}")]
+    /// The first byte names a form or version this code does not read.
+    #[error("unknown sealed form {0}")]
     UnknownVersion(u8),
+    /// A sealed answer where a delivery was expected, or the reverse.
+    #[error("sealed, but not the expected kind of thing")]
+    WrongForm,
     /// Refused by size, before anything is decrypted.
     #[error("{found} bytes, over the {max}-byte cap")]
     TooLarge {
@@ -130,17 +133,17 @@ impl SealedDelivery {
             .next_multiple_of(DELIVERY_PAD_BYTES)
             - DELIVERY_OVERHEAD;
         let boxed = sealed::seal(recipient, &pad(encoded, content_len), DELIVERY_CONTEXT)?;
-        let mut bytes = vec![DELIVERY_VERSION];
+        let mut bytes = vec![DELIVERY_FIRST_BYTE];
         bytes.extend_from_slice(&boxed.to_bytes());
         Ok(Self(bytes))
     }
 
-    /// Takes carried bytes, checking their size and version but not yet opening
+    /// Takes carried bytes, checking their size and form but not yet opening
     /// them.
     pub fn parse(bytes: Vec<u8>) -> Result<Self, DeliveryError> {
         check_shape(
             &bytes,
-            DELIVERY_VERSION,
+            DELIVERY_FIRST_BYTE,
             DELIVERY_OVERHEAD,
             MAX_DELIVERY_BYTES,
         )?;
@@ -202,16 +205,16 @@ impl SealedAnswer {
         let over = (encoded.len() + 1).saturating_sub(ANSWER_FILL_BYTES);
         let content_len = ANSWER_FILL_BYTES + over.next_multiple_of(ANSWER_STEP_BYTES);
         let boxed = sealed::seal(member, &pad(encoded, content_len), ANSWER_CONTEXT)?;
-        let mut bytes = vec![ANSWER_VERSION];
+        let mut bytes = vec![ANSWER_FIRST_BYTE];
         bytes.extend_from_slice(&delivery.map_or([0; 32], |id| id.to_bytes()));
         bytes.extend_from_slice(&boxed.to_bytes());
         Self::parse(bytes)
     }
 
-    /// Takes carried bytes, checking their size and version but not yet opening
+    /// Takes carried bytes, checking their size and form but not yet opening
     /// them.
     pub fn parse(bytes: Vec<u8>) -> Result<Self, DeliveryError> {
-        check_shape(&bytes, ANSWER_VERSION, ANSWER_OVERHEAD, MAX_ANSWER_BYTES)?;
+        check_shape(&bytes, ANSWER_FIRST_BYTE, ANSWER_OVERHEAD, MAX_ANSWER_BYTES)?;
         Ok(Self(bytes))
     }
 
@@ -220,9 +223,9 @@ impl SealedAnswer {
         &self.0
     }
 
-    /// The delivery this says it answers. Nothing signs it and nothing here
-    /// checks it: a caller that relies on it compares the receipt's records with
-    /// what it put in that delivery.
+    /// The delivery this says it answers. Nothing signs it, so it is never proof
+    /// that a delivery was answered: an older genuine answer can be relabelled.
+    /// A reader goes by the signed receipt, its record hashes and `received_at`.
     pub fn delivery_id(&self) -> Option<Hash> {
         let mut id = [0; 32];
         id.copy_from_slice(&self.0[1..33]);
@@ -259,7 +262,7 @@ impl SealedAnswer {
 
 fn check_shape(
     bytes: &[u8],
-    version: u8,
+    expected: u8,
     overhead: usize,
     max: usize,
 ) -> Result<(), DeliveryError> {
@@ -270,7 +273,8 @@ fn check_shape(
         });
     }
     match bytes.first() {
-        Some(&first) if first == version => {}
+        Some(&first) if first == expected => {}
+        Some(&(DELIVERY_FIRST_BYTE | ANSWER_FIRST_BYTE)) => return Err(DeliveryError::WrongForm),
         // CBOR's major type 5, a map.
         Some(&first) if first >> 5 == 5 => return Err(DeliveryError::NotSealed),
         Some(&first) => return Err(DeliveryError::UnknownVersion(first)),

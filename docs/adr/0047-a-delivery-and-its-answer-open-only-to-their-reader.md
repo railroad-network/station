@@ -7,7 +7,7 @@ Accepted
 Date: 2027-01-01
 
 Amends [ADR-0020](0020-single-writer-log-dtn-submission.md) §3,
-[ADR-0029](0029-federation-identity-profiles-and-carriage.md) §7 and a
+[ADR-0029](0029-federation-identity-profiles-and-carriage.md) §6 and §7 and a
 consequence of
 [ADR-0042](0042-a-receiver-delivers-the-certificate-backed-spend-it-confirms.md).
 Touches [ADR-0035](0035-writer-succession-and-lineage-pinning.md) §2.
@@ -37,17 +37,24 @@ beside a sealed one.
    its writer key. One author means the answer has one reader.
 2. **The answer is `version ‖ delivery id ‖ box(signed receipt)`**, with one
    signature: the station's on the receipt, inside the box. The delivery id is
-   outside and unsigned.
+   outside and unsigned. The first byte tells an answer from a delivery.
 3. **The seal is ADR-0008's sealed box, unchanged**, under one context for
    deliveries and another for answers. Deliveries are padded to a multiple of
    240 bytes. An answer's content is filled to one radio frame, and past that in
    steps of 96 bytes.
 4. **A receipt is named by the signed bytes inside**, never by the sealed bytes,
    which differ every time.
-5. **Once the carriers seal, they take no plain form.** A member's own paired
-   channel and the station's operator socket are sealed or local already and take
-   bundles as before, including ones of several authors.
-6. **What a payer hands a receiver stays readable:** a voucher (ADR-0021) and a
+5. **Once the carriers seal, they take no plain form.** Three paths are
+   unchanged and take bundles as before: a member's own paired channel, which is
+   sealed already; the station's operator socket, which is local; and
+   federation's direct TCP method (ADR-0029 §6, item 1), whose bytes can be read
+   on the wire as that section says.
+6. **A sealed answer holds one member's records only.** Where a bundle of
+   several authors reaches the station over one of the unchanged paths, what is
+   sealed to a member is a receipt of that member's records, signed by the
+   station. A receipt that holds another member's outcomes is never sealed to
+   them.
+7. **What a payer hands a receiver stays readable:** a voucher (ADR-0021) and a
    payment note. Certificate cards and recovery pieces are unchanged.
 
 The byte layout is in [`docs/spec/sealed-delivery.md`](../spec/sealed-delivery.md).
@@ -73,13 +80,16 @@ These hold once the carriers seal.
   members do so once they pair with the successor.
 - A courier can no longer inspect or merge bundles, and a relay cannot see what
   priority a delivery has.
-- One outcome still fits one radio frame, and one payment one paper code. Three
-  long refusal reasons take a longer answer.
+- One outcome still fits one radio frame. Three long refusal reasons take a
+  longer answer.
+- A sealed delivery is 74 bytes more than its bundle, rounded up to 240, so it
+  takes a second paper code sooner: an ordinary payment with a memo over 50
+  bytes, or a certificate payment with one over 9.
 - ADR-0020 §3's "entries from one or more devices" holds only on the station's
-  own socket and channel. ADR-0029 §7's conductor can delay what it carries, and
-  no longer read a bundle or a receipt; profiles stay readable, and the direct
-  TCP method is unchanged. ADR-0042's receiver's couriers can no longer read the
-  payment.
+  own socket and channel. ADR-0029 §6's Reticulum and conductor carriers (items
+  2 to 4) carry sealed forms, and §7's conductor can delay what it carries and no
+  longer read a bundle or a receipt; profiles stay readable. ADR-0042's
+  receiver's couriers can no longer read the payment.
 
 ## Alternatives Considered
 

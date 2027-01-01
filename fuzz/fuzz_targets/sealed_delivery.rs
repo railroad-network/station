@@ -21,7 +21,7 @@ fn open(reader: &Keypair, bytes: Vec<u8>) {
 fuzz_target!(|data: &[u8]| {
     let reader = Keypair::from_secret(SecretKey::from_bytes([7; 32]));
     open(&reader, data.to_vec());
-    for (context, header) in [(DELIVERY_CONTEXT, &[1][..]), (ANSWER_CONTEXT, &[1; 33])] {
+    for (context, header) in [(DELIVERY_CONTEXT, &[1][..]), (ANSWER_CONTEXT, &[2; 33])] {
         // A genuine box around arbitrary content, then around the same content
         // with its padding marker, which is what reaches the decoders.
         for content in [data.to_vec(), [data, &[0x80]].concat()] {

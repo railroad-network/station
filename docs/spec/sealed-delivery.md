@@ -52,6 +52,9 @@ A sender MUST pad this way; a reader does not check the length.
 delivery = 0x01 ‖ box( bundle bytes ‖ padding )
 ```
 
+The first byte of either form says which it is and its version: `0x01` a
+delivery, `0x02` an answer.
+
 `body` is the canonical bytes of one bundle whose entries all name **one
 signer**. The recipient is chosen by the sender: normally the station key the
 sender's device has pinned, and in the cases ADR-0047 names another station's.
@@ -62,8 +65,9 @@ same bundle sealed twice has two ids.
 A reader, in order:
 
 1. refuses more than **4,194,480** bytes, before anything else;
-2. refuses a first byte other than `0x01`. A CBOR map (`0xA0`–`0xBF`) is a
-   bundle that was never sealed, and is told apart from an unknown version;
+2. refuses a first byte other than `0x01`. `0x02` is an answer, and a CBOR map
+   (`0xA0`–`0xBF`) a bundle that was never sealed; each is told apart from an
+   unknown byte;
 3. opens the box with its own key under the delivery context;
 4. removes the padding;
 5. decodes the bundle under the limits of
@@ -73,12 +77,14 @@ A reader, in order:
 Entry signatures are checked at ingest, as for an unsealed bundle.
 
 A producer for paper must keep the **sealed** delivery within the 46,080 bytes a
-multi-part payload carries, which leaves 46,006 bytes for the bundle.
+multi-part payload carries, which leaves 46,006 bytes for the bundle. The
+largest delivery is also over the 4 MiB a frame reassembler allows by default, so
+a carrier that reassembles deliveries allows 4,194,480.
 
 ## 4. Answer
 
 ```
-answer = 0x01 ‖ delivery id(32) ‖ box( signed receipt bytes ‖ padding )
+answer = 0x02 ‖ delivery id(32) ‖ box( signed receipt bytes ‖ padding )
 ```
 
 `signed receipt bytes` is the `{signer, sig, body}` envelope an unsealed receipt
@@ -88,15 +94,16 @@ travels as (`receipt::encode_signed`). The station's signature on it is the
 - **`delivery id`** names the delivery answered, or is 32 zero bytes when the
   receipt answers none (one fetched or exported for records that did not arrive
   sealed). It is outside the box and **nothing signs it**. It is a hint for
-  whoever carries or relays the answer. A reader who can open the answer checks
-  the receipt's record hashes against what that delivery held.
+  whoever carries or relays the answer, never proof that a delivery was
+  answered: an older genuine answer for the same records can be relabelled. A
+  reader goes by the signed receipt, its record hashes and its `received_at`.
 - **`receipt id`** = Blake3 of the signed receipt bytes **inside** the box, never
   of the answer. A receipt sealed twice, or read once unsealed, has one id.
 
 A reader, in order:
 
 1. refuses more than **65,536** bytes;
-2. refuses a first byte other than `0x01`, as above;
+2. refuses a first byte other than `0x02`, as above;
 3. opens the box with its own key under the answer context and removes the
    padding;
 4. decodes the signed receipt, and refuses bytes that are not exactly its
@@ -104,13 +111,19 @@ A reader, in order:
 5. refuses a receipt that the expected station did not sign, or that does not
    name that station.
 
+A receipt for a full bundle can be over paper's 46,080 bytes, sealed or not.
+
 ## 5. Sizes
 
 | | bytes | paper codes | radio frames |
 |---|---|---|---|
-| delivery of one payment with a short memo | 720 | 1 | 2 |
+| delivery of one payment, memo up to 50 bytes (9 with a certificate) | 720 | 1 | 2 |
+| delivery of one payment with a longer memo | 960 or more | 2 or more | 3 or more |
 | answer with one outcome | 403 | 1 | 1 |
 | answer with two outcomes | 499 | 1 | 2 |
+
+A delivery is 74 bytes more than its bundle, rounded up to 240, so a bundle of
+up to 646 bytes stays one paper code.
 
 Three refusal reasons are long enough that a one-outcome answer takes the next
 step (499 bytes): `cert-wrong-member`, `declaration-expired` and
@@ -121,7 +134,9 @@ step (499 bytes): `cert-wrong-member`, `declaration-expired` and
 The version byte, the length, an answer's delivery id, and whatever the carrier
 itself shows (a sheet's grouping id and page count, radio addresses, phone
 numbers, times). A length shows roughly how many records a delivery holds and
-how many outcomes an answer holds. Nothing outside the box of a delivery names
+how many outcomes an answer holds. From about five outcomes up, an answer's
+length can also tell admissions from refusals: five admitted outcomes make 691
+bytes and five `debt-floor` refusals 787. Nothing outside the box of a delivery names
 its author or its recipient.
 
 There is **no forward secrecy**: whoever later holds a recipient's secret key can

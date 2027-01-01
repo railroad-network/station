@@ -344,3 +344,11 @@ residual that network position plus a tunnel already bounds at pilot scale).
 "one signed record the device has authored" no longer holds: a receiver carries
 the payer's certificate-backed proposal. The chain, fork and receipt rules follow
 the entry's author, as before.
+
+## Amended by ADR-0047 (Accepted, 2027-01-01)
+
+[ADR-0047](0047-a-delivery-and-its-answer-open-only-to-their-reader.md) seals a
+carried bundle to its reader, and a sealed delivery holds one member's entries.
+§3's "entries from one or more devices" then holds only on the station's own
+operator socket and paired channel, and on federation's direct TCP method. The
+carriers do not seal yet.

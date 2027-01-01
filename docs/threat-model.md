@@ -1969,18 +1969,23 @@ carried is protected by it today.*
   station.
 - *Tampering.* The box is authenticated: a changed byte, another key or the
   other purpose's context does not open it. An answer's delivery id is outside
-  the box and unsigned, so a carrier can change it; it is only a hint, and the
-  receipt's record hashes are what a reader goes by.
+  the box and unsigned, so a carrier can change it, or put a new delivery's id
+  on an older genuine answer for the same records. It is only a hint: a reader
+  goes by the signed receipt, its record hashes and its `received_at`.
 - *Information disclosure.* Outside the box: the version, the length, an
   answer's delivery id. *Residual:* a length shows roughly how many records or
   outcomes there are. A one-outcome answer has one length for every reason but
-  `cert-wrong-member`, `declaration-expired` and `already-activated`. *Residual:*
+  `cert-wrong-member`, `declaration-expired` and `already-activated`; from about
+  five outcomes up, the length can also tell admissions from refusals.
+  *Residual:*
   no forward secrecy — the recipient's key, taken later, opens everything sealed
   to it that was kept. *Residual:* a relay cannot tell a genuine answer from a
   forged one.
 - *Denial of service.* Size is capped before anything is decrypted (a delivery at
-  the largest bundle padded, an answer at 64 KiB), the bundle limits apply after,
-  and junk sealed to a public key costs one failed box each. The
+  the largest bundle padded, an answer at 64 KiB) and the bundle limits apply
+  after. Junk not properly sealed fails at the box. *Residual:* anyone with the
+  public key can seal junk that opens, which costs the recipient a decryption of
+  up to 4 MiB, the padding check and a decode. The
   `sealed_delivery` fuzz target opens arbitrary bytes and arbitrary content
   inside a genuine box.
 
