@@ -5408,7 +5408,13 @@ impl Core {
             .map_err(|e| BundleIngestError::Internal(e.to_string()))?
         {
             match receipt::decode_signed(&stored.envelope) {
-                Ok(prior) if receipt::receipt_is_final(prior.payload()) => {
+                // A stored receipt this station did not sign, as the bytes now
+                // stand, is not served: the entries are judged again.
+                Ok(prior)
+                    if receipt::receipt_is_final(prior.payload())
+                        && *prior.signer() == self.station_pubkey()
+                        && prior.verify().is_ok() =>
+                {
                     // The same entries, maybe in another bundle: the answer
                     // names the one just received.
                     let stored = StoredReceipt {
@@ -13663,6 +13669,37 @@ mod tests {
             len_after_first,
             "no record is re-admitted on re-ingest"
         );
+    }
+
+    /// A final answer is re-issued from the store only while the station's
+    /// signature on it still verifies.
+    #[test]
+    fn a_stored_receipt_with_a_broken_signature_is_answered_afresh() {
+        let mut core = test_core();
+        let alice = Keypair::generate();
+        let bob = Keypair::generate();
+        enroll(&core, &alice);
+        let proposal = member_proposal(&alice, &bob, 300, 0, 900, 900 + 1_000_000);
+        let entries = [outbox_entry(&alice, 0, zero(), &proposal, 900)];
+        let first = submit_bundle(&mut core, &entries, 1000);
+        let envelope = to_canonical_bytes(rrn_protocol::bundle::EntryEnvelope::from_signed(
+            &entries[0],
+        ));
+        let key = ingest_presentation_key([envelope.as_slice()]).to_bytes();
+        let mut store = DtnStore::new(&core.db);
+        let mut stored = store.receipt_for(&key).unwrap().unwrap();
+        let signature = first.signature().to_bytes();
+        let at = stored
+            .envelope
+            .windows(signature.len())
+            .position(|w| w == signature)
+            .unwrap();
+        stored.envelope[at] ^= 1;
+        store.put_receipt(&key, &stored, 1000).unwrap();
+
+        let again = submit_bundle(&mut core, &entries, 1000);
+
+        assert!(again.verify().is_ok());
     }
 
     /// A third party re-presents a member's record bytes under a forged outer

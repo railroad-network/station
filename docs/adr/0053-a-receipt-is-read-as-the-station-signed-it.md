@@ -28,7 +28,10 @@ slug outside its list refused the whole receipt.
    is exactly `signer`, `sig` and `body`; the body is canonical dCBOR; keys the
    reader does not know are ignored. An added key is advisory only. A change of
    what an outcome means takes a new `outcome` value or a new `kind`: a reader
-   refuses a receipt with an outcome value it does not know.
+   refuses a receipt with an outcome value it does not know. A station answering
+   each author of a presentation with their own outcomes keeps every other key
+   of the body, so an added body key must be one every author may see; what
+   concerns one record belongs in its outcome.
 2. **A refusal slug a reader does not know** (1 to 64 bytes of `a-z`, `0-9` and
    `-`) is a refusal that is not final. The record stays pending and guarded
    against being paid again, and no payment number is freed. Anything else in

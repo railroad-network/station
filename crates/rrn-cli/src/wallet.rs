@@ -1889,7 +1889,12 @@ impl Wallet {
                 // No station refused an unanswered one, which this one may
                 // never have been given.
                 if *outcome == Outcome::Dead && r.reason != refused::UNANSWERED {
-                    store.abandon(&author, &r.signed.record_hash)?;
+                    // One still queued held its number, which no station has
+                    // used unless its next number says so.
+                    let kept = store.abandon(&author, &r.signed.record_hash)?;
+                    if let (true, Some(number)) = (kept, r.signed.number()) {
+                        numbering.free(number);
+                    }
                 }
             }
             // A row given up above no longer holds the next number up.
@@ -3862,8 +3867,9 @@ impl Wallet {
                                        know. It stays pending";
                             match payment.map(|p| &p.signed.kind) {
                                 Some(Kind::Ordinary { .. }) => format!(
-                                    "{why}, so do not pay it again, and later payments without \
-                                     a certificate wait behind it. {again}"
+                                    "{why}, so do not pay it again. Until it goes through, \
+                                     payments signed after it without a certificate are \
+                                     refused. {again}"
                                 ),
                                 Some(Kind::Certificate {}) => {
                                     format!("{why}, so do not pay it again. {again}")
@@ -3871,7 +3877,9 @@ impl Wallet {
                                 Some(Kind::Request { .. }) => format!(
                                     "{why}, so do not pay the requester any other way. {again}"
                                 ),
-                                None if carried.contains_key(&record_hash) => {
+                                // Abandoning a confirmation of a payment this
+                                // wallet delivers gives up money owed to it.
+                                None if awaiting_carried.contains(&record_hash) => {
                                     format!("{why}. {again}")
                                 }
                                 None => format!(
@@ -4013,16 +4021,20 @@ impl Wallet {
             && OutboxStore::new(&self.db)
                 .pending(&author, None)?
                 .iter()
+                // Only the member's own payment without a certificate holds a
+                // number that others can be refused behind.
                 .any(|r| {
-                    r.record_kind == rrn_ledger::transaction::PROPOSAL_KIND
+                    proposal_of(r).is_some_and(|p| p.cert_id.is_none())
                         && r.last_refusal_reason.as_deref()
                             == Some(RefusalReason::Unrecognized.as_slug())
                 });
         if behind_a_kept_one {
             eprintln!(
-                "warning: a proposal was refused for a nonce gap, behind an earlier one refused \
-                 for a reason this version does not know. Every payment without a certificate \
-                 waits for that one: update `rrn`, then run `rrn wallet submit`."
+                "warning: a proposal was refused for a nonce gap, behind an earlier one that is \
+                 still queued, refused for a reason this version does not know. Update `rrn` and \
+                 run `rrn wallet submit` for that one; then run `rrn wallet sync` and pay them \
+                 again, oldest first: one refused for the gap is not sent again. `pay` says if \
+                 one must wait."
             );
         } else if nonce_gap {
             eprintln!(
@@ -5192,7 +5204,11 @@ fn signed_facts(row: &OutboxRow, proposal: &TransactionProposal) -> Signed {
 }
 
 fn lifts_when(blocker: &Refused) -> String {
-    if blocker.reason == RefusalReason::Unrecognized.as_slug() {
+    // A request's confirmation may have been abandoned, with nothing left to
+    // submit, so it keeps the remedy below.
+    if blocker.reason == RefusalReason::Unrecognized.as_slug()
+        && !matches!(blocker.signed.kind, Kind::Request { .. })
+    {
         return "Do not pay it again. Update `rrn`, then run `rrn wallet submit`: this version \
                 does not know the reason the station gave."
             .to_string();
