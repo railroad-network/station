@@ -18,7 +18,7 @@
 use rrn_crypto::keypair::{Keypair, PublicKey};
 use rrn_identity::address::Address;
 use rrn_ledger::cache::ledger;
-use rrn_ledger::dispute::response_admitted;
+use rrn_ledger::dispute::responses_admitted;
 use rrn_ledger::engine::{Engine, CLOCK_SKEW_TOLERANCE_SECS};
 use rrn_ledger::settlement::{SettlementConfig, Settler};
 use rrn_ledger::state::TransactionState;
@@ -33,7 +33,7 @@ use crate::escalation::{
 };
 use crate::panel::{can_decide, resolve_panel, Decision, DisputeOutcome, Panel, Ruling, Start};
 use crate::sortition::{calling_order, disputed_info, DisputedInfo};
-use crate::verdict::{verdicts, SignedVerdict};
+use crate::verdict::{verdicts, verdicts_by_dispute, SignedVerdict};
 use crate::{admission_instant, DisputeParams, Error, Result};
 
 /// The state of a dispute after a [`resolve`] pass.
@@ -65,12 +65,18 @@ pub enum Resolution {
 
 /// Every transaction currently in the `Disputed` state — the set a resolution
 /// sweep iterates.
+///
+/// Listed in the order the disputes were raised, so that a caller drawing their
+/// juries in turn only reads the log forward.
 pub fn find_disputed(db: &Database, station: &PublicKey) -> Result<Vec<TransactionId>> {
     let snapshot = ledger(db, station)?;
-    Ok(snapshot
+    let mut disputed: Vec<(Option<u64>, TransactionId)> = snapshot
         .iter()
-        .filter_map(|(id, state)| matches!(state, TransactionState::Disputed { .. }).then_some(*id))
-        .collect())
+        .filter(|(_, state)| matches!(state, TransactionState::Disputed { .. }))
+        .map(|(id, _)| (snapshot.admission(id).and_then(|a| a.dispute_seq), *id))
+        .collect();
+    disputed.sort();
+    Ok(disputed.into_iter().map(|(_, id)| id).collect())
 }
 
 /// A dispute's jury as of an instant.
@@ -90,17 +96,28 @@ pub(crate) struct JuryRecord {
 }
 
 impl JuryRecord {
-    pub(crate) fn read(
+    pub(crate) fn read_all(
         db: &Database,
-        tx_id: &TransactionId,
-        info: &DisputedInfo,
-        order: Vec<Address>,
-    ) -> Result<Self> {
-        Ok(Self {
-            order,
-            answer: response_admitted(db, tx_id, &info.other_side(), info.opened_seq)?,
-            rulings: verdicts(db, tx_id, info.opened_seq)?,
-        })
+        disputes: Vec<(TransactionId, DisputedInfo, Vec<Address>)>,
+    ) -> Result<Vec<Self>> {
+        let positions = disputes
+            .iter()
+            .map(|(tx_id, info, _)| (*tx_id, info.opened_seq))
+            .collect();
+        let others = disputes
+            .iter()
+            .map(|(tx_id, info, _)| (*tx_id, (info.other_side(), info.opened_seq)))
+            .collect();
+        let mut rulings = verdicts_by_dispute(db, &positions)?;
+        let mut answers = responses_admitted(db, &others)?;
+        Ok(disputes
+            .into_iter()
+            .map(|(tx_id, _, order)| Self {
+                order,
+                answer: answers.remove(&tx_id),
+                rulings: rulings.remove(&tx_id).unwrap_or_default(),
+            })
+            .collect())
     }
 
     pub(crate) fn answered(&self) -> bool {
@@ -151,7 +168,10 @@ pub fn jury(
     station: &PublicKey,
 ) -> Result<Jury> {
     let order = calling_order(db, founders, tx_id, info, anchor, station)?;
-    Ok(JuryRecord::read(db, tx_id, info, order)?.at(info, params, now))
+    let record = JuryRecord::read_all(db, vec![(*tx_id, *info, order)])?
+        .pop()
+        .expect("one record for one dispute");
+    Ok(record.at(info, params, now))
 }
 
 /// Records a juror's signed verdict, after checking they have been called.

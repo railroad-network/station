@@ -1730,6 +1730,16 @@ fn answers(db: &Database, cast: &Cast, script: &Script, probes: &[u64]) -> Vec<(
             ),
         );
     }
+    if let Some(id) = disputed.first() {
+        let info = disputed_info(db, id, &station).unwrap();
+        say(
+            format!("calling order {id:?}, other inputs"),
+            format!(
+                "{:?}",
+                calling_order(db, &[], id, &info, b"elsewhere", &station)
+            ),
+        );
+    }
     for id in disputed.iter().take(3) {
         let info = disputed_info(db, id, &station).unwrap();
         say(format!("info {id:?}"), format!("{info:?}"));
@@ -1788,9 +1798,10 @@ fn answers(db: &Database, cast: &Cast, script: &Script, probes: &[u64]) -> Vec<(
         .unwrap_or_else(|| Docket::fold(db, &founders, &params, &[], &station).unwrap());
     for (i, key) in cast.members.iter().chain([&cast.stranger]).enumerate() {
         for at in [now, all_closed] {
+            let skip = usize::from(i == 0);
             say(
-                format!("cases of {i} at {at}"),
-                format!("{:?}", docket.cases_for(db, &station, &addr(key), at)),
+                format!("cases of {i} at {at} after {skip}"),
+                format!("{:?}", docket.cases_for(db, &station, &addr(key), at, skip)),
             );
         }
     }

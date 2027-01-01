@@ -5,6 +5,7 @@
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{Keypair, SecretKey};
 use rrn_crypto::signed::SignedPayload;
+use rrn_dispute::docket::Docket;
 use rrn_dispute::equivocation::{append_equivocation_ballot, EquivocationBallot};
 use rrn_dispute::escalation::{
     EscalationBallot, EscalationReason, EscalationRecord, SignedEscalation,
@@ -968,6 +969,64 @@ fn the_accused_cannot_vouch_an_established_member_off_their_jury() {
     }
     let case = c.equivocate(&accused);
     assert_eq!(c.case_view(&case, T).eligible_pool_size, 8);
+}
+
+#[test]
+fn a_later_proof_that_pays_a_juror_takes_them_off_the_jury() {
+    let mut c = Community::new(9);
+    c.db.keep_caches();
+    let accused = c.members.pop().unwrap();
+    let case = c.equivocate(&accused);
+    let juror = c.member(&c.case_view(&case, T).panel[0].juror);
+    let listed = |c: &Community| {
+        let pk = c.station.public_key();
+        let docket = Docket::fold(&c.db, &c.founders, &DisputeParams::default(), &[], &pk).unwrap();
+        docket
+            .cases_for(&c.db, &pk, &addr(juror), T, 0)
+            .unwrap()
+            .cards
+            .len()
+    };
+    assert_eq!(listed(&c), 1);
+
+    let certificate = ledger(&c.db, &c.station.public_key())
+        .unwrap()
+        .equivocations()
+        .next()
+        .and_then(|r| r.payload.cert_id)
+        .expect("a certificate case");
+    let evidence = [11, 12]
+        .into_iter()
+        .map(|nonce| {
+            let spend = TransactionProposal::new(
+                addr(&accused),
+                addr(juror),
+                300,
+                None,
+                nonce,
+                T,
+                T + 1_000_000,
+            )
+            .with_certificate(certificate);
+            EvidenceItem::from_signed(&SignedPayload::sign(spend, &accused))
+        })
+        .collect();
+    let record = EquivocationRecord::new(
+        addr(&accused),
+        EquivocationBasis::CertOverspend,
+        Some(certificate),
+        evidence,
+        T,
+    );
+    AppendLog::new(&c.db)
+        .append(SignedPayload::sign(record, &c.station), T)
+        .unwrap();
+
+    assert_eq!(listed(&c), 0, "a payee does not judge the case");
+    let jurors = c.case_view(&case, T).panel;
+    assert!(jurors
+        .iter()
+        .all(|seat| seat.juror != addr(juror).to_string()));
 }
 
 #[test]

@@ -18,6 +18,8 @@
 //! window constant, and the frozen state it produces, keeping `rrn-ledger` free of
 //! any reputation or governance dependency.
 
+use std::collections::HashMap;
+
 use dcbor::prelude::*;
 use rrn_crypto::hash::Hash;
 use rrn_crypto::serialize::from_canonical_bytes;
@@ -281,13 +283,33 @@ pub fn response_admitted(
     responder: &Address,
     after_seq: u64,
 ) -> crate::Result<Option<(u64, i64)>> {
-    for found in responses_from(db, tx_id, after_seq.saturating_add(1)) {
+    let wanted = HashMap::from([(*tx_id, (*responder, after_seq))]);
+    Ok(responses_admitted(db, &wanted)?.remove(tx_id))
+}
+
+/// [`response_admitted`] for many disputes from one read of the log: `wanted`
+/// names each disputed transaction's responder and the dispute's position. A
+/// dispute with no such response has no entry.
+pub fn responses_admitted(
+    db: &Database,
+    wanted: &HashMap<TransactionId, (Address, u64)>,
+) -> crate::Result<HashMap<TransactionId, (u64, i64)>> {
+    let mut first = HashMap::new();
+    let Some(after) = wanted.values().map(|(_, after_seq)| *after_seq).min() else {
+        return Ok(first);
+    };
+    for found in signed_responses(db, after.saturating_add(1)) {
         let (entry, response) = found?;
-        if response.responder == *responder {
-            return Ok(Some((entry.seq, entry.created_at)));
+        let asked = wanted.get(&response.proposal_id);
+        if asked.is_some_and(|(responder, after_seq)| {
+            response.responder == *responder && entry.seq > *after_seq
+        }) {
+            first
+                .entry(response.proposal_id)
+                .or_insert((entry.seq, entry.created_at));
         }
     }
-    Ok(None)
+    Ok(first)
 }
 
 /// The responses to `tx_id` from `from_seq` on, each signed by the responder it
@@ -297,16 +319,26 @@ fn responses_from<'a>(
     tx_id: &'a TransactionId,
     from_seq: u64,
 ) -> impl Iterator<Item = crate::Result<(LogEntry, DisputeResponse)>> + 'a {
+    signed_responses(db, from_seq).filter(move |found| {
+        found
+            .as_ref()
+            .map_or(true, |(_, response)| response.proposal_id == *tx_id)
+    })
+}
+
+fn signed_responses<'a>(
+    db: &'a Database,
+    from_seq: u64,
+) -> impl Iterator<Item = crate::Result<(LogEntry, DisputeResponse)>> + 'a {
     AppendLog::new(db)
         .iter_kinds(from_seq, &[DISPUTE_RESPONSE_KIND])
-        .filter_map(move |entry| {
+        .filter_map(|entry| {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => return Some(Err(e.into())),
             };
             let response = from_canonical_bytes::<DisputeResponse>(&entry.payload.bytes).ok()?;
-            (response.proposal_id == *tx_id
-                && Address::from_public_key(entry.payload.signer) == response.responder)
+            (Address::from_public_key(entry.payload.signer) == response.responder)
                 .then_some(Ok((entry, response)))
         })
 }

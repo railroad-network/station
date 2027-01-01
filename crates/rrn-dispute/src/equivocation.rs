@@ -63,11 +63,10 @@ use rrn_ledger::escrow::{
 use rrn_ledger::state::LedgerSnapshot;
 use rrn_ledger::transaction::TransactionProposal;
 use rrn_protocol::outbox::OutboxEntry;
-use rrn_reputation::staking::grace_electorate_asof;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
-use crate::docket::Draws;
+use crate::kept;
 use crate::panel::{resolve_panel, DisputeOutcome, Panel, Ruling, Start};
 use crate::sortition::eligible_pool_excluding;
 use crate::{admission_instant, DisputeParams, Error, Result};
@@ -269,6 +268,11 @@ pub struct EquivCase {
 }
 
 impl EquivCase {
+    /// The log position the case opened at.
+    pub fn opened_seq(&self) -> u64 {
+        self.anchor_seq0
+    }
+
     /// The subject and the injured payees, who are never eligible to judge this
     /// case (ADR-0025 §3).
     fn excluded(&self) -> HashSet<Address> {
@@ -504,19 +508,13 @@ fn rounds(
     anchor: &[u8],
     now: i64,
     station: &PublicKey,
-    draws: &mut Draws,
 ) -> Result<Vec<(Round, Draw)>> {
     let round0 = Round {
         index: 0,
         anchor_seq: case.anchor_seq0,
         opened_at: case.opened_at0,
     };
-    let drawn = |draws: &mut Draws, round: &Round| {
-        draws.order(case.case_id.0, round.anchor_seq, || {
-            draw(db, founders, case, round, anchor, station)
-        })
-    };
-    let mut rounds = vec![(round0, drawn(draws, &round0)?)];
+    let mut rounds = vec![(round0, draw(db, founders, case, &round0, anchor, station)?)];
 
     for admitted in &records.reseats {
         let reseat = &admitted.record;
@@ -557,7 +555,6 @@ fn rounds(
             admitted.created_at,
             admitted.seq,
             station,
-            draws,
         )? {
             continue;
         }
@@ -566,7 +563,8 @@ fn rounds(
             anchor_seq: admitted.seq,
             opened_at: admitted.created_at,
         };
-        rounds.push((round, drawn(draws, &round)?));
+        let drawn = draw(db, founders, case, &round, anchor, station)?;
+        rounds.push((round, drawn));
     }
     Ok(rounds)
 }
@@ -579,7 +577,6 @@ fn rounds(
 /// seq (ADR-0022 §5), so a requester whose standing was manufactured after that
 /// position — by evidence back-dated past it — is not eligible whatever timestamp
 /// that evidence claims.
-#[allow(clippy::too_many_arguments)]
 fn reseat_eligible(
     db: &Database,
     founders: &[Address],
@@ -588,16 +585,11 @@ fn reseat_eligible(
     at_time: i64,
     max_seq: u64,
     station: &PublicKey,
-    draws: &mut Draws,
 ) -> Result<bool> {
     if *requester == case.subject {
         return Ok(false);
     }
-    let electorate = draws.electorate(case.case_id.0, max_seq, || {
-        let members = grace_electorate_asof(db, founders, at_time, max_seq, station)?;
-        Ok(members.into_iter().collect())
-    })?;
-    Ok(electorate.contains(requester))
+    Ok(kept::electorate(db, founders, at_time, max_seq, station)?.contains(requester))
 }
 
 /// Draws one round's jury: the eligible pool and its standing-weighted calling
@@ -615,17 +607,25 @@ fn draw(
     // established, or a weight lifted, by evidence admitted after this round
     // opened cannot enter the round's panel, whatever timestamp that evidence
     // back-dates to.
-    let pool = eligible_pool_excluding(
-        db,
-        founders,
-        round.opened_at,
-        round.anchor_seq,
-        &case.excluded(),
-        &HashSet::from([case.subject]),
-        station,
-    )?;
-    let digest = AppendLog::new(db).digest_through(round.anchor_seq)?;
-    Ok(pool.calling_order(case.seed(&digest, anchor)))
+    let excluded = case.excluded();
+    let mut inputs = kept::inputs(b"equivocation jury", station, founders);
+    inputs.extend_from_slice(&case.seed(&Hash::of(&[]), anchor));
+    let mut out: Vec<[u8; 32]> = excluded.iter().map(|a| a.public_key().to_bytes()).collect();
+    out.sort_unstable();
+    inputs.extend(out.into_iter().flatten());
+    kept::members(db, &inputs, round.opened_at, round.anchor_seq, || {
+        let pool = eligible_pool_excluding(
+            db,
+            founders,
+            round.opened_at,
+            round.anchor_seq,
+            &excluded,
+            &HashSet::from([case.subject]),
+            station,
+        )?;
+        let digest = AppendLog::new(db).digest_through(round.anchor_seq)?;
+        Ok(pool.calling_order(case.seed(&digest, anchor)))
+    })
 }
 
 /// The panel called for `round` as of `now`: its draw, with every ballot
@@ -766,11 +766,12 @@ pub(crate) fn current_rounds(
     params: &DisputeParams,
     anchor: &[u8],
     station: &PublicKey,
-    draws: &mut Draws,
 ) -> Result<Vec<CurrentRound>> {
     let snapshot = ledger(db, station)?;
     let records = CaseRecords::read(db)?;
-    cases_in(&AppendLog::new(db), &snapshot)?
+    let mut cases = cases_in(&AppendLog::new(db), &snapshot)?;
+    cases.sort_by_key(EquivCase::opened_seq);
+    cases
         .into_iter()
         .map(|case| {
             let (round, draw) = rounds(
@@ -782,7 +783,6 @@ pub(crate) fn current_rounds(
                 anchor,
                 i64::MAX,
                 station,
-                draws,
             )?
             .pop()
             .expect("round 0 is always present");
@@ -858,19 +858,9 @@ fn status_of(
     now: i64,
     station: &PublicKey,
 ) -> Result<EquivCaseStatus> {
-    let (cur, draw) = rounds(
-        db,
-        founders,
-        case,
-        records,
-        params,
-        anchor,
-        now,
-        station,
-        &mut Draws::default(),
-    )?
-    .pop()
-    .expect("round 0 is always present");
+    let (cur, draw) = rounds(db, founders, case, records, params, anchor, now, station)?
+        .pop()
+        .expect("round 0 is always present");
     let panel = panel_at(case, records, &cur, &draw, params, now);
     let round_closes_at = cur.closes_at(params);
     let resolution = match terminal_of(snapshot, case).or_else(|| decision(&panel)) {
@@ -997,7 +987,6 @@ pub fn append_equivocation_ballot(
         anchor,
         admitted_at,
         station,
-        &mut Draws::default(),
     )?;
     let (round_anchor, draw) = rounds
         .iter()
@@ -1085,7 +1074,6 @@ pub fn append_equivocation_reseat(
         admitted_at,
         will_be_seq,
         station,
-        &mut Draws::default(),
     )? {
         return Err(if requester == case.subject {
             Error::SubjectCannotReseat

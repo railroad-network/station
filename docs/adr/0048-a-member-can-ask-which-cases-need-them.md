@@ -122,3 +122,17 @@ No signed record or receipt changes.
 - [ADR-0044](0044-a-case-is-seen-by-the-people-in-it.md) — who sees a case.
 - [ADR-0045](0045-an-appeal-needs-votes-against-the-jury.md) — appeals and votes.
 - Threat model — "What waits for a member".
+
+## Clarification (2027-01-01) — reading past the fiftieth card
+
+`my_cases` takes an optional `skip`, a count of cards to leave out from the
+start of the list. Absent, it is 0. `more` counts the cards that follow the ones
+in the reply. No card is out of reach, so this closes what is said above under
+Consequences: filing many disputes no longer keeps a case off a juror's list.
+
+The list can change while it is read. A client reads from `skip` 0, adding 50
+until `more` is 0, and keeps the cards by `case_id`. A card that leaves or moves
+between two replies can shift another across the boundary, so one pass can miss
+a case. A client therefore drops a case it already knew only when two passes in
+a row do not list it. The cards that ask for a move come first, so the first
+reply is the one that matters most.

@@ -13,7 +13,7 @@ use rrn_identity::address::Address;
 use rrn_ledger::transaction::TransactionId;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::panel::Ruling;
 use crate::Result;
@@ -95,23 +95,37 @@ impl TryFrom<CBOR> for JurorVerdict {
 /// ignored). This is a thin read; whether a verdict *counts* is decided by the
 /// panel, which only credits a verdict whose juror had been called.
 pub fn verdicts(db: &Database, tx_id: &TransactionId, after_seq: u64) -> Result<Vec<Ruling>> {
+    let wanted = HashMap::from([(*tx_id, after_seq)]);
+    Ok(verdicts_by_dispute(db, &wanted)?
+        .remove(tx_id)
+        .unwrap_or_default())
+}
+
+pub(crate) fn verdicts_by_dispute(
+    db: &Database,
+    wanted: &HashMap<TransactionId, u64>,
+) -> Result<HashMap<TransactionId, Vec<Ruling>>> {
+    let mut out: HashMap<TransactionId, Vec<Ruling>> = HashMap::new();
+    let Some(after) = wanted.values().copied().min() else {
+        return Ok(out);
+    };
     let log = AppendLog::new(db);
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for entry in log.iter_kinds(after_seq.saturating_add(1), &[VERDICT_KIND]) {
+    for entry in log.iter_kinds(after.saturating_add(1), &[VERDICT_KIND]) {
         let entry = entry?;
         let Ok(verdict) = from_canonical_bytes::<JurorVerdict>(&entry.payload.bytes) else {
             continue;
         };
-        if verdict.proposal_id != *tx_id {
+        let asked = wanted.get(&verdict.proposal_id);
+        if asked.is_none_or(|after_seq| entry.seq <= *after_seq) {
             continue;
         }
         // The signer must be the named juror (defends a hostile log copy).
         if Address::from_public_key(entry.payload.signer) != verdict.juror {
             continue;
         }
-        if seen.insert(verdict.juror) {
-            out.push(Ruling {
+        if seen.insert((verdict.proposal_id, verdict.juror)) {
+            out.entry(verdict.proposal_id).or_default().push(Ruling {
                 juror: verdict.juror,
                 uphold: verdict.uphold,
                 seq: entry.seq,

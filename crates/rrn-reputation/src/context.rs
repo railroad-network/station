@@ -54,7 +54,7 @@ use rrn_crypto::keypair::PublicKey;
 use rrn_crypto::serialize::{decode_kinded, KindedCbor};
 use rrn_identity::address::Address;
 use rrn_identity::vouch::{Vouch, VOUCH_KIND_TAG};
-use rrn_ledger::cache::ledger;
+use rrn_ledger::cache::{ledger, ledger_to};
 use rrn_ledger::enrollment::{EnrollmentAction, EnrollmentBasis};
 use rrn_ledger::escrow::{
     EquivocationId, EquivocationRecord, EquivocationVerdictRecord, VerdictDecision,
@@ -414,8 +414,8 @@ impl Source {
                 return Ok((Self::Kept(evidence), whole));
             }
         }
-        let prefix = LedgerSnapshot::derive_to(&log, max_seq, station)?;
-        Ok((Unread::of(Arc::new(prefix), keep_as), whole))
+        let prefix = ledger_to(db, station, max_seq)?;
+        Ok((Unread::of(prefix, keep_as), whole))
     }
 
     /// The evidence, once every record of the prefix has been counted into it.
