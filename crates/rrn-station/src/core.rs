@@ -2083,8 +2083,14 @@ impl Core {
     fn m_marketplace_my_listings(&self) -> Result<serde_json::Value, Refusal> {
         let now = self.clock.now();
         let station = self.wallet.address.public_key();
-        let listings = marketplace_view::my_listings(&self.db, &self.wallet.address, station, now)
-            .map_err(internal)?;
+        let listings = marketplace_view::my_listings(
+            &self.db,
+            &self.wallet.address,
+            station,
+            now,
+            self.listings.standing_max_age(),
+        )
+        .map_err(internal)?;
         ok(&serde_json::json!({ "listings": listings }))
     }
 
@@ -2183,7 +2189,7 @@ impl Core {
             now,
         )
         .map_err(domain_refusal)?;
-        let composite = marketplace_view::capped_composite(&self.db, &self.wallet.address, now);
+        let composite = self.capped_composite(&self.wallet.address, now);
         let in_community = listing.community == VOUCH_COMMUNITY;
         let inquiry_id = opened.inquiry_id;
 
@@ -6868,8 +6874,14 @@ impl Core {
         let address = Address::from_public_key(envelope.signer);
         let now = self.clock.now();
         let station = self.wallet.address.public_key();
-        let listings =
-            marketplace_view::my_listings(&self.db, &address, station, now).map_err(internal)?;
+        let listings = marketplace_view::my_listings(
+            &self.db,
+            &address,
+            station,
+            now,
+            self.listings.standing_max_age(),
+        )
+        .map_err(internal)?;
         Ok(serde_json::json!({ "listings": listings }))
     }
 
@@ -6899,7 +6911,7 @@ impl Core {
 
         let now = self.clock.now();
         let listing = self.active_listing_for_inquiry(&signed.payload.listing_id, now)?;
-        let composite = marketplace_view::capped_composite(&self.db, &signed.payload.buyer, now);
+        let composite = self.capped_composite(&signed.payload.buyer, now);
         // Phase 1: any paired member is in this station's single community.
         let in_community = listing.community == VOUCH_COMMUNITY;
         let inquiry_id = signed.payload.inquiry_id;
@@ -6915,6 +6927,11 @@ impl Core {
         )
         .map_err(marketplace_write_err)?;
         Ok(serde_json::json!({ "inquiry_id": hex(&inquiry_id.to_bytes()) }))
+    }
+
+    fn capped_composite(&self, member: &Address, now: i64) -> f32 {
+        let max_age = self.listings.standing_max_age();
+        marketplace_view::capped_composite(&self.db, member, now, max_age)
     }
 
     /// Resolves the listing an inquiry names, requiring it to be on offer right
@@ -7295,7 +7312,15 @@ impl Core {
         let listing_id = parse_listing_id(listing_id)?;
         let now = self.clock.now();
         let station = self.wallet.address.public_key();
-        match marketplace_view::detail(&self.db, &listing_id, station, now).map_err(internal)? {
+        match marketplace_view::detail(
+            &self.db,
+            &listing_id,
+            station,
+            now,
+            self.listings.standing_max_age(),
+        )
+        .map_err(internal)?
+        {
             Some(mut view) => {
                 // Fill in whether *this* caller qualifies to inquire, so the
                 // client can disable the CTA with the reason. An anonymous read
@@ -7319,7 +7344,7 @@ impl Core {
         viewer: &Address,
         now: i64,
     ) -> marketplace_view::ViewerEligibility {
-        let composite = marketplace_view::capped_composite(&self.db, viewer, now);
+        let composite = self.capped_composite(viewer, now);
         let reqs = rrn_marketplace::listing::Requirements {
             min_reputation: view.min_reputation,
             community_member_only: view.community_member_only,
@@ -7349,7 +7374,7 @@ impl Core {
             let composite = *composites
                 .borrow_mut()
                 .entry(buyer.public_key().to_bytes())
-                .or_insert_with(|| marketplace_view::capped_composite(&self.db, buyer, now));
+                .or_insert_with(|| self.capped_composite(buyer, now));
             let in_community = listing.community == VOUCH_COMMUNITY;
             rrn_marketplace::inquiry::check_requirements(
                 &listing.requirements,
@@ -9610,6 +9635,63 @@ mod tests {
         // The card carries the band inline so a browse page is one round trip. An
         // unscored provider reads as `New`, which is what they are.
         assert_eq!(listings[0]["provider_band"], "New");
+    }
+
+    /// `core`'s clock set to the wall clock, and a published listing whose
+    /// provider's standing was stored `age` seconds ago, as the refresh sweep
+    /// stores it. Returns the standing each card shows: browse, then detail.
+    fn card_bands_for_a_standing_aged(core: &mut Core, age: i64) -> [String; 2] {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        core.clock.set(now);
+        let computed = now - age;
+        let station = core.station_keypair();
+        let members = rrn_reputation::testutil::establish_members(&core.db, &station, 3, computed);
+        let provider = &members[0];
+        rrn_reputation::snapshot::refresh_snapshot(
+            &core.db,
+            &addr_of(provider),
+            computed,
+            &station.public_key(),
+        )
+        .unwrap();
+        let listing = test_listing(provider, "Eggs", None);
+        publish(core, provider, &listing);
+
+        let browse = envelope(provider, "marketplace_search", serde_json::json!({}));
+        let browse = core.route_channel_method(&browse).unwrap();
+        let detail = envelope(
+            provider,
+            "marketplace_listing",
+            serde_json::json!({ "listing_id": hex(&listing.id.to_bytes()) }),
+        );
+        let detail = core.route_channel_method(&detail).unwrap();
+        [&browse["listings"][0], &detail]
+            .map(|card| card["provider_band"].as_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn a_standing_one_sweep_old_still_shows_on_the_cards() {
+        let mut core = test_core();
+        core.listings = SearchIndex::in_memory().with_refresh_interval(3_600);
+        let one_sweep_and_a_bit = 3_700;
+
+        let bands = card_bands_for_a_standing_aged(&mut core, one_sweep_and_a_bit);
+
+        assert_eq!(bands, ["Member", "Member"]);
+    }
+
+    #[test]
+    fn a_long_refresh_interval_keeps_the_standings_on_the_cards() {
+        let mut core = test_core();
+        let two_days = 2 * 86_400;
+        core.listings = SearchIndex::in_memory().with_refresh_interval(two_days);
+
+        let bands = card_bands_for_a_standing_aged(&mut core, two_days as i64 - 60);
+
+        assert_eq!(bands, ["Member", "Member"]);
     }
 
     #[test]
