@@ -90,7 +90,8 @@ pub enum WalletDisputeCmd {
     },
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Choice {
     /// Cancel the payment.
     #[value(alias = "uphold")]
@@ -195,6 +196,7 @@ struct Shown {
     /// Statements the station sent that did not check out, which are not shown.
     unchecked_statements: usize,
     resolution: String,
+    stage: Option<Stage>,
     /// `cancelled` or `stood`, once the case is closed.
     outcome: Option<&'static str>,
     closed_at: Option<i64>,
@@ -211,15 +213,6 @@ struct Shown {
     appeal_closes_at: Option<i64>,
     vote_closes_at: Option<i64>,
     jury_until: i64,
-}
-
-impl Serialize for Choice {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(match self {
-            Choice::Cancel => "cancel",
-            Choice::Stand => "stand",
-        })
-    }
 }
 
 /// What a card asks, in plain words.
@@ -384,6 +377,10 @@ impl Shown {
         }
         let until = |at: Option<i64>| at.map_or_else(|| "?".to_string(), utc);
         match self.resolution.as_str() {
+            "pending" if self.stage == Some(Stage::Answering) => format!(
+                "no jury called yet; one has until {} to rule",
+                utc(self.jury_until)
+            ),
             "pending" => format!("with the jury, which has until {}", utc(self.jury_until)),
             "awaiting_appeal" => format!(
                 "the jury has ruled; either side can appeal until {}",
@@ -501,7 +498,34 @@ impl Wallet {
         Ok((self.client()?, self.unlock()?))
     }
 
-    /// One dispute call, with the station's refusal put into words.
+    async fn send(
+        &self,
+        client: &ChannelClient,
+        keypair: &Keypair,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<Result<serde_json::Value, ChannelClientError>> {
+        let nonce = self.next_transport_nonce(now_millis())?;
+        Ok(client.call(keypair, method, &params, nonce, now()).await)
+    }
+
+    /// A failed dispute call, in words that say what to do.
+    fn told(&self, e: ChannelClientError) -> anyhow::Error {
+        match e {
+            ChannelClientError::Connect { .. } | ChannelClientError::Timeout(_) => anyhow!(
+                "your station cannot be reached, and this is only done live: nothing was sent. \
+                 Connect to it and run the command again."
+            ),
+            ChannelClientError::Method {
+                reason, message, ..
+            } => match reason.as_deref().and_then(refusal_words) {
+                Some(words) => anyhow!(words),
+                None => anyhow!(display::one_line(&message)),
+            },
+            other => self.channel_error(other),
+        }
+    }
+
     async fn ask(
         &self,
         client: &ChannelClient,
@@ -509,23 +533,9 @@ impl Wallet {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let nonce = self.next_transport_nonce(now_millis())?;
-        client
-            .call(keypair, method, &params, nonce, now())
-            .await
-            .map_err(|e| match e {
-                ChannelClientError::Connect { .. } | ChannelClientError::Timeout(_) => anyhow!(
-                    "your station cannot be reached, and this is only done live: nothing was \
-                     sent. Connect to it and run the command again."
-                ),
-                ChannelClientError::Method {
-                    reason, message, ..
-                } => match reason.as_deref().and_then(refusal_words) {
-                    Some(words) => anyhow!(words),
-                    None => anyhow!(display::one_line(&message)),
-                },
-                other => self.channel_error(other),
-            })
+        self.send(client, keypair, method, params)
+            .await?
+            .map_err(|e| self.told(e))
     }
 
     async fn my_cases(&self, client: &ChannelClient, keypair: &Keypair) -> Result<Cases> {
@@ -565,10 +575,9 @@ impl Wallet {
         let id = TransactionId(Hash::from_bytes(bytes));
         let tx_id = hex(&bytes);
         // The read answers an outsider and an unknown id alike, with no code.
-        let nonce = self.next_transport_nonce(now_millis())?;
-        let reply = match client
-            .call(keypair, "dispute", &json!({ "tx_id": tx_id }), nonce, now())
-            .await
+        let reply = match self
+            .send(client, keypair, "dispute", json!({ "tx_id": tx_id }))
+            .await?
         {
             Ok(reply) => reply,
             Err(ChannelClientError::Method { code, .. })
@@ -576,7 +585,7 @@ impl Wallet {
             {
                 bail!(NO_PART)
             }
-            Err(e) => return Err(self.channel_error(e)),
+            Err(e) => return Err(self.told(e)),
         };
         let view: DisputeDetail =
             serde_json::from_value(reply).context("decode the station's dispute")?;
@@ -677,6 +686,7 @@ impl Wallet {
                 .map(|b| Choice::of(b == "uphold")),
             your_move: card.as_ref().and_then(|c| c.your_move),
             move_by: card.as_ref().and_then(|c| c.move_by),
+            stage: card.as_ref().map(|c| c.stage),
             appeal_closes_at: view.appeal_closes_at,
             vote_closes_at: view.escalation.as_ref().map(|e| e.closes_at),
             jury_until: view.summary.window_ends_at,

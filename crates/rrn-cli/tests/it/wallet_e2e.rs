@@ -6854,4 +6854,11 @@ async fn disputes_are_answered_judged_appealed_and_voted_from_wallets() {
     let closed = wjson(&payer, &["dispute", "show", &eggs]).await;
     assert_eq!(closed["outcome"], "cancelled", "{closed}");
     h.shutdown().await;
+
+    for live in [["rule", "cancel"], ["vote", "cancel"]] {
+        let said = wfail(&j1, Some(PASS), &["dispute", live[0], &eggs, live[1]]).await;
+        assert!(said.contains("cannot be reached"), "got: {said}");
+    }
+    let said = wfail(&payee, Some(PASS), &["dispute", "appeal", &eggs]).await;
+    assert!(said.contains("cannot be reached"), "got: {said}");
 }
