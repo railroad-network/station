@@ -440,9 +440,9 @@ impl ListingRecords {
         counted && !self.consumed.is_empty()
     }
 
-    /// When the last sale settled.
+    /// When the sale recorded last settled, by log position.
     fn last_consumed_at(&self) -> Option<i64> {
-        self.consumed.iter().map(|c| c.consumed_at).max()
+        self.consumed.last().map(|c| c.consumed_at)
     }
 }
 
@@ -517,6 +517,14 @@ fn fold_updated(
                     records.ran_out_at = last_sale;
                     records.ran_out_after_expiry = false;
                 }
+            }
+            // An expiry moved past the sell-out makes it one that happened while
+            // the listing was on offer.
+            if records
+                .ran_out_at
+                .is_some_and(|at| !has_expired(current, at))
+            {
+                records.ran_out_after_expiry = false;
             }
             return true;
         }
@@ -2417,6 +2425,49 @@ mod tests {
                     ..
                 }
             ) if before == after
+        ));
+    }
+
+    #[test]
+    fn a_listing_restored_with_nothing_left_stays_sold_out() {
+        let stocked = Stocked::new(1);
+        let expiry = stocked.listing.expires_at.unwrap();
+        stocked.sell(expiry + 1);
+        stocked.edit(
+            ListingPatch {
+                expires_at: ExpiryPatch::Set(expiry + 1_000),
+                ..ListingPatch::empty()
+            },
+            expiry + 2,
+        );
+
+        for now in [expiry + 3, expiry + 2_000] {
+            assert!(
+                matches!(
+                    stocked.reads(now),
+                    ListingState::Closed {
+                        reason: CloseReason::SoldOut,
+                        closed_at,
+                        ..
+                    } if closed_at == expiry + 1
+                ),
+                "{:?}",
+                stocked.reads(now)
+            );
+        }
+    }
+
+    #[test]
+    fn a_stated_zero_is_dated_by_the_sale_recorded_last() {
+        let stocked = Stocked::new(3);
+        stocked.sell(NOW + 500);
+        // The station's clock was put back between the two.
+        stocked.sell(NOW + 5);
+        stocked.state_stock(0, NOW + 600);
+
+        assert!(matches!(
+            stocked.reads(NOW + 700),
+            ListingState::Closed { closed_at, .. } if closed_at == NOW + 5
         ));
     }
 
