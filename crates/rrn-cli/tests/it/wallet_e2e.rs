@@ -65,7 +65,7 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-fn write_config(dir: &Path, replica: bool) {
+fn write_config(dir: &Path, replica: bool, more: &str) {
     let role = if replica {
         "\n[network]\nlisten = \"127.0.0.1:0\"\nrole = \"replica\"\n"
     } else {
@@ -75,7 +75,7 @@ fn write_config(dir: &Path, replica: bool) {
         "[peers]\nlist = []\n{role}\n\
          [mobile]\nadvertise = false\nlisten = \"127.0.0.1:0\"\nsubscribe_hold_secs = 2\n\n\
          [settlement]\nwindow_seconds = 1\n\n\
-         [timers]\nsweep_interval_secs = 60\ngossip_interval_secs = 60\n"
+         [timers]\nsweep_interval_secs = 60\ngossip_interval_secs = 60\n{more}"
     );
     std::fs::write(dir.join("config.toml"), text).unwrap();
 }
@@ -95,9 +95,18 @@ impl Harness {
     }
 
     async fn start_at(replica: bool, start: i64) -> Self {
+        Self::open(replica, start, "").await
+    }
+
+    /// A writer with `more` appended to its config.
+    async fn start_with(more: &str) -> Self {
+        Self::open(false, now_secs(), more).await
+    }
+
+    async fn open(replica: bool, start: i64, more: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         Station::init(dir.path(), STATION_PASS).unwrap();
-        write_config(dir.path(), replica);
+        write_config(dir.path(), replica, more);
         let station = Station::open(StationParams {
             data_dir: dir.path().to_path_buf(),
             passphrase: STATION_PASS.into(),
@@ -7271,4 +7280,94 @@ async fn disputes_are_answered_judged_appealed_and_voted_from_wallets() {
     }
     let said = wfail(&payee, Some(PASS), &["dispute", "appeal", &eggs]).await;
     assert!(said.contains("cannot be reached"), "got: {said}");
+}
+
+/// A member who has used up their write allowance is told until when, in words,
+/// and a payment they submit then stays pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_used_up_allowance_is_said_in_words_and_keeps_the_payment_pending() {
+    let h = Harness::start_with(
+        "[limits]\nmember_write_burst_bytes = 2000\nmember_write_bytes_per_day = 2000\n",
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    let statement = "I have traded with them all year. ".repeat(20);
+    // A new subject each time, so that each is a record of its own.
+    let vouch = |home: &Path| {
+        let home = home.to_path_buf();
+        let subject = Address::from_public_key(Keypair::generate().public_key()).to_string();
+        let statement = statement.clone();
+        tokio::task::spawn_blocking(move || {
+            run_wallet(
+                &home,
+                Some(PASS),
+                &["vouch", &subject, "--statement", &statement],
+            )
+        })
+    };
+    for _ in 0..2 {
+        let (ok, _, stderr) = vouch(&home).await.unwrap();
+        assert!(ok, "{stderr}");
+    }
+
+    let (ok, _, stderr) = vouch(&home).await.unwrap();
+    assert!(!ok, "the third vouch was taken");
+    assert!(stderr.contains("Try again after"), "got: {stderr}");
+    assert!(stderr.contains("UTC"), "got: {stderr}");
+
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    let submitted = wjson(&home, &["submit"]).await;
+    assert_eq!(submitted["waiting"], 1, "{submitted}");
+    assert!(submitted["send_again_at"].is_i64(), "{submitted}");
+    assert_eq!(
+        pending_rows(&home, &member),
+        1,
+        "the payment is not given up"
+    );
+    let shown = wjson(&home, &["show", "--pending"]).await;
+    assert_eq!(
+        shown["rows"][0]["last_refusal_reason"], "write-limit",
+        "{shown}"
+    );
+    h.shutdown().await;
+}
+
+/// With more pending than one bundle takes, what cannot wait goes first, so
+/// payments the station has no room for do not hold it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmation_is_sent_ahead_of_payments_that_are_waiting() {
+    let h = Harness::start_with(
+        "[limits]\nmember_write_burst_bytes = 3000\nmember_write_bytes_per_day = 3000\n",
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let (seller, seller_addr) = init_wallet(dir.path(), "seller", &h.station_addr).await;
+    let (buyer, buyer_addr) = init_wallet(dir.path(), "buyer", &h.station_addr).await;
+    for (home, addr) in [(&seller, &seller_addr), (&buyer, &buyer_addr)] {
+        pair_and_confirm(&h, home, addr).await;
+        wjson(home, &["sync"]).await;
+    }
+    let tx = wjson(&buyer, &["pay", &seller_addr, "1.00"]).await["tx_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wjson(&buyer, &["submit"]).await;
+
+    // The seller's own payments, one more than their allowance takes.
+    let memo = "a crate of squash ".repeat(60);
+    for _ in 0..3 {
+        wjson(&seller, &["pay", &buyer_addr, "1.00", "--memo", &memo]).await;
+    }
+    let first = wjson(&seller, &["submit"]).await;
+    assert!(first["waiting"].as_u64().unwrap() >= 1, "{first}");
+
+    wjson(&seller, &["confirm", &tx]).await;
+    let next = wjson(&seller, &["submit", "--max-entries", "1"]).await;
+
+    assert_eq!(next["waiting"], 0, "{next}");
+    assert_eq!(next["applied"], 1, "{next}");
+    h.shutdown().await;
 }

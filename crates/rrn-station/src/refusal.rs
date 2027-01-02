@@ -59,6 +59,11 @@ impl Refusal {
         Self::new(rpc::READ_REPLICA, message).explained_by(&StationReason::ReadOnly)
     }
 
+    /// A member with no write allowance left (ADR-0054).
+    pub fn over_allowance(message: impl Into<String>) -> Self {
+        Self::new(rpc::OVER_ALLOWANCE, message)
+    }
+
     /// A replica method asked for from an address that is not a configured
     /// replica.
     pub fn peer_not_allowed() -> Self {

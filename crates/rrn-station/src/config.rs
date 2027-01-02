@@ -53,6 +53,8 @@ use rrn_ledger::credit::{
 };
 use rrn_ledger::settlement::{DEFAULT_TIER1_WINDOW_SECONDS, DEFAULT_TIER2_WINDOW_SECONDS};
 
+use crate::limits::{WriteLimits, DEFAULT_WRITE_BURST_BYTES, DEFAULT_WRITE_BYTES_PER_DAY};
+
 /// The parsed `config.toml`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StationConfig {
@@ -80,6 +82,10 @@ pub struct StationConfig {
     /// receipt-retention window, ADR-0020 §3).
     #[serde(default)]
     pub dtn: DtnSection,
+    /// How much one member can store (optional; defaults to 4 MiB, refilling at
+    /// 1 MiB a day, ADR-0054).
+    #[serde(default)]
+    pub limits: LimitsSection,
     /// The supervised Reticulum daemon (`rnsd`) sidecar (optional; disabled by
     /// default, ADR-0013).
     #[serde(default)]
@@ -634,6 +640,44 @@ impl Default for CreditSection {
     }
 }
 
+/// `[limits]` — each member's write allowance (ADR-0054). It does not apply to
+/// the operator's own socket, or to the records the ADR lists as taken.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct LimitsSection {
+    /// The full allowance, in bytes. Must be > 0.
+    #[serde(default = "default_write_burst_bytes")]
+    pub member_write_burst_bytes: u64,
+    /// Bytes of allowance regained in a day. Must be > 0.
+    #[serde(default = "default_write_bytes_per_day")]
+    pub member_write_bytes_per_day: u64,
+}
+
+fn default_write_burst_bytes() -> u64 {
+    DEFAULT_WRITE_BURST_BYTES
+}
+
+fn default_write_bytes_per_day() -> u64 {
+    DEFAULT_WRITE_BYTES_PER_DAY
+}
+
+impl Default for LimitsSection {
+    fn default() -> Self {
+        Self {
+            member_write_burst_bytes: default_write_burst_bytes(),
+            member_write_bytes_per_day: default_write_bytes_per_day(),
+        }
+    }
+}
+
+impl LimitsSection {
+    pub(crate) fn write_limits(&self) -> WriteLimits {
+        WriteLimits {
+            burst_bytes: self.member_write_burst_bytes,
+            bytes_per_day: self.member_write_bytes_per_day,
+        }
+    }
+}
+
 /// `[dtn]` — delay-tolerant-networking retention (ADR-0020 §3).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DtnSection {
@@ -968,6 +1012,7 @@ impl StationConfig {
             credit: CreditSection::default(),
             timers: TimersSection::default(),
             dtn: DtnSection::default(),
+            limits: LimitsSection::default(),
             sidecar: SidecarSection::default(),
             lora: LoraSection::default(),
             sms: SmsSection::default(),

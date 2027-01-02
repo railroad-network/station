@@ -53,6 +53,25 @@
     {
       "methods": [
         "submit_proposal",
+        "cert_request",
+        "submit_vouch",
+        "submit_listing",
+        "submit_listing_update",
+        "submit_listing_close",
+        "submit_inquiry",
+        "submit_inquiry_message",
+        "governance_submit_proposal",
+        "bundle_submit"
+      ],
+      "params": {
+        "retry_after_secs": "seconds"
+      },
+      "reason": "station.write_allowance_exhausted",
+      "sentence": "You have sent your station as much as it takes from one member for now. Try again later. You can still confirm, dispute and vote."
+    },
+    {
+      "methods": [
+        "submit_proposal",
         "cert_request"
       ],
       "params": {

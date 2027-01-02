@@ -3336,20 +3336,47 @@ impl Wallet {
             .get("receipt_hex")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("station reply had no receipt"))?;
+        let (waiting, send_again_at) = waiting_records(&result)?;
         let applied = self.apply_receipt_bytes(
             &rrn_station::core::unhex(receipt_hex)
                 .ok_or_else(|| anyhow!("station returned a non-hex receipt"))?,
             Answers::OwnSubmit,
+            &waiting,
         )?;
+        self.keep_waiting_pending(&waiting)?;
         crate::emit(
             fmt,
-            &json!({ "submitted": count, "applied": applied }),
+            &json!({
+                "submitted": count,
+                "applied": applied,
+                "waiting": waiting.len(),
+                "send_again_at": send_again_at,
+            }),
             |_| {
-                Ok(format!(
-                    "submitted {count} entr(y/ies); {applied} receipt outcome(s) applied"
-                ))
+                let mut text =
+                    format!("submitted {count} entr(y/ies); {applied} receipt outcome(s) applied");
+                if let Some(at) = send_again_at {
+                    text.push_str(&format!(
+                        "\n{} record(s) wait: you have sent your station as much as it takes from \
+                         one member for now. Run `rrn wallet submit` again after {}. \
+                         Confirmations, disputes and votes are still taken.",
+                        waiting.len(),
+                        from_minute(at)
+                    ));
+                }
+                Ok(text)
             },
         )
+    }
+
+    /// Whatever their kind: the station noted nothing about them.
+    fn keep_waiting_pending(&self, waiting: &BTreeSet<[u8; 32]>) -> Result<()> {
+        let author = self.author()?;
+        let mut store = OutboxStore::new(&self.db);
+        for record_hash in waiting {
+            store.note_transient_refusal(&author, record_hash, WRITE_LIMIT, now())?;
+        }
+        Ok(())
     }
 
     fn cmd_receipts_apply(&self, fmt: Format, files: &[PathBuf]) -> Result<()> {
@@ -3372,7 +3399,11 @@ impl Wallet {
                     }
                 };
                 self.note_unknown_delivery(&answer, &receipt.receipt)?;
-                applied += self.apply_receipt_bytes(&receipt.receipt_bytes, Answers::Unknown)?;
+                applied += self.apply_receipt_bytes(
+                    &receipt.receipt_bytes,
+                    Answers::Unknown,
+                    &BTreeSet::new(),
+                )?;
                 if let Some(delivery) = answer.delivery_id() {
                     self.sheet_answered(&delivery, &receipt.receipt)?;
                 }
@@ -3685,7 +3716,8 @@ impl Wallet {
             for item in arr {
                 if let Some(h) = item.as_str() {
                     if let Some(bytes) = rrn_station::core::unhex(h) {
-                        applied += self.apply_receipt_bytes(&bytes, Answers::Unknown)?;
+                        applied +=
+                            self.apply_receipt_bytes(&bytes, Answers::Unknown, &BTreeSet::new())?;
                     }
                 }
             }
@@ -3695,7 +3727,12 @@ impl Wallet {
 
     /// Verifies a station receipt against the pin and applies each outcome to the
     /// outbox. Mirrors the mobile FFI's `receipt_parse` pin check exactly.
-    fn apply_receipt_bytes(&self, bytes: &[u8], answers: Answers) -> Result<usize> {
+    fn apply_receipt_bytes(
+        &self,
+        bytes: &[u8],
+        answers: Answers,
+        waiting: &BTreeSet<[u8; 32]>,
+    ) -> Result<usize> {
         let pin = self.pin_address()?;
         let signed =
             receipt::decode_signed(bytes).map_err(|_| anyhow!("malformed delivery receipt"))?;
@@ -3709,6 +3746,8 @@ impl Wallet {
             bail!("receipt is not signed by the pinned station");
         }
         self.note_receipt_from_pin()?;
+        let mut outcomes = signed.payload().outcomes.clone();
+        outcomes.retain(|o| !waiting.contains(&o.record_hash.to_bytes()));
         let author = self.author()?;
         let mut store = OutboxStore::new(&self.db);
         // Which rows are still pending *before* this receipt, so a re-applied
@@ -3736,7 +3775,7 @@ impl Wallet {
             })
             .collect();
         let payments = self.payments(&rows)?;
-        self.note_refused(&payments, &oversize_pending, &signed.payload().outcomes)?;
+        self.note_refused(&payments, &oversize_pending, &outcomes)?;
         let carried: std::collections::HashMap<[u8; 32], TransactionProposal> = rows
             .iter()
             .filter_map(|r| Some((r.record_hash, carried_proposal(r)?)))
@@ -3757,7 +3796,7 @@ impl Wallet {
         let receipt_id = Hash::of(bytes);
         let mut old_news = std::collections::HashSet::new();
         let mut first_read = Vec::new();
-        for outcome in &signed.payload().outcomes {
+        for outcome in &outcomes {
             let record_hash = outcome.record_hash.to_bytes();
             let Disposition::Refused { reason } = outcome.disposition else {
                 continue;
@@ -3781,15 +3820,13 @@ impl Wallet {
                 first_read.push((key, position));
             }
         }
-        self.note_carried_refused(&rows, &carried, &old_news, &signed.payload().outcomes)?;
+        self.note_carried_refused(&rows, &carried, &old_news, &outcomes)?;
         let confirms: std::collections::HashMap<[u8; 32], String> = rows
             .iter()
             .filter_map(|r| Some((r.record_hash, confirmed_id(r)?)))
             .collect();
         // Payments this receipt shows as dead, whether or not it was read before.
-        let unpaid: BTreeSet<String> = signed
-            .payload()
-            .outcomes
+        let unpaid: BTreeSet<String> = outcomes
             .iter()
             .filter(|o| refused::delivery(&o.disposition) == Delivery::NotPaid)
             .filter_map(|o| carried.get(&o.record_hash.to_bytes()))
@@ -3803,7 +3840,7 @@ impl Wallet {
             .collect();
         let mut applied = 0usize;
         let mut nonce_gap = false;
-        for outcome in &signed.payload().outcomes {
+        for outcome in &outcomes {
             let (ack, seq, reason) = match &outcome.disposition {
                 Disposition::Admitted { seq } => (AckOutcome::Admitted, Some(*seq), None),
                 Disposition::Known { seq } => (AckOutcome::Known, Some(*seq), None),
@@ -4444,10 +4481,11 @@ impl Wallet {
                 );
                 continue;
             }
-            if rows.len() < cap && !self.is_forked_entry(&row)? {
+            if !self.is_forked_entry(&row)? {
                 rows.push(row);
             }
         }
+        let rows = cut_to_cap(rows, cap, standing);
         let mut entries = Vec::with_capacity(rows.len());
         for r in &rows {
             let env: EntryEnvelope = rrn_crypto::serialize::from_canonical_bytes(&r.envelope)
@@ -4976,12 +5014,114 @@ fn offline_error() -> anyhow::Error {
 /// the pairing-not-confirmed case.
 fn map_channel_error(e: ChannelClientError) -> anyhow::Error {
     match e {
+        ChannelClientError::Method { code, params, .. }
+            if code == rrn_station::rpc::OVER_ALLOWANCE =>
+        {
+            let after = params
+                .as_ref()
+                .and_then(|p| p.get("retry_after_secs"))
+                .and_then(|v| v.as_i64())
+                .map(|secs| format!("after {}", from_minute(now().saturating_add(secs))))
+                .unwrap_or_else(|| "later".into());
+            anyhow!(
+                "you have sent your station as much as it takes from one member for now. Try \
+                 again {after}. Confirmations, disputes and votes are still taken."
+            )
+        }
         ChannelClientError::NotPaired => anyhow!(
             "the station has not confirmed this device is paired yet — ask the operator to \
              run `station pair-mobile <your rrn1…> --code <code>`, then retry"
         ),
         other => anyhow!(display::one_line(&other.to_string())),
     }
+}
+
+/// What a pending row is noted with when the station had no allowance for it.
+const WRITE_LIMIT: &str = "write-limit";
+
+/// Where a pending record stands when one bundle cannot take them all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Standing {
+    /// An ordinary payment, which holds a number of this wallet's sequence.
+    Payment,
+    /// One the station had no allowance for.
+    PaymentWaiting,
+    /// Any other record, not answered yet. A station takes these from a member
+    /// out of allowance (ADR-0054).
+    Untried,
+    /// Any other record, refused for now.
+    Tried,
+}
+
+fn standing(row: &OutboxRow) -> Standing {
+    let waiting = row.last_refusal_reason.as_deref() == Some(WRITE_LIMIT);
+    match proposal_of(row) {
+        Some(p) if p.cert_id.is_none() && waiting => Standing::PaymentWaiting,
+        Some(p) if p.cert_id.is_none() => Standing::Payment,
+        _ if row.last_refusal_reason.is_none() => Standing::Untried,
+        _ => Standing::Tried,
+    }
+}
+
+/// The first `cap` of `rows`, except that an untried record left out takes the
+/// place of the last waiting payment taken, so that payments the station has no
+/// room for do not hold it back. No payment is sent ahead of an earlier one,
+/// which would have it refused for its number.
+fn cut_to_cap<T>(mut rows: Vec<T>, cap: usize, standing: impl Fn(&T) -> Standing) -> Vec<T> {
+    if rows.len() <= cap {
+        return rows;
+    }
+    let left = rows.split_off(cap);
+    let mut untried: Vec<T> = left
+        .into_iter()
+        .filter(|row| standing(row) == Standing::Untried)
+        .collect();
+    let mut displaced = Vec::new();
+    for (at, row) in rows.iter().enumerate().rev() {
+        if displaced.len() == untried.len() {
+            break;
+        }
+        match standing(row) {
+            Standing::PaymentWaiting => displaced.push(at),
+            Standing::Payment => break,
+            Standing::Untried | Standing::Tried => {}
+        }
+    }
+    untried.truncate(displaced.len());
+    for at in displaced {
+        rows.remove(at);
+    }
+    rows.extend(untried);
+    rows
+}
+
+/// The first whole minute at or after `at`: the printed time has no seconds, and
+/// one rounded down would send the member back too early.
+fn from_minute(at: i64) -> String {
+    refused::utc(at.saturating_add(59))
+}
+
+/// The records a `bundle_submit` reply says are waiting for this member's write
+/// allowance (ADR-0054), and when to send them again.
+fn waiting_records(reply: &serde_json::Value) -> Result<(BTreeSet<[u8; 32]>, Option<i64>)> {
+    let waiting = &reply["write_allowance"];
+    if waiting.is_null() {
+        return Ok((BTreeSet::new(), None));
+    }
+    let records = waiting["records"]
+        .as_array()
+        .ok_or_else(|| anyhow!("station reply names no waiting records"))?
+        .iter()
+        .map(|record| {
+            record
+                .as_str()
+                .and_then(rrn_station::core::unhex)
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .ok_or_else(|| anyhow!("station named a malformed waiting record"))
+        })
+        .collect::<Result<_>>()?;
+    let wait = waiting["params"]["retry_after_secs"].as_i64().unwrap_or(0);
+    Ok((records, Some(now().saturating_add(wait))))
 }
 
 /// Frames a signed record for a channel `submit_*` / `cert_request` param, the
@@ -5602,6 +5742,26 @@ fn named_record(requested: &str, case: &EquivocationCaseView) -> Result<Equivoca
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_bundle_cut_short_takes_what_cannot_wait_only_from_waiting_payments() {
+        use Standing::{Payment, PaymentWaiting, Tried, Untried};
+        let cut = |rows: &[Standing], cap| {
+            let numbered: Vec<_> = rows.iter().copied().enumerate().collect();
+            cut_to_cap(numbered, cap, |(_, standing)| *standing)
+                .into_iter()
+                .map(|(at, _)| at)
+                .collect::<Vec<_>>()
+        };
+        let waiting = PaymentWaiting;
+
+        assert_eq!(cut(&[waiting, waiting, waiting, Untried], 2), [0, 3]);
+        assert_eq!(cut(&[Untried, waiting, Untried], 2), [0, 2]);
+        assert_eq!(cut(&[Payment, Untried], 1), [0]);
+        assert_eq!(cut(&[waiting, Tried], 1), [0]);
+        assert_eq!(cut(&[waiting, Payment, Untried], 2), [0, 1]);
+        assert_eq!(cut(&[waiting, Untried], 2), [0, 1]);
+    }
+
     use super::*;
 
     #[test]

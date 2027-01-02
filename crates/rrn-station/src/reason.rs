@@ -15,6 +15,11 @@ pub enum StationReason {
     /// A paired device asked for another member's balance, payments or next
     /// number.
     OwnLedgerOnly,
+    /// A member's write allowance is used up (ADR-0054).
+    WriteAllowanceExhausted {
+        /// Seconds until something new is stored for them again.
+        retry_after_secs: i64,
+    },
 }
 
 rrn_reason::reasons! {
@@ -25,5 +30,6 @@ rrn_reason::reasons! {
         ConfirmationNeedsStanding => "confirmation_needs_standing",
         CharterAlreadyPublished => "charter_already_published",
         OwnLedgerOnly => "own_ledger_only",
+        WriteAllowanceExhausted { retry_after_secs } => "write_allowance_exhausted",
     }
 }

@@ -81,6 +81,21 @@ const END_INQUIRY: &str = "submit_inquiry_close";
 const COSIGN: &str = "governance_submit_cosign";
 const VOTE: &str = "governance_submit_vote";
 const SIGN_CHARTER: &str = "governance_submit_charter_signature";
+const SECONDS: &str = "seconds";
+/// The writes that wait for a member's allowance, and the bundle reply that
+/// names the records which did.
+const WAITS: &[&str] = &[
+    PAY,
+    CERT,
+    "submit_vouch",
+    LIST,
+    EDIT,
+    CLOSE,
+    INQUIRE,
+    MESSAGE,
+    "governance_submit_proposal",
+    "bundle_submit",
+];
 
 #[rustfmt::skip]
 const ENTRIES: &[Entry] = &[
@@ -96,6 +111,9 @@ const ENTRIES: &[Entry] = &[
         "The charter already has enough signatures."),
     entry("station.own_ledger_only", OWN_MONEY,
         "You can only see your own balance and payments."),
+    with_params("station.write_allowance_exhausted", WAITS,
+        &[("retry_after_secs", SECONDS)],
+        "You have sent your station as much as it takes from one member for now. Try again later. You can still confirm, dispute and vote."),
     with_params("ledger.bad_nonce", &[PAY, CERT],
         &[("expected", COUNT), ("got", COUNT)],
         "This arrived out of order. Try again. If that fails, send anything still waiting, sync with your station, then try again."),
