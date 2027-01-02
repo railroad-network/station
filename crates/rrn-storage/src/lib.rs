@@ -73,6 +73,17 @@ pub enum Error {
     /// back.
     #[error("outbox append aborted before commit: {0}")]
     BeforeCommit(std::io::Error),
+    /// The database records a schema version this build does not have.
+    #[error(
+        "this database was written by a newer build (schema version {found}; this build \
+         reads up to {known}). Run the build that wrote it, or a later one"
+    )]
+    NewerBuild {
+        /// The highest version the database records.
+        found: i64,
+        /// The highest version this build knows.
+        known: i64,
+    },
 }
 
 /// Convenience alias for storage results.

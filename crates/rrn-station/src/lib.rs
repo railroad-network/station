@@ -73,6 +73,9 @@ pub mod storage;
 pub mod transaction_view;
 pub mod vouch_view;
 
+/// The release and the commit this build came from.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("RRN_BUILT_FROM"), ")");
+
 pub use clock::Clock;
 pub use config::StationConfig;
 pub use station::{Station, StationParams};

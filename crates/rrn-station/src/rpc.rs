@@ -369,6 +369,10 @@ pub struct RecoverImportResult {
 pub struct StatusResult {
     /// The station's own `rrn1…` address.
     pub address: String,
+    /// The running daemon's [`VERSION`](crate::VERSION); `None` from a daemon
+    /// too old to say.
+    #[serde(default)]
+    pub version: Option<String>,
     /// The community identifier (as in [`WhoamiResult::community`]).
     #[serde(default)]
     pub community: String,
@@ -1218,6 +1222,21 @@ pub struct GovCharterBeginParams {
     pub rights_floor: Vec<String>,
     /// The founding set, as bech32 `rrn1…` addresses.
     pub founders: Vec<String>,
+    /// Drop the pending Charter and begin again with this one. Refused once a
+    /// Charter is adopted.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+/// The pending Charter a `governance_charter_begin` with `replace` dropped.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GovDroppedCharter {
+    /// Its body's content hash, hex-encoded.
+    pub charter_hash: String,
+    /// Its community identifier.
+    pub community_id: String,
+    /// The founders who had signed it.
+    pub signed_founders: Vec<String>,
 }
 
 /// `governance_pending_charter` / ceremony result — the founding Charter's state.
@@ -1248,6 +1267,9 @@ pub struct GovPendingCharterResult {
     /// The Charter body's canonical bytes, hex-encoded — what each founder signs.
     /// A station founder signs this with `governance charter-sign`.
     pub body_hex: String,
+    /// In a `governance_charter_begin` reply, the pending Charter it dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped: Option<GovDroppedCharter>,
 }
 
 /// `governance_add_charter_signature` params — ingest a founder signature

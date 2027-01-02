@@ -48,6 +48,8 @@ use rrn_station::rpc::{
 };
 use rrn_station::rpc_client::UnixClient;
 
+const RRN_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("RRN_BUILT_FROM"), ")");
+
 /// Output format for command results.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum Format {
@@ -82,7 +84,7 @@ enum ColorMode {
 
 /// The Railroad Network CLI.
 #[derive(Parser)]
-#[command(name = "rrn", version, about)]
+#[command(name = "rrn", version = RRN_VERSION, about)]
 struct Cli {
     /// Path to the station's Unix socket.
     #[arg(long, global = true)]
@@ -637,6 +639,11 @@ enum GovernanceCmd {
     /// so a founder who holds their key on a phone can sign later, on-device,
     /// without ever handing over the secret. The Charter publishes automatically
     /// once `ceil(founders × 0.75)` have signed.
+    ///
+    /// Until it does, `--replace` drops it and begins again, for a mistake or a
+    /// founder who declines. Every signature is over one charter, so each
+    /// founder signs the new one. A published charter is changed only by
+    /// amendment.
     CharterBegin {
         /// A stable identifier for the community.
         #[arg(long)]
@@ -651,6 +658,9 @@ enum GovernanceCmd {
         /// own address to have it co-sign at once.
         #[arg(long = "founder")]
         founders: Vec<String>,
+        /// Drop the pending charter and begin again with this one.
+        #[arg(long)]
+        replace: bool,
     },
     /// Show the founding ceremony's progress: who has signed, the threshold, and
     /// the Charter body (`body_hex`) a station founder signs with `charter-sign`.
@@ -794,6 +804,7 @@ async fn run(cli: Cli) -> Result<()> {
                 let r: StatusResult = parse(v)?;
                 let c = &r.connectivity;
                 let mut out = format!("{}\n", r.address);
+                out.push_str(&version_lines(r.version.as_deref()));
                 // The role governs whether this station admits records or is a
                 // read-only copy of the writer's chain (ADR-0020 §7).
                 out.push_str(&format!("role: {}\n", c.role));
@@ -1489,15 +1500,23 @@ async fn cmd_governance(
             principles,
             rights,
             founders,
+            replace,
         } => {
             let params = json!({
                 "community_id": community_id,
                 "founding_principles": principles,
                 "rights_floor": rights,
                 "founders": founders,
+                "replace": replace,
             });
             let v = client.call("governance_charter_begin", params).await?;
-            emit(fmt, &v, |v| Ok(render_pending_charter(v)))
+            emit(fmt, &v, |v| {
+                Ok(format!(
+                    "{}{}",
+                    render_dropped_charter(v),
+                    render_pending_charter(v)
+                ))
+            })
         }
         GovernanceCmd::CharterStatus => {
             let v = client.call("governance_pending_charter", json!({})).await?;
@@ -1966,6 +1985,20 @@ fn say_what_a_vouch_does(fmt: Format, reply: &serde_json::Value) {
     }
 }
 
+fn version_lines(daemon: Option<&str>) -> String {
+    match daemon {
+        Some(daemon) if daemon == RRN_VERSION => format!("station version: {daemon}\n"),
+        Some(daemon) => format!(
+            "station version: {daemon}\n\
+             rrn version differs: {RRN_VERSION} (restart the station if you have just updated it)\n"
+        ),
+        None => format!(
+            "station version: not reported, so the running station is older than \
+             this rrn ({RRN_VERSION})\n"
+        ),
+    }
+}
+
 /// Prints either the raw JSON result (json mode) or the text rendering.
 fn emit(
     fmt: Format,
@@ -2033,7 +2066,42 @@ fn i(v: &serde_json::Value, key: &str) -> Option<i64> {
 
 // --- governance text rendering ----------------------------------------------
 
-/// The effective Charter and its governing thresholds.
+fn render_dropped_charter(begun: &serde_json::Value) -> String {
+    let dropped = &begun["dropped"];
+    if dropped.is_null() {
+        return String::new();
+    }
+    let names = |list: &serde_json::Value, who: &serde_json::Value| {
+        list.as_array().is_some_and(|l| l.contains(who))
+    };
+    let signed = dropped["signed_founders"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut out = format!(
+        "dropped the pending charter for {} ({})\n",
+        dropped["community_id"].as_str().unwrap_or("—"),
+        dropped["charter_hash"].as_str().unwrap_or("—"),
+    );
+    if signed.is_empty() {
+        out.push_str("  nobody had signed it\n");
+    } else {
+        out.push_str("  signed by, and no signature carries over:\n");
+        for who in &signed {
+            let next = if names(&begun["signed_founders"], who) {
+                "has signed the new one"
+            } else if names(&begun["founders"], who) {
+                "ask them to sign the new one"
+            } else {
+                "not a founder of the new one"
+            };
+            out.push_str(&format!("    {}  {next}\n", who.as_str().unwrap_or("")));
+        }
+    }
+    out.push('\n');
+    out
+}
+
 fn render_pending_charter(v: &serde_json::Value) -> String {
     if v.get("exists").and_then(|e| e.as_bool()) != Some(true) {
         return "no founding ceremony in progress (run governance charter-begin)".to_string();
@@ -2057,7 +2125,10 @@ fn render_pending_charter(v: &serde_json::Value) -> String {
             threshold,
         )
     };
-    let mut out = format!("{community} — founding charter\n  status:   {status}\n  founders:");
+    let hash = v["charter_hash"].as_str().unwrap_or("—");
+    let mut out = format!(
+        "{community} — founding charter\n  hash:     {hash}\n  status:   {status}\n  founders:"
+    );
     for f in &founders {
         let a = f.as_str().unwrap_or("");
         let mark = if signed.contains(a) { "✓" } else { "·" };
@@ -3080,6 +3151,18 @@ mod tests {
     }
 
     #[test]
+    fn status_says_when_the_daemon_is_another_build() {
+        assert_eq!(
+            version_lines(Some(RRN_VERSION)),
+            format!("station version: {RRN_VERSION}\n")
+        );
+        let other = version_lines(Some("0.0.9 (0123456789ab)"));
+        assert!(other.contains("station version: 0.0.9 (0123456789ab)\n"));
+        assert!(other.contains("differs"), "{other}");
+        assert!(version_lines(None).contains("not reported"));
+    }
+
+    #[test]
     fn an_equivocation_case_renders_as_a_row_and_in_full() {
         let case = serde_json::json!({
             "case_id": "ab".repeat(32),
@@ -3226,6 +3309,32 @@ mod tests {
         assert_eq!(parse_points("1.50").unwrap(), 1.5);
         assert_eq!(parse_points("0").unwrap(), 0.0);
         assert_eq!(parse_points("3.50").unwrap(), 3.5);
+    }
+
+    #[test]
+    fn a_replaced_charter_says_who_still_has_to_sign() {
+        let said = render_dropped_charter(&serde_json::json!({
+            "founders": ["rrn1station", "rrn1bea"],
+            "signed_founders": ["rrn1station"],
+            "dropped": {
+                "community_id": "maple-stret",
+                "charter_hash": "abc",
+                "signed_founders": ["rrn1station", "rrn1bea", "rrn1gone"],
+            },
+        }));
+        let line = |who: &str| said.lines().find(|l| l.contains(who)).unwrap();
+        assert!(
+            line("rrn1station").ends_with("has signed the new one"),
+            "{said}"
+        );
+        assert!(
+            line("rrn1bea").ends_with("ask them to sign the new one"),
+            "{said}"
+        );
+        assert!(
+            line("rrn1gone").ends_with("not a founder of the new one"),
+            "{said}"
+        );
     }
 
     #[test]
