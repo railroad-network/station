@@ -552,6 +552,25 @@ new listing, update, inquiry, yes or contract with it:
 [ADR-0049](0049-a-lost-key-is-retired-not-revoked.md), Clarification "what an
 ending takes off the market".
 
+## Clarification (2027-01-02) — a stated capacity is the units left
+
+This ADR did not say what the capacity in a listing edit counts, or what a sale
+does to a listing that has already ended.
+
+1. **A capacity states the units left when it was signed.** A listing's creation
+   is the first statement, and an edit that states availability is the next. A
+   sale comes off the stock only if the station records it after the last
+   statement, by log position. An edit that leaves availability unchanged states
+   nothing.
+2. **A sale is recorded whether or not the listing is still on offer.** A payment
+   that settles after its listing closed, expired or sold out takes its unit. It
+   does not reopen the listing, or change why or when it ended.
+
+An edit written from a view read before a sale was recorded can leave the count
+one unit out. No version check guards against it. No signed record or wire format
+changes. Replay derives differently, so the change carries a schema migration,
+and sales left unrecorded before it are not backfilled.
+
 ## Alternatives Considered
 
 - **Listings in a mutable SQLite table, log only the transactions.** The obvious

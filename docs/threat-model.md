@@ -3264,10 +3264,12 @@ credit and never delivers.
   never a purchase). The
   agreement must exist when the payment settles, not before the payment in log
   order. A listing can expire, sell out or close before a sale settles, and a
-  dispute makes that likelier: such a sale consumes no stock, disputed or not,
-  so an expired or closed listing can read more units left than there are.
-  Disputed sales resolved before this change stay un-attested; nothing
-  backfills them.
+  dispute makes that likelier: such a sale is attested all the same, and
+  neither reopens the listing nor changes why or when it ended. A provider's
+  edit states the units left, and only a sale attested after it comes off
+  (ADR-0010, Clarification 2027-01-02), so an edit written from a view read
+  before a sale settled leaves the count one unit high. Sales left un-attested
+  by an earlier build are not backfilled.
 
 #### Tampering — the derived index disagreeing with the log
 

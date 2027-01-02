@@ -831,7 +831,7 @@ impl<'a> InquiriesSoFar<'a> {
                     self.sign_up(&contract, signer);
                 }
             }
-            _ => self.listings.fold(kind, cbor, signer, station),
+            _ => self.listings.fold(kind, cbor, signer, station, admitted_at),
         }
     }
 

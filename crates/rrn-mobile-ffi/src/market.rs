@@ -48,7 +48,7 @@ pub struct PricingRecord {
 pub struct AvailabilityRecord {
     /// `available`, `limited_stock` or `unavailable`.
     pub status: String,
-    /// Units offered, if counted.
+    /// Units left when it was signed, if counted.
     pub capacity: Option<u32>,
     /// The next bookable time the provider named, Unix seconds.
     pub next_slot: Option<i64>,

@@ -2850,20 +2850,24 @@ impl Core {
         let station_pk = station.public_key();
 
         let log = AppendLog::new(&self.db);
-        let listing = match rrn_marketplace::lifecycle::compute_state(
-            &log,
-            &claim.listing_id,
-            &station_pk,
-            now,
-        ) {
-            Ok(Some(ListingState::Active(l))) if l.availability.capacity.is_some() => l,
-            _ => return,
+        let Ok(Some(state)) =
+            rrn_marketplace::lifecycle::compute_state(&log, &claim.listing_id, &station_pk, now)
+        else {
+            return;
         };
+        // A listing that closed or expired while the payment was on its way
+        // still sold the unit.
+        let Some(listing) = state.listing() else {
+            return;
+        };
+        if listing.availability.capacity.is_none() {
+            return;
+        }
 
         let entitled = match rrn_marketplace::inquiry::all_inquiry_records(&log, &station_pk) {
             Ok(inquiries) => rrn_marketplace::inquiry::purchases_entitled(
                 &inquiries,
-                &listing,
+                listing,
                 &claim.buyer,
                 &claim.payee,
                 claim.amount_centi,
@@ -17906,7 +17910,7 @@ mod tests {
     }
 
     #[test]
-    fn a_disputed_sale_settling_after_the_listing_expired_consumes_nothing() {
+    fn a_disputed_sale_settling_after_the_listing_expired_still_takes_its_unit() {
         let mut core = test_core();
         let provider = Keypair::generate();
         let (listing, inquiry_id) = seed_station_inquiry(&core, &provider, Some(400));
@@ -17914,18 +17918,11 @@ mod tests {
         dispute_as_station(&mut core, tx);
 
         assert_eq!(lapse_over_rpc(&mut core), "lapsed");
-        assert!(matches!(
-            rrn_marketplace::lifecycle::compute_state(
-                &AppendLog::new(&core.db),
-                &listing.id,
-                &core.station_pubkey(),
-                core.clock.now(),
-            )
-            .unwrap(),
-            Some(ListingState::Expired { .. })
-        ));
+
         assert!(is_settled(&core, &tx));
-        assert_eq!(attestations(&core, &listing), 0);
+        assert_eq!(attestations(&core, &listing), 1);
+        let shown = shown_stock(&mut core, &provider, &listing);
+        assert_eq!((shown.0.as_str(), shown.3), ("expired", 11));
     }
 
     /// A spend of `amount` from `kp` at `nonce`, through the engine directly at

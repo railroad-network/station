@@ -1,0 +1,5 @@
+-- No table changes. From this version an edit that states a listing's stock
+-- states the units left, so only a sale recorded after it comes off, and a sale
+-- is also recorded for a listing that has closed or expired (ADR-0010). A build
+-- from before it would take the earlier sales off a second time, so it is
+-- refused this database.
