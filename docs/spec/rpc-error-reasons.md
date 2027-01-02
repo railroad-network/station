@@ -25,7 +25,7 @@ sends.
 | `station.confirmation_needs_standing` |  | `submit_confirmation` | Confirming a payment this large needs Member standing. Build your standing first. |
 | `station.charter_already_published` |  | `governance_submit_charter_signature` | The charter already has enough signatures. |
 | `station.own_ledger_only` |  | `balance`, `transactions`, `next_nonce` | You can only see your own balance and payments. |
-| `station.write_allowance_exhausted` | `retry_after_secs` (seconds) | `submit_proposal`, `cert_request`, `submit_vouch`, `submit_listing`, `submit_listing_update`, `submit_listing_close`, `submit_inquiry`, `submit_inquiry_message`, `governance_submit_proposal`, `bundle_submit` | You have sent your station as much as it takes from one member for now. Try again later. You can still confirm, dispute and vote. |
+| `station.write_allowance_exhausted` | `retry_after_secs` (seconds) | `submit_proposal`, `cert_request`, `submit_vouch`, `submit_listing`, `submit_listing_update`, `submit_listing_close`, `submit_inquiry`, `submit_inquiry_message`, `governance_submit_proposal`, `governance_submit_emergency_declaration`, `bundle_submit` | You have sent your station as much as it takes from one member for now. Try again later. You can still confirm, dispute and vote. |
 | `ledger.bad_nonce` | `expected` (count), `got` (count) | `submit_proposal`, `cert_request` | This arrived out of order. Try again. If that fails, send anything still waiting, sync with your station, then try again. |
 | `ledger.expired` |  | `submit_confirmation` | This request has expired. Ask the sender to make it again. |
 | `ledger.tier_not_supported` | `tier` (count), `max` (count) | `submit_proposal` | This amount is too large for one payment. |
@@ -66,6 +66,23 @@ sends.
 | `marketplace.contract.agreement_lapsed` |  | `submit_contract` | The time to sign up has passed. Ask the seller again. |
 | `marketplace.contract.already_contracted` |  | `submit_contract` | This agreement already has a contract. |
 | `marketplace.contract.already_terminated` |  | `submit_contract_termination` | This contract is already ending. |
+| `governance.proposal.author_not_established` |  | `governance_submit_proposal` | Only members who can vote here can start a proposal. |
+| `governance.proposal.already_proposed` |  | `governance_submit_proposal` | You’ve already sent this proposal. |
+| `governance.proposal.too_many_open` | `open` (count), `max` (count) | `governance_submit_proposal` | You already have {open} proposals open. Wait for one to close. |
+| `governance.proposal.title_too_long` | `bytes` (bytes), `max` (bytes) | `governance_submit_proposal` | The title is too long. Shorten it. |
+| `governance.proposal.body_too_long` | `bytes` (bytes), `max` (bytes) | `governance_submit_proposal` | The text is too long. Shorten it. |
+| `governance.proposal.scope_too_long` | `bytes` (bytes), `max` (bytes) | `governance_submit_proposal` | What it applies to is too long. Shorten it. |
+| `governance.proposal.amendment_out_of_date` |  | `governance_submit_proposal` | The charter has changed since this was written. Start again from the new one. |
+| `governance.proposal.charter_frozen` |  | `governance_submit_proposal` | The charter can’t be changed during an emergency. |
+| `governance.proposal.no_emergency` |  | `governance_submit_proposal` | No emergency is in force, so this can’t be decided faster. You can send it again once one is. |
+| `governance.proposal.measure_too_long` | `max_at` (unix_seconds) | `governance_submit_proposal` | This measure lasts too long. Choose an end no later than {max_at}. |
+| `governance.proposal.measure_ends_before_vote` | `voting_ends_at` (unix_seconds) | `governance_submit_proposal` | This measure would end before its vote does. Choose an end after {voting_ends_at}. |
+| `governance.proposal.author_cannot_cosign` |  | `governance_submit_cosign` | Others must co-sign your proposal. |
+| `governance.emergency.already_cosigned` |  | `governance_submit_emergency_cosign` | You’ve already signed this. |
+| `governance.emergency.already_activated` |  | `governance_submit_emergency_cosign` | The emergency is already in force. |
+| `governance.emergency.declaration_expired` |  | `governance_submit_emergency_cosign` | Too few people signed in 7 days. Someone can ask again. |
+| `governance.emergency.declaration_dead` |  | `governance_submit_emergency_cosign` | This can’t take effect. Emergencies have run too long lately. |
+| `governance.emergency.too_many_waiting` | `open` (count), `max` (count) | `governance_submit_emergency_declaration` | You already have {open} requests waiting. |
 | `governance.proposal.window_closed` |  | `governance_submit_cosign` | Co-signing on this proposal has closed. |
 | `governance.proposal.cosigner_not_established` |  | `governance_submit_cosign` | Only members who were established when this proposal opened can co-sign. |
 | `governance.proposal.already_cosigned` |  | `governance_submit_cosign` | You’ve already co-signed this proposal. |

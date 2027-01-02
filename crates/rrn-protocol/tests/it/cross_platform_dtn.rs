@@ -224,7 +224,7 @@ fn build_fixture() -> Fixture {
 }
 
 /// The slugs that stand for an ADR-0037 reason code.
-const CODED_SLUGS: [&str; 13] = [
+const CODED_SLUGS: [&str; 18] = [
     "not-confirmed",
     "not-disputed",
     "dispute-closed",
@@ -238,6 +238,11 @@ const CODED_SLUGS: [&str; 13] = [
     "not-a-cosigner",
     "already-cosigned",
     "write-limit",
+    "not-a-proposer",
+    "too-many-open",
+    "no-emergency",
+    "charter-frozen",
+    "charter-changed",
 ];
 
 /// Receipt envelopes a reader must take or refuse (ADR-0053), all signed by the

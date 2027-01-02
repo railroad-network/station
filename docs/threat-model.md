@@ -3903,7 +3903,11 @@ channel.
   anchors on *this* admission. Every station-signed governance kind (window,
   enactment, emergency anchor/activation/refusal) and the Charter record are
   `UnroutableKind` on DTN. A re-carried record already on the log is the
-  idempotent `known` disposition, not a second admission.
+  idempotent `known` disposition, not a second admission. The member channel has
+  the same three emergency doors on the same guards, for a record the paired
+  member signed (ADR-0056). An emergency measure with no emergency in force is
+  refused at either door; over DTN it answers `no-emergency`, which is not
+  final, so the delivery is kept and presented again.
 - *Residual risk:* the same as any DTN ingress — availability depends on couriers,
   and a governance record authored offline is only as timely as its carriage
   (ADR-0020); a proposal carried past its (admission-anchored) window simply
@@ -3934,8 +3938,11 @@ channel.
   An author may hold at most `MAX_OPEN_PROPOSALS_PER_AUTHOR` (5) open proposals at
   once: `append_proposal` counts the author's proposals whose station-attested
   window has not closed at the admission instant, every kind included, and refuses
-  a sixth with `TooManyOpenProposals` (`rejected` over DTN). The bound is a
-  front-door rule; replay does not re-apply it.
+  a sixth with `TooManyOpenProposals` (`too-many-open` over DTN, `rejected` where
+  another member presents it). An author may also have at most
+  `MAX_WAITING_DECLARATIONS_PER_AUTHOR` (2) emergency declarations waiting for
+  signatures (ADR-0056). Both bounds are front-door rules; replay does not
+  re-apply them.
 - *Residual risk:* a colluding group of established members can hold 5 open
   proposals each. A proposal waits for its
   author's write allowance (ADR-0054) and a co-signature does not, being one for
@@ -4119,20 +4126,33 @@ then lapses* — and withhold every adjacent one.
   two-thirds faction is, by construction, able to declare — the supermajority *is*
   the defense, and a small/bootstrap electorate reaches it at two signatures (named
   in ADR-0023 Consequences).
+- *Information disclosure — who has signed a request that waits.* A paired member
+  is shown who asked and how many have signed, not who (ADR-0056), so nobody is
+  pressed for not having signed. `signed_record` serves no co-signature, and of
+  the requests to end one emergency only the first, besides the reader's own;
+  the live co-sign method answers any other as one it has never seen. Names are
+  shown once it is in force. *Residual:* whoever runs the station can read the
+  log; the operator's report names the signers of a declaration that expired or
+  was refused; and a voter who sends co-signatures of guessed requests in a
+  delivery, over the member channel or by courier, while that emergency is the
+  first in force, learns from which are taken who asked. However many are sent
+  they count as one signature toward ending, so a voter who has already signed
+  learns it at no cost.
 - *Tampering — a durable measure from a fast vote.* An `Emergency` measure's
-  `expires_at` is bounded and **enforced**: refused at admission if it exceeds the
-  emergency's scheduled expiry + 7 d grace (or, with no declaration active,
-  `voting_ends_at + 30 d`), and dropped kind-wide from `enacted_statutes` once
-  expired. Durability always costs the ordinary full-window process.
+  `expires_at` is bounded and **enforced**: refused at admission with no emergency
+  in force, if it is not after its own vote closes, or if it exceeds the
+  emergency's scheduled expiry + 7 d grace, and dropped kind-wide from
+  `enacted_statutes` once expired. Durability always costs the ordinary
+  full-window process.
 - *Tampering — back-dated evidence packing the electorate.* The emergency tally's
   denominator and ballot eligibility are pinned at the activation co-signature's log
   **position**, not a wall-clock instant, so a vouch admitted after activation but
   back-dated earlier (legal under ADR-0022 §3) cannot enter the pinned set — closing
   the "declare, then manufacture members, then vote" path.
 - *Tampering — restructuring under cover of crisis.* The charter is frozen on
-  **both** doors while an emergency holds, inclusive of the activation instant
-  (`ActiveEmergency::freezes`; window compression and the electorate pin keep the
-  strict boundary of ADR-0023's 2026-09-09 reading): a `CharterAmendment` is
+  **both** doors while an emergency holds, the activation second included by log
+  order, as window compression and the electorate pin are
+  (`ActiveEmergency::governs`, ADR-0056): a `CharterAmendment` is
   refused at admission (`CharterFrozenByEmergency`) and its enactment deferred
   until lapse (`record_implementation` / `enact_due`), and a replacement
   founder-authorized charter is refused at admission on **both** founder-charter
@@ -4191,8 +4211,9 @@ then lapses* — and withhold every adjacent one.
   testimony, not machine-enforced germaneness. The backstops are the raised bar, the
   frozen charter, the pinned electorate, the enforced measure-expiry, and full
   visibility (the derived emergency report, the `emergency` field on the
-  status/whoami RPC results and the phone banner while an emergency holds, and
-  `rrn governance emergency-status` at the console); a community may adopt a
+  status/whoami RPC results, `governance_emergency_status` for paired members,
+  and `rrn governance emergency-status` at the console; the phone app shows no
+  emergency banner yet); a community may adopt a
   mandatory post-emergency review by
   statute. Emergency structurally favours the connected: a co-present supermajority
   of the *reachable* electorate can pass fast, temporary measures partitioned members
@@ -4919,8 +4940,9 @@ pipeline enforces.
   `rrn wallet confirm` signs only a
   proposal it opened this way (or from a carried voucher or payment note), names who
   pays whom, refuses one not addressed to the member, and requires
-  `--accept-debit` for a payment request. The read serves three kinds
-  (`rrn.tx.proposal`, `rrn.gov.proposal`, `rrn.credit.equivocation`), answers an
+  `--accept-debit` for a payment request. The read serves five kinds
+  (`rrn.tx.proposal`, `rrn.gov.proposal`, `rrn.gov.emergency_declaration`,
+  `rrn.gov.emergency_lapse`, `rrn.credit.equivocation`), answers an
   unknown id and an unserved kind identically, writes nothing, and is
   replica-safe. An equivocation record is signed by the station, not its
   subject, so `signed_record_open` takes the community station key from the

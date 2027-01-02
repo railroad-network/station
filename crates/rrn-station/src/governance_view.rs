@@ -84,8 +84,12 @@ pub struct ProposalSummary {
     /// The admin-rule scope, when the kind is `administrative_rule`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
-    /// Unix seconds the proposal was created — the start of its window.
+    /// Unix seconds the proposal was created, by its author's clock. Display
+    /// only; the window runs from [`admitted_at`](Self::admitted_at).
     pub created_at: i64,
+    /// Unix seconds the station admitted the proposal: the start of its window.
+    #[serde(default)]
+    pub admitted_at: i64,
     /// Unix seconds the combined deliberation/voting window closes.
     pub voting_ends_at: i64,
     /// Unix seconds a passed proposal takes effect.
@@ -96,6 +100,9 @@ pub struct ProposalSummary {
     pub published: bool,
     /// Distinct established co-signers gathered so far.
     pub cosigner_count: u32,
+    /// How many this proposal needs to publish (ADR-0039).
+    #[serde(default)]
+    pub cosign_threshold: u32,
     /// The tally so far (live while open, settled once closed).
     pub tally: TallyView,
     /// Whether the proposal has been enacted (in force).
@@ -425,9 +432,8 @@ fn summarize(
     let id = &proposal.proposal_id;
     let records = state.records(id)?;
     let governing = charter_in_force(state.charter_timeline()?, records.open_seq);
-    let published = state
-        .cosign_threshold(id)?
-        .is_some_and(|threshold| records.is_published(threshold));
+    let cosign_threshold = state.cosign_threshold(id)?;
+    let published = cosign_threshold.is_some_and(|threshold| records.is_published(threshold));
     let phase = state
         .phase(id, now)?
         .map(phase_name)
@@ -468,11 +474,13 @@ fn summarize(
         kind: kind_name(&proposal.kind).to_string(),
         scope,
         created_at: proposal.created_at,
+        admitted_at: records.open_time,
         voting_ends_at: proposal.voting_ends_at,
         implementation_at: proposal.implementation_at,
         phase,
         published,
         cosigner_count: records.cosigner_count(),
+        cosign_threshold: cosign_threshold.unwrap_or_default(),
         tally: tally_view,
         enacted,
         governing_charter_hash: governing.map(|c| c.hash().to_string()),
