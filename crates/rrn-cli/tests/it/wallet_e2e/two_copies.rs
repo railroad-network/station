@@ -645,22 +645,20 @@ async fn a_stale_transport_nonce_leaves_a_restored_home_known_to_be_old() {
     let (home, _, _) = a_wallet_and_its_copy(&h, dir.path()).await;
     let backup = dir.path().join("backup");
     copy_home(&home, &backup);
-    // The old machine's clock runs three seconds ahead.
-    let ahead = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis()
-        + 3_000;
-    set_wallet_meta(&home, "transport_nonce", &ahead.to_string());
+    let this_machine_clock = now_secs();
+    let old_machine_clock = this_machine_clock + 5;
+    let past_the_old_machines = old_machine_clock + 5;
     pay(&h, &home, "2.00").await;
-    wjson(&home, &["submit"]).await;
+    let (ok, _, said) = run_wallet_at(&home, old_machine_clock, &["submit"]).await;
+    assert!(ok, "{said}");
     restore_home(&backup, &home);
-    wfail(&home, Some(PASS), &["sync"]).await;
+    let (ok, _, said) = run_wallet_at(&home, this_machine_clock, &["sync"]).await;
+    assert!(!ok && said.contains("older than your latest one"), "{said}");
     let status = wjson(&home, &["status"]).await;
     assert_eq!(status["unknown_reason"], "moved-or-restored", "{status}");
-    tokio::time::sleep(std::time::Duration::from_millis(3_100)).await;
-
-    let synced = wjson(&home, &["sync"]).await;
+    let (ok, out, said) = run_wallet_at(&home, past_the_old_machines, &["sync"]).await;
+    assert!(ok, "{said}");
+    let synced: serde_json::Value = serde_json::from_str(&out).unwrap();
 
     assert_eq!(synced["chain_state"], "anchored", "{synced}");
     assert_eq!(warned(&synced), None, "{synced}");
