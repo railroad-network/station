@@ -57,6 +57,7 @@ mod restore_and_vouch;
 mod say_no;
 mod submit;
 mod two_copies;
+mod waiting_time;
 
 const RRN: &str = env!("CARGO_BIN_EXE_rrn");
 const GUARD_DIR_ENV: &str = "RRN_WALLET_GUARD_DIR";
@@ -76,10 +77,15 @@ fn write_config(dir: &Path, replica: bool, more: &str) {
     } else {
         "\n[network]\nlisten = \"127.0.0.1:0\"\n"
     };
+    let windows = if more.contains("[settlement]") {
+        ""
+    } else {
+        "[settlement]\nwindow_seconds = 1\n\n"
+    };
     let text = format!(
         "[peers]\nlist = []\n{role}\n\
          [mobile]\nadvertise = false\nlisten = \"127.0.0.1:0\"\nsubscribe_hold_secs = 2\n\n\
-         [settlement]\nwindow_seconds = 1\n\n\
+         {windows}\
          [timers]\nsweep_interval_secs = 60\ngossip_interval_secs = 60\n{more}"
     );
     std::fs::write(dir.join("config.toml"), text).unwrap();

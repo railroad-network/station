@@ -2555,7 +2555,23 @@ impl Wallet {
         if !cert_backed_spend && now > p.expires_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
             bail!("this proposal has expired");
         }
-        let summary = confirm_summary(p);
+        // Confirming a payment request pays its sender under their number, so
+        // only confirming the same request again excludes a refused payment.
+        let request_id = hex(&p.id.to_bytes());
+        let listed = match &online_key {
+            Some(keypair) => {
+                self.stop_unless_waiting(keypair, &request_id, Reply::Yes)
+                    .await?
+            }
+            None => OnStation::Silent,
+        };
+        let mut summary = confirm_summary(p);
+        if let OnStation::Waiting {
+            window_secs: Some(window),
+        } = listed
+        {
+            summary.extend(contest_line(p.amount_centi, now, window));
+        }
         let debits_confirmer = p.amount_centi < 0;
         if debits_confirmer && !accept_debit {
             bail!(
@@ -2571,16 +2587,6 @@ impl Wallet {
             );
         }
         self.require_signable()?;
-        // Confirming a payment request pays its sender under their number, so
-        // only confirming the same request again excludes a refused payment.
-        let request_id = hex(&p.id.to_bytes());
-        let listed = match &online_key {
-            Some(keypair) => {
-                self.stop_unless_waiting(keypair, &request_id, Reply::Yes)
-                    .await?
-            }
-            None => OnStation::Silent,
-        };
         let delivered_no = self.stop_if_answered(&request_id, Reply::No, listed)?;
         let yes_queued = matches!(self.queued_answers()?.get(&request_id), Some(Reply::Yes));
         // Where the station already has a yes, another changes nothing.
@@ -2609,7 +2615,7 @@ impl Wallet {
             eprintln!("{UNBACKED_NOTE}");
         }
         if said_no {
-            let again = if listed == OnStation::Waiting {
+            let again = if listed.is_waiting() {
                 " Your station lists it as waiting again, as it would after being restored from \
                  a backup taken before your no."
             } else {
@@ -2696,7 +2702,7 @@ impl Wallet {
             return Ok(None);
         };
         if arrived(row) {
-            if listed != OnStation::Waiting {
+            if !listed.is_waiting() {
                 return Ok(Some(Queued::Arrived));
             }
             eprintln!(
@@ -6218,6 +6224,22 @@ fn open_served_proposal(served: &serde_json::Value, id: &TransactionId) -> Resul
 
 /// What confirming `p` does, from the confirmer's side: who pays whom, then
 /// the memo, tier and expiry.
+/// Until when the payment could be contested if the member said yes at `now`,
+/// as a line of the summary. The station's window runs from when it takes the
+/// yes, so this is an estimate.
+fn contest_line(amount_centi: i64, now: i64, window_secs: u64) -> Option<String> {
+    let whose = match amount_centi.signum() {
+        1 => "yours",
+        -1 => "paid",
+        _ => return None,
+    };
+    let until = now.saturating_add_unsigned(window_secs);
+    Some(format!(
+        "\n  if you confirm now: {whose} on {} unless contested",
+        refused::utc(until)
+    ))
+}
+
 fn confirm_summary(p: &TransactionProposal) -> String {
     let head = match p.amount_centi.signum() {
         -1 => format!(

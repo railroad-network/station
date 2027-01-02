@@ -34,9 +34,19 @@ pub(super) fn said_no_key(tx_id: &str) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum OnStation {
     Closed,
-    Waiting,
+    /// With how long after a yes the payment could be contested, which a
+    /// station too old to say leaves out.
+    Waiting {
+        window_secs: Option<u64>,
+    },
     Confirmed,
     Silent,
+}
+
+impl OnStation {
+    pub(super) fn is_waiting(self) -> bool {
+        matches!(self, OnStation::Waiting { .. })
+    }
 }
 
 /// A member's own answer to a proposal, as their outbox holds it.
@@ -333,7 +343,9 @@ impl Wallet {
         let refusing = matches!(reply, Reply::No);
         let mine = ended(row, now()).and_then(|how| how.by_me(row)) == Some(true);
         match row.state.as_str() {
-            "pending" => Ok(OnStation::Waiting),
+            "pending" => Ok(OnStation::Waiting {
+                window_secs: row.settlement_window_secs,
+            }),
             "cancelled" if refusing && mine => Ok(OnStation::Closed),
             "cancelled" => bail!(
                 "not signed: {tx_id} is no longer waiting. `rrn wallet transactions` shows how \
@@ -380,7 +392,7 @@ impl Wallet {
             );
         }
         let delivered = answers.iter().any(|row| arrived(row));
-        if delivered && listed != OnStation::Waiting {
+        if delivered && !listed.is_waiting() {
             if listed == OnStation::Confirmed {
                 bail!(
                     "not signed: {tx_id} has already been confirmed: `rrn wallet transactions` \
