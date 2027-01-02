@@ -369,6 +369,10 @@ pub struct RecoverImportResult {
 pub struct StatusResult {
     /// The station's own `rrn1…` address.
     pub address: String,
+    /// The running daemon's [`VERSION`](crate::VERSION); `None` from a daemon
+    /// too old to say.
+    #[serde(default)]
+    pub version: Option<String>,
     /// The community identifier (as in [`WhoamiResult::community`]).
     #[serde(default)]
     pub community: String,

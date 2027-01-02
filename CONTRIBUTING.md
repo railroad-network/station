@@ -59,6 +59,10 @@ Conventions the code and docs follow:
   CBOR bytes of the payload, never the wire envelope. A new signed record kind
   needs a distinct `kind` discriminator, a cross-platform CBOR fixture (the
   mobile repo verifies byte-identical encodings), and a threat-model section.
+- **An older build must not read over a newer ledger.** A new record kind, a
+  new field or value in one, or a new rule for deriving state from the log
+  needs a schema migration, even an empty one: a build refuses a database that
+  records a version it does not have.
 - **Amounts are integer centicommons.** Never a float in a signed payload.
 - **Time is Unix seconds as `i64`**, injected as a parameter into ledger and
   settlement code so tests fast-forward without sleeping. Windows and

@@ -6,4 +6,5 @@
 //! `cargo test -p rrn-cli --test it <name>`.
 mod cli_e2e;
 mod paper_roundtrip;
+mod version;
 mod wallet_e2e;

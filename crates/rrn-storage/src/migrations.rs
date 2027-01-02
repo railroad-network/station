@@ -12,7 +12,7 @@ use rrn_crypto::hash::Hash;
 use rusqlite::OptionalExtension;
 
 use crate::db::Database;
-use crate::Result;
+use crate::{Error, Result};
 
 /// One embedded migration: a version number and its SQL text.
 struct Migration {
@@ -105,7 +105,9 @@ const MIGRATIONS: &[Migration] = &[
 ///
 /// Idempotent: a second call with no new migrations does nothing. Each migration
 /// runs in its own transaction, so a failure leaves the database at the last
-/// fully-applied version rather than half-migrated.
+/// fully-applied version rather than half-migrated. A database that records a
+/// later version than this build's is refused with [`Error::NewerBuild`] and
+/// left as it was.
 pub fn run(db: &Database) -> Result<()> {
     run_through(db, i64::MAX)
 }
@@ -122,6 +124,13 @@ pub(crate) fn run_through(db: &Database, max_version: i64) -> Result<()> {
             checksum   BLOB NOT NULL
         ) STRICT;",
     )?;
+
+    let known = MIGRATIONS.last().map_or(0, |m| m.version);
+    let found: Option<i64> =
+        conn.query_row("SELECT MAX(version) FROM _migrations", [], |row| row.get(0))?;
+    if let Some(found) = found.filter(|found| *found > known) {
+        return Err(Error::NewerBuild { found, known });
+    }
 
     for m in MIGRATIONS.iter().take_while(|m| m.version <= max_version) {
         let already: Option<i64> = conn
@@ -251,6 +260,30 @@ mod tests {
         // A second run records nothing new.
         run(&db).unwrap();
         assert_eq!(count_applied(&db), MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn a_database_a_newer_build_wrote_is_refused_untouched() {
+        let db = Database::open_in_memory().unwrap();
+        run_through(&db, 14).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO _migrations (version, applied_at, checksum) VALUES (999, 0, x'')",
+                [],
+            )
+            .unwrap();
+        let refusal = run(&db).unwrap_err().to_string();
+        assert!(refusal.contains("newer build"), "{refusal}");
+        assert!(refusal.contains("999"), "{refusal}");
+        let migration_15: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM _migrations WHERE version = 15",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(migration_15, 0, "a refused database is not migrated");
     }
 
     #[test]

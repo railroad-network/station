@@ -48,6 +48,8 @@ use rrn_station::rpc::{
 };
 use rrn_station::rpc_client::UnixClient;
 
+const RRN_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("RRN_BUILT_FROM"), ")");
+
 /// Output format for command results.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum Format {
@@ -82,7 +84,7 @@ enum ColorMode {
 
 /// The Railroad Network CLI.
 #[derive(Parser)]
-#[command(name = "rrn", version, about)]
+#[command(name = "rrn", version = RRN_VERSION, about)]
 struct Cli {
     /// Path to the station's Unix socket.
     #[arg(long, global = true)]
@@ -794,6 +796,7 @@ async fn run(cli: Cli) -> Result<()> {
                 let r: StatusResult = parse(v)?;
                 let c = &r.connectivity;
                 let mut out = format!("{}\n", r.address);
+                out.push_str(&version_lines(r.version.as_deref()));
                 // The role governs whether this station admits records or is a
                 // read-only copy of the writer's chain (ADR-0020 §7).
                 out.push_str(&format!("role: {}\n", c.role));
@@ -1962,6 +1965,20 @@ fn say_what_a_vouch_does(fmt: Format, reply: &serde_json::Value) {
     }
 }
 
+fn version_lines(daemon: Option<&str>) -> String {
+    match daemon {
+        Some(daemon) if daemon == RRN_VERSION => format!("station version: {daemon}\n"),
+        Some(daemon) => format!(
+            "station version: {daemon}\n\
+             rrn version differs: {RRN_VERSION} (restart the station if you have just updated it)\n"
+        ),
+        None => format!(
+            "station version: not reported, so the running station is older than \
+             this rrn ({RRN_VERSION})\n"
+        ),
+    }
+}
+
 /// Prints either the raw JSON result (json mode) or the text rendering.
 fn emit(
     fmt: Format,
@@ -3015,6 +3032,18 @@ mod tests {
             named.iter().map(|a| a.written).collect::<Vec<_>>(),
             [false, true]
         );
+    }
+
+    #[test]
+    fn status_says_when_the_daemon_is_another_build() {
+        assert_eq!(
+            version_lines(Some(RRN_VERSION)),
+            format!("station version: {RRN_VERSION}\n")
+        );
+        let other = version_lines(Some("0.0.9 (0123456789ab)"));
+        assert!(other.contains("station version: 0.0.9 (0123456789ab)\n"));
+        assert!(other.contains("differs"), "{other}");
+        assert!(version_lines(None).contains("not reported"));
     }
 
     #[test]
