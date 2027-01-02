@@ -1369,3 +1369,129 @@ async fn the_ending_preview_prints_what_leaves_the_market_and_who_is_waiting() {
     assert!(!said.contains("regular service"), "{said}");
     assert!(said.contains("nothing was changed"), "{said}");
 }
+
+/// `path` POSTed with `body`, as `(status, header of `name`, body)`.
+async fn post_for_header(
+    port: u16,
+    path: &str,
+    body: &[u8],
+    name: &str,
+) -> (u16, Option<String>, String) {
+    let addr = format!("127.0.0.1:{port}");
+    let mut stream = TcpStream::connect(&addr).await.unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
+        len = body.len(),
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw))
+        .await
+        .expect("response in time")
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").expect("headers/body split");
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let header = head.lines().find_map(|line| {
+        let (key, value) = line.split_once(": ")?;
+        key.eq_ignore_ascii_case(name).then(|| value.to_string())
+    });
+    (status, header, body.to_string())
+}
+
+const SEALED_HEADER: &str = "x-rrn-sealed-reply";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paired_member_out_of_time_is_told_the_stations_time_and_nobody_else_is() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    write_config(dir.path());
+    let station = open_station(dir.path()).await;
+    let socket = station.socket_path().to_path_buf();
+    let station_pk = *station
+        .address()
+        .to_string()
+        .parse::<Address>()
+        .unwrap()
+        .public_key();
+    let port = mobile_port(&station);
+    let mobile = Keypair::generate();
+    pair_mobile_on(port, &socket, &station_pk, &mobile).await;
+    let an_hour_slow = now_secs() - 3_600;
+    let near_now = |value: &serde_json::Value| {
+        value
+            .as_i64()
+            .is_some_and(|at| (now_secs() - at).abs() < 30)
+    };
+    let from_hex = |text: &str| rrn_station::core::unhex(text).unwrap();
+
+    for (path, method, nonce) in [("/rpc", "balance", 5), ("/subscribe", "subscribe", 6)] {
+        let req = sealed_request(
+            &mobile,
+            &station_pk,
+            &station_pk,
+            method,
+            "{}",
+            nonce,
+            an_hour_slow,
+        );
+        let (status, sealed, body) = post_for_header(port, path, &req, SEALED_HEADER).await;
+        // What every reader saw before is unchanged.
+        assert_eq!(status, 401);
+        assert_eq!(body, "timestamp outside allowed clock skew");
+        let sealed = sealed.unwrap_or_else(|| panic!("{path}: no sealed reply"));
+        let reply = open_reply(&mobile, &station_pk, &from_hex(&sealed), &req.sent);
+        let reply = serde_json::to_value(reply).unwrap();
+        assert_eq!(reply["error"]["reason"], "station.clock_skew");
+        assert!(
+            near_now(&reply["error"]["params"]["station_time"]),
+            "{reply}"
+        );
+        assert!(near_now(&reply["station_time"]), "{reply}");
+    }
+
+    // Every other sealed reply carries the station's time too.
+    let req = sealed_request(
+        &mobile,
+        &station_pk,
+        &station_pk,
+        "whoami",
+        "null",
+        7,
+        now_secs(),
+    );
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
+    assert_eq!(status, 200);
+    let reply = serde_json::to_value(open_reply(&mobile, &station_pk, &body, &req.sent)).unwrap();
+    assert!(near_now(&reply["station_time"]), "{reply}");
+
+    // A stranger, and a request for another station, learn nothing new.
+    let stranger = Keypair::generate();
+    let other = Keypair::generate().public_key();
+    for req in [
+        sealed_request(
+            &stranger,
+            &station_pk,
+            &station_pk,
+            "whoami",
+            "null",
+            1,
+            an_hour_slow,
+        ),
+        sealed_request(
+            &mobile,
+            &station_pk,
+            &other,
+            "whoami",
+            "null",
+            8,
+            an_hour_slow,
+        ),
+    ] {
+        let (status, sealed, _) = post_for_header(port, "/rpc", &req, SEALED_HEADER).await;
+        assert!(status >= 400);
+        assert_eq!(sealed, None);
+    }
+    station.shutdown().await;
+}
