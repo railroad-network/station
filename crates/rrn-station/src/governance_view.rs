@@ -30,6 +30,7 @@ use rrn_identity::address::Address;
 use rrn_storage::db::Database;
 
 use crate::refusal::is_station_fault;
+use crate::rpc::MeasureResult;
 
 /// The community's constitution as a reader sees it: the effective Charter
 /// (founder root plus any enacted amendment) and its governing thresholds.
@@ -331,6 +332,22 @@ fn derive<'a>(
     Ok(match memo {
         Some(memo) => GovernanceState::derive_with(db, station, now, memo)?,
         None => GovernanceState::derive(db, station)?,
+    })
+}
+
+/// How the vote on `id` came out at `now`, for the emergency report.
+pub fn measure_result(
+    state: &GovernanceState,
+    id: &ProposalId,
+    now: i64,
+) -> Result<MeasureResult, GovernanceViewError> {
+    Ok(match state.phase(id, now)? {
+        Some(ProposalPhase::Concluded { published: false }) => MeasureResult::NotPublished,
+        Some(ProposalPhase::Concluded { published: true }) => match state.tally(id, now)?.outcome {
+            Some(ProposalOutcome::Passed) => MeasureResult::Passed,
+            _ => MeasureResult::Failed,
+        },
+        _ => MeasureResult::Open,
     })
 }
 

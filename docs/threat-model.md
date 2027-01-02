@@ -4242,7 +4242,8 @@ then lapses* — and withhold every adjacent one.
   in ADR-0023 Consequences).
 - *Information disclosure — who has signed a request that waits.* A paired member
   is shown who asked and how many have signed, not who (ADR-0056), so nobody is
-  pressed for not having signed. `signed_record` serves no co-signature, and of
+  pressed for not having signed. A request the limits stopped is listed the same
+  way for seven days. `signed_record` serves no co-signature, and of
   the requests to end one emergency only the first, besides the reader's own;
   the live co-sign method answers any other as one it has never seen. Names are
   shown once it is in force. *Residual:* whoever runs the station can read the
@@ -4326,8 +4327,8 @@ then lapses* — and withhold every adjacent one.
   frozen charter, the pinned electorate, the enforced measure-expiry, and full
   visibility (the derived emergency report, the `emergency` field on the
   status/whoami RPC results, `governance_emergency_status` for paired members,
-  and `rrn governance emergency-status` at the console; the phone app shows no
-  emergency banner yet); a community may adopt a
+  `rrn governance emergency-status` at the console, and the phone app's banner
+  for each emergency in force); a community may adopt a
   mandatory post-emergency review by
   statute. Emergency structurally favours the connected: a co-present supermajority
   of the *reachable* electorate can pass fast, temporary measures partitioned members

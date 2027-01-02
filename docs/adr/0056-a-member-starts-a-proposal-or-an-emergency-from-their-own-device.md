@@ -111,6 +111,20 @@ before its own vote did, and so never be in force.
   [ADR-0044](0044-a-case-is-seen-by-the-people-in-it.md)
 - `docs/spec/dtn-bundles.md` §3, `docs/spec/rpc-error-reasons.md`
 
+## Clarification (2027-01-01): a request the limits stopped is still listed
+
+*In force with the change that appends this section.*
+
+A request that would break a §4 limit of ADR-0023 is refused as its last
+signature arrives (ADR-0027). Only that signer was answered. For everyone else
+it left the list of what waits, with nothing to say why.
+
+The status read lists such a request in `stopped_declarations` for seven days,
+the longest it could have waited: its id, who asked, when the station took it
+and when it was stopped, and whether the reader had signed. As for a waiting
+request (§2), not who signed. It is derived from the station's refusal marker;
+no record or rule changes. The operator's report already names its signers.
+
 ## Clarification (2027-01-01): a member can ask what waits for them
 
 *In force with the change that appends this section.*
