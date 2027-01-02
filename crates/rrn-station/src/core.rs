@@ -8775,8 +8775,9 @@ impl Core {
         let address = parse_addr(&params.address)?.to_string();
 
         let removed = self.paired.remove(&address);
-        // Unpairing an address already unpaired is recorded too.
-        self.paired.save().map_err(internal)?;
+        if removed {
+            self.paired.save().map_err(internal)?;
+        }
         ok(&serde_json::json!({ "removed": removed }))
     }
 

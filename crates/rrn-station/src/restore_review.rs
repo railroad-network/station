@@ -7,7 +7,7 @@
 //! lets members in with [`confirm`], from which the windows of the payments
 //! still waiting start again (ADR-0055).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -56,18 +56,12 @@ struct ShutOut {
     /// Paired, but for its money only: a full pairing would be more.
     #[serde(default)]
     money_only: bool,
-    /// Which unpairings those were, the empty name standing for one nobody
-    /// named. Only a pairing that came after every one of them answers the
-    /// mark; no time is compared, as two restored histories have no order.
-    #[serde(default)]
-    unpairings: BTreeSet<String>,
 }
 
 impl ShutOut {
     fn merge(&mut self, other: ShutOut) {
         self.unpaired |= other.unpaired;
         self.money_only |= other.money_only;
-        self.unpairings.extend(other.unpairings);
         // A restore brings back the retirement under a fake revocation, and
         // the files it leaves then show only that.
         if !matches!(self.ended, Some(Ending::RevokeFake)) {
@@ -87,8 +81,7 @@ struct ActingKey {
     fake: bool,
     paired: bool,
     money_only: bool,
-    /// What its pairing came after.
-    followed: Vec<String>,
+    paired_at: i64,
     last_seen: Option<i64>,
 }
 
@@ -153,12 +146,11 @@ impl Review {
     fn add_shut_out_by(&mut self, dir: &Path, station: Address) {
         match PairedMobiles::load(dir) {
             Ok(paired) => {
-                for (address, unpairing) in paired.unpaired() {
+                for address in paired.unpaired() {
                     self.mark(
                         address,
                         ShutOut {
                             unpaired: true,
-                            unpairings: [unpairing.unwrap_or_default().to_string()].into(),
                             ..ShutOut::default()
                         },
                     );
@@ -232,7 +224,7 @@ fn keys(
                 fake: ending.is_some_and(|ending| ending.how == "revoked_fake"),
                 paired: false,
                 money_only: false,
-                followed: Vec::new(),
+                paired_at: 0,
                 last_seen: None,
             }
         });
@@ -267,7 +259,7 @@ fn keys(
         };
         key.paired = true;
         key.money_only = mobile.money_only;
-        key.followed = mobile.followed.clone();
+        key.paired_at = mobile.paired_at;
         key.last_seen = key.last_seen.max(Some(mobile.paired_at));
         let latest =
             backup_taken_at.map_or(i64::MAX, |t| t.saturating_add(DEVICE_CLOCK_SLACK_SECS));
@@ -283,16 +275,9 @@ fn load(state_dir: &Path) -> Result<Option<Review>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    let mut review: Review =
-        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
-    // Written before unpairings were named: keep that one unnamed, so that
-    // names merged in later cannot answer for it.
-    for before in review.shut_out_before.values_mut() {
-        if before.unpaired && before.unpairings.is_empty() {
-            before.unpairings.insert(String::new());
-        }
-    }
-    Ok(Some(review))
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .with_context(|| format!("parse {}", path.display()))
 }
 
 pub(crate) struct ClosingDispute {
@@ -415,19 +400,14 @@ pub fn report(state_dir: &Path, station: &str, now: i64) -> Result<Option<String
             continue;
         };
         let more_than_money = before.money_only && !key.money_only;
-        // An ended key stays marked unpaired too: ending it does not unpair.
-        let paired_since = before.ended.is_none()
-            && !before.unpairings.is_empty()
-            && before.unpairings.iter().all(|u| key.followed.contains(u));
-        let unpaired = before.unpaired && !paired_since;
-        let unpair = key.paired && (unpaired || more_than_money);
+        let unpair = key.paired && (before.unpaired || more_than_money);
         // A fake stays one: a restore that only brings back the retirement
         // still loses it.
         let end = before
             .ended
             .filter(|how| !key.ended || (matches!(how, Ending::RevokeFake) && !key.fake));
         let was = [
-            unpair.then_some(if unpaired {
+            unpair.then_some(if before.unpaired {
                 "unpaired"
             } else {
                 "paired for its money only"
@@ -457,6 +437,14 @@ pub fn report(state_dir: &Path, station: &str, now: i64) -> Result<Option<String
                 Ending::RevokeFake => "--revoke-fake",
             };
             writeln!(out, "        {station} enroll {address} {flag}")?;
+        } else if before.unpaired {
+            // The files may be an older backup's, from before it was let back.
+            writeln!(
+                out,
+                "      It is paired here since {}: if you let it back in yourself after shutting\n      \
+                 it out, leave it.",
+                utc(key.paired_at)
+            )?;
         }
     }
 
@@ -552,33 +540,4 @@ pub fn confirm(state_dir: &Path, now: i64) -> Result<()> {
     let path = state_dir.join(RESTORE_REVIEW_FILE);
     std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     crate::fsutil::fsync_dir(state_dir).with_context(|| format!("sync {}", state_dir.display()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_unpairing_an_older_review_did_not_name_is_not_forgotten() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join(RESTORE_REVIEW_FILE),
-            r#"{"station":"s","backup_taken_at":null,"newest_record_at":null,
-                "shut_out_before":{"rrn1alice":{"unpaired":true,"ended":null}}}"#,
-        )
-        .unwrap();
-        let mut review = load(dir.path()).unwrap().unwrap();
-
-        review.mark(
-            "rrn1alice",
-            ShutOut {
-                unpaired: true,
-                unpairings: ["a later one".to_string()].into(),
-                ..ShutOut::default()
-            },
-        );
-
-        let named = &review.shut_out_before["rrn1alice"].unpairings;
-        assert!(named.contains("") && named.contains("a later one"));
-    }
 }

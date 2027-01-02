@@ -46,10 +46,6 @@ pub struct PairedMobile {
     /// address as not paired.
     #[serde(skip)]
     pub money_only: bool,
-    /// The unpairings of this address that this pairing came after, which is
-    /// how a restore tells a key paired again from one still to be shut out.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) followed: Vec<String>,
 }
 
 impl PairedMobile {
@@ -70,9 +66,10 @@ impl PairedMobile {
 #[derive(Debug, Default)]
 pub struct PairedMobiles {
     mobiles: BTreeMap<String, PairedMobile>,
-    /// What is kept of unpaired mobiles, by address, until the address pairs
-    /// again. Grows only by an operator unpair, so it is left uncapped.
-    retired: BTreeMap<String, Retired>,
+    /// The nonce high-water marks of unpaired mobiles, by address, restored by
+    /// [`add`](Self::add) if the address pairs again. Grows only by an operator
+    /// unpair, so it is left uncapped.
+    retired: BTreeMap<String, u64>,
     /// Where [`save`](Self::save) writes. Not serialized — it *is* the location.
     path: PathBuf,
 }
@@ -89,17 +86,6 @@ struct Stored {
     retired_nonces: Vec<RetiredNonce>,
 }
 
-#[derive(Debug, Default)]
-struct Retired {
-    /// Restored by [`PairedMobiles::add`].
-    last_nonce: u64,
-    /// Names the latest unpairing; `None` in a file written before they were
-    /// named.
-    unpairing: Option<String>,
-    /// The unpairings before it.
-    followed: Vec<String>,
-}
-
 /// The nonce high-water mark of a mobile that has been unpaired.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RetiredNonce {
@@ -107,10 +93,6 @@ struct RetiredNonce {
     address: String,
     /// Its highest accepted request nonce when it was unpaired.
     last_nonce: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    unpairing: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    followed: Vec<String>,
 }
 
 impl PairedMobiles {
@@ -142,14 +124,7 @@ impl PairedMobiles {
         let retired = stored
             .retired_nonces
             .into_iter()
-            .map(|r| {
-                let kept = Retired {
-                    last_nonce: r.last_nonce,
-                    unpairing: r.unpairing,
-                    followed: r.followed,
-                };
-                (r.address, kept)
-            })
+            .map(|r| (r.address, r.last_nonce))
             .collect();
         Ok(Self {
             mobiles,
@@ -169,11 +144,9 @@ impl PairedMobiles {
             retired_nonces: self
                 .retired
                 .iter()
-                .map(|(address, kept)| RetiredNonce {
+                .map(|(address, &last_nonce)| RetiredNonce {
                     address: address.clone(),
-                    last_nonce: kept.last_nonce,
-                    unpairing: kept.unpairing.clone(),
-                    followed: kept.followed.clone(),
+                    last_nonce,
                 })
                 .collect(),
         };
@@ -201,23 +174,15 @@ impl PairedMobiles {
     }
 
     fn insert(&mut self, address: String, now: i64, money_only: bool) {
-        let current = self.mobiles.remove(&address);
-        let retired = self.retired.remove(&address).unwrap_or_default();
-        let last_nonce = current
-            .as_ref()
-            .map_or(0, |m| m.last_nonce)
-            .max(retired.last_nonce);
-        let mut followed = current.map_or_else(Vec::new, |m| m.followed);
-        followed.extend(retired.followed);
-        followed.extend(retired.unpairing);
+        let current = self.mobiles.get(&address).map_or(0, |m| m.last_nonce);
+        let retired = self.retired.remove(&address).unwrap_or(0);
         self.mobiles.insert(
             address.clone(),
             PairedMobile {
                 address,
                 paired_at: now,
-                last_nonce,
+                last_nonce: current.max(retired),
                 money_only,
-                followed,
             },
         );
     }
@@ -240,21 +205,16 @@ impl PairedMobiles {
 
     /// Removes a mobile by address, keeping its nonce high-water mark in the
     /// retired list for a later [`add`](Self::add). Returns whether it was
-    /// present. Unpairing an address already unpaired is recorded as another
-    /// unpairing. Does not persist — call [`save`](Self::save).
+    /// present. Does not persist — call [`save`](Self::save).
     pub fn remove(&mut self, address: &str) -> bool {
-        let removed = self.mobiles.remove(address);
-        let present = removed.is_some();
-        if let Some(m) = removed {
-            let kept = self.retired.entry(m.address).or_default();
-            kept.last_nonce = kept.last_nonce.max(m.last_nonce);
-            kept.followed.extend(m.followed);
+        match self.mobiles.remove(address) {
+            Some(m) => {
+                let mark = self.retired.entry(m.address).or_insert(0);
+                *mark = (*mark).max(m.last_nonce);
+                true
+            }
+            None => false,
         }
-        if let Some(kept) = self.retired.get_mut(address) {
-            let unpairing = crate::core::hex(&rrn_identity::pairing::fresh_nonce());
-            kept.followed.extend(kept.unpairing.replace(unpairing));
-        }
-        present
     }
 
     /// Whether `address` is currently paired — the authorization check the
@@ -268,12 +228,9 @@ impl PairedMobiles {
         self.mobiles.get(address).is_some_and(|m| m.money_only)
     }
 
-    /// The addresses unpaired now, having been paired, each with the name of
-    /// that unpairing.
-    pub(crate) fn unpaired(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
-        self.retired
-            .iter()
-            .map(|(address, kept)| (address.as_str(), kept.unpairing.as_deref()))
+    /// The addresses unpaired now, having been paired.
+    pub(crate) fn unpaired(&self) -> impl Iterator<Item = &str> {
+        self.retired.keys().map(String::as_str)
     }
 
     /// All paired mobiles, in stable address order.
@@ -416,27 +373,6 @@ mod tests {
         // Other addresses start from zero.
         paired.add("rrn1bob".to_string(), 3_000);
         assert!(paired.accept_nonce("rrn1bob", 1));
-    }
-
-    #[test]
-    fn a_pairing_follows_the_unpairings_before_it() {
-        let dir = tmp_dir();
-        let mut paired = PairedMobiles::load(dir.path()).unwrap();
-        paired.add("rrn1alice".to_string(), 1_000);
-        assert!(paired.remove("rrn1alice"));
-        let first = paired.unpaired().next().unwrap().1.unwrap().to_string();
-        assert!(!paired.remove("rrn1alice"));
-        paired.save().unwrap();
-
-        let mut paired = PairedMobiles::load(dir.path()).unwrap();
-        let second = paired.unpaired().next().unwrap().1.unwrap().to_string();
-        assert_ne!(first, second);
-        paired.add("rrn1alice".to_string(), 2_000);
-        paired.add("rrn1alice".to_string(), 3_000);
-        paired.save().unwrap();
-
-        let reloaded = PairedMobiles::load(dir.path()).unwrap();
-        assert_eq!(reloaded.list()[0].followed, [first, second]);
     }
 
     #[test]
