@@ -28,9 +28,14 @@ When the operator confirms the review, the station records its own clock. For a
 payment already confirmed and not settled, the window is counted from the later
 of the confirmation's admission and that time: the payment settles, and can be
 disputed, until one whole window after it (24 hours at Tier 1, 48 at Tier 2).
-A payment confirmed later keeps its ordinary window. Service charges wait one
-Tier-1 window, so that a buyer can end again a contract whose ending the backup
-does not hold.
+A payment confirmed later keeps its ordinary window.
+
+Service charges wait one Tier-1 window, and a provider cannot end a service
+until they resume, because ending it charges what is due. The wait gives a buyer
+time to end again a contract whose ending the backup does not hold, before
+anything is debited. It forgives nothing: every period up to the new ending is
+charged, those after the lost ending included, and the provider has to pay
+those back.
 
 The time is kept in a file in the station's directory. It is on no log, it is
 not part of a backup, and a later restore removes it. A file that is missing or

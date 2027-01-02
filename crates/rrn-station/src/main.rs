@@ -1188,8 +1188,7 @@ fn cmd_restore_review(
     station_command: &str,
 ) -> Result<()> {
     let dir = ops_dir(data_dir)?;
-    let now = now_secs();
-    match rrn_station::restore_review::report(&dir, station_command, now) {
+    match rrn_station::restore_review::report(&dir, station_command, now_secs()) {
         Ok(Some(report)) => eprintln!("{report}"),
         Ok(None) => {
             eprintln!("No restore is waiting to be reviewed.");
@@ -1207,12 +1206,14 @@ fn cmd_restore_review(
         }
     }
     if confirm {
+        let asked_at = now_secs();
         eprintln!(
-            "\nWindows will be counted from {}, by this machine's clock.",
-            rrn_station::clock::utc(now)
+            "\nWindows are counted from when you confirm, by this machine's clock, which now \
+             reads {}.",
+            rrn_station::clock::utc(asked_at)
         );
         match rrn_station::restore_review::newest_record_at(&dir) {
-            Ok(Some(newest)) if now < newest => eprintln!(
+            Ok(Some(newest)) if asked_at < newest => eprintln!(
                 "WARNING: that is before the newest record in the ledger, {}. This clock is \
                  behind: set it right before you confirm.",
                 rrn_station::clock::utc(newest)
@@ -1223,8 +1224,12 @@ fn cmd_restore_review(
         if !yes {
             ask("Have you shut out again every key you shut out before? Let members in?")?;
         }
-        rrn_station::restore_review::confirm(&dir, now)?;
-        eprintln!("Members are let in again.");
+        let confirmed_at = now_secs();
+        rrn_station::restore_review::confirm(&dir, confirmed_at)?;
+        eprintln!(
+            "Members are let in again. Windows are counted from {}.",
+            rrn_station::clock::utc(confirmed_at)
+        );
     }
     Ok(())
 }

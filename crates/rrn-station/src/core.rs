@@ -2606,8 +2606,7 @@ impl Core {
             check_contract_termination(&AppendLog::new(&self.db), &signed, &station_pk, now)
                 .map_err(marketplace_err)?;
         if terminated_by == TerminatedBy::Provider {
-            self.charge_before_provider_termination(&records, now)
-                .map_err(|e| internal(format!("{e:#}")))?;
+            self.charge_before_provider_termination(&records, now)?;
         }
         let mut log = AppendLog::new(&self.db);
         rrn_marketplace::contract::append_contract_termination(&mut log, signed, &station_pk, now)
@@ -3222,7 +3221,15 @@ impl Core {
         &self,
         records: &ContractRecords,
         now: i64,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), Refusal> {
+        // It charges what is due, so it waits when charges do. Skipping the
+        // charge instead would leave the buyer in arrears for it.
+        if self.charges_wait(now) {
+            return Err(invalid_params(
+                "the station was restored and charges no service yet, so a provider cannot end \
+                 one until it does",
+            ));
+        }
         let charged =
             charged_periods_by_contract(&AppendLog::new(&self.db), &self.station_pubkey());
         let periods_charged =
@@ -3234,7 +3241,8 @@ impl Core {
             records.total_periods(),
             &self.station_keypair(),
             now,
-        )?;
+        )
+        .map_err(|e| internal(format!("{e:#}")))?;
         Ok(())
     }
 
@@ -7868,8 +7876,7 @@ impl Core {
             check_contract_termination(&AppendLog::new(&self.db), &signed, station_pk, now)
                 .map_err(marketplace_write_err)?;
         if signed.payload.terminated_by == TerminatedBy::Provider {
-            self.charge_before_provider_termination(&records, now)
-                .map_err(|e| internal(format!("{e:#}")))?;
+            self.charge_before_provider_termination(&records, now)?;
         }
         let mut log = AppendLog::new(&self.db);
         rrn_marketplace::contract::append_contract_termination(&mut log, signed, station_pk, now)
@@ -23906,6 +23913,30 @@ mod tests {
         assert_eq!(over.len(), 1);
         assert_eq!((over[0].tx, over[0].payer), (tx, addr_of(&payer)));
         assert!(over[0].goes_through);
+    }
+
+    #[test]
+    fn a_provider_cannot_end_a_service_while_charges_wait() {
+        for door in [Door::Operator, Door::Mobile] {
+            let (core, dir) = a_core_awaiting_review();
+            let mut contract = DoorContract::on(core, door, TerminatedBy::Provider);
+            contract.core.clock.advance(3 * WEEK_SECS);
+            let before = contract.core.tail_seq();
+
+            if let Door::Operator = door {
+                contract.terminate(TerminatedBy::Provider).unwrap_err();
+            }
+            let at = contract.core.clock.now();
+            crate::restore_review::confirm(dir.path(), at).unwrap();
+            contract.terminate(TerminatedBy::Provider).unwrap_err();
+            assert_eq!(contract.core.tail_seq(), before, "nothing was charged");
+
+            contract
+                .core
+                .clock
+                .advance(SettlementConfig::default().window_for(1) as i64);
+            contract.terminate(TerminatedBy::Provider).unwrap();
+        }
     }
 
     #[test]

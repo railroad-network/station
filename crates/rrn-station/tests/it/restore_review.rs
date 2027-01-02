@@ -1,5 +1,7 @@
+use std::io::Write as _;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::Stdio;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rrn_crypto::keypair::{Keypair, PublicKey};
 use rrn_identity::address::Address;
@@ -206,7 +208,7 @@ async fn a_restore_names_the_keys_it_brings_back_and_keeps_them_out_until_confir
         !review.exists(),
         "a damaged list does not strand the operator"
     );
-    assert!(said.contains("Windows will be counted from"), "{said}");
+    assert!(said.contains("Windows are counted from"), "{said}");
     assert!(!said.contains("WARNING"), "{said}");
 }
 
@@ -252,4 +254,28 @@ async fn a_clock_behind_the_ledger_is_named_before_members_are_let_in() {
     run(&dir, &["restore", archive, "--force"]);
     let said = run(&dir, &["restore-review", "--confirm", "--yes"]);
     assert!(said.contains("This clock is behind"), "{said}");
+}
+
+#[test]
+fn the_windows_are_counted_from_the_answer_not_from_the_question() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("station");
+    let archive = work.path().join("backup.rrnbak");
+    let archive = archive.to_str().unwrap();
+    Station::init(&dir, PASSPHRASE).unwrap();
+    write_config(&dir, 0);
+    run(&dir, &["backup", "--out", archive]);
+    run(&dir, &["restore", archive, "--force"]);
+
+    let mut asking = station(&dir, &["restore-review", "--confirm"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let answered = now_secs();
+    asking.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    assert!(asking.wait_with_output().unwrap().status.success());
+
+    let confirmed = rrn_station::restore_review::confirmed_at(&dir).unwrap();
+    assert!(confirmed >= answered, "{confirmed} is before {answered}");
 }

@@ -1118,9 +1118,10 @@ backup pairs again, and is let in once you confirm.
 **While the station waits for you, nothing moves.** No payment settles, no
 dispute closes and no service is charged. From the moment you confirm, every
 payment still waiting gets its whole window again, 24 hours or 48 for a Tier-2
-amount, to settle and to be disputed. Service charges wait 24 hours. The command
-prints the time it counts from, which is this machine's clock: if it warns that
-the clock is behind, set the clock before you confirm.
+amount, to settle and to be disputed. Service charges wait 24 hours, and no
+provider can end a service until then. The command prints the time it counts
+from, which is this machine's clock: if it warns that the clock is behind, set
+the clock before you confirm.
 
 **Tell every member that you restored**, when you confirm and the date of the
 backup:
@@ -1128,8 +1129,10 @@ backup:
 - Anything done after that date is gone, and has to be done again.
 - A dispute raised after that date is gone too, and the payment it froze waits
   again. Raise it again within the window.
-- A service ended after that date is running again. End it again within 24
-  hours.
+- A service ended after that date is running again. End it again, best within
+  24 hours, before anything is taken. It is still charged for every period up to
+  the new ending, those after the first ending included: the provider pays
+  those back.
 
 A dispute that was already in the backup keeps its own time limits. The review
 lists the ones whose time has run out, which close as soon as you confirm. Note
