@@ -59,7 +59,7 @@ use crate::Result;
 /// Discriminant strings carried in the `kind` field of each record's canonical
 /// CBOR, so replay can tell the record types apart unambiguously. The listing
 /// record's own tag lives in [`crate::listing`].
-pub(crate) const UPDATED_KIND: &str = "rrn.marketplace.listing_updated.v1";
+pub const UPDATED_KIND: &str = "rrn.marketplace.listing_updated.v1";
 pub(crate) const CLOSED_KIND: &str = "rrn.marketplace.listing_closed.v1";
 pub(crate) const CONSUMED_KIND: &str = "rrn.marketplace.stock_consumed.v1";
 
@@ -421,6 +421,17 @@ impl ListingRecords {
         self.current.clone()
     }
 
+    /// Whether any unit has been sold from a listing that counts its stock.
+    /// While it is open its view then counts down, and its signed creation
+    /// record does not.
+    pub fn has_sold_stock(&self) -> bool {
+        let counted = self
+            .current
+            .as_ref()
+            .is_some_and(|l| l.availability.capacity.is_some());
+        counted && !self.consumed.is_empty()
+    }
+
     /// Units taken by settled sales, counted over **distinct** transactions so a
     /// duplicated [`StockConsumed`] (gossip, replay) never double-counts.
     fn units_consumed(&self) -> u32 {
@@ -455,22 +466,26 @@ impl Scope<'_> {
 }
 
 /// Folds a decoded creation record into `found` (first valid creation per id
-/// wins).
+/// wins), returning whether it was the one kept.
 fn fold_created(
     found: &mut BTreeMap<ListingId, ListingRecords>,
     scope: &Scope<'_>,
     listing: Listing,
     signer: &Address,
-) {
+) -> bool {
     if scope.wants(&listing.id) && *signer == listing.provider && listing.validate().is_ok() {
         // First creation wins; a later duplicate id is not a second listing, and
         // `append_listing_created` refuses to write one.
-        found.entry(listing.id).or_insert_with(|| ListingRecords {
-            created: Some(listing.clone()),
-            current: Some(listing),
-            ..ListingRecords::default()
-        });
+        if let std::collections::btree_map::Entry::Vacant(slot) = found.entry(listing.id) {
+            slot.insert(ListingRecords {
+                created: Some(listing.clone()),
+                current: Some(listing),
+                ..ListingRecords::default()
+            });
+            return true;
+        }
     }
+    false
 }
 
 /// Folds a decoded update: kept only for a listing already created here, by its
@@ -479,20 +494,22 @@ fn fold_updated(
     found: &mut BTreeMap<ListingId, ListingRecords>,
     update: ListingUpdated,
     signer: &Address,
-) {
+) -> bool {
     // Only a listing this station has already seen created can have authorized
     // records, so anything before its creation is ignored.
     let Some(records) = found.get_mut(&update.listing_id) else {
-        return;
+        return false;
     };
     let Some(provider) = records.created.as_ref().map(|c| c.provider) else {
-        return;
+        return false;
     };
     if records.closed.is_none() && update.signed_by == provider && *signer == update.signed_by {
         if let Some(current) = &mut records.current {
             *current = update.patch.apply_to(current);
+            return true;
         }
     }
+    false
 }
 
 /// Folds a decoded stock-consumed sale: kept only against a created listing and
@@ -542,16 +559,16 @@ fn fold_record(
     cbor: CBOR,
     signer: &Address,
     station: &PublicKey,
-) {
+) -> bool {
     match kind {
         LISTING_KIND => {
             if let Ok(listing) = Listing::try_from(cbor) {
-                fold_created(found, scope, listing, signer);
+                return fold_created(found, scope, listing, signer);
             }
         }
         UPDATED_KIND => {
             if let Ok(update) = ListingUpdated::try_from(cbor) {
-                fold_updated(found, update, signer);
+                return fold_updated(found, update, signer);
             }
         }
         CONSUMED_KIND => {
@@ -566,6 +583,7 @@ fn fold_record(
         }
         _ => {}
     }
+    false
 }
 
 /// Every listing as it reads at the log position a replay has reached.
@@ -623,6 +641,34 @@ fn scan(
         fold_record(&mut found, &scope, &kind, cbor, &signer, station);
     }
     Ok(found)
+}
+
+/// The log entries of `listing_id` that a reader checks it from: its creation
+/// and each update replay applies, in log order. Empty for a listing never
+/// published here.
+pub fn signed_history(
+    log: &AppendLog,
+    listing_id: &ListingId,
+    station: &PublicKey,
+) -> Result<Vec<LogEntry>> {
+    let mut found = BTreeMap::new();
+    let mut history = Vec::new();
+    for entry in log.iter_kinds(1, &[LISTING_KIND, UPDATED_KIND, CLOSED_KIND]) {
+        let entry = entry?;
+        let signer = Address::from_public_key(entry.payload.signer);
+        let Ok(KindedCbor {
+            kind: Some(kind),
+            cbor,
+        }) = decode_kinded(&entry.payload.bytes)
+        else {
+            continue;
+        };
+        let scope = Scope::One(listing_id);
+        if fold_record(&mut found, &scope, &kind, cbor, &signer, station) {
+            history.push(entry);
+        }
+    }
+    Ok(history)
 }
 
 /// Collects every record for `listing_id` in one pass over the log.

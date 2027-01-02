@@ -79,9 +79,11 @@ use crate::Result;
 
 /// Discriminant strings carried in the `kind` field of each record's canonical
 /// CBOR, so replay can tell the record types apart unambiguously.
-pub(crate) const OPENED_KIND: &str = "rrn.marketplace.inquiry_opened.v1";
-pub(crate) const MESSAGE_KIND: &str = "rrn.marketplace.inquiry_message.v1";
-pub(crate) const CLOSED_KIND: &str = "rrn.marketplace.inquiry_closed.v1";
+pub const OPENED_KIND: &str = "rrn.marketplace.inquiry_opened.v1";
+/// The `kind` this record names itself by.
+pub const MESSAGE_KIND: &str = "rrn.marketplace.inquiry_message.v1";
+/// The `kind` this record names itself by.
+pub const CLOSED_KIND: &str = "rrn.marketplace.inquiry_closed.v1";
 
 /// How long an inquiry may sit without activity before the station's sweep
 /// closes it as [`Expired`](InquiryOutcome::Expired): seven days.
@@ -518,6 +520,8 @@ pub struct InquiryRecords {
     /// The close, if it has happened. A yes taken back is replaced by the
     /// take-back.
     pub closed: Option<InquiryClosed>,
+    /// The yes that the take-back in [`closed`](Self::closed) replaced.
+    pub taken_back: Option<InquiryClosed>,
     /// What has become of the provider's yes, on a recurring service. `None`
     /// until there is one, and always for a one-off purchase.
     pub yes: Option<Yes>,
@@ -547,6 +551,7 @@ impl InquiryRecords {
             listing,
             messages: Vec::new(),
             closed: None,
+            taken_back: None,
             yes: None,
         }
     }
@@ -895,7 +900,7 @@ impl<'a> InquiriesSoFar<'a> {
             return;
         };
         if records.takes_back(close.outcome, signer) {
-            records.closed = Some(close);
+            records.taken_back = records.closed.replace(close);
             records.yes = Some(Yes::TakenBack { admitted_at });
         } else if records.closed.is_none()
             && closer_is_entitled(

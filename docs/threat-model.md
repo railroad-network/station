@@ -5071,9 +5071,10 @@ pipeline enforces.
   `rrn wallet confirm` signs only a
   proposal it opened this way (or from a carried voucher or payment note), names who
   pays whom, refuses one not addressed to the member, and requires
-  `--accept-debit` for a payment request. The read serves five kinds
+  `--accept-debit` for a payment request. Besides the market's records (below),
+  the read serves five kinds
   (`rrn.tx.proposal`, `rrn.gov.proposal`, `rrn.gov.emergency_declaration`,
-  `rrn.gov.emergency_lapse`, `rrn.credit.equivocation`), answers an
+  `rrn.gov.emergency_lapse`, `rrn.credit.equivocation`). It answers an
   unknown id and an unserved kind identically, writes nothing, and is
   replica-safe. An equivocation record is signed by the station, not its
   subject, so `signed_record_open` takes the community station key from the
@@ -5087,6 +5088,26 @@ pipeline enforces.
   while it is disputed to its called jurors and open voters, who sign over its
   id; an equivocation record to those with a part in the case (ADR-0044).
   *Residual:* any paired member may read a governance proposal.
+- **Signing on a rendered market view.** *Threat:* a member who signs up to a
+  service on a station-rendered row can be shown another payee or other terms
+  than the provider offered. *Mitigation:* `signed_record` also serves a
+  listing and its edits, an inquiry's opening, messages and close, and a
+  contract and its terminations, as signed; who may read each is in "Reading
+  another member's money". The phone checks the first record against the id it
+  signs over with `signed_record_open`, and each later one with
+  `signed_followup_open`: kind, signature, the record it speaks of, and that the
+  side entitled to write it signed. A contract names its listing and inquiry by
+  content id and carries its payee, price, cadence, notice and fee. *Residual:*
+  the order of the later records, and whether there are more, are the station's
+  word. It can withhold one, and since a listing's edit carries no time and does
+  not name the edit before it, a station that serves edits in another order
+  shows terms the provider never offered. A contract does not name the
+  listing's text: a provider can edit the description after saying yes, and only
+  the log's order says which the buyer saw. A member outside the dealing can
+  tell that a listing has been edited or sold from, because its view answers and
+  this read does not. The count first offered is not secret from them in every
+  case: they may have read the listing before it sold, a closed listing's view
+  shows it, and a replica, which counts no sales, serves it.
 - **Unsigned refusals.** *Threat:* a refusal from `/rpc`, `/subscribe` or a
   pairing route is plain text over plain HTTP, so whoever answers at the saved
   address writes it, and a client that shows it lends it the app's voice. The
@@ -5166,6 +5187,8 @@ pipeline enforces.
   |---|---|
   | `balance` (with what is committed and the floor that applies), `transactions`, `next_nonce` | nothing |
   | `signed_record`, a payment by its id | nothing, unless the reader is a juror or voter on its open dispute |
+  | `signed_record`, an inquiry or a service contract by its id | nothing, unless the reader is a party: then the opening, messages and close, or the contract and its termination, as signed |
+  | `signed_record`, a listing by its id | while it has never been edited and no counted unit has sold, what its view shows, as signed. After that, this read gives its creation (which says how many were first offered) and edits (which say what it said and asked before) only to its provider and to members with an inquiry on it |
   | `subscribe` events | nothing: a member's events are their own |
   | contracts and inquiries | nothing, unless the reader is a party |
   | vouches and vouch counts, own standing, outbox chain, receipts, certificates | nothing: the signer's own |

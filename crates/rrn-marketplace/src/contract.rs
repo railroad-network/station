@@ -72,8 +72,9 @@ use crate::Result;
 
 /// Discriminant strings carried in the `kind` field of each record's canonical
 /// CBOR, so replay can tell the record types apart unambiguously.
-pub(crate) const CONTRACT_KIND: &str = "rrn.marketplace.service_contract.v1";
-pub(crate) const TERMINATION_KIND: &str = "rrn.marketplace.contract_termination.v1";
+pub const CONTRACT_KIND: &str = "rrn.marketplace.service_contract.v1";
+/// The `kind` this record names itself by.
+pub const TERMINATION_KIND: &str = "rrn.marketplace.contract_termination.v1";
 
 /// Seconds in a day — notice periods are stated in days, applied in seconds.
 const SECS_PER_DAY: i64 = 86_400;
@@ -784,6 +785,9 @@ pub struct LeftAtOnce {
     pub by: TerminatedBy,
     /// When the station admitted it, which is when the contract ended.
     pub admitted_at: i64,
+    /// The log position of the termination it left by. Not
+    /// [`ContractRecords::termination_seq`] when a notice was already running.
+    pub seq: u64,
 }
 
 /// Which contracts a scan collects.
@@ -950,6 +954,7 @@ fn scan(
                     .map(|_| LeftAtOnce {
                         by: term.terminated_by,
                         admitted_at: entry.created_at,
+                        seq: entry.seq,
                     });
                 if records.terminated.is_none() {
                     records.terminated = Some(term);

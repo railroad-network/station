@@ -130,6 +130,15 @@ namespace rrn_mobile_ffi {
     [Throws=RecordError]
     VerifiedRecord signed_record_open(string kind, bytes body, bytes signer, bytes signature, bytes expected_id, bytes station_key);
 
+    // Opens one of the records the station serves in `later`, after a listing,
+    // an inquiry's opening or a contract: checks its kind and signature, that it
+    // speaks of `record_id`, and that its signer is the side entitled to write
+    // it. `provider` is the listing's, from a listing opened with
+    // signed_record_open; `buyer` is the inquiry's or contract's (null for a
+    // listing edit); `station_key` is read only for an expiry close.
+    [Throws=RecordError]
+    VerifiedFollowUp signed_followup_open(string kind, bytes body, bytes signer, bytes signature, bytes record_id, string provider, string? buyer, bytes station_key);
+
     // Compares the Charter an amendment proposal would put in force with the
     // one it replaces. `proposal_body` is the body `signed_record_open` opened.
     // `replaced_charter_body` is the founding Charter's `body_hex`, or the
@@ -574,6 +583,8 @@ enum RecordError {
     // basis claims (a cert overspend's cap excepted: it is in the certificate,
     // not the record).
     "BadEvidence",
+    // A later record that speaks of another listing, inquiry or contract.
+    "OtherRecord",
 };
 
 // Why dispute_statement_open refused a statement, in check order.
@@ -620,6 +631,45 @@ interface VerifiedRecord {
     EmergencyDeclaration(string id, string community_id, string author, string reason, string scope, i64 duration_secs, i64 created_at);
     EmergencyLapse(string id, string declaration_id, string author);
     EquivocationRecord(string id, string subject, string basis, string? cert_id, i64 recorded_at, sequence<EquivocationEvidence> evidence);
+    Listing(string id, string provider, string community, string surface, string category, string title, string description, PricingRecord pricing, AvailabilityRecord availability, CadenceRecord? recurring, i64 created_at, i64? expires_at);
+    Inquiry(string id, string listing_id, string buyer, string message, i64? offer_centi, i64 opened_at);
+    ServiceContract(string id, string inquiry_id, string listing_id, string buyer, string provider, CadenceRecord cadence, i64 per_period_centi, record<string, string> performance_metrics, i64 started_at);
+};
+
+// The market's records. See src/market.rs. `model` is `fixed` or `negotiable`;
+// `status` is `available`, `limited_stock` or `unavailable`; `frequency` is
+// `daily`, `weekly`, `monthly` or `custom`.
+dictionary PricingRecord {
+    i64 amount_centi;
+    string model;
+    boolean negotiable;
+};
+
+dictionary AvailabilityRecord {
+    string status;
+    u32? capacity;
+    i64? next_slot;
+};
+
+dictionary CadenceRecord {
+    string frequency;
+    i64 period_secs;
+    u32 duration_periods;
+    u32 notice_period_days;
+    i64 early_termination_penalty_centi;
+};
+
+// A record written after a listing, an inquiry's opening or a contract. An edit
+// replaces what it names and leaves the rest; with `expiry_changed`, a null
+// `expires_at` means none. A close's `outcome` is `agreed`,
+// `declined_by_buyer`, `declined_by_seller` or `expired`. Their order, and
+// whether there are more, are the station's word: see src/market.rs.
+[Enum]
+interface VerifiedFollowUp {
+    ListingEdit(PricingRecord? pricing, string? description, AvailabilityRecord? availability, boolean expiry_changed, i64? expires_at);
+    InquiryMessage(string sender, string body, i64? counter_offer_centi, i64 sent_at);
+    InquiryClose(string outcome, i64? final_price_centi, i64 closed_at);
+    ContractTermination(string terminated_by, i64 requested_at);
 };
 
 // ---------------------------------------------------------------------------

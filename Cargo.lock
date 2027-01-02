@@ -1994,6 +1994,7 @@ dependencies = [
  "rrn-governance",
  "rrn-identity",
  "rrn-ledger",
+ "rrn-marketplace",
  "rrn-protocol",
  "serde",
  "serde_json",

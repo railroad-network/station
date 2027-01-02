@@ -78,13 +78,14 @@ use rrn_ledger::transaction::{
 use rrn_marketplace::contract::{
     all_contract_records, append_service_contract, check_contract_termination,
     check_service_contract, ContractId, ContractRecords, ContractState, ContractTermination,
-    ContractTerms, EndReason, ServiceContract, TerminatedBy,
+    ContractTerms, EndReason, ServiceContract, TerminatedBy, CONTRACT_KIND,
 };
+use rrn_marketplace::inquiry::OPENED_KIND;
 use rrn_marketplace::lifecycle::{
-    append_listing_closed, append_stock_consumed, touched_listing, CloseReason, ListingClosed,
-    ListingState, StockConsumed,
+    append_listing_closed, append_stock_consumed, signed_history, touched_listing, CloseReason,
+    ListingClosed, ListingState, StockConsumed,
 };
-use rrn_marketplace::listing::{Listing, ListingId, Surface};
+use rrn_marketplace::listing::{Listing, ListingId, Surface, LISTING_KIND};
 use rrn_marketplace::search::{SearchIndex, SearchQuery};
 use rrn_reason::HasReason;
 use rrn_reputation::context::ScoringContext;
@@ -94,7 +95,7 @@ use rrn_storage::db::Database;
 use rrn_storage::dtn::{
     DeliveryKey, DtnStore, NoteOutcome, PendingReceipt, PushStore, StoredReceipt,
 };
-use rrn_storage::log::{AppendLog, StoredPayload};
+use rrn_storage::log::{AppendLog, LogEntry, StoredPayload};
 
 use rrn_protocol::airtime::Priority;
 use rrn_protocol::binding::{self, TransportBinding};
@@ -5557,9 +5558,11 @@ impl Core {
     /// re-seat over an equivocation record id — fetches the record here and
     /// checks it, so what it shows is what the id names.
     ///
-    /// Serves only `rrn.tx.proposal`, `rrn.gov.proposal`,
+    /// Serves `rrn.tx.proposal`, `rrn.gov.proposal`,
     /// `rrn.gov.emergency_declaration`, `rrn.gov.emergency_lapse` and
-    /// `rrn.credit.equivocation`. An emergency declaration goes to any paired
+    /// `rrn.credit.equivocation`, and, with the records that came after them in
+    /// `later`, a listing, an inquiry's opening and a service contract
+    /// ([`Self::market_records`]). An emergency declaration goes to any paired
     /// member; so does the first request to end one, and any other to its own
     /// author alone, because asking is signing (ADR-0056). A co-signature is
     /// never served. A payment proposal goes to its sender and its
@@ -5606,11 +5609,20 @@ impl Core {
             Ok(k) => k.kind,
             Err(_) => None,
         };
+        let member = Address::from_public_key(envelope.signer);
         let kind = match kind {
             Some(k) if SERVED_KINDS.contains(&k.as_str()) => k,
-            _ => return Err(not_servable()),
+            Some(k) => {
+                let records = self
+                    .market_records(&member, id, &k, &entry.payload.bytes)?
+                    .ok_or_else(not_servable)?;
+                let mut records = records.iter().map(served_record);
+                let mut reply = records.next().ok_or_else(not_servable)?;
+                reply["later"] = records.collect();
+                return Ok(reply);
+            }
+            None => return Err(not_servable()),
         };
-        let member = Address::from_public_key(envelope.signer);
         let may_read = match kind.as_str() {
             rrn_ledger::transaction::PROPOSAL_KIND => {
                 let proposal: TransactionProposal =
@@ -5632,13 +5644,110 @@ impl Core {
         if !may_read {
             return Err(not_servable());
         }
-        Ok(serde_json::json!({
-            "kind": kind,
-            "body_hex": hex(&entry.payload.bytes),
-            "signer_hex": hex(&entry.payload.signer.to_bytes()),
-            "signature_hex": hex(&entry.payload.signature.to_bytes()),
-            "seq": entry.seq,
-        }))
+        Ok(served_record(&entry))
+    }
+
+    /// The entries behind a listing, an inquiry or a service contract that
+    /// `member` may read: the record `id` names, then the later ones its two
+    /// sides (or the station, for an expiry) wrote to change it: a listing's
+    /// edits, an inquiry's messages and closes, a contract's terminations. A
+    /// listing's withdrawal is not among them. `None` when `member` may not, and for any other
+    /// kind.
+    ///
+    /// An inquiry and a contract are their two parties'. A listing is read by
+    /// any paired member while its signed record says only what its view says:
+    /// never edited, and no counted unit sold. After that it goes to its
+    /// provider and to members with an inquiry on it, so that this read does
+    /// not add earlier versions, or how many were first offered, to what the
+    /// views show.
+    fn market_records(
+        &self,
+        member: &Address,
+        id: [u8; 32],
+        kind: &str,
+        body: &[u8],
+    ) -> Result<Option<Vec<LogEntry>>, Refusal> {
+        let log = AppendLog::new(&self.db);
+        let station = self.wallet.address.public_key();
+        let signed_by = |record: Vec<u8>, who: &Address| {
+            log.entry_signed_by(&Hash::of(&record), who.public_key())
+                .map_err(internal)
+        };
+        match kind {
+            LISTING_KIND => {
+                let listing_id = ListingId(Hash::from_bytes(id));
+                let history = signed_history(&log, &listing_id, station).map_err(internal)?;
+                let Some(created) = history.first() else {
+                    return Ok(None);
+                };
+                let as_the_view_shows = history.len() == 1
+                    && !rrn_marketplace::lifecycle::listing_records(&log, &listing_id, station)
+                        .map_err(internal)?
+                        .has_sold_stock();
+                let readable = as_the_view_shows
+                    || created.payload.signer == *member.public_key()
+                    || rrn_marketplace::inquiry::all_inquiry_records(&log, station)
+                        .map_err(internal)?
+                        .values()
+                        .any(|r| r.opened.listing_id == listing_id && r.buyer() == *member);
+                Ok(readable.then_some(history))
+            }
+            OPENED_KIND => {
+                let inquiry_id = rrn_marketplace::inquiry::InquiryId(Hash::from_bytes(id));
+                let Some(records) =
+                    rrn_marketplace::inquiry::inquiry_records(&log, &inquiry_id, station)
+                        .map_err(internal)?
+                else {
+                    return Ok(None);
+                };
+                let (buyer, provider) = (records.buyer(), records.provider());
+                if *member != buyer && *member != provider {
+                    return Ok(None);
+                }
+                let mut entries = Vec::new();
+                entries.extend(signed_by(body.to_vec(), &buyer)?);
+                for message in &records.messages {
+                    let record = to_canonical_bytes(message.clone());
+                    entries.extend(signed_by(record, &message.sender)?);
+                }
+                let station = Address::from_public_key(*station);
+                for close in records.taken_back.iter().chain(&records.closed) {
+                    let record = to_canonical_bytes(*close);
+                    for closer in [provider, buyer, station] {
+                        if let Some(entry) = signed_by(record.clone(), &closer)? {
+                            entries.push(entry);
+                            break;
+                        }
+                    }
+                }
+                Ok(Some(entries))
+            }
+            CONTRACT_KIND => {
+                let contract_id = rrn_marketplace::contract::ContractId(Hash::from_bytes(id));
+                let Some(records) =
+                    rrn_marketplace::contract::contract_records(&log, &contract_id, station)
+                        .map_err(internal)?
+                else {
+                    return Ok(None);
+                };
+                if *member != records.buyer() && *member != records.provider() {
+                    return Ok(None);
+                }
+                let mut entries = Vec::new();
+                entries.extend(signed_by(body.to_vec(), &records.buyer())?);
+                // By position: a termination that ends the contract at once can
+                // repeat the bytes of the notice before it.
+                let at_once = records
+                    .left_at_once
+                    .map(|left| left.seq)
+                    .filter(|seq| records.termination_seq != Some(*seq));
+                for seq in records.termination_seq.into_iter().chain(at_once) {
+                    entries.extend(log.get(seq).map_err(internal)?);
+                }
+                Ok(Some(entries))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// `cert_request` (paired member / sealed channel): a member submits their
@@ -9617,6 +9726,21 @@ fn read_raw_shard(path: &str) -> Result<RawShard, Refusal> {
 
 fn invalid_params(message: impl Into<String>) -> Refusal {
     Refusal::invalid_params(message)
+}
+
+/// A log entry as `signed_record` sends it: the signed bytes as written, never
+/// re-encoded.
+fn served_record(entry: &LogEntry) -> serde_json::Value {
+    let kind = rrn_crypto::serialize::decode_kinded(&entry.payload.bytes)
+        .ok()
+        .and_then(|decoded| decoded.kind);
+    serde_json::json!({
+        "kind": kind,
+        "body_hex": hex(&entry.payload.bytes),
+        "signer_hex": hex(&entry.payload.signer.to_bytes()),
+        "signature_hex": hex(&entry.payload.signature.to_bytes()),
+        "seq": entry.seq,
+    })
 }
 
 fn internal(e: impl std::fmt::Display) -> Refusal {
@@ -26460,6 +26584,257 @@ mod tests {
         .unwrap();
         for who in [&buyer, &provider] {
             assert_eq!(last(&mut core, who), addr_of(&provider).to_string());
+        }
+    }
+
+    // --- signed records of the market ------------------------------
+
+    fn signed_record(
+        core: &mut Core,
+        who: &Keypair,
+        id: Hash,
+    ) -> Result<serde_json::Value, Refusal> {
+        let params = serde_json::json!({ "id": hex(&id.to_bytes()) });
+        core.route_channel_method(&envelope(who, "signed_record", params))
+    }
+
+    /// The kinds of a served record and of those served after it, having checked
+    /// that the first hashes to `id` and each carries its signer's signature.
+    fn served_kinds(core: &mut Core, who: &Keypair, id: Hash) -> Vec<String> {
+        let served = signed_record(core, who, id).unwrap_or_else(|e| panic!("{}", e.message()));
+        let first = unhex(served["body_hex"].as_str().unwrap()).unwrap();
+        assert_eq!(Hash::of(&first), id);
+        let later = served["later"].as_array().unwrap().iter();
+        std::iter::once(&served)
+            .chain(later)
+            .map(|record| {
+                let bytes = |field: &str| unhex(record[field].as_str().unwrap()).unwrap();
+                let signer =
+                    PublicKey::from_bytes(bytes("signer_hex").try_into().unwrap()).unwrap();
+                let signature =
+                    Signature::from_bytes(bytes("signature_hex").try_into().unwrap()).unwrap();
+                signer.verify(&bytes("body_hex"), &signature).unwrap();
+                record["kind"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("rrn.marketplace.")
+                    .trim_end_matches(".v1")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// Asserts that `who` is told of `id` exactly what they are told of an id
+    /// nobody has.
+    fn hidden_from(core: &mut Core, who: &Keypair, id: Hash) {
+        let unknown = signed_record(core, who, Hash::of(b"nobody has this")).unwrap_err();
+        let refused = signed_record(core, who, id).unwrap_err();
+        assert_eq!(
+            (refused.code(), refused.message()),
+            (unknown.code(), unknown.message())
+        );
+    }
+
+    #[test]
+    fn signed_record_serves_an_inquiry_and_a_contract_to_their_parties_alone() {
+        let mut core = test_core();
+        let (provider, buyer, stranger) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let contract_id = seed_contract(&core, &provider, &buyer);
+        let records = rrn_marketplace::contract::contract_records(
+            &AppendLog::new(&core.db),
+            &contract_id,
+            &core.station_pubkey(),
+        )
+        .unwrap()
+        .unwrap();
+        let (inquiry, contract, listing) = (
+            records.contract.inquiry_id.0,
+            contract_id.0,
+            records.listing.id.0,
+        );
+
+        for party in [&provider, &buyer] {
+            assert_eq!(
+                served_kinds(&mut core, party, inquiry),
+                ["inquiry_opened", "inquiry_closed"]
+            );
+            assert_eq!(
+                served_kinds(&mut core, party, contract),
+                ["service_contract"]
+            );
+            assert_eq!(served_kinds(&mut core, party, listing), ["listing"]);
+        }
+        hidden_from(&mut core, &stranger, inquiry);
+        hidden_from(&mut core, &stranger, contract);
+        // Anyone paired reads the listing itself, as they read its view.
+        assert_eq!(served_kinds(&mut core, &stranger, listing), ["listing"]);
+
+        let termination = ContractTermination {
+            contract_id,
+            terminated_by: TerminatedBy::Buyer,
+            requested_at: NOW,
+        };
+        submit(
+            &mut core,
+            &buyer,
+            "submit_contract_termination",
+            "signed_termination",
+            termination,
+        )
+        .unwrap();
+        assert_eq!(
+            served_kinds(&mut core, &provider, contract),
+            ["service_contract", "contract_termination"]
+        );
+        hidden_from(&mut core, &stranger, contract);
+    }
+
+    #[test]
+    fn an_edited_listings_history_goes_to_those_who_deal_in_it() {
+        let mut core = test_core();
+        let (provider, buyer, stranger) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let listing = channel_listing(&provider, "Eggs by the dozen");
+        publish_by_channel(&mut core, &provider, &listing);
+        let inquiry = inquire(&mut core, &buyer, &listing);
+        reprice(&mut core, &provider, &listing, 700);
+
+        // Earlier versions are something the listing view never showed.
+        hidden_from(&mut core, &stranger, listing.id.0);
+        for who in [&provider, &buyer] {
+            assert_eq!(
+                served_kinds(&mut core, who, listing.id.0),
+                ["listing", "listing_updated"]
+            );
+        }
+        let answer = rrn_marketplace::inquiry::InquiryMessage {
+            inquiry_id: inquiry,
+            sender: addr_of(&provider),
+            body: "Six left.".into(),
+            counter_offer_centi: None,
+            sent_at: NOW,
+        };
+        submit(
+            &mut core,
+            &provider,
+            "submit_inquiry_message",
+            "signed_message",
+            answer,
+        )
+        .unwrap();
+        grant(&mut core, &provider, inquiry, listing.pricing.amount_centi).unwrap();
+        assert_eq!(
+            served_kinds(&mut core, &buyer, inquiry.0),
+            ["inquiry_opened", "inquiry_message", "inquiry_closed"]
+        );
+    }
+
+    #[test]
+    fn a_listing_that_has_sold_goes_to_those_who_deal_in_it() {
+        let mut core = test_core();
+        let (provider, buyer, stranger) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let counted = channel_listing(&provider, "Eggs by the dozen");
+        let uncounted = Listing::new(
+            counted.provider,
+            counted.community.clone(),
+            counted.surface,
+            counted.category.clone(),
+            "Honey".into(),
+            counted.description.clone(),
+            counted.pricing,
+            Availability {
+                capacity: None,
+                ..counted.availability
+            },
+            counted.requirements,
+            counted.oracle_tier,
+            counted.federation_visible,
+            counted.created_at,
+            counted.expires_at,
+        )
+        .unwrap();
+        publish_by_channel(&mut core, &provider, &counted);
+        publish_by_channel(&mut core, &provider, &uncounted);
+        inquire(&mut core, &buyer, &counted);
+        let station = core.station_keypair();
+        for listing in [&counted, &uncounted] {
+            let sale = StockConsumed {
+                listing_id: listing.id,
+                tx_id: TransactionId(Hash::of(&listing.id.0.to_bytes())),
+                consumed_at: NOW,
+            };
+            append_stock_consumed(
+                &mut AppendLog::new(&core.db),
+                SignedPayload::sign(sale, &station),
+                &station.public_key(),
+                NOW,
+            )
+            .unwrap();
+        }
+
+        // The signed record still counts what was offered, so the two together
+        // would tell how many have been bought.
+        hidden_from(&mut core, &stranger, counted.id.0);
+        for who in [&provider, &buyer] {
+            assert_eq!(served_kinds(&mut core, who, counted.id.0), ["listing"]);
+        }
+        assert_eq!(
+            served_kinds(&mut core, &stranger, uncounted.id.0),
+            ["listing"]
+        );
+    }
+
+    #[test]
+    fn signed_record_serves_a_yes_and_its_take_back() {
+        let mut core = test_core();
+        let (provider, buyer) = (Keypair::generate(), Keypair::generate());
+        let (_, inquiry) = seed_agreed_inquiry(&core, &provider, &buyer);
+        close_by_channel(
+            &mut core,
+            &provider,
+            inquiry,
+            InquiryOutcome::DeclinedBySeller,
+        )
+        .unwrap();
+
+        assert_eq!(
+            served_kinds(&mut core, &buyer, inquiry.0),
+            ["inquiry_opened", "inquiry_closed", "inquiry_closed"]
+        );
+    }
+
+    #[test]
+    fn signed_record_serves_the_termination_that_ended_a_contract_at_once() {
+        // The second time the clock has not moved, so the record that ends the
+        // contract is byte for byte the notice already given.
+        for wait in [100, 0] {
+            let mut core = test_core();
+            let deal = running_deal(&mut core);
+            leave(&mut core, &deal, Side::Buyer);
+            core.clock.advance(wait);
+            PutOut::RevokedAsFake.apply(&mut core, &deal.provider);
+            leave(&mut core, &deal, Side::Buyer);
+
+            assert_eq!(
+                served_kinds(&mut core, &deal.buyer, deal.contract_id.0),
+                [
+                    "service_contract",
+                    "contract_termination",
+                    "contract_termination"
+                ],
+                "waited {wait}"
+            );
         }
     }
 }

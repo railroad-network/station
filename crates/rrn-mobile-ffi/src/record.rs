@@ -17,6 +17,8 @@
 //! declaration, an emergency ending) have none, so their checks are here, over
 //! `rrn-governance`'s record types.
 
+use std::collections::HashMap;
+
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{PublicKey, Signature};
 use rrn_crypto::serialize::{
@@ -31,6 +33,8 @@ use rrn_ledger::escrow::{CertificateReturn, EquivocationBasis, EQUIVOCATION_KIND
 use rrn_ledger::transaction::{
     self, OpenProposalError, TransactionId, TransactionProposal, PROPOSAL_KIND,
 };
+
+use crate::market::{self, AvailabilityRecord, CadenceRecord, PricingRecord};
 
 /// The governance record kinds this opens, each named as its canonical body
 /// names it.
@@ -68,6 +72,9 @@ pub enum RecordError {
     /// basis claims, or carries an item not validly signed by the subject.
     #[error("the record's evidence does not prove the equivocation")]
     BadEvidence,
+    /// A later record that speaks of another listing, inquiry or contract.
+    #[error("the record is about another listing, inquiry or contract")]
+    OtherRecord,
 }
 
 impl From<OpenProposalError> for RecordError {
@@ -189,6 +196,72 @@ pub enum VerifiedRecord {
         /// The member who raised and signed it.
         author: String,
     },
+    /// A listing as published (`rrn.marketplace.listing.v1`); later edits come
+    /// from [`signed_followup_open`](crate::signed_followup_open).
+    Listing {
+        /// The listing id (the hash of the body).
+        id: String,
+        /// Who offers, and signed it.
+        provider: String,
+        /// The community it is listed in.
+        community: String,
+        /// `goods`, `services` or `commons`.
+        surface: String,
+        /// Its category.
+        category: String,
+        /// Its title.
+        title: String,
+        /// Its description.
+        description: String,
+        /// The price asked.
+        pricing: PricingRecord,
+        /// What there was to give.
+        availability: AvailabilityRecord,
+        /// The terms of a recurring service.
+        recurring: Option<CadenceRecord>,
+        /// The provider's clock — testimony (ADR-0022).
+        created_at: i64,
+        /// When it stops being offered.
+        expires_at: Option<i64>,
+    },
+    /// A buyer's opening of an inquiry (`rrn.marketplace.inquiry_opened.v1`).
+    Inquiry {
+        /// The inquiry id (the hash of the body).
+        id: String,
+        /// The listing it asks about.
+        listing_id: String,
+        /// Who asks, and signed it.
+        buyer: String,
+        /// Their first message.
+        message: String,
+        /// The price they offered, if any, in centicommons.
+        offer_centi: Option<i64>,
+        /// The buyer's clock — testimony (ADR-0022).
+        opened_at: i64,
+    },
+    /// A buyer's mandate for a recurring service
+    /// (`rrn.marketplace.service_contract.v1`). The provider's consent is their
+    /// agreed close of the inquiry, not this record.
+    ServiceContract {
+        /// The contract id (the hash of the body).
+        id: String,
+        /// The inquiry it came from.
+        inquiry_id: String,
+        /// The listing.
+        listing_id: String,
+        /// Who pays, and signed it.
+        buyer: String,
+        /// Who is paid.
+        provider: String,
+        /// How often, how long, and on what notice.
+        cadence: CadenceRecord,
+        /// Charged each period, in centicommons.
+        per_period_centi: i64,
+        /// Free-form terms.
+        performance_metrics: HashMap<String, String>,
+        /// The buyer's clock — testimony (ADR-0022).
+        started_at: i64,
+    },
     /// A station-signed record that `subject` equivocated
     /// (`rrn.credit.equivocation`, ADR-0021 §5): the case a juror rules on and
     /// a re-seat names (ADR-0025).
@@ -274,7 +347,10 @@ pub fn dispute_statement_open(
 }
 
 /// Opens a record served by the station's `signed_record` read, verifying it
-/// against `expected_id` — the id the caller is about to sign over. Checks, in
+/// against `expected_id` — the id the caller is about to sign over. A listing, an
+/// inquiry's opening and a service contract are signed by the provider, the
+/// buyer and the buyer; what came after them opens through
+/// [`signed_followup_open`](crate::signed_followup_open). Checks, in
 /// order: the kind is served; the body hashes to `expected_id`; the body is a
 /// canonical record of that kind; the signature verifies over the body; the
 /// signer is the record's sender (a transaction proposal), author (a
@@ -301,7 +377,8 @@ pub fn signed_record_open(
         LAPSE_KIND,
         EQUIVOCATION_KIND,
     ];
-    if !served.contains(&kind.as_str()) {
+    let market = market::FIRST_KINDS.contains(&kind.as_str());
+    if !market && !served.contains(&kind.as_str()) {
         return Err(RecordError::UnknownKind);
     }
     let expected: [u8; 32] = expected_id
@@ -319,6 +396,15 @@ pub fn signed_record_open(
     let signature = <[u8; 64]>::try_from(signature.as_slice())
         .ok()
         .and_then(|b| Signature::from_bytes(b).ok());
+
+    if market {
+        let served = market::Served {
+            body: &body,
+            signer,
+            signature,
+        };
+        return market::open_first(&kind, hex::encode(expected.to_bytes()), &served);
+    }
 
     if kind == PROPOSAL_KIND {
         // Hash, shape, then signature: a malformed body is reported as such

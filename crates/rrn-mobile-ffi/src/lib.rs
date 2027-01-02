@@ -55,6 +55,11 @@ pub use amendment::{
     CharterValue,
 };
 
+mod market;
+pub use market::{
+    signed_followup_open, AvailabilityRecord, CadenceRecord, PricingRecord, VerifiedFollowUp,
+};
+
 mod record;
 pub use record::{
     dispute_statement_open, signed_record_open, DisputeStatement, EquivocationEvidence,

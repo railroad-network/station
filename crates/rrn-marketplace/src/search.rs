@@ -87,11 +87,7 @@ fn reputation_multiplier(composite: f32) -> f32 {
 /// thing to state, not to leave at the type's zero value.
 pub const DEFAULT_LIMIT: usize = 50;
 
-/// Longest search text, in bytes after trimming. Longer text is refused.
-pub const MAX_SEARCH_TEXT_BYTES: usize = 256;
-
-/// Most terms, as the tokenizer counts them, that one search text may hold.
-pub const MAX_SEARCH_TERMS: usize = 32;
+pub use crate::{MAX_SEARCH_TERMS, MAX_SEARCH_TEXT_BYTES};
 
 /// What a caller is looking for. Every filter is optional; `None` does not
 /// narrow.

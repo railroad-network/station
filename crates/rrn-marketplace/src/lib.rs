@@ -46,7 +46,14 @@ pub mod inquiry;
 pub mod lifecycle;
 pub mod listing;
 pub mod need;
+#[cfg(feature = "search")]
 pub mod search;
+
+/// Longest search text, in bytes after trimming. Longer text is refused.
+pub const MAX_SEARCH_TEXT_BYTES: usize = 256;
+
+/// Most terms, as the tokenizer counts them, that one search text may hold.
+pub const MAX_SEARCH_TERMS: usize = 32;
 
 /// Anything that can go wrong in the marketplace.
 ///
@@ -79,14 +86,20 @@ pub enum Error {
     #[error("contract: {0}")]
     Contract(#[from] contract::ContractError),
     /// The full-text index could not be opened, written, or queried.
+    #[cfg(feature = "search")]
     #[error("search index: {0}")]
     Tantivy(#[from] tantivy::TantivyError),
-    /// Search text over [`search::MAX_SEARCH_TEXT_BYTES`] or
-    /// [`search::MAX_SEARCH_TERMS`]. The caller's to shorten.
+    /// No full-text index in a build without the `search` feature, so never one
+    /// of its errors.
+    #[cfg(not(feature = "search"))]
+    #[error("search index: {0}")]
+    Tantivy(std::convert::Infallible),
+    /// Search text over [`MAX_SEARCH_TEXT_BYTES`] or [`MAX_SEARCH_TERMS`]. The
+    /// caller's to shorten.
     #[error(
         "search text is too long: at most {} bytes and {} words",
-        search::MAX_SEARCH_TEXT_BYTES,
-        search::MAX_SEARCH_TERMS
+        MAX_SEARCH_TEXT_BYTES,
+        MAX_SEARCH_TERMS
     )]
     SearchTextTooLong,
     /// The derived index is unusable for a reason of our own making — a corrupt
@@ -94,8 +107,8 @@ pub enum Error {
     /// Distinct from [`Tantivy`](Error::Tantivy), which is the library
     /// reporting its own trouble.
     ///
-    /// Never fatal to the log: both indexes are caches, and a rebuild
-    /// ([`search::SearchIndex::rebuild`]) is always available (ADR-0010).
+    /// Never fatal to the log: both indexes are caches, and a rebuild is always
+    /// available (ADR-0010).
     #[error("index: {0}")]
     Index(String),
 }
