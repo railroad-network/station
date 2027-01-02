@@ -42,6 +42,17 @@ pub struct PairedMobile {
     pub last_nonce: u64,
 }
 
+impl PairedMobile {
+    /// When the device made its last request, by its own clock, if that is no
+    /// later than `latest`: a client starts its request number from its time
+    /// in milliseconds (ADR-0008).
+    pub(crate) fn last_request_at(&self, latest: i64) -> Option<i64> {
+        i64::try_from(self.last_nonce / 1000)
+            .ok()
+            .filter(|at| *at <= latest)
+    }
+}
+
 /// The station's set of paired mobiles, backed by a JSON file.
 ///
 /// Keyed by address so a repeat pair of the same mobile updates rather than
@@ -184,6 +195,11 @@ impl PairedMobiles {
     /// request channel will gate on.
     pub fn contains(&self, address: &str) -> bool {
         self.mobiles.contains_key(address)
+    }
+
+    /// The addresses unpaired now, having been paired.
+    pub(crate) fn unpaired(&self) -> impl Iterator<Item = &str> {
+        self.retired.keys().map(String::as_str)
     }
 
     /// All paired mobiles, in stable address order.

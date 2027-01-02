@@ -1,12 +1,9 @@
-//! What a restore brings back (ADR-0016): an operator who has unpaired and
-//! retired a key since the backup is told so, and no phone is let in until they
-//! have confirmed the list.
-
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rrn_crypto::keypair::{Keypair, PublicKey};
 use rrn_identity::address::Address;
+use rrn_station::backup::RESTORE_MARKER_FILE;
 use rrn_station::channel_client::ChannelClient;
 use rrn_station::rpc_client::UnixClient;
 use rrn_station::station::{Station, StationParams, SOCKET_FILE};
@@ -26,8 +23,6 @@ fn address(key: &Keypair) -> String {
     Address::from_public_key(key.public_key()).to_string()
 }
 
-/// A station running in this process, with the operator socket and a phone's
-/// view of it.
 struct Running {
     station: Station,
     operator: UnixClient,
@@ -64,7 +59,6 @@ impl Running {
             .unwrap();
     }
 
-    /// `phone` reads its own balance, as a sync does.
     async fn phone_is_answered(&self, phone: &Keypair, nonce: u64) -> Result<(), String> {
         self.phones
             .call(
@@ -80,7 +74,6 @@ impl Running {
     }
 }
 
-/// Runs the `station` binary to its end and returns what it wrote to stderr.
 fn run(dir: &Path, args: &[&str]) -> String {
     let out = station(dir, args).output().unwrap();
     let said = String::from_utf8(out.stderr).unwrap();
@@ -94,17 +87,28 @@ async fn a_restore_names_the_keys_it_brings_back_and_keeps_them_out_until_confir
     let dir = work.path().join("station");
     let archive = work.path().join("backup.rrnbak");
     let archive = archive.to_str().unwrap();
+    let older = work.path().join("older.rrnbak");
+    let older = older.to_str().unwrap();
     Station::init(&dir, PASSPHRASE).unwrap();
     write_config(&dir, 0);
 
     let (member, stolen) = (Keypair::generate(), Keypair::generate());
     let running = Running::open(&dir).await;
+    let station_address = running.station.address().to_string();
+    running
+        .operator
+        .call(
+            "governance_init_charter",
+            json!({ "community_id": "c", "founding_principles": [], "rights_floor": [] }),
+        )
+        .await
+        .unwrap();
     running.pair(&member).await;
+    run(&dir, &["backup", "--out", older]);
     running.pair(&stolen).await;
     running.phone_is_answered(&stolen, 1).await.unwrap();
     run(&dir, &["backup", "--out", archive]);
 
-    // After the backup the phone is stolen.
     let stolen_address = address(&stolen);
     for method in ["unpair", "enroll_retire"] {
         running
@@ -115,13 +119,13 @@ async fn a_restore_names_the_keys_it_brings_back_and_keeps_them_out_until_confir
     }
     running.station.shutdown().await;
 
-    // The restore says what it undid, before the station is started.
+    run(&dir, &["restore", older, "--force"]);
     let said = run(&dir, &["restore", archive, "--force"]);
     for expected in [
         "The newest record in it is from",
         &stolen_address,
         &address(&member),
-        "was retired",
+        "was unpaired and retired",
         &format!("unpair {stolen_address}"),
         "--retire-key",
         "--revoke-fake",
@@ -133,7 +137,16 @@ async fn a_restore_names_the_keys_it_brings_back_and_keeps_them_out_until_confir
         );
     }
 
-    // No phone is let in, and nothing carried is taken.
+    let running = Running::open(&dir).await;
+    running
+        .operator
+        .call("unpair", json!({ "address": stolen_address }))
+        .await
+        .unwrap();
+    running.station.shutdown().await;
+    let said = run(&dir, &["restore", archive, "--force"]);
+    assert!(said.contains("was unpaired and retired"), "{said}");
+
     let running = Running::open(&dir).await;
     let refused = running.phone_is_answered(&stolen, 2).await.unwrap_err();
     assert!(refused.contains("503"), "{refused}");
@@ -152,12 +165,10 @@ async fn a_restore_names_the_keys_it_brings_back_and_keeps_them_out_until_confir
         .unwrap_err();
     assert!(carried.to_string().contains("restore-review"), "{carried}");
 
-    // The list can be read again, with the station running.
     let again = run(&dir, &["restore-review"]);
     assert!(again.contains(&stolen_address), "{again}");
+    assert!(!again.contains(&station_address), "{again}");
 
-    // Saying no leaves the station as it was; the operator ends the key and
-    // then lets the others in.
     assert!(!station(&dir, &["restore-review", "--confirm"])
         .status()
         .unwrap()
@@ -173,4 +184,22 @@ async fn a_restore_names_the_keys_it_brings_back_and_keeps_them_out_until_confir
     running.phone_is_answered(&member, 4).await.unwrap();
     running.phone_is_answered(&stolen, 4).await.unwrap_err();
     running.station.shutdown().await;
+
+    let review = dir.join("restore_review.json");
+    let half_done = dir.join(RESTORE_MARKER_FILE);
+    std::fs::write(&half_done, "").unwrap();
+    std::fs::write(&review, "{").unwrap();
+    let confirm = ["restore-review", "--confirm", "--yes"];
+    assert!(!station(&dir, &confirm).status().unwrap().success());
+    assert!(review.exists(), "a half-finished restore is not confirmed");
+    std::fs::remove_file(&half_done).unwrap();
+    assert!(!station(&dir, &["restore-review"])
+        .status()
+        .unwrap()
+        .success());
+    run(&dir, &confirm);
+    assert!(
+        !review.exists(),
+        "a damaged list does not strand the operator"
+    );
 }

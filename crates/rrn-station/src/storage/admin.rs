@@ -480,6 +480,12 @@ mod linux {
         }
 
         crate::backup::refuse_interrupted_restore(data_dir)?;
+        if crate::restore_review::is_pending(data_dir) {
+            bail!(
+                "a restore is waiting to be reviewed, and migrating would drop the review: run \
+                 `station restore-review --confirm` before `station encrypt-in-place`"
+            );
+        }
 
         // Source (plaintext) and destination (encrypted) layouts. Build the encrypted
         // layout on the *canonical* (absolute) data dir so the `state_dir`/

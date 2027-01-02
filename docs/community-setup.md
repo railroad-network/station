@@ -960,13 +960,39 @@ the new machine (Part 1.1), then
 
 ```sh
 station restore <archive>
-station run
 ```
 
 Restore refuses to overwrite an existing station unless you add `--force`.
-It restores everything, pairings included — members' phones simply resume.
-The ledger resumes from the snapshot: anything transacted after your last
-backup is gone, which is why the routine is weekly, not yearly.
+It restores everything, pairings included. The ledger resumes from the
+snapshot: anything transacted after your last backup is gone, which is why the
+routine is weekly, not yearly.
+
+**Review who can act before members connect.** A backup also forgets every key
+you unpaired, retired or revoked after it was taken. Those keys are paired and
+enrolled again, and a thief's copy would sync and pay. So a restored station
+refuses phones, radio, SMS and carried deliveries until you confirm. A phone
+reads this as a busy station: it keeps its pairing and tries again.
+
+The restore prints the time of the newest record in the backup and every key
+that is paired or enrolled, with its role and when it was last seen. If the
+restore replaced station files that were still readable (`--force` over the old
+data directory), it marks the keys those files had shut out. It cannot mark
+anything on a new machine, so write down each unpairing and ending somewhere the
+station machine does not hold.
+
+Start the station first (`sudo systemctl start rrn-station`, or `station run`
+by hand), then in the station's shell:
+
+```sh
+station restore-review             # the list again, at any time
+station unpair <addr>              # for each key you had shut out
+station enroll <addr> --retire-key # or --revoke-fake
+station restore-review --confirm   # let members in
+```
+
+A key with no mark may still be one you shut out. A member who paired after the
+backup pairs again, and is let in once you confirm. Confirm soon: settlement and
+dispute windows keep running while members are held out.
 
 **A dispute raised after the backup is gone too**, and the payment it froze can
 then settle. If the backup holds the confirmed payment and not the dispute, the
@@ -975,8 +1001,8 @@ hours, or 48 for a Tier-2 amount, from when the station received the
 confirmation, and it has usually passed by the time you restore. The payment then
 settles about 30 seconds after the station starts, and nobody can dispute it
 again. Only a payment back undoes it. If the window is still open, the member
-raises the dispute again before it closes. Tell members to check for this after a
-restore.
+raises the dispute again, once you have let members in, before it closes. Tell
+members to check for this after a restore.
 
 ### 4.2 Key recovery — the lost-passphrase net
 
@@ -1052,12 +1078,13 @@ some holder's piece is out of date or wrong, so arm recovery again. So gather a 
 written beside as `config.toml.restored` for you to review — it is never adopted
 automatically. Archives made before this release are unsigned and the
 lost-passphrase path refuses them: take a fresh backup after upgrading.
+A restore from a backup holds members out until you review who can act (4.1).
 
 ### 4.3 The disaster table
 
 | What happened | What saves you | Prepared by |
 | --- | --- | --- |
-| Station machine dies | `station restore <archive>` on a new machine | 4.1 backups |
+| Station machine dies | `station restore <archive>` on a new machine, then `station restore-review` | 4.1 backups |
 | Passphrase lost, machine fine | `station recovery restore` (re-keys in place) | 4.2 recovery |
 | Machine dies **and** passphrase lost | `station recovery restore --from-backup <archive>` | both |
 | A member loses their phone | The member rebuilds their key from their circle: **Recover an existing identity** in the app, or `rrn wallet recover` on a laptop | each member, in-app |
@@ -2169,6 +2196,7 @@ rrn governance charter            # the effective Charter
 # safety net
 station backup [--out <file>]     # encrypted archive; safe while running
 station restore <archive> [--force]
+station restore-review [--confirm [--yes]]                # after a restore
 station recovery setup --threshold K --holder <addr> …   # arm; prints shard QRs
 station recovery status | show-shard <addr>
 station recovery restore [--from-backup <archive>]       # the ceremony

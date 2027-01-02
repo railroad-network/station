@@ -780,6 +780,7 @@ pub struct Core {
     /// chain it pulls over gossip (`do_append_entries`). Set from
     /// `[network] role`; a bare test core is a writer.
     role: crate::config::StationRole,
+    restore_review_dir: Option<PathBuf>,
     /// The writer's concluded-proposal cache; a replica never reads it.
     governance_memo: std::cell::RefCell<ConcludedMemo>,
     allowance: std::cell::RefCell<WriteAllowance>,
@@ -825,6 +826,7 @@ impl Core {
             connectivity: None,
             dtn_outbound: None,
             binding_dir: None,
+            restore_review_dir: None,
             role: crate::config::StationRole::Writer,
             governance_memo: std::cell::RefCell::default(),
             allowance: std::cell::RefCell::default(),
@@ -851,6 +853,19 @@ impl Core {
     pub fn with_role(mut self, role: crate::config::StationRole) -> Self {
         self.role = role;
         self
+    }
+
+    /// Refuses members' phones and carried deliveries while a restore into
+    /// `state_dir` awaits the operator's review. Builder-style.
+    pub fn with_restore_review(mut self, state_dir: PathBuf) -> Self {
+        self.restore_review_dir = Some(state_dir);
+        self
+    }
+
+    fn awaits_restore_review(&self) -> bool {
+        self.restore_review_dir
+            .as_deref()
+            .is_some_and(crate::restore_review::is_pending)
     }
 
     /// Attaches the wake channel to the Reticulum DTN outbound loop.
@@ -5398,6 +5413,13 @@ impl Core {
         payer: Payer,
         now: i64,
     ) -> Result<(StoredReceipt, Vec<Hash>), BundleIngestError> {
+        if self.awaits_restore_review() {
+            return Err(BundleIngestError::NotTaken(
+                "this station was restored from a backup and takes nothing from members until \
+                 its operator has reviewed who can act: run `station restore-review`"
+                    .into(),
+            ));
+        }
         let delivery_id = Some(delivery_id.to_bytes());
 
         // Decode each carried entry once, up front, and capture the envelope
@@ -6755,6 +6777,10 @@ impl Core {
         &mut self,
         sealed_bytes: &[u8],
     ) -> Result<(RequestEnvelope, ReplyBinding), ChannelError> {
+        if self.awaits_restore_review() {
+            return Err(ChannelError::Unavailable);
+        }
+
         // 1. Open the seal with the station's secret key.
         let sealed = SealedBox::from_bytes(sealed_bytes).map_err(|_| ChannelError::Sealed)?;
         let frame = sealed::open(&sealed, &self.wallet.secret_key, TRANSPORT_CONTEXT)
