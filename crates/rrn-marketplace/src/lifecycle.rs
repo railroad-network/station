@@ -2155,6 +2155,169 @@ mod tests {
         assert_eq!(state.listing().unwrap().availability.capacity, Some(11));
     }
 
+    /// A counted listing on a log, and the three things that move its stock.
+    struct Stocked {
+        db: Database,
+        provider: Keypair,
+        station: Keypair,
+        listing: Listing,
+        sales: std::cell::Cell<u8>,
+    }
+
+    impl Stocked {
+        fn new(capacity: u32) -> Self {
+            let (provider, station) = (Keypair::generate(), Keypair::generate());
+            let mut listing = listing_of(&provider);
+            listing.availability.capacity = Some(capacity);
+            let listing = Listing::new(
+                listing.provider,
+                listing.community,
+                listing.surface,
+                listing.category,
+                listing.title,
+                listing.description,
+                listing.pricing,
+                listing.availability,
+                listing.requirements,
+                listing.oracle_tier,
+                listing.federation_visible,
+                listing.created_at,
+                listing.expires_at,
+            )
+            .unwrap();
+            let db = open_log_db();
+            append_listing_created(
+                &mut AppendLog::new(&db),
+                SignedPayload::sign(listing.clone(), &provider),
+                NOW,
+            )
+            .unwrap();
+            Self {
+                db,
+                provider,
+                station,
+                listing,
+                sales: std::cell::Cell::new(0),
+            }
+        }
+
+        fn sell(&self, at: i64) {
+            self.sales.set(self.sales.get() + 1);
+            append_stock_consumed(
+                &mut AppendLog::new(&self.db),
+                SignedPayload::sign(
+                    consumed(&self.listing, tx(self.sales.get()), at),
+                    &self.station,
+                ),
+                &self.station.public_key(),
+                at,
+            )
+            .unwrap();
+        }
+
+        fn edit(&self, patch: ListingPatch, at: i64) {
+            let update = ListingUpdated {
+                listing_id: self.listing.id,
+                patch,
+                signed_by: self.listing.provider,
+            };
+            append_listing_updated(
+                &mut AppendLog::new(&self.db),
+                SignedPayload::sign(update, &self.provider),
+                &self.station.public_key(),
+                at,
+            )
+            .unwrap();
+        }
+
+        fn state_stock(&self, capacity: u32, at: i64) {
+            let availability = Availability {
+                capacity: Some(capacity),
+                ..self.listing.availability
+            };
+            self.edit(
+                ListingPatch {
+                    availability: Some(availability),
+                    ..ListingPatch::empty()
+                },
+                at,
+            );
+        }
+
+        fn reads(&self, now: i64) -> ListingState {
+            compute_state(
+                &AppendLog::new(&self.db),
+                &self.listing.id,
+                &self.station.public_key(),
+                now,
+            )
+            .unwrap()
+            .unwrap()
+        }
+
+        fn left(&self, now: i64) -> u32 {
+            self.reads(now)
+                .listing()
+                .unwrap()
+                .availability
+                .capacity
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn an_edit_states_the_units_left_and_only_later_sales_come_off() {
+        let stocked = Stocked::new(5);
+        stocked.sell(NOW + 1);
+        stocked.state_stock(4, NOW + 2);
+        assert_eq!(stocked.left(NOW + 2), 4, "the sale is already in the count");
+        stocked.sell(NOW + 3);
+        assert_eq!(stocked.left(NOW + 3), 3);
+
+        // An edit that leaves availability alone states nothing.
+        stocked.edit(
+            ListingPatch {
+                description: Some("Still picking.".into()),
+                ..ListingPatch::empty()
+            },
+            NOW + 4,
+        );
+        assert_eq!(stocked.left(NOW + 4), 3);
+    }
+
+    #[test]
+    fn a_sold_out_listing_is_restocked_by_an_edit() {
+        let stocked = Stocked::new(1);
+        stocked.sell(NOW + 1);
+        assert!(!stocked.reads(NOW + 1).is_on_offer());
+
+        stocked.state_stock(2, NOW + 2);
+
+        assert!(stocked.reads(NOW + 2).is_on_offer());
+        assert_eq!(stocked.left(NOW + 2), 2);
+    }
+
+    #[test]
+    fn a_late_sale_changes_neither_why_nor_when_a_listing_ended() {
+        // Sold out, then one more sale recorded.
+        let stocked = Stocked::new(1);
+        stocked.sell(NOW + 1);
+        let sold_out = stocked.reads(NOW + 5);
+        stocked.sell(NOW + 5);
+        assert_eq!(stocked.reads(NOW + 5), sold_out);
+
+        // Expired with one unit, which a sale then takes.
+        let stocked = Stocked::new(1);
+        let after = stocked.listing.expires_at.unwrap() + 1;
+        stocked.sell(after);
+        assert!(
+            matches!(stocked.reads(after), ListingState::Expired { .. }),
+            "{:?}",
+            stocked.reads(after)
+        );
+        assert_eq!(stocked.left(after), 0);
+    }
+
     #[test]
     fn an_expired_listing_stays_expired_until_the_station_closes_it() {
         let db = open_log_db();
