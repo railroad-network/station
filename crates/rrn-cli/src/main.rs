@@ -3536,6 +3536,8 @@ mod tests {
             confirmed_at: None,
             settle_by: None,
             settled_at: Some(1_010),
+            cancel_reason: None,
+            cancelled_at: None,
             nonce: 0,
         };
         // The resolved listing title wins over the memo.

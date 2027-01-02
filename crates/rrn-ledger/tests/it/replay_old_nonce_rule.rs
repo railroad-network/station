@@ -15,9 +15,10 @@ use rrn_ledger::credit::{committed_debits_centi, CreditConfig};
 use rrn_ledger::engine::Engine;
 use rrn_ledger::escrow::{CertId, CertificateRequest, CertificateReturn, HeadroomCertificate};
 use rrn_ledger::settlement::{SettlementConfig, Settler};
-use rrn_ledger::state::{CancelReason, LedgerSnapshot, TransactionState};
+use rrn_ledger::state::{LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::{
-    SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionId, TransactionProposal,
+    ProposalClose, SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionId,
+    TransactionProposal,
 };
 use rrn_ledger::Error;
 use rrn_storage::db::Database;
@@ -144,12 +145,10 @@ proptest! {
                         .collect();
                     let Some(n) = nth(open.len(), i) else { continue };
                     let id = open[n];
+                    let request = txs[&id].1 < 0;
+                    let (confirmer, key) =
+                        if request { (member, &alice) } else { (payee, &bob) };
                     let status = if matches!(op, Op::Confirm(_)) {
-                        // A negative amount is a request, confirmed by the
-                        // member, and only within the debt floor.
-                        let request = txs[&id].1 < 0;
-                        let (confirmer, key) =
-                            if request { (member, &alice) } else { (payee, &bob) };
                         let c = TransactionConfirmation {
                             proposal_id: id,
                             confirmer,
@@ -161,7 +160,8 @@ proptest! {
                             Err(other) => panic!("unexpected refusal: {other:?}"),
                         }
                     } else {
-                        engine.cancel_proposal(&id, CancelReason::RejectedByReceiver, now).unwrap();
+                        let close = ProposalClose { proposal_id: id, closer: confirmer };
+                        engine.close_proposal(SignedPayload::sign(close, key), now).unwrap();
                         Status::Cancelled
                     };
                     txs.get_mut(&id).unwrap().0 = status;

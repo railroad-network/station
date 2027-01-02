@@ -1,6 +1,6 @@
 #![no_main]
 //! Fuzz the ledger state machine end-to-end. Arbitrary bytes are interpreted
-//! as a script of lifecycle operations (propose / confirm / settle / cancel)
+//! as a script of lifecycle operations (propose / confirm / settle / close)
 //! against a real in-memory ledger, with the amount, nonce, and all timestamps
 //! drawn from the fuzz input. Every proposal/confirmation is correctly signed
 //! by a fixed harness key, so operations actually reach the engine's replay
@@ -16,9 +16,9 @@ use rrn_crypto::keypair::{Keypair, SecretKey};
 use rrn_identity::address::Address;
 use rrn_ledger::engine::Engine;
 use rrn_ledger::settlement::{SettlementConfig, Settler};
-use rrn_ledger::state::CancelReason;
 use rrn_ledger::transaction::{
-    SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionId, TransactionProposal,
+    ProposalClose, SignedConfirmation, SignedProposal, SignedProposalClose,
+    TransactionConfirmation, TransactionId, TransactionProposal,
 };
 use rrn_storage::db::Database;
 use rrn_storage::migrations;
@@ -70,7 +70,7 @@ fuzz_target!(|data: &[u8]| {
     let mut engine = Engine::new(&db, station.clone());
     let mut settler = Settler::new(&db, station.clone(), SettlementConfig::default());
 
-    // Proposal ids we have created, so confirm/settle/cancel can target them.
+    // Proposal ids we have created, so confirm/settle/close can target them.
     let mut ids: Vec<TransactionId> = Vec::new();
 
     let mut cur = Cursor { data, pos: 0 };
@@ -133,7 +133,7 @@ fuzz_target!(|data: &[u8]| {
                 let _ = settler.settle(&id, now);
             }
             _ => {
-                // cancel a tracked proposal
+                // close a tracked proposal, as its receiver or its sender
                 let (sel, now) = match (cur.u8(), cur.i64()) {
                     (Some(s), Some(now)) => (s, now),
                     _ => break,
@@ -142,7 +142,12 @@ fuzz_target!(|data: &[u8]| {
                     continue;
                 }
                 let id = ids[sel as usize % ids.len()];
-                let _ = engine.cancel_proposal(&id, CancelReason::WithdrawnBySender, now);
+                let closer = if sel < 128 { &bob } else { &alice };
+                let close = ProposalClose {
+                    proposal_id: id,
+                    closer: addr(closer),
+                };
+                let _ = engine.close_proposal(SignedProposalClose::sign(close, closer), now);
             }
         }
     }

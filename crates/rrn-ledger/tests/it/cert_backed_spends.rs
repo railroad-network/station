@@ -20,9 +20,10 @@ use rrn_ledger::escrow::{
 };
 use rrn_ledger::offline_spend::{verify_offline_spend, OfflineSpendVerdict};
 use rrn_ledger::settlement::{BalanceView, SettlementConfig, Settler};
-use rrn_ledger::state::{CancelReason, LedgerSnapshot};
+use rrn_ledger::state::LedgerSnapshot;
 use rrn_ledger::transaction::{
-    SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionId, TransactionProposal,
+    ProposalClose, SignedConfirmation, SignedProposal, SignedProposalClose,
+    TransactionConfirmation, TransactionId, TransactionProposal,
 };
 use rrn_ledger::Error;
 use rrn_storage::db::Database;
@@ -141,6 +142,14 @@ fn confirm(receiver: &Keypair, id: TransactionId, now: i64) -> SignedConfirmatio
         confirmed_at: now,
     };
     SignedConfirmation::sign(c, receiver)
+}
+
+fn close(receiver: &Keypair, proposal_id: TransactionId) -> SignedProposalClose {
+    let c = ProposalClose {
+        proposal_id,
+        closer: addr(receiver),
+    };
+    SignedProposalClose::sign(c, receiver)
 }
 
 // --- Named-scenario tests ---------------------------------------------------
@@ -407,10 +416,7 @@ fn consumption_is_monotone_across_cancellation() {
         500
     );
 
-    // Cancel the spend. Consumed stays 300; the pending debit disappears.
-    engine
-        .cancel_proposal(&first_id, CancelReason::RejectedByReceiver, now)
-        .unwrap();
+    engine.close_proposal(close(&bob, first_id), now).unwrap();
     let snap = snapshot(&db, &station);
     assert_eq!(snap.certificate(&cert).unwrap().consumed_centi, 300);
     // Committed dropped by 300 → just the remaining cap 200.
@@ -482,7 +488,7 @@ fn a_replayed_cert_backed_spend_is_refused_by_its_id_in_every_state() {
     replay(&mut engine, &settled);
 
     engine
-        .cancel_proposal(&cancelled_id, CancelReason::RejectedByReceiver, s.now)
+        .close_proposal(close(&s.bob, cancelled_id), s.now)
         .unwrap();
     replay(&mut engine, &cancelled);
 
@@ -1176,7 +1182,7 @@ proptest! {
                     let open = open_proposals(&snap);
                     if !open.is_empty() {
                         let id = open[idx % open.len()];
-                        let _ = engine.cancel_proposal(&id, CancelReason::RejectedByReceiver, now);
+                        let _ = engine.close_proposal(close(&bob, id), now);
                     }
                 }
                 Op::ReturnCert(idx, declare) => {

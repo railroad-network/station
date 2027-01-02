@@ -33,8 +33,9 @@ sends.
 | `ledger.tier_not_supported` | `tier` (count), `max` (count) | `submit_proposal` | This amount is too large for one payment. |
 | `ledger.debt_floor_exceeded` | `floor_centi` (centicommons), `projected_centi` (centicommons) | `submit_proposal`, `submit_confirmation`, `submit_contract`, `cert_request` | This would take your balance to {projected_centi}, below the lowest allowed, {floor_centi}. |
 | `ledger.not_enrolled` | `projected_centi` (centicommons) | `submit_proposal`, `submit_confirmation`, `submit_contract`, `cert_request` | You’re not enrolled in this community, so you can only spend what you hold. Ask whoever runs your station. |
-| `ledger.already_confirmed` |  | `submit_confirmation` | You’ve already confirmed this. |
-| `ledger.no_longer_open` |  | `submit_confirmation` | This payment can’t be confirmed any more. It was settled, cancelled or disputed. |
+| `ledger.already_confirmed` |  | `submit_confirmation`, `submit_close` | This has already been confirmed. |
+| `ledger.no_longer_open` |  | `submit_confirmation`, `submit_close` | This payment is no longer waiting for an answer. It was settled, cancelled or disputed. |
+| `ledger.payment_not_taken_back` |  | `submit_close` | You can’t take back a payment. Ask the other person to say no, or wait for it to expire. |
 | `ledger.not_confirmed` |  | `submit_dispute` | This payment can’t be disputed now. |
 | `ledger.not_disputed` |  | `submit_dispute_response` | This dispute is no longer open. |
 | `ledger.dispute_window_closed` |  | `submit_dispute` | The time to dispute this payment has passed. |

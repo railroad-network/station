@@ -39,7 +39,7 @@ use crate::escrow::{
 };
 use crate::settlement::SettlementConfig;
 use crate::state::{CancelReason, CancellationRecord, LedgerSnapshot, TransactionState};
-use crate::transaction::{SignedConfirmation, SignedProposal, TransactionId};
+use crate::transaction::{SignedConfirmation, SignedProposal, SignedProposalClose, TransactionId};
 use crate::{Error, Result};
 
 /// How much clock drift to tolerate when checking a proposal's time window, in
@@ -48,8 +48,8 @@ pub const CLOCK_SKEW_TOLERANCE_SECS: i64 = 5 * 60;
 
 /// The transaction engine over a borrowed [`Database`].
 ///
-/// Holds the station keypair so it can sign cancellation records (withdrawals,
-/// rejections, and expiries are not signed by a transacting party).
+/// Holds the station keypair so it can sign the records it authors, such as a
+/// cancellation.
 pub struct Engine<'db> {
     station: Keypair,
     db: &'db Database,
@@ -485,33 +485,49 @@ impl<'db> Engine<'db> {
         Ok(())
     }
 
-    /// Cancels a still-`Proposed` transaction (withdrawal, rejection, or
-    /// expiry), appending a station-signed cancellation record.
-    pub fn cancel_proposal(
-        &mut self,
-        tx_id: &TransactionId,
-        reason: CancelReason,
-        now: i64,
-    ) -> Result<()> {
-        let snapshot = self.snapshot()?;
-        match snapshot.get(tx_id) {
-            Some(TransactionState::Proposed { .. }) => {}
-            Some(TransactionState::Confirmed { .. }) => return Err(Error::AlreadyConfirmed),
-            Some(_) => return Err(Error::NoLongerOpen),
-            None => return Err(Error::UnknownTransaction),
-        }
+    /// Ends a proposal nobody has confirmed, on the signature of the party who
+    /// may (ADR-0057): its receiver, or its sender where it moves no money from
+    /// them. Appends the party's record and the station's cancellation together
+    /// or not at all. Neither standing, credit nor the proposal's expiry is
+    /// asked.
+    pub fn close_proposal(&mut self, close: SignedProposalClose, now: i64) -> Result<CancelReason> {
+        close.verify().map_err(|_| Error::BadSignature)?;
+        let c = &close.payload;
 
+        let snapshot = self.snapshot()?;
+        let proposal = match state_for(&snapshot, &c.proposal_id, &close.signer)? {
+            TransactionState::Proposed { proposal } => proposal,
+            TransactionState::Confirmed { .. } => return Err(Error::AlreadyConfirmed),
+            _ => return Err(Error::NoLongerOpen),
+        };
+        let p = &proposal.payload;
+
+        if &close.signer != c.closer.public_key() {
+            return Err(Error::MemberMismatch);
+        }
+        let reason = if c.closer == p.receiver {
+            CancelReason::RejectedByReceiver
+        } else if p.amount_centi > 0 {
+            return Err(Error::PaymentNotTakenBack);
+        } else {
+            CancelReason::WithdrawnBySender
+        };
+
+        let proposal_id = c.proposal_id;
         let record = CancellationRecord {
-            proposal_id: *tx_id,
+            proposal_id,
             reason,
             cancelled_at: now,
         };
-        AppendLog::new(self.db).append(
+        let mut batch = AppendLog::new(self.db).begin_batch()?;
+        batch.append(close, now)?;
+        batch.append(
             rrn_crypto::signed::SignedPayload::sign(record, &self.station),
             now,
         )?;
-        tracing::info!(tx = ?tx_id, ?reason, "proposal cancelled");
-        Ok(())
+        batch.commit()?;
+        tracing::info!(tx = ?proposal_id, ?reason, "proposal closed");
+        Ok(reason)
     }
 
     /// Raises a party-signed dispute against a `Confirmed` transaction, freezing
@@ -707,7 +723,7 @@ mod tests {
     use rrn_identity::address::Address;
     use rrn_storage::migrations;
 
-    use crate::transaction::{TransactionConfirmation, TransactionProposal};
+    use crate::transaction::{ProposalClose, TransactionConfirmation, TransactionProposal};
 
     fn fresh_db() -> Database {
         let db = Database::open_in_memory().unwrap();
@@ -996,8 +1012,16 @@ mod tests {
         ));
     }
 
+    fn signed_close(by: &Keypair, proposal_id: TransactionId) -> SignedProposalClose {
+        let close = ProposalClose {
+            proposal_id,
+            closer: addr(by),
+        };
+        SignedProposalClose::sign(close, by)
+    }
+
     #[test]
-    fn cancel_moves_proposed_to_cancelled() {
+    fn a_close_moves_proposed_to_cancelled() {
         let db = fresh_db();
         let (alice, bob, station) = (
             Keypair::generate(),
@@ -1011,13 +1035,11 @@ mod tests {
         let p = signed_proposal(&alice, &bob, 0, 100, 100_000);
         let id = p.payload.id;
         engine.submit_proposal(p, 100).unwrap();
-        engine
-            .cancel_proposal(&id, CancelReason::WithdrawnBySender, 150)
-            .unwrap();
+        engine.close_proposal(signed_close(&bob, id), 150).unwrap();
         assert!(matches!(
             engine.get_state(&id).unwrap(),
             Some(TransactionState::Cancelled {
-                reason: CancelReason::WithdrawnBySender,
+                reason: CancelReason::RejectedByReceiver,
                 ..
             })
         ));
@@ -1183,10 +1205,7 @@ mod tests {
             .submit_proposal(SignedProposal::sign(too_much, &alice), 100)
             .is_err());
 
-        // Withdrawing the first releases its 300; the same amount now fits.
-        engine
-            .cancel_proposal(&id, CancelReason::WithdrawnBySender, 150)
-            .unwrap();
+        engine.close_proposal(signed_close(&bob, id), 150).unwrap();
         let fits = TransactionProposal::new(addr(&alice), addr(&bob), 300, None, 1, 100, 100_000);
         engine
             .submit_proposal(SignedProposal::sign(fits, &alice), 100)

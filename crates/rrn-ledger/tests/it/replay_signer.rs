@@ -11,9 +11,10 @@ use rrn_ledger::dispute::{DisputeRecord, SignedDispute};
 use rrn_ledger::engine::Engine;
 use rrn_ledger::escrow::{CertId, CertificateRequest, CertificateReturn};
 use rrn_ledger::settlement::{SettlementConfig, Settler};
-use rrn_ledger::state::{CancelReason, LedgerSnapshot, TransactionState};
+use rrn_ledger::state::{LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::{
-    SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionId, TransactionProposal,
+    ProposalClose, SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionId,
+    TransactionProposal,
 };
 use rrn_storage::db::Database;
 use rrn_storage::log::{AppendLog, StoredPayload};
@@ -302,9 +303,14 @@ fn run(community: &mut Community, ops: Vec<Op>) {
             Op::Reject(i) => {
                 if let Some(tx) = in_stage(false, i) {
                     community.now += 1;
+                    let close = ProposalClose {
+                        proposal_id: tx,
+                        closer: addr(&community.bob),
+                    };
+                    let signed = SignedPayload::sign(close, &community.bob);
                     community
                         .engine()
-                        .cancel_proposal(&tx, CancelReason::RejectedByReceiver, community.now)
+                        .close_proposal(signed, community.now)
                         .unwrap();
                 }
             }

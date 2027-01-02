@@ -1,11 +1,11 @@
 //! Decoding raw log entries into the human-readable [`HistoryEntry`] rows the
 //! `rrn history` command shows.
 //!
-//! A log entry is opaque signed CBOR; to summarize it we try the known Phase 0
-//! record types in turn — proposal, confirmation, settlement, cancellation,
-//! vouch — and fall back to `unknown` for anything we don't recognize (a
-//! forward-compatible record from a newer station, say). This is presentation
-//! only; nothing here is authoritative.
+//! A log entry is opaque signed CBOR; to summarize it we try the known record
+//! types in turn — proposal, confirmation, close, settlement, cancellation,
+//! vouch — then name anything else from its `kind` tag (a forward-compatible
+//! record from a newer station, say), or call it `unknown`. This is
+//! presentation only; nothing here is authoritative.
 
 use dcbor::prelude::*;
 
@@ -14,7 +14,9 @@ use rrn_crypto::serialize::{checked_from_data, from_canonical_bytes};
 use rrn_identity::vouch::Vouch;
 use rrn_ledger::settlement::SettlementRecord;
 use rrn_ledger::state::CancellationRecord;
-use rrn_ledger::transaction::{TransactionConfirmation, TransactionId, TransactionProposal};
+use rrn_ledger::transaction::{
+    ProposalClose, TransactionConfirmation, TransactionId, TransactionProposal,
+};
 use rrn_storage::db::Database;
 use rrn_storage::log::{AppendLog, LogEntry};
 
@@ -57,11 +59,11 @@ fn summarize(entry: &LogEntry, station: &PublicKey) -> HistoryEntry {
 }
 
 /// `signer`/`station`: the rich summary of a payment record — its amount and
-/// parties — is shown only when the member it names (proposal, confirmation) or
-/// the community station (settlement, cancellation) signed it. A forged one
-/// falls through to the generic `kind`-tag naming, so it still names itself by
-/// its `kind` (e.g. "settlement") but carries none of the numbers a reader would
-/// take as real. History is presentation only and nothing here is
+/// parties — is shown only when the member it names (proposal, confirmation,
+/// close) or the community station (settlement, cancellation) signed it. A
+/// forged one falls through to the generic `kind`-tag naming, so it still names
+/// itself by its `kind` (e.g. "settlement") but carries none of the numbers a
+/// reader would take as real. History is presentation only and nothing here is
 /// authoritative, but it should not dress a forgery in the full detail of a
 /// genuine record.
 fn decode_summary(bytes: &[u8], signer: &PublicKey, station: &PublicKey) -> (String, String) {
@@ -91,6 +93,19 @@ fn decode_summary(bytes: &[u8], signer: &PublicKey, station: &PublicKey) -> (Str
                 "confirm tx {} by {}",
                 short_tx(&c.proposal_id),
                 short_addr(&c.confirmer.to_string()),
+            ),
+        );
+    }
+    if let Some(c) = from_canonical_bytes::<ProposalClose>(bytes)
+        .ok()
+        .filter(|c| signer == c.closer.public_key())
+    {
+        return (
+            "close".into(),
+            format!(
+                "close tx {} by {}",
+                short_tx(&c.proposal_id),
+                short_addr(&c.closer.to_string()),
             ),
         );
     }
@@ -192,6 +207,7 @@ fn short_addr(addr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rrn_crypto::hash::Hash;
     use rrn_crypto::keypair::Keypair;
     use rrn_crypto::serialize::to_canonical_bytes;
     use rrn_identity::address::Address;
@@ -243,6 +259,21 @@ mod tests {
         let (kind, copy) = decode_summary(&bytes, &mallory.public_key(), &station);
         assert_eq!(kind, "proposal");
         assert!(!copy.contains("Commons"), "{copy}");
+    }
+
+    #[test]
+    fn a_close_its_closer_did_not_sign_is_only_named() {
+        let (bob, mallory) = (Keypair::generate(), Keypair::generate());
+        let close = ProposalClose {
+            proposal_id: TransactionId(Hash::of(b"a payment")),
+            closer: Address::from_public_key(bob.public_key()),
+        };
+        let bytes = to_canonical_bytes(close);
+        let station = Keypair::generate().public_key();
+
+        let (_, copy) = decode_summary(&bytes, &mallory.public_key(), &station);
+
+        assert_eq!(copy, "tx close");
     }
 
     #[test]
