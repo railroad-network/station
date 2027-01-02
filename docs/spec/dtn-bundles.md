@@ -282,8 +282,10 @@ table above (`rejected`, or `tx-closed` for a confirmation).
 | `already-cosigned` | `governance.proposal.already_cosigned` | final |
 
 The three window slugs are transient because the station's clock judges the
-window: one that ran ahead and is set back would admit the same record. A code's
-`params` are not carried. A payment that has already settled is not
+window: one that ran ahead and is set back would admit the same record. `expired`
+and `cert-expired` are judged by the same clock and are final all the same. That
+is a known limit: refused while the clock ran ahead, such a record keeps its
+stored answer once the clock is set back. A code's `params` are not carried. A payment that has already settled is not
 awaiting a dispute, so a late dispute of one is `not-confirmed`.
 
 A record whose `record_bytes` are over 128 KiB is refused `rejected` before the

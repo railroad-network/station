@@ -12474,7 +12474,6 @@ mod tests {
             KIND_CERT_REQUEST,
             KIND_SMS_BINDING,
             KIND_TRANSPORT_BINDING,
-            ENROLLMENT_KIND,
             KIND_GOV_PROPOSAL,
             KIND_EMERGENCY_DECLARATION,
             KIND_EMERGENCY_COSIGN,
