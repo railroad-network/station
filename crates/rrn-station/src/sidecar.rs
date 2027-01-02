@@ -855,16 +855,35 @@ pub(crate) mod tests {
 
     // --- supervisor, against a fake `rnsd` shell script --------------------
 
-    /// Writes an executable shell script standing in for `rnsd`.
+    /// Writes an executable shell script standing in for `rnsd`, and runs it
+    /// once before handing it over. The first run of a new file can fail as
+    /// "text file busy" on Linux, while a child another test started still holds
+    /// the handle it was written with, and can take seconds on a busy macOS,
+    /// which checks it first. Neither may count against the time limits below.
     #[cfg(unix)]
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
+        const FIRST_RUN: &str = "--first-run";
+        let body = body.replacen('\n', &format!("\n[ \"$1\" = {FIRST_RUN} ] && exit 0\n"), 1);
         let path = dir.join(name);
-        let mut f = std::fs::File::create(&path).unwrap();
-        f.write_all(body.as_bytes()).unwrap();
-        f.flush().unwrap();
+        std::fs::write(&path, body).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        let started = Instant::now();
+        loop {
+            match std::process::Command::new(&path).arg(FIRST_RUN).status() {
+                Ok(status) => {
+                    assert!(status.success(), "{name}: {status}");
+                    return path;
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && started.elapsed() < Duration::from_secs(30) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("run {name}: {e}"),
+            }
+        }
     }
 
     #[cfg(unix)]
