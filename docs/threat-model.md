@@ -4201,7 +4201,8 @@ channel.
   the market by it once a record is on the log: admission takes a new vouch or
   listing only under the current name, and replay never asks. Founding refuses a
   name that shows nothing, is over 64 bytes as a signed record holds it (NFC),
-  or holds a control or line-break character.
+  holds a control or line-break character, or is the placeholder itself, which
+  the phone shows as no name.
   Records signed with the placeholder from before the charter keep it and stay
   good.
 - *Residual risk:* two communities may share a name; only the charter hash tells

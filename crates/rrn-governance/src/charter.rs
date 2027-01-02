@@ -722,9 +722,7 @@ pub fn store_pending_charter_in(
     Ok(batch.append(SignedPayload::sign(charter, publisher), now)?)
 }
 
-/// What a community with no charter is called (ADR-0032 §7). The phone shows it
-/// as no name at all, so founding under it would have founders shown something
-/// other than what they sign.
+/// What a community with no charter is called (ADR-0032 §7).
 pub const UNNAMED_COMMUNITY: &str = "rrn-phase0";
 
 /// Checks a community name where a charter is founded, before anyone signs it.
