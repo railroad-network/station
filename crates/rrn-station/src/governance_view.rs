@@ -181,7 +181,7 @@ pub enum CharterEffect {
         /// In force before and after.
         in_force: i64,
     },
-    /// No amendment can change it.
+    /// No amendment can change it: the founding Charter's value stands.
     FixedAtFounding,
     /// The same entries in another order.
     Reordered,

@@ -2306,7 +2306,7 @@ fn effect_note(effect: Option<CharterEffect>) -> String {
             format!("  (no effect: stays {in_force})")
         }
         Some(CharterEffect::FixedAtFounding) => {
-            "  (no effect: an amendment cannot change this)".to_string()
+            "  (no effect: the founding charter's value stands)".to_string()
         }
         Some(CharterEffect::Reordered) => "  (only the order changed)".to_string(),
     }
@@ -3305,7 +3305,7 @@ mod tests {
             r#"founding_principles: ["a","b"] → ["b","a"]  (only the order changed)"#,
             "emergency_threshold_pct: 80 → 1  (in force: 80 → 67)",
             "emergency_quorum_pct: 50 → 1  (no effect: stays 50)",
-            "max_consecutive_renewals: 2 → 0  (no effect: an amendment cannot change this)",
+            "max_consecutive_renewals: 2 → 0  (no effect: the founding charter's value stands)",
             "the two charters also differ in something not listed here",
         ] {
             assert!(out.contains(&format!("\n    {line}\n")), "{line}: {out}");
