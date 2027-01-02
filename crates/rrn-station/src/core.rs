@@ -4088,24 +4088,31 @@ impl Core {
             now,
         )
         .map_err(governance_write_err)?;
-        let active = self.declaration_active_now(declaration_hash)?;
-        ok(&rpc::GovEmergencyActionResult {
-            declaration_hash: declaration_hash.to_string(),
-            active,
-        })
+        self.emergency_action_result(declaration_hash)
     }
 
-    /// Whether the emergency for `declaration_hash` is in force now, using the
-    /// inclusive `is_active_at` state predicate so the crossing action reports it
-    /// active on its own tick (see `emergency_status`).
-    fn declaration_active_now(&self, declaration_hash: Hash) -> Result<bool, Refusal> {
-        let now = self.admission_instant().map_err(internal)?;
-        Ok(
-            emergency::emergency_timeline(&self.db, self.wallet.address.public_key())
-                .map_err(internal)?
-                .iter()
-                .any(|e| e.declaration_hash == declaration_hash && e.is_active_at(now)),
-        )
+    fn emergency_action_result(&self, target: Hash) -> Result<serde_json::Value, Refusal> {
+        let progress = self.emergency_progress(target)?;
+        let (outcome, limit) = match progress.outcome {
+            emergency::Outcome::Waiting => (rpc::EmergencyOutcome::Waiting, None),
+            emergency::Outcome::InForce => (rpc::EmergencyOutcome::InForce, None),
+            emergency::Outcome::Ended => (rpc::EmergencyOutcome::Ended, None),
+            emergency::Outcome::Stopped(limit) => (
+                rpc::EmergencyOutcome::Stopped,
+                Some(match limit {
+                    emergency::ChainLimit::Renewals => rpc::EmergencyLimit::Renewals,
+                    emergency::ChainLimit::TotalLength => rpc::EmergencyLimit::TotalLength,
+                }),
+            ),
+        };
+        ok(&rpc::GovEmergencyActionResult {
+            declaration_hash: target.to_string(),
+            active: progress.active,
+            outcome: Some(outcome),
+            signed: progress.signed as u64,
+            needed: progress.needed as u64,
+            limit,
+        })
     }
 
     /// `governance_emergency_cosign` — co-sign a declaration (or a lapse), toward its
@@ -4133,11 +4140,7 @@ impl Core {
             now,
         )
         .map_err(governance_write_err)?;
-        let active = self.declaration_active_now(target)?;
-        ok(&rpc::GovEmergencyActionResult {
-            declaration_hash: target.to_string(),
-            active,
-        })
+        self.emergency_action_result(target)
     }
 
     /// `governance_emergency_lapse` — raise a lapse against an active emergency; it
@@ -4166,11 +4169,7 @@ impl Core {
             now,
         )
         .map_err(governance_write_err)?;
-        let active = self.declaration_active_now(declaration_hash)?;
-        ok(&rpc::GovEmergencyActionResult {
-            declaration_hash: lapse_hash.to_string(),
-            active,
-        })
+        self.emergency_action_result(lapse_hash)
     }
 
     /// `governance_emergency_status` for `reader`.

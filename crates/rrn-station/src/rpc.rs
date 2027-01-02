@@ -1433,14 +1433,52 @@ pub struct GovEmergencyTargetParams {
     pub declaration_hash: String,
 }
 
-/// Result of an emergency declare / co-sign / lapse: the target hash and whether an
-/// emergency for it is now active (the crossing may or may not have happened).
+/// Result of an emergency declare / co-sign / lapse: what came of the
+/// declaration, or of the request to end, that the action went to.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GovEmergencyActionResult {
     /// The declaration (or lapse) content hash, hex.
     pub declaration_hash: String,
-    /// Whether an emergency is active for the declaration after this action.
+    /// Whether the emergency concerned is in force after this action.
     pub active: bool,
+    /// What came of it; `None` from a daemon too old to say.
+    #[serde(default)]
+    pub outcome: Option<EmergencyOutcome>,
+    /// Distinct eligible signatures so far, the author's included.
+    #[serde(default)]
+    pub signed: u64,
+    /// How many it takes.
+    #[serde(default)]
+    pub needed: u64,
+    /// The limit that stopped a declaration; absent unless `outcome` is
+    /// `stopped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<EmergencyLimit>,
+}
+
+/// [`GovEmergencyActionResult::outcome`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmergencyOutcome {
+    /// It still wants signatures.
+    Waiting,
+    /// The declaration's emergency is in force.
+    InForce,
+    /// A limit on a run of emergencies stopped the declaration for good.
+    Stopped,
+    /// The emergency is over.
+    Ended,
+}
+
+/// [`GovEmergencyActionResult::limit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmergencyLimit {
+    /// It would renew more times in a row than the charter allows.
+    Renewals,
+    /// It would take emergencies in a row past 14 days, counting each at the
+    /// length declared for it.
+    TotalLength,
 }
 
 /// One emergency in the derived timeline — the shape the status banner and the

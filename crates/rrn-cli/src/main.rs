@@ -44,10 +44,10 @@ use rrn_station::rpc::{
     CloseListingResult, ConfirmResult, ContractStateResult, CreateListingResult,
     DisputeEscalateResult, DisputeEscalationVoteResult, DisputeRaiseResult, DisputeResolveResult,
     DisputeRuleResult, DtnAnswersResult, DtnBindResult, DtnPushResult, DtnPushesResult,
-    EditListingResult, GovCharterResult, GovCosignResult, GovEmergencyActionResult,
-    GovProposeResult, HistoryResult, InquireResult, InquiryStateResult, LastBackup, ProposeResult,
-    RecoverImportResult, StatusResult, TransactionRow, TransactionsResult, VouchResult,
-    WhoamiResult,
+    EditListingResult, EmergencyLimit, EmergencyOutcome, GovCharterResult, GovCosignResult,
+    GovEmergencyActionResult, GovProposeResult, HistoryResult, InquireResult, InquiryStateResult,
+    LastBackup, ProposeResult, RecoverImportResult, StatusResult, TransactionRow,
+    TransactionsResult, VouchResult, WhoamiResult,
 };
 use rrn_station::rpc_client::UnixClient;
 
@@ -1670,11 +1670,7 @@ async fn cmd_governance(
                 Ok(format!(
                     "declaration {} ({})",
                     r.declaration_hash,
-                    if r.active {
-                        "active"
-                    } else {
-                        "pending co-signatures"
-                    }
+                    emergency_outcome(&r)
                 ))
             })
         }
@@ -1690,7 +1686,7 @@ async fn cmd_governance(
                 Ok(format!(
                     "co-signed {} ({})",
                     r.declaration_hash,
-                    if r.active { "active" } else { "pending" }
+                    emergency_outcome(&r)
                 ))
             })
         }
@@ -1703,10 +1699,7 @@ async fn cmd_governance(
                 .await?;
             emit(fmt, &v, |v| {
                 let r: GovEmergencyActionResult = parse(v)?;
-                Ok(format!(
-                    "lapse {} raised — co-sign it to end the emergency",
-                    r.declaration_hash
-                ))
+                Ok(emergency_lapse_said(&r))
             })
         }
         GovernanceCmd::EmergencyStatus => {
@@ -1721,6 +1714,47 @@ async fn cmd_governance(
                 .await?;
             emit(fmt, &v, |v| Ok(render_emergency_report(v)))
         }
+    }
+}
+
+fn emergency_lapse_said(r: &GovEmergencyActionResult) -> String {
+    // A lapse is taken only while its emergency is in force, so one no longer
+    // in force has just ended, also where an older station names no outcome.
+    if r.outcome == Some(EmergencyOutcome::Ended) || !r.active {
+        return format!(
+            "lapse {} raised: the emergency has ended",
+            r.declaration_hash
+        );
+    }
+    format!(
+        "lapse {} raised — co-sign it to end the emergency ({})",
+        r.declaration_hash,
+        emergency_outcome(r)
+    )
+}
+
+fn emergency_outcome(r: &GovEmergencyActionResult) -> String {
+    let Some(outcome) = r.outcome else {
+        return if r.active {
+            "in force".to_string()
+        } else {
+            "the station is older than this command: restart it, then see emergency-status"
+                .to_string()
+        };
+    };
+    match (outcome, r.limit) {
+        (EmergencyOutcome::Waiting, _) => {
+            format!("waiting: {} of {} signed", r.signed, r.needed)
+        }
+        (EmergencyOutcome::InForce, _) => "in force".to_string(),
+        (EmergencyOutcome::Ended, _) => "ended".to_string(),
+        (EmergencyOutcome::Stopped, Some(EmergencyLimit::Renewals)) => {
+            "stopped by the limits: too many renewals in a row".to_string()
+        }
+        (EmergencyOutcome::Stopped, Some(EmergencyLimit::TotalLength)) => {
+            "stopped by the limits: over 14 days of emergencies declared in a row".to_string()
+        }
+        (EmergencyOutcome::Stopped, None) => "stopped by the limits".to_string(),
     }
 }
 
@@ -3220,6 +3254,28 @@ fn answer_sheets(answers_hex: &[String]) -> Result<(Vec<String>, Vec<AnswerSheet
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_from_an_older_station_is_still_read() {
+        let reply = |active: bool| -> GovEmergencyActionResult {
+            serde_json::from_value(json!({ "declaration_hash": "ab", "active": active })).unwrap()
+        };
+        assert_eq!(emergency_outcome(&reply(true)), "in force");
+        // An older station also answers `false` for every co-signed request to
+        // end, whether or not the emergency still runs.
+        assert_eq!(
+            emergency_outcome(&reply(false)),
+            "the station is older than this command: restart it, then see emergency-status"
+        );
+        assert_eq!(
+            emergency_lapse_said(&reply(false)),
+            "lapse ab raised: the emergency has ended"
+        );
+        assert_eq!(
+            emergency_lapse_said(&reply(true)),
+            "lapse ab raised — co-sign it to end the emergency (in force)"
+        );
+    }
 
     #[test]
     fn the_status_line_says_how_old_the_backup_is_and_where_it_went() {
