@@ -13,11 +13,6 @@ rrn-reason = { path = "../rrn-reason", version = "0.1" }
 rrn-crypto = { path = "../rrn-crypto", version = "0.1" }
 rrn-storage = { path = "../rrn-storage", version = "0.1" }
 rrn-identity = { path = "../rrn-identity", version = "0.1" }
-# Equivocation evidence embeds member-signed outbox entries verbatim and
-# re-derives an outbox fork with `outbox::is_fork` (ADR-0021 §5). This is
-# a data-structure/validation reuse of the wire type, not transport — the edge is
-# acyclic (`rrn-protocol` depends only on `rrn-crypto`/`rrn-identity`).
-rrn-protocol = { path = "../rrn-protocol", version = "0.1" }
 # Canonical CBOR for the signed transaction records (ADR-0002). The spec's
 # dependency list omitted this, but every signed payload needs the native
 # `Into<CBOR>` / `TryFrom<CBOR>` mapping, same as the other crates.
@@ -28,6 +23,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 proptest = "1"
+rrn-protocol = { path = "../rrn-protocol", version = "0.1" }
 # Narrates the lifecycle/idempotency integration tests under `--nocapture`.
 tracing-subscriber = "0.3"
 # Cross-platform SignedPayload<TransactionProposal> fixture: drives the

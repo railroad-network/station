@@ -488,9 +488,6 @@ pub struct LedgerSnapshot {
     /// spends are still refused). A cert belongs to one member, so the cert id
     /// and basis key the ADR-0025 §1 case identity `(member, basis, cert)`.
     equivocation_by_cert: BTreeMap<(CertId, EquivocationBasis), EquivocationId>,
-    /// Dedup index: the equivocation already recorded against an author's outbox
-    /// position (outbox-fork basis), keyed by `(author pubkey, position)`.
-    equivocation_by_fork: BTreeMap<([u8; 32], u64), EquivocationId>,
     /// The terminal jury ruling on each equivocation case, once one is admitted
     /// (ADR-0025 §5–§6). An id lands here only when an
     /// [`EquivocationVerdictRecord`](crate::escrow::EquivocationVerdictRecord) is
@@ -1178,8 +1175,6 @@ impl LedgerSnapshot {
 
     /// Folds a decoded equivocation record (`EQUIVOCATION_KIND`, ADR-0021 §5):
     /// indexes a station-signed, evidence-verifying record against its member.
-    /// Station-pinned; the first verifying record per `(member, cert)` /
-    /// `(member, fork position)` wins.
     fn apply_equivocation(
         &mut self,
         record: EquivocationRecord,
@@ -1198,8 +1193,7 @@ impl LedgerSnapshot {
         // actually prove the conflict is ignored entirely, so it cannot reserve the
         // dedup slot nor surface through the counterparty accessor. The cap for a
         // cert-overspend is read from the certificate already folded into this
-        // snapshot. The first station-signed, *verifying* record for a given
-        // `(member, cert)` / `(member, fork position)` wins.
+        // snapshot.
         if stored.signer != *station {
             return Ok(());
         }
@@ -1220,13 +1214,6 @@ impl LedgerSnapshot {
                 if let Some(cert_id) = record.cert_id {
                     self.equivocation_by_cert
                         .entry((cert_id, record.basis))
-                        .or_insert(id);
-                }
-            }
-            EquivocationBasis::OutboxFork => {
-                if let Some(position) = record.fork_position() {
-                    self.equivocation_by_fork
-                        .entry((record.member.public_key().to_bytes(), position))
                         .or_insert(id);
                 }
             }
@@ -1490,13 +1477,6 @@ impl LedgerSnapshot {
     /// the spend without appending a second record.
     pub fn has_cert_equivocation(&self, cert_id: &CertId, basis: EquivocationBasis) -> bool {
         self.equivocation_by_cert.contains_key(&(*cert_id, basis))
-    }
-
-    /// Whether an equivocation is already recorded against `member`'s outbox
-    /// `position` (outbox-fork). The station's per-fork dedup guard.
-    pub fn has_fork_equivocation(&self, member: &Address, position: u64) -> bool {
-        self.equivocation_by_fork
-            .contains_key(&(member.public_key().to_bytes(), position))
     }
 
     /// Every equivocation recorded against `cert_id`, one per basis — the
@@ -1781,7 +1761,7 @@ mod tests {
         );
         let equiv = crate::escrow::EquivocationRecord::new(
             Address::from_public_key(a.public_key()),
-            crate::escrow::EquivocationBasis::OutboxFork,
+            crate::escrow::EquivocationBasis::CertReturn,
             None,
             Vec::new(),
             1,

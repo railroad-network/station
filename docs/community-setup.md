@@ -720,10 +720,11 @@ Tell each member this before they join.
   is told who ruled which way.
 - **That someone went past an offline certificate is not private.** Every member
   can see who is accused, on what basis and where the case stands. The proof is
-  the payments made on the certificate, with their notes, and its return if they
-  gave it back. It is shown only to the accused, the members who were to be paid
-  and the jurors. Two copies of one wallet that sign different records at the same
-  place in its outbox open no case (ADR-0052).
+  enough of the payments made on the certificate to show it, with their notes,
+  and the certificate's return where that is what they went against. It is shown
+  only to the accused, the members those payments were to and the jurors. Two
+  copies of one wallet that sign different records at the same place in its
+  outbox open no case (ADR-0052).
 - **A record on its way to the station is sealed to the station.** Paper, a
   file, a text message and the radio carry it so that only the station opens it.
   A voucher, a payment note, a certificate card and a recovery piece are **not**
@@ -1047,12 +1048,11 @@ contest or answer a dispute over its payments. Vouches made before you unpaired
 stand after a retirement; read the list the command shows.
 
 So tell members to stop paying the old address. Anyone paying it under a
-recurring contract should compare what ending it costs (the notice period and
-any early-termination penalty, both paid to the old key) with what is left to
-pay, and end it if that is less. If the member held recovery pieces for others
-(a member's key, the station key, the encrypted volume), tell those owners to
-set their circles up again (§4.2): the member no longer has the piece, and a
-thief who opens the wallet does.
+recurring contract may end it at once, with no notice and no fee: see
+*Contracts with someone you removed* in Part 5. If the member held recovery
+pieces for others (a member's key, the station key, the encrypted volume),
+tell those owners to set their circles up again (§4.2): the member no longer
+has the piece, and a thief who opens the wallet does.
 
 **A member who cannot recover** (no circle, or not enough holders), **or whose
 key someone else can open**, starts again with a new identity. Unpair the old

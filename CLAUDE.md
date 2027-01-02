@@ -47,10 +47,10 @@ written; the threat model, design overview, and docs site use the new one.
 Two internal AI-assisted security reviews are done: `docs/security/audit-2026-08.md` (Phase
 0–1 surface, no High-severity findings) and `docs/security/audit-2026-10.md` (everything
 through Phase 2 at `791db58`: **5 High**, 20 Medium, 15 Low, 1 Info). All five High findings
-are fixed. Most of the rest are too; what is still open is what each finding's last dated
-Update leaves open, and a finding with no dated fix Update is open. The Phase 2 surface also
-has a red-team checklist (`docs/security/phase-2-redteam.md`); the independent professional
-audit is still pending. **Do not use with real value.**
+are fixed. Most of the rest are too; what is still open is what a finding's dated Updates
+leave open and no later one closes, and a finding with no dated fix Update is open. The
+Phase 2 surface also has a red-team checklist (`docs/security/phase-2-redteam.md`); the
+independent professional audit is still pending. **Do not use with real value.**
 
 **The docs site.** The human-facing documentation is an mdBook in the sibling repo
 `../railroad-network.github.io`, live at https://railroadnetwork.org, split by
@@ -117,10 +117,11 @@ station/
 └── scripts/                    # demos (phase-0, phase-2-{paper,wallet,outage}), drill-seizure-recovery, field-test-lora, test-{deep,timings}, target-hygiene, install-hooks
 ```
 
-Layered dependencies: `rrn-crypto` → `rrn-storage` → `rrn-identity` → `rrn-protocol` →
-`rrn-ledger` → `rrn-reputation` → {`rrn-governance`, `rrn-marketplace`, `rrn-dispute`} →
-`rrn-station` → `rrn-cli`. `rrn-crypto` must never depend on other `rrn-*` crates — it's the
-audit boundary.
+Layered dependencies: `rrn-crypto` → `rrn-storage` → `rrn-identity` → `rrn-ledger` →
+`rrn-reputation` → {`rrn-governance`, `rrn-marketplace`, `rrn-dispute`} → `rrn-station` →
+`rrn-cli`. `rrn-protocol` sits on `rrn-identity` beside the ledger; `rrn-station`, `rrn-cli`
+and `rrn-mobile-ffi` use it. `rrn-crypto` must never depend on other `rrn-*` crates — it's
+the audit boundary.
 
 ## Locked technical decisions
 

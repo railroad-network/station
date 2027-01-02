@@ -12,8 +12,7 @@
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{PublicKey, Signature};
-use rrn_crypto::serialize::{decode_kinded, from_canonical_bytes, from_canonical_bytes_if_kind};
-use rrn_protocol::outbox::OutboxEntry;
+use rrn_crypto::serialize::{decode_kinded, from_canonical_bytes_if_kind};
 
 use crate::escrow::{EquivocationRecord, EQUIVOCATION_KIND};
 
@@ -51,14 +50,9 @@ pub struct OpenedEquivocation {
 /// One piece of an equivocation record's evidence.
 #[derive(Debug, Clone)]
 pub struct OpenedEvidence {
-    /// The kind of the bytes the accused signed, `rrn.dtn.outbox` for an outbox
-    /// entry.
+    /// The kind of the bytes the accused signed.
     pub kind: String,
-    /// The outbox entry, when the evidence is one. The signature of the record
-    /// it carries is checked.
-    pub entry: Option<OutboxEntry>,
-    /// The record that counts: the one an entry carries, or else the evidence
-    /// itself.
+    /// Those bytes.
     pub record: Vec<u8>,
 }
 
@@ -110,15 +104,9 @@ pub fn open_equivocation(
                 .ok()
                 .and_then(|k| k.kind)
                 .ok_or(BadEvidence)?;
-            let entry = from_canonical_bytes::<OutboxEntry>(&item.bytes).ok();
-            if let Some(entry) = &entry {
-                entry.verify_embedded().map_err(|_| BadEvidence)?;
-            }
-            let bytes = entry.as_ref().map_or(&item.bytes, |e| &e.record_bytes);
             Ok(OpenedEvidence {
                 kind,
-                record: bytes.clone(),
-                entry,
+                record: item.bytes.clone(),
             })
         })
         .collect::<Result<_, _>>()?;

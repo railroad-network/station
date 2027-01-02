@@ -2987,7 +2987,6 @@ impl Wallet {
             subject: &case.subject,
             basis: case.basis,
             cert_id: case.cert_id.as_deref(),
-            position: case.position,
         };
         // A member is sent only their own seat, so one in the panel is theirs.
         let own = self.address()?.to_string();
@@ -4860,6 +4859,15 @@ fn check_writable(path: &Path) -> Result<()> {
 
 /// The current Unix time in seconds — read only at the CLI edge.
 fn now() -> i64 {
+    // Two commands sign the same bytes only inside one second, which a test
+    // cannot arrange on a loaded machine. Release builds have no such override.
+    #[cfg(debug_assertions)]
+    if let Some(at) = std::env::var("RRN_WALLET_TEST_CLOCK")
+        .ok()
+        .and_then(|at| at.parse().ok())
+    {
+        return at;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -5915,9 +5923,8 @@ mod tests {
         let case = EquivocationCaseView {
             case_id: opening.clone(),
             subject: String::new(),
-            basis: rrn_station::dispute_view::EquivocationBasisView::OutboxFork,
+            basis: rrn_station::dispute_view::EquivocationBasisView::CertReturn,
             cert_id: None,
-            position: Some(0),
             attached: vec![opening.clone(), attached.clone()],
             round: 0,
             round_opened_at: 0,

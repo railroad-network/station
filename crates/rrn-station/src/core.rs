@@ -13513,6 +13513,71 @@ mod tests {
         );
     }
 
+    /// A log written before ADR-0052 may hold an outbox-fork record against a
+    /// member.
+    #[test]
+    fn a_retired_outbox_fork_record_convicts_nobody() {
+        let json: serde_json::Value = serde_json::from_str(include_str!(
+            "../../rrn-ledger/tests/fixtures/retired_outbox_fork.json"
+        ))
+        .unwrap();
+        let bytes = unhex(json["canonical_hex"].as_str().unwrap()).unwrap();
+        let seed = Hash::of(b"rrn-equiv-fixture:v1:member:").to_bytes();
+        let member = Keypair::from_secret(rrn_crypto::keypair::SecretKey::from_bytes(seed));
+        assert_eq!(
+            json["member_pubkey"],
+            hex(&member.public_key().to_bytes()),
+            "the member the retired record names"
+        );
+        // The record is dated 1_700_100_000, and one dated after the instant
+        // scored counts for nothing, so score later than that.
+        let (vouched_at, recorded, scored) = (1_700_000_000, 1_700_100_000, 1_700_200_000);
+        let mut core = test_core();
+        enroll(&core, &member);
+        let vouched = Keypair::generate();
+        enroll(&core, &vouched);
+        let subject = addr_of(&vouched);
+        AppendLog::new(&core.db)
+            .append(
+                rrn_identity::vouch::create_vouch_at(
+                    &member,
+                    &subject,
+                    "c",
+                    "knows them",
+                    vouched_at,
+                ),
+                vouched_at,
+            )
+            .unwrap();
+        let standing = |core: &Core| {
+            ScoringContext::unbounded(&core.db, &core.station_pubkey())
+                .unwrap()
+                .score_raw(&addr_of(&member), scored)
+                .attestation_accuracy
+        };
+        let before = standing(&core);
+        assert!(before > 0.0);
+
+        let station = core.station_keypair();
+        AppendLog::new(&core.db)
+            .append_raw(
+                rrn_storage::log::StoredPayload {
+                    signature: station.sign(&bytes),
+                    signer: station.public_key(),
+                    bytes,
+                },
+                recorded,
+            )
+            .unwrap()
+            .expect("the record is on the log");
+
+        assert!(equivocations(&core).is_empty());
+        let cases = call(&mut core, "equivocation_cases", serde_json::json!({}));
+        assert_eq!(cases["cases"], serde_json::json!([]));
+        assert_eq!(standing(&core), before);
+        issue_cert_for(&core, &member, 100, scored);
+    }
+
     /// An overspend whose *refused* half alone exceeds the cap is still a
     /// double-commitment when a prior spend was admitted — the record carries the
     /// prior spend, so the proof verifies.

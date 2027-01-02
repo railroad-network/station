@@ -1,11 +1,12 @@
 //! Equivocation cases: a distinct sortition-jury case kind (ADR-0025).
 //!
-//! A proven equivocation — a certificate overspend or an outbox-chain fork
-//! (ADR-0021 §5) — is *not* "a dispute like any other". It has one subject (the
-//! equivocator), not two parties; its evidence is cryptographic proof, not a
-//! contested statement; it voids no transfer; and it must fail to a different
-//! default than a transaction dispute. So per ADR-0025 it is adjudicated by the
-//! **same** ADR-0014 sortition primitives — [`eligible_pool_excluding`],
+//! A proven equivocation — spends past a certificate's cap or its return
+//! (ADR-0021 §5, ADR-0040) — is *not* "a dispute like any other". It has one
+//! subject (the equivocator), not two parties; its evidence is cryptographic
+//! proof, not a contested statement; it voids no transfer; and it must fail to
+//! a different default than a transaction dispute. So per ADR-0025 it is
+//! adjudicated by the **same** ADR-0014 sortition primitives —
+//! [`eligible_pool_excluding`],
 //! [`Pool::calling_order`](crate::sortition::Pool::calling_order) and
 //! [`resolve_panel`] — reused verbatim, but with its own case derivation, seed,
 //! excluded set, ballot record, and enactment.
@@ -13,7 +14,7 @@
 //! # What differs from the transaction jury
 //!
 //! - **Case identity, not content address.** A case is keyed by the *offence*
-//!   `(subject, basis, cert_id | fork position)`, so two proofs of one overspend
+//!   `(subject, basis, cert_id)`, so two proofs of one overspend
 //!   are one case with one penalty, never two (ADR-0025 §1).
 //! - **Admission-anchored seed.** The accused authors the evidence, so the draw is
 //!   seeded from the log through the round's opening record (ADR-0043 §1), never
@@ -62,7 +63,6 @@ use rrn_ledger::escrow::{
 };
 use rrn_ledger::state::LedgerSnapshot;
 use rrn_ledger::transaction::TransactionProposal;
-use rrn_protocol::outbox::OutboxEntry;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
@@ -238,7 +238,6 @@ struct IdentityKey {
     subject: [u8; 32],
     basis: u8,
     cert: Option<[u8; 32]>,
-    position: Option<u64>,
 }
 
 /// One derived equivocation case: an offence identity, every record that proves
@@ -253,8 +252,6 @@ pub struct EquivCase {
     pub basis: EquivocationBasis,
     /// The certificate overspent, for a cert-overspend case.
     pub cert_id: Option<CertId>,
-    /// The forked chain position, for an outbox-fork case.
-    pub position: Option<u64>,
     /// Every verified record id attached to this offence (one on an honest
     /// station; more only on a hostile log copy). A terminal `Overturn` must
     /// neutralize *all* of them (ADR-0025 §4).
@@ -282,7 +279,7 @@ impl EquivCase {
     }
 
     /// The sortition seed for a round in community `anchor` (ADR-0025 §2,
-    /// ADR-0043 §1): `Blake3(domain ‖ subject ‖ basis ‖ cert|position ‖
+    /// ADR-0043 §1): `Blake3(domain ‖ subject ‖ basis ‖ cert ‖
     /// log_digest ‖ community)`, where `log_digest` covers the log through the
     /// record that opened the round.
     fn seed(&self, log_digest: &Hash, anchor: &[u8]) -> [u8; 32] {
@@ -291,15 +288,8 @@ impl EquivCase {
         buf.extend_from_slice(EQUIV_SORTITION_DOMAIN);
         buf.extend_from_slice(&self.subject.public_key().to_bytes());
         buf.push(basis_byte(self.basis));
-        match self.basis {
-            EquivocationBasis::CertOverspend | EquivocationBasis::CertReturn => {
-                if let Some(cert) = self.cert_id {
-                    buf.extend_from_slice(&cert.to_bytes());
-                }
-            }
-            EquivocationBasis::OutboxFork => {
-                buf.extend_from_slice(&self.position.unwrap_or(0).to_le_bytes());
-            }
+        if let Some(cert) = self.cert_id {
+            buf.extend_from_slice(&cert.to_bytes());
         }
         buf.extend_from_slice(&log_digest.to_bytes());
         buf.extend_from_slice(anchor);
@@ -308,31 +298,23 @@ impl EquivCase {
 }
 
 /// The stable wire byte for a basis, used in the identity key and the seed.
+/// 1 was the outbox fork, retired by ADR-0052: never give it to another basis.
 fn basis_byte(basis: EquivocationBasis) -> u8 {
     match basis {
         EquivocationBasis::CertOverspend => 0,
-        EquivocationBasis::OutboxFork => 1,
         EquivocationBasis::CertReturn => 2,
     }
 }
 
 /// The payees (loss-bearing counterparties) named in an equivocation's evidence —
 /// the receivers of the conflicting commitments, recused as injured parties
-/// (ADR-0025 §3). A cert-overspend item is a bare [`TransactionProposal`]; an
-/// outbox-fork item is an [`OutboxEntry`] whose payee sits inside its wrapped
-/// `record_bytes`. Evidence that wraps a non-payment record contributes no payee.
+/// (ADR-0025 §3).
 fn payees_of(evidence_bytes: &[Vec<u8>]) -> HashSet<Address> {
-    let mut payees = HashSet::new();
-    for b in evidence_bytes {
-        if let Ok(p) = from_canonical_bytes::<TransactionProposal>(b) {
-            payees.insert(p.receiver);
-        } else if let Ok(entry) = from_canonical_bytes::<OutboxEntry>(b) {
-            if let Ok(p) = from_canonical_bytes::<TransactionProposal>(&entry.record_bytes) {
-                payees.insert(p.receiver);
-            }
-        }
-    }
-    payees
+    evidence_bytes
+        .iter()
+        .filter_map(|b| from_canonical_bytes::<TransactionProposal>(b).ok())
+        .map(|p| p.receiver)
+        .collect()
 }
 
 /// Derives every equivocation case on the log, keyed by offence identity
@@ -365,7 +347,6 @@ fn cases_in(log: &AppendLog, snapshot: &LedgerSnapshot) -> Result<Vec<EquivCase>
             subject: r.member.public_key().to_bytes(),
             basis: basis_byte(r.basis),
             cert: r.cert_id.map(|c| c.to_bytes()),
-            position: r.fork_position(),
         };
         groups.entry(key).or_default().push(Attached {
             id: r.equivocation_id,
@@ -385,7 +366,6 @@ fn cases_in(log: &AppendLog, snapshot: &LedgerSnapshot) -> Result<Vec<EquivCase>
                 .then(a.id.0.to_bytes().cmp(&b.id.0.to_bytes()))
         });
         let opener = &attached[0];
-        // Recover the typed subject/basis/cert/position from the opening record.
         let rec = snapshot
             .equivocations()
             .find(|r| r.payload.equivocation_id == opener.id)
@@ -400,7 +380,6 @@ fn cases_in(log: &AppendLog, snapshot: &LedgerSnapshot) -> Result<Vec<EquivCase>
             subject: r.member,
             basis: r.basis,
             cert_id: r.cert_id,
-            position: r.fork_position(),
             attached: attached.iter().map(|a| a.id).collect(),
             payees,
             anchor_seq0: opener.seq,
