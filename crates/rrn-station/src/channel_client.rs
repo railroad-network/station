@@ -32,6 +32,7 @@
 //! re-pair or restore, does not verify (ADR-0008, Clarification 2026-10-14,
 //! Part B).
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -51,7 +52,8 @@ use crate::core::hex;
 use crate::pairing::{PairFinish, PairFinished, PairOffer, PairStart, PAIRING_VERSION};
 use crate::rpc_envelope::{
     frame_signed_request, request_hash, request_payload_bytes, response_signed_message,
-    ChannelError, RequestEnvelope, ResponseEnvelope, ENVELOPE_V2, TIMESTAMP_SKEW_SECS,
+    ChannelError, RequestEnvelope, ResponseEnvelope, ENVELOPE_V2, SEALED_REPLY_HEADER,
+    TIMESTAMP_SKEW_SECS,
 };
 
 /// How long a single request waits for the station's response before giving up.
@@ -102,7 +104,11 @@ pub enum ChannelClientError {
          clock is off; tell its operator)",
         TIMESTAMP_SKEW_SECS
     )]
-    ClockSkew,
+    ClockSkew {
+        /// The station's clock as it signed it in the sealed reply beside the
+        /// refusal; `None` if no such reply verified.
+        station_time: Option<i64>,
+    },
     /// Any other non-success answer: the HTTP status and the station's body.
     #[error("station returned HTTP {status}: {message}")]
     Http {
@@ -172,6 +178,7 @@ pub struct ChannelClient {
     /// The pinned station public key: reply signatures and the pair response are
     /// checked against this, never against a key the station hands over.
     station: PublicKey,
+    station_time: AtomicI64,
 }
 
 impl ChannelClient {
@@ -181,7 +188,14 @@ impl ChannelClient {
         Self {
             url: url.into(),
             station,
+            station_time: AtomicI64::new(i64::MIN),
         }
+    }
+
+    /// The latest time the station has signed in a reply this client accepted
+    /// as a call's answer. A refusal for the time does not count.
+    pub fn station_time(&self) -> Option<i64> {
+        Some(self.station_time.load(Ordering::Relaxed)).filter(|at| *at != i64::MIN)
     }
 
     /// Runs both rounds of the pairing handshake for `member` and returns the
@@ -272,7 +286,7 @@ impl ChannelClient {
         path: &str,
         body: &[u8],
     ) -> Result<T, ChannelClientError> {
-        let (status, resp) = self.http_post(path, "application/json", body).await?;
+        let (status, _, resp) = self.http_post(path, "application/json", body).await?;
         if status != 200 {
             return Err(ChannelClientError::Http {
                 status,
@@ -305,14 +319,35 @@ impl ChannelClient {
         let (sealed_req, sent) =
             self.seal_request(member, method, &params.to_string(), transport_nonce, now)?;
 
-        let (status, body) = self
+        let (status, sealed, body) = self
             .http_post("/rpc", "application/octet-stream", &sealed_req)
             .await?;
         if status != 200 {
-            return Err(refusal(status, &body));
+            return Err(match refusal(status, &body) {
+                ChannelClientError::ClockSkew { .. } => ChannelClientError::ClockSkew {
+                    station_time: sealed
+                        .and_then(|sealed| self.verify_reply(member, &sealed, &sent).ok())
+                        .and_then(|reply| reply.station_time),
+                },
+                other => other,
+            });
         }
 
         let reply = self.verify_reply(member, &body, &sent)?;
+        // Whoever carries a reply chooses where it is read, so a refusal for the
+        // time is one here too, and its time is not kept.
+        if reply
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == crate::rpc::CLOCK_SKEW)
+        {
+            return Err(ChannelClientError::ClockSkew {
+                station_time: reply.station_time,
+            });
+        }
+        if let Some(at) = reply.station_time {
+            self.station_time.fetch_max(at, Ordering::Relaxed);
+        }
         if let Some(err) = reply.error {
             return Err(ChannelClientError::Method {
                 code: err.code,
@@ -414,15 +449,13 @@ impl ChannelClient {
         Ok(reply)
     }
 
-    /// POSTs raw `body` to `path` and returns `(status, body_bytes)`. Uses
-    /// `Connection: close` so the (possibly binary) response reads cleanly to EOF
-    /// without chunk parsing.
+    /// Uses `Connection: close` so the (possibly binary) response reads cleanly to EOF.
     async fn http_post(
         &self,
         path: &str,
         content_type: &str,
         body: &[u8],
-    ) -> Result<(u16, Vec<u8>), ChannelClientError> {
+    ) -> Result<(u16, Option<Vec<u8>>, Vec<u8>), ChannelClientError> {
         let connect = TcpStream::connect(&self.url);
         let mut stream = tokio::time::timeout(RESPONSE_TIMEOUT, connect)
             .await
@@ -485,7 +518,13 @@ impl ChannelClient {
             .and_then(|line| line.split_whitespace().nth(1))
             .and_then(|code| code.parse().ok())
             .ok_or(ChannelClientError::Malformed)?;
-        Ok((status, resp_body))
+        let sealed = head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case(SEALED_REPLY_HEADER)
+                .then(|| crate::core::unhex(value.trim()))
+                .flatten()
+        });
+        Ok((status, sealed, resp_body))
     }
 }
 
@@ -500,7 +539,7 @@ fn refusal(status: u16, body: &[u8]) -> ChannelClientError {
     match ChannelError::from_reason(body) {
         Some(ChannelError::NotPaired) => ChannelClientError::NotPaired,
         Some(ChannelError::Replay) => ChannelClientError::StaleNonce,
-        Some(ChannelError::StaleTimestamp) => ChannelClientError::ClockSkew,
+        Some(ChannelError::StaleTimestamp) => ChannelClientError::ClockSkew { station_time: None },
         Some(
             ChannelError::Sealed
             | ChannelError::Malformed

@@ -126,13 +126,15 @@ impl Member {
         let frame = sealed::open(&sealed_reply, self.key.secret_key(), TRANSPORT_CONTEXT).unwrap();
         let json = std::str::from_utf8(&frame[LENGTH_PREFIX..frame.len() - SIGNATURE]).unwrap();
         let head = format!(
-            "{{\"v\":2,\"nonce\":{},\"recipient\":\"{}\",\"request_hash\":\"{}\",\"error\":",
+            "{{\"v\":2,\"nonce\":{},\"recipient\":\"{}\",\"request_hash\":\"{}\",\"station_time\":",
             sent.nonce,
             hex(&self.key.public_key().to_bytes()),
             hex(&sent.request_hash),
         );
         json.strip_prefix(&head)
-            .and_then(|rest| rest.strip_suffix('}'))
+            .and_then(|rest| rest.split_once(",\"error\":"))
+            .filter(|(at, _)| at.parse::<i64>().is_ok())
+            .and_then(|(_, rest)| rest.strip_suffix('}'))
             .unwrap_or_else(|| panic!("`{method}` was not refused as expected: {json}"))
             .to_string()
     }

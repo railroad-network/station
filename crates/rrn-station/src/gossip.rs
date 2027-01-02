@@ -35,6 +35,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 use rrn_storage::log::StoredPayload;
+use rrn_storage::migrations;
 
 use crate::clock::Clock;
 use crate::core::{stored_from_parts, CoreHandle};
@@ -119,10 +120,13 @@ impl PeerGate {
 pub struct PeerHealth {
     /// Whether the most recent gossip round with this peer succeeded.
     pub reachable: bool,
-    /// Clock time of the last successful round, if any.
+    /// Clock time of the last round that could copy from the peer, if any.
     pub last_success_at: Option<i64>,
     /// Clock time this peer was last attempted.
     pub last_attempt_at: Option<i64>,
+    /// The peer's schema version while it is newer than this build reads, so
+    /// that this replica copies nothing from it.
+    pub newer_schema: Option<i64>,
 }
 
 /// Shared, in-memory connectivity snapshot the `status` RPC reports from.
@@ -184,6 +188,11 @@ impl ConnectivityState {
         self.adapter.lock().expect("adapter mutex").clone()
     }
 
+    fn note_schema(&self, peer: &str, newer_schema: Option<i64>) {
+        let mut map = self.peer_health.lock().expect("peer_health mutex");
+        map.entry(peer.to_string()).or_default().newer_schema = newer_schema;
+    }
+
     /// Records a round's outcome for `peer` and returns the reachability
     /// *transition* (`Some(true)` newly reachable, `Some(false)` newly unreachable,
     /// `None` unchanged) so the caller logs one `info` on a flip, not per round.
@@ -194,7 +203,8 @@ impl ConnectivityState {
         let was = entry.reachable;
         entry.last_attempt_at = Some(now);
         entry.reachable = ok;
-        if ok {
+        // Nothing is pulled from a newer peer, however well it answers.
+        if ok && entry.newer_schema.is_none() {
             entry.last_success_at = Some(now);
         }
         // A flip is a transition; so is the very first observation of a reachable
@@ -251,6 +261,8 @@ struct HandshakeParams {
 struct HandshakeResult {
     their_address: String,
     their_log_tail_seq: u64,
+    #[serde(default)]
+    schema: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -417,12 +429,14 @@ async fn dispatch_peer(
         "peer_handshake" => {
             // We log the peer's claimed address but don't act on it in Phase 0.
             let _params: Result<HandshakeParams, _> = serde_json::from_value(req.params.clone());
-            let (their_address, their_log_tail_seq) = core.handshake().await.unwrap_or_default();
+            let (their_address, their_log_tail_seq, schema) =
+                core.handshake().await.unwrap_or_default();
             reply(
                 req,
                 &HandshakeResult {
                     their_address,
                     their_log_tail_seq,
+                    schema,
                 },
             )
         }
@@ -483,6 +497,7 @@ pub async fn gossip_loop(
     let mut cursors: HashMap<String, u64> = HashMap::new();
     // Peers that refused us as a replica, so the refusal is warned once.
     let mut refused_by: HashSet<String> = HashSet::new();
+    let mut newer_peers: HashSet<String> = HashSet::new();
     loop {
         tokio::select! {
             _ = ticker.tick() => {
@@ -504,7 +519,22 @@ pub async fn gossip_loop(
                     let cursor = cursors.entry(peer.clone()).or_insert(1);
                     let outcome =
                         gossip_with_peer(peer, &our_address, &core, cursor, &shutdown).await;
-                    let ok = outcome.is_ok();
+                    let newer = outcome
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<NewerPeer>())
+                        .map(|newer| newer.0);
+                    let ok = outcome.is_ok() || newer.is_some();
+                    if ok {
+                        if newer.is_some() && newer_peers.insert(peer.clone()) {
+                            tracing::warn!(
+                                peer = %peer,
+                                "the peer is a newer build; copying nothing from it until this \
+                                 station is updated"
+                            );
+                        }
+                        connectivity.note_schema(peer, newer);
+                    }
                     if let Err(e) = &outcome {
                         tracing::debug!(peer = %peer, error = %e, "gossip round failed");
                     }
@@ -561,6 +591,12 @@ async fn gossip_with_peer(
         })?,
     )
     .await?;
+    if let Some(schema) = handshake
+        .schema
+        .filter(|schema| *schema > migrations::newest_known())
+    {
+        return Err(NewerPeer(schema).into());
+    }
     let tail = handshake.their_log_tail_seq;
 
     // A tail below what we already pulled means the peer's log shrank (a writer
@@ -670,6 +706,10 @@ async fn peer_call_within<T: for<'de> Deserialize<'de>>(
     rpc::PEER_NOT_ALLOWED
 )]
 struct PeerRefused;
+
+#[derive(Debug, thiserror::Error)]
+#[error("peer records schema version {0}, newer than this build has")]
+struct NewerPeer(i64);
 
 /// Resolves once `shutdown` reads `true` (never, if its sender is gone).
 async fn shutdown_signalled(shutdown: &mut tokio::sync::watch::Receiver<bool>) {

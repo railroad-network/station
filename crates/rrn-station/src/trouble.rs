@@ -20,6 +20,16 @@ pub const RESTORE_NOT_REVIEWED: &str =
     "restored from a backup and not yet reviewed: members are refused until you run `station \
      restore-review` and confirm it.";
 
+/// The warning on a replica whose writer at `peer` records schema version
+/// `theirs`.
+pub fn newer_writer(peer: &str, theirs: i64) -> String {
+    format!(
+        "the writer at {peer} is a newer build (schema version {theirs}, this station reads up to \
+         {}), so this replica has stopped copying it. Update this station.",
+        rrn_storage::migrations::newest_known()
+    )
+}
+
 /// The warnings that hold now, for a station whose ledger is `db`. `dirs` are
 /// the directories whose volumes it writes to; under the encrypted profile the
 /// ledger's container has a size of its own inside the volume that holds it. A

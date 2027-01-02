@@ -424,7 +424,7 @@ struct Authored<'a> {
 
 impl Authored<'_> {
     /// Checks, in order: the body is a record of `kind` that encodes back to
-    /// the same bytes, so that no part of what is signed is left unread; the
+    /// the same bytes, so that it holds no field this build does not know; the
     /// signature verifies; the signer is the record's author.
     fn open<T>(&self, kind: &str, author: fn(&T) -> Address) -> Result<T, RecordError>
     where

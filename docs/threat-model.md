@@ -425,8 +425,9 @@ of committed writes.
   anything in it is changed.
 - *Residual:* only a change that adds a migration is caught, so a new record
   kind or rule without one is not. Builds from before this check open anything.
-  A replica older than its writer copies the newer records into a database it
-  still accepts: the schema version does not travel with the log.
+  A writer's handshake names its ledger's schema version, and a replica that
+  reads less pulls nothing and says so in `status`; one from before that check
+  copies the newer records into a database it still accepts.
 - *Residual risk:* the hash chain proves *integrity and order within one log*,
   not *uniqueness* — two replicas can still fork (conflicting valid chains).
   Within a community this cannot happen by construction, because only the
@@ -4092,12 +4093,20 @@ channel.
   field-by-field change list, so a member sees what they are voting in. That list
   (`rrn_governance::compare`) compares what members would have: a number the
   software limits by the value in force, a setting fixed at founding as having no
-  effect, a list in another order as reordered, and text that looks like other
-  text with the odd characters written as code points. Two charters that differ
-  in nothing it can list are said to, not shown as unchanged.
-- *Residual risk (reading the change):* a word written wholly in look-alike
-  letters can pass unmarked, and so can two ASCII characters that look alike in
-  some typefaces (`l` and `I`). The change is still listed.
+  effect, and a list in another order as reordered. In changed text, a character
+  that draws nothing or passes for a plain one, and a letter out of place in its
+  word, are written as code points. Two charters that differ in nothing it can
+  list are said to, not shown as unchanged.
+- *Residual risk (reading the change):* the marking is a short rule, not a
+  table of every confusable character. It does not catch two ASCII characters
+  that look alike in some typefaces (`l` and `I`), another Latin letter that
+  nearly matches (a dotless i), punctuation variants, look-alikes from other
+  alphabets (Armenian, Lisu) written as whole words or set in a Greek or
+  Cyrillic word, Chinese characters or symbols that resemble a letter (丨, 〇)
+  set in a Latin word, or a whole word of Latin letters in a charter mostly
+  written in Cyrillic. The change is still listed. Some ordinary text is written
+  out too: fullwidth digits and Roman numerals, as in Japanese, and a short
+  Russian clause made only of letters that resemble Latin ones.
 - *Residual risk (TOFU):* founding is **trust-on-first-use** — the first Charter
   that clears its own founder threshold defines who the founders are, with no
   prior authority to check it against. Whoever publishes the genesis Charter for a
@@ -4712,9 +4721,11 @@ ending: the id, the canonical encoding (a field this build does not read is
 refused, not dropped), the signature and the author. `charter_amendment_open`
 compares a proposal's replacement Charter with the bytes the caller supplies,
 after checking that they hash to the `previous_hash` the author signed and
-encode back the same, so a station cannot pass off another Charter or hide a
-field from an older phone. It refuses rather than return an empty list for two
-Charters that differ.
+encode back the same, so a station cannot compare against a Charter the author
+did not name, or hide a field from an older phone. It refuses rather than return
+an empty list for two Charters that differ. Which Charter is in force is not in
+either argument: the caller checks that. The work grows in step with the size of
+the two Charters, which a hostile station chooses.
 
 *Residual:* the phone app calls neither yet. Until it does, it shows that a
 proposal replaces the Charter without showing what changes.
@@ -5041,6 +5052,16 @@ pipeline enforces.
   `/rpc` itself and prints the body of every other refusal, pairing included.
   It also prints the station address of a pairing offer that does not match its
   pin, before it checks the signature.
+- **Which clock is wrong.** *Threat:* a member refused for the time is sent to
+  fix the wrong clock, or a party on the path persuades them to set theirs to a
+  false one. *Mitigation (shipped):* a paired member whose request was out of
+  time gets the station's clock in a reply sealed to them, station-signed and
+  bound to that request, beside the unchanged refusal (ADR-0008, Clarification
+  2027-01-01); every sealed reply carries it, and `rrn wallet` keeps the latest
+  it has seen. Nobody else learns anything new. *Residual risk:* the station's
+  clock is what it is: a member can be told a wrong time truthfully, and a party
+  on the path can drop the header, which leaves the plain refusal. The phone app
+  does not read either yet.
 - **Redirects.** *Threat:* a host at the saved address redirects the request,
   and the client's platform sends it on to a URL of that host's choosing.
   *Planned mitigation (a client must):* not follow a redirect, and treat a 3xx

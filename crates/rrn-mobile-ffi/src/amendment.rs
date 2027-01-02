@@ -32,9 +32,12 @@ pub enum AmendmentError {
 /// An amendment compared with the Charter it replaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CharterAmendment {
-    /// Whether the replacement follows on from the replaced Charter and keeps
-    /// its founders and community. One that does not can never take effect.
-    pub chains: bool,
+    /// False for an amendment that can never take effect, whatever the vote:
+    /// one whose proposal or Charter breaks their own rules, or whose Charter
+    /// does not follow on from the replaced one keeping its founders and
+    /// community. True does not say the replaced Charter is still the one in
+    /// force.
+    pub can_take_effect: bool,
     /// What it changes, in a fixed order: see
     /// [`rrn_governance::compare::charter_changes`].
     pub changes: Vec<CharterChange>,
@@ -68,7 +71,7 @@ pub enum CharterEffect {
     AsWritten,
     /// A software limit: what is in force goes from `from` to `to`.
     InForce {
-        /// In force now.
+        /// In force under the replaced Charter.
         from: i64,
         /// In force after the amendment.
         to: i64,
@@ -78,14 +81,14 @@ pub enum CharterEffect {
         /// In force before and after.
         in_force: i64,
     },
-    /// No amendment can change it.
+    /// No amendment can change it: the founding Charter's value stands.
     FixedAtFounding,
     /// The same entries in another order.
     Reordered,
 }
 
-/// One field an amendment changes. Text that looks like other text but differs
-/// has the odd characters written out as `⟨U+0430⟩`.
+/// One field an amendment changes. In its text, a character that could pass for
+/// another or that a reader would not see is written out as `⟨U+0430⟩`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CharterChange {
     /// The Charter field's name.
@@ -104,13 +107,23 @@ pub struct CharterChange {
 /// opened. `replaced_charter_body` is a Charter's canonical bytes: the founding
 /// Charter's `body_hex`, or the `new_charter_body` of the amendment that put it
 /// in force. Where it came from does not matter, because it must hash to the
-/// `previous_hash` the author signed.
+/// `previous_hash` the author signed. Whether that Charter is the one in force
+/// is the caller's to check, against the `amends_charter_hash` it opened.
 pub fn charter_amendment_open(
     proposal_body: Vec<u8>,
     replaced_charter_body: Vec<u8>,
 ) -> Result<CharterAmendment, AmendmentError> {
     let proposal: Proposal =
         decode_exact(&proposal_body, GOV_PROPOSAL_KIND).ok_or(AmendmentError::Malformed)?;
+    // The station drops a proposal that fails these rules, whatever the vote.
+    let well_formed = Proposal::new(
+        proposal.author,
+        proposal.title,
+        proposal.body,
+        proposal.kind.clone(),
+        proposal.created_at,
+    )
+    .is_ok();
     let ProposalKind::CharterAmendment { new_charter } = proposal.kind else {
         return Err(AmendmentError::NotAnAmendment);
     };
@@ -132,7 +145,7 @@ pub fn charter_amendment_open(
         })
         .collect();
     Ok(CharterAmendment {
-        chains: check_amendment_chains(&new_charter, &replaced).is_ok(),
+        can_take_effect: well_formed && check_amendment_chains(&new_charter, &replaced).is_ok(),
         changes,
     })
 }

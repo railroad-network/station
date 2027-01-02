@@ -111,6 +111,19 @@ const MIGRATIONS: &[Migration] = &[
     },
 ];
 
+/// The newest schema version this build has.
+pub fn newest_known() -> i64 {
+    MIGRATIONS.last().map_or(0, |m| m.version)
+}
+
+/// The newest schema version `db` records.
+pub fn recorded_version(db: &Database) -> Result<i64> {
+    let version: Option<i64> =
+        db.conn()
+            .query_row("SELECT MAX(version) FROM _migrations", [], |row| row.get(0))?;
+    Ok(version.unwrap_or(0))
+}
+
 /// Applies every migration that has not yet been recorded, in order.
 ///
 /// Idempotent: a second call with no new migrations does nothing. Each migration
@@ -135,10 +148,8 @@ pub(crate) fn run_through(db: &Database, max_version: i64) -> Result<()> {
         ) STRICT;",
     )?;
 
-    let known = MIGRATIONS.last().map_or(0, |m| m.version);
-    let found: Option<i64> =
-        conn.query_row("SELECT MAX(version) FROM _migrations", [], |row| row.get(0))?;
-    if let Some(found) = found.filter(|found| *found > known) {
+    let (found, known) = (recorded_version(db)?, newest_known());
+    if found > known {
         return Err(Error::NewerBuild { found, known });
     }
 

@@ -15,6 +15,8 @@
 //!   sealed to the member;
 //! - one negative vector: a genuinely station-signed reply bound to a different
 //!   request hash, which a client must refuse;
+//! - a stale request's answer (ADR-0008 Clarification 2027-01-01): the plain
+//!   status and body, the header name, and the sealed reply it carries;
 //! - one sealed `ok` reply (sealing is randomized, so this sample is kept from
 //!   the committed file rather than regenerated; the test checks it opens to
 //!   the recorded frame with the member's key);
@@ -39,8 +41,8 @@ use rrn_station::core::{hex, unhex};
 use rrn_station::refusal::Refusal;
 use rrn_station::rpc_envelope::{
     frame_signed_request, frame_signed_response, parse_signed_request, request_hash,
-    request_payload_bytes, response_signed_message, ReplyBinding, RequestEnvelope,
-    ResponseEnvelope, ENVELOPE_V2, REQUEST_HASH_TAG, RESPONSE_SIGN_TAG,
+    request_payload_bytes, response_signed_message, ChannelError, ReplyBinding, RequestEnvelope,
+    ResponseEnvelope, ENVELOPE_V2, REQUEST_HASH_TAG, RESPONSE_SIGN_TAG, SEALED_REPLY_HEADER,
 };
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +90,15 @@ struct NegativeVector {
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct StaleVector {
+    status: u16,
+    body: String,
+    header: String,
+    reply: ReplyVector,
+    sealed_reply: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Fixture {
     #[serde(rename = "_comment")]
     comment: String,
@@ -107,6 +118,8 @@ struct Fixture {
     ok_reply: ReplyVector,
     err_reply: ReplyVector,
     negative: NegativeVector,
+    stale_request: StaleVector,
+    station_time_rule: String,
     /// One `ok_reply.frame` sealed to the member; randomized, kept across regens.
     sealed_ok_reply: String,
 }
@@ -150,7 +163,10 @@ fn reply_vector(station: &Keypair, response: &ResponseEnvelope) -> ReplyVector {
     }
 }
 
-fn build_fixture(sealed_ok_reply: String) -> Fixture {
+const ANSWERED_AT: i64 = 1_760_400_002;
+const STALE_AT: i64 = 1_760_403_600;
+
+fn build_fixture(sealed_ok_reply: String, sealed_stale_reply: String) -> Fixture {
     let member = keypair("member-seed");
     let station = keypair("station-seed");
     let envelope = request_envelope(&member, &station);
@@ -161,18 +177,35 @@ fn build_fixture(sealed_ok_reply: String) -> Fixture {
     assert_eq!(authenticated.request_hash, request_hash(&payload));
     let binding = ReplyBinding::for_request(&authenticated);
 
-    let ok = ResponseEnvelope::ok(&binding, "{\"balance_centi\":2400}".into());
-    let err = ResponseEnvelope::err(&binding, Refusal::method_not_found("method not found"));
+    let timed = |mut reply: ResponseEnvelope, at| {
+        reply.station_time = Some(at);
+        reply
+    };
+    let ok = timed(
+        ResponseEnvelope::ok(&binding, "{\"balance_centi\":2400}".into()),
+        ANSWERED_AT,
+    );
+    let err = timed(
+        ResponseEnvelope::err(&binding, Refusal::method_not_found("method not found")),
+        ANSWERED_AT,
+    );
+    let stale = timed(
+        ResponseEnvelope::err(&binding, Refusal::clock_skew(STALE_AT)),
+        STALE_AT,
+    );
     let other_request = ReplyBinding {
         request_hash: request_hash(b"a different request payload"),
         ..binding
     };
-    let negative = ResponseEnvelope::ok(&other_request, "{\"balance_centi\":2400}".into());
+    let negative = timed(
+        ResponseEnvelope::ok(&other_request, "{\"balance_centi\":2400}".into()),
+        ANSWERED_AT,
+    );
 
     Fixture {
         comment: "Channel envelope v2: replies bound to their request and recipient \
             (ADR-0008 Clarification 2026-10-14, Part B). Byte strings are lowercase hex. \
-            Deterministic except sealed_ok_reply; regenerate with RRN_REGEN=1."
+            Deterministic except the two sealed samples; regenerate with RRN_REGEN=1."
             .to_string(),
         member_seed: hex(&derive("member-seed")),
         member_pk: hex(&member.public_key().to_bytes()),
@@ -226,6 +259,20 @@ fn build_fixture(sealed_ok_reply: String) -> Fixture {
             expect: "request mismatch".to_string(),
             reply: reply_vector(&station, &negative),
         },
+        stale_request: StaleVector {
+            status: 401,
+            body: ChannelError::StaleTimestamp.as_str().to_string(),
+            header: SEALED_REPLY_HEADER.to_string(),
+            reply: reply_vector(&station, &stale),
+            sealed_reply: sealed_stale_reply,
+        },
+        station_time_rule: "station_time is the station's clock in Unix seconds when it signed \
+            the reply. Keep the latest seen from the paired station in a reply to a request it \
+            accepted. The time in a refusal for the time (error code -32013, wherever the reply \
+            arrives) does not count and is never a verdict on a record. A later time more than \
+            300 s before the one kept means the station's clock went back, or was fast before \
+            and has been put right"
+            .to_string(),
         sealed_ok_reply,
     }
 }
@@ -251,16 +298,24 @@ fn bytes(h: &str) -> Vec<u8> {
 fn cross_platform_channel_fixture_is_stable() {
     if std::env::var("RRN_REGEN").is_ok() {
         let member = keypair("member-seed");
-        let ok_frame = bytes(&build_fixture(String::new()).ok_reply.frame);
-        let sealed = sealed::seal(&member.public_key(), &ok_frame, TRANSPORT_CONTEXT)
-            .unwrap()
-            .to_bytes();
-        std::fs::write(fixture_path(), serialize(&build_fixture(hex(&sealed)))).unwrap();
+        let unsealed = build_fixture(String::new(), String::new());
+        let seal = |frame: &str| {
+            let sealed = sealed::seal(&member.public_key(), &bytes(frame), TRANSPORT_CONTEXT);
+            hex(&sealed.unwrap().to_bytes())
+        };
+        let fixture = build_fixture(
+            seal(&unsealed.ok_reply.frame),
+            seal(&unsealed.stale_request.reply.frame),
+        );
+        std::fs::write(fixture_path(), serialize(&fixture)).unwrap();
         return;
     }
     let committed_text = std::fs::read_to_string(fixture_path()).unwrap_or_default();
     let committed: Fixture = serde_json::from_str(&committed_text).expect("committed fixture");
-    let generated = serialize(&build_fixture(committed.sealed_ok_reply.clone()));
+    let generated = serialize(&build_fixture(
+        committed.sealed_ok_reply.clone(),
+        committed.stale_request.sealed_reply.clone(),
+    ));
     assert_eq!(
         committed_text, generated,
         "fixture drift — regenerate with RRN_REGEN=1 cargo test -p rrn-station \
@@ -295,8 +350,20 @@ fn committed_vectors_verify_through_the_client() {
         .expect("the ok reply answers the request");
     assert_eq!(reply.result.as_deref(), Some("{\"balance_centi\":2400}"));
 
+    let stale = client
+        .verify_reply(&member, &bytes(&f.stale_request.sealed_reply), &sent)
+        .expect("the stale reply answers the request");
+    assert_eq!(stale.station_time, Some(STALE_AT));
+    let reason = stale.error.unwrap().reason;
+    assert_eq!(reason.as_deref(), Some("station.clock_skew"));
+
     // Every recorded frame's signed message is the tag followed by its JSON.
-    for r in [&f.ok_reply, &f.err_reply, &f.negative.reply] {
+    for r in [
+        &f.ok_reply,
+        &f.err_reply,
+        &f.negative.reply,
+        &f.stale_request.reply,
+    ] {
         let mut tagged = f.response_sign_tag.as_bytes().to_vec();
         tagged.extend_from_slice(&bytes(&r.json_bytes));
         assert_eq!(hex(&tagged), r.signed_message);

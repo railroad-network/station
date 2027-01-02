@@ -219,3 +219,58 @@ async fn replica_converges_on_a_log_longer_than_one_page() {
     replica.shutdown().await;
     writer.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_stops_copying_a_writer_with_a_newer_ledger_format() {
+    let dir_w = tempfile::tempdir().unwrap();
+    let dir_r = tempfile::tempdir().unwrap();
+    Station::init(dir_w.path(), PASSPHRASE).unwrap();
+    Station::init(dir_r.path(), PASSPHRASE).unwrap();
+    write_writer_config(dir_w.path());
+    let writer = open(dir_w.path()).await;
+
+    rusqlite::Connection::open(dir_w.path().join(DB_FILE))
+        .unwrap()
+        .execute(
+            "INSERT INTO _migrations (version, applied_at, checksum) VALUES (999, 0, x'')",
+            [],
+        )
+        .unwrap();
+    let on_writer = UnixClient::new(writer.socket_path());
+    let me = on_writer
+        .call("whoami", serde_json::json!({}))
+        .await
+        .unwrap();
+    on_writer
+        .call(
+            "vouch",
+            serde_json::json!({ "subject": me["address"], "statement": "self" }),
+        )
+        .await
+        .unwrap();
+
+    write_replica_config(dir_r.path(), writer.peer_addr().port());
+    let replica = open(dir_r.path()).await;
+    let on_replica = UnixClient::new(replica.socket_path());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = on_replica
+            .call("status", serde_json::json!({}))
+            .await
+            .unwrap();
+        if status["warnings"].to_string().contains("newer build") {
+            // Reached, and nothing copied from it.
+            let peer = &status["connectivity"]["peers"][0];
+            assert_eq!(peer["reachable"], true, "{status}");
+            assert!(peer["last_success_at"].is_null(), "{status}");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{status}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(log_content_set(&dir_r.path().join(DB_FILE)).is_empty());
+
+    replica.shutdown().await;
+    writer.shutdown().await;
+}

@@ -92,6 +92,16 @@
     },
     {
       "methods": [
+        "any"
+      ],
+      "params": {
+        "station_time": "unix seconds"
+      },
+      "reason": "station.clock_skew",
+      "sentence": "This phone’s clock and your station’s are more than five minutes apart. Your station says {station_time}."
+    },
+    {
+      "methods": [
         "submit_proposal",
         "cert_request"
       ],

@@ -58,6 +58,7 @@ const fn with_params(
 
 const CENTI: &str = "centicommons";
 const COUNT: &str = "count";
+const UNIX_TIME: &str = "unix seconds";
 const BYTES: &str = "bytes";
 
 const PAY: &str = "submit_proposal";
@@ -123,6 +124,9 @@ const ENTRIES: &[Entry] = &[
     with_params("station.write_allowance_exhausted", WAITS,
         &[("retry_after_secs", SECONDS)],
         "You have sent your station as much as it takes from one member for now. Try again later. You can still confirm, dispute and vote."),
+    with_params("station.clock_skew", &["any"],
+        &[("station_time", UNIX_TIME)],
+        "This phone’s clock and your station’s are more than five minutes apart. Your station says {station_time}."),
     with_params("ledger.bad_nonce", &[PAY, CERT],
         &[("expected", COUNT), ("got", COUNT)],
         "This arrived out of order. Try again. If that fails, send anything still waiting, sync with your station, then try again."),
