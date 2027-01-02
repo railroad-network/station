@@ -84,9 +84,11 @@ to contest a payment
 ([ADR-0011](adr/0011-oracle-tier-model-phase-1.md), clarification). The community
 decides first: by a statute where one can be voted, and otherwise by the founders
 together before members start trading. Then tell everyone the new times. Only
-then does the operator set them, in seconds, in `config.toml` (§1.3), and restart
-the station. Set them longer than the defaults, never shorter, and Tier 1 no
-longer than Tier 2. The station does not check either rule.
+then does the operator set them, in seconds, and restart the station.
+`config.toml` (§1.3) already has a `[settlement]` section: change the two numbers
+in it, and do not add a second section, which stops the station from starting.
+Set them longer than the defaults, never shorter, and Tier 1 no longer than Tier
+2. The station does not check either rule.
 
 ```toml
 [settlement]
@@ -223,7 +225,9 @@ advertise = true             # announce the station on the LAN (mDNS) so phones 
 [timers]
 sweep_interval_secs = 30
 
-# [settlement] uses per-tier defaults: Tier 1 = 24h, Tier 2 = 48h.
+[settlement]
+tier1_window_seconds = 86400    # 24 hours to contest a payment
+tier2_window_seconds = 172800   # 48 hours for a Tier-2 amount
 
 # How much one member can make the station store (ADR-0054). These are the
 # defaults: 4 MiB at once, and 1 MiB back each day.
@@ -976,7 +980,7 @@ the machine, so two machines can share a second place. Nothing is deleted: a
 file is replaced a month later, and only by a newer complete one. Each is about
 the size of the ledger, so keep room for 31. A machine that was off at 02:30
 backs up when it next starts, and a run that fails is tried again every ten
-minutes for two hours. The script it runs is
+minutes until one succeeds. The script it runs is
 [`deploy/linux/backup.sh`](../deploy/linux/backup.sh). (If you set the service up
 before the timer existed: `sudo systemctl enable --now rrn-backup.timer`.)
 
@@ -988,6 +992,7 @@ These lines mount it for `railroad`, now and after every reboot:
 
 ```sh
 lsblk -f                        # find the stick's UUID
+sudo umount /dev/<partition>    # if the desktop opened it; "not mounted" is fine
 echo 'UUID=<uuid> /mnt/stick auto uid=railroad,nofail 0 0' | sudo tee -a /etc/fstab
 sudo mkdir -p /mnt/stick && sudo systemctl daemon-reload && sudo mount -a
 echo 'RRN_BACKUP_COPY_TO=/mnt/stick' | sudo tee /etc/railroad/backup.conf
@@ -1006,15 +1011,14 @@ echo 'RRN_BACKUP_COPY_TO=<user>@<host>:rrn-backups' | sudo tee /etc/railroad/bac
 Then run it once and look:
 
 ```sh
-sudo systemctl start rrn-backup
+sudo systemctl restart rrn-backup   # runs now, even while a retry is waiting
 sudo -iu railroad rrn status     # last nightly backup: 0 h ago, copied to …
 ```
 
 **When it fails**, `sudo journalctl -u rrn-backup -n 20` says why, and `rrn
 status` goes on showing the age of the last backup that finished, marked
-`OVERDUE` after 36 hours. After two hours of tries `systemctl --failed` lists
-it; run `sudo systemctl reset-failed rrn-backup` before you start it by hand.
-Nothing tells you unless you look, so look at `rrn status` every week.
+`OVERDUE` after 36 hours. Nothing tells you unless you look, so look at `rrn
+status` every week.
 
 **What protects the copy.** The archive is encrypted under the station passphrase
 (and to the station key, for key recovery, §4.2), so the second place needs no
@@ -1287,7 +1291,8 @@ testable key ceremony; a community that wants a smaller privileged surface can r
 the ceremony as root interactively instead of via a service account.
 
 **Turn it on — one-way migration.** Take a backup first, stop the service
-(`sudo systemctl stop rrn-station rrn-backup.timer`), then migrate. You need each key-holder's
+(`sudo systemctl stop rrn-station rrn-backup.timer rrn-backup.service`),
+then migrate. You need each key-holder's
 `rrn1…` address (they read it from their wallet app), and every key-holder must
 be present, with their phone, for the whole command:
 
@@ -1366,7 +1371,8 @@ each unlock.
 rrn-backup`. Its local copies go on a separate drive, not in the volume, which
 the ledger would have to share with them, and not on the root filesystem, which
 `station backup` refuses: add `RRN_BACKUP_DIR=/mnt/stick/backups` as a line of
-`/etc/railroad/backup.conf` (§4.1 mounts the stick). Then
+`/etc/railroad/backup.conf` (§4.1 mounts the stick). `RRN_BACKUP_COPY_TO` must
+then name a different drive or another machine, or be removed. Then
 `sudo systemctl start rrn-backup.timer`. It fails while the volume is locked.
 The SSH key of §4.1 stays on the unencrypted disk, so whoever takes the machine
 can read or delete the copies in that account.
@@ -2276,7 +2282,7 @@ rrn governance charter            # the effective Charter
 
 # safety net
 station backup [--out <file>]     # encrypted archive; safe while running
-sudo systemctl start rrn-backup   # Linux: run the nightly backup now (§4.1)
+sudo systemctl restart rrn-backup # Linux: run the nightly backup now (§4.1)
 station restore <archive> [--force]
 station recovery setup --threshold K --holder <addr> …   # arm; prints shard QRs
 station recovery status | show-shard <addr>

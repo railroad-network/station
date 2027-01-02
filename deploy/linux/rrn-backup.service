@@ -2,10 +2,9 @@
 Description=Back up the Railroad Network station
 After=network-online.target
 Wants=network-online.target
-# A failed run is tried again for two hours: at boot a drive may not be mounted
-# yet, or the other machine not awake.
-StartLimitIntervalSec=12h
-StartLimitBurst=12
+# A failed run is tried again until one succeeds. A start limit would also turn
+# away the next night's run.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot

@@ -69,11 +69,8 @@ record=/var/lib/railroad/.railroad/station/last-backup
 name=station-backup-$(cut -c1-8 /etc/machine-id)-day-$(date +%d).rrnbak
 copy_to() { echo "RRN_BACKUP_COPY_TO=$1" | sudo tee /etc/railroad/backup.conf >/dev/null; }
 status_says() { sudo -iu railroad rrn status | grep "^last nightly backup: $1"; }
-back_up() {
-    sudo systemctl stop rrn-backup
-    sudo systemctl reset-failed rrn-backup 2>/dev/null || true
-    sudo systemctl start rrn-backup
-}
+# `restart` runs it now even while a retry is waiting, where `start` would wait.
+back_up() { timeout 60 sudo systemctl restart rrn-backup; }
 
 status_says "none recorded" || fail "status reports a backup before there was one"
 
@@ -94,6 +91,9 @@ for nowhere in /var/tmp /mnt/missing mnt/second -n:x railroad@127.0.0.1:nowhere;
     if back_up; then fail "a backup that could not be copied to $nowhere succeeded"; fi
     [ "$(sudo cat "$record")" = "$before" ] || fail "a failed copy to $nowhere was recorded"
 done
+printf 'RRN_BACKUP_DIR=/mnt/second/local\nRRN_BACKUP_COPY_TO=/mnt/second\n' |
+    sudo tee /etc/railroad/backup.conf >/dev/null
+if back_up; then fail "a copy beside the local backups counted as a second place"; fi
 
 # A failed run tries again by itself. The wait is cut short for this.
 sudo mkdir -p /etc/systemd/system/rrn-backup.service.d

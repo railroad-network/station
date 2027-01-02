@@ -19,7 +19,7 @@ case $to in
 /*)
     # An unplugged drive leaves an empty folder on this disk behind.
     if [ ! -d "$to" ] || [ "$(device "$to")" = "$(device "$data_dir")" ] ||
-        [ "$(device "$to")" = "$(device /)" ]; then
+        [ "$(device "$to")" = "$(device /)" ] || [ "$(device "$to")" = "$(device "$dir")" ]; then
         echo "$to is not a folder on another drive, so nothing was copied: is the drive mounted?" >&2
         exit 1
     fi
