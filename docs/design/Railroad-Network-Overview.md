@@ -571,6 +571,17 @@ A powerful faction could file a stream of small disputes against someone to grin
 
 Federation is where individual communities become something larger than themselves. Federation is not merger. Communities agree to a shared communication protocol, shared identity standard, shared credit unit, minimum rights floor, and inter-community dispute resolution interface. Everything else remains locally sovereign.
 
+> **Open design problem — signed records that do not name what they follow
+> (2027-01-02).** A contract names its listing and its inquiry by content id,
+> but not the listing's text, and a listing's edit does not name the edit before
+> it. Inside one community the order of the log settles both: the station's word
+> on order is what every window and electorate already rests on (ADR-0020,
+> ADR-0022), and both parties can read the signed records with their positions.
+> A community reading another's records without its log has no such order. It
+> cannot tell which text a contract was agreed on, or detect edits served out of
+> order. Settle this before one community relies on another's market records
+> (ADR-0032). Either link changes a signed format.
+
 ### 8.1 The Federation as Protocol
 
 The closest technical analogy is email. Gmail and Outlook are completely different systems that interoperate because both speak SMTP. Railroad Network's federation protocol is SMTP for community interoperability — a standard at the boundary that allows any compliant node to communicate without knowing how the other side works internally.
