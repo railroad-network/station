@@ -44,12 +44,12 @@ numbering ("Phase 2" = federation). Now: Phase 2 = single-community resilience, 
 multi-community federation. ADRs 0001–0016 and the 2026-08 audit keep the old numbering as
 written; the threat model, design overview, and docs site use the new one.
 
-Two internal AI-assisted security reviews are done: `docs/security/audit-2026-08.md`
-(Phase 0–1 surface, no High-severity findings) and `docs/security/audit-2026-10.md`
-(everything through Phase 2 at `791db58`: **5 High**, 20 Medium, 15 Low, 1 Info). All
-five High findings are fixed; fixes for the rest are in progress, and a finding with no
-dated fix Update in the report is still open. The Phase 2 surface also has a
-red-team checklist (`docs/security/phase-2-redteam.md`); the independent professional
+Two internal AI-assisted security reviews are done: `docs/security/audit-2026-08.md` (Phase
+0–1 surface, no High-severity findings) and `docs/security/audit-2026-10.md` (everything
+through Phase 2 at `791db58`: **5 High**, 20 Medium, 15 Low, 1 Info). All five High findings
+are fixed. Most of the rest are too; what is still open is what each finding's last dated
+Update leaves open, and a finding with no dated fix Update is open. The Phase 2 surface also
+has a red-team checklist (`docs/security/phase-2-redteam.md`); the independent professional
 audit is still pending. **Do not use with real value.**
 
 **The docs site.** The human-facing documentation is an mdBook in the sibling repo
@@ -93,9 +93,10 @@ station/
 │   ├── adr/                    # ADRs, MADR format — the locked-decision record
 │   ├── threat-model.md         # living STRIDE document, grown per milestone
 │   ├── security/               # audit-2026-08.md, audit-2026-10.md, phase-2-redteam.md
-│   ├── spec/                   # wire formats: qr-payloads, dtn-bundles, sealed-delivery, sms-carrier, vmk-boot-ceremony
+│   ├── spec/                   # wire formats: pairing, qr-payloads, dtn-bundles, sealed-delivery, sms-carrier, vmk-boot-ceremony; rpc-error-reasons (reason codes)
 │   ├── community-setup.md      # operator runbook (Parts 1–6 + command appendix)
 │   ├── background-reliability.md   # phones syncing when the app is closed, per vendor
+│   ├── lora-field-acceptance-runbook.md   # the LoRa range test, step by step
 │   ├── lora-radio-bringup.md   # RNode LoRa radio from unflashed hardware to station traffic
 │   └── phase-2-exit-evidence.md    # the 72h simulation + the Phase 2 exit statement
 ├── crates/
@@ -112,14 +113,14 @@ station/
 │   ├── rrn-mobile-ffi/         # uniffi surface for the mobile repo: crypto/identity + DTN/bundles/certs + recovery ceremony
 │   ├── rrn-station/            # `station` daemon: core, RPC, mobile server, DTN loop, Reticulum sidecar, SMS relay, backup/recovery, at-rest encryption
 │   └── rrn-cli/                # `rrn` binary: operator console, `rrn paper` courier tools, `rrn wallet` member wallet (ADR-0028)
-├── tests/                      # cross-crate integration tests
 ├── fuzz/                       # cargo-fuzz targets (own nightly workspace)
 └── scripts/                    # demos (phase-0, phase-2-{paper,wallet,outage}), drill-seizure-recovery, field-test-lora, test-{deep,timings}, target-hygiene, install-hooks
 ```
 
-Layered dependencies: `rrn-crypto` → `rrn-storage` → `rrn-identity` → `rrn-ledger` →
-{`rrn-reputation`, `rrn-governance`, `rrn-marketplace`} → `rrn-dispute` → `rrn-station` /
-`rrn-cli`. `rrn-crypto` must never depend on other `rrn-*` crates — it's the audit boundary.
+Layered dependencies: `rrn-crypto` → `rrn-storage` → `rrn-identity` → `rrn-protocol` →
+`rrn-ledger` → `rrn-reputation` → {`rrn-governance`, `rrn-marketplace`, `rrn-dispute`} →
+`rrn-station` → `rrn-cli`. `rrn-crypto` must never depend on other `rrn-*` crates — it's the
+audit boundary.
 
 ## Locked technical decisions
 
@@ -287,8 +288,9 @@ is dated in `fuzz/rust-toolchain.toml`.
 
 ## Conventions
 
-- **No `unsafe` outside `rrn-crypto`** — a workspace-wide lint. This is the point of choosing
-  Rust for the audit-everything posture.
+- **No `unsafe` outside `rrn-crypto`** — an attribute in each crate root, not a workspace
+  lint. `rrn-mobile-ffi` cannot carry it (generated bindings); `rrn-dispute` lacks it and
+  should. This is the point of choosing Rust for the audit-everything posture.
 - **ADRs**: every locked design decision gets `docs/adr/NNNN-kebab-case-title.md` (MADR
   format). ADRs are append-only — a changed decision gets a new ADR that supersedes the old
   one, not an edit.
@@ -304,7 +306,7 @@ is dated in `fuzz/rust-toolchain.toml`.
   (the mobile repo verifies byte-identical encodings).
 - **Testing layers**: unit tests per crate; `proptest` for anything with algebraic structure
   (CRDT merge laws, sign/verify roundtrips, canonicalization stability); cross-crate
-  integration tests in `/tests`.
+  integration tests in `crates/rrn-station/tests/`.
 - **Commits**: lightweight conventional commits.
 - **No Claude session links**: never put a `claude.ai/code/session_...` link in a PR
   description, commit message, or any file. The "Generated with Claude Code" attribution
@@ -373,8 +375,8 @@ is dated in `fuzz/rust-toolchain.toml`.
 - **Established member** — anchored composite reputation ≥ 2.0 (`BAND_MEMBER_MIN`); the
   governance electorate and jury pool. Below 3 established members the community is in
   **bootstrap grace** (ADR-0015).
-- **PN-Counter / OR-Set / LWW-Register** — the CRDTs in `rrn-storage::crdt`; balances are a
-  PN-Counter derived from settlement records. Reputation is *not* a synced CRDT — it is
-  recomputed from the log (ADR-0009).
+- **PN-Counter / OR-Set / LWW-Register** — the CRDTs in `rrn-storage::crdt`; balances use
+  none of them: each is folded from settlement records and contract charges on the log.
+  Reputation is *not* a synced CRDT — it is recomputed from the log (ADR-0009).
 - **Append-only log** — hash-chained signed log (`rrn-storage::log`); the source of truth.
   CRDT state is derived from replaying it, never the reverse.

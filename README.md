@@ -8,8 +8,8 @@
 > with real value: the 90-day community pilot, two human-gated hardware
 > sign-offs, and an independent professional security audit. The second
 > internal AI-assisted review (October 2026) found five High-severity issues.
-> All five are fixed, and fixes for its Medium and Low findings are in progress
-> (see [Audit status](#audit-status)).
+> All five are fixed. Most of its Medium and Low findings are fixed too, and the
+> report names what is still open (see [Audit status](#audit-status)).
 > **Do not use with real value.**
 
 **Railroad Network** is a platform for self-organizing communities: a
@@ -89,8 +89,8 @@ in [`scripts/`](scripts/) or an integration test.
   with `rrn wallet dispute`. The phone app does this from its next release; an
   app built before 2027-01-01 cannot list a case to rule on or vote on.
 - **Pilot readiness**: encrypted station backup and restore, station key
-  recovery through member-held shards (ADR-0016), a signed sideloadable
-  Android release, and operator runbooks.
+  recovery through member-held shards (ADR-0016), and operator runbooks. No
+  version of the Android app has been published yet.
 
 ### Resilience (Phase 2)
 
@@ -158,8 +158,9 @@ here:
   readable by whoever holds them; a voucher or a note shows who paid whom, how
   much and the memo. There is no forward secrecy: whoever later gets the
   station's key opens every delivery they kept.
-- **No per-member rate limiting** on any surface. Accepted at pilot scale
-  behind the pairing gate.
+- **Nothing limits how often one member may call the station.** Accepted at pilot
+  scale behind the pairing gate. What one member can make it store is limited, by
+  a daily allowance (ADR-0054).
 - **Android only, sideloaded. No iOS. No release binaries or crates.io
   publication.** Source-only, on purpose.
 - **No independent audit.**
@@ -240,8 +241,8 @@ The phone-side install guide is the mobile repo's
 
 ## Audit status
 
-**Two internal AI-assisted reviews complete, fixes for the second in
-progress; independent professional audit pending.**
+**Two internal AI-assisted reviews complete, with parts of some Medium and Low
+findings of the second still open; independent professional audit pending.**
 
 The **October 2026 review**, performed on 2026-10-02 at commit
 [`791db58`](https://github.com/railroad-network/station/commit/791db58), is the
@@ -249,17 +250,17 @@ first to cover the resilience surface Phase 2 added: delay-tolerant submission,
 headroom certificates and equivocation, the admission clock, emergency
 governance, the radio and SMS carriers, paper tools, the `rrn wallet` member
 wallet, at-rest encryption, the writer/replica split, and member key recovery.
-It reported **five High-severity findings**, with 20 Medium, 15 Low, and 1
-Info. The Highs: a malformed unauthenticated pairing request halts the writer;
-one member's contract can make the charge sweep loop without bound; negative
-prices are accepted; the delay-tolerant door admits debits from keys that were
-never enrolled; and established standing can be manufactured in one settlement
-window. Six findings were reproduced by running a test. **All five High
-findings are fixed.** A finding with no dated fix update in the report is still
-open. The full report, with a failure scenario per finding
-and a remediation order, is
-[`docs/security/audit-2026-10.md`](docs/security/audit-2026-10.md); each
-finding gets a dated update there when its fix merges.
+It reported **five High-severity findings**, with 20 Medium, 15 Low, and 1 Info.
+The Highs: a malformed unauthenticated pairing request halts the writer; one
+member's contract can make the charge sweep loop without bound; negative prices
+are accepted; the delay-tolerant door admits debits from keys that were never
+enrolled; and established standing can be manufactured in one settlement window.
+Six findings were reproduced by running a test. **All five High findings are
+fixed.** A finding with no dated fix update in the report is still open, and an
+update that fixes only a part says what is left. The full report, with a failure
+scenario per finding and a remediation order, is
+[`docs/security/audit-2026-10.md`](docs/security/audit-2026-10.md); each finding
+gets a dated update there when its fix merges.
 
 The **August 2026 review**, a full-workspace security review, was performed on 2026-08-25 at
 commit [`f59271c`](https://github.com/railroad-network/station/commit/f59271c),
