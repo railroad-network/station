@@ -786,9 +786,20 @@ the network runs a **bootstrap grace** (ADR‑0015): while the community has
 fewer than three established members, the electorate is the founders plus
 whoever is established. Your founders *are* the functioning government of the
 early community — for at least those first 49 days — and the app shows a
-banner while this grace is active. Choose founders accordingly: three to five
-trusted people, each with their own phone, is a good shape for a ~20-person
-pilot. A founder signs the Charter in the app. `rrn wallet` cannot sign it.
+banner while this grace is active.
+
+**Name five founders, each with their own phone.** A founder signs the Charter
+on their phone (`rrn wallet` cannot sign one). A proposal is published only when
+three eligible members besides its author co-sign it, or all the others where
+fewer than four are eligible. While the founders hold the vote, a founder keeps
+their seat and counts towards that number even when their key is lost for good,
+and no command takes the seat away. So with three founders, one lost key leaves
+one person to co-sign where two are needed; with four, two where three are
+needed. Such a community can publish no proposal until other members become
+established, which takes at least 49 days. Five founders survive one lost key,
+not two. Have each founder set up their recovery circle at once (§2.2), so that
+a lost phone need not mean a lost key. The station's own address, if you add it
+(below), is not one of the five.
 
 **Vouch early.** A vouch from someone who has no standing yet waits, and
 starts by itself once they are vouched for and reach 2.0 (ADR‑0050), so nobody
@@ -837,7 +848,10 @@ rrn governance charter-begin \
   --right "Any member may contest a transaction" \
   --founder <station-rrn1-address> \
   --founder <alice-phone-rrn1-address> \
-  --founder <bob-phone-rrn1-address>
+  --founder <bob-phone-rrn1-address> \
+  --founder <carol-phone-rrn1-address> \
+  --founder <dan-phone-rrn1-address> \
+  --founder <erin-phone-rrn1-address>
 ```
 
 (Founder addresses: each member can read theirs off their app; paired phones
