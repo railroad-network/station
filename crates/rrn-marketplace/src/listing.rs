@@ -42,7 +42,7 @@ use thiserror::Error;
 /// Discriminant string carried in a listing's canonical CBOR. Also a schema
 /// version marker: a later listing shape takes a new tag rather than silently
 /// reinterpreting these bytes.
-pub(crate) const LISTING_KIND: &str = "rrn.marketplace.listing.v1";
+pub const LISTING_KIND: &str = "rrn.marketplace.listing.v1";
 
 /// The controlled category vocabulary (ADR-0010).
 ///

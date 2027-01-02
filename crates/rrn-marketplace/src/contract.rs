@@ -72,8 +72,9 @@ use crate::Result;
 
 /// Discriminant strings carried in the `kind` field of each record's canonical
 /// CBOR, so replay can tell the record types apart unambiguously.
-pub(crate) const CONTRACT_KIND: &str = "rrn.marketplace.service_contract.v1";
-pub(crate) const TERMINATION_KIND: &str = "rrn.marketplace.contract_termination.v1";
+pub const CONTRACT_KIND: &str = "rrn.marketplace.service_contract.v1";
+/// The `kind` this record names itself by.
+pub const TERMINATION_KIND: &str = "rrn.marketplace.contract_termination.v1";
 
 /// Seconds in a day — notice periods are stated in days, applied in seconds.
 const SECS_PER_DAY: i64 = 86_400;

@@ -5118,6 +5118,8 @@ pipeline enforces.
   |---|---|
   | `balance`, `transactions`, `next_nonce` | nothing |
   | `signed_record`, a payment by its id | nothing, unless the reader is a juror or voter on its open dispute |
+  | `signed_record`, an inquiry or a service contract by its id | nothing, unless the reader is a party: then the opening, messages and close, or the contract and its termination, as signed |
+  | `signed_record`, a listing by its id | while it has never been edited, what its view shows, as signed. An edited listing's creation and edits, which show what it said and asked before, go only to its provider and to members with an inquiry on it |
   | `subscribe` events | nothing: a member's events are their own |
   | contracts and inquiries | nothing, unless the reader is a party |
   | vouches and vouch counts, own standing, outbox chain, receipts, certificates | nothing: the signer's own |

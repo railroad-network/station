@@ -79,9 +79,11 @@ use crate::Result;
 
 /// Discriminant strings carried in the `kind` field of each record's canonical
 /// CBOR, so replay can tell the record types apart unambiguously.
-pub(crate) const OPENED_KIND: &str = "rrn.marketplace.inquiry_opened.v1";
-pub(crate) const MESSAGE_KIND: &str = "rrn.marketplace.inquiry_message.v1";
-pub(crate) const CLOSED_KIND: &str = "rrn.marketplace.inquiry_closed.v1";
+pub const OPENED_KIND: &str = "rrn.marketplace.inquiry_opened.v1";
+/// The `kind` this record names itself by.
+pub const MESSAGE_KIND: &str = "rrn.marketplace.inquiry_message.v1";
+/// The `kind` this record names itself by.
+pub const CLOSED_KIND: &str = "rrn.marketplace.inquiry_closed.v1";
 
 /// How long an inquiry may sit without activity before the station's sweep
 /// closes it as [`Expired`](InquiryOutcome::Expired): seven days.
