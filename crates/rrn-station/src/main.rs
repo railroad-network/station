@@ -145,6 +145,17 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// After a restore, list the keys that can act and say how to shut out
+    /// again what the backup has forgotten. Members' phones and carried
+    /// deliveries are refused until you confirm the list.
+    RestoreReview {
+        /// Let members in, after showing the list and asking.
+        #[arg(long)]
+        confirm: bool,
+        /// Do not ask; for scripts.
+        #[arg(long, requires = "confirm")]
+        yes: bool,
+    },
     /// Manage key recovery: split the station key across trusted holders so a
     /// threshold of them can restore it after a lost passphrase (ADR-0016).
     Recovery {
@@ -254,6 +265,13 @@ fn main() -> Result<()> {
     init_tracing();
     let cli = Cli::parse();
     let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+    let station_command = match &cli.data_dir {
+        Some(dir) if dir.to_string_lossy().contains(' ') => {
+            format!("station --data-dir '{}'", dir.display())
+        }
+        Some(dir) => format!("station --data-dir {}", dir.display()),
+        None => "station".to_string(),
+    };
 
     match cli.command.unwrap_or(Command::Run) {
         Command::Init => cmd_init(&data_dir),
@@ -296,7 +314,12 @@ fn main() -> Result<()> {
             }
         }
         Command::Backup { out } => cmd_backup(&data_dir, out),
-        Command::Restore { archive, force } => cmd_restore(&data_dir, &archive, force),
+        Command::Restore { archive, force } => {
+            cmd_restore(&data_dir, &archive, force, &station_command)
+        }
+        Command::RestoreReview { confirm, yes } => {
+            cmd_restore_review(&data_dir, confirm, yes, &station_command)
+        }
         Command::Recovery { cmd } => match cmd {
             RecoveryCmd::Setup { holders, threshold } => {
                 cmd_recovery_setup(&data_dir, &holders, threshold)
@@ -304,7 +327,7 @@ fn main() -> Result<()> {
             RecoveryCmd::Status => cmd_recovery_status(&data_dir),
             RecoveryCmd::ShowShard { address } => cmd_recovery_show_shard(&data_dir, &address),
             RecoveryCmd::Restore { from_backup, force } => {
-                cmd_recovery_restore(&data_dir, from_backup.as_deref(), force)
+                cmd_recovery_restore(&data_dir, from_backup.as_deref(), force, &station_command)
             }
         },
         Command::Status => cmd_status(&data_dir),
@@ -345,6 +368,10 @@ fn cmd_status(data_dir: &std::path::Path) -> Result<()> {
         if !enc.mounted {
             eprintln!("\nRun `station unlock` to perform the boot ceremony before `station run`.");
         }
+    }
+    let state = ops_target(data_dir).ok().map(|target| target.dir);
+    if state.is_some_and(|dir| rrn_station::restore_review::is_pending(&dir)) {
+        println!("restore review:  PENDING, members are refused (run `station restore-review`)");
     }
     Ok(())
 }
@@ -1107,7 +1134,12 @@ fn cmd_backup(data_dir: &std::path::Path, out: Option<PathBuf>) -> Result<()> {
 }
 
 /// `station restore <archive> [--force]` — restore a station into the data dir.
-fn cmd_restore(data_dir: &std::path::Path, archive: &std::path::Path, force: bool) -> Result<()> {
+fn cmd_restore(
+    data_dir: &std::path::Path,
+    archive: &std::path::Path,
+    force: bool,
+    station_command: &str,
+) -> Result<()> {
     let (target, _locks) = lock_ops_target(data_dir)?;
     let passphrase = read_run_passphrase(data_dir)?;
     let options = rrn_station::backup::RestoreOptions {
@@ -1120,7 +1152,55 @@ fn cmd_restore(data_dir: &std::path::Path, archive: &std::path::Path, force: boo
     let address = staged.commit()?;
     println!("{address}");
     eprintln!("Restored station {address} into {}", target.dir.display());
-    eprintln!("Start it with `station run` (the search index rebuilds on first run).");
+    eprintln!("The search index rebuilds on the first run.");
+    print_review_after_restore(&target.dir, station_command);
+    Ok(())
+}
+
+/// The restore has happened, so a list that cannot be read is reported and does
+/// not fail it.
+fn print_review_after_restore(state_dir: &std::path::Path, station_command: &str) {
+    match rrn_station::restore_review::report(state_dir, station_command) {
+        Ok(Some(report)) => eprintln!("\n{report}"),
+        Ok(None) => {}
+        Err(e) => eprintln!(
+            "\nMembers are refused until you review who can act, and the list could not be \
+             read: {e:#}\nRun `{station_command} restore-review`."
+        ),
+    }
+}
+
+fn cmd_restore_review(
+    data_dir: &std::path::Path,
+    confirm: bool,
+    yes: bool,
+    station_command: &str,
+) -> Result<()> {
+    let dir = ops_dir(data_dir)?;
+    match rrn_station::restore_review::report(&dir, station_command) {
+        Ok(Some(report)) => eprintln!("{report}"),
+        Ok(None) => {
+            eprintln!("No restore is waiting to be reviewed.");
+            return Ok(());
+        }
+        // A damaged list must not leave the station held for good.
+        Err(e) => {
+            eprintln!(
+                "The list could not be read: {e:#}\n`{station_command} list-mobiles` and \
+                 `{station_command} enroll --list` show who can act, once the station runs."
+            );
+            if !confirm {
+                anyhow::bail!("the restore is still waiting to be reviewed");
+            }
+        }
+    }
+    if confirm {
+        if !yes {
+            ask("Have you shut out again every key you shut out before? Let members in?")?;
+        }
+        rrn_station::restore_review::confirm(&dir)?;
+        eprintln!("Members are let in again.");
+    }
     Ok(())
 }
 
@@ -1178,6 +1258,7 @@ fn cmd_recovery_restore(
     data_dir: &std::path::Path,
     from_backup: Option<&std::path::Path>,
     force: bool,
+    station_command: &str,
 ) -> Result<()> {
     use std::io::BufRead;
 
@@ -1233,7 +1314,11 @@ fn cmd_recovery_restore(
         print_restore_summary,
     )?;
     println!("{address}");
-    eprintln!("Recovered station {address}. Start it with `station run` using the new passphrase.");
+    eprintln!("Recovered station {address}. Its passphrase is now the new one.");
+    if from_backup.is_none() {
+        eprintln!("Start it with `station run`.");
+    }
+    print_review_after_restore(&dir, station_command);
     Ok(())
 }
 

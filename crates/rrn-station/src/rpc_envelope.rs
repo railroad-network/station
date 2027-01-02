@@ -100,7 +100,8 @@ pub enum ChannelError {
     StaleTimestamp,
     /// The nonce was not strictly greater than the last seen for this signer.
     Replay,
-    /// The core is shutting down.
+    /// The station is not serving members just now: it is shutting down, or
+    /// [holding them out](crate::restore_review) after a restore.
     Unavailable,
 }
 

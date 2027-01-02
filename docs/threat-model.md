@@ -2818,6 +2818,26 @@ core, a panic restarts the station (see the denial-of-service entry below).
   owner-only. A restore is refused while another station process holds the data
   directory, and a forced restore is refused over a directory whose recovery package
   belongs to another station.
+- *Threat (a restore lets a shut-out key back in):* a backup holds nothing that
+  happened after it was taken, so a key unpaired, retired or ended as a fake
+  since then is paired and enrolled again, and a thief's copy syncs and pays on
+  its first request.
+- *Mitigation:* a restore leaves `restore_review.json`, and while it is there the
+  station refuses every paired phone's request (as unavailable, so a phone keeps
+  its pairing) and every carried delivery or bundle, by radio, SMS or paper. The
+  restore prints, and `station restore-review` prints again, the time of the
+  newest record in the backup and every key that is paired or enrolled, with the
+  commands that shut one out. Where a forced restore replaces station files that
+  are still readable, keys they had unpaired or ended are marked. The operator
+  lifts the hold with `station restore-review --confirm`, which is refused while
+  a restore is half done; `station encrypt-in-place` refuses until then.
+- *Residual:* the station cannot know what it has forgotten, so on a new machine
+  nothing is marked and the operator works from memory. The list names keys, not
+  people. A confirmation is not checked against anything. Settlement and dispute
+  windows keep running while members are held out. A new pairing is still taken
+  during the hold, because the operator confirms each one in person. A key that
+  is unpaired but not retired can still submit by paper or radio, as it could
+  before the restore.
 - *Residual:* a genuine older archive can be substituted for a newer one
   (rollback); it verifies, and the operator sees it only as the backup time and
   ledger length the restore prints. A passphrase holder who also has the wallet

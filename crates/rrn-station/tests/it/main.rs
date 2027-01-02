@@ -36,6 +36,8 @@ mod radio_adapter;
 mod reason_registry;
 mod record_sizes;
 mod refusals;
+#[cfg(unix)]
+mod restore_review;
 mod reticulum_spike;
 mod rpc_channel;
 mod sms_carrier;
