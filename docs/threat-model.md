@@ -1895,8 +1895,10 @@ is wanted; who has and has not acted.
 - *Mitigation:* a proposal whose vote has closed is passed over without scoring
   anyone, a member may hold only five open at once, and a reply lists at most 50
   cards.
-- *Residual:* each read passes over the governance records and scores the
-  electorate of every open proposal again. Reads have no rate limit.
+- *Residual:* each read passes over the governance records, scores the
+  electorate of every open proposal again, and replays every emergency that has
+  taken force, so the cost grows with past emergencies even when nothing is
+  open. Reads have no rate limit.
 - *Threat: a member is never told.*
 - *Residual:* nothing is pushed, and no app yet calls it.
 

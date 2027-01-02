@@ -134,7 +134,8 @@ tell a phone that a request waited for its owner's signature.
    opened, a voter on an emergency measure where the emergency took force. The
    author of a request, and whoever has signed or voted, is not asked again.
 3. **An emergency in force is listed for every paired member**, whether or not
-   they may act in it.
+   they may act in it. A device paired for its money only is refused this read,
+   as it is every other (ADR-0049).
 4. **It holds no text and no names.** The client reads the record with
    `signed_record` and checks it before it shows or signs anything.
 5. At most 50 cards, the ones that ask a move first and soonest first, then the

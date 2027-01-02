@@ -874,3 +874,40 @@ fn a_replica_says_it_cannot_tell_what_waits() {
     let refused = ask(&mut core, &f[0], "my_decisions", json!({})).unwrap_err();
     assert_eq!(refused.code(), rpc::READ_REPLICA);
 }
+
+#[test]
+fn a_measure_under_an_emergency_asks_a_vote_and_a_second_request_to_end_asks_nothing() {
+    let (mut core, f) = founded(5);
+    let hash = declared_by(&mut core, &f[..4], "storm");
+    let hall = measure(&core, &f[0], "Open the hall", 3 * DAY);
+    propose(&mut core, &f[0], hall.clone()).unwrap();
+    for member in &f[1..] {
+        if cards(&mut core, member)[0].2 != json!("cosign") {
+            break;
+        }
+        co_sign(&mut core, member, &hall).unwrap();
+    }
+    for member in &f {
+        let first = cards(&mut core, member).remove(0);
+        assert_eq!(
+            (first.0.as_str(), first.2),
+            ("proposal", json!("vote")),
+            "{:?}",
+            address(member)
+        );
+        cast(&mut core, member, &hall).unwrap();
+    }
+
+    let asked = ask_to_end(&mut core, &f[4], hash).unwrap();
+    let first = asked["lapse_hash"].as_str().unwrap().to_string();
+    ask_to_end(&mut core, &f[0], hash).unwrap();
+    let ends = |core: &mut Core, who: &Keypair| -> Vec<String> {
+        cards(core, who)
+            .into_iter()
+            .filter(|card| card.0 == "emergency_end")
+            .map(|card| card.1)
+            .collect()
+    };
+    assert_eq!(ends(&mut core, &f[1]), [first]);
+    assert_eq!(ends(&mut core, &f[0]), Vec::<String>::new());
+}
