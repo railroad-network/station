@@ -645,13 +645,15 @@ async fn a_stale_transport_nonce_leaves_a_restored_home_known_to_be_old() {
     let (home, _, _) = a_wallet_and_its_copy(&h, dir.path()).await;
     let backup = dir.path().join("backup");
     copy_home(&home, &backup);
-    let old_machine_clock = now_secs() + 60;
-    let past_the_old_machines = old_machine_clock + 60;
+    let this_machine_clock = now_secs();
+    let old_machine_clock = this_machine_clock + 5;
+    let past_the_old_machines = old_machine_clock + 5;
     pay(&h, &home, "2.00").await;
     let (ok, _, said) = run_wallet_at(&home, old_machine_clock, &["submit"]).await;
     assert!(ok, "{said}");
     restore_home(&backup, &home);
-    wfail(&home, Some(PASS), &["sync"]).await;
+    let (ok, _, said) = run_wallet_at(&home, this_machine_clock, &["sync"]).await;
+    assert!(!ok && said.contains("older than your latest one"), "{said}");
     let status = wjson(&home, &["status"]).await;
     assert_eq!(status["unknown_reason"], "moved-or-restored", "{status}");
     let (ok, out, said) = run_wallet_at(&home, past_the_old_machines, &["sync"]).await;
