@@ -1187,8 +1187,8 @@ transition; the derivability of all state from the log.
   tolerance) stops counting: the engine refuses its confirmation by the
   station's own clock past that boundary, so a counterparty who ignores a
   proposal cannot permanently consume the sender's headroom. A receiver's
-  signed no (ADR-0057) releases it at once; the station takes one, and no phone
-  or wallet signs one yet.
+  signed no (ADR-0057) releases it at once. `rrn wallet decline` signs one; the
+  phone app does not yet.
 - *Mitigation (shipped):* **contract charges are floor-checked** (ADR-0018
   Clarification (2026-10-12) point 2). A service contract is refused at
   signing, at both doors (operator RPC and the paired-member channel), unless
@@ -2482,6 +2482,18 @@ wallet, can pay twice if the receiver confirms both. A signed no (ADR-0057) ends
 that once the note and the no have both reached the station. Until the note
 reaches it, its payer can void it by using its number for another record.
 
+*Threat: a no signed over the wrong payment, or both answers to one.*
+*Mitigation:* `rrn wallet decline` signs only over a proposal it checked as
+`confirm` does, addressed to the member, and `take-back` only over a request the
+member sent, so the wallet never signs a close of its member's own payment. Both
+ask first. The wallet refuses to sign a yes while its outbox holds a no to the
+same proposal, and the reverse, and for one answered by its id it first asks the
+station whether it is still waiting. *Residual:* one read from a file
+(`--from`) has the outbox alone, which drops what has been delivered and never
+held what another copy or the phone signed. A copy of an abandoned answer that
+was already carried can still arrive. Of two answers, the first the station
+admits stands.
+
 #### CLI member wallet (`rrn wallet`, ADR-0028)
 
 *Implemented in the member-wallet ticket.* The self-custody wallet
@@ -3251,9 +3263,11 @@ credit and never delivers.
   neither is a negative-priced commons pool paid as a subsidy (a payment request,
   never a purchase). The
   agreement must exist when the payment settles, not before the payment in log
-  order. A dispute can outlast its listing: a disputed sale that settles after
-  the listing expired, sold out, or closed consumes no stock. Disputed sales
-  resolved before this change stay un-attested; nothing backfills them.
+  order. A listing can expire, sell out or close before a sale settles, and a
+  dispute makes that likelier: such a sale consumes no stock, disputed or not,
+  so an expired or closed listing can read more units left than there are.
+  Disputed sales resolved before this change stay un-attested; nothing
+  backfills them.
 
 #### Tampering — the derived index disagreeing with the log
 
@@ -4176,6 +4190,25 @@ channel.
 - *Residual risk:* the operator can drop a pending charter at any time, and the
   founders' protection is reading what they sign. The phone app does not show
   when a charter was written, so a replacement with the same text looks the same.
+
+#### The community name is not authority
+
+- *Threat:* a community takes another's name, a station reports a name its
+  charter does not give, or a name carries characters that mislead the reader.
+- *Mitigation (shipped):* the name on a vouch or listing (`community`) is the
+  adopted charter's `community_id`, used for display and as a sanity check only
+  (ADR-0032 §7). No rule grants or refuses standing, a vote, money or a place in
+  the market by it once a record is on the log: admission takes a new vouch or
+  listing only under the current name, and replay never asks. Founding refuses a
+  name that shows nothing, is over 64 bytes as a signed record holds it (NFC),
+  or holds a control or line-break character.
+  Records signed with the placeholder from before the charter keep it and stay
+  good.
+- *Residual risk:* two communities may share a name; only the charter hash tells
+  them apart, and federation is not built. A member's device signs the name its
+  paired station gives it, which nothing on the device can check. Founding does
+  not refuse look-alike or direction-changing characters, so founders must read
+  the name they sign.
 
 #### Founder key disclosure at multi-founder genesis
 
@@ -5110,8 +5143,8 @@ pipeline enforces.
   the log's order says which the buyer saw. A member outside the dealing can
   tell that a listing has been edited or sold from, because its view answers and
   this read does not. The count first offered is not secret from them in every
-  case: they may have read the listing before it sold, a closed listing's view
-  shows it, and a replica, which counts no sales, serves it.
+  case: they may have read the listing before it sold, and a replica, which
+  counts no sales, serves it.
 - **Unsigned refusals.** *Threat:* a refusal from `/rpc`, `/subscribe` or a
   pairing route is plain text over plain HTTP, so whoever answers at the saved
   address writes it, and a client that shows it lends it the app's voice. The
@@ -5197,7 +5230,7 @@ pipeline enforces.
   | contracts and inquiries | nothing, unless the reader is a party |
   | vouches and vouch counts, own standing, outbox chain, receipts, certificates | nothing: the signer's own |
   | `reputation_band`, listing cards, search | the band, and the score rounded down to a half point ([Reading a score](#reading-a-score-over-the-mobile-channel)) |
-  | listings | the provider's address, the offer and its asking price, its requirements, the vouches the provider has received; for goods with a stock count, the units left, so a fall shows a sale and, at the asking price, about what it paid; for a sold-out listing, when the last sale settled |
+  | listings | the provider's address, the offer and its asking price, its requirements, the vouches the provider has received; for goods with a stock count, the units left, also once closed, so a fall shows a sale and, at the asking price, about what it paid; for a sold-out listing, when the last sale settled |
   | `dispute` | nothing, unless the reader is a juror or voter on it: then both parties, the reason and responses, their own seat, the count once the jury has ruled, and a community vote's counts. Nothing once it has closed |
   | `equivocation_cases`, `equivocation_case` | the member accused, the basis and where the case stands; no juror but the reader |
   | `my_cases` | nothing: the ids of the reader's own cases and what each asks of them ([What waits for a member](#what-waits-for-a-member-adr-0048)) |

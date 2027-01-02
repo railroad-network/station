@@ -523,7 +523,7 @@ Dispute resolution is where the system gets tested. Everything works when people
 #### Layer 1 — Automated Resolution
 For small, clear-cut cases, resolution costs nothing: a transaction not confirmed within its window auto-cancels; a sender may withdraw and a receiver may reject an unconfirmed proposal with no reputation impact; and a dispute nobody resolves within its bounded window **lapses to the confirmed status quo** — the bilaterally-confirmed transaction settles as agreed, so a meritless dispute costs at most a delay, never an indefinite freeze.
 
-> **Updated 2027-01-02 (ADR-0057).** A receiver may say no, and the sender of a request for money may take it back. The sender of a payment is not offered a withdrawal. Whether they should be is not yet decided. The station takes the record; no phone or wallet signs one yet.
+> **Updated 2027-01-02 (ADR-0057).** A receiver may say no, and the sender of a request for money may take it back. The sender of a payment is not offered a withdrawal. Whether they should be is not yet decided. `rrn wallet` signs one; the phone app does not yet.
 
 #### Layer 2 — Sortition Jury *(implemented — ADR-0014, ADR-0043)*
 
@@ -570,6 +570,17 @@ A powerful faction could file a stream of small disputes against someone to grin
 ## 8. The Federation Protocol
 
 Federation is where individual communities become something larger than themselves. Federation is not merger. Communities agree to a shared communication protocol, shared identity standard, shared credit unit, minimum rights floor, and inter-community dispute resolution interface. Everything else remains locally sovereign.
+
+> **Open design problem — signed records that do not name what they follow
+> (2027-01-02).** A contract names its listing and its inquiry by content id,
+> but not the listing's text, and a listing's edit does not name the edit before
+> it. Inside one community the order of the log settles both: the station's word
+> on order is what every window and electorate already rests on (ADR-0020,
+> ADR-0022), and both parties can read the signed records with their positions.
+> A community reading another's records without its log has no such order. It
+> cannot tell which text a contract was agreed on, or detect edits served out of
+> order. Settle this before one community relies on another's market records
+> (ADR-0032). Either link changes a signed format.
 
 ### 8.1 The Federation as Protocol
 

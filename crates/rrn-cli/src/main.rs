@@ -31,6 +31,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
 use rrn_crypto::hash::Hash;
+use rrn_governance::charter::check_community_name;
 use rrn_protocol::delivery::SealedAnswer;
 use rrn_station::dispute_view::{DisputeDetail, DisputeSummary};
 use rrn_station::governance_view::{
@@ -623,7 +624,8 @@ enum GovernanceCmd {
     /// station wallet is the sole founder (the one-command solo bootstrap);
     /// pass a founder key file per founder for a multi-founder genesis.
     CharterInit {
-        /// A stable identifier for the community.
+        /// The community's name, as members see it, at most 64 bytes. Once the
+        /// charter is adopted it can never be changed.
         #[arg(long)]
         community_id: String,
         /// A founding principle; repeatable.
@@ -647,7 +649,8 @@ enum GovernanceCmd {
     /// founder signs the new one. A published charter is changed only by
     /// amendment.
     CharterBegin {
-        /// A stable identifier for the community.
+        /// The community's name, as members see it, at most 64 bytes. Once the
+        /// charter is adopted it can never be changed.
         #[arg(long)]
         community_id: String,
         /// A founding principle; repeatable.
@@ -817,6 +820,11 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 out.push_str(&format!("{}\n", r.address));
                 out.push_str(&version_lines(r.version.as_deref()));
+                let name = r.community_name.as_deref();
+                out.push_str(&format!(
+                    "community: {}\n",
+                    name.unwrap_or("no name yet (no charter adopted)")
+                ));
                 // The role governs whether this station admits records or is a
                 // read-only copy of the writer's chain (ADR-0020 §7).
                 out.push_str(&format!("role: {}\n", c.role));
@@ -943,6 +951,8 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Transactions { address, limit } => {
             // `transactions` is expressed relative to a member; default to this
             // station's own address, as `balance` does.
+            // "By you" is said only of the station's own payments.
+            let yours = address.is_none();
             let address = match address {
                 Some(a) => a,
                 None => {
@@ -957,7 +967,12 @@ async fn run(cli: Cli) -> Result<()> {
             let v = client.call("transactions", params).await?;
             emit(fmt, &v, |v| {
                 let r: TransactionsResult = parse(v)?;
-                Ok(render_transactions(&r.transactions, color))
+                Ok(render_transactions(
+                    &r.transactions,
+                    unix_now(),
+                    yours,
+                    color,
+                ))
             })
         }
         Command::Vouch { subject, statement } => {
@@ -1496,6 +1511,7 @@ async fn cmd_governance(
             rights,
             founder_keys,
         } => {
+            check_community_name(&community_id)?;
             let mut founder_secrets_hex = Vec::with_capacity(founder_keys.len());
             for path in &founder_keys {
                 let raw = std::fs::read_to_string(path)
@@ -1511,7 +1527,10 @@ async fn cmd_governance(
             let v = client.call("governance_init_charter", params).await?;
             emit(fmt, &v, |v| {
                 let r: GovCharterResult = parse(v)?;
-                Ok(format!("charter v{} {}", r.version, r.charter_hash))
+                Ok(format!(
+                    "charter v{} {}\n{NAME_IS_PERMANENT}",
+                    r.version, r.charter_hash
+                ))
             })
         }
         GovernanceCmd::CharterBegin {
@@ -1521,6 +1540,7 @@ async fn cmd_governance(
             founders,
             replace,
         } => {
+            check_community_name(&community_id)?;
             let params = json!({
                 "community_id": community_id,
                 "founding_principles": principles,
@@ -2153,6 +2173,9 @@ fn render_dropped_charter(begun: &serde_json::Value) -> String {
     out
 }
 
+const NAME_IS_PERMANENT: &str =
+    "the community name can never be changed once the charter is adopted";
+
 fn render_pending_charter(v: &serde_json::Value) -> String {
     if v.get("exists").and_then(|e| e.as_bool()) != Some(true) {
         return "no founding ceremony in progress (run governance charter-begin)".to_string();
@@ -2186,6 +2209,7 @@ fn render_pending_charter(v: &serde_json::Value) -> String {
         out.push_str(&format!("\n    {mark} {a}"));
     }
     if !published {
+        out.push_str(&format!("\n  {NAME_IS_PERMANENT}"));
         if let Some(body) = v["body_hex"].as_str() {
             out.push_str(&format!(
                 "\n  body_hex: {body}\n  (a station founder signs this with `rrn governance charter-sign --body <hex>`)"
@@ -2589,10 +2613,17 @@ fn render_my_listings(listings: &serde_json::Value, color: ColorMode) -> String 
         .join("\n")
 }
 
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// Renders `transactions` rows: id, state, the amount signed relative to the
 /// viewer, the counterparty, and — for a marketplace payment — the listing it
 /// settled (falling back to the memo). One greppable line each.
-fn render_transactions(rows: &[TransactionRow], color: ColorMode) -> String {
+fn render_transactions(rows: &[TransactionRow], now: i64, yours: bool, color: ColorMode) -> String {
     if rows.is_empty() {
         return "no transactions".to_string();
     }
@@ -2607,10 +2638,20 @@ fn render_transactions(rows: &[TransactionRow], color: ColorMode) -> String {
                 .clone()
                 .or_else(|| r.memo.clone())
                 .unwrap_or_default();
+            let ending = wallet::ended(r, now);
+            let state = match ending {
+                Some(how) => how.state(),
+                None => &r.state,
+            };
+            let by = match ending.and_then(|how| how.by_me(r)).filter(|_| yours) {
+                Some(true) => "  (by you)",
+                Some(false) => "  (by them)",
+                None => "",
+            };
             format!(
-                "{}  {:<9} {:>14}  {}  {}",
+                "{}  {:<9} {:>14}  {}  {}{by}",
                 paint(color, DIM, &short),
-                r.state,
+                state,
                 fmt_commons(r.amount_centi),
                 paint(color, DIM, &party),
                 paint(color, BOLD, &for_),
@@ -2675,7 +2716,6 @@ fn render_detail(v: &serde_json::Value, color: ColorMode) -> String {
         "provider_vouches",
         i(v, "provider_vouches_received").unwrap_or(0)
     ));
-    out.push(format!("{:<24}{}", "community", s(v, "community")));
     out.push(format!(
         "{:<24}{}",
         "oracle_tier",
@@ -3010,10 +3050,7 @@ fn parse_when(s: &str) -> Result<i64> {
         let days: i64 = days
             .parse()
             .with_context(|| format!("invalid day offset {s:?}"))?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let now = unix_now();
         return days
             .checked_mul(86_400)
             .and_then(|offset| now.checked_add(offset))
@@ -3528,7 +3565,7 @@ mod tests {
             "no needs announced"
         );
         assert_eq!(
-            render_transactions(&[], ColorMode::Never),
+            render_transactions(&[], 0, true, ColorMode::Never),
             "no transactions"
         );
     }
@@ -3556,7 +3593,8 @@ mod tests {
             nonce: 0,
         };
         // The resolved listing title wins over the memo.
-        let with_title = render_transactions(std::slice::from_ref(&base), ColorMode::Never);
+        let with_title =
+            render_transactions(std::slice::from_ref(&base), 0, true, ColorMode::Never);
         assert!(with_title.contains("Fresh eggs"), "{with_title}");
         assert!(with_title.contains("-4.00 Commons"), "{with_title}");
         assert!(with_title.contains("abcdef012345"), "{with_title}");
@@ -3568,7 +3606,7 @@ mod tests {
             memo: Some("lunch".into()),
             ..base
         };
-        let out = render_transactions(&[direct], ColorMode::Never);
+        let out = render_transactions(&[direct], 0, true, ColorMode::Never);
         assert!(out.contains("lunch"), "{out}");
     }
 

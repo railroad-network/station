@@ -320,7 +320,9 @@ writer's, and nothing compares the two. Because the writer signs its own
 settlement and governance records, a replica reads its own balance/governance
 views as empty (it cannot re-derive records signed by a different station's key)
 — use the replica for audit and as a spare set of records, and the writer for
-balances.
+balances. A replica counts no sales for the same reason, so its marketplace
+listings show the stock the provider last stated, not the units left, and one
+that has sold out on the writer still reads as on offer.
 
 ### 1.4 Run it
 
@@ -692,6 +694,19 @@ credit (§6.1).
 A certificate payment confirmed from its voucher travels with the confirmation,
 so it reaches the station even if the payer never delivers it (§6.1).
 That is not a revocation: a copy already carried can still be admitted.
+
+To refuse a payment or a request, say no to it:
+
+```sh
+rrn wallet decline <tx_id>                        # or: decline --from note.txt
+rrn wallet submit                                 # or export, and have it carried
+```
+
+It shows who pays whom and asks before it signs. Nothing is paid, the other
+member sees it in `sync` and `transactions`, and it cannot be undone. A member
+takes back a request of their own with `rrn wallet take-back <tx_id>`. A payment
+cannot be taken back by the member who made it. The phone app cannot say no yet.
+
 Before upgrading a station whose log already holds a certificate return or an
 unconfirmed certificate-backed payment, check that each such certificate has
 passed its expiry plus the delivery grace (`[credit]
@@ -907,6 +922,20 @@ Nobody can open the door until a founder reaches 2.0, and standing comes from
 being paid as well as from paying, so **founders need to be paid most weeks,
 not only to pay**. `rrn wallet vouch` says whether a vouch counts yet; the
 phone app does not.
+
+**Choose the community's name with care: it can never be changed.** It is the
+`--community-id` below, members see it in place of "Your community", and no
+amendment alters it. It may be at most 64 bytes, and may not be empty or hold a
+line break or other control character; `rrn` refuses one that breaks this before
+anyone signs. A mistake can be corrected only while the Charter is still pending
+(`--replace`, below).
+
+Vouches and listings carry the name. Before the Charter is adopted they carry a
+fixed placeholder, and those already on the station stay good afterwards. From
+then on the station takes a new one only under the community's name. The phone
+app and `rrn wallet` ask the station for it as they sign; anything that signs
+another name, such as an older wallet, is told to sync and sign again, and needs
+updating if that does not help.
 
 ### Option A — solo bootstrap (station is the only founder; trials only)
 

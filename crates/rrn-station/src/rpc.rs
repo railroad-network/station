@@ -393,6 +393,9 @@ pub struct StatusResult {
     /// The community identifier (as in [`WhoamiResult::community`]).
     #[serde(default)]
     pub community: String,
+    /// The community's name (as in [`WhoamiResult::community_name`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_name: Option<String>,
     /// Whether the community is still in bootstrap grace (as in [`WhoamiResult`]).
     #[serde(default)]
     pub bootstrap_in_grace: bool,
@@ -542,11 +545,17 @@ pub struct PeerStatus {
 pub struct WhoamiResult {
     /// The station's own `rrn1…` address.
     pub address: String,
-    /// The community identifier a member stamps into a vouch (Phase 0:
-    /// `"rrn-phase0"`; real community identity arrives in Phase 1). The mobile
-    /// reads this rather than hardcoding the string so it cannot drift.
+    /// The string a member signs into a vouch or listing: the adopted charter's
+    /// `community_id`, or `"rrn-phase0"` while there is no charter (ADR-0032
+    /// §7). A device reads it here and signs it as it is. It is display and a
+    /// sanity check, never authority. A client does not show it: it shows
+    /// [`community_name`](Self::community_name).
     #[serde(default)]
     pub community: String,
+    /// The adopted charter's name for the community; absent before a charter
+    /// is adopted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_name: Option<String>,
     /// Whether the community is still in Tier-2 **bootstrap grace**:
     /// fewer than [`grace_threshold`](Self::grace_threshold) members have reached
     /// the Member band, so *any* member may confirm a Tier-2 payment without
