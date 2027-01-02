@@ -1970,7 +1970,7 @@ fn version_lines(daemon: Option<&str>) -> String {
         Some(daemon) if daemon == RRN_VERSION => format!("station version: {daemon}\n"),
         Some(daemon) => format!(
             "station version: {daemon}\n\
-             rrn version differs: {RRN_VERSION} (after an update, restart the station)\n"
+             rrn version differs: {RRN_VERSION} (restart the station if you have just updated it)\n"
         ),
         None => format!(
             "station version: not reported, so the running station is older than \

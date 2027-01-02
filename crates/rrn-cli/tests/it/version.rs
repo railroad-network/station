@@ -53,7 +53,12 @@ async fn status_names_the_daemons_build() {
         .unwrap();
     station.shutdown().await;
 
-    let line = format!("station version: {built}");
+    // The daemon's build, which leaves out changes to this crate alone.
+    let line = format!("station version: {}", rrn_station::VERSION);
     assert!(status.lines().any(|l| l == line), "{status}");
-    assert!(!status.contains("differs"), "{status}");
+    assert_eq!(
+        status.contains("differs"),
+        built != rrn_station::VERSION,
+        "{status}"
+    );
 }
