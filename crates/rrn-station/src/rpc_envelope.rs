@@ -44,7 +44,7 @@
 //! Without that binding a reply signed for one member's request would verify as
 //! the answer to another's request with the same nonce, since anyone can
 //! re-seal a signed frame to any key (ADR-0008, Clarification 2026-10-14, Part
-//! B). Version 1, whose reply carried no binding, is refused as unsupported.
+//! B).
 
 use dcbor::prelude::*;
 use unicode_normalization::UnicodeNormalization;
@@ -299,7 +299,6 @@ impl ReplyBinding {
         }
     }
 
-    /// A reply skeleton carrying this binding.
     fn reply(&self, result: Option<String>, error: Option<ResponseError>) -> ResponseEnvelope {
         ResponseEnvelope {
             v: ENVELOPE_V2,

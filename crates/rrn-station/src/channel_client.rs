@@ -362,9 +362,9 @@ impl ChannelClient {
     /// the pinned station's signature verifies over the v2 reply tag followed
     /// by the exact JSON bytes received; the reply is version 2; it echoes the
     /// request's nonce; it names this member as recipient; it carries this
-    /// request's hash. Another version, member or request is a
-    /// [`ChannelClientError::RequestMismatch`]; a reply without a binding does
-    /// not parse.
+    /// request's hash. Another version, member or request hash is a
+    /// [`ChannelClientError::RequestMismatch`]; a reply without a binding is
+    /// [`ChannelClientError::Malformed`].
     pub fn verify_reply(
         &self,
         member: &Keypair,
@@ -388,8 +388,6 @@ impl ChannelClient {
         let payload = &frame[4..end];
         let sig_bytes: [u8; 64] = frame[end..].try_into().unwrap();
         let signature = Signature::from_bytes(sig_bytes).map_err(|_| ChannelClientError::Verify)?;
-        // Only the tagged form verifies: an untagged signature fails here,
-        // whatever the JSON claims its version is.
         self.station
             .verify(&response_signed_message(payload), &signature)
             .map_err(|_| ChannelClientError::Verify)?;
@@ -651,8 +649,6 @@ mod tests {
 
     #[test]
     fn a_reply_signed_without_the_tag_is_refused() {
-        // A correctly bound reply whose station signature covers the bare
-        // JSON (no domain tag) is not a reply signature.
         let station = Keypair::generate();
         let alice = Keypair::generate();
         let client = ChannelClient::new("", station.public_key());

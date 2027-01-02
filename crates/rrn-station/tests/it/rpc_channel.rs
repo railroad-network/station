@@ -164,7 +164,6 @@ fn sealed_request(
     seal_envelope(mobile, station_pk, &envelope)
 }
 
-/// Signs `envelope` as `mobile` and seals it to the station.
 fn seal_envelope(
     mobile: &Keypair,
     station_pk: &PublicKey,
@@ -1026,7 +1025,7 @@ async fn a_request_below_the_mark_after_re_pairing_is_a_replay() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_version_1_request_is_refused_as_unsupported() {
+async fn a_version_1_request_is_refused_and_uses_up_no_nonce() {
     let dir = tempfile::tempdir().unwrap();
     Station::init(dir.path(), PASSPHRASE).unwrap();
     write_config(dir.path());
@@ -1059,7 +1058,6 @@ async fn a_version_1_request_is_refused_as_unsupported() {
         );
     }
 
-    // A refused request uses up no nonce.
     let req = sealed_request(
         &mobile,
         &station_pk,
