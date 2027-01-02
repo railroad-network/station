@@ -102,6 +102,7 @@ scheme (ADR-0017 renumbered: Phase 2 is now single-community resilience).
 | [0054](0054-a-members-daily-write-allowance.md) | A member's daily write allowance | Accepted |
 | [0055](0055-a-restored-station-waits-before-it-settles.md) | A restored station waits before it settles | Accepted |
 | [0056](0056-a-member-starts-a-proposal-or-an-emergency-from-their-own-device.md) | A member starts a proposal or an emergency from their own device | Accepted |
+| [0057](0057-a-receiver-can-say-no-to-a-payment.md) | A receiver can say no to a payment, and a payer cannot take one back | Accepted |
 
 See also [`docs/threat-model.md`](../threat-model.md) for the project's living
 threat model, which references decisions recorded here, and the docs site's

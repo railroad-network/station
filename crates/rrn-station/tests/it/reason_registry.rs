@@ -63,6 +63,7 @@ const BYTES: &str = "bytes";
 
 const PAY: &str = "submit_proposal";
 const CONFIRM: &str = "submit_confirmation";
+const END: &str = "submit_close";
 const SUBSCRIBE: &str = "submit_contract";
 const CERT: &str = "cert_request";
 const OWN_MONEY: &[&str] = &["balance", "transactions", "next_nonce"];
@@ -141,10 +142,12 @@ const ENTRIES: &[Entry] = &[
     with_params("ledger.not_enrolled", &[PAY, CONFIRM, SUBSCRIBE, CERT],
         &[("projected_centi", CENTI)],
         "You’re not enrolled in this community, so you can only spend what you hold. Ask whoever runs your station."),
-    entry("ledger.already_confirmed", &[CONFIRM],
-        "You’ve already confirmed this."),
-    entry("ledger.no_longer_open", &[CONFIRM],
-        "This payment can’t be confirmed any more. It was settled, cancelled or disputed."),
+    entry("ledger.already_confirmed", &[CONFIRM, END],
+        "This has already been confirmed."),
+    entry("ledger.no_longer_open", &[CONFIRM, END],
+        "This payment is no longer waiting for an answer. It was settled, cancelled or disputed."),
+    entry("ledger.payment_not_taken_back", &[END],
+        "You can’t take back a payment. Ask the other person to say no, or wait for it to expire."),
     entry("ledger.not_confirmed", &[DISPUTE],
         "This payment can’t be disputed now."),
     entry("ledger.not_disputed", &[RESPOND],

@@ -45,6 +45,8 @@ use crate::escrow::CertId;
 pub const PROPOSAL_KIND: &str = "rrn.tx.proposal";
 /// Discriminant string carried in a [`TransactionConfirmation`]'s canonical CBOR.
 pub const CONFIRMATION_KIND: &str = "rrn.tx.confirmation";
+/// Discriminant string carried in a [`ProposalClose`]'s canonical CBOR.
+pub const PROPOSAL_CLOSE_KIND: &str = "rrn.tx.close";
 
 /// The content address of a transaction: the Blake3 hash of its proposal's
 /// canonical bytes.
@@ -487,6 +489,47 @@ impl TryFrom<CBOR> for TransactionConfirmation {
 
 /// A [`TransactionConfirmation`] signed by its confirmer (the receiver).
 pub type SignedConfirmation = SignedPayload<TransactionConfirmation>;
+
+/// A party's signed end to a proposal nobody has confirmed (ADR-0057). It holds
+/// no time, so every device of one member signs the same bytes for it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ProposalClose {
+    /// The proposal being ended.
+    pub proposal_id: TransactionId,
+    /// Who ends it: the proposal's `receiver` or its `sender`.
+    pub closer: Address,
+}
+
+impl From<ProposalClose> for CBOR {
+    fn from(c: ProposalClose) -> Self {
+        let mut m = Map::new();
+        m.insert("kind", PROPOSAL_CLOSE_KIND);
+        m.insert("proposal_id", c.proposal_id);
+        m.insert("closer", c.closer);
+        m.into()
+    }
+}
+
+impl TryFrom<CBOR> for ProposalClose {
+    type Error = dcbor::Error;
+
+    fn try_from(cbor: CBOR) -> Result<Self, Self::Error> {
+        let map = match cbor.into_case() {
+            CBORCase::Map(map) => map,
+            _ => return Err(dcbor::Error::WrongType),
+        };
+        if map.extract::<&str, String>("kind")? != PROPOSAL_CLOSE_KIND {
+            return Err(dcbor::Error::WrongType);
+        }
+        Ok(ProposalClose {
+            proposal_id: map.extract::<&str, TransactionId>("proposal_id")?,
+            closer: map.extract::<&str, Address>("closer")?,
+        })
+    }
+}
+
+/// A [`ProposalClose`] signed by its closer.
+pub type SignedProposalClose = SignedPayload<ProposalClose>;
 
 #[cfg(test)]
 mod tests {

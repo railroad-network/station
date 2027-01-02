@@ -110,3 +110,9 @@ anonymous log mutations.
 - `crates/rrn-ledger/src/settlement.rs`, `crates/rrn-ledger/src/engine.rs`
 - `docs/threat-model.md` — `rrn-ledger` section
 - Design overview, Section 10.8 — "Security Architecture" (replay protection)
+
+## Amended by ADR-0057 (Accepted, 2027-01-02)
+
+A withdrawal or rejection is now a cancellation the station appends beside the
+party's own signed close record ([ADR-0057](0057-a-receiver-can-say-no-to-a-payment.md)). The station still
+signs the cancellation, and replay folds it alone. Expiry writes neither.

@@ -263,3 +263,9 @@ same date), so the receiver's check has no `SpendLimitReached` verdict and sees
 no earlier spend. `Ok` excludes only what the spend and its certificate show. The
 station still refuses a spend past the limit with `CertBackedSpendLimit` and no
 record, and `rrn wallet` still refuses to sign one.
+
+## Amended by ADR-0057 (Accepted, 2027-01-02)
+
+A certificate-backed payment still cannot be voided by its signer. Its receiver
+may close it ([ADR-0057](0057-a-receiver-can-say-no-to-a-payment.md)). The amount returns to the payer's
+ordinary credit and stays counted as used on the certificate.

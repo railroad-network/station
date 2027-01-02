@@ -302,8 +302,9 @@ pub struct HistoryParams {
 pub struct HistoryEntry {
     /// The entry's sequence number in this station's log.
     pub seq: u64,
-    /// A short kind tag: `proposal`, `confirmation`, `settlement`,
-    /// `cancellation`, `vouch`, or `unknown`.
+    /// A short kind tag, such as `proposal`, `confirmation`, `close`,
+    /// `settlement`, `cancellation` or `vouch`; `unknown` for a record that
+    /// names no kind.
     pub kind: String,
     /// A one-line human summary of the entry.
     pub summary: String,
@@ -643,6 +644,14 @@ pub struct TransactionRow {
     /// Unix seconds the transaction settled; present once settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_at: Option<i64>,
+    /// Why it was cancelled, as the cancellation record spells it (`expired`,
+    /// `withdrawn_by_sender`, `rejected_by_receiver` or `dispute_upheld`);
+    /// present once cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
+    /// Unix seconds the transaction was cancelled; present once cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_at: Option<i64>,
     /// The sender's per-sender ledger nonce for this transaction.
     pub nonce: u64,
 }

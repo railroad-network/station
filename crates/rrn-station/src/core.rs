@@ -72,8 +72,8 @@ use rrn_ledger::escrow::{
 use rrn_ledger::settlement::{SettlementConfig, Settler};
 use rrn_ledger::state::{LedgerSnapshot, TransactionState};
 use rrn_ledger::transaction::{
-    ListingRef, SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionId,
-    TransactionProposal,
+    ListingRef, ProposalClose, SignedConfirmation, SignedProposal, SignedProposalClose,
+    TransactionConfirmation, TransactionId, TransactionProposal, PROPOSAL_CLOSE_KIND,
 };
 use rrn_marketplace::contract::{
     all_contract_records, append_service_contract, check_contract_termination,
@@ -6164,6 +6164,19 @@ impl Core {
                     Err(_) => return Ok(refused_disposition(RefusalReason::Rejected)),
                 }
             }
+            MemberRecord::ProposalClose => match from_canonical_bytes::<ProposalClose>(bytes) {
+                Ok(payload) => engine
+                    .close_proposal(
+                        SignedPayload {
+                            payload,
+                            signer,
+                            signature,
+                        },
+                        now,
+                    )
+                    .map(drop),
+                Err(_) => return Ok(refused_disposition(RefusalReason::Rejected)),
+            },
             MemberRecord::Dispute => match from_canonical_bytes::<DisputeRecord>(bytes) {
                 Ok(payload) => engine.raise_dispute(
                     SignedPayload {
@@ -7646,6 +7659,26 @@ impl Core {
         Ok(serde_json::json!({ "state": "Confirmed" }))
     }
 
+    /// `submit_close` — end a proposal nobody has confirmed, on a
+    /// mobile-signed [`SignedProposalClose`] (ADR-0057): the receiver's "no",
+    /// or the sender taking back a request.
+    fn channel_submit_close(
+        &mut self,
+        envelope: &RequestEnvelope,
+    ) -> Result<serde_json::Value, Refusal> {
+        let bytes = hex_param(&envelope.params, "signed_close")?;
+        let signed: SignedProposalClose = rpc_envelope::parse_signed_record(&bytes, "close")?;
+        if signed.signer.to_bytes() != envelope.signer.to_bytes() {
+            return Err(invalid_params("closer is not the authenticated mobile"));
+        }
+        let now = self.clock.now();
+        let reason = self
+            .engine()
+            .close_proposal(signed, now)
+            .map_err(ledger_err)?;
+        Ok(serde_json::json!({ "state": "Cancelled", "cancel_reason": reason.tag() }))
+    }
+
     /// `submit_vouch` — accept a mobile-signed [`SignedVouch`] and append it. The
     /// voucher is the signer and signs it on the phone (ADR-0006); the station
     /// only validates and records. `params` carries the canonical dCBOR of the
@@ -9031,6 +9064,7 @@ const KIND_EMERGENCY_LAPSE: &str = "rrn.gov.emergency_lapse";
 const CARRIED_KINDS: &[&str] = &[
     KIND_PROPOSAL,
     KIND_CONFIRMATION,
+    PROPOSAL_CLOSE_KIND,
     KIND_DISPUTE,
     KIND_DISPUTE_RESPONSE,
     KIND_CERT_RETURN,
@@ -9052,6 +9086,7 @@ fn member_record(bytes: &[u8]) -> Option<MemberRecord> {
     Some(match kind.as_str() {
         KIND_PROPOSAL => MemberRecord::Payment,
         KIND_CONFIRMATION => MemberRecord::Confirmation,
+        PROPOSAL_CLOSE_KIND => MemberRecord::ProposalClose,
         KIND_DISPUTE => MemberRecord::Dispute,
         KIND_DISPUTE_RESPONSE => MemberRecord::DisputeResponse,
         KIND_CERT_RETURN => MemberRecord::CertificateReturn,
@@ -9079,6 +9114,7 @@ fn channel_write_method(method: &str) -> Option<(MemberRecord, ChannelHandler)> 
     let found: (MemberRecord, ChannelHandler) = match method {
         "submit_proposal" => (R::Payment, Core::channel_submit_proposal),
         "submit_confirmation" => (R::Confirmation, Core::channel_submit_confirmation),
+        "submit_close" => (R::ProposalClose, Core::channel_submit_close),
         // Headroom-certificate issuance is a live round-trip (ADR-0021 §1,
         // ADR-0028 §4), so this is a member's only door to a certificate.
         "cert_request" => (R::CertificateRequest, Core::channel_cert_request),
@@ -10300,6 +10336,7 @@ mod tests {
     use rrn_ledger::enrollment::{append_enrollment, ENROLLMENT_KIND};
     use rrn_storage::migrations;
 
+    mod close_proposal;
     mod members_emergency;
 
     fn balance_of(db: &Database, who: &Address, station: &PublicKey) -> rrn_ledger::Result<i64> {
@@ -12685,6 +12722,7 @@ mod tests {
     /// Each slug the tests below drive, by the kind of record it answers.
     const LEDGER_NAMES: &[(&str, &str)] = &[
         (KIND_CONFIRMATION, "tx-confirmed"),
+        (PROPOSAL_CLOSE_KIND, "tx-confirmed"),
         (KIND_DISPUTE, "not-confirmed"),
         (KIND_DISPUTE, "text-too-long"),
         (KIND_DISPUTE, "dispute-closed"),
@@ -12801,6 +12839,18 @@ mod tests {
             "signed_confirmation",
             &again,
         );
+        driven.insert(names_the_live_reason(
+            told,
+            "ledger.already_confirmed",
+            "tx-confirmed",
+            true,
+        ));
+        let no = ProposalClose {
+            proposal_id: confirmed.payload.id,
+            closer: addr_of(&bob),
+        };
+        let no = SignedPayload::sign(no, &bob);
+        let told = both_ways(&mut core, &bob, "submit_close", "signed_close", &no);
         driven.insert(names_the_live_reason(
             told,
             "ledger.already_confirmed",
@@ -16207,13 +16257,12 @@ mod tests {
             r.payload().outcomes[0].disposition,
             Disposition::Admitted { .. }
         ));
-        // The sender withdraws it: the transaction is closed.
+        let no = ProposalClose {
+            proposal_id: proposal.payload.id,
+            closer: addr_of(&alice),
+        };
         Engine::new(&core.db, core.station_keypair())
-            .cancel_proposal(
-                &proposal.payload.id,
-                rrn_ledger::state::CancelReason::WithdrawnBySender,
-                now,
-            )
+            .close_proposal(SignedPayload::sign(no, &alice), now)
             .unwrap();
 
         let confirmation = member_confirmation(&alice, &proposal, now - 500);
