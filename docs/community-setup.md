@@ -2393,7 +2393,7 @@ rrn governance emergency-cosign <declaration-hash>   # the station wallet's sign
 rrn governance emergency-status            # active? reason, expiry, pinned electorate
 rrn governance propose "…" "…" --kind emergency --expires-at <unix-secs>
 rrn governance emergency-lapse <declaration-hash>    # start an early lift; needs co-signs too
-rrn governance emergency-report            # afterwards: who declared, who signed, what passed
+rrn governance emergency-report            # afterwards: how many signed, and how each measure came out
 ```
 
 `rrn governance emergency-status` is the console banner. It lists every emergency

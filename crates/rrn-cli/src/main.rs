@@ -760,7 +760,7 @@ enum GovernanceCmd {
     /// derived timeline.
     EmergencyStatus,
     /// The post-emergency report: every activation, its co-signers, and the
-    /// measures passed under it (ADR-0023 §6).
+    /// measures put forward under it with how each came out (ADR-0023 §6).
     EmergencyReport,
 }
 

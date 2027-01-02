@@ -4204,8 +4204,8 @@ impl Core {
     }
 
     /// `governance_emergency_report` — the derived post-emergency review surface
-    /// (ADR-0023 §6): every activation, its co-signers, and the measures passed
-    /// under it. No new record kinds — a pure replay of the log.
+    /// (ADR-0023 §6): every activation, its co-signers, and the measures put
+    /// forward under it. No new record kinds — a pure replay of the log.
     fn m_governance_emergency_report(&self) -> Result<serde_json::Value, Refusal> {
         let now = self.admission_instant().map_err(internal)?;
         let station = self.wallet.address.public_key();
