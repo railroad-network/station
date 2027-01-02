@@ -140,6 +140,24 @@ is deferred to governance; the defaults apply until then.
   requirement wants it on the wire. The mobile surface for tier + countdown and
   the bootstrap-grace banner is a tracked follow-up.
 
+## Clarification (2027-01-01) — a community may lengthen the windows
+
+Until governance can set the settlement windows itself, a community may agree on
+longer ones, and its operator sets them in `[settlement] tier1_window_seconds`
+and `tier2_window_seconds`. The community decides first, by a statute where one
+can be voted and otherwise by its founders together before members start trading,
+and members are told the new times before the operator sets them.
+
+- The defaults, 24h and 48h, are the floor. A community does not shorten them.
+- The two tiers keep their order: the Tier-1 window is no longer than the Tier-2
+  window.
+- A change reaches payments that already wait, because the station reads the
+  window when it judges a payment and records none with it. That helps the party
+  who may contest and delays the party who is paid.
+
+The station does not enforce the floor or the order. The uniform
+`window_seconds` override stays for demos and tests.
+
 ## Alternatives Considered
 
 - **Clamp a high-value transaction to Tier 2 instead of blocking it.** Rejected:

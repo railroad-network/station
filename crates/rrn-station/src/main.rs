@@ -1155,6 +1155,7 @@ fn cmd_restore(
         rrn_station::backup::stage_with_passphrase(archive, &target.dir, &passphrase, options)?;
     print_restore_summary(staged.summary());
     let address = staged.commit()?;
+    rrn_station::backup::forget_last_backup(data_dir)?;
     println!("{address}");
     eprintln!("Restored station {address} into {}", target.dir.display());
     eprintln!("The search index rebuilds on the first run.");
@@ -1318,6 +1319,9 @@ fn cmd_recovery_restore(
         now_secs(),
         print_restore_summary,
     )?;
+    if from_backup.is_some() {
+        rrn_station::backup::forget_last_backup(data_dir)?;
+    }
     println!("{address}");
     eprintln!("Recovered station {address}. Its passphrase is now the new one.");
     if from_backup.is_none() {

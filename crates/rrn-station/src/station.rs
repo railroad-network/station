@@ -499,6 +499,7 @@ impl Station {
         .with_receipt_retention_secs(config.dtn.receipt_retention_secs as i64)
         .with_write_limits(config.limits.write_limits())
         .with_connectivity(connectivity.clone())
+        .with_backup_record(data_dir.join(crate::backup::LAST_BACKUP_FILE))
         .with_role(config.network.role)
         .with_restore_review(layout.state_dir().to_path_buf())
         .with_ledger_dir(layout.state_dir().to_path_buf());

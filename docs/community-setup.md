@@ -55,12 +55,50 @@ not optional homework for later — do it the same day you found the community.
 
 | Thing | Details |
 | --- | --- |
-| A station machine | Any always-on Linux or macOS box: a Raspberry Pi 4/5 with a 64-bit OS (4 GB+ RAM), a spare laptop, a mini-PC. It must stay powered and on the network. |
+| A station machine | Any always-on Linux or macOS box: a Raspberry Pi 4/5 with a 64-bit OS (4 GB+ RAM), a spare laptop, a mini-PC. It must stay powered and on the network, and must not sleep (below). |
 | A network | A Wi‑Fi network all members' phones can join. The station needs a stable reachable address on it — give it a DHCP reservation or static IP in your router if you can. |
 | Phones | Android, arm64 (roughly anything from 2017 on). iPhones can only run development builds today. |
 | Laptops (optional) | A member with a computer and no phone can use the built-in `rrn wallet` instead (§2.4) — same self-custody key, driven from the command line, works offline. |
 | The software | The `station` binary is built from source (10–30 minutes, once). The phone app is a single `app-release.apk` file. |
 | Two safe places | For the passphrase and backups: e.g. a fireproof folder at home plus a sealed envelope with a trusted member. You'll thank yourself in Part 4. |
+
+**The station must not sleep.** While it sleeps, members cannot reach it, the
+nightly backup does not run, and the time to contest a payment still runs on. A
+laptop sleeps when its lid is shut unless you tell it not to.
+
+On Linux with systemd:
+
+```sh
+sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+sudo mkdir -p /etc/systemd/logind.conf.d
+printf '[Login]\nHandleLidSwitch=ignore\nHandleLidSwitchExternalPower=ignore\n' |
+  sudo tee /etc/systemd/logind.conf.d/lid.conf
+sudo reboot
+```
+
+On macOS, run `sudo pmset -a sleep 0` and leave the lid open: a MacBook with its
+lid shut sleeps all the same.
+
+**If your power is unreliable**, your community can agree to give everyone longer
+to contest a payment
+([ADR-0011](adr/0011-oracle-tier-model-phase-1.md), clarification). The community
+decides first: by a statute where one can be voted, and otherwise by the founders
+together before members start trading. Then tell everyone the new times. Only
+then does the operator set them, in seconds, and restart the station.
+`config.toml` (§1.3) already has a `[settlement]` section: change the two numbers
+in it, and do not add a second section, which stops the station from starting.
+Set them longer than the defaults, never shorter, and Tier 1 no longer than Tier
+2. The station does not check either rule.
+
+```toml
+[settlement]
+tier1_window_seconds = 259200   # 3 days instead of 24 hours
+tier2_window_seconds = 432000   # 5 days instead of 48 hours
+```
+
+The new windows hold for every member. A change also reaches payments that are
+already waiting: that helps whoever may contest, and makes whoever is paid wait
+longer.
 
 ---
 
@@ -71,7 +109,7 @@ not optional homework for later — do it the same day you found the community.
 On Debian, Ubuntu or Raspberry Pi OS, first install the tools the build needs:
 
 ```sh
-sudo apt-get update && sudo apt-get install -y build-essential curl git
+sudo apt-get update && sudo apt-get install -y build-essential curl git rsync
 ```
 
 Install the Rust toolchain (from [rustup.rs](https://rustup.rs)):
@@ -106,7 +144,8 @@ sudo deploy/linux/install.sh
 
 [`deploy/linux/install.sh`](../deploy/linux/install.sh) copies both programs to
 `/usr/local/bin`, creates the account `railroad` that the station runs as, and
-installs the service that §1.4 starts. It starts nothing by itself. Now open a
+installs the service and the nightly backup timer that §1.4 starts. It starts
+nothing by itself. Now open a
 shell as that account:
 
 ```sh
@@ -186,7 +225,9 @@ advertise = true             # announce the station on the LAN (mDNS) so phones 
 [timers]
 sweep_interval_secs = 30
 
-# [settlement] uses per-tier defaults: Tier 1 = 24h, Tier 2 = 48h.
+[settlement]
+tier1_window_seconds = 86400    # 24 hours to contest a payment
+tier2_window_seconds = 172800   # 48 hours for a Tier-2 amount
 
 # How much one member can make the station store (ADR-0054). These are the
 # defaults: 4 MiB at once, and 1 MiB back each day.
@@ -322,7 +363,7 @@ station shell (`exit`), then store the passphrase and start the service:
 ```sh
 sudo sh -c 'umask 077; systemd-ask-password "Station passphrase:" > /etc/railroad/passphrase'
 sudo chown railroad /etc/railroad/passphrase
-sudo systemctl enable --now rrn-station
+sudo systemctl enable --now rrn-station rrn-backup.timer
 systemctl status rrn-station      # should say "active (running)"
 ```
 
@@ -333,6 +374,9 @@ it, `sudo systemctl reset-failed rrn-station && sudo systemctl restart rrn-stati
 refused while the station runs: `sudo systemctl stop rrn-station` first, and
 `sudo systemctl start rrn-station` afterwards. If the passphrase changed, store
 it again with the first two commands above before you start it.
+
+The timer backs the station up every night. Name the second place for its
+copies now (§4.1).
 
 That file holds the passphrase on disk, readable by root and by `railroad`,
 whose process holds the opened key anyway — an accepted pilot-grade trade-off so
@@ -957,6 +1001,69 @@ Because the archive is encrypted, it is safe to copy anywhere convenient —
 a USB stick in a drawer, another machine, a cloud drive. What it is *not*
 safe to do is keep the only copy on the station machine itself.
 
+#### The nightly backup (Linux)
+
+The timer from §1.4 runs `station backup` at 02:30 every night, while the station
+serves, into `/var/lib/railroad/backups`. There is one file for each day of the
+month, such as `station-backup-1a2b3c4d-day-07.rrnbak`, where `1a2b3c4d` names
+the machine, so two machines can share a second place. Nothing is deleted: a
+file is replaced a month later, and only by a newer complete one. Each is about
+the size of the ledger, so keep room for 31. A machine that was off at 02:30
+backs up when it next starts, and a run that fails is tried again every hour
+until one succeeds. A restart of the machine ends those tries, so look at
+`rrn status` after one. The script it runs is
+[`deploy/linux/backup.sh`](../deploy/linux/backup.sh). (If you set the service up
+before the timer existed: `sudo systemctl enable --now rrn-backup.timer`.)
+
+A backup that stays on the station machine is lost with it, and nothing is sent
+anywhere until you **name a second place**. Use one of these.
+
+*A drive mounted on this machine*, such as a USB stick formatted FAT or exFAT.
+These lines mount it for `railroad`, now and after every reboot:
+
+```sh
+lsblk -f                        # find the stick's UUID
+sudo umount /dev/<partition>    # if the desktop opened it; "not mounted" is fine
+echo 'UUID=<uuid> /mnt/stick auto uid=railroad,nofail 0 0' | sudo tee -a /etc/fstab
+sudo mkdir -p /mnt/stick && sudo systemctl daemon-reload && sudo mount -a
+echo 'RRN_BACKUP_COPY_TO=/mnt/stick' | sudo tee /etc/railroad/backup.conf
+```
+
+*Another machine you reach over SSH*, with `rsync` installed on it. The timer
+cannot type anything, so the key it logs in with has no passphrase:
+
+```sh
+sudo -u railroad -H ssh-keygen -t ed25519 -N ''        # press Enter at the file name
+sudo -u railroad -H ssh-copy-id <user>@<host>          # check the fingerprint; asks for that account's password
+sudo -u railroad -H ssh <user>@<host> mkdir -p rrn-backups
+echo 'RRN_BACKUP_COPY_TO=<user>@<host>:rrn-backups' | sudo tee /etc/railroad/backup.conf
+```
+
+Then run it once and look:
+
+```sh
+sudo systemctl restart rrn-backup   # runs now, even while a retry is waiting
+sudo -iu railroad rrn status     # last nightly backup: 0 h ago, copied to …
+```
+
+**When it fails**, `sudo journalctl -u rrn-backup -n 20` says why, and `rrn
+status` goes on showing the age of the last backup that finished, marked
+`OVERDUE` after 36 hours. Nothing tells you unless you look, so look at `rrn
+status` every week.
+
+**What protects the copy.** The archive is encrypted under the station passphrase
+(and to the station key, for key recovery, §4.2), so the second place needs no
+encryption of its own. The passphrase is its only protection there: whoever holds
+a copy can try passphrases against it for as long as they like. Choose a long one
+and never keep it beside the copies. The SSH key on the station can also change
+or delete what is in that account, so use an account that holds nothing else, and
+now and then take a copy somewhere the station cannot reach.
+
+**To restore from a nightly copy**, take the newest one (`ls -t` lists newest
+first), hand it to `railroad` (§1.1), and restore it as below. Then do the review
+that follows every restore, `station restore-review`: the station holds members
+out until you confirm it.
+
 Restore checks that the archive was signed by this station's key and verifies
 every ledger entry before it replaces anything; a forged or damaged archive
 is refused and no file is replaced. Stop the station before you restore. Only
@@ -974,9 +1081,10 @@ say), the station refuses to start until you run the same restore again with
 
 A pilot-grade routine:
 
-- **Weekly**, and additionally before any software upgrade: run
-  `station backup`, copy the archive off the machine.
-- **Keep the last three or four** archives, not just the newest.
+- **On Linux, the nightly backup** above, with a second place named.
+- **Without it, weekly by hand**: run `station backup`, copy the archive off the
+  machine, and keep the last three or four.
+- **Before any software upgrade**, run `station backup` too.
 - **Once, early on: rehearse the restore** into a scratch directory so you
   know it works and you know the passphrase does too:
 
@@ -1246,7 +1354,8 @@ testable key ceremony; a community that wants a smaller privileged surface can r
 the ceremony as root interactively instead of via a service account.
 
 **Turn it on — one-way migration.** Take a backup first, stop the service
-(`sudo systemctl stop rrn-station`), then migrate. You need each key-holder's
+(`sudo systemctl stop rrn-station rrn-backup.timer rrn-backup.service`),
+then migrate. You need each key-holder's
 `rrn1…` address (they read it from their wallet app), and every key-holder must
 be present, with their phone, for the whole command:
 
@@ -1270,7 +1379,8 @@ archive made before the migration. Restoring a pre-migration archive brings
 back the wallet sealed under the old passphrase, and every archive made after
 that restore opens under the old passphrase again. Keep the pre-migration
 archive only until your first post-migration backup restores in a drill, then
-destroy it.
+destroy it, along with `/var/lib/railroad/backups` and the nightly copies made
+before the migration, at the second place too.
 
 Have each holder scan their QR **in person**. Their phone stores it as an
 ordinary recovery shard (it will read "a shard for `rrn1…`" — that is expected).
@@ -1319,6 +1429,16 @@ volume, and `station backup` refuses a destination on the boot directory's
 filesystem or the root filesystem. You can also skip the service (`sudo
 systemctl disable rrn-station`) and type the passphrase at `station run` after
 each unlock.
+
+**The nightly backup** needs the same two lines, with `sudo systemctl edit
+rrn-backup`. Its local copies go on a separate drive, not in the volume, which
+the ledger would have to share with them, and not on the root filesystem, which
+`station backup` refuses: add `RRN_BACKUP_DIR=/mnt/stick/backups` as a line of
+`/etc/railroad/backup.conf` (§4.1 mounts the stick). `RRN_BACKUP_COPY_TO` must
+then name a different drive or another machine, or be removed. Then
+`sudo systemctl start rrn-backup.timer`. It fails while the volume is locked.
+The SSH key of §4.1 stays on the unencrypted disk, so whoever takes the machine
+can read or delete the copies in that account.
 
 **Every boot from now on — the unlock ceremony.** After any power loss the
 station will not start until K holders help:
@@ -2230,6 +2350,7 @@ rrn governance charter            # the effective Charter
 
 # safety net
 station backup [--out <file>]     # encrypted archive; safe while running
+sudo systemctl restart rrn-backup # Linux: run the nightly backup now (§4.1)
 station restore <archive> [--force]
 station restore-review [--confirm [--yes]]                # after a restore
 station recovery setup --threshold K --holder <addr> …   # arm; prints shard QRs

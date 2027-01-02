@@ -761,6 +761,7 @@ pub struct Core {
     connectivity: Option<std::sync::Arc<crate::gossip::ConnectivityState>>,
     ledger_dir: Option<PathBuf>,
     out_of_room_at: Option<i64>,
+    last_backup_path: Option<PathBuf>,
     /// The wake channel to the Reticulum DTN outbound loop. `Some` only
     /// when a DTN transport is configured (`[lora] adapter_script` set); `None`
     /// otherwise — the `dtn_push` RPC then refuses rather than queue a push
@@ -824,6 +825,7 @@ impl Core {
             connectivity: None,
             ledger_dir: None,
             out_of_room_at: None,
+            last_backup_path: None,
             dtn_outbound: None,
             binding_dir: None,
             restore_review_dir: None,
@@ -926,6 +928,12 @@ impl Core {
             warnings.insert(0, crate::trouble::RESTORE_NOT_REVIEWED.to_string());
         }
         warnings
+    }
+
+    /// Has `status` report the nightly backup recorded at `path`. Builder-style.
+    pub fn with_backup_record(mut self, path: PathBuf) -> Self {
+        self.last_backup_path = Some(path);
+        self
     }
 
     /// Spawns the core on a dedicated thread and returns a handle to it.
@@ -1461,6 +1469,10 @@ impl Core {
                 sidecar,
                 adapter,
             },
+            last_backup: self
+                .last_backup_path
+                .as_deref()
+                .and_then(|path| crate::backup::last_backup(path, now)),
         })
     }
 
