@@ -15,10 +15,6 @@ const MIB: u64 = 1024 * 1024;
 /// Free room under which `status` says the disk is nearly full.
 pub const LITTLE_ROOM_BYTES: u64 = 256 * MIB;
 
-/// Free room under which a volume can be why a start failed. A full APFS volume
-/// still reports a MiB or two.
-const NEARLY_FULL_BYTES: u64 = 4 * MIB;
-
 /// The warning while a restore still holds members out.
 pub const RESTORE_NOT_REVIEWED: &str =
     "restored from a backup and not yet reviewed: members are refused until you run `station \
@@ -94,36 +90,40 @@ pub fn is_out_of_room(error: &str) -> bool {
 
 /// A failed start, saying first that it is the disk when it is.
 pub fn blame_the_disk(error: anyhow::Error, dirs: &[PathBuf]) -> anyhow::Error {
-    let full = tightest(dirs)
-        .filter(|(free, _)| *free < NEARLY_FULL_BYTES)
-        .map(|(_, dir)| dir);
-    let Some(dir) = at_fault(&format!("{error:#}"), full, dirs.last()) else {
-        return error;
-    };
-    let dir = dir.display();
-    error.context(format!(
-        "the disk is full, so the station cannot start. Free some room on the volume holding \
-         {dir} and start it again"
-    ))
+    match disk_blame(&format!("{error:#}"), tightest(dirs), dirs.last()) {
+        Some(blame) => error.context(blame),
+        None => error,
+    }
 }
 
-/// The directory whose full volume stopped a start that failed with `error`.
-/// `full` is nearly full, which alone proves nothing: a station starts on far
-/// less than it needs to run, and can fail there for any other reason.
-fn at_fault<'a>(
+/// What to say of the disk when a start failed with `error`.
+fn disk_blame(
     error: &str,
-    full: Option<&'a PathBuf>,
-    ledger: Option<&'a PathBuf>,
-) -> Option<&'a PathBuf> {
+    tightest: Option<(u64, &PathBuf)>,
+    ledger: Option<&PathBuf>,
+) -> Option<String> {
+    let low = tightest.filter(|(free, _)| *free < LITTLE_ROOM_BYTES);
     if is_out_of_room(error) {
-        return full.or(ledger);
+        let dir = low.map(|(_, dir)| dir).or(ledger)?.display();
+        return Some(format!(
+            "the disk is full, so the station cannot start. Free some room on the volume \
+             holding {dir} and start it again"
+        ));
     }
-    // SQLite reports a full volume in these words too.
+    // SQLite words a full volume this way too, and other faults besides. A full
+    // APFS volume still reports tens of MiB free, so no smaller limit will do.
+    let (free, dir) = low?;
     ["unable to open database file", "disk I/O error"]
         .iter()
         .any(|words| error.contains(words))
-        .then_some(full)
-        .flatten()
+        .then(|| {
+            format!(
+                "the disk is nearly full, which is the likely cause: {} MiB free on the volume \
+                 holding {}. Free some room and start the station again",
+                free / MIB,
+                dir.display()
+            )
+        })
 }
 
 /// The directory in `dirs` with the least free room on its volume.
@@ -155,19 +155,17 @@ mod tests {
     #[test]
     fn a_failed_start_is_blamed_on_the_disk_only_when_it_can_be() {
         let ledger = PathBuf::from("/ledger");
-        let blamed = |error, full| at_fault(error, full, Some(&ledger)).is_some();
+        let blame =
+            |error, free: u64| disk_blame(error, Some((free * MIB, &ledger)), Some(&ledger));
+        let sure = |said: Option<String>| said.is_some_and(|s| s.starts_with("the disk is full"));
 
-        assert!(blamed("No space left on device (os error 28)", None));
-        assert!(blamed(
-            "sqlite: unable to open database file",
-            Some(&ledger)
-        ));
-        assert!(blamed("sqlite: disk I/O error", Some(&ledger)));
-        assert!(!blamed("sqlite: disk I/O error", None));
-        assert!(!blamed("wrong passphrase", Some(&ledger)));
-        assert!(!blamed(
-            "another station process is using it",
-            Some(&ledger)
-        ));
+        assert!(sure(blame("No space left on device (os error 28)", 900)));
+        for sqlite in ["unable to open database file", "disk I/O error"] {
+            let said = blame(sqlite, 30).unwrap();
+            assert!(said.contains("likely cause: 30 MiB free"), "{said}");
+            assert_eq!(blame(sqlite, 900), None);
+        }
+        assert_eq!(blame("wrong passphrase", 0), None);
+        assert_eq!(blame("another station process is using it", 0), None);
     }
 }
