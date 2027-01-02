@@ -26,6 +26,14 @@
     },
     {
       "methods": [
+        "any"
+      ],
+      "params": {},
+      "reason": "station.money_only",
+      "sentence": "Your station paired this device for its money only: you can see your balance and payments and pay out what you hold."
+    },
+    {
+      "methods": [
         "submit_listing",
         "submit_listing_update",
         "submit_inquiry",

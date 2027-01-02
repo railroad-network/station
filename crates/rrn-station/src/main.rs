@@ -62,10 +62,14 @@ enum Command {
         /// from the device's screen.
         #[arg(long, requires = "address")]
         code: Option<String>,
-        /// Do not ask before enrolling a key whose enrollment was ended; for
-        /// scripts.
+        /// Do not ask before enrolling a key whose enrollment was ended, or
+        /// before pairing one for its money only; for scripts.
         #[arg(long, requires = "code")]
         yes: bool,
+        /// Pair a retired key without enrolling it, so that its owner can pay
+        /// out what it holds and nothing else (ADR-0049). Unpair it afterwards.
+        #[arg(long, requires = "code")]
+        money_only: bool,
     },
     /// List the mobiles currently paired with this station.
     ListMobiles,
@@ -279,9 +283,12 @@ fn main() -> Result<()> {
         Command::Peers { cmd } => match cmd {
             PeersCmd::List => cmd_peers_list(&data_dir),
         },
-        Command::PairMobile { address, code, yes } => {
-            cmd_pair_mobile(&data_dir, address, code, yes)
-        }
+        Command::PairMobile {
+            address,
+            code,
+            yes,
+            money_only,
+        } => cmd_pair_mobile(&data_dir, address, code, yes, money_only),
         Command::ListMobiles => cmd_list_mobiles(&data_dir),
         Command::Unpair { address } => cmd_unpair(&data_dir, address),
         Command::Enroll {
@@ -784,6 +791,7 @@ fn cmd_pair_mobile(
     address: Option<String>,
     code: Option<String>,
     yes: bool,
+    money_only: bool,
 ) -> Result<()> {
     match (address, code) {
         (None, _) | (_, None) => {
@@ -809,6 +817,11 @@ fn cmd_pair_mobile(
                         "                this key {}; pairing it asks first",
                         was_ended(how, since)
                     );
+                    if how == "retired" {
+                        eprintln!(
+                            "                --money-only lets it only pay out what it holds"
+                        );
+                    }
                 }
             }
             let total = result["total"].as_u64().unwrap_or(0);
@@ -819,6 +832,19 @@ fn cmd_pair_mobile(
                     pending.len()
                 );
             }
+        }
+        (Some(addr), Some(code)) if money_only => {
+            ask_before_pairing_for_money_only(data_dir, &addr, yes)?;
+            let result = socket_call(
+                data_dir,
+                "pair_confirm",
+                json!({ "address": addr, "code": code, "money_only": true }),
+            )?;
+            let confirmed = result["address"].as_str().unwrap_or(&addr);
+            println!("{confirmed}");
+            eprintln!(
+                "Paired for its money only. Once they have paid, unpair it: station unpair {confirmed}"
+            );
         }
         (Some(addr), Some(code)) => {
             let enroll_again = agreed_to_enroll_again(data_dir, &addr, yes)?;
@@ -846,7 +872,12 @@ fn cmd_list_mobiles(data_dir: &std::path::Path) -> Result<()> {
     for entry in &mobiles {
         let addr = entry["address"].as_str().unwrap_or("?");
         let paired_at = entry["paired_at"].as_i64().unwrap_or(0);
-        println!("{addr}   (paired at {paired_at})");
+        let money_only = if entry["money_only"] == true {
+            ", money only"
+        } else {
+            ""
+        };
+        println!("{addr}   (paired at {paired_at}{money_only})");
     }
     Ok(())
 }
@@ -936,10 +967,45 @@ fn agreed_to_enroll_again(data_dir: &std::path::Path, address: &str, yes: bool) 
     if how == "revoked_fake" {
         eprintln!("Whoever vouched for it stops losing standing for it.");
     }
+    if how == "retired" {
+        eprintln!(
+            "To let its owner only pay out what it holds, use instead:\n  \
+             station pair-mobile <address> --code <code> --money-only"
+        );
+    }
     if !yes {
         ask("Enroll it again?")?;
     }
     Ok(true)
+}
+
+fn ask_before_pairing_for_money_only(
+    data_dir: &std::path::Path,
+    address: &str,
+    yes: bool,
+) -> Result<()> {
+    let reply = socket_call(data_dir, "enroll_ended", json!({ "address": address }))?;
+    if reply["ended"]["how"] != "retired" {
+        return Ok(());
+    }
+    let since = reply["now"].as_i64().unwrap_or(0) - reply["ended"]["at"].as_i64().unwrap_or(0);
+    eprintln!(
+        "{} {}.\n\
+         Pairing it for its money only does not enroll it. The device sees this key's balance\n\
+         and payments and can pay out what it holds, and nothing else: it accepts no payment,\n\
+         vouches for nobody, votes on nothing, has no part in the market and goes no lower\n\
+         than zero.\n\n\
+         Every copy of the key can use the pairing while it stands, a thief's too, and holding\n\
+         the key proves nothing. Say yes only if you know the person in front of you as the\n\
+         one the key belonged to, and they read you the code from their own device. Once they\n\
+         have paid, unpair it.",
+        reply["address"].as_str().unwrap_or(address),
+        was_ended("retired", since)
+    );
+    if !yes {
+        ask("Pair it for its money only?")?;
+    }
+    Ok(())
 }
 
 /// How an ended enrollment reads to the operator, `since` seconds after.

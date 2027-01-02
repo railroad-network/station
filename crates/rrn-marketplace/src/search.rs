@@ -244,20 +244,19 @@ impl SearchIndex {
         writer.delete_all_documents()?;
 
         let states = compute_all(log, station, now)?;
-        let mut indexed = 0;
-        // `station` is threaded on to per-listing writes so the provider's
-        // reputation-at-creation is scored under the community-pinned scorer.
+        let mut rows = Vec::new();
         for state in states.values() {
             if let Some(listing) = state.listing() {
                 if enrollments.has_ended(&listing.provider) {
                     continue;
                 }
-                self.write_listing(db, &mut writer, listing, state, station)?;
-                indexed += 1;
+                self.add_document(&mut writer, listing)?;
+                rows.push(row_of(db, listing, state, station));
             }
         }
+        store::put_all(db, &rows)?;
         writer.commit()?;
-        Ok(indexed)
+        Ok(rows.len())
     }
 
     /// Puts one listing into both halves, replacing whatever was there.
@@ -272,7 +271,8 @@ impl SearchIndex {
         station: &PublicKey,
     ) -> Result<()> {
         let mut writer: IndexWriter = self.index.writer(INDEX_WRITER_HEAP_BYTES)?;
-        self.write_listing(db, &mut writer, listing, state, station)?;
+        self.add_document(&mut writer, listing)?;
+        store::put(db, &row_of(db, listing, state, station))?;
         writer.commit()?;
         Ok(())
     }
@@ -286,46 +286,8 @@ impl SearchIndex {
         Ok(())
     }
 
-    /// Writes one listing's row and document. The caller commits.
-    fn write_listing(
-        &self,
-        db: &Database,
-        writer: &mut IndexWriter,
-        listing: &Listing,
-        state: &ListingState,
-        station: &PublicKey,
-    ) -> Result<()> {
-        let status = match state {
-            // An expired listing is not closed on the log yet, so the row keeps
-            // saying `active` and the query's `expires_at` test hides it. See
-            // the migration: baking expiry into a row would make the row wrong
-            // as soon as the clock moved.
-            ListingState::Active(_) | ListingState::Expired { .. } | ListingState::Draft => {
-                store::STATUS_ACTIVE
-            }
-            ListingState::Closed { .. } => store::STATUS_CLOSED,
-        };
-        store::put(
-            db,
-            &store::IndexedListing {
-                listing_id: listing.id.to_bytes(),
-                provider: listing.provider.public_key().to_bytes(),
-                surface: listing.surface.tag().to_string(),
-                category: listing.category.clone(),
-                status: status.to_string(),
-                price_centi: listing.pricing.amount_centi,
-                reputation_at_creation: reputation_at(
-                    db,
-                    &listing.provider,
-                    listing.created_at,
-                    station,
-                ),
-                created_at: listing.created_at,
-                expires_at: listing.expires_at,
-                listing_cbor: to_canonical_bytes(listing.clone()),
-            },
-        )?;
-
+    /// Puts one listing's document in place of any before it. The caller commits.
+    fn add_document(&self, writer: &mut IndexWriter, listing: &Listing) -> Result<()> {
         // Replace rather than add: tantivy has no primary key, so an upsert is
         // a delete by term followed by an add, and skipping the delete would
         // leave the old document matching alongside the new one.
@@ -565,6 +527,37 @@ fn reputation_now(db: &Database, provider: &Address, max_age: i64) -> f32 {
             );
             0.0
         }
+    }
+}
+
+/// The index row of one listing.
+fn row_of(
+    db: &Database,
+    listing: &Listing,
+    state: &ListingState,
+    station: &PublicKey,
+) -> store::IndexedListing {
+    let status = match state {
+        // An expired listing is not closed on the log yet, so the row keeps
+        // saying `active` and the query's `expires_at` test hides it. See
+        // the migration: baking expiry into a row would make the row wrong
+        // as soon as the clock moved.
+        ListingState::Active(_) | ListingState::Expired { .. } | ListingState::Draft => {
+            store::STATUS_ACTIVE
+        }
+        ListingState::Closed { .. } => store::STATUS_CLOSED,
+    };
+    store::IndexedListing {
+        listing_id: listing.id.to_bytes(),
+        provider: listing.provider.public_key().to_bytes(),
+        surface: listing.surface.tag().to_string(),
+        category: listing.category.clone(),
+        status: status.to_string(),
+        price_centi: listing.pricing.amount_centi,
+        reputation_at_creation: reputation_at(db, &listing.provider, listing.created_at, station),
+        created_at: listing.created_at,
+        expires_at: listing.expires_at,
+        listing_cbor: to_canonical_bytes(listing.clone()),
     }
 }
 

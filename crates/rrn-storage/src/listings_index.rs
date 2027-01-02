@@ -96,6 +96,17 @@ pub fn put(db: &Database, row: &IndexedListing) -> Result<()> {
     Ok(())
 }
 
+/// [`put`]s every one of `rows` in one commit. A commit for each row is most of
+/// what writing many of them costs.
+pub fn put_all(db: &Database, rows: &[IndexedListing]) -> Result<()> {
+    let transaction = db.conn().unchecked_transaction()?;
+    for row in rows {
+        put(db, row)?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
 /// Reads one row by listing id.
 pub fn get(db: &Database, listing_id: &[u8; 32]) -> Result<Option<IndexedListing>> {
     let row = db

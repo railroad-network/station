@@ -1259,8 +1259,9 @@ A restore from a backup holds members out until you review who can act (4.1).
 | A member loses their phone | The member rebuilds their key from their circle: **Recover an existing identity** in the app, or `rrn wallet recover` on a laptop | each member, in-app |
 | A member's phone or laptop is stolen | `station unpair <addr>` **first**. The member recovers and re-pairs only if nobody else can open the stolen wallet; otherwise, the next row | — |
 | A member cannot get their key back, or someone else can open it | `station unpair <addr>`, then `station enroll <addr> --retire-key`; pair the new key | — |
+| A member rebuilds a key you retired, with Commons still on it | `station pair-mobile <addr> --code <code> --money-only`, they pay their new key, then `station unpair <addr>` | each member's recovery circle or backup |
 
-The first three rows protect the *community*. The last three protect a
+The first three rows protect the *community*. The other four protect a
 *member* — which is why nudging everyone through in-app social recovery
 setup (Part 2.2) is steward work too.
 
@@ -1330,6 +1331,47 @@ person is real, and the people they vouched for keep their place (section 2.3).
 Any debt stays on the old key — the debt floor bounds it — and the new key
 starts from zero, so an established member vouches for it again. A founder's new
 key is not a founder's. The new key needs its own recovery circle.
+
+**Commons left on a retired key.** What the old key held stays on it, and only
+a holder of the key can move it. If the member later rebuilds it (from their
+circle, an export or a backup), let them pay it to their new key without
+enrolling the old one again, which would give every copy of it its credit and
+its vouches back:
+
+1. On their laptop, rebuild the old wallet in a folder of its own, beside the
+   one that holds their new key:
+   `rrn wallet --home <old-folder> recover --station <station-rrn1> --address <old-addr>`,
+   or `rrn wallet --home <old-folder> init --station <station-rrn1> --restore <file>`.
+   Then run `rrn wallet --home <old-folder> pair --url <host:port>`. Do not pass
+   `--force`, which overwrites a wallet.
+2. On the station: `station pair-mobile <old-addr> --code <code> --money-only`.
+   It says what this allows and asks.
+3. `rrn wallet --home <old-folder> sync`. If it says the station has no record
+   of this wallet's outbox (a key that was only ever used from a phone), run it
+   again with `--start-new-chain`.
+4. `rrn wallet --home <old-folder> pay <their-new-addr> <amount>`, then
+   `rrn wallet --home <old-folder> submit`. They confirm it with the new key,
+   and it settles as any payment does.
+5. On the station: `station unpair <old-addr>`.
+
+**Check before step 2.** Do it only for the person the key belonged to, known to
+you, in front of you, with the code on their own device. Having the key proves
+nothing: a thief with a copy has it too, and would see the balance and payments
+and take the money. If a thief may have a copy, do not wait, because the thief
+can still pay it out by paper.
+
+The paired device can see the key's balance and payments and send payments of
+what it holds. It cannot accept a payment, vouch, vote, dispute, use the market,
+spend a certificate or go below zero. `station list-mobiles` marks it
+*money only*. It works for a retired key only, never for one revoked as a fake.
+If the key held an offline spending certificate, the station holds the unspent
+part of it back until it runs out, up to 21 days after it was issued by default.
+A payment of that part is refused as `not-enrolled`. Wait and pay again; do not
+enroll the key to get round it.
+
+These steps are tested with the laptop wallet. From its code the phone app can
+send a payment through such a pairing too, while its other screens show a
+refusal; nobody has tried it on a phone.
 
 ### 4.4 Seizure resistance — the encrypted profile (optional, Linux)
 
@@ -2381,6 +2423,7 @@ station run                       # serve (prompts passphrase, or RRN_PASSPHRASE
 # phones
 station pair-mobile               # list pending pair requests + codes
 station pair-mobile <rrn1-addr> --code <code>   # confirm one, typing the phone's code
+station pair-mobile <rrn1-addr> --code <code> --money-only   # a retired key, to pay out only (§4.3)
 station list-mobiles              # who is paired
 station unpair <rrn1-addr>        # disconnect a phone (the member stays enrolled)
 

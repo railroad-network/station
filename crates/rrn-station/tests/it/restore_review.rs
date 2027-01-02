@@ -212,6 +212,68 @@ async fn a_restore_names_the_keys_it_brings_back_and_keeps_them_out_until_confir
     assert!(!said.contains("WARNING"), "{said}");
 }
 
+#[tokio::test]
+async fn a_restore_marks_what_a_money_only_pairing_would_lose() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("station");
+    let full = work.path().join("full.rrnbak");
+    let full = full.to_str().unwrap();
+    let paying_out = work.path().join("paying-out.rrnbak");
+    let paying_out = paying_out.to_str().unwrap();
+    Station::init(&dir, PASSPHRASE).unwrap();
+    write_config(&dir, 0);
+
+    let member = Keypair::generate();
+    let named = json!({ "address": address(&member) });
+    let running = Running::open(&dir).await;
+    running.pair(&member).await;
+    run(&dir, &["backup", "--out", full]);
+    for method in ["unpair", "enroll_retire"] {
+        running.operator.call(method, named.clone()).await.unwrap();
+    }
+    let outcome = running.phones.pair(&member, now_secs()).await.unwrap();
+    let confirm = json!({
+        "address": address(&member), "code": outcome.code, "money_only": true,
+    });
+    running
+        .operator
+        .call("pair_confirm", confirm)
+        .await
+        .unwrap();
+    run(&dir, &["backup", "--out", paying_out]);
+    running.station.shutdown().await;
+
+    // The older backup would give the key a full pairing again.
+    let said = run(&dir, &["restore", full, "--force"]);
+    assert!(
+        said.contains("was paired for its money only and retired"),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("unpair {}", address(&member))),
+        "{said}"
+    );
+    assert!(said.contains("--retire-key"), "{said}");
+
+    // A fake found out since the backup is still one.
+    run(&dir, &["restore", paying_out, "--force"]);
+    run(&dir, &["restore-review", "--confirm", "--yes"]);
+    let running = Running::open(&dir).await;
+    running
+        .operator
+        .call("enroll_revoke_fake", named.clone())
+        .await
+        .unwrap();
+    running.station.shutdown().await;
+    // A restore repeated before it is confirmed still says so.
+    for _ in 0..2 {
+        let said = run(&dir, &["restore", paying_out, "--force"]);
+        assert!(said.contains("money only"), "{said}");
+        assert!(said.contains("was revoked as fake"), "{said}");
+        assert!(said.contains("--revoke-fake"), "{said}");
+    }
+}
+
 #[test]
 fn a_later_restore_does_not_keep_the_earlier_confirmation() {
     let work = tempfile::tempdir().unwrap();
