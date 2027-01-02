@@ -977,7 +977,7 @@ fn state_of(records: &ListingRecords, now: i64) -> Option<ListingState> {
     // Sales consume stock. Only a listing that *tracks* stock
     // (goods with a capacity) is affected; a service slot or a commons offer has
     // `capacity == None` and sells indefinitely. Taken off first, so that a
-    // listing reads the units left however it ended.
+    // closed listing reads the units left too.
     if let Some(capacity) = listing.availability.capacity.as_mut() {
         *capacity = capacity.saturating_sub(records.units_consumed());
     }

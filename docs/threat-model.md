@@ -3251,9 +3251,11 @@ credit and never delivers.
   neither is a negative-priced commons pool paid as a subsidy (a payment request,
   never a purchase). The
   agreement must exist when the payment settles, not before the payment in log
-  order. A dispute can outlast its listing: a disputed sale that settles after
-  the listing expired, sold out, or closed consumes no stock. Disputed sales
-  resolved before this change stay un-attested; nothing backfills them.
+  order. A listing can expire, sell out or close before a sale settles, and a
+  dispute makes that likelier: such a sale consumes no stock, disputed or not,
+  so an expired or closed listing can read more units left than there are.
+  Disputed sales resolved before this change stay un-attested; nothing
+  backfills them.
 
 #### Tampering — the derived index disagreeing with the log
 
@@ -5193,7 +5195,7 @@ pipeline enforces.
   | contracts and inquiries | nothing, unless the reader is a party |
   | vouches and vouch counts, own standing, outbox chain, receipts, certificates | nothing: the signer's own |
   | `reputation_band`, listing cards, search | the band, and the score rounded down to a half point ([Reading a score](#reading-a-score-over-the-mobile-channel)) |
-  | listings | the provider's address, the offer and its asking price, its requirements, the vouches the provider has received; for goods with a stock count, the units left, open or closed, so a fall shows a sale and, at the asking price, about what it paid; for a sold-out listing, when the last sale settled |
+  | listings | the provider's address, the offer and its asking price, its requirements, the vouches the provider has received; for goods with a stock count, the units left, also once closed, so a fall shows a sale and, at the asking price, about what it paid; for a sold-out listing, when the last sale settled |
   | `dispute` | nothing, unless the reader is a juror or voter on it: then both parties, the reason and responses, their own seat, the count once the jury has ruled, and a community vote's counts. Nothing once it has closed |
   | `equivocation_cases`, `equivocation_case` | the member accused, the basis and where the case stands; no juror but the reader |
   | `my_cases` | nothing: the ids of the reader's own cases and what each asks of them ([What waits for a member](#what-waits-for-a-member-adr-0048)) |
