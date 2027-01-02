@@ -1,5 +1,3 @@
-//! What `status` says when the clock or the disk is in trouble.
-
 use std::path::Path;
 
 use rrn_station::rpc_client::UnixClient;
@@ -8,7 +6,6 @@ use rrn_station::Clock;
 use serde_json::{json, Value};
 
 const PASSPHRASE: &str = "trouble-test";
-/// 2027-01-15 08:00:00 UTC.
 const WRITTEN: i64 = 1_800_000_000;
 
 async fn open(dir: &Path, clock: Clock) -> Station {
@@ -28,7 +25,6 @@ async fn open(dir: &Path, clock: Clock) -> Station {
     .unwrap()
 }
 
-/// Writes one record to the log.
 async fn vouch(client: &UnixClient) -> anyhow::Result<Value> {
     let me = client.call("whoami", json!({})).await?["address"].clone();
     client
@@ -57,7 +53,6 @@ async fn status_warns_while_the_clock_is_behind_the_newest_record() {
     assert!(said.contains("clock 2027-01-14 08:00 UTC"), "{said}");
     assert!(said.contains("dated 2027-01-15 08:00 UTC"), "{said}");
 
-    // A warning, not a lock: the station still works.
     vouch(&client).await.unwrap();
     station.shutdown().await;
 }

@@ -1,6 +1,5 @@
 //! What is wrong with the machine the station runs on, in the words `status`,
-//! the start-up log and a failed start print. Nothing here stops a running
-//! station: a warning must not lock anyone out.
+//! the start-up log and a failed start print.
 
 use std::path::Path;
 
@@ -29,10 +28,7 @@ pub fn standing(db: &Database, now: i64, data_dir: &Path) -> Vec<String> {
     .collect()
 }
 
-/// The station cannot tell a slow clock from a record written while the clock
-/// was fast, so the warning says what each means.
 fn clock(now: i64, newest_record: i64) -> Option<String> {
-    // Closer than this and a phone with the right time is still answered.
     if newest_record.saturating_sub(now) <= TIMESTAMP_SKEW_SECS {
         return None;
     }

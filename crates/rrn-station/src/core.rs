@@ -759,10 +759,7 @@ pub struct Core {
     /// no daemon around it — `status` then reports the configured surface with no
     /// live reachability. Purely derived degradation-legibility state.
     connectivity: Option<std::sync::Arc<crate::gossip::ConnectivityState>>,
-    /// Where the ledger is kept, for the room left on its volume. `None` in a
-    /// core with no daemon around it.
     data_dir: Option<PathBuf>,
-    /// When a write last failed for lack of room, since the station started.
     out_of_room_at: Option<i64>,
     /// The wake channel to the Reticulum DTN outbound loop. `Some` only
     /// when a DTN transport is configured (`[lora] adapter_script` set); `None`
@@ -907,13 +904,11 @@ impl Core {
     }
 
     /// Has `status` watch the room left where the ledger is kept.
-    /// Builder-style.
     pub fn with_ledger_dir(mut self, dir: PathBuf) -> Self {
         self.data_dir = Some(dir);
         self
     }
 
-    /// Remembers `cause` for `status` if it is a write that found no room.
     fn note_failure(&mut self, cause: &str) {
         if crate::trouble::is_out_of_room(cause) {
             self.out_of_room_at = Some(self.clock.now());

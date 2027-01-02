@@ -803,7 +803,6 @@ async fn run(cli: Cli) -> Result<()> {
             emit(fmt, &v, |v| {
                 let r: StatusResult = parse(v)?;
                 let c = &r.connectivity;
-                // First, so a glance is enough.
                 let mut out: String = r
                     .warnings
                     .iter()

@@ -1,5 +1,3 @@
-//! `rrn status` puts what is wrong with the machine before everything else.
-
 use std::process::Command;
 
 use rrn_station::rpc_client::UnixClient;
@@ -8,7 +6,6 @@ use rrn_station::Clock;
 use serde_json::json;
 
 const RRN: &str = env!("CARGO_BIN_EXE_rrn");
-/// 2027-01-15 08:00:00 UTC.
 const WRITTEN: i64 = 1_800_000_000;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -53,7 +50,5 @@ async fn status_leads_with_the_clock_warning() {
 
     let first = status.lines().next().unwrap();
     assert!(first.starts_with("WARNING: station clock "), "{status}");
-    // `rrn` escapes control characters in what a station sends, so a warning
-    // of more than one line would show its line breaks as text.
     assert!(!status.contains('\\'), "{status}");
 }
