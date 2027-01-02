@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::AsyncBufReadExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 
 use rrn_crypto::keypair::{Keypair, PublicKey};
 use rrn_identity::address::Address;
@@ -1489,5 +1489,87 @@ async fn a_paired_member_out_of_time_is_told_the_stations_time_and_nobody_else_i
         assert!(status >= 400);
         assert_eq!(sealed, None);
     }
+    station.shutdown().await;
+}
+
+/// Forwards one request to the station on `port`, and answers with the sealed
+/// reply moved out of its header into a `200`.
+async fn move_the_sealed_reply_into_the_body(listener: TcpListener, port: u16) {
+    let (mut client, _) = listener.accept().await.unwrap();
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        let n = client.read(&mut chunk).await.unwrap();
+        request.extend_from_slice(&chunk[..n]);
+        if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
+    let length: usize = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    while request.len() < head_end + length {
+        let n = client.read(&mut chunk).await.unwrap();
+        request.extend_from_slice(&chunk[..n]);
+    }
+    let body = &request[head_end..];
+    let (_, sealed, _) = post_for_header(port, "/rpc", body, SEALED_HEADER).await;
+    let sealed = rrn_station::core::unhex(&sealed.unwrap()).unwrap();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        sealed.len()
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    client.write_all(&sealed).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_for_the_time_is_one_wherever_it_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    write_config(dir.path());
+    let station = open_station(dir.path()).await;
+    let socket = station.socket_path().to_path_buf();
+    let station_pk = *station
+        .address()
+        .to_string()
+        .parse::<Address>()
+        .unwrap()
+        .public_key();
+    let port = mobile_port(&station);
+    let mobile = Keypair::generate();
+    pair_mobile_on(port, &socket, &station_pk, &mobile).await;
+
+    // The station signed this reply, but anyone on the path chooses where the
+    // client reads it.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap().to_string();
+    let forwarding = tokio::spawn(move_the_sealed_reply_into_the_body(listener, port));
+    let client = ChannelClient::new(proxy, station_pk);
+    let refused = client
+        .call(
+            &mobile,
+            "whoami",
+            &serde_json::Value::Null,
+            5,
+            now_secs() - 3_600,
+        )
+        .await;
+    forwarding.await.unwrap();
+
+    assert!(
+        matches!(
+            refused,
+            Err(ChannelClientError::ClockSkew {
+                station_time: Some(_)
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(client.station_time(), None);
     station.shutdown().await;
 }

@@ -7060,13 +7060,14 @@ impl Core {
     /// run before the stateful ones (recipient, paired, skew, nonce), and the
     /// nonce is consumed **before** dispatch so a request cannot be replayed even
     /// if the method itself fails. Auth failures return a [`Rejection`], which the
-    /// edge turns into a 4xx with no sealed body; an authenticated request
+    /// edge turns into a 4xx with no sealed body (a sealed reply rides in a
+    /// header beside a refusal for the time alone); an authenticated request
     /// whose *method* fails still gets a sealed error response.
     fn do_rpc_request(&mut self, sealed_bytes: &[u8]) -> Result<Vec<u8>, Rejection> {
         // Authenticate (open, verify, authorize, consume the nonce), then
         // dispatch through the mobile-permitted method surface and seal the reply
         // back to the mobile. A method-level failure still gets a sealed error
-        // response; only auth failures return no sealed body (a 4xx at the edge).
+        // response; an auth failure is a 4xx at the edge with no sealed body.
         let (envelope, binding) = self.authenticate_envelope(sealed_bytes)?;
         let response = self.dispatch_channel_call(&envelope, &binding);
         self.seal_reply(&binding, &response)

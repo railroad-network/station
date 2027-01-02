@@ -268,10 +268,15 @@ station's was wrong, and told its member to fix the phone's.
    not read the header goes on reading it that way. A sealed method error in a
    `200` would read as the station refusing the record.
 4. **Every sealed reply** carries `station_time`, the station's clock when it
-   signed. A client keeps the latest it has seen from its station. A later one
-   that is more than the skew earlier means the station's clock has gone back,
-   or was fast before and has been put right. A client whose own clock is more
-   than the skew before the latest it has seen is itself slow.
+   signed. A client keeps the latest it has seen from its station in a reply to
+   a request the station accepted. **The time in a refusal for the time does not
+   count:** it is the one in question. A later one that is more than the skew
+   earlier means the station's clock has gone back, or was fast before and has
+   been put right. A client whose own clock is more than the skew before the
+   latest it has seen is itself slow.
+   A client reads code `-32013` as a refusal for the time wherever the reply
+   reaches it, since whoever carries it chooses where, and never as a verdict on
+   a record.
 5. **Pairing is unchanged.** Whoever calls `/pair/start` is nobody the station
    knows yet, so it gets the fixed text.
 

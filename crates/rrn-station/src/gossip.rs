@@ -203,7 +203,8 @@ impl ConnectivityState {
         let was = entry.reachable;
         entry.last_attempt_at = Some(now);
         entry.reachable = ok;
-        if ok {
+        // Nothing is pulled from a newer peer, however well it answers.
+        if ok && entry.newer_schema.is_none() {
             entry.last_success_at = Some(now);
         }
         // A flip is a transition; so is the very first observation of a reachable

@@ -267,8 +267,11 @@ fn build_fixture(sealed_ok_reply: String, sealed_stale_reply: String) -> Fixture
             sealed_reply: sealed_stale_reply,
         },
         station_time_rule: "station_time is the station's clock in Unix seconds when it signed \
-            the reply. Keep the latest seen from the paired station: a later reply more than 300 s \
-            earlier than it means the station's clock went back"
+            the reply. Keep the latest seen from the paired station in a reply to a request it \
+            accepted. The time in a refusal for the time (error code -32013, wherever the reply \
+            arrives) does not count and is never a verdict on a record. A later time more than \
+            300 s before the one kept means the station's clock went back, or was fast before \
+            and has been put right"
             .to_string(),
         sealed_ok_reply,
     }

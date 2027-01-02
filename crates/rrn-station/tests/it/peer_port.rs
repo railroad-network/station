@@ -260,6 +260,10 @@ async fn a_replica_stops_copying_a_writer_with_a_newer_ledger_format() {
             .await
             .unwrap();
         if status["warnings"].to_string().contains("newer build") {
+            // Reached, and nothing copied from it.
+            let peer = &status["connectivity"]["peers"][0];
+            assert_eq!(peer["reachable"], true, "{status}");
+            assert!(peer["last_success_at"].is_null(), "{status}");
             break;
         }
         assert!(tokio::time::Instant::now() < deadline, "{status}");

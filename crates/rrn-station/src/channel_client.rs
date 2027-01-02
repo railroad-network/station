@@ -334,6 +334,17 @@ impl ChannelClient {
         }
 
         let reply = self.verify_reply(member, &body, &sent)?;
+        // Whoever carries a reply chooses where it is read, so a refusal for the
+        // time is one here too, and its time is not kept.
+        if reply
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == crate::rpc::CLOCK_SKEW)
+        {
+            return Err(ChannelClientError::ClockSkew {
+                station_time: reply.station_time,
+            });
+        }
         if let Some(at) = reply.station_time {
             self.station_time.fetch_max(at, Ordering::Relaxed);
         }
