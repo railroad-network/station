@@ -438,6 +438,50 @@ async fn the_operator_is_told_the_name_is_permanent() {
     result.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_emergency_commands_say_what_came_of_a_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    write_config(dir.path());
+    let station = Station::open(StationParams {
+        data_dir: dir.path().to_path_buf(),
+        passphrase: PASSPHRASE.into(),
+        clock: Clock::manual(1_000),
+    })
+    .await
+    .unwrap();
+    let socket = station.socket_path().to_path_buf();
+
+    let result = tokio::task::spawn_blocking(move || {
+        rrn(
+            &socket,
+            &["governance", "charter-init", "--community-id", "x"],
+        );
+        let declare = |reason| {
+            rrn(
+                &socket,
+                &["governance", "emergency-declare", reason, "water"],
+            )
+        };
+        let first = declare("flood");
+        assert!(first.contains("(in force)"), "{first}");
+        let hash = first.split_whitespace().nth(1).unwrap();
+        let lapsed = rrn(&socket, &["governance", "emergency-lapse", hash]);
+        assert!(lapsed.contains("the emergency has ended"), "{lapsed}");
+        declare("fire");
+        declare("frost");
+        let fourth = declare("drought");
+        assert!(
+            fourth.contains("(stopped by the limits: too many renewals in a row)"),
+            "{fourth}"
+        );
+    })
+    .await;
+
+    station.shutdown().await;
+    result.unwrap();
+}
+
 fn active_besides_newline(out: &str) -> Vec<char> {
     out.chars()
         .filter(|&c| {

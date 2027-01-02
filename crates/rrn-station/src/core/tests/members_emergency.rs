@@ -1010,3 +1010,128 @@ fn a_measure_under_an_emergency_asks_a_vote_and_a_second_request_to_end_asks_not
     assert_eq!(ends(&mut core, &f[1]), [first]);
     assert_eq!(ends(&mut core, &f[0]), Vec::<String>::new());
 }
+
+fn with_the_operator(others: usize) -> (Core, Vec<Keypair>) {
+    let mut core = test_core();
+    let members: Vec<Keypair> = (0..others).map(|_| Keypair::generate()).collect();
+    let secrets: Vec<String> = std::iter::once(core.station_keypair())
+        .chain(members.iter().cloned())
+        .map(|k| hex(&k.secret_key().to_bytes()))
+        .collect();
+    call(
+        &mut core,
+        "governance_init_charter",
+        json!({ "community_id": "commons", "founder_secrets_hex": secrets }),
+    );
+    (core, members)
+}
+
+fn operator(core: &mut Core, command: &str, params: Value) -> (String, Value) {
+    let reply = call(core, &format!("governance_emergency_{command}"), params);
+    let hash = reply["declaration_hash"].as_str().unwrap().to_string();
+    let said = json!([
+        reply["outcome"],
+        reply["signed"],
+        reply["needed"],
+        reply["limit"],
+        reply["active"]
+    ]);
+    (hash, said)
+}
+
+fn operator_declares(core: &mut Core, reason: &str, days: i64) -> (String, Value) {
+    core.clock.advance(1);
+    let params = json!({ "reason": reason, "scope": "water", "duration_secs": days * DAY });
+    operator(core, "declare", params)
+}
+
+fn on(core: &mut Core, command: &str, hash: &str) -> (String, Value) {
+    operator(core, command, json!({ "declaration_hash": hash }))
+}
+
+fn parsed(hash: &str) -> Hash {
+    Hash::from_hex(hash).unwrap()
+}
+
+#[test]
+fn the_operator_is_told_what_a_declaration_came_to() {
+    let (mut core, members) = with_the_operator(2);
+    let (hash, said) = operator_declares(&mut core, "flood", 1);
+    assert_eq!(said, json!(["waiting", 1, 2, null, false]));
+    sign(&mut core, &members[0], parsed(&hash)).unwrap();
+
+    let record = declaration(&core, &members[0], "fire");
+    let hash = record.hash();
+    declare(&mut core, &members[0], record).unwrap();
+    let (_, said) = on(&mut core, "cosign", &hash.to_string());
+    assert_eq!(said, json!(["in_force", 2, 2, null, true]));
+}
+
+#[test]
+fn the_operator_is_told_which_limit_stopped_a_declaration() {
+    let (mut core, _) = with_the_operator(0);
+    for reason in ["flood", "fire", "frost"] {
+        let (_, said) = operator_declares(&mut core, reason, 1);
+        assert_eq!(said, json!(["in_force", 1, 1, null, true]), "{reason}");
+    }
+    let (_, said) = operator_declares(&mut core, "drought", 1);
+    assert_eq!(said, json!(["stopped", 1, 1, "renewals", false]));
+
+    let (mut core, _) = with_the_operator(0);
+    operator_declares(&mut core, "flood", 7);
+    operator_declares(&mut core, "fire", 7);
+    let (_, said) = operator_declares(&mut core, "frost", 1);
+    assert_eq!(said, json!(["stopped", 1, 1, "total_length", false]));
+
+    let (mut core, members) = with_the_operator(2);
+    let mut last = Value::Null;
+    for reason in ["flood", "fire", "frost", "drought"] {
+        core.clock.advance(1);
+        let record = declaration(&core, &members[0], reason);
+        let hash = record.hash();
+        declare(&mut core, &members[0], record).unwrap();
+        last = on(&mut core, "cosign", &hash.to_string()).1;
+    }
+    assert_eq!(last, json!(["stopped", 2, 2, "renewals", false]));
+}
+
+#[test]
+fn the_operator_is_told_whether_an_emergency_ended() {
+    let (mut core, _) = with_the_operator(0);
+    let (hash, _) = operator_declares(&mut core, "flood", 1);
+    let (_, said) = on(&mut core, "lapse", &hash);
+    assert_eq!(said, json!(["ended", 1, 1, null, false]));
+
+    let (mut core, members) = with_the_operator(3);
+    let (hash, _) = operator_declares(&mut core, "flood", 1);
+    for member in &members[..2] {
+        sign(&mut core, member, parsed(&hash)).unwrap();
+    }
+    core.clock.advance(1);
+    let asked = ask_to_end(&mut core, &members[0], parsed(&hash)).unwrap();
+    let lapse = asked["lapse_hash"].as_str().unwrap();
+    let (_, said) = on(&mut core, "cosign", lapse);
+    assert_eq!(said, json!(["waiting", 2, 3, null, true]));
+
+    sign(&mut core, &members[1], parsed(lapse)).unwrap();
+    let (hash, _) = operator_declares(&mut core, "fire", 1);
+    for member in &members[..2] {
+        sign(&mut core, member, parsed(&hash)).unwrap();
+    }
+    let (lapse, said) = on(&mut core, "lapse", &hash);
+    assert_eq!(said, json!(["waiting", 1, 3, null, true]));
+    sign(&mut core, &members[0], parsed(&lapse)).unwrap();
+    let asked = ask_to_end(&mut core, &members[1], parsed(&hash)).unwrap();
+    assert_eq!(asked["active"], false, "{asked}");
+}
+
+#[test]
+fn the_operator_completes_a_request_to_end() {
+    let (mut core, members) = with_the_operator(2);
+    let (hash, _) = operator_declares(&mut core, "flood", 1);
+    sign(&mut core, &members[0], parsed(&hash)).unwrap();
+    core.clock.advance(1);
+    let asked = ask_to_end(&mut core, &members[0], parsed(&hash)).unwrap();
+    let (_, said) = on(&mut core, "cosign", asked["lapse_hash"].as_str().unwrap());
+    assert_eq!(said, json!(["ended", 2, 2, null, false]));
+}
