@@ -238,6 +238,7 @@ fn a_name_is_checked_where_a_charter_is_founded() {
     for name in [
         "\u{200b}\u{feff}",
         "\u{3164}",
+        "\u{fe0f}",
         "",
         "   ",
         &long,

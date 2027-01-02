@@ -727,7 +727,10 @@ pub fn store_pending_charter_in(
 /// vouches carry it (ADR-0032 §7). [`Charter::validate`] does not apply this
 /// rule, because replay runs it.
 pub fn check_community_name(name: &str) -> Result<(), CharterError> {
-    let problem = if name.chars().all(|c| c.is_whitespace() || is_unseen(c)) {
+    // A variation selector draws nothing alone; `is_unseen` leaves it out
+    // because one is proper after an emoji.
+    let blank = |c: char| c.is_whitespace() || is_unseen(c) || matches!(c, '\u{FE00}'..='\u{FE0F}');
+    let problem = if name.chars().all(blank) {
         "is empty".to_string()
     } else if stored_len(name) > MAX_VOUCH_COMMUNITY_BYTES {
         format!("is longer than {MAX_VOUCH_COMMUNITY_BYTES} bytes")
