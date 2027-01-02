@@ -1527,8 +1527,13 @@ impl Core {
             Some(s) => parse_addr(&s)?,
             None => self.wallet.address,
         };
-        let balance_centi = self.ledger().map_err(internal)?.balance_of(&who);
-        ok(&rpc::BalanceResult { balance_centi })
+        let ledger = self.ledger().map_err(internal)?;
+        let at = rrn_ledger::credit::position(&ledger, &who, self.clock.now(), &self.credit);
+        ok(&rpc::BalanceResult {
+            balance_centi: at.balance_centi,
+            committed_centi: at.committed_centi,
+            floor_centi: at.floor_centi,
+        })
     }
 
     fn m_propose(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
