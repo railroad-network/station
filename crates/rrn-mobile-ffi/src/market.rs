@@ -110,8 +110,8 @@ pub enum VerifiedFollowUp {
         /// The signer's clock — testimony (ADR-0022).
         closed_at: i64,
     },
-    /// One party ending a contract. There are two when the other side was put
-    /// out while a notice ran, and the second ended the contract at once.
+    /// One party ending a contract. There are two when a notice was running and
+    /// a later one ended the contract at once, one side having been put out.
     ContractTermination {
         /// `buyer` or `provider`.
         terminated_by: String,
@@ -223,7 +223,8 @@ pub(crate) fn open_first(
 /// `kind` is one of them; `body` is a record of that kind; `signature` verifies
 /// over it; it speaks of `record_id`, the id of the listing, inquiry or contract
 /// the caller asked for; its signer is the side entitled to write it; and a
-/// message is one replay would keep.
+/// message has text or an offer and is not too long. An offer's sign is judged
+/// by the listing, which this does not see.
 ///
 /// `provider` is the listing's, from a listing the caller has opened, and
 /// `buyer` the inquiry's or contract's, which a listing edit does not need.

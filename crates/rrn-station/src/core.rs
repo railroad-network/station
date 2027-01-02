@@ -5633,15 +5633,18 @@ impl Core {
     }
 
     /// The entries behind a listing, an inquiry or a service contract that
-    /// `member` may read: the record `id` names, then those that came after it,
-    /// as replay reads them. `None` when `member` may not, and for any other
+    /// `member` may read: the record `id` names, then the later ones its two
+    /// sides (or the station, for an expiry) wrote to change it: a listing's
+    /// edits, an inquiry's messages and closes, a contract's terminations. A
+    /// listing's withdrawal is not among them. `None` when `member` may not, and for any other
     /// kind.
     ///
     /// An inquiry and a contract are their two parties'. A listing is read by
     /// any paired member while its signed record says only what its view says:
     /// never edited, and no counted unit sold. After that it goes to its
-    /// provider and to members with an inquiry on it, so earlier versions and
-    /// how many were first offered stay between them.
+    /// provider and to members with an inquiry on it, so that this read does
+    /// not add earlier versions, or how many were first offered, to what the
+    /// views show.
     fn market_records(
         &self,
         member: &Address,
@@ -5717,16 +5720,14 @@ impl Core {
                 }
                 let mut entries = Vec::new();
                 entries.extend(signed_by(body.to_vec(), &records.buyer())?);
+                // By position: a termination that ends the contract at once can
+                // repeat the bytes of the notice before it.
                 let at_once = records
                     .left_at_once
-                    .map(|left| left.record)
-                    .filter(|record| records.terminated != Some(*record));
-                for termination in records.terminated.iter().chain(&at_once) {
-                    let ender = match termination.terminated_by {
-                        TerminatedBy::Buyer => records.buyer(),
-                        TerminatedBy::Provider => records.provider(),
-                    };
-                    entries.extend(signed_by(to_canonical_bytes(*termination), &ender)?);
+                    .map(|left| left.seq)
+                    .filter(|seq| records.termination_seq != Some(*seq));
+                for seq in records.termination_seq.into_iter().chain(at_once) {
+                    entries.extend(log.get(seq).map_err(internal)?);
                 }
                 Ok(Some(entries))
             }
@@ -26751,20 +26752,25 @@ mod tests {
 
     #[test]
     fn signed_record_serves_the_termination_that_ended_a_contract_at_once() {
-        let mut core = test_core();
-        let deal = running_deal(&mut core);
-        leave(&mut core, &deal, Side::Buyer);
-        core.clock.advance(100);
-        PutOut::RevokedAsFake.apply(&mut core, &deal.provider);
-        leave(&mut core, &deal, Side::Buyer);
+        // The second time the clock has not moved, so the record that ends the
+        // contract is byte for byte the notice already given.
+        for wait in [100, 0] {
+            let mut core = test_core();
+            let deal = running_deal(&mut core);
+            leave(&mut core, &deal, Side::Buyer);
+            core.clock.advance(wait);
+            PutOut::RevokedAsFake.apply(&mut core, &deal.provider);
+            leave(&mut core, &deal, Side::Buyer);
 
-        assert_eq!(
-            served_kinds(&mut core, &deal.buyer, deal.contract_id.0),
-            [
-                "service_contract",
-                "contract_termination",
-                "contract_termination"
-            ]
-        );
+            assert_eq!(
+                served_kinds(&mut core, &deal.buyer, deal.contract_id.0),
+                [
+                    "service_contract",
+                    "contract_termination",
+                    "contract_termination"
+                ],
+                "waited {wait}"
+            );
+        }
     }
 }

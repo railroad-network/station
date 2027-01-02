@@ -5083,7 +5083,9 @@ pipeline enforces.
   listing's text: a provider can edit the description after saying yes, and only
   the log's order says which the buyer saw. A member outside the dealing can
   tell that a listing has been edited or sold from, because its view answers and
-  this read does not.
+  this read does not. The count first offered is not secret from them in every
+  case: they may have read the listing before it sold, a closed listing's view
+  shows it, and a replica, which counts no sales, serves it.
 - **Unsigned refusals.** *Threat:* a refusal from `/rpc`, `/subscribe` or a
   pairing route is plain text over plain HTTP, so whoever answers at the saved
   address writes it, and a client that shows it lends it the app's voice. The
@@ -5164,7 +5166,7 @@ pipeline enforces.
   | `balance` (with what is committed and the floor that applies), `transactions`, `next_nonce` | nothing |
   | `signed_record`, a payment by its id | nothing, unless the reader is a juror or voter on its open dispute |
   | `signed_record`, an inquiry or a service contract by its id | nothing, unless the reader is a party: then the opening, messages and close, or the contract and its termination, as signed |
-  | `signed_record`, a listing by its id | while it has never been edited and no counted unit has sold, what its view shows, as signed. After that, its creation (which says how many were first offered) and edits (which say what it said and asked before) go only to its provider and to members with an inquiry on it |
+  | `signed_record`, a listing by its id | while it has never been edited and no counted unit has sold, what its view shows, as signed. After that, this read gives its creation (which says how many were first offered) and edits (which say what it said and asked before) only to its provider and to members with an inquiry on it |
   | `subscribe` events | nothing: a member's events are their own |
   | contracts and inquiries | nothing, unless the reader is a party |
   | vouches and vouch counts, own standing, outbox chain, receipts, certificates | nothing: the signer's own |

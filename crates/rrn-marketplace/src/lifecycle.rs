@@ -421,8 +421,9 @@ impl ListingRecords {
         self.current.clone()
     }
 
-    /// Whether any unit has been sold from a listing that counts its stock. Its
-    /// view then counts down, while its signed creation record does not.
+    /// Whether any unit has been sold from a listing that counts its stock.
+    /// While it is open its view then counts down, and its signed creation
+    /// record does not.
     pub fn has_sold_stock(&self) -> bool {
         let counted = self
             .current
