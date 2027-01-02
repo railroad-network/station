@@ -1081,3 +1081,14 @@ electorate size. Where this ADR's publication gate says `DEFAULT_COSIGN_THRESHOL
 outside grace, an emergency proposal in a community of exactly three established members
 now publishes on the other two members' co-signatures. The declaration threshold and every
 other rule here are unchanged.
+
+## Amended by ADR-0056 (Accepted, 2027-01-01)
+
+[ADR-0056](0056-a-member-starts-a-proposal-or-an-emergency-from-their-own-device.md)
+changes two things here. An `Emergency` proposal is admitted only while a
+declaration is in force, so §1's ordinary-window case and its 30-day bound no
+longer occur at admission. And log order decides in the activation second: §5's
+formula reads `A` before `P` in the log and
+`A.activation_instant ≤ station_admission(P)`, which replaces the strict bound of
+the 2026-09-09 clarification (i) and makes the 2026-12-08 freeze the same rule as
+every other.

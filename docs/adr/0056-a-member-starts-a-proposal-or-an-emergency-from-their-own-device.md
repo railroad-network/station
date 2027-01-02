@@ -1,0 +1,105 @@
+# 0056 — A member starts a proposal or an emergency from their own device
+
+## Status
+
+Accepted
+
+Date: 2027-01-01
+
+Amends [ADR-0023](0023-emergency-governance-modes.md): §1 (an emergency measure
+with no declaration in force), §5 (the formula for which admissions an emergency
+governs), its clarification of 2026-09-09 (i) (the activation second) and its
+clarification of 2026-12-08 (the freeze had its own boundary). It also says how
+[ADR-0022](0022-admission-clock-time-trust.md) §3 reads for governance records.
+
+## Context
+
+With the tools that shipped, no member could start a proposal or an emergency,
+and members hold the power: whoever runs the station only runs the machine. The
+station already took a proposal over the member channel, but not an emergency
+declaration, co-signature or ending, which got in only inside a carried
+delivery. Nobody, the operator included, could see a declaration that waited for
+signatures, so nobody else could sign it.
+
+Carrying them showed three more faults. An emergency measure that arrived with
+the deciding co-signature was admitted in the activation second and so got the
+ordinary seven-day window. ADR-0023 called that edge immaterial, but one courier
+trip is the normal case. A measure sent with no emergency in force quietly
+became a seven-day vote that nobody could take back. And a measure could end
+before its own vote did, and so never be in force.
+
+## Decision
+
+1. **A paired member declares, co-signs and ends an emergency live**, through
+   the same append guards as a carried record. The member's device signs. The
+   station builds nothing for it.
+
+2. **Any paired member may see what waits**: who asked, since when, until when,
+   how many have signed, how many it takes, and whether they have signed. **Not
+   who signed**, until it is in force: a name can be shown later and cannot be
+   taken back (ADR-0044 gives jurors the same). The text is read from the signed
+   record alone, which `signed_record` serves. Raising a request to end an
+   emergency is signing it, so the first request for an emergency is the one
+   listed and served, and a later member's own request is served to them alone.
+   A co-signature is never served.
+
+3. **Every emergency in force is listed.** Two requests for one crisis can both
+   take force, and ending one leaves the other.
+
+4. **An emergency measure is admitted only while an emergency is in force**, and
+   is refused otherwise. The refusal is not final: the same signed record is
+   taken once one is. A measure whose end is not after the close of its own vote
+   is refused too. Replay accepts both on an old log.
+
+5. **Log order decides in the activation second** (ADR-0022 §5). A record placed
+   after the activation in the log is under the emergency, the same second
+   included. So window compression, the electorate pin, the report, a request to
+   end and the charter freeze follow one rule.
+
+6. **A member may have two declarations waiting.** The second allows for a
+   mistake in the first. This is an admission rule; replay does not apply it.
+
+7. **The written date of a governance record is for display only.** No window,
+   order or electorate reads it, and it is no reason to refuse the record, even
+   when it is ahead of the station's clock. A station with no clock battery
+   comes back from a power cut behind, and a declaration signed on a device with
+   the right time must still be taken by carriage. A live request needs no such
+   rule: the member channel already refuses one whose envelope is more than five
+   minutes off.
+
+## Consequences
+
+- A member still cannot take back a proposal or a declaration.
+- Whoever carries a measure signed before the emergency keeps it and presents it
+  again once the emergency is in force.
+- A rehearsal is a real emergency. It counts toward the renewals and the 14-day
+  limit.
+- The names are hidden from members, not from the machine. Whoever runs the
+  station can read the log, and the operator's report still names the signers of
+  a declaration that expired or was refused (ADR-0027).
+- The 30-day bound ADR-0023 §1 put on a measure with no declaration has nothing
+  left to bound at admission.
+- On a log written before this, a ballot result under an emergency measure
+  admitted in the activation second is re-read with the emergency's pinned
+  electorate and quorum, and can differ. Its window is signed and does not
+  change. A replica derives no emergencies in either version. No station runs,
+  so no log needs care.
+
+## Alternatives Considered
+
+- **Wrap a live emergency record in a one-entry delivery.** The phone has no
+  outbox and should not invent a chain position.
+- **Show who has signed while it waits.** In a small community that also shows
+  who has not, while there is still time to press them.
+- **Keep the ordinary window for a measure with no emergency.** It is a decision
+  the author did not ask for and cannot undo.
+- **Refuse a governance record dated ahead of the station's clock.** It refuses
+  a correctly signed emergency for as long as the station is behind.
+
+## References
+
+- [ADR-0022](0022-admission-clock-time-trust.md),
+  [ADR-0023](0023-emergency-governance-modes.md),
+  [ADR-0027](0027-emergency-declaration-activation-and-ttl.md),
+  [ADR-0044](0044-a-case-is-seen-by-the-people-in-it.md)
+- `docs/spec/dtn-bundles.md` §3, `docs/spec/rpc-error-reasons.md`
