@@ -4914,19 +4914,19 @@ fn check_writable(path: &Path) -> Result<()> {
 
 /// The current Unix time in seconds — read only at the CLI edge.
 fn now() -> i64 {
-    // Two commands sign the same bytes only inside one second, which a test
-    // cannot arrange on a loaded machine. Release builds have no such override.
-    #[cfg(debug_assertions)]
-    if let Some(at) = std::env::var("RRN_WALLET_TEST_CLOCK")
-        .ok()
-        .and_then(|at| at.parse().ok())
-    {
-        return at;
+    debug_test_clock_override().unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    })
+}
+
+fn debug_test_clock_override() -> Option<i64> {
+    if !cfg!(debug_assertions) {
+        return None;
     }
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    std::env::var("RRN_WALLET_TEST_CLOCK").ok()?.parse().ok()
 }
 
 /// The transport nonce that follows `last` at `now_millis`: one past it, or the
@@ -4938,6 +4938,9 @@ fn transport_nonce_after(last: u64, now_millis: u64) -> u64 {
 /// The current Unix time in milliseconds — the floor of the next transport
 /// nonce. Read only at the CLI edge.
 fn now_millis() -> u64 {
+    if let Some(at) = debug_test_clock_override() {
+        return u64::try_from(at).unwrap_or(0).saturating_mul(1_000);
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
