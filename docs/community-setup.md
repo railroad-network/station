@@ -925,9 +925,9 @@ phone app does not.
 
 **Choose the community's name with care: it can never be changed.** It is the
 `--community-id` below, members see it in place of "Your community", and no
-amendment alters it. It may be at most 64 bytes, and may not be empty or hold a
-line break or other control character; `rrn` refuses one that breaks this before
-anyone signs. A mistake can be corrected only while the Charter is still pending
+amendment alters it. It may be at most 64 bytes, and may not be empty, hold a
+line break or other control character, or be `rrn-phase0`, which stands for a
+community with no name; `rrn` refuses one that breaks this before anyone signs. A mistake can be corrected only while the Charter is still pending
 (`--replace`, below).
 
 Vouches and listings carry the name. Before the Charter is adopted they carry a
@@ -1195,6 +1195,8 @@ the clock before you confirm.
 backup:
 
 - Anything done after that date is gone, and has to be done again.
+- A payment or request answered after that date waits again. Answer it again:
+  yes, no or take-back.
 - A dispute raised after that date is gone too, and the payment it froze waits
   again. Raise it again within the window.
 - A service ended after that date is running again. End it again, best within

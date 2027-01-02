@@ -2490,9 +2490,14 @@ reaches it, its payer can void it by using its number for another record.
 member sent, so the wallet never signs a close of its member's own payment. Both
 ask first. The wallet refuses to sign a yes while its outbox holds a no to the
 same proposal, and the reverse, and for one answered by its id it first asks the
-station whether it is still waiting. *Residual:* one read from a file
-(`--from`) has the outbox alone, which drops what has been delivered and never
-held what another copy or the phone signed. A copy of an abandoned answer that
+station whether it is still waiting. A station restored from a backup lists as
+waiting again what it was answered since: there the wallet sends a no or a
+take-back again, lets the member answer differently, and asks before a yes to
+anything a station once took a no to. *Residual:* one read from a file
+(`--from`) has no station's list, only the outbox, which drops what has been
+delivered and never held what another copy or the phone signed, and the
+wallet's note of a delivered no. A receipt from before a restore also settles a
+resent no or take-back that was never sent; giving the answer again sends it. A copy of an abandoned answer that
 was already carried can still arrive. Of two answers, the first the station
 admits stands.
 
@@ -4205,7 +4210,8 @@ channel.
   the market by it once a record is on the log: admission takes a new vouch or
   listing only under the current name, and replay never asks. Founding refuses a
   name that shows nothing, is over 64 bytes as a signed record holds it (NFC),
-  or holds a control or line-break character.
+  holds a control or line-break character, or is the placeholder itself, which
+  the phone shows as no name.
   Records signed with the placeholder from before the charter keep it and stay
   good.
 - *Residual risk:* two communities may share a name; only the charter hash tells

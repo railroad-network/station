@@ -107,7 +107,7 @@ mod disputes;
 mod other_copy;
 
 pub(crate) use close::ended;
-use close::Reply;
+use close::{close_of_key, said_no_key, OnStation, Reply};
 use disputes::WalletDisputeCmd;
 
 mod sheets;
@@ -2574,11 +2574,19 @@ impl Wallet {
         // Confirming a payment request pays its sender under their number, so
         // only confirming the same request again excludes a refused payment.
         let request_id = hex(&p.id.to_bytes());
-        self.stop_if_answered(&request_id, Reply::No)?;
-        if let Some(keypair) = &online_key {
-            self.stop_unless_waiting(keypair, &request_id, Reply::Yes)
-                .await?;
-        }
+        let listed = match &online_key {
+            Some(keypair) => {
+                self.stop_unless_waiting(keypair, &request_id, Reply::Yes)
+                    .await?
+            }
+            None => OnStation::Silent,
+        };
+        let delivered_no = self.stop_if_answered(&request_id, Reply::No, listed)?;
+        let yes_queued = matches!(self.queued_answers()?.get(&request_id), Some(Reply::Yes));
+        // Where the station already has a yes, another changes nothing.
+        let said_no = listed != OnStation::Confirmed
+            && !yes_queued
+            && (delivered_no || self.meta(&said_no_key(&request_id))?.is_some());
         let mut pays = Vec::new();
         if p.amount_centi < 0 {
             let sender = p.sender.to_string();
@@ -2599,6 +2607,18 @@ impl Wallet {
         eprintln!("{summary}");
         if unbacked_note {
             eprintln!("{UNBACKED_NOTE}");
+        }
+        if said_no {
+            let again = if listed == OnStation::Waiting {
+                " Your station lists it as waiting again, as it would after being restored from \
+                 a backup taken before your no."
+            } else {
+                ""
+            };
+            close::ask(
+                &format!("You said no to this before.{again} Say yes now?"),
+                "say yes",
+            )?;
         }
         let keypair = match online_key {
             Some(k) => k,
@@ -2622,7 +2642,7 @@ impl Wallet {
         let mut arrived_already = false;
         if !reopened {
             let record_hash = Hash::of(&to_canonical_bytes(signed.payload.clone())).to_bytes();
-            match self.queue_again(&record_hash, &pays)? {
+            match self.queue_again(&record_hash, &pays, listed)? {
                 Some(Queued::Arrived) => arrived_already = true,
                 Some(Queued::Again) => {}
                 None => self.append_record(&keypair, &signed, now, &pays)?,
@@ -2663,13 +2683,11 @@ impl Wallet {
         self.store_numbering(&numbering)
     }
 
-    /// For a record already in the outbox, which signing the same thing twice
-    /// within a second produces: queues that entry again where it may be sent.
-    /// `None` when the record has to be appended.
     fn queue_again(
         &self,
         record_hash: &[u8; 32],
         meta: &[(String, String)],
+        listed: OnStation,
     ) -> Result<Option<Queued>> {
         let author = self.author()?;
         let mut store = OutboxStore::new(&self.db);
@@ -2678,7 +2696,15 @@ impl Wallet {
             return Ok(None);
         };
         if arrived(row) {
-            return Ok(Some(Queued::Arrived));
+            if listed != OnStation::Waiting {
+                return Ok(Some(Queued::Arrived));
+            }
+            eprintln!(
+                "note: your station had this and lists it as waiting again, as it would after \
+                 being restored from an older backup, so it is queued to be sent again."
+            );
+            store.supersede(&author, record_hash)?;
+            return Ok(None);
         }
         // An entry a station refused as forked is not sent again, and none takes
         // a damaged one: the record goes in a new entry.
@@ -4106,6 +4132,17 @@ impl Wallet {
             let record_hash = outcome.record_hash.to_bytes();
             if old_news.contains(&record_hash) {
                 continue;
+            }
+            // Kept for good, so that a yes after it is never signed unasked.
+            let took_a_no = matches!(ack, AckOutcome::Admitted | AckOutcome::Known);
+            if took_a_no {
+                let tx_id = match closes.get(&record_hash) {
+                    Some(tx_id) => Some(tx_id.clone()),
+                    None => self.meta(&close_of_key(&record_hash))?,
+                };
+                if let Some(tx_id) = tx_id {
+                    self.set_meta(&said_no_key(&tx_id), "yes")?;
+                }
             }
             let is_proposal = kind_of.get(&record_hash).map(String::as_str)
                 == Some(rrn_ledger::transaction::PROPOSAL_KIND);

@@ -146,7 +146,7 @@ use crate::{history, rpc};
 
 /// What vouches and listings name as their community while no charter is
 /// adopted (ADR-0032 §7). Records signed with it stay on the log after one is.
-const LEGACY_COMMUNITY: &str = "rrn-phase0";
+const LEGACY_COMMUNITY: &str = rrn_governance::charter::UNNAMED_COMMUNITY;
 
 /// The refusal both live vouch doors give a vouch whose `issued_at` is outside
 /// the clock-skew tolerance of the station clock (ADR-0038 §9).
