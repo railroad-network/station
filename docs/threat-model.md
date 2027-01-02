@@ -2615,7 +2615,9 @@ cursors); the wallet's trust anchor (the pinned station address).
   `transient_refusal_of_a_confirmation_stays_pending_and_retries`). *Residual:*
   some faults behind a transient slug are permanent for that record — a
   confirmation whose proposal never reaches the writer answers `not-proposed`
-  forever, a dispute of a payment that has settled answers `not-confirmed`, and
+  forever, a dispute of a payment that has settled answers `not-confirmed`, a
+  record that missed its window answers `dispute-closed`, `voting-closed` or
+  `cosign-closed` (a station clock set back would admit it), and
   several catch-all `rejected` faults (a confirmer mismatch, a record another
   member signed) never clear. A confirmation of a transaction that exists
   but is no longer open (already confirmed, settled, cancelled, disputed) is

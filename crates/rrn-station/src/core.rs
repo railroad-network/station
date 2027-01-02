@@ -12034,6 +12034,8 @@ mod tests {
 
     /// One record refused both ways: live, on its signer's channel, and carried.
     struct BothWays {
+        /// The kind of record.
+        kind: String,
         /// The reason code the live method answers with.
         live: Option<String>,
         /// The slug in the receipt.
@@ -12088,21 +12090,54 @@ mod tests {
             panic!("carried, it is refused too");
         };
         BothWays {
+            kind: dtn_record_kind(&to_canonical_bytes(record.payload.clone())).unwrap(),
             live: refusal.reason().map(|r| r.slug().to_string()),
             slug: reason.as_slug(),
             is_final: reason.is_final(),
         }
     }
 
+    /// Each slug the tests below drive, by the kind of record it answers.
+    const LEDGER_NAMES: &[(&str, &str)] = &[
+        (KIND_CONFIRMATION, "tx-confirmed"),
+        (KIND_DISPUTE, "not-confirmed"),
+        (KIND_DISPUTE, "text-too-long"),
+        (KIND_DISPUTE, "dispute-closed"),
+        (KIND_DISPUTE_RESPONSE, "not-disputed"),
+        (KIND_DISPUTE_RESPONSE, "text-too-long"),
+        (KIND_DISPUTE_RESPONSE, "already-answered"),
+    ];
+    const GOVERNANCE_NAMES: &[(&str, &str)] = &[
+        (KIND_GOV_COSIGN, "not-a-cosigner"),
+        (KIND_GOV_COSIGN, "already-cosigned"),
+        (KIND_GOV_COSIGN, "cosign-closed"),
+        (KIND_GOV_VOTE, "not-a-voter"),
+        (KIND_GOV_VOTE, "already-voted"),
+        (KIND_GOV_VOTE, "voting-closed"),
+    ];
+
+    fn pairs(names: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+        names
+            .iter()
+            .map(|(kind, slug)| (kind.to_string(), slug.to_string()))
+            .collect()
+    }
+
     /// The receipt names the refusal by a slug that stands for the live code.
     #[track_caller]
-    fn names_the_live_reason(told: BothWays, code: &str, slug: &str, is_final: bool) {
+    fn names_the_live_reason(
+        told: BothWays,
+        code: &str,
+        slug: &str,
+        is_final: bool,
+    ) -> (String, String) {
         assert_eq!(told.live.as_deref(), Some(code), "live");
         assert_eq!((told.slug, told.is_final), (slug, is_final), "carried");
         assert_eq!(
             RefusalReason::from_slug(told.slug).and_then(|r| r.code()),
             Some(code)
         );
+        (told.kind, told.slug.to_string())
     }
 
     fn slug_for_another(core: &mut Core, record_of: SignedOutboxEntry) -> &'static str {
@@ -12144,6 +12179,7 @@ mod tests {
 
     #[test]
     fn a_carried_payment_or_dispute_is_refused_with_the_live_reason() {
+        let mut driven = BTreeSet::new();
         let mut core = test_core(); // clock = 1000
         let (alice, bob, courier) = (
             Keypair::generate(),
@@ -12163,7 +12199,12 @@ mod tests {
         let pending = payment(&mut core);
         let early = dispute_by(&bob, &pending, "never came");
         let told = both_ways(&mut core, &bob, "submit_dispute", "signed_dispute", &early);
-        names_the_live_reason(told, "ledger.not_confirmed", "not-confirmed", false);
+        driven.insert(names_the_live_reason(
+            told,
+            "ledger.not_confirmed",
+            "not-confirmed",
+            false,
+        ));
 
         let confirmed = payment(&mut core);
         admit(&mut core, &bob, &confirmation_at(&bob, &confirmed, 1000));
@@ -12175,15 +12216,34 @@ mod tests {
             "signed_confirmation",
             &again,
         );
-        names_the_live_reason(told, "ledger.already_confirmed", "tx-confirmed", true);
+        driven.insert(names_the_live_reason(
+            told,
+            "ledger.already_confirmed",
+            "tx-confirmed",
+            true,
+        ));
         let long = dispute_by(&bob, &confirmed, &"x".repeat(3000));
         let told = both_ways(&mut core, &bob, "submit_dispute", "signed_dispute", &long);
-        names_the_live_reason(
+        driven.insert(names_the_live_reason(
             told,
             "ledger.dispute_reason_too_long",
             "text-too-long",
             true,
+        ));
+        let long_answer = response_by(&bob, &confirmed, &"x".repeat(3000));
+        let told = both_ways(
+            &mut core,
+            &bob,
+            "submit_dispute_response",
+            "signed_response",
+            &long_answer,
         );
+        driven.insert(names_the_live_reason(
+            told,
+            "ledger.dispute_reason_too_long",
+            "text-too-long",
+            true,
+        ));
         let answer = response_by(&bob, &confirmed, "it did");
         let told = both_ways(
             &mut core,
@@ -12192,7 +12252,12 @@ mod tests {
             "signed_response",
             &answer,
         );
-        names_the_live_reason(told, "ledger.not_disputed", "not-disputed", false);
+        driven.insert(names_the_live_reason(
+            told,
+            "ledger.not_disputed",
+            "not-disputed",
+            false,
+        ));
         // Carried by somebody else, it is told what it was before.
         assert_eq!(
             slug_for_another(&mut core, next_entry(&courier, &answer)),
@@ -12219,7 +12284,12 @@ mod tests {
             "signed_response",
             &second,
         );
-        names_the_live_reason(told, "ledger.already_responded", "already-answered", true);
+        driven.insert(names_the_live_reason(
+            told,
+            "ledger.already_responded",
+            "already-answered",
+            true,
+        ));
 
         let late = payment(&mut core);
         admit(&mut core, &bob, &confirmation_at(&bob, &late, 1000));
@@ -12232,15 +12302,22 @@ mod tests {
             "signed_dispute",
             &dispute,
         );
-        names_the_live_reason(told, "ledger.dispute_window_closed", "dispute-closed", true);
+        driven.insert(names_the_live_reason(
+            told,
+            "ledger.dispute_window_closed",
+            "dispute-closed",
+            false,
+        ));
         assert_eq!(
             slug_for_another(&mut core, next_entry(&courier, &dispute)),
             "rejected"
         );
+        assert_eq!(driven, pairs(LEDGER_NAMES));
     }
 
     #[test]
     fn a_carried_vote_or_cosign_is_refused_with_the_live_reason() {
+        let mut driven = BTreeSet::new();
         let mut core = test_core(); // clock = 1000
         let founders: Vec<Keypair> = (0..5).map(|_| Keypair::generate()).collect();
         let (outsider, courier) = (Keypair::generate(), Keypair::generate());
@@ -12299,12 +12376,12 @@ mod tests {
             "signed_cosign",
             &cosign(&outsider, 1000),
         );
-        names_the_live_reason(
+        driven.insert(names_the_live_reason(
             told,
             "governance.proposal.cosigner_not_established",
             "not-a-cosigner",
             true,
-        );
+        ));
         admit(&mut core, second, &cosign(second, 1000));
         // The same member again, signed a second later: not the bytes on the log.
         let told = both_ways(
@@ -12314,12 +12391,12 @@ mod tests {
             "signed_cosign",
             &cosign(second, 1001),
         );
-        names_the_live_reason(
+        driven.insert(names_the_live_reason(
             told,
             "governance.proposal.already_cosigned",
             "already-cosigned",
             true,
-        );
+        ));
 
         // Two more, and it opens for voting.
         admit(&mut core, third, &cosign(third, 1000));
@@ -12331,18 +12408,29 @@ mod tests {
             "signed_vote",
             &vote(&outsider, VoteChoice::Yes),
         );
-        names_the_live_reason(
+        driven.insert(names_the_live_reason(
             told,
             "governance.vote.voter_not_established",
             "not-a-voter",
             true,
-        );
+        ));
         admit(&mut core, author, &vote(author, VoteChoice::Yes));
         let changed = vote(author, VoteChoice::No);
         let told = both_ways(&mut core, author, voting, "signed_vote", &changed);
-        names_the_live_reason(told, "governance.vote.already_voted", "already-voted", true);
+        driven.insert(names_the_live_reason(
+            told,
+            "governance.vote.already_voted",
+            "already-voted",
+            true,
+        ));
         assert_eq!(
             slug_for_another(&mut core, next_entry(&courier, &changed)),
+            "rejected"
+        );
+
+        // Another member's co-signature, carried, is told what it was before.
+        assert_eq!(
+            slug_for_another(&mut core, next_entry(&courier, &cosign(second, 1002))),
             "rejected"
         );
 
@@ -12354,12 +12442,12 @@ mod tests {
             "signed_vote",
             &vote(second, VoteChoice::Yes),
         );
-        names_the_live_reason(
+        driven.insert(names_the_live_reason(
             told,
             "governance.vote.outside_voting_window",
             "voting-closed",
-            true,
-        );
+            false,
+        ));
         let told = both_ways(
             &mut core,
             fifth,
@@ -12367,58 +12455,41 @@ mod tests {
             "signed_cosign",
             &cosign(fifth, 2000),
         );
-        names_the_live_reason(
+        driven.insert(names_the_live_reason(
             told,
             "governance.proposal.window_closed",
             "cosign-closed",
-            true,
-        );
+            false,
+        ));
+        assert_eq!(driven, pairs(GOVERNANCE_NAMES));
     }
 
-    /// A kind the station takes by courier needs a row here, saying which of its
-    /// refusals are told by name; the tests above drive each name.
+    /// A kind the station takes by courier either has its names driven above or
+    /// is listed here as having none.
     #[test]
     fn every_carried_kind_says_what_it_names() {
-        let named: &[(&str, &[&str])] = &[
-            (KIND_PROPOSAL, &[]),
-            (KIND_CONFIRMATION, &["tx-confirmed"]),
-            (
-                KIND_DISPUTE,
-                &["not-confirmed", "dispute-closed", "text-too-long"],
-            ),
-            (
-                KIND_DISPUTE_RESPONSE,
-                &["not-disputed", "already-answered", "text-too-long"],
-            ),
-            (KIND_CERT_RETURN, &[]),
-            (KIND_CERT_REQUEST, &[]),
-            (KIND_SMS_BINDING, &[]),
-            (KIND_TRANSPORT_BINDING, &[]),
-            (ENROLLMENT_KIND, &[]),
-            (KIND_GOV_PROPOSAL, &[]),
-            (
-                KIND_GOV_COSIGN,
-                &["cosign-closed", "not-a-cosigner", "already-cosigned"],
-            ),
-            (
-                KIND_GOV_VOTE,
-                &["voting-closed", "not-a-voter", "already-voted"],
-            ),
-            (KIND_EMERGENCY_DECLARATION, &[]),
-            (KIND_EMERGENCY_COSIGN, &[]),
-            (KIND_EMERGENCY_LAPSE, &[]),
+        let nameless = [
+            KIND_PROPOSAL,
+            KIND_CERT_RETURN,
+            KIND_CERT_REQUEST,
+            KIND_SMS_BINDING,
+            KIND_TRANSPORT_BINDING,
+            ENROLLMENT_KIND,
+            KIND_GOV_PROPOSAL,
+            KIND_EMERGENCY_DECLARATION,
+            KIND_EMERGENCY_COSIGN,
+            KIND_EMERGENCY_LAPSE,
         ];
+        let named: BTreeSet<&str> = LEDGER_NAMES
+            .iter()
+            .chain(GOVERNANCE_NAMES)
+            .map(|(kind, _)| *kind)
+            .collect();
+        assert!(nameless.iter().all(|kind| !named.contains(kind)));
         assert_eq!(
-            named.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
-            CARRIED_KINDS
+            named.into_iter().chain(nameless).collect::<BTreeSet<_>>(),
+            CARRIED_KINDS.iter().copied().collect()
         );
-        for (_, slugs) in named {
-            for slug in *slugs {
-                assert!(RefusalReason::from_slug(slug)
-                    .and_then(|r| r.code())
-                    .is_some());
-            }
-        }
     }
 
     #[test]

@@ -3614,22 +3614,24 @@ impl Wallet {
             };
             // The row keeps the disposition its receipt gave; a payment the
             // station turned out to hold is not shown as merely refused.
-            let (disposition, shown) = match refused
+            let held = refused
                 .iter()
                 .find(|x| x.signed.record_hash == r.record_hash)
-                .and_then(held_words)
-            {
-                Some(words) => (words.clone(), words),
-                None => (disposition, shown),
-            };
-            let carried = is_carried(r);
+                .and_then(held_words);
+            // What the refusal said is outdated once the station holds it.
             let words = match &r.acked_outcome {
                 Some(AckOutcome::Refused) => r.refusal_reason.as_deref(),
                 None => r.last_refusal_reason.as_deref(),
                 _ => None,
             }
+            .filter(|_| held.is_none())
             .and_then(RefusalReason::from_slug)
             .and_then(next_step);
+            let (disposition, shown) = match held {
+                Some(held) => (held.clone(), held),
+                None => (disposition, shown),
+            };
+            let carried = is_carried(r);
             lines.push(format!(
                 "{}\t{}\t{}\t{}{}{}",
                 r.position,
@@ -3877,7 +3879,8 @@ impl Wallet {
                 .filter(|_| matches!(outcome.disposition, Disposition::Refused { .. }));
             if let Some(why) = oversize {
                 let short = short_hex(&record_hash);
-                let next = if is_proposal {
+                // A final refusal leaves nothing pending to abandon.
+                let next = if is_proposal || outcome.disposition.is_final() {
                     String::new()
                 } else {
                     format!(" Run `rrn wallet abandon {short}`.")
@@ -5415,25 +5418,25 @@ fn next_step(reason: RefusalReason) -> Option<&'static str> {
     use RefusalReason as R;
     Some(match reason {
         R::NotConfirmed => {
-            "the payment is not confirmed yet, or has already settled: look at `rrn wallet \
-             transactions`"
+            "the station has no payment here to dispute: it is not confirmed yet, is already \
+             disputed, or has settled or been cancelled (`rrn wallet transactions` shows which, \
+             when you can reach the station)"
         }
-        R::NotDisputed => "there is no open dispute to answer: look at `rrn wallet transactions`",
-        R::DisputeClosed => {
-            "the time to dispute this payment has passed, so there is nothing more to send"
+        R::NotDisputed => {
+            "there is no open dispute to answer (`rrn wallet transactions` shows the payment, \
+             when you can reach the station)"
         }
+        R::DisputeClosed => "the time to dispute this payment has passed",
         R::TextTooLong => "the text is over the length limit, so send a shorter one",
         R::AlreadyAnswered => "your first answer stands, so there is nothing more to send",
-        R::AlreadyConfirmed => "the payment is already confirmed, so do not confirm it again",
-        R::VotingClosed => "voting on this proposal has closed, so there is nothing more to send",
+        R::AlreadyConfirmed => "the payment had already been confirmed, so do not confirm it again",
+        R::VotingClosed => "voting on this proposal has closed",
         R::NotAVoter => {
-            "only members who were eligible when the proposal opened may vote on it, so there is \
-             nothing more to send"
+            "you could not vote on this proposal when its voters were decided, so there is nothing \
+             more to send"
         }
         R::AlreadyVoted => "your first vote stands, so there is nothing more to send",
-        R::CosignClosed => {
-            "the time to co-sign this proposal has passed, so there is nothing more to send"
-        }
+        R::CosignClosed => "the time to co-sign this proposal has passed",
         R::NotACosigner => {
             "only members who were eligible when the proposal opened may co-sign it, so there is \
              nothing more to send"

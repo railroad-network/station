@@ -579,7 +579,12 @@ async fn vouch_is_online_only() {
     h.shutdown().await;
 }
 
-fn queue_as_an_older_wallet(home: &Path, position: u64, record: &SignedProposal) {
+fn queue_as_an_older_wallet<T: Clone + Into<dcbor::CBOR>>(
+    home: &Path,
+    position: u64,
+    kind: &str,
+    record: &SignedPayload<T>,
+) {
     let kp = member_key(home);
     let author = Address::from_public_key(kp.public_key());
     let db = Database::open(&home.join("wallet.db")).unwrap();
@@ -600,7 +605,7 @@ fn queue_as_an_older_wallet(home: &Path, position: u64, record: &SignedProposal)
                 entry_hash: signed.payload.entry_hash().to_bytes(),
                 prev_hash: prev,
                 record_hash: signed.payload.record_hash().to_bytes(),
-                record_kind: "rrn.tx.proposal",
+                record_kind: kind,
                 envelope: &envelope,
                 authored_at: now_secs(),
             },
@@ -653,6 +658,7 @@ async fn a_record_over_its_limit_is_named_and_never_signed() {
     queue_as_an_older_wallet(
         &home,
         1,
+        rrn_ledger::transaction::PROPOSAL_KIND,
         &SignedProposal::sign(oversize, &member_key(&home)),
     );
     // The wallet that queued it moved its cursor past it.
@@ -1242,6 +1248,41 @@ async fn a_second_confirmation_refused_as_closed_is_not_paid_by_hand() {
     );
     let said = wsaid(&home, &["sync"]).await;
     assert!(said.contains("Do not pay it again"), "got: {said}");
+    // What the station holds now is said, not what the refusal said then.
+    let shown = wshow(&home).await;
+    assert!(shown.contains("admitted after all"), "got: {shown}");
+    assert!(!shown.contains("do not confirm it again"), "got: {shown}");
+    h.shutdown().await;
+}
+
+/// A dispute over its limit, queued by an older wallet: once the refusal is
+/// final, nothing is left to abandon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversize_dispute_is_not_said_to_need_abandoning() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &h.station_addr, "1.00"]).await;
+    let kp = member_key(&home);
+    let dispute = DisputeRecord {
+        proposal_id: TransactionId(Hash::of(b"a payment")),
+        raiser: Address::from_public_key(kp.public_key()),
+        reason: "x".repeat(3000),
+        evidence_hash: None,
+        opened_at: now_secs(),
+    };
+    queue_as_an_older_wallet(
+        &home,
+        1,
+        rrn_ledger::dispute::DISPUTE_KIND,
+        &SignedPayload::sign(dispute, &kp),
+    );
+    let said = wsaid(&home, &["submit"]).await;
+    assert!(said.contains("send a shorter one"), "got: {said}");
+    assert!(!said.contains("wallet abandon"), "got: {said}");
+    assert_eq!(pending_rows(&home, &member), 0);
     h.shutdown().await;
 }
 
@@ -3308,21 +3349,34 @@ async fn a_named_refusal_says_what_to_do_next() {
     pair_and_confirm(&h, &home, &member).await;
     wjson(&home, &["sync"]).await;
 
+    // The words, and whether the record goes on being sent.
     let named = [
-        ("not-confirmed", "not confirmed yet, or has already settled"),
-        ("not-disputed", "no open dispute to answer"),
-        ("dispute-closed", "time to dispute this payment has passed"),
-        ("text-too-long", "send a shorter one"),
-        ("already-answered", "your first answer stands"),
-        ("tx-confirmed", "do not confirm it again"),
-        ("voting-closed", "voting on this proposal has closed"),
-        ("not-a-voter", "may vote on it"),
-        ("already-voted", "your first vote stands"),
-        ("cosign-closed", "time to co-sign this proposal has passed"),
-        ("not-a-cosigner", "may co-sign it"),
-        ("already-cosigned", "already co-signed this proposal"),
+        (
+            "not-confirmed",
+            "it is not confirmed yet, is already disputed, or has settled or been cancelled",
+            true,
+        ),
+        ("not-disputed", "no open dispute to answer", true),
+        (
+            "dispute-closed",
+            "time to dispute this payment has passed",
+            true,
+        ),
+        ("text-too-long", "send a shorter one", false),
+        ("already-answered", "your first answer stands", false),
+        ("tx-confirmed", "had already been confirmed", false),
+        ("voting-closed", "voting on this proposal has closed", true),
+        ("not-a-voter", "when its voters were decided", false),
+        ("already-voted", "your first vote stands", false),
+        (
+            "cosign-closed",
+            "time to co-sign this proposal has passed",
+            true,
+        ),
+        ("not-a-cosigner", "may co-sign it", false),
+        ("already-cosigned", "already co-signed this proposal", false),
     ];
-    for (i, (slug, words)) in named.iter().enumerate() {
+    for (i, (slug, words, sent_again)) in named.iter().enumerate() {
         // The wallet's words go by the slug, whatever was refused.
         wjson(&home, &["vote", &format!("{i:02x}").repeat(32), "yes"]).await;
         let record = pending_hashes(&home).await.pop().unwrap();
@@ -3331,6 +3385,16 @@ async fn a_named_refusal_says_what_to_do_next() {
         let said = wsaid(&home, &apply).await;
         assert!(
             said.contains(slug) && said.contains(words),
+            "{slug}: {said}"
+        );
+        assert_eq!(
+            said.contains("stays pending"),
+            *sent_again,
+            "{slug}: {said}"
+        );
+        // The station may only be reachable by courier.
+        assert!(
+            !said.contains("wallet transactions") || said.contains("when you can reach"),
             "{slug}: {said}"
         );
         let shown = wshow(&home).await;

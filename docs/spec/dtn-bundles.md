@@ -270,18 +270,20 @@ table above (`rejected`, or `tx-closed` for a confirmation).
 |---|---|---|
 | `not-confirmed` | `ledger.not_confirmed` | transient |
 | `not-disputed` | `ledger.not_disputed` | transient |
-| `dispute-closed` | `ledger.dispute_window_closed` | final |
+| `dispute-closed` | `ledger.dispute_window_closed` | transient |
 | `text-too-long` | `ledger.dispute_reason_too_long` | final |
 | `already-answered` | `ledger.already_responded` | final |
 | `tx-confirmed` | `ledger.already_confirmed` | final |
-| `voting-closed` | `governance.vote.outside_voting_window` | final |
+| `voting-closed` | `governance.vote.outside_voting_window` | transient |
 | `not-a-voter` | `governance.vote.voter_not_established` | final |
 | `already-voted` | `governance.vote.already_voted` | final |
-| `cosign-closed` | `governance.proposal.window_closed` | final |
+| `cosign-closed` | `governance.proposal.window_closed` | transient |
 | `not-a-cosigner` | `governance.proposal.cosigner_not_established` | final |
 | `already-cosigned` | `governance.proposal.already_cosigned` | final |
 
-A code's `params` are not carried. A payment that has already settled is not
+The three window slugs are transient because the station's clock judges the
+window: one that ran ahead and is set back would admit the same record. A code's
+`params` are not carried. A payment that has already settled is not
 awaiting a dispute, so a late dispute of one is `not-confirmed`.
 
 A record whose `record_bytes` are over 128 KiB is refused `rejected` before the

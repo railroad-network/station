@@ -122,7 +122,8 @@ pub enum RefusalReason {
     /// A response names a payment that is not under dispute. Not final: the
     /// dispute may still arrive.
     NotDisputed,
-    /// A dispute arrived after the payment's settlement window.
+    /// A dispute arrived after the payment's settlement window. Not final, as
+    /// for [`VotingClosed`](Self::VotingClosed).
     DisputeClosed,
     /// The text of a dispute or a response is over its bound.
     TextTooLong,
@@ -130,13 +131,15 @@ pub enum RefusalReason {
     AlreadyAnswered,
     /// The confirmer's transaction is already confirmed.
     AlreadyConfirmed,
-    /// A ballot arrived after its proposal's voting window.
+    /// A ballot arrived after its proposal's voting window. Not final: the
+    /// station's clock judges the window, and one set back would admit it.
     VotingClosed,
     /// The voter is not in the electorate pinned for this proposal.
     NotAVoter,
     /// The voter already has a ballot on this proposal.
     AlreadyVoted,
-    /// A co-signature arrived after its proposal's window.
+    /// A co-signature arrived after its proposal's window. Not final, as for
+    /// [`VotingClosed`](Self::VotingClosed).
     CosignClosed,
     /// The co-signer was not eligible when the proposal opened.
     NotACosigner,
@@ -322,14 +325,11 @@ impl RefusalReason {
             | RefusalReason::DeclarationExpired
             | RefusalReason::AlreadyActivated
             | RefusalReason::TransactionClosed
-            | RefusalReason::DisputeClosed
             | RefusalReason::TextTooLong
             | RefusalReason::AlreadyAnswered
             | RefusalReason::AlreadyConfirmed
-            | RefusalReason::VotingClosed
             | RefusalReason::NotAVoter
             | RefusalReason::AlreadyVoted
-            | RefusalReason::CosignClosed
             | RefusalReason::NotACosigner
             | RefusalReason::AlreadyCosigned => true,
             RefusalReason::NonceGap
@@ -339,6 +339,9 @@ impl RefusalReason {
             | RefusalReason::Tier2Stake
             | RefusalReason::NotConfirmed
             | RefusalReason::NotDisputed
+            | RefusalReason::DisputeClosed
+            | RefusalReason::VotingClosed
+            | RefusalReason::CosignClosed
             | RefusalReason::Rejected
             | RefusalReason::Unrecognized => false,
         }
@@ -842,14 +845,11 @@ mod tests {
             DeclarationExpired,
             AlreadyActivated,
             TransactionClosed,
-            DisputeClosed,
             TextTooLong,
             AlreadyAnswered,
             AlreadyConfirmed,
-            VotingClosed,
             NotAVoter,
             AlreadyVoted,
-            CosignClosed,
             NotACosigner,
             AlreadyCosigned,
         ];
@@ -861,6 +861,9 @@ mod tests {
             Tier2Stake,
             NotConfirmed,
             NotDisputed,
+            DisputeClosed,
+            VotingClosed,
+            CosignClosed,
             Rejected,
         ];
         for r in finals {
