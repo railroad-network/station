@@ -290,7 +290,7 @@ enum Command {
         /// New description.
         #[arg(long)]
         description: Option<String>,
-        /// New units available (`goods` only).
+        /// Units left now (`goods` only). Sales from here on come off it.
         #[arg(long)]
         capacity: Option<u32>,
         /// New next open slot, as a date or unix seconds (`services` only).

@@ -2839,7 +2839,9 @@ impl Core {
     /// earlier attested payment has used. A `listing_id` on a proposal is only the
     /// payer's claim, so any other payment naming a listing — to someone else, a
     /// payment request, a price nobody agreed — consumes nothing. Only a listing
-    /// still on offer that *tracks* stock is decremented at all.
+    /// that *tracks* stock is counted down, whether or not it is still on offer:
+    /// one that closed or expired while the payment was on its way still sold
+    /// the unit.
     ///
     /// The listing's attestations are re-read on every call, so two payments
     /// settling in one sweep against one agreement consume one unit.
@@ -2850,20 +2852,22 @@ impl Core {
         let station_pk = station.public_key();
 
         let log = AppendLog::new(&self.db);
-        let listing = match rrn_marketplace::lifecycle::compute_state(
-            &log,
-            &claim.listing_id,
-            &station_pk,
-            now,
-        ) {
-            Ok(Some(ListingState::Active(l))) if l.availability.capacity.is_some() => l,
-            _ => return,
+        let Ok(Some(state)) =
+            rrn_marketplace::lifecycle::compute_state(&log, &claim.listing_id, &station_pk, now)
+        else {
+            return;
         };
+        let Some(listing) = state.listing() else {
+            return;
+        };
+        if listing.availability.capacity.is_none() {
+            return;
+        }
 
         let entitled = match rrn_marketplace::inquiry::all_inquiry_records(&log, &station_pk) {
             Ok(inquiries) => rrn_marketplace::inquiry::purchases_entitled(
                 &inquiries,
-                &listing,
+                listing,
                 &claim.buyer,
                 &claim.payee,
                 claim.amount_centi,
@@ -17515,6 +17519,117 @@ mod tests {
         assert_eq!(stock_left(&core, &listing), 11);
     }
 
+    /// What `viewer`'s read of `listing` shows: state, close reason and time,
+    /// and units left.
+    fn shown_stock(
+        core: &mut Core,
+        viewer: &Keypair,
+        listing: &Listing,
+    ) -> (String, Option<String>, Option<i64>, u64) {
+        let params = serde_json::json!({ "listing_id": hex(&listing.id.to_bytes()) });
+        let shown = core
+            .route_channel_method(&envelope(viewer, "marketplace_listing", params))
+            .unwrap();
+        (
+            shown["state"].as_str().unwrap().to_string(),
+            shown["close_reason"].as_str().map(str::to_string),
+            shown["closed_at"].as_i64(),
+            shown["availability"]["capacity"].as_u64().unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_sale_settling_after_the_listing_closed_still_takes_its_unit() {
+        let mut core = test_core();
+        let provider = Keypair::generate();
+        let (listing, inquiry_id) = seed_station_inquiry(&core, &provider, Some(400));
+        let tx = settle_and_confirm(&mut core, &provider, &inquiry_id);
+        let close = ListingClosed {
+            listing_id: listing.id,
+            reason: CloseReason::ProviderClosed,
+            closed_at: core.clock.now(),
+        };
+        append_listing_closed(
+            &mut AppendLog::new(&core.db),
+            SignedPayload::sign(close, &provider),
+            &core.station_pubkey(),
+            core.clock.now(),
+        )
+        .unwrap();
+        let closed = shown_stock(&mut core, &provider, &listing);
+        assert_eq!(closed.3, 12);
+
+        assert_eq!(sweep_after_window(&mut core), 1);
+
+        assert!(is_settled(&core, &tx));
+        assert_eq!(attestations(&core, &listing), 1);
+        assert_eq!(
+            shown_stock(&mut core, &provider, &listing),
+            (closed.0, closed.1, closed.2, 11)
+        );
+    }
+
+    #[test]
+    fn a_sale_settling_after_the_listing_expired_still_takes_its_unit() {
+        let mut core = test_core();
+        let provider = Keypair::generate();
+        let (listing, inquiry_id) = seed_station_inquiry(&core, &provider, Some(400));
+        settle_and_confirm(&mut core, &provider, &inquiry_id);
+        core.configured_settlement = SettlementConfig::uniform(10);
+        core.clock.set(NOW + 20_000);
+
+        assert_eq!(core.do_sweep(), 1);
+
+        assert_eq!(attestations(&core, &listing), 1);
+        let shown = shown_stock(&mut core, &provider, &listing);
+        assert_eq!((shown.0.as_str(), shown.3), ("expired", 11));
+    }
+
+    /// The bytes the phone's edit screen sends when a member marks a listing
+    /// "Limited" while it reads eleven of twelve left: the whole availability,
+    /// with the count the screen showed. Built by the app's own form and
+    /// encoder, and the bindings' `canonical_bytes`.
+    const PHONE_STATUS_EDIT: &str = "a4646b696e64782272726e2e6d61726b6574706c6163652e6c697374696e675f757064617465642e7631657061746368a16c617661696c6162696c697479a3667374617475736d6c696d697465645f73746f636b6863617061636974790b696e6578745f736c6f74f6697369676e65645f627958204eff862c6df10910df8d3097f4539437cac784f2acbdc1c62ac1b19a2afd75b36a6c697374696e675f69645820d2fde171920c1a05e6147477d662c5e3092a4dc54db631b171a0b42f039ad4cc";
+
+    #[test]
+    fn the_phone_apps_edit_after_a_sale_keeps_the_units_left() {
+        let mut core = test_core();
+        let provider = Keypair::from_secret(rrn_crypto::keypair::SecretKey::from_bytes(
+            Hash::of(b"a provider who edits on the phone").to_bytes(),
+        ));
+        let listing = channel_listing(&provider, "Eggs by the dozen");
+        publish_by_channel(&mut core, &provider, &listing);
+        let station = core.station_keypair();
+        let sale = StockConsumed {
+            listing_id: listing.id,
+            tx_id: TransactionId(Hash::of(b"one dozen")),
+            consumed_at: NOW,
+        };
+        append_stock_consumed(
+            &mut AppendLog::new(&core.db),
+            SignedPayload::sign(sale, &station),
+            &station.public_key(),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(shown_stock(&mut core, &provider, &listing).3, 11);
+
+        let bytes = unhex(PHONE_STATUS_EDIT).unwrap();
+        let update: ListingUpdated = from_canonical_bytes(&bytes).unwrap();
+        assert_eq!(update.listing_id, listing.id);
+        assert_eq!(hex(&to_canonical_bytes(update.clone())), PHONE_STATUS_EDIT);
+        submit(
+            &mut core,
+            &provider,
+            "submit_listing_update",
+            "signed_listing_update",
+            update,
+        )
+        .unwrap();
+
+        assert_eq!(shown_stock(&mut core, &provider, &listing).3, 11);
+    }
+
     #[test]
     fn two_agreed_purchases_settling_in_one_sweep_consume_two_units() {
         let mut core = test_core();
@@ -17795,7 +17910,7 @@ mod tests {
     }
 
     #[test]
-    fn a_disputed_sale_settling_after_the_listing_expired_consumes_nothing() {
+    fn a_disputed_sale_settling_after_the_listing_expired_still_takes_its_unit() {
         let mut core = test_core();
         let provider = Keypair::generate();
         let (listing, inquiry_id) = seed_station_inquiry(&core, &provider, Some(400));
@@ -17803,18 +17918,11 @@ mod tests {
         dispute_as_station(&mut core, tx);
 
         assert_eq!(lapse_over_rpc(&mut core), "lapsed");
-        assert!(matches!(
-            rrn_marketplace::lifecycle::compute_state(
-                &AppendLog::new(&core.db),
-                &listing.id,
-                &core.station_pubkey(),
-                core.clock.now(),
-            )
-            .unwrap(),
-            Some(ListingState::Expired { .. })
-        ));
+
         assert!(is_settled(&core, &tx));
-        assert_eq!(attestations(&core, &listing), 0);
+        assert_eq!(attestations(&core, &listing), 1);
+        let shown = shown_stock(&mut core, &provider, &listing);
+        assert_eq!((shown.0.as_str(), shown.3), ("expired", 11));
     }
 
     /// A spend of `amount` from `kp` at `nonce`, through the engine directly at

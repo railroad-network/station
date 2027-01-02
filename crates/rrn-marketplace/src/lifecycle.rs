@@ -347,8 +347,8 @@ impl TryFrom<CBOR> for ListingClosed {
 /// ([`purchases_entitled`](crate::inquiry::purchases_entitled)), and one attested
 /// sale consumes one unit; the model carries no quantity. `tx_id` is
 /// the settled transaction, both for traceability and as the idempotency key:
-/// [`state_of`] counts *distinct* transactions, so a replayed or gossiped
-/// duplicate takes no second unit.
+/// replay counts *distinct* transactions, so a replayed or gossiped duplicate
+/// takes no second unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StockConsumed {
     /// The listing a unit was taken from.
@@ -404,19 +404,28 @@ pub type SignedStockConsumed = SignedPayload<StockConsumed>;
 pub struct ListingRecords {
     /// The creation record, absent if the listing was never published here.
     pub created: Option<Listing>,
-    /// The listing with every update folded so far applied.
+    /// The listing as it reads now: every update folded so far applied, and
+    /// its stock counted down by the sales since the last record that stated
+    /// it.
     current: Option<Listing>,
     /// Every station-attested sale, in log order.
     pub consumed: Vec<StockConsumed>,
     /// The close, if it has happened.
     pub closed: Option<ListingClosed>,
+    /// The transactions whose sale has been counted.
+    sold: BTreeSet<TransactionId>,
+    /// When the stock ran out, if a sale took the last unit or an edit stated
+    /// none after one.
+    ran_out_at: Option<i64>,
+    /// Whether the sale that took the last unit came after the expiry the
+    /// listing had then.
+    ran_out_after_expiry: bool,
 }
 
 impl ListingRecords {
-    /// The listing as it currently reads: creation with every update applied,
-    /// in log order. `None` when the listing was never created here. Stock
-    /// consumed by sales is applied in [`state_of`], not here, so this stays the
-    /// provider's own view of the listing.
+    /// The listing as it currently reads: creation with every update applied
+    /// and every sale taken off, in log order. `None` when the listing was never
+    /// created here. Its capacity is the units left.
     pub fn current(&self) -> Option<Listing> {
         self.current.clone()
     }
@@ -431,19 +440,9 @@ impl ListingRecords {
         counted && !self.consumed.is_empty()
     }
 
-    /// Units taken by settled sales, counted over **distinct** transactions so a
-    /// duplicated [`StockConsumed`] (gossip, replay) never double-counts.
-    fn units_consumed(&self) -> u32 {
-        self.consumed
-            .iter()
-            .map(|c| c.tx_id)
-            .collect::<BTreeSet<_>>()
-            .len() as u32
-    }
-
-    /// When the last sale settled — the moment a sold-out listing went off offer.
+    /// When the sale recorded last settled, by log position.
     fn last_consumed_at(&self) -> Option<i64> {
-        self.consumed.iter().map(|c| c.consumed_at).max()
+        self.consumed.last().map(|c| c.consumed_at)
     }
 }
 
@@ -503,8 +502,30 @@ fn fold_updated(
         return false;
     };
     if records.closed.is_none() && update.signed_by == provider && *signer == update.signed_by {
+        let stated = update.patch.availability;
+        let last_sale = records.last_consumed_at();
         if let Some(current) = &mut records.current {
+            let had_run_out = current.availability.capacity == Some(0);
             *current = update.patch.apply_to(current);
+            // Stating the stock states the units left, so every earlier sale is
+            // already in the number. A restated zero keeps when it ran out.
+            if let Some(availability) = stated {
+                if availability.capacity != Some(0) {
+                    records.ran_out_at = None;
+                    records.ran_out_after_expiry = false;
+                } else if !had_run_out {
+                    records.ran_out_at = last_sale;
+                    records.ran_out_after_expiry = false;
+                }
+            }
+            // An expiry moved past the sell-out makes it one that happened while
+            // the listing was on offer.
+            if records
+                .ran_out_at
+                .is_some_and(|at| !has_expired(current, at))
+            {
+                records.ran_out_after_expiry = false;
+            }
             return true;
         }
     }
@@ -525,8 +546,28 @@ fn fold_consumed(
     // Only the station attests a sale (ADR-0005). A record from anyone else is
     // not evidence of anything and is dropped, exactly as an unauthorized close
     // would be.
-    if records.created.is_some() && *signer == Address::from_public_key(*station) {
-        records.consumed.push(consumed);
+    if records.created.is_none() || *signer != Address::from_public_key(*station) {
+        return;
+    }
+    records.consumed.push(consumed);
+    // One transaction takes one unit, however often its sale is recorded. Only
+    // a listing that counts stock (goods with a capacity) has one to take.
+    if !records.sold.insert(consumed.tx_id) {
+        return;
+    }
+    let Some(current) = records.current.as_mut() else {
+        return;
+    };
+    let expires_at = current.expires_at;
+    if let Some(left) = current.availability.capacity.as_mut().filter(|l| **l > 0) {
+        *left -= 1;
+        if *left == 0 {
+            // The station's own reading when it recorded the sale, not the log's
+            // admission time, which stays ahead after a clock that once was.
+            let at = consumed.consumed_at;
+            records.ran_out_at = Some(at);
+            records.ran_out_after_expiry = expires_at.is_some_and(|expires| at > expires);
+        }
     }
 }
 
@@ -594,7 +635,13 @@ impl ListingsSoFar {
     pub(crate) const KINDS: [&'static str; 3] = [LISTING_KIND, UPDATED_KIND, CLOSED_KIND];
 
     pub(crate) fn fold(&mut self, kind: &str, cbor: CBOR, signer: &Address, station: &PublicKey) {
-        fold_record(&mut self.0, &Scope::All, kind, cbor, signer, station);
+        // A reader can be handed more of the log than it asked for, and this
+        // must read the same either way: a sale is not among its kinds.
+        if !Self::KINDS.contains(&kind) {
+            return;
+        }
+        let (found, scope) = (&mut self.0, &Scope::All);
+        fold_record(found, scope, kind, cbor, signer, station);
     }
 
     pub(crate) fn get(&self, id: &ListingId) -> Option<&Listing> {
@@ -812,8 +859,8 @@ pub fn append_listing_closed(
 /// [`StockConsumed`] the station signs when a listing-linked payment settles. Only the station may sign it (ADR-0005), and only against a listing
 /// this log has seen created.
 ///
-/// Intentionally does not check capacity or double-consumption: [`state_of`]
-/// applies a sale only to a stock-bearing listing and counts distinct `tx_id`s,
+/// Intentionally does not check capacity or double-consumption: replay takes a
+/// unit only from a stock-bearing listing, once for each `tx_id`,
 /// so an attestation against a service, a sold-out listing, or a duplicate is
 /// simply inert rather than an error — the sweep should never have to reason
 /// about listing internals to stay correct.
@@ -973,14 +1020,7 @@ fn has_expired(listing: &Listing, now: i64) -> bool {
 
 /// Resolves records into the state they add up to at `now`.
 fn state_of(records: &ListingRecords, now: i64) -> Option<ListingState> {
-    let mut listing = records.current()?;
-    // Sales consume stock. Only a listing that *tracks* stock
-    // (goods with a capacity) is affected; a service slot or a commons offer has
-    // `capacity == None` and sells indefinitely. Taken off first, so that a
-    // closed listing reads the units left too.
-    if let Some(capacity) = listing.availability.capacity.as_mut() {
-        *capacity = capacity.saturating_sub(records.units_consumed());
-    }
+    let listing = records.current()?;
     // A signed close is terminal and records *why* the listing ended, so it wins
     // over a derived sold-out: a listing closed after its expiry passed reads as
     // `Closed`, not `Expired`, and the same holds for a provider close that
@@ -993,15 +1033,18 @@ fn state_of(records: &ListingRecords, now: i64) -> Option<ListingState> {
         });
     }
     // When the last unit goes, the listing is sold out — derived here, never a
-    // stored close.
-    if listing.availability.capacity == Some(0) {
+    // stored close. A sale recorded after it had expired takes its unit without
+    // renaming why the listing ended; should it not read expired now, it still
+    // reads sold out, so that nothing with no units left is on offer.
+    let expired = has_expired(&listing, now);
+    if listing.availability.capacity == Some(0) && !(expired && records.ran_out_after_expiry) {
         return Some(ListingState::Closed {
             listing,
             reason: CloseReason::SoldOut,
-            closed_at: records.last_consumed_at().unwrap_or(now),
+            closed_at: records.ran_out_at.unwrap_or(now),
         });
     }
-    if has_expired(&listing, now) {
+    if expired {
         return Some(ListingState::Expired { listing });
     }
     Some(ListingState::Active(listing))
@@ -2002,12 +2045,15 @@ mod tests {
     }
 
     fn records_with(listing: Listing, consumed: Vec<StockConsumed>) -> ListingRecords {
-        ListingRecords {
-            created: Some(listing.clone()),
-            current: Some(listing),
-            consumed,
-            closed: None,
+        let station = Keypair::generate().public_key();
+        let signer = Address::from_public_key(station);
+        let (id, provider) = (listing.id, listing.provider);
+        let mut found = BTreeMap::new();
+        assert!(fold_created(&mut found, &Scope::All, listing, &provider));
+        for sale in consumed {
+            fold_consumed(&mut found, sale, &signer, &station);
         }
+        found.remove(&id).unwrap()
     }
 
     #[test]
@@ -2153,6 +2199,329 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(state.listing().unwrap().availability.capacity, Some(11));
+    }
+
+    /// A counted listing on a log, and the three things that move its stock.
+    struct Stocked {
+        db: Database,
+        provider: Keypair,
+        station: Keypair,
+        listing: Listing,
+        sales: std::cell::Cell<u8>,
+    }
+
+    impl Stocked {
+        fn new(capacity: u32) -> Self {
+            let (provider, station) = (Keypair::generate(), Keypair::generate());
+            let mut listing = listing_of(&provider);
+            listing.availability.capacity = Some(capacity);
+            let listing = Listing::new(
+                listing.provider,
+                listing.community,
+                listing.surface,
+                listing.category,
+                listing.title,
+                listing.description,
+                listing.pricing,
+                listing.availability,
+                listing.requirements,
+                listing.oracle_tier,
+                listing.federation_visible,
+                listing.created_at,
+                listing.expires_at,
+            )
+            .unwrap();
+            let db = open_log_db();
+            append_listing_created(
+                &mut AppendLog::new(&db),
+                SignedPayload::sign(listing.clone(), &provider),
+                NOW,
+            )
+            .unwrap();
+            Self {
+                db,
+                provider,
+                station,
+                listing,
+                sales: std::cell::Cell::new(0),
+            }
+        }
+
+        /// One more sale, of a transaction not sold before.
+        fn sell(&self, at: i64) {
+            self.sales.set(self.sales.get() + 1);
+            self.record_sale(tx(self.sales.get()), at);
+        }
+
+        fn record_sale(&self, tx_id: TransactionId, at: i64) {
+            append_stock_consumed(
+                &mut AppendLog::new(&self.db),
+                SignedPayload::sign(consumed(&self.listing, tx_id, at), &self.station),
+                &self.station.public_key(),
+                at,
+            )
+            .unwrap();
+        }
+
+        fn edit(&self, patch: ListingPatch, at: i64) {
+            let update = ListingUpdated {
+                listing_id: self.listing.id,
+                patch,
+                signed_by: self.listing.provider,
+            };
+            append_listing_updated(
+                &mut AppendLog::new(&self.db),
+                SignedPayload::sign(update, &self.provider),
+                &self.station.public_key(),
+                at,
+            )
+            .unwrap();
+        }
+
+        fn state_stock(&self, capacity: u32, at: i64) {
+            let availability = Availability {
+                capacity: Some(capacity),
+                ..self.listing.availability
+            };
+            self.edit(
+                ListingPatch {
+                    availability: Some(availability),
+                    ..ListingPatch::empty()
+                },
+                at,
+            );
+        }
+
+        fn reads(&self, now: i64) -> ListingState {
+            compute_state(
+                &AppendLog::new(&self.db),
+                &self.listing.id,
+                &self.station.public_key(),
+                now,
+            )
+            .unwrap()
+            .unwrap()
+        }
+
+        fn left(&self, now: i64) -> u32 {
+            self.reads(now)
+                .listing()
+                .unwrap()
+                .availability
+                .capacity
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn an_edit_states_the_units_left_and_only_later_sales_come_off() {
+        let stocked = Stocked::new(5);
+        stocked.sell(NOW + 1);
+        stocked.state_stock(4, NOW + 2);
+        assert_eq!(stocked.left(NOW + 2), 4, "the sale is already in the count");
+        stocked.sell(NOW + 3);
+        assert_eq!(stocked.left(NOW + 3), 3);
+
+        // An edit that leaves availability alone states nothing.
+        stocked.edit(
+            ListingPatch {
+                description: Some("Still picking.".into()),
+                ..ListingPatch::empty()
+            },
+            NOW + 4,
+        );
+        assert_eq!(stocked.left(NOW + 4), 3);
+    }
+
+    #[test]
+    fn a_sold_out_listing_is_restocked_by_an_edit() {
+        let stocked = Stocked::new(1);
+        stocked.sell(NOW + 1);
+        assert!(!stocked.reads(NOW + 1).is_on_offer());
+
+        stocked.state_stock(2, NOW + 2);
+
+        assert!(stocked.reads(NOW + 2).is_on_offer());
+        assert_eq!(stocked.left(NOW + 2), 2);
+    }
+
+    #[test]
+    fn a_late_sale_changes_neither_why_nor_when_a_listing_ended() {
+        // Sold out, then one more sale recorded.
+        let stocked = Stocked::new(1);
+        stocked.sell(NOW + 1);
+        let sold_out = stocked.reads(NOW + 5);
+        stocked.sell(NOW + 5);
+        assert_eq!(stocked.reads(NOW + 5), sold_out);
+        // Nor does stating the zero again.
+        stocked.state_stock(0, NOW + 6);
+        assert_eq!(stocked.reads(NOW + 6), sold_out);
+
+        // Expired with one unit, which a sale then takes.
+        let stocked = Stocked::new(1);
+        let after = stocked.listing.expires_at.unwrap() + 1;
+        stocked.sell(after);
+        assert!(
+            matches!(stocked.reads(after), ListingState::Expired { .. }),
+            "{:?}",
+            stocked.reads(after)
+        );
+        assert_eq!(stocked.left(after), 0);
+    }
+
+    #[test]
+    fn a_listing_with_no_units_left_is_never_on_offer() {
+        let sold_out_at = |state: ListingState| match state {
+            ListingState::Closed {
+                reason: CloseReason::SoldOut,
+                closed_at,
+                ..
+            } => closed_at,
+            other => panic!("not sold out: {other:?}"),
+        };
+        // The log never dates a record before one it holds, so a clock that was
+        // once ahead leaves later admissions dated in the future.
+        let stocked = Stocked::new(1);
+        let ahead = stocked.listing.expires_at.unwrap() + 1_000;
+        stocked.edit(
+            ListingPatch {
+                description: Some("Typed while the clock was fast.".into()),
+                ..ListingPatch::empty()
+            },
+            ahead,
+        );
+        stocked.sell(NOW + 5);
+        assert_eq!(sold_out_at(stocked.reads(NOW + 10)), NOW + 5);
+
+        // The sale itself recorded while the clock was ahead, then corrected.
+        let stocked = Stocked::new(1);
+        stocked.sell(ahead);
+        assert_eq!(sold_out_at(stocked.reads(NOW + 10)), ahead);
+    }
+
+    #[test]
+    fn an_expiry_moved_back_does_not_rename_a_sell_out() {
+        let stocked = Stocked::new(1);
+        stocked.sell(NOW + 100);
+        let sold_out = stocked.reads(NOW + 200);
+
+        stocked.edit(
+            ListingPatch {
+                expires_at: ExpiryPatch::Set(NOW + 50),
+                ..ListingPatch::empty()
+            },
+            NOW + 200,
+        );
+
+        assert!(matches!(
+            (sold_out, stocked.reads(NOW + 300)),
+            (
+                ListingState::Closed {
+                    closed_at: before, ..
+                },
+                ListingState::Closed {
+                    reason: CloseReason::SoldOut,
+                    closed_at: after,
+                    ..
+                }
+            ) if before == after
+        ));
+    }
+
+    #[test]
+    fn a_listing_restored_with_nothing_left_stays_sold_out() {
+        let stocked = Stocked::new(1);
+        let expiry = stocked.listing.expires_at.unwrap();
+        stocked.sell(expiry + 1);
+        stocked.edit(
+            ListingPatch {
+                expires_at: ExpiryPatch::Set(expiry + 1_000),
+                ..ListingPatch::empty()
+            },
+            expiry + 2,
+        );
+
+        for now in [expiry + 3, expiry + 2_000] {
+            assert!(
+                matches!(
+                    stocked.reads(now),
+                    ListingState::Closed {
+                        reason: CloseReason::SoldOut,
+                        closed_at,
+                        ..
+                    } if closed_at == expiry + 1
+                ),
+                "{:?}",
+                stocked.reads(now)
+            );
+        }
+    }
+
+    #[test]
+    fn a_stated_zero_is_dated_by_the_sale_recorded_last() {
+        let stocked = Stocked::new(3);
+        stocked.sell(NOW + 500);
+        // The station's clock was put back between the two.
+        stocked.sell(NOW + 5);
+        stocked.state_stock(0, NOW + 600);
+
+        assert!(matches!(
+            stocked.reads(NOW + 700),
+            ListingState::Closed { closed_at, .. } if closed_at == NOW + 5
+        ));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Moved {
+        Sale(u8),
+        Stated(u32),
+        Reworded,
+    }
+
+    fn moved() -> impl proptest::strategy::Strategy<Value = Moved> {
+        use proptest::prelude::*;
+        prop_oneof![
+            // Few enough transactions that one is often recorded again.
+            3 => (1u8..6).prop_map(Moved::Sale),
+            1 => (0u32..5).prop_map(Moved::Stated),
+            1 => Just(Moved::Reworded),
+        ]
+    }
+
+    proptest::proptest! {
+        /// After every record, the units left are the last stated count less the
+        /// transactions first sold since, and a listing with none is not on offer.
+        #[test]
+        fn the_units_left_are_the_last_statement_less_what_sold_since(
+            offered in 0u32..5,
+            history in proptest::collection::vec(moved(), 0..16),
+        ) {
+            let stocked = Stocked::new(offered);
+            let (mut left, mut sold) = (offered, BTreeSet::new());
+            for (at, record) in (NOW + 1..).zip(history) {
+                match record {
+                    Moved::Sale(which) => {
+                        stocked.record_sale(tx(which), at);
+                        if sold.insert(which) {
+                            left = left.saturating_sub(1);
+                        }
+                    }
+                    Moved::Stated(count) => {
+                        stocked.state_stock(count, at);
+                        left = count;
+                    }
+                    Moved::Reworded => stocked.edit(
+                        ListingPatch {
+                            description: Some(format!("As of {at}.")),
+                            ..ListingPatch::empty()
+                        },
+                        at,
+                    ),
+                }
+                proptest::prop_assert_eq!(stocked.left(at), left, "after {:?}", record);
+                proptest::prop_assert_eq!(stocked.reads(at).is_on_offer(), left > 0);
+            }
+        }
     }
 
     #[test]

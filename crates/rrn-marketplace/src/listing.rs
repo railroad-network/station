@@ -339,7 +339,9 @@ pub struct Availability {
     /// Whether the listing can be taken up.
     pub status: AvailabilityStatus,
     /// Units available: inventory (Goods), concurrent bookings (Services), pool
-    /// size (Commons). `Some(0)` is sold out; `None` is unlimited.
+    /// size (Commons). `Some(0)` is sold out; `None` is unlimited. In a record
+    /// it is what is left as its signer states it; sales recorded later come
+    /// off it (ADR-0010, Clarification 2027-01-02).
     pub capacity: Option<u32>,
     /// Next bookable time, Unix seconds. Meaningful for Services and pooled
     /// Commons; unused for Goods.
