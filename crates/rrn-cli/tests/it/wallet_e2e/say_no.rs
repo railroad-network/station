@@ -63,21 +63,21 @@ async fn read(home: &Path, args: &[&str]) -> String {
     stdout
 }
 
-async fn member(h: &Harness, dir: &Path, name: &str) -> (PathBuf, String) {
+pub(super) async fn member(h: &Harness, dir: &Path, name: &str) -> (PathBuf, String) {
     let (home, address) = init_wallet(dir, name, &h.station_addr).await;
     pair_and_confirm(h, &home, &address).await;
     wjson(&home, &["sync"]).await;
     (home, address)
 }
 
-async fn pay(home: &Path, to: &str, amount: &str) -> String {
+pub(super) async fn pay(home: &Path, to: &str, amount: &str) -> String {
     let paid = wjson(home, &["pay", to, amount, "--memo", "eggs"]).await;
     paid["tx_id"].as_str().unwrap().to_string()
 }
 
 /// A request for `amount_centi` from the member of `home`, whose wallet cannot
 /// sign one itself.
-async fn request(h: &Harness, home: &Path, from: &str, amount_centi: i64) -> String {
+pub(super) async fn request(h: &Harness, home: &Path, from: &str, amount_centi: i64) -> String {
     let tx_id = submit_hand_signed(h, home, from, -amount_centi).await;
     // Signed as the member with a transport number a second ahead.
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;

@@ -57,6 +57,7 @@ mod restore_and_vouch;
 mod say_no;
 mod submit;
 mod two_copies;
+mod waiting_time;
 
 const RRN: &str = env!("CARGO_BIN_EXE_rrn");
 const GUARD_DIR_ENV: &str = "RRN_WALLET_GUARD_DIR";
@@ -70,7 +71,10 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-fn write_config(dir: &Path, replica: bool, more: &str) {
+/// The settlement windows a harness station runs with, as config lines.
+const SHORT_WINDOWS: &str = "window_seconds = 1";
+
+fn write_config(dir: &Path, replica: bool, windows: &str, more: &str) {
     let role = if replica {
         "\n[network]\nlisten = \"127.0.0.1:0\"\nrole = \"replica\"\n"
     } else {
@@ -79,7 +83,7 @@ fn write_config(dir: &Path, replica: bool, more: &str) {
     let text = format!(
         "[peers]\nlist = []\n{role}\n\
          [mobile]\nadvertise = false\nlisten = \"127.0.0.1:0\"\nsubscribe_hold_secs = 2\n\n\
-         [settlement]\nwindow_seconds = 1\n\n\
+         [settlement]\n{windows}\n\n\
          [timers]\nsweep_interval_secs = 60\ngossip_interval_secs = 60\n{more}"
     );
     std::fs::write(dir.join("config.toml"), text).unwrap();
@@ -100,18 +104,22 @@ impl Harness {
     }
 
     async fn start_at(replica: bool, start: i64) -> Self {
-        Self::open(replica, start, "").await
+        Self::open(replica, start, SHORT_WINDOWS, "").await
     }
 
     /// A writer with `more` appended to its config.
     async fn start_with(more: &str) -> Self {
-        Self::open(false, now_secs(), more).await
+        Self::open(false, now_secs(), SHORT_WINDOWS, more).await
     }
 
-    async fn open(replica: bool, start: i64, more: &str) -> Self {
+    async fn start_with_windows(windows: &str) -> Self {
+        Self::open(false, now_secs(), windows, "").await
+    }
+
+    async fn open(replica: bool, start: i64, windows: &str, more: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         Station::init(dir.path(), STATION_PASS).unwrap();
-        write_config(dir.path(), replica, more);
+        write_config(dir.path(), replica, windows, more);
         Self::serve(dir, start).await
     }
 

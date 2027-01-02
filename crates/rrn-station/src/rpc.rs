@@ -648,8 +648,19 @@ pub struct TransactionRow {
     /// confirmation, not the receiver-claimed `confirmed_at`. Present once
     /// confirmed, so the wallet can count down to settlement without hardcoding
     /// the window or re-deriving it from the tier. Absent while still pending.
+    /// Once settled it is `settled_at`, from the settlement record, so that a
+    /// later change of the windows or a restore does not move it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settle_by: Option<i64>,
+    /// How long after this station takes a yes the payment would settle, and so
+    /// until when it could be contested: the window for this row's tier, present
+    /// while pending, in the writer's `transactions` list (a replica does not know
+    /// the writer's windows and leaves it out). Seconds rather than a time,
+    /// because the time is the moment of the yes plus this, which a reply held
+    /// for a while would otherwise state too early. An estimate: `settle_by`
+    /// says, once the yes is admitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_window_secs: Option<u64>,
     /// Unix seconds the transaction settled; present once settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_at: Option<i64>,

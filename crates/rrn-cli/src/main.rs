@@ -3643,6 +3643,7 @@ mod tests {
             expires_at: None,
             confirmed_at: None,
             settle_by: None,
+            settlement_window_secs: None,
             settled_at: Some(1_010),
             cancel_reason: None,
             cancelled_at: None,
