@@ -55,12 +55,42 @@ not optional homework for later — do it the same day you found the community.
 
 | Thing | Details |
 | --- | --- |
-| A station machine | Any always-on Linux or macOS box: a Raspberry Pi 4/5 with a 64-bit OS (4 GB+ RAM), a spare laptop, a mini-PC. It must stay powered and on the network. |
+| A station machine | Any always-on Linux or macOS box: a Raspberry Pi 4/5 with a 64-bit OS (4 GB+ RAM), a spare laptop, a mini-PC. It must stay powered and on the network, and must not sleep (below). |
 | A network | A Wi‑Fi network all members' phones can join. The station needs a stable reachable address on it — give it a DHCP reservation or static IP in your router if you can. |
 | Phones | Android, arm64 (roughly anything from 2017 on). iPhones can only run development builds today. |
 | Laptops (optional) | A member with a computer and no phone can use the built-in `rrn wallet` instead (§2.4) — same self-custody key, driven from the command line, works offline. |
 | The software | The `station` binary is built from source (10–30 minutes, once). The phone app is a single `app-release.apk` file. |
 | Two safe places | For the passphrase and backups: e.g. a fireproof folder at home plus a sealed envelope with a trusted member. You'll thank yourself in Part 4. |
+
+**The station must not sleep.** While it sleeps, members cannot reach it, the
+nightly backup does not run, and the time to contest a payment still runs on. A
+laptop sleeps when its lid is shut unless you tell it not to.
+
+On Linux with systemd:
+
+```sh
+sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+sudo mkdir -p /etc/systemd/logind.conf.d
+printf '[Login]\nHandleLidSwitch=ignore\nHandleLidSwitchExternalPower=ignore\n' |
+  sudo tee /etc/systemd/logind.conf.d/lid.conf
+sudo reboot
+```
+
+On macOS, run `sudo pmset -a sleep 0` and leave the lid open: a MacBook with its
+lid shut sleeps all the same.
+
+**If your power is unreliable**, you can give everyone longer to contest a
+payment. Set the windows, in seconds, in `config.toml` (§1.3), and restart the
+station:
+
+```toml
+[settlement]
+tier1_window_seconds = 259200   # 3 days instead of 24 hours
+tier2_window_seconds = 432000   # 5 days instead of 48 hours
+```
+
+The new windows hold for every member, including payments already waiting, and
+payments take that much longer to settle.
 
 ---
 
