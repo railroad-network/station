@@ -53,6 +53,7 @@ use rrn_storage::wallet_meta::WalletMeta;
 
 mod money_only;
 mod restore_and_vouch;
+mod say_no;
 mod two_copies;
 
 const RRN: &str = env!("CARGO_BIN_EXE_rrn");
