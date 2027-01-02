@@ -46,6 +46,15 @@
     },
     {
       "methods": [
+        "submit_vouch",
+        "submit_listing"
+      ],
+      "params": {},
+      "reason": "station.community_mismatch",
+      "sentence": "This carries a name your community does not use. Sync with your station and sign it again. If that fails, update your app."
+    },
+    {
+      "methods": [
         "submit_confirmation"
       ],
       "params": {},

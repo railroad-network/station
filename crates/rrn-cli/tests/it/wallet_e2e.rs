@@ -605,6 +605,29 @@ async fn vouch_is_online_only() {
     h.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vouch_is_signed_under_the_name_the_charter_gave() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    let subject = Address::from_public_key(Keypair::generate().public_key()).to_string();
+    let vouch = ["vouch", subject.as_str(), "--statement", "I know them"];
+
+    let stderr = wfail(&home, Some(PASS), &vouch).await;
+    assert!(stderr.contains("Connect once"), "got: {stderr}");
+
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    socket_call(
+        &h.client(),
+        "governance_init_charter",
+        serde_json::json!({ "community_id": "Maple Street" }),
+    )
+    .await;
+    wjson(&home, &vouch).await;
+    h.shutdown().await;
+}
+
 fn queue_as_an_older_wallet<T: Clone + Into<dcbor::CBOR>>(
     home: &Path,
     position: u64,

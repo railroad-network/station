@@ -42,8 +42,11 @@ use rrn_crypto::keypair::{Keypair, PublicKey, Signature};
 use rrn_crypto::serialize::{from_canonical_bytes, to_canonical_bytes};
 use rrn_crypto::signed::{MultiSignedPayload, MultiVerifyError, SignedPayload};
 use rrn_identity::address::Address;
+use rrn_identity::vouch::MAX_VOUCH_COMMUNITY_BYTES;
 use rrn_storage::db::Database;
 use rrn_storage::log::{AppendLog, LogBatch, LogEntry};
+
+use crate::compare::is_unseen;
 
 /// Discriminant carried in the `kind` field of a [`SignedCharter`]'s canonical
 /// CBOR, so log replay can tell it apart from other records.
@@ -358,6 +361,9 @@ pub enum CharterError {
         /// The highest value allowed.
         max: i64,
     },
+    /// A community name that founding refuses (see [`check_community_name`]).
+    #[error("the community name {0}")]
+    BadCommunityName(String),
     /// A signing keypair is not among the declared founders.
     #[error("a signer is not one of the declared founders")]
     NonFounderSigner,
@@ -714,6 +720,35 @@ pub fn store_pending_charter_in(
     charter.charter().validate()?;
     check_charter_freeze(&AppendLog::new(db), db, &publisher.public_key(), now)?;
     Ok(batch.append(SignedPayload::sign(charter, publisher), now)?)
+}
+
+/// Checks a community name where a charter is founded, before anyone signs it.
+/// No amendment can change the name (ADR-0012, Clarification 2026-12-08), and
+/// vouches carry it (ADR-0032 §7). [`Charter::validate`] does not apply this
+/// rule, because replay runs it.
+pub fn check_community_name(name: &str) -> Result<(), CharterError> {
+    // A variation selector draws nothing alone; `is_unseen` leaves it out
+    // because one is proper after an emoji.
+    let blank = |c: char| c.is_whitespace() || is_unseen(c) || matches!(c, '\u{FE00}'..='\u{FE0F}');
+    let problem = if name.chars().all(blank) {
+        "is empty".to_string()
+    } else if stored_len(name) > MAX_VOUCH_COMMUNITY_BYTES {
+        format!("is longer than {MAX_VOUCH_COMMUNITY_BYTES} bytes")
+    } else if name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        "holds a control or line-break character".to_string()
+    } else {
+        return Ok(());
+    };
+    Err(CharterError::BadCommunityName(problem))
+}
+
+/// The bytes `name` takes once signed: a record holds text in NFC, which can be
+/// longer than what was typed.
+fn stored_len(name: &str) -> usize {
+    from_canonical_bytes::<String>(&to_canonical_bytes(name)).map_or(usize::MAX, |s| s.len())
 }
 
 /// The community's **genesis** founder charter: the first founder-signed charter
@@ -1075,7 +1110,7 @@ rrn_reason::reasons! {
     wraps { Emergency }
     internal { Storage }
     unassigned {
-        NoFounders, DuplicateFounder, BadLineage, ParameterOutOfRange, Signatures,
+        NoFounders, DuplicateFounder, BadLineage, ParameterOutOfRange, BadCommunityName, Signatures,
         BelowThreshold, FrozenByEmergency,
     }
 }

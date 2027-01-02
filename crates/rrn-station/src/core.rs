@@ -41,8 +41,8 @@ use rrn_dispute::resolution::{
 use rrn_dispute::verdict::{JurorVerdict, SignedVerdict};
 use rrn_dispute::DisputeParams;
 use rrn_governance::charter::{
-    create_charter, founder_charter, latest_charter, root_founder_charter, store_charter_in,
-    store_pending_charter_in, CharterError, CharterParams, SignedCharter,
+    check_community_name, create_charter, founder_charter, latest_charter, root_founder_charter,
+    store_charter_in, store_pending_charter_in, CharterError, CharterParams, SignedCharter,
 };
 use rrn_governance::derive::ConcludedMemo;
 use rrn_governance::emergency::{
@@ -144,9 +144,9 @@ use crate::transaction_view;
 use crate::vouch_view;
 use crate::{history, rpc};
 
-/// Community identifier stamped on Phase 0 vouches (a placeholder until real
-/// community ids arrive in Phase 1).
-const VOUCH_COMMUNITY: &str = "rrn-phase0";
+/// What vouches and listings name as their community while no charter is
+/// adopted (ADR-0032 §7). Records signed with it stay on the log after one is.
+const LEGACY_COMMUNITY: &str = "rrn-phase0";
 
 /// The refusal both live vouch doors give a vouch whose `issued_at` is outside
 /// the clock-skew tolerance of the station clock (ADR-0038 §9).
@@ -1400,6 +1400,36 @@ impl Core {
         }
     }
 
+    fn founding_community_name(&self) -> Result<Option<String>, Refusal> {
+        let root = root_founder_charter(&self.db).map_err(internal)?;
+        Ok(root.map(|signed| signed.charter().community_id.clone()))
+    }
+
+    fn community_to_sign(&self) -> Result<String, Refusal> {
+        Ok(self
+            .founding_community_name()?
+            .unwrap_or_else(|| LEGACY_COMMUNITY.to_string()))
+    }
+
+    fn is_current_or_placeholder_community(&self, community: &str) -> Result<bool, Refusal> {
+        Ok(community == LEGACY_COMMUNITY
+            || self.founding_community_name()?.as_deref() == Some(community))
+    }
+
+    /// Refuses a new record signed under another name: one from before the
+    /// charter, or from a device that has not learned it (ADR-0032 §7). Replay
+    /// never asks this.
+    fn check_signed_community(&self, signed: &str) -> Result<(), Refusal> {
+        if signed == self.community_to_sign()? {
+            return Ok(());
+        }
+        Err(invalid_params(
+            "this was signed under a name your community does not use; sync with your \
+             station, then sign it again; if that fails, update your app",
+        )
+        .explained_by(&StationReason::CommunityMismatch))
+    }
+
     fn m_whoami(&self) -> Result<serde_json::Value, Refusal> {
         // Bootstrap-grace status (widened in ADR-0015): while fewer
         // than the threshold of members are established, the community runs under
@@ -1418,7 +1448,8 @@ impl Core {
         let threshold = rrn_reputation::staking::BOOTSTRAP_GRACE_THRESHOLD;
         ok(&rpc::WhoamiResult {
             address: self.wallet.address.to_string(),
-            community: VOUCH_COMMUNITY.to_string(),
+            community: self.community_to_sign()?,
+            community_name: self.founding_community_name()?,
             bootstrap_in_grace: established < threshold,
             established_members: established as u64,
             grace_threshold: threshold as u64,
@@ -1501,7 +1532,8 @@ impl Core {
             address: self.wallet.address.to_string(),
             warnings: self.warnings(),
             version: Some(crate::VERSION.to_string()),
-            community: VOUCH_COMMUNITY.to_string(),
+            community: self.community_to_sign()?,
+            community_name: self.founding_community_name()?,
             bootstrap_in_grace: established < threshold,
             established_members: established as u64,
             emergency: self.active_emergency_status()?,
@@ -1954,7 +1986,8 @@ impl Core {
         // Stamped with the station's injected clock, so the instant it stamps is
         // the instant the bound below checks (ADR-0038 §9).
         let now = self.clock.now();
-        let vouch = create_vouch_at(&station, &subject, VOUCH_COMMUNITY, &params.statement, now);
+        let community = self.community_to_sign()?;
+        let vouch = create_vouch_at(&station, &subject, &community, &params.statement, now);
         check_issued_at(vouch.payload.issued_at, now, CLOCK_SKEW_TOLERANCE_SECS)
             .map_err(|_| invalid_params(VOUCH_ISSUED_AT_REFUSAL))?;
         let vouch_id = hex(&vouch.payload_hash().to_bytes());
@@ -2018,7 +2051,7 @@ impl Core {
 
         let listing = rrn_marketplace::listing::Listing::new(
             self.wallet.address,
-            VOUCH_COMMUNITY.to_string(),
+            self.community_to_sign()?,
             surface,
             params.category,
             params.title,
@@ -2331,7 +2364,7 @@ impl Core {
         )
         .map_err(domain_refusal)?;
         let composite = self.capped_composite(&self.wallet.address, now);
-        let in_community = listing.community == VOUCH_COMMUNITY;
+        let in_community = self.is_current_or_placeholder_community(&listing.community)?;
         let inquiry_id = opened.inquiry_id;
 
         let mut log = AppendLog::new(&self.db);
@@ -3597,6 +3630,8 @@ impl Core {
             ));
         }
 
+        check_community_name(&params.community_id).map_err(domain_refusal)?;
+
         let founders: Vec<Keypair> = if params.founder_secrets_hex.is_empty() {
             vec![station.clone()]
         } else {
@@ -3675,6 +3710,8 @@ impl Core {
         let station = self.station_keypair();
         let now = self.clock.now();
         self.ensure_charter_not_frozen(now)?;
+
+        check_community_name(&params.community_id).map_err(domain_refusal)?;
 
         let mut founders = Vec::with_capacity(params.founders.len());
         for a in &params.founders {
@@ -7818,11 +7855,6 @@ impl Core {
         if signed.signer.to_bytes() != envelope.signer.to_bytes() {
             return Err(invalid_params("voucher is not the authenticated mobile"));
         }
-        if signed.payload.body.community != VOUCH_COMMUNITY {
-            return Err(invalid_params(
-                "vouch community is not this station's community",
-            ));
-        }
         // Verify the signature over the canonical payload before persisting.
         // Unlike a proposal there is no ledger engine to re-check it, so verify
         // it explicitly here.
@@ -7843,6 +7875,7 @@ impl Core {
         let entry = match held {
             Some(entry) => entry,
             None => {
+                self.check_signed_community(&signed.payload.body.community)?;
                 check_issued_at(signed.payload.issued_at, now, CLOCK_SKEW_TOLERANCE_SECS)
                     .map_err(|_| invalid_params(VOUCH_ISSUED_AT_REFUSAL))?;
                 append_vouch(&mut log, signed, now).map_err(vouch_append_err)?
@@ -7884,11 +7917,12 @@ impl Core {
         // A member publishes into the community this station serves, not an
         // arbitrary string they happened to sign — the same reason the operator
         // path stamps the community rather than taking it from the request.
-        if signed.payload.community.as_str() != VOUCH_COMMUNITY {
-            return Err(invalid_params(format!(
-                "listing community {:?} is not this station's community",
-                signed.payload.community
-            )));
+        let already_published = AppendLog::new(&self.db)
+            .entry_signed_by(&signed.payload_hash(), &signed.signer)
+            .map_err(internal)?
+            .is_some();
+        if !already_published {
+            self.check_signed_community(&signed.payload.community)?;
         }
         self.refuse_new_tie_to_ended_key(&[Address::from_public_key(signed.signer)])?;
         let listing_id = signed.payload.id;
@@ -8025,7 +8059,7 @@ impl Core {
         self.refuse_new_tie_to_ended_key(&[signed.payload.buyer])?;
         let composite = self.capped_composite(&signed.payload.buyer, now);
         // Phase 1: any paired member is in this station's single community.
-        let in_community = listing.community == VOUCH_COMMUNITY;
+        let in_community = self.is_current_or_placeholder_community(&listing.community)?;
         let inquiry_id = signed.payload.inquiry_id;
 
         let mut log = AppendLog::new(&self.db);
@@ -8462,7 +8496,7 @@ impl Core {
                 // client can disable the CTA with the reason. An anonymous read
                 // (the operator socket) leaves it out.
                 if let Some(viewer) = viewer {
-                    view.viewer_eligible = Some(self.viewer_eligibility(&view, &viewer, now));
+                    view.viewer_eligible = Some(self.viewer_eligibility(&view, &viewer, now)?);
                     view.card.provider_composite = public_composite(view.card.provider_composite);
                 }
                 ok(&view)
@@ -8480,7 +8514,7 @@ impl Core {
         view: &marketplace_view::ListingDetailView,
         viewer: &Address,
         now: i64,
-    ) -> marketplace_view::ViewerEligibility {
+    ) -> Result<marketplace_view::ViewerEligibility, Refusal> {
         let composite = self.capped_composite(viewer, now);
         let reqs = rrn_marketplace::listing::Requirements {
             min_reputation: view.min_reputation,
@@ -8488,15 +8522,15 @@ impl Core {
             federation_only: false,
         };
         // Phase 1: any paired member is in this station's single community.
-        let in_community = view.community == VOUCH_COMMUNITY;
-        marketplace_view::ViewerEligibility::from_check(
+        let in_community = self.is_current_or_placeholder_community(&view.community)?;
+        Ok(marketplace_view::ViewerEligibility::from_check(
             rrn_marketplace::inquiry::check_requirements(
                 &reqs,
                 &view.community,
                 composite,
                 in_community,
             ),
-        )
+        ))
     }
 
     /// The inquiry-thread read, shared by the mobile channel and the CLI socket.
@@ -10475,6 +10509,7 @@ mod tests {
     use rrn_storage::migrations;
 
     mod close_proposal;
+    mod community_name;
     mod members_emergency;
 
     fn balance_of(db: &Database, who: &Address, station: &PublicKey) -> rrn_ledger::Result<i64> {
@@ -13438,7 +13473,7 @@ mod tests {
         // M vouches for the three keys (each an eligible attestation for M, and
         // nothing more: M is not anchored, so its vouches anchor no one).
         for s in &sybils {
-            let v = create_vouch_at(&m, &kaddr(s), VOUCH_COMMUNITY, "ok", now);
+            let v = create_vouch_at(&m, &kaddr(s), LEGACY_COMMUNITY, "ok", now);
             append_vouch(&mut AppendLog::new(&core.db), v, now).unwrap();
         }
         assert!(
@@ -13455,7 +13490,7 @@ mod tests {
         let voucher = Keypair::generate();
         let subject = kaddr(&Keypair::generate());
         let issued_at = core.clock.now();
-        let v = create_vouch_at(&voucher, &subject, VOUCH_COMMUNITY, "known", issued_at);
+        let v = create_vouch_at(&voucher, &subject, LEGACY_COMMUNITY, "known", issued_at);
         let frame = rpc_envelope::frame_signed_record(
             &to_canonical_bytes(v.payload.clone()),
             &v.signer,
@@ -13483,7 +13518,7 @@ mod tests {
         let voucher = Keypair::generate();
         let subject = kaddr(&Keypair::generate());
         let submit = |core: &mut Core, issued_at: i64| {
-            let v = create_vouch_at(&voucher, &subject, VOUCH_COMMUNITY, "known", issued_at);
+            let v = create_vouch_at(&voucher, &subject, LEGACY_COMMUNITY, "known", issued_at);
             let frame = rpc_envelope::frame_signed_record(
                 &to_canonical_bytes(v.payload.clone()),
                 &v.signer,
@@ -17003,7 +17038,7 @@ mod tests {
     fn recurring_listing(provider: &Keypair) -> Listing {
         Listing::new(
             Address::from_public_key(provider.public_key()),
-            VOUCH_COMMUNITY.into(),
+            LEGACY_COMMUNITY.into(),
             Surface::Services,
             "education".into(),
             "Weekly house clean".into(),
@@ -20247,7 +20282,7 @@ mod tests {
         enroll(&core, &buyer);
         let listing = Listing::new(
             addr_of(&provider),
-            VOUCH_COMMUNITY.into(),
+            LEGACY_COMMUNITY.into(),
             Surface::Goods,
             "food".into(),
             "Seed potatoes".into(),
@@ -22771,7 +22806,7 @@ mod tests {
         let newcomer = Keypair::generate();
         let subject = addr_of(&newcomer);
         enroll(&core.db, &station, &subject, EnrollmentBasis::Pairing, now);
-        let signed = create_vouch_at(&founders[0], &subject, VOUCH_COMMUNITY, "", now);
+        let signed = create_vouch_at(&founders[0], &subject, LEGACY_COMMUNITY, "", now);
         let env = envelope(
             &founders[0],
             "submit_vouch",
@@ -22796,7 +22831,7 @@ mod tests {
             "vouch",
             serde_json::json!({ "subject": newcomer.to_string(), "statement": "" }),
         );
-        let signed = create_vouch_at(&founders[0], &addr_of(&station), VOUCH_COMMUNITY, "", now);
+        let signed = create_vouch_at(&founders[0], &addr_of(&station), LEGACY_COMMUNITY, "", now);
         let env = envelope(
             &founders[0],
             "submit_vouch",
@@ -22827,7 +22862,7 @@ mod tests {
         vouch(&core.db, &founders[0], &addr_of(&giver), now);
 
         let mut submit = |by: &Keypair, subject: &Keypair| {
-            let signed = create_vouch_at(by, &addr_of(subject), VOUCH_COMMUNITY, "", now);
+            let signed = create_vouch_at(by, &addr_of(subject), LEGACY_COMMUNITY, "", now);
             let env = envelope(
                 by,
                 "submit_vouch",
@@ -23140,7 +23175,7 @@ mod tests {
         let voucher = Keypair::generate();
 
         let over = "a".repeat(1025);
-        let env = channel_vouch(&voucher, VOUCH_COMMUNITY, &over);
+        let env = channel_vouch(&voucher, LEGACY_COMMUNITY, &over);
         let why = channel_refusal(&mut core, &env).expect("refused");
         assert!(why.contains("1025") && why.contains("1024"), "{why}");
 
@@ -23159,14 +23194,14 @@ mod tests {
         assert!(refused.message.contains("1024"), "{}", refused.message);
         assert_eq!(core.tail_seq(), 0);
 
-        let env = channel_vouch(&voucher, VOUCH_COMMUNITY, &"\u{e9}".repeat(512));
+        let env = channel_vouch(&voucher, LEGACY_COMMUNITY, &"\u{e9}".repeat(512));
         assert_eq!(channel_refusal(&mut core, &env), None);
     }
 
     #[test]
     fn an_oversize_record_over_the_channel_is_refused_as_too_large() {
         let mut core = test_core();
-        let env = channel_vouch(&Keypair::generate(), VOUCH_COMMUNITY, &"a".repeat(200_000));
+        let env = channel_vouch(&Keypair::generate(), LEGACY_COMMUNITY, &"a".repeat(200_000));
         let why = channel_refusal(&mut core, &env).expect("refused");
         assert!(why.contains("the limit is 131072"), "{why}");
         assert_eq!(core.tail_seq(), 0);
@@ -23335,7 +23370,7 @@ mod tests {
         let station = core.station_keypair();
         let subject = kaddr(&Keypair::generate());
         let statement = "a".repeat(200_000);
-        let vouch = create_vouch_at(&founder, &subject, VOUCH_COMMUNITY, &statement, NOW);
+        let vouch = create_vouch_at(&founder, &subject, LEGACY_COMMUNITY, &statement, NOW);
         let binding = SignedPayload::sign(
             TransportBinding::new(kaddr(&founder), "z".repeat(200_000), NOW),
             &founder,
@@ -23469,7 +23504,7 @@ mod tests {
         let template = test_listing(provider, title, Some(NOW + 1_000));
         Listing::new(
             template.provider,
-            VOUCH_COMMUNITY.into(),
+            LEGACY_COMMUNITY.into(),
             template.surface,
             template.category,
             template.title,
@@ -25494,7 +25529,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut core = pairing_core(&dir);
         let (member, other) = retired_key_paired_for_money_only(&mut core);
-        let vouch = create_vouch(&other, &addr_of(&member), VOUCH_COMMUNITY, "hi");
+        let vouch = create_vouch(&other, &addr_of(&member), LEGACY_COMMUNITY, "hi");
         AppendLog::new(&core.db)
             .append(vouch, core.clock.now())
             .unwrap();
@@ -25516,7 +25551,7 @@ mod tests {
 
     fn vouch_of(member: &Keypair, n: usize) -> RequestEnvelope {
         let statement = format!("{n} {}", "x".repeat(1_000));
-        channel_vouch(member, VOUCH_COMMUNITY, &statement)
+        channel_vouch(member, LEGACY_COMMUNITY, &statement)
     }
 
     fn channel_code(core: &mut Core, env: &RequestEnvelope) -> Option<i32> {
@@ -26380,7 +26415,7 @@ mod tests {
     }
 
     fn ask_vouch(core: &mut Core, member: &Keypair, statement: &str) {
-        core.route_channel_method(&channel_vouch(member, VOUCH_COMMUNITY, statement))
+        core.route_channel_method(&channel_vouch(member, LEGACY_COMMUNITY, statement))
             .unwrap();
     }
 
