@@ -25,7 +25,7 @@ use rrn_storage::log::AppendLog;
 pub const RECENT_VOUCH_SECS: i64 = 30 * 86_400;
 
 /// How the operator ends an enrollment. Nothing chooses for them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ending {
     /// A real person's finished key. The vouches it gave stand.

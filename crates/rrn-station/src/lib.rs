@@ -60,6 +60,7 @@ pub mod reason;
 pub mod recovery;
 pub mod refusal;
 pub mod reputation_view;
+pub mod restore_review;
 pub mod reticulum;
 pub mod rpc;
 pub mod rpc_client;

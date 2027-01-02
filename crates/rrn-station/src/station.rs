@@ -497,7 +497,14 @@ impl Station {
         .with_write_limits(config.limits.write_limits())
         .with_connectivity(connectivity.clone())
         .with_backup_record(data_dir.join(crate::backup::LAST_BACKUP_FILE))
-        .with_role(config.network.role);
+        .with_role(config.network.role)
+        .with_restore_review(layout.state_dir().to_path_buf());
+        if crate::restore_review::is_pending(layout.state_dir()) {
+            tracing::warn!(
+                "restored from a backup and not yet reviewed: phones, radio, SMS and carried \
+                 deliveries are refused until the operator runs `station restore-review --confirm`"
+            );
+        }
         if dtn_enabled {
             core_builder = core_builder.with_dtn_outbound(dtn_tx);
         }

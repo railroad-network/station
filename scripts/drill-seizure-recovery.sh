@@ -126,6 +126,8 @@ drill_plaintext() {
   local restored; restored="$("$STATION" --data-dir "$dest" restore "$archive" | head -n1)"
   [[ "$restored" == "$addr" ]] || fail "restored identity $restored != original $addr"
   pass "restored the same identity: $restored"
+  [[ -e "$dest/restore_review.json" ]] || fail "the restore did not hold members out for review"
+  pass "members are held out until the operator reviews who can act"
   [[ -f "$dest/station.db" ]] || fail "restored ledger missing"
   [[ -f "$dest/wallet.rrnwallet" ]] || fail "restored wallet missing"
   [[ ! -e "$dest/station.db-wal" ]] || fail "a stale station.db-wal sits beside the restored ledger"
@@ -136,6 +138,9 @@ drill_plaintext() {
   # The wallet still opens under the same passphrase (proven by a second backup).
   "$STATION" --data-dir "$dest" backup --out "$WORK/rebackup.rrnbak" >/dev/null \
     || fail "restored station's wallet does not open under the passphrase"
+  "$STATION" --data-dir "$dest" restore-review --confirm --yes 2>/dev/null \
+    || fail "the restore review could not be confirmed"
+  [[ ! -e "$dest/restore_review.json" ]] || fail "members are still held out after the review"
   pass "restored ledger + wallet intact; community continues"
 
   echo

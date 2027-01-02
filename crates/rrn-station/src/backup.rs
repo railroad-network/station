@@ -922,9 +922,21 @@ impl StagedRestore {
         let sync_dest =
             || fsutil::fsync_dir(dest).with_context(|| format!("sync {}", dest.display()));
 
+        let review = crate::restore_review::prepare(
+            dest,
+            staged,
+            self.summary.address,
+            self.summary.created_at,
+        )?;
+
         let marker = dest.join(RESTORE_MARKER_FILE);
         write_fresh_marker(&marker)?;
         let swap = || -> Result<()> {
+            fsutil::write_private_atomic(
+                &dest.join(crate::restore_review::RESTORE_REVIEW_FILE),
+                &review,
+            )
+            .context("record that the restore awaits review")?;
             sync_dest()?;
 
             for suffix in DB_SIDECAR_SUFFIXES {
@@ -1115,6 +1127,7 @@ pub(crate) mod testutil {
 mod tests {
     use super::testutil::*;
     use super::*;
+    use crate::restore_review::RESTORE_REVIEW_FILE;
 
     const NOW: i64 = 1_700_000_000;
     const PASS: &str = "pw123";
@@ -1211,8 +1224,14 @@ mod tests {
         let restored = dir_contents(dest.path());
         assert_eq!(
             restored.keys().map(String::as_str).collect::<Vec<_>>(),
-            [CONFIG_FILE, PAIRED_FILE, DB_FILE, WALLET_FILE],
-            "the four files and nothing else: no marker, no staging directory"
+            [
+                CONFIG_FILE,
+                PAIRED_FILE,
+                RESTORE_REVIEW_FILE,
+                DB_FILE,
+                WALLET_FILE
+            ],
+            "the four files and the pending review: no marker, no staging directory"
         );
         let w = WalletContents::load_from_file(&dest.path().join(WALLET_FILE), PASS).unwrap();
         assert_eq!(w.address, addr);
