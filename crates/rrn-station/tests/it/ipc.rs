@@ -118,12 +118,15 @@ async fn status_reports_the_last_nightly_backup() {
         .unwrap()
         .as_secs() as i64
         - 7_200;
-    // The two lines `deploy/linux/backup.sh` writes: when, and where the copy went.
-    for (line, copied_to) in [
+    for (copied_to_line, copied_to) in [
         ("/mnt/stick", serde_json::json!("/mnt/stick")),
         ("", serde_json::Value::Null),
     ] {
-        std::fs::write(dir.path().join("last-backup"), format!("{at}\n{line}\n")).unwrap();
+        std::fs::write(
+            dir.path().join("last-backup"),
+            format!("{at}\n{copied_to_line}\n"),
+        )
+        .unwrap();
         let seen = last_backup().await;
         assert_eq!(seen["at"], at);
         assert!(seen["age_secs"].as_i64().unwrap() >= 7_200, "{seen}");

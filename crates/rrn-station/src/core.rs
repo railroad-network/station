@@ -762,6 +762,7 @@ pub struct Core {
     /// no daemon around it — `status` then reports the configured surface with no
     /// live reachability. Purely derived degradation-legibility state.
     connectivity: Option<std::sync::Arc<crate::gossip::ConnectivityState>>,
+    last_backup_path: Option<PathBuf>,
     /// The wake channel to the Reticulum DTN outbound loop. `Some` only
     /// when a DTN transport is configured (`[lora] adapter_script` set); `None`
     /// otherwise — the `dtn_push` RPC then refuses rather than queue a push
@@ -823,6 +824,7 @@ impl Core {
             listings,
             dtn_receipt_retention_secs: DEFAULT_RECEIPT_RETENTION_SECS,
             connectivity: None,
+            last_backup_path: None,
             dtn_outbound: None,
             binding_dir: None,
             role: crate::config::StationRole::Writer,
@@ -885,6 +887,12 @@ impl Core {
         connectivity: std::sync::Arc<crate::gossip::ConnectivityState>,
     ) -> Self {
         self.connectivity = Some(connectivity);
+        self
+    }
+
+    /// Has `status` report the nightly backup recorded at `path`. Builder-style.
+    pub fn with_backup_record(mut self, path: PathBuf) -> Self {
+        self.last_backup_path = Some(path);
         self
     }
 
@@ -1415,6 +1423,10 @@ impl Core {
                 sidecar,
                 adapter,
             },
+            last_backup: self
+                .last_backup_path
+                .as_deref()
+                .and_then(|path| crate::backup::last_backup(path, now)),
         })
     }
 

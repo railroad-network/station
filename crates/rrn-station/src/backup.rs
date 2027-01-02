@@ -51,6 +51,7 @@ use rrn_storage::log::AppendLog;
 
 use crate::fsutil;
 use crate::recovery::RECOVERY_FILE;
+use crate::rpc::LastBackup;
 use crate::station::{CONFIG_FILE, DB_FILE, PAIRED_FILE, WALLET_FILE};
 
 /// File extension for a written backup archive.
@@ -83,6 +84,22 @@ const ALLOWED_FILES: [&str; 4] = [DB_FILE, WALLET_FILE, PAIRED_FILE, CONFIG_FILE
 /// SQLite sidecars of the ledger. A stale one beside a restored database would
 /// be replayed into it.
 const DB_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// File in the data dir where `deploy/linux/backup.sh` records the last backup
+/// it finished: the Unix time on one line, then the second place the archive was
+/// copied to, or an empty line if it never left this machine.
+pub const LAST_BACKUP_FILE: &str = "last-backup";
+
+pub(crate) fn last_backup(path: &Path, now: i64) -> Option<LastBackup> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let at: i64 = lines.next()?.parse().ok()?;
+    Some(LastBackup {
+        at,
+        age_secs: now.saturating_sub(at),
+        copied_to: lines.next().filter(|l| !l.is_empty()).map(str::to_string),
+    })
+}
 
 /// Refuses to go on when a restore into `dir` started its swap and did not
 /// finish, because the files there may then come from two different stations.
