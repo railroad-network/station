@@ -5727,11 +5727,12 @@ fn signed_facts(row: &OutboxRow, proposal: &TransactionProposal) -> Signed {
 fn refusal_words(reason: RefusalReason, carried: bool) -> &'static str {
     use RefusalReason as R;
     match reason {
-        R::DebtFloor if carried => "it would leave the payer owing more than this community allows",
+        // A station answers this for another's record only when whoever
+        // delivers it is paired for their money alone.
         R::NotEnrolled if carried => {
-            "the payer is not enrolled here, so may spend only what they hold"
+            "this wallet is paired for paying out only, so it cannot deliver this: ask the \
+             payer to deliver it"
         }
-        R::NonceGap if carried => "it is out of order with the payer's other payments",
         R::CertUnknown if carried => "the station issued the payer no such certificate",
         R::CertOverspent if carried => {
             "it is more than the payer's certificate had left, which the station records \

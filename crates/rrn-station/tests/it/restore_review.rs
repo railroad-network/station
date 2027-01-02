@@ -552,3 +552,69 @@ async fn a_key_enrolled_again_before_the_newer_backup_is_not_marked_from_the_old
 
     assert!(!said.contains("was retired"), "{said}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutting_a_key_out_while_the_clock_is_behind_still_marks_it() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("station");
+    let archive = work.path().join("backup.rrnbak");
+    let archive = archive.to_str().unwrap();
+    Station::init(&dir, PASSPHRASE).unwrap();
+    write_config(&dir, 0);
+
+    let member = Keypair::generate();
+    let named = json!({ "address": address(&member) });
+    let running = Running::open(&dir).await;
+    running.pair(&member).await;
+    run(&dir, &["backup", "--out", archive]);
+    running.station.shutdown().await;
+
+    let running = Running::open_at(&dir, Clock::manual(now_secs() - 86_400)).await;
+    for method in ["unpair", "enroll_retire"] {
+        running.operator.call(method, named.clone()).await.unwrap();
+    }
+    running.station.shutdown().await;
+    let said = run(&dir, &["restore", archive, "--force"]);
+
+    assert!(said.contains("was unpaired and retired"), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_enrollment_the_station_adds_by_itself_clears_no_mark() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("station");
+    let archive = work.path().join("backup.rrnbak");
+    let archive = archive.to_str().unwrap();
+    Station::init(&dir, PASSPHRASE).unwrap();
+    write_config(&dir, 0);
+
+    // Paired in the archive's files, never enrolled in its ledger, as in a
+    // backup from before enrollment records.
+    let member = address(&Keypair::generate());
+    let named = json!({ "address": member });
+    let paired = json!({
+        "mobiles": [{ "address": member, "paired_at": 1_000, "last_nonce": 0 }],
+    });
+    let running = Running::open(&dir).await;
+    std::fs::write(dir.join("paired_mobiles.json"), paired.to_string()).unwrap();
+    run(&dir, &["backup", "--out", archive]);
+    for method in ["enroll", "enroll_revoke_fake"] {
+        running.operator.call(method, named.clone()).await.unwrap();
+    }
+    running.station.shutdown().await;
+
+    let said = run(&dir, &["restore", archive, "--force"]);
+    assert!(said.contains("was revoked as fake"), "{said}");
+    next_backup_second().await;
+    let running = Running::open(&dir).await;
+    let listed = running
+        .operator
+        .call("list_enrolled", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed["members"][0]["basis"], "pairing", "{listed}");
+    running.station.shutdown().await;
+    let said = run(&dir, &["restore-review"]);
+
+    assert!(said.contains("was revoked as fake"), "{said}");
+}

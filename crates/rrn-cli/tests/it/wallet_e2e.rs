@@ -5948,6 +5948,30 @@ async fn an_overspent_certificate_tells_the_receiver_they_are_not_paid() {
     o.h.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_money_only_receiver_is_not_told_the_payer_is_not_enrolled() {
+    let o = Offline::new().await;
+    let (_, voucher, _) = o.pay("2.00").await;
+    o.confirm(&voucher).await;
+    let address = wjson(&o.receiver, &["status"]).await["address"].clone();
+    let named = serde_json::json!({ "address": address });
+    for method in ["unpair", "enroll_retire"] {
+        socket_call(&o.h.client(), method, named.clone()).await;
+    }
+    let code = wjson(&o.receiver, &["pair", "--url", &o.h.url]).await["code"].clone();
+    let mut confirm = named.clone();
+    confirm["code"] = code;
+    confirm["money_only"] = true.into();
+    socket_call(&o.h.client(), "pair_confirm", confirm).await;
+
+    let submitted = wjson(&o.receiver, &["submit"]).await;
+
+    let said = submitted["records"].to_string();
+    assert!(said.contains("paired for paying out only"), "{said}");
+    assert!(!said.contains("payer is not enrolled"), "{said}");
+    o.h.shutdown().await;
+}
+
 /// `cert-expired` after the station refused for now: the receiver was in time.
 /// A station clock set right again admits the payment confirmed once more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -172,7 +172,8 @@ impl PairedMobiles {
     }
 
     /// Records a mobile as paired at `now` (Unix seconds), replacing any prior
-    /// entry for the same address. The nonce high-water mark carries over — the
+    /// entry for the same address; a clock that is behind dates it no earlier
+    /// than what it replaces. The nonce high-water mark carries over — the
     /// higher of the current entry's and a retired one's — and is never reset,
     /// so a re-pair, a re-confirm, or an unpair followed by a new pairing cannot
     /// reopen nonces the station already accepted. Clients send
@@ -190,14 +191,20 @@ impl PairedMobiles {
     }
 
     fn insert(&mut self, address: String, now: i64, money_only: bool) {
-        let current = self.mobiles.get(&address).map_or(0, |m| m.last_nonce);
-        let retired = self.retired.remove(&address).unwrap_or_default().last_nonce;
+        let current = self.mobiles.get(&address);
+        let retired = self.retired.remove(&address).unwrap_or_default();
+        let paired_at = current
+            .map(|m| m.paired_at)
+            .into_iter()
+            .chain(retired.unpaired_at)
+            .fold(now, i64::max);
+        let last_nonce = current.map_or(0, |m| m.last_nonce).max(retired.last_nonce);
         self.mobiles.insert(
             address.clone(),
             PairedMobile {
                 address,
-                paired_at: now,
-                last_nonce: current.max(retired),
+                paired_at,
+                last_nonce,
                 money_only,
             },
         );
@@ -228,6 +235,7 @@ impl PairedMobiles {
         if let Some(m) = &removed {
             let kept = self.retired.entry(m.address.clone()).or_default();
             kept.last_nonce = kept.last_nonce.max(m.last_nonce);
+            kept.unpaired_at = kept.unpaired_at.max(Some(m.paired_at));
         }
         if let Some(kept) = self.retired.get_mut(address) {
             kept.unpaired_at = kept.unpaired_at.max(Some(now));
@@ -408,6 +416,21 @@ mod tests {
         let reloaded = PairedMobiles::load(dir.path()).unwrap();
         let unpaired: Vec<_> = reloaded.unpaired().collect();
         assert_eq!(unpaired, [("rrn1alice", Some(3_000))]);
+    }
+
+    /// A station with no clock of its own may start up behind.
+    #[test]
+    fn a_clock_behind_dates_nothing_before_what_it_replaces() {
+        let dir = tmp_dir();
+        let mut paired = PairedMobiles::load(dir.path()).unwrap();
+        paired.add("rrn1alice".to_string(), 5_000);
+        assert!(paired.remove("rrn1alice", 1_000));
+        assert_eq!(
+            paired.unpaired().collect::<Vec<_>>(),
+            [("rrn1alice", Some(5_000))]
+        );
+        paired.add_money_only("rrn1alice".to_string(), 2_000);
+        assert_eq!(paired.list()[0].paired_at, 5_000);
     }
 
     #[test]

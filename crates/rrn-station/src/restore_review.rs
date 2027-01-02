@@ -97,9 +97,23 @@ struct ActingKey {
     paired: bool,
     money_only: bool,
     paired_at: i64,
-    /// When the key was last enrolled by someone's choice, unless ended since.
-    enrolled_at: Option<i64>,
+    /// The latest enrollment, unless ended since or a founder's.
+    enrolled: Option<(EnrollmentBasis, i64)>,
     last_seen: Option<i64>,
+}
+
+impl ActingKey {
+    /// Whether somebody chose to enroll this key later than `at`. A station
+    /// also enrolls a paired key by itself, as paired, when its ledger has no
+    /// enrollment for it; the pairing's own time then says how old the choice
+    /// is.
+    fn enrolled_by_choice_since(&self, at: i64) -> bool {
+        self.enrolled
+            .is_some_and(|(basis, enrolled_at)| match basis {
+                EnrollmentBasis::Pairing => self.paired && enrolled_at.min(self.paired_at) > at,
+                EnrollmentBasis::Founder | EnrollmentBasis::Operator => enrolled_at > at,
+            })
+    }
 }
 
 /// Marks `state_dir` as awaiting review, with `review` from [`prepare`]. Any
@@ -206,11 +220,18 @@ impl Review {
                 } else {
                     Ending::Retire
                 });
+                // After whatever it ended, even from a clock that was behind.
+                let ended_at = snapshot
+                    .enrollments()
+                    .events(&record.member)
+                    .iter()
+                    .map(|event| event.recorded_at)
+                    .fold(ending.at, i64::max);
                 self.mark(
                     &record.member.to_string(),
                     ShutOut {
                         ended: how,
-                        ended_at: ending.at,
+                        ended_at,
                         ..ShutOut::default()
                     },
                 );
@@ -247,12 +268,12 @@ fn keys(
                 paired: false,
                 money_only: false,
                 paired_at: 0,
-                enrolled_at: snapshot
+                enrolled: snapshot
                     .enrollments()
                     .events(&address)
                     .last()
                     .filter(|last| ending.is_none() && last.basis != EnrollmentBasis::Founder)
-                    .map(|last| last.recorded_at),
+                    .map(|last| (last.basis, last.recorded_at)),
                 last_seen: None,
             }
         });
@@ -436,7 +457,7 @@ pub fn report(state_dir: &Path, station: &str, now: i64) -> Result<Option<String
         let end = before
             .ended
             .filter(|how| !key.ended || (matches!(how, Ending::RevokeFake) && !key.fake))
-            .filter(|_| key.enrolled_at.is_none_or(|at| at <= before.ended_at));
+            .filter(|_| !key.enrolled_by_choice_since(before.ended_at));
         let was = [
             unpair.then_some(if unpaired {
                 "unpaired"
