@@ -85,8 +85,8 @@ pub fn member_transactions(
 
 /// The title of the listing named by `listing_hex`, read from the marketplace
 /// log, or `None` if this station has never seen it created. A closed or
-/// sold-out listing still has a title — `current()` is the provider's own view,
-/// independent of how the listing ended.
+/// sold-out listing still has a title — `current()` reads the listing
+/// however it ended.
 pub(crate) fn listing_title(
     log: &AppendLog,
     station: &PublicKey,

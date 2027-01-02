@@ -830,7 +830,7 @@ pub struct EditListingParams {
     /// New description. `None` leaves it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// New units available, for `goods`. `None` leaves capacity.
+    /// Units left now, for `goods`. `None` leaves capacity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<u32>,
     /// New next open slot, for `services`. `None` leaves it.

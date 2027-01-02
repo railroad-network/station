@@ -3268,7 +3268,7 @@ credit and never delivers.
   neither reopens the listing nor changes why or when it ended. A provider's
   edit states the units left, and only a sale attested after it comes off
   (ADR-0010, Clarification 2027-01-02), so an edit written from a view read
-  before a sale settled leaves the count one unit high. Sales left un-attested
+  before a sale settled leaves the count one unit high for each such sale. Sales left un-attested
   by an earlier build are not backfilled.
 
 #### Tampering — the derived index disagreeing with the log
@@ -5232,7 +5232,7 @@ pipeline enforces.
   | contracts and inquiries | nothing, unless the reader is a party |
   | vouches and vouch counts, own standing, outbox chain, receipts, certificates | nothing: the signer's own |
   | `reputation_band`, listing cards, search | the band, and the score rounded down to a half point ([Reading a score](#reading-a-score-over-the-mobile-channel)) |
-  | listings | the provider's address, the offer and its asking price, its requirements, the vouches the provider has received; for goods with a stock count, the units left, also once closed, so a fall shows a sale and, at the asking price, about what it paid; for a sold-out listing, when the last sale settled |
+  | listings | the provider's address, the offer and its asking price, its requirements, the vouches the provider has received; for goods with a stock count, the units left, also once closed, so a fall shows a sale and, at the asking price, about what it paid; for a sold-out listing, when the last unit went |
   | `dispute` | nothing, unless the reader is a juror or voter on it: then both parties, the reason and responses, their own seat, the count once the jury has ruled, and a community vote's counts. Nothing once it has closed |
   | `equivocation_cases`, `equivocation_case` | the member accused, the basis and where the case stands; no juror but the reader |
   | `my_cases` | nothing: the ids of the reader's own cases and what each asks of them ([What waits for a member](#what-waits-for-a-member-adr-0048)) |

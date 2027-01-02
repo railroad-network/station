@@ -2839,7 +2839,9 @@ impl Core {
     /// earlier attested payment has used. A `listing_id` on a proposal is only the
     /// payer's claim, so any other payment naming a listing — to someone else, a
     /// payment request, a price nobody agreed — consumes nothing. Only a listing
-    /// still on offer that *tracks* stock is decremented at all.
+    /// that *tracks* stock is counted down, whether or not it is still on offer:
+    /// one that closed or expired while the payment was on its way still sold
+    /// the unit.
     ///
     /// The listing's attestations are re-read on every call, so two payments
     /// settling in one sweep against one agreement consume one unit.
@@ -2855,8 +2857,6 @@ impl Core {
         else {
             return;
         };
-        // A listing that closed or expired while the payment was on its way
-        // still sold the unit.
         let Some(listing) = state.listing() else {
             return;
         };

@@ -566,8 +566,8 @@ does to a listing that has already ended.
    that settles after its listing closed, expired or sold out takes its unit. It
    does not reopen the listing, or change why or when it ended.
 
-An edit written from a view read before a sale was recorded can leave the count
-one unit out. No version check guards against it. No signed record or wire format
+An edit written from a view read before a sale was recorded leaves the count one
+unit out for each such sale. No version check guards against it. No signed record or wire format
 changes. Replay derives differently, so the change carries a schema migration,
 and sales left unrecorded before it are not backfilled.
 
