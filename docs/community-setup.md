@@ -68,10 +68,17 @@ not optional homework for later — do it the same day you found the community.
 
 ### 1.1 Build the software
 
-Install the Rust toolchain (one command, from [rustup.rs](https://rustup.rs)):
+On Debian, Ubuntu or Raspberry Pi OS, first install the tools the build needs:
+
+```sh
+sudo apt-get update && sudo apt-get install -y build-essential curl git
+```
+
+Install the Rust toolchain (from [rustup.rs](https://rustup.rs)):
 
 ```sh
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+. "$HOME/.cargo/env"    # so this shell finds cargo
 ```
 
 Then fetch and build the station:
@@ -89,9 +96,45 @@ This produces two programs:
 - `target/release/rrn` — the **CLI client**: your admin tool. It talks to the
   running daemon over a local socket; it only works while the daemon is up.
 
-For convenience, put both on your `PATH` (e.g.
-`sudo cp target/release/{station,rrn} /usr/local/bin/`). The commands below
-assume you did.
+Install them. The commands below assume you did.
+
+**On Linux** with systemd (Raspberry Pi OS, Debian, Ubuntu):
+
+```sh
+sudo deploy/linux/install.sh
+```
+
+[`deploy/linux/install.sh`](../deploy/linux/install.sh) copies both programs to
+`/usr/local/bin`, creates the account `railroad` that the station runs as, and
+installs the service that §1.4 starts. It starts nothing by itself. Now open a
+shell as that account:
+
+```sh
+sudo -iu railroad
+```
+
+**On Linux, type every `station` and `rrn` command in this guide in that
+shell**, except `rrn wallet`, which is a member's own and runs on their
+computer. The station's files belong to `railroad`, so the same command in your
+own shell does not find them. Commands that use `sudo`, `git` or `cargo` go in
+your own shell (`exit` returns to it).
+
+`railroad` cannot read your home folder. From your own shell, hand it a file or
+take one back like this:
+
+```sh
+sudo install -o railroad -g railroad -m 600 <file> /var/lib/railroad/   # in
+sudo install -o "$USER" -m 600 /var/lib/railroad/<file> .               # out
+```
+
+To let a command write straight to a FAT or exFAT USB stick, mount the stick for
+it: `sudo mkdir -p /mnt/stick && sudo mount -o uid=railroad /dev/<partition> /mnt/stick`.
+
+**On macOS:**
+
+```sh
+sudo install -m 755 target/release/station target/release/rrn /usr/local/bin/
+```
 
 ### 1.2 Initialize the station
 
@@ -110,7 +153,8 @@ carefully:
   history. Part 4.2 builds a safety net for a lost passphrase, but the net
   only exists if you set it up.
 
-`init` creates the data directory — `~/.railroad/station` by default (use
+`init` creates the data directory — `~/.railroad/station` by default, which in
+the Linux station shell is `/var/lib/railroad/.railroad/station` (use
 `--data-dir` everywhere if you want it elsewhere) — and prints your station's
 address: a long string starting `rrn1…`. That address *is* the station's
 identity. Inside the directory:
@@ -268,34 +312,33 @@ security add-generic-password -a "$USER" -s rrn-station-passphrase -w
 RRN_PASSPHRASE=$(security find-generic-password -s rrn-station-passphrase -w) station run
 ```
 
-**Surviving reboots (Linux/Pi), plaintext profile.** A minimal systemd
-service:
-
-```ini
-# /etc/systemd/system/rrn-station.service
-[Unit]
-Description=Railroad Network station
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-User=railroad
-EnvironmentFile=/etc/railroad/station.env   # contains RRN_PASSPHRASE=…; chmod 600, owned by root
-ExecStart=/usr/local/bin/station run
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
-```
+**Surviving reboots (Linux/Pi), plaintext profile.** The service that the
+Linux install put in place,
+[`deploy/linux/rrn-station.service`](../deploy/linux/rrn-station.service), runs
+`station run` as `railroad` and reads the passphrase from
+`/etc/railroad/passphrase`. Stop a `station run` you started by hand, leave the
+station shell (`exit`), then store the passphrase and start the service:
 
 ```sh
+sudo sh -c 'umask 077; systemd-ask-password "Station passphrase:" > /etc/railroad/passphrase'
+sudo chown railroad /etc/railroad/passphrase
 sudo systemctl enable --now rrn-station
+systemctl status rrn-station      # should say "active (running)"
 ```
 
-The `EnvironmentFile` holds the passphrase on disk readable by root only —
-an accepted pilot-grade trade-off so the station comes back by itself after a
-power cut. If that's not acceptable to your community, skip the service and
-start it by hand after each reboot. Under the encrypted profile (§4.4) the
+If it does not, `sudo journalctl -u rrn-station -n 20` says why; after fixing
+it, `sudo systemctl reset-failed rrn-station && sudo systemctl restart rrn-station`.
+
+`station restore`, `station recovery restore` and `station encrypt-in-place` are
+refused while the station runs: `sudo systemctl stop rrn-station` first, and
+`sudo systemctl start rrn-station` afterwards. If the passphrase changed, store
+it again with the first two commands above before you start it.
+
+That file holds the passphrase on disk, readable by root and by `railroad`,
+whose process holds the opened key anyway — an accepted pilot-grade trade-off so
+the station comes back by itself after a power cut. If that's not acceptable to
+your community, skip this and start it by hand after each reboot
+(`sudo -iu railroad station run`). Under the encrypted profile (§4.4) the
 passphrase must not live on this disk — see there.
 
 `Restart=on-failure` also matters while the station is up: if the station hits
@@ -303,7 +346,8 @@ an internal error it stops on purpose (exit status 70) instead of carrying on
 half-working, and the restart brings it back from its log with nothing lost. A
 station you start by hand needs to be restarted by hand in that case too.
 
-**Check it's alive** (from the station machine):
+**Check it's alive** (on the station machine; on Linux, `sudo -iu railroad`
+again):
 
 ```sh
 rrn whoami        # prints the station's rrn1… address
@@ -757,9 +801,23 @@ the network runs a **bootstrap grace** (ADR‑0015): while the community has
 fewer than three established members, the electorate is the founders plus
 whoever is established. Your founders *are* the functioning government of the
 early community — for at least those first 49 days — and the app shows a
-banner while this grace is active. Choose founders accordingly: three to five
-trusted people, each with their own phone, is a good shape for a ~20-person
-pilot. A founder signs the Charter in the app. `rrn wallet` cannot sign it.
+banner while this grace is active.
+
+**Name five founders, each with their own phone.** A founder signs the Charter
+on their phone (`rrn wallet` cannot sign one). A proposal is published only
+when three eligible members besides its author co-sign it, or all the others
+where fewer than four are eligible. While the founders hold the vote, a founder
+keeps their seat and counts towards that number even when their key is lost for
+good, and no command takes the seat away. So where the Charter names three, one
+lost key leaves one person to co-sign where two are needed, and where it names
+four, two where three are needed. Such a community can publish no proposal
+until other members become established, which takes at least 49 days. Five
+survive one lost key, not two. The station's own address, if you add it so that
+proposals can be started (below), is one of those names: then five people and
+the station survive two lost keys, and four and the station only one. Name five
+people all the same, so that one lost phone does not leave you leaning on the
+operator. Have each founder set up their recovery circle at once (§2.2), so
+that a lost phone need not mean a lost key.
 
 **Vouch early.** A vouch from someone who has no standing yet waits, and
 starts by itself once they are vouched for and reach 2.0 (ADR‑0050), so nobody
@@ -781,7 +839,6 @@ rrn governance charter-init \
   --community-id maple-street-commons \
   --principle "Mutual aid before profit" \
   --principle "Decisions in the open" \
-  --right "Any member may call a vote" \
   --right "Any member may contest a transaction"
 ```
 
@@ -804,18 +861,23 @@ rrn governance charter-begin \
   --community-id maple-street-commons \
   --principle "Mutual aid before profit" \
   --principle "Decisions in the open" \
-  --right "Any member may call a vote" \
   --right "Any member may contest a transaction" \
   --founder <station-rrn1-address> \
   --founder <alice-phone-rrn1-address> \
-  --founder <bob-phone-rrn1-address>
+  --founder <bob-phone-rrn1-address> \
+  --founder <carol-phone-rrn1-address> \
+  --founder <dan-phone-rrn1-address> \
+  --founder <erin-phone-rrn1-address>
 ```
 
 (Founder addresses: each member can read theirs off their app; paired phones
 also show up in `station list-mobiles`. Including the station's own address
 makes it co-sign immediately — leave it out for an all-phones founding. The
 station keeps its grace seat if you include it, but it is never a root of
-trust, so it does not count toward the people who can anchor new members.)
+trust, so it does not count toward the people who can anchor new members.
+Leave it out, though, and nobody can start a proposal (below). Include it,
+and whoever runs the station writes the proposals and holds a founder's seat
+while grace lasts.)
 
 Each phone-holding founder then opens the app: **Community → Governance**
 shows a *"Sign the founding charter"* nudge. They review the Charter — it
@@ -830,9 +892,14 @@ rrn governance charter           # the effective Charter, once ratified
 ```
 
 When it flips to published, the phones' Governance screens show
-**Ratified** — your community exists. From here on, day-to-day governance
-(proposals, co-signing, voting, statutes) and disputes all run from the
-phones and the `rrn governance` / `rrn dispute` commands.
+**Ratified** — your community exists.
+
+**Starting a proposal.** No member can: neither the app nor `rrn wallet` has a
+way. Only the operator can, at the station, with `rrn governance propose`, and
+only while the station's own wallet is a voter, which means the Charter names it
+as a founder and fewer than three members are established. No tool writes a
+Charter amendment. Members co-sign a proposal in the app, and vote in the app or
+with `rrn wallet`. For disputes, see *A disputed payment* in Part 5.
 
 ---
 
@@ -956,8 +1023,10 @@ rebuilds the station key. So after changing the roster:
   them, treat the station key as exposed. No command changes a station's key,
   so the only way off it is a new station with a new key and a new ledger.
 
-**Use it** the day the passphrase is gone. Gather a threshold of holders in
-one room:
+**Use it** the day the passphrase is gone. On a Linux station with the
+plaintext profile, look first in `/etc/railroad/passphrase` (`sudo cat`).
+Otherwise gather a threshold of holders in one room. Stop the service before you
+run either command, and afterwards store the new passphrase and start it (§1.4):
 
 ```sh
 station recovery restore                        # passphrase lost, data dir intact
@@ -1102,12 +1171,15 @@ echo 'kernel.core_pattern=|/bin/false' | sudo tee /etc/sysctl.d/50-no-cores.conf
 
 **Privileged helper commands.** `encrypt-in-place` and `unlock` drive the kernel's
 `cryptsetup`/`losetup`/`mount`/`mkfs.ext4`/`chown` via `sudo -n` (the daemon itself
-stays unprivileged). If you run the station as a dedicated non-root user, give that
-user a **scoped** sudoers rule for exactly those tools — do not grant blanket sudo:
+stays unprivileged). The Linux install (§1.1) runs the station as `railroad`, so
+give that user a **scoped** sudoers rule for exactly those tools — do not grant
+blanket sudo. Debian's login shells leave `/usr/sbin` off the `PATH`, and the
+station looks up `losetup` there, so run `export PATH="$PATH:/usr/sbin"` in the
+station shell before the commands below.
 
 ```
-# /etc/sudoers.d/rrn-station  (visudo -f), for user "rrn":
-rrn ALL=(root) NOPASSWD: /usr/sbin/cryptsetup, /usr/sbin/losetup, /bin/mount, \
+# /etc/sudoers.d/rrn-station  (visudo -f), for user "railroad":
+railroad ALL=(root) NOPASSWD: /usr/sbin/cryptsetup, /usr/sbin/losetup, /bin/mount, \
     /bin/umount, /sbin/mkfs.ext4, /bin/chown
 ```
 
@@ -1116,9 +1188,10 @@ close to root-equivalent on that host. This is the trade for a code-driven,
 testable key ceremony; a community that wants a smaller privileged surface can run
 the ceremony as root interactively instead of via a service account.
 
-**Turn it on — one-way migration.** Take a backup first, then migrate. You need
-each key-holder's `rrn1…` address (they read it from their wallet app), and every
-key-holder must be present, with their phone, for the whole command:
+**Turn it on — one-way migration.** Take a backup first, stop the service
+(`sudo systemctl stop rrn-station`), then migrate. You need each key-holder's
+`rrn1…` address (they read it from their wallet app), and every key-holder must
+be present, with their phone, for the whole command:
 
 ```sh
 station backup --out /media/<usb>/before-encrypt.rrnbak   # separate removable media — never the node's own card or disk
@@ -1135,7 +1208,7 @@ station encrypt-in-place \
 ```
 
 `encrypt-in-place` asks for a **new** station passphrase: the old one may have
-sat in `/etc/railroad/station.env` on this disk, and it still opens every
+sat in `/etc/railroad/passphrase` on this disk, and it still opens every
 archive made before the migration. Restoring a pre-migration archive brings
 back the wallet sealed under the old passphrase, and every archive made after
 that restore opens under the old passphrase again. Keep the pre-migration
@@ -1173,26 +1246,36 @@ disk. Store it once, inside the volume, while the volume is unlocked:
 sudo -u railroad sh -c 'umask 077; systemd-ask-password "Station passphrase:" > <state-dir>/station.passphrase'
 ```
 
-In the systemd unit, replace the `EnvironmentFile=…` line with
-`Environment=RRN_PASSPHRASE_FILE=<state-dir>/station.passphrase`, and remove the
-old file if it exists: `sudo shred -u /etc/railroad/station.env`. The file
-must belong to the `railroad` user, which is why the command above runs as
-that user. `station run` refuses a passphrase file outside the mounted volume,
-and `station backup` refuses a destination on the boot directory's filesystem
-or the root filesystem. You can also leave the variable unset and type the
-passphrase after each unlock.
+Point the service at it with `sudo systemctl edit rrn-station`, adding these two
+lines:
+
+```ini
+[Service]
+Environment=RRN_PASSPHRASE_FILE=<state-dir>/station.passphrase
+```
+
+Then remove the old file if it exists: `sudo shred -u
+/etc/railroad/passphrase`. The new file must belong to the `railroad` user,
+which is why the command above runs as that user. Then `sudo systemctl start
+rrn-station`. `station run` refuses a passphrase file outside the mounted
+volume, and `station backup` refuses a destination on the boot directory's
+filesystem or the root filesystem. You can also skip the service (`sudo
+systemctl disable rrn-station`) and type the passphrase at `station run` after
+each unlock.
 
 **Every boot from now on — the unlock ceremony.** After any power loss the
 station will not start until K holders help:
 
 ```sh
+export PATH="$PATH:/usr/sbin"   # Debian: unlock needs losetup
 station status          # shows "state volume: LOCKED (not mounted)"
 station unlock          # prints a request QR + a 16-character fingerprint (XXXX-XXXX-XXXX-XXXX)
 #   Read all four groups aloud. Each holder confirms it matches on their end,
 #   THEN scans the request in their wallet's "help recover" flow and reads you
 #   back a response line. Paste K responses or more; the volume mounts.
 #   A wrong response is named and left out, so one spare holder helps.
-station run             # now the daemon starts normally
+exit                    # leave the station shell, then start the service:
+sudo systemctl reset-failed rrn-station && sudo systemctl start rrn-station
 ```
 
 The fingerprint is the safety check: it stops anyone who stole a copy of the
@@ -1267,14 +1350,11 @@ keyslot-less container and re-arm the VMK to your (possibly changed) holder set,
 then the `station unlock` ceremony. The unlock ceremony and the ledger's
 durability across a remount are exercised by the `at-rest-dmcrypt` test lane.
 
-> **Heads-up for `systemd`:** under the encrypted profile `station run` exits until
-> the volume is unlocked, so a unit with `Restart=always` will crash-loop after a
-> reboot until someone runs `station unlock`. That is expected — unlock is a
-> deliberate human step. Use `Restart=on-failure` (as the sample unit in §3 does)
-> and start the service *after* the ceremony, or leave it enabled and simply expect
-> the restart backoff until K holders have gathered. With
-> `RRN_PASSPHRASE_FILE` pointing inside the volume, the unit also fails until
-> unlock because the passphrase file is not there yet — also expected.
+> **Heads-up for `systemd`:** under the encrypted profile `station run` exits
+> until the volume is unlocked (with `RRN_PASSPHRASE_FILE` inside the volume,
+> the passphrase file is not there yet either), so after a reboot the service
+> tries a few times and gives up. That is expected — unlock is a deliberate
+> human step, and the ceremony above ends by starting the service.
 
 ---
 
@@ -1310,9 +1390,18 @@ phone is on the right Wi‑Fi is what's worth investigating.
 - **The app:** build a new signed APK (bump `versionCode`), hand it out;
   members install it *over* the old one — never uninstall first, that erases
   the wallet. Details in `SIDELOAD.md`.
-- **The station:** take a backup first (4.1), then
-  `git pull && cargo build --release -p rrn-station -p rrn-cli`, stop the
-  daemon, and start the new one. The phones reconnect by themselves.
+- **The station:** take a backup first (4.1). Then, in your own shell, in your
+  copy of the repository:
+
+  ```sh
+  git pull && cargo build --release -p rrn-station -p rrn-cli
+  sudo deploy/linux/install.sh    # Linux: copies the new programs in, restarts the service
+  systemctl status rrn-station    # Linux: should say "active (running)"
+  ```
+
+  On macOS, stop the station, copy the programs as in §1.1, and start it again.
+  Do the same around `install.sh` if you run a Linux station by hand: it restarts
+  only the service. The phones reconnect by themselves.
 - Update the station before the app when a release notes say they moved
   together — the app is built against a pinned station version.
 
@@ -1431,7 +1520,9 @@ It is **off unless you turn it on** (`[sidecar] enabled = false` by default), an
 turning it on asks something of you first:
 
 - **Install the daemon yourself.** `rnsd` is not bundled with the station — you
-  install it separately, as the user that runs the station, with
+  install it separately, as the user that runs the station (on Linux, in the
+  station shell of §1.1, with its own clone of the repository, which you also
+  `git pull` when you update), with
   `scripts/reticulum/install.sh` from a checkout of this repository. It installs
   only the packages listed with their hashes in
   [`scripts/reticulum/requirements.txt`](../scripts/reticulum/requirements.txt),
@@ -1946,13 +2037,16 @@ the sharpest capture lever in the system, so know exactly what it does:
   expires after 7 days. Every measure passed under it carries an enforced
   expiry. A community can also lift it early with the same supermajority.
 
-The console commands (members do the same from their phones; declarations and
-co-signatures also travel by courier):
+**What works today.** Neither the app nor `rrn wallet` can declare an emergency
+or co-sign one. Only the station's wallet can, so a declaration collects that one
+signature. It takes force only where the station is the sole founder (Option A,
+Part 3). Anywhere else the station refuses it, or it waits for signatures and
+expires. Do not count on emergency powers. The station's commands:
 
 ```sh
 rrn governance emergency-declare "Flood — river road closed" "logistics" \
     --duration-secs 172800                 # request 48 h (clamped to 24 h … 7 d)
-rrn governance emergency-cosign <declaration-hash>   # each electorate member
+rrn governance emergency-cosign <declaration-hash>   # the station wallet's signature
 rrn governance emergency-status            # active? reason, expiry, pinned electorate
 rrn governance propose "…" "…" --kind emergency --expires-at <unix-secs>
 rrn governance emergency-lapse <declaration-hash>    # start an early lift; needs co-signs too
@@ -1961,7 +2055,7 @@ rrn governance emergency-report            # afterwards: who declared, who signe
 
 `rrn governance emergency-status` is the console banner; `rrn status` and
 `rrn whoami` carry the same `emergency` field in their `--format json` output
-(the plain text renderers do not print it), and the phones show a banner. Read
+(the plain text renderers do not print it). The app shows no banner. Read
 the report together when it is over; the design relies on that review being
 *possible*, not on it being compulsory.
 
@@ -1989,7 +2083,8 @@ members; four hours. Take a `station backup` first.
 - *One adversary* — briefed privately (below).
 - *Everyone else* — members who transact, vote, and try to break things.
 
-**Timeline.**
+**Timeline.** There is no emergency step, because members cannot declare or
+co-sign one today (6.5).
 
 | Time | Phase | What happens |
 | --- | --- | --- |
@@ -1997,7 +2092,6 @@ members; four hours. Take a `station backup` first.
 | 0:00 | Normal | Fifteen minutes of ordinary trade on Wi-Fi. Steward notes `rrn balance` for a few members and the log length (`rrn history`). |
 | 0:15 | **Cut** | Turn off the Wi-Fi access point. Phones can no longer reach the station. Announce it. |
 | 0:15–2:15 | Outage | Trade continues *offline* on the devices that can: laptop members sign certificate-backed and plain payments into their `rrn wallet` outbox and export them to paper or a bundle; phone members trade on paper through a laptop member or wait (the app cannot sign offline yet). Couriers carry bundles to the steward on foot; the steward ingests and hands back receipt sheets. The slow courier holds one bundle back deliberately. One member's laptop "dies" (close it) after signing and exporting. If you have radios, push at least one bundle over LoRa. |
-| 1:15 | **Emergency** (optional) | Declare a drill emergency (6.5) and co-sign it in person; pass one temporary measure through the compressed window. Watch the banner appear. |
 | 2:15 | Power loss (encrypted profile only) | Pull the station's power. Convene the holders and run `station unlock` — read the fingerprint aloud. Time it. |
 | 2:45 | **Reconnect** | Wi-Fi back on. Laptop members run `rrn wallet submit`; phones reconnect and catch up; the slow courier finally delivers. |
 | 3:00 | Reconcile | Steward reads every receipt outcome aloud: admitted / known / refused (and why). The adversary reveals what they tried. |
@@ -2023,8 +2117,6 @@ members; four hours. Take a `station backup` first.
 4. Edit one character near the end of a one-page sheet's QR payload line before
    ingest (expect: that sheet is not ingested and is called damaged; the others
    are).
-5. Try to co-sign the emergency declaration with a phone that is not in the
-   electorate (expect: refused).
 
 **The log sheet.** Record, per event: time, who, what carrier, and the receipt
 outcome. Afterwards verify with the steward:
@@ -2052,7 +2144,8 @@ on the docs site.
 ## Appendix — command quick reference
 
 ```sh
-# lifecycle
+# lifecycle (on Linux, station and rrn commands go in `sudo -iu railroad`)
+sudo deploy/linux/install.sh      # Linux: install, and again after every update
 station init                      # once: create identity + storage (prompts passphrase)
 station run                       # serve (prompts passphrase, or RRN_PASSPHRASE_FILE / RRN_PASSPHRASE)
 

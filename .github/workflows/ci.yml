@@ -286,6 +286,16 @@ jobs:
       - name: Run the encrypted-profile seizure-recovery drill
         run: ./scripts/drill-seizure-recovery.sh --profile encrypted
 
+  linux-install:
+    name: linux-install
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2.9.3
+      - run: scripts/ci/check-linux-install.sh
+
   coverage:
     name: coverage
     # Held off the PR path (maintainer decision 2026-09-14): runs on `main`
@@ -325,7 +335,7 @@ jobs:
     name: gate
     # `always()`, not `!cancelled()`: GitHub counts a skipped check as passing.
     if: always()
-    needs: [changes, test, clippy, fmt, deny, fuzz-smoke, at-rest-dmcrypt]
+    needs: [changes, test, clippy, fmt, deny, fuzz-smoke, at-rest-dmcrypt, linux-install]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

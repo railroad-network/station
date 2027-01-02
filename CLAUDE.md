@@ -114,6 +114,7 @@ station/
 │   ├── rrn-station/            # `station` daemon: core, RPC, mobile server, DTN loop, Reticulum sidecar, SMS relay, backup/recovery, at-rest encryption
 │   └── rrn-cli/                # `rrn` binary: operator console, `rrn paper` courier tools, `rrn wallet` member wallet (ADR-0028)
 ├── fuzz/                       # cargo-fuzz targets (own nightly workspace)
+├── deploy/linux/               # the systemd unit and the install/update script the runbook points to
 └── scripts/                    # demos (phase-0, phase-2-{paper,wallet,outage}), drill-seizure-recovery, field-test-lora, test-{deep,timings}, target-hygiene, install-hooks
 ```
 
@@ -273,12 +274,12 @@ seconds to start, sweep it: `cargo install cargo-sweep --locked` then
 CI (`.github/workflows/ci.yml`) runs once per push (a PR push runs the workflow a single
 time — via `pull_request`; a push to a branch with no open PR runs nothing, so open a draft
 PR to get CI). A superseded PR run is cancelled. On every PR: `test` (nextest + doc-tests),
-`clippy`, `fmt`, `deny`, `at-rest-dmcrypt`, and `fuzz-smoke` (only when a
+`clippy`, `fmt`, `deny`, `at-rest-dmcrypt`, `linux-install`, and `fuzz-smoke` (only when a
 fuzz-relevant crate, `fuzz/`, or `Cargo.lock` changed), then `gate`, the one check that says whether
 a PR may merge. On `main` pushes: all of the above
 (`fuzz-smoke` always) plus `coverage` (cargo-llvm-cov). On the weekly schedule and manual
 `workflow_dispatch`: the standard jobs (`test`, `clippy`, `fmt`, `deny`,
-`at-rest-dmcrypt`) plus coverage, `fuzz-smoke`, and the `deep` lane (`PROPTEST_CASES=1024`);
+`at-rest-dmcrypt`, `linux-install`) plus coverage, `fuzz-smoke`, and the `deep` lane (`PROPTEST_CASES=1024`);
 `reticulum-spike` is `workflow_dispatch`-only. `cargo fmt --check` is also enforced locally
 via a pre-commit hook (`git config core.hooksPath .githooks`, set up by
 `scripts/install-hooks.sh`).
