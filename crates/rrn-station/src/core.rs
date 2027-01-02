@@ -965,6 +965,7 @@ impl Core {
                 Some(crate::trouble::newer_writer(peer, theirs))
             }));
         }
+        warnings.extend(crate::config::window_warnings(&self.settlement()));
         if self.awaits_restore_review() {
             warnings.insert(0, crate::trouble::RESTORE_NOT_REVIEWED.to_string());
         }
