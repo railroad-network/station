@@ -73,6 +73,24 @@ cp crates/rrn-mobile-ffi/tests/fixtures/cross_platform_dispute_statements.json \
    ../mobile/__tests__/fixtures/cross_platform_dispute_statements.json
 ```
 
+## `cross_platform_governance_records.json` — what a member reads before signing
+
+`records` holds emergency declarations and endings as body, signer, signature
+and id, each with what `signed_record_open` must make of it: the fields, or the
+error for a field this build does not read, the other kind, another signer, a
+changed signature and another id; and one charter amendment, for the hash and
+bytes an opened amendment carries. `amendments` holds pairs of a proposal body
+and the Charter it replaces, each with what `charter_amendment_open` must make of
+them. Generated and verified by
+[`tests/it/cross_platform_governance_records.rs`](../it/cross_platform_governance_records.rs).
+Reproducible bit-for-bit (blake3 seeds). Regenerate:
+
+```sh
+RRN_REGEN=1 cargo test -p rrn-mobile-ffi --test it cross_platform_governance_records
+cp crates/rrn-mobile-ffi/tests/fixtures/cross_platform_governance_records.json \
+   ../mobile/__tests__/fixtures/cross_platform_governance_records.json
+```
+
 ## `recovery_fingerprint.json` — recovery ceremony fingerprint (ADR-0016)
 
 Locks the human-comparable **ceremony fingerprint** (`XXXX-XXXX-XXXX-XXXX`) that

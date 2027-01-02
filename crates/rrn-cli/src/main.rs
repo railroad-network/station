@@ -33,7 +33,9 @@ use serde_json::json;
 use rrn_crypto::hash::Hash;
 use rrn_protocol::delivery::SealedAnswer;
 use rrn_station::dispute_view::{DisputeDetail, DisputeSummary};
-use rrn_station::governance_view::{CharterView, ProposalDetail, ProposalSummary, StatuteSummary};
+use rrn_station::governance_view::{
+    CharterEffect, CharterView, ProposalDetail, ProposalSummary, StatuteSummary,
+};
 use rrn_station::history::fmt_commons;
 use rrn_station::marketplace_view::CATEGORIES;
 use rrn_station::rpc::{
@@ -2281,15 +2283,33 @@ fn render_proposal_detail(v: &serde_json::Value) -> String {
         ));
         for c in &d.charter_changes {
             out.push_str(&format!(
-                "\n    {}: {} → {}",
+                "\n    {}: {} → {}{}",
                 c.field,
                 plain_json(&c.from),
-                plain_json(&c.to)
+                plain_json(&c.to),
+                effect_note(c.effect)
             ));
+        }
+        if d.charter_changes_unshown {
+            out.push_str("\n    the two charters also differ in something not listed here");
         }
     }
     out.push_str(&format!("\n\n{}", d.body));
     out
+}
+
+fn effect_note(effect: Option<CharterEffect>) -> String {
+    match effect {
+        None => String::new(),
+        Some(CharterEffect::InForce { from, to }) => format!("  (in force: {from} → {to})"),
+        Some(CharterEffect::NoEffect { in_force }) => {
+            format!("  (no effect: stays {in_force})")
+        }
+        Some(CharterEffect::FixedAtFounding) => {
+            "  (no effect: an amendment cannot change this)".to_string()
+        }
+        Some(CharterEffect::Reordered) => "  (only the order changed)".to_string(),
+    }
 }
 
 fn plain_json(v: &serde_json::Value) -> String {
@@ -3267,6 +3287,29 @@ mod tests {
             "  governed by: {v1}\n  amends:     {v1} → {v2} (v1 → v2)\n  chains:     yes\n    version: 1 → 2\n    statute_approval_pct: 50 → 60\n    deliberation_window_days: 7 → 10\n    previous_hash: — → {v1}\n\nDetails."
         );
         assert!(out.ends_with(&expected), "{out}");
+
+        let mut limited = amendment.clone();
+        limited["charter_changes"] = serde_json::json!([
+            { "field": "founding_principles", "from": ["a", "b"], "to": ["b", "a"],
+              "effect": { "kind": "reordered" } },
+            { "field": "emergency_threshold_pct", "from": 80, "to": 1,
+              "effect": { "kind": "in_force", "from": 80, "to": 67 } },
+            { "field": "emergency_quorum_pct", "from": 50, "to": 1,
+              "effect": { "kind": "no_effect", "in_force": 50 } },
+            { "field": "max_consecutive_renewals", "from": 2, "to": 0,
+              "effect": { "kind": "fixed_at_founding" } },
+        ]);
+        limited["charter_changes_unshown"] = serde_json::json!(true);
+        let out = render_proposal_detail(&limited);
+        for line in [
+            r#"founding_principles: ["a","b"] → ["b","a"]  (only the order changed)"#,
+            "emergency_threshold_pct: 80 → 1  (in force: 80 → 67)",
+            "emergency_quorum_pct: 50 → 1  (no effect: stays 50)",
+            "max_consecutive_renewals: 2 → 0  (no effect: an amendment cannot change this)",
+            "the two charters also differ in something not listed here",
+        ] {
+            assert!(out.contains(&format!("\n    {line}\n")), "{line}: {out}");
+        }
 
         let mut broken = amendment.clone();
         broken["amendment_chains"] = serde_json::json!(false);

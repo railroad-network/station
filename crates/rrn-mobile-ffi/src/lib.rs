@@ -49,6 +49,12 @@ pub use cert::{
     proposal_sign_with_certificate, CertError, CertificateInfo, OfflineSpendVerdict,
 };
 
+mod amendment;
+pub use amendment::{
+    charter_amendment_open, AmendmentError, CharterAmendment, CharterChange, CharterEffect,
+    CharterValue,
+};
+
 mod record;
 pub use record::{
     dispute_statement_open, signed_record_open, DisputeStatement, EquivocationEvidence,

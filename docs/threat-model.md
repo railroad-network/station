@@ -4018,7 +4018,15 @@ channel.
   and chains onto both that charter and the latest one. The proposal view and
   `rrn governance show` carry the replacement charter, its hash, the charter it
   amends, whether it chains, and a
-  field-by-field change list, so a member sees what they are voting in.
+  field-by-field change list, so a member sees what they are voting in. That list
+  (`rrn_governance::compare`) compares what members would have: a number the
+  software limits by the value in force, a setting fixed at founding as having no
+  effect, a list in another order as reordered, and text that looks like other
+  text with the odd characters written as code points. Two charters that differ
+  in nothing it can list are said to, not shown as unchanged.
+- *Residual risk (reading the change):* a word written wholly in look-alike
+  letters can pass unmarked, and so can two ASCII characters that look alike in
+  some typefaces (`l` and `I`). The change is still listed.
 - *Residual risk (TOFU):* founding is **trust-on-first-use** — the first Charter
   that clears its own founder threshold defines who the founders are, with no
   prior authority to check it against. Whoever publishes the genesis Charter for a
@@ -4625,6 +4633,20 @@ carried through the DTN/cert signers.
   exercised at runtime here (no DB is opened). *Residual risk:* dead code linked
   into the binary; noted, and revisited if a lighter split of the ledger types is
   warranted.
+
+### `mobile` governance records and amendments (`rrn-mobile-ffi`)
+
+`signed_record_open` also opens an emergency declaration and an emergency
+ending: the id, the canonical encoding (a field this build does not read is
+refused, not dropped), the signature and the author. `charter_amendment_open`
+compares a proposal's replacement Charter with the bytes the caller supplies,
+after checking that they hash to the `previous_hash` the author signed and
+encode back the same, so a station cannot pass off another Charter or hide a
+field from an older phone. It refuses rather than return an empty list for two
+Charters that differ.
+
+*Residual:* the phone app calls neither yet. Until it does, it shows that a
+proposal replaces the Charter without showing what changes.
 
 ### `mobile` social-recovery UI surface
 
