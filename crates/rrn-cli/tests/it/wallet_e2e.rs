@@ -1255,10 +1255,10 @@ async fn a_second_confirmation_refused_as_closed_is_not_paid_by_hand() {
     h.shutdown().await;
 }
 
-/// A dispute over its limit, queued by an older wallet: once the refusal is
-/// final, nothing is left to abandon.
+/// A dispute over its limit, queued by an older wallet: `abandon` is named
+/// exactly while the wallet goes on holding it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_oversize_dispute_is_not_said_to_need_abandoning() {
+async fn an_oversize_dispute_names_abandon_only_while_it_is_held() {
     let h = Harness::start(false).await;
     let dir = tempfile::tempdir().unwrap();
     let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
@@ -1279,6 +1279,14 @@ async fn an_oversize_dispute_is_not_said_to_need_abandoning() {
         rrn_ledger::dispute::DISPUTE_KIND,
         &SignedPayload::sign(dispute, &kp),
     );
+    // `outbox-fork` is final, yet a carried answer of it may be about another
+    // copy's entry, so the row stays and has to be abandoned by hand.
+    let record = pending_hashes(&home).await.pop().unwrap();
+    let forked = station_refusal(&h, &home, &record, "outbox-fork", now_secs());
+    let apply = ["receipts", "apply", "--in", forked.to_str().unwrap()];
+    let said = wsaid(&home, &apply).await;
+    assert!(said.contains("wallet abandon"), "got: {said}");
+
     let said = wsaid(&home, &["submit"]).await;
     assert!(said.contains("send a shorter one"), "got: {said}");
     assert!(!said.contains("wallet abandon"), "got: {said}");

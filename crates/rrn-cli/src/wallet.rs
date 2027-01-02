@@ -3877,16 +3877,6 @@ impl Wallet {
             let oversize = oversize_pending
                 .get(&record_hash)
                 .filter(|_| matches!(outcome.disposition, Disposition::Refused { .. }));
-            if let Some(why) = oversize {
-                let short = short_hex(&record_hash);
-                // A final refusal leaves nothing pending to abandon.
-                let next = if is_proposal || outcome.disposition.is_final() {
-                    String::new()
-                } else {
-                    format!(" Run `rrn wallet abandon {short}`.")
-                };
-                eprintln!("{short}: {why}, so the station will never admit it.{next}");
-            }
             // A refusal that can change (the confirmation's proposal has not
             // landed yet, the debt floor, standing…) leaves a nonce-free record
             // pending, so the next submit carries the same bytes again and the
@@ -3930,6 +3920,16 @@ impl Wallet {
                         && !is_proposal
                         && kind_of.contains_key(&record_hash)
                 };
+                if let Some(why) = oversize {
+                    let short = short_hex(&record_hash);
+                    // Only a record the wallet goes on holding can be abandoned.
+                    let next = if stays && !is_proposal {
+                        format!(" Run `rrn wallet abandon {short}`.")
+                    } else {
+                        String::new()
+                    };
+                    eprintln!("{short}: {why}, so the station will never admit it.{next}");
+                }
                 if stays {
                     // Remember why it is still pending (`show`, `status`). A row
                     // the member already abandoned is left alone, silently.
