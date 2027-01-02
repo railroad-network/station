@@ -7,7 +7,7 @@
 //! lets members in with [`confirm`], from which the windows of the payments
 //! still waiting start again (ADR-0055).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -20,14 +20,14 @@ use rrn_governance::charter::root_founder_charter;
 use rrn_governance::tally::effective_charter;
 use rrn_identity::address::Address;
 use rrn_ledger::cache::ledger;
-use rrn_ledger::enrollment::{EnrollmentBasis, EnrollmentRecord, ENROLLMENT_KIND};
+use rrn_ledger::enrollment::{EnrollmentRecord, ENROLLMENT_KIND};
 use rrn_ledger::state::TransactionState;
 use rrn_ledger::transaction::TransactionId;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
 use crate::clock::utc;
-use crate::core::{dispute_anchor, dispute_params, settles};
+use crate::core::{dispute_anchor, dispute_params, hex, settles};
 use crate::enrollment_view::{ended, Ending};
 use crate::paired::PairedMobiles;
 use crate::station::DB_FILE;
@@ -56,27 +56,22 @@ struct ShutOut {
     /// Paired, but for its money only: a full pairing would be more.
     #[serde(default)]
     money_only: bool,
-    /// When each of the above last happened. A pairing or enrollment made
-    /// later answers it, so a time nobody recorded is the latest there is.
-    #[serde(default = "not_recorded")]
-    unpaired_at: i64,
-    #[serde(default = "not_recorded")]
-    ended_at: i64,
-    #[serde(default = "not_recorded")]
-    money_only_at: i64,
-}
-
-fn not_recorded() -> i64 {
-    i64::MAX
+    /// Which unpairings and which ending records those were, empty naming one
+    /// nobody recorded. A restored station that shows the key let back in after
+    /// every one of them answers the mark; no time is compared, as two restored
+    /// histories have no order.
+    #[serde(default)]
+    unpairings: BTreeSet<String>,
+    #[serde(default)]
+    endings: BTreeSet<String>,
 }
 
 impl ShutOut {
     fn merge(&mut self, other: ShutOut) {
         self.unpaired |= other.unpaired;
         self.money_only |= other.money_only;
-        self.unpaired_at = self.unpaired_at.max(other.unpaired_at);
-        self.ended_at = self.ended_at.max(other.ended_at);
-        self.money_only_at = self.money_only_at.max(other.money_only_at);
+        self.unpairings.extend(other.unpairings);
+        self.endings.extend(other.endings);
         // A restore brings back the retirement under a fake revocation, and
         // the files it leaves then show only that.
         if !matches!(self.ended, Some(Ending::RevokeFake)) {
@@ -96,24 +91,11 @@ struct ActingKey {
     fake: bool,
     paired: bool,
     money_only: bool,
-    paired_at: i64,
-    /// The latest enrollment, unless ended since or a founder's.
-    enrolled: Option<(EnrollmentBasis, i64)>,
+    /// What its pairing came after.
+    followed: Vec<String>,
+    /// The ending records of it that the ledger holds.
+    endings: BTreeSet<String>,
     last_seen: Option<i64>,
-}
-
-impl ActingKey {
-    /// Whether somebody chose to enroll this key later than `at`. A station
-    /// also enrolls a paired key by itself, as paired, when its ledger has no
-    /// enrollment for it; the pairing's own time then says how old the choice
-    /// is.
-    fn enrolled_by_choice_since(&self, at: i64) -> bool {
-        self.enrolled
-            .is_some_and(|(basis, enrolled_at)| match basis {
-                EnrollmentBasis::Pairing => self.paired && enrolled_at.min(self.paired_at) > at,
-                EnrollmentBasis::Founder | EnrollmentBasis::Operator => enrolled_at > at,
-            })
-    }
 }
 
 /// Marks `state_dir` as awaiting review, with `review` from [`prepare`]. Any
@@ -177,12 +159,12 @@ impl Review {
     fn add_shut_out_by(&mut self, dir: &Path, station: Address) {
         match PairedMobiles::load(dir) {
             Ok(paired) => {
-                for (address, at) in paired.unpaired() {
+                for (address, unpairing) in paired.unpaired() {
                     self.mark(
                         address,
                         ShutOut {
                             unpaired: true,
-                            unpaired_at: at.unwrap_or_else(not_recorded),
+                            unpairings: [unpairing.unwrap_or_default().to_string()].into(),
                             ..ShutOut::default()
                         },
                     );
@@ -192,7 +174,6 @@ impl Review {
                         &mobile.address,
                         ShutOut {
                             money_only: true,
-                            money_only_at: mobile.paired_at,
                             ..ShutOut::default()
                         },
                     );
@@ -207,12 +188,8 @@ impl Review {
         let mut read = || -> Result<()> {
             let db = Database::open(&db_path)?;
             let snapshot = ledger(&db, station.public_key())?;
-            for entry in AppendLog::new(&db).iter_kinds(1, &[ENROLLMENT_KIND]) {
-                let Ok(record) = from_canonical_bytes::<EnrollmentRecord>(&entry?.payload.bytes)
-                else {
-                    continue;
-                };
-                let Some(ending) = ended(snapshot.enrollments(), &record.member) else {
+            for (member, record) in endings_in(&db)? {
+                let Some(ending) = ended(snapshot.enrollments(), &member) else {
                     continue;
                 };
                 let how = Some(if ending.how == "revoked_fake" {
@@ -220,18 +197,11 @@ impl Review {
                 } else {
                     Ending::Retire
                 });
-                // After whatever it ended, even from a clock that was behind.
-                let ended_at = snapshot
-                    .enrollments()
-                    .events(&record.member)
-                    .iter()
-                    .map(|event| event.recorded_at)
-                    .fold(ending.at, i64::max);
                 self.mark(
-                    &record.member.to_string(),
+                    &member.to_string(),
                     ShutOut {
                         ended: how,
-                        ended_at,
+                        endings: [record].into(),
                         ..ShutOut::default()
                     },
                 );
@@ -242,6 +212,21 @@ impl Review {
             tracing::warn!("the replaced ledger could not be read: {e:#}");
         }
     }
+}
+
+/// Every record in `db` that ends an enrollment: whose, and its hash.
+fn endings_in(db: &Database) -> Result<Vec<(Address, String)>> {
+    let mut endings = Vec::new();
+    for entry in AppendLog::new(db).iter_kinds(1, &[ENROLLMENT_KIND]) {
+        let entry = entry?;
+        match from_canonical_bytes::<EnrollmentRecord>(&entry.payload.bytes) {
+            Ok(record) if record.action.is_ending() => {
+                endings.push((record.member, hex(&entry.content_hash.to_bytes())));
+            }
+            _ => {}
+        }
+    }
+    Ok(endings)
 }
 
 fn keys(
@@ -262,18 +247,11 @@ fn keys(
             ActingKey {
                 founder: founders.contains(&address),
                 ended: ending.is_some(),
-                fake: ending
-                    .as_ref()
-                    .is_some_and(|ending| ending.how == "revoked_fake"),
+                fake: ending.is_some_and(|ending| ending.how == "revoked_fake"),
                 paired: false,
                 money_only: false,
-                paired_at: 0,
-                enrolled: snapshot
-                    .enrollments()
-                    .events(&address)
-                    .last()
-                    .filter(|last| ending.is_none() && last.basis != EnrollmentBasis::Founder)
-                    .map(|last| (last.basis, last.recorded_at)),
+                followed: Vec::new(),
+                endings: BTreeSet::new(),
                 last_seen: None,
             }
         });
@@ -308,11 +286,16 @@ fn keys(
         };
         key.paired = true;
         key.money_only = mobile.money_only;
-        key.paired_at = mobile.paired_at;
+        key.followed = mobile.followed.clone();
         key.last_seen = key.last_seen.max(Some(mobile.paired_at));
         let latest =
             backup_taken_at.map_or(i64::MAX, |t| t.saturating_add(DEVICE_CLOCK_SLACK_SECS));
         key.last_seen = key.last_seen.max(mobile.last_request_at(latest));
+    }
+    for (member, record) in endings_in(db)? {
+        if let Some(key) = keys.get_mut(&member.to_string()) {
+            key.endings.insert(record);
+        }
     }
     Ok(keys)
 }
@@ -448,16 +431,22 @@ pub fn report(state_dir: &Path, station: &str, now: i64) -> Result<Option<String
         let Some(before) = review.shut_out_before.get(address) else {
             continue;
         };
-        let unpaired = before.unpaired && key.paired_at <= before.unpaired_at;
-        let more_than_money =
-            before.money_only && !key.money_only && key.paired_at <= before.money_only_at;
+        let more_than_money = before.money_only && !key.money_only;
+        // Answered only by cause: this pairing came after every unpairing the
+        // mark names, or this ledger went on to enroll the key again after
+        // every ending it names.
+        let paired_since = !before.unpairings.is_empty()
+            && before.unpairings.iter().all(|u| key.followed.contains(u));
+        let unpaired = before.unpaired && !paired_since;
+        let enrolled_since =
+            !key.ended && !before.endings.is_empty() && before.endings.is_subset(&key.endings);
         let unpair = key.paired && (unpaired || more_than_money);
         // A fake stays one: a restore that only brings back the retirement
         // still loses it.
         let end = before
             .ended
             .filter(|how| !key.ended || (matches!(how, Ending::RevokeFake) && !key.fake))
-            .filter(|_| !key.enrolled_by_choice_since(before.ended_at));
+            .filter(|_| !enrolled_since);
         let was = [
             unpair.then_some(if unpaired {
                 "unpaired"

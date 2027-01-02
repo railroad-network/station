@@ -8740,7 +8740,8 @@ impl Core {
         let params: Params = parse_params(req)?;
         let address = parse_addr(&params.address)?.to_string();
 
-        let removed = self.paired.remove(&address, self.clock.now());
+        let removed = self.paired.remove(&address);
+        // Unpairing an address already unpaired is recorded too.
         self.paired.save().map_err(internal)?;
         ok(&serde_json::json!({ "removed": removed }))
     }
@@ -8993,7 +8994,7 @@ impl Core {
         // that.
         let address = member.to_string();
         if self.paired.is_money_only(&address) {
-            self.paired.remove(&address, now);
+            self.paired.remove(&address);
             self.paired.save().map_err(internal)?;
         }
         let basis = self

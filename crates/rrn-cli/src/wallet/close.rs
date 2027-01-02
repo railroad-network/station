@@ -60,6 +60,12 @@ pub(super) fn refused_words(reason: RefusalReason) -> Option<&'static str> {
              it settles",
         ),
         RefusalReason::TransactionClosed => Some("it was no longer waiting"),
+        // A no spends nothing: the station answers this only to a wallet
+        // paired for paying out.
+        RefusalReason::NotEnrolled => Some(
+            "this wallet is paired for paying out only, so it cannot send this itself: `rrn \
+             wallet export` it and have it carried",
+        ),
         _ => None,
     }
 }

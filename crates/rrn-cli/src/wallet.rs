@@ -4254,7 +4254,11 @@ impl Wallet {
                             format!(
                                 "{}. It stays pending and is retried on the next submit — run \
                                  `rrn wallet abandon {short}` if it can never succeed",
-                                refusal_words(*reason, carried.contains_key(&record_hash))
+                                words_of(
+                                    *reason,
+                                    closes.contains_key(&record_hash),
+                                    carried.contains_key(&record_hash)
+                                )
                             )
                         };
                         eprintln!("{short}: refused for now ({}); {next}", reason.as_slug());
@@ -5655,7 +5659,16 @@ impl Sent {
             Fate::RefusedDropped(reason) => (
                 "refused",
                 Some(reason),
-                format!("refused ({}): {}", reason.as_slug(), self.words(reason)),
+                format!(
+                    "refused ({}): {}{}",
+                    reason.as_slug(),
+                    self.words(reason),
+                    if self.record_kind == rrn_ledger::transaction::PROPOSAL_CLOSE_KIND {
+                        ". `rrn wallet transactions` shows how it stands"
+                    } else {
+                        ""
+                    }
+                ),
             ),
             Fate::Unanswered => (
                 "unanswered",

@@ -342,10 +342,6 @@ fn the_windows_are_counted_from_the_answer_not_from_the_question() {
     assert!(confirmed >= answered, "{confirmed} is before {answered}");
 }
 
-async fn next_backup_second() {
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn an_older_backup_restored_first_leaves_no_mark_against_a_newer_one() {
     let work = tempfile::tempdir().unwrap();
@@ -369,7 +365,6 @@ async fn an_older_backup_restored_first_leaves_no_mark_against_a_newer_one() {
         .await
         .unwrap();
     run(&dir, &["backup", "--out", older]);
-    next_backup_second().await;
     running.pair(&member).await;
     run(&dir, &["backup", "--out", newer]);
     running.station.shutdown().await;
@@ -471,7 +466,6 @@ async fn a_backup_made_from_an_older_ledger_does_not_clear_a_newer_unpairing() {
 
     run(&dir, &["restore", paired, "--force"]);
     run(&dir, &["restore-review", "--confirm", "--yes"]);
-    next_backup_second().await;
     run(&dir, &["backup", "--out", rebuilt]);
     run(&dir, &["restore", unpaired, "--force"]);
     let said = run(&dir, &["restore", rebuilt, "--force"]);
@@ -503,13 +497,11 @@ async fn an_unpairing_made_during_a_review_counts_against_a_later_restore() {
         .await
         .unwrap();
     run(&dir, &["backup", "--out", older]);
-    next_backup_second().await;
     running.pair(&member).await;
     run(&dir, &["backup", "--out", newer]);
     running.station.shutdown().await;
 
     run(&dir, &["restore", older, "--force"]);
-    next_backup_second().await;
     let running = Running::open(&dir).await;
     running.operator.call("unpair", named).await.unwrap();
     running.station.shutdown().await;
@@ -541,7 +533,6 @@ async fn a_key_enrolled_again_before_the_newer_backup_is_not_marked_from_the_old
         running.operator.call(method, named.clone()).await.unwrap();
     }
     run(&dir, &["backup", "--out", older]);
-    next_backup_second().await;
     let again = json!({ "address": member_address, "enroll_again": true });
     running.operator.call("enroll", again).await.unwrap();
     run(&dir, &["backup", "--out", newer]);
@@ -605,7 +596,6 @@ async fn an_enrollment_the_station_adds_by_itself_clears_no_mark() {
 
     let said = run(&dir, &["restore", archive, "--force"]);
     assert!(said.contains("was revoked as fake"), "{said}");
-    next_backup_second().await;
     let running = Running::open(&dir).await;
     let listed = running
         .operator
