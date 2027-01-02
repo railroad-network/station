@@ -617,6 +617,15 @@ mod linux {
         if plain.paired_path().exists() {
             copy_private(&plain.paired_path(), &enc.paired_path()).context("move paired list")?;
         }
+        let confirmed = data_dir.join(crate::restore_review::RESTORE_CONFIRMED_FILE);
+        if confirmed.exists() {
+            copy_private(
+                &confirmed,
+                &enc.state_dir()
+                    .join(crate::restore_review::RESTORE_CONFIRMED_FILE),
+            )
+            .context("move the restore confirmation")?;
+        }
         if plain.recovery_path().exists() {
             copy_private(&plain.recovery_path(), &enc.recovery_path())
                 .context("move station recovery package")?;

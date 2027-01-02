@@ -997,11 +997,7 @@ impl StagedRestore {
         let marker = dest.join(RESTORE_MARKER_FILE);
         write_fresh_marker(&marker)?;
         let swap = || -> Result<()> {
-            fsutil::write_private_atomic(
-                &dest.join(crate::restore_review::RESTORE_REVIEW_FILE),
-                &review,
-            )
-            .context("record that the restore awaits review")?;
+            crate::restore_review::begin(dest, &review)?;
             sync_dest()?;
 
             forget_last_backup(dest)?;

@@ -893,6 +893,11 @@ fn encrypt_in_place_switches_the_config_only_after_the_shares_are_confirmed() {
     let work = tempfile::tempdir().unwrap();
     let boot = work.path().join("boot");
     rrn_station::Station::init(&boot, "old-pass").unwrap();
+    std::fs::write(
+        boot.join("restore_confirmed.json"),
+        r#"{"confirmed_at":1234}"#,
+    )
+    .unwrap();
     let _vol = TestVolume::at(work, boot.clone());
     let profile = || {
         let path = boot.join("config.toml");
@@ -928,7 +933,13 @@ fn encrypt_in_place_switches_the_config_only_after_the_shares_are_confirmed() {
     );
     assert_eq!(profile(), AtRestProfile::Encrypted);
     let report = admin::status(&boot).unwrap();
-    assert_eq!(report.encrypted.unwrap().total, Some(3));
+    let encrypted = report.encrypted.unwrap();
+    assert_eq!(encrypted.total, Some(3));
+    assert_eq!(
+        rrn_station::restore_review::confirmed_at(Path::new(&encrypted.state_dir)),
+        Some(1234),
+        "the windows a restore restarted stay restarted"
+    );
 }
 
 #[test]

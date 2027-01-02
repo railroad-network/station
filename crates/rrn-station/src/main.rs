@@ -369,9 +369,18 @@ fn cmd_status(data_dir: &std::path::Path) -> Result<()> {
             eprintln!("\nRun `station unlock` to perform the boot ceremony before `station run`.");
         }
     }
-    let state = ops_target(data_dir).ok().map(|target| target.dir);
-    if state.is_some_and(|dir| rrn_station::restore_review::is_pending(&dir)) {
-        println!("restore review:  PENDING, members are refused (run `station restore-review`)");
+    if let Ok(target) = ops_target(data_dir) {
+        if rrn_station::restore_review::is_pending(&target.dir) {
+            println!(
+                "restore review:  PENDING, members are refused and nothing settles (run `station \
+                 restore-review`)"
+            );
+        } else if let Some(at) = rrn_station::restore_review::confirmed_at(&target.dir) {
+            println!(
+                "restore review:  confirmed {}; windows then running restarted",
+                rrn_station::clock::utc(at)
+            );
+        }
     }
     Ok(())
 }
@@ -1162,7 +1171,7 @@ fn cmd_restore(
 /// The restore has happened, so a list that cannot be read is reported and does
 /// not fail it.
 fn print_review_after_restore(state_dir: &std::path::Path, station_command: &str) {
-    match rrn_station::restore_review::report(state_dir, station_command) {
+    match rrn_station::restore_review::report(state_dir, station_command, now_secs()) {
         Ok(Some(report)) => eprintln!("\n{report}"),
         Ok(None) => {}
         Err(e) => eprintln!(
@@ -1179,7 +1188,7 @@ fn cmd_restore_review(
     station_command: &str,
 ) -> Result<()> {
     let dir = ops_dir(data_dir)?;
-    match rrn_station::restore_review::report(&dir, station_command) {
+    match rrn_station::restore_review::report(&dir, station_command, now_secs()) {
         Ok(Some(report)) => eprintln!("{report}"),
         Ok(None) => {
             eprintln!("No restore is waiting to be reviewed.");
@@ -1197,11 +1206,30 @@ fn cmd_restore_review(
         }
     }
     if confirm {
+        let asked_at = now_secs();
+        eprintln!(
+            "\nWindows are counted from when you confirm, by this machine's clock, which now \
+             reads {}.",
+            rrn_station::clock::utc(asked_at)
+        );
+        match rrn_station::restore_review::newest_record_at(&dir) {
+            Ok(Some(newest)) if asked_at < newest => eprintln!(
+                "WARNING: that is before the newest record in the ledger, {}. This clock is \
+                 behind: set it right before you confirm.",
+                rrn_station::clock::utc(newest)
+            ),
+            Ok(_) => {}
+            Err(e) => eprintln!("The clock could not be checked against the ledger: {e:#}"),
+        }
         if !yes {
             ask("Have you shut out again every key you shut out before? Let members in?")?;
         }
-        rrn_station::restore_review::confirm(&dir)?;
-        eprintln!("Members are let in again.");
+        let confirmed_at = now_secs();
+        rrn_station::restore_review::confirm(&dir, confirmed_at)?;
+        eprintln!(
+            "Members are let in again. Windows are counted from {}.",
+            rrn_station::clock::utc(confirmed_at)
+        );
     }
     Ok(())
 }

@@ -727,7 +727,7 @@ impl CoreHandle {
 pub struct Core {
     db: Database,
     wallet: WalletContents,
-    settlement: SettlementConfig,
+    configured_settlement: SettlementConfig,
     /// The debt floor the transaction engine enforces (ADR-0018).
     credit: rrn_ledger::credit::CreditConfig,
     clock: Clock,
@@ -814,7 +814,7 @@ impl Core {
         Core {
             db,
             wallet,
-            settlement,
+            configured_settlement: settlement,
             credit,
             clock,
             paired,
@@ -844,7 +844,31 @@ impl Core {
     }
 
     fn settler(&self) -> Settler<'_> {
-        Settler::new(&self.db, self.station_keypair(), self.settlement)
+        Settler::new(&self.db, self.station_keypair(), self.settlement())
+    }
+
+    fn settlement(&self) -> SettlementConfig {
+        SettlementConfig {
+            reopened_at: self
+                .restore_review_dir
+                .as_deref()
+                .and_then(crate::restore_review::confirmed_at),
+            ..self.configured_settlement
+        }
+    }
+
+    /// Whether service charges wait: while a restore awaits review, and for one
+    /// window after it, which a buyer needs to end again a contract they had
+    /// ended after the backup (ADR-0055).
+    fn charges_wait(&self, now: i64) -> bool {
+        // Pending first: a confirmation writes its time before it lifts the hold.
+        if self.awaits_restore_review() {
+            return true;
+        }
+        let settlement = self.settlement();
+        settlement
+            .reopened_at
+            .is_some_and(|at| now < settlement.deadline(at, rrn_ledger::tier::MIN_TIER))
     }
 
     /// Sets this station's role (`[network] role`). Builder-style; a core left
@@ -855,8 +879,9 @@ impl Core {
         self
     }
 
-    /// Refuses members' phones and carried deliveries while a restore into
-    /// `state_dir` awaits the operator's review. Builder-style.
+    /// Holds members out, and settles, judges and charges nothing, while a
+    /// restore into `state_dir` awaits the operator's review (ADR-0055).
+    /// Builder-style.
     pub fn with_restore_review(mut self, state_dir: PathBuf) -> Self {
         self.restore_review_dir = Some(state_dir);
         self
@@ -1561,7 +1586,7 @@ impl Core {
             params.limit,
             &log,
             &station_pk,
-            &self.settlement,
+            &self.settlement(),
             &self.credit,
         );
         ok(&rpc::TransactionsResult { transactions })
@@ -2584,8 +2609,7 @@ impl Core {
             check_contract_termination(&AppendLog::new(&self.db), &signed, &station_pk, now)
                 .map_err(marketplace_err)?;
         if terminated_by == TerminatedBy::Provider {
-            self.charge_before_provider_termination(&records, now)
-                .map_err(|e| internal(format!("{e:#}")))?;
+            self.charge_before_provider_termination(&records, now)?;
         }
         let mut log = AppendLog::new(&self.db);
         rrn_marketplace::contract::append_contract_termination(&mut log, signed, &station_pk, now)
@@ -2653,6 +2677,9 @@ impl Core {
     /// it is a purchase the provider agreed to (see [`Core::attest_sale`]). Any
     /// other listing-linked payment settles all the same and consumes no stock.
     fn do_sweep(&mut self) -> usize {
+        if self.awaits_restore_review() {
+            return 0;
+        }
         let now = self.clock.now();
 
         // Which transactions are due, and the sale each listing-linked one claims.
@@ -3032,6 +3059,9 @@ impl Core {
     /// them.
     fn do_charge_contracts(&mut self) -> usize {
         let now = self.clock.now();
+        if self.charges_wait(now) {
+            return 0;
+        }
         let station = self.station_keypair();
         let station_pk = station.public_key();
 
@@ -3194,7 +3224,15 @@ impl Core {
         &self,
         records: &ContractRecords,
         now: i64,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), Refusal> {
+        // It charges what is due, so it waits when charges do. Skipping the
+        // charge instead would leave the buyer in arrears for it.
+        if self.charges_wait(now) {
+            return Err(invalid_params(
+                "the station was restored and charges no service yet, so a provider cannot end \
+                 one until it does",
+            ));
+        }
         let charged =
             charged_periods_by_contract(&AppendLog::new(&self.db), &self.station_pubkey());
         let periods_charged =
@@ -3206,7 +3244,8 @@ impl Core {
             records.total_periods(),
             &self.station_keypair(),
             now,
-        )?;
+        )
+        .map_err(|e| internal(format!("{e:#}")))?;
         Ok(())
     }
 
@@ -4104,22 +4143,6 @@ impl Core {
 
     // --- disputes ------------------------------------------------
 
-    /// The dispute-resolution parameters this station runs: the freeze window, a
-    /// juror's response deadline, and the panel size. Fixed at the Phase-1 defaults
-    /// (ADR-0014 says these are not governance-tunable yet); every dispute call
-    /// reads them from here so the draw, the calls, and the resolution all agree.
-    fn dispute_params(&self) -> DisputeParams {
-        DisputeParams::default()
-    }
-
-    /// The community value mixed into a dispute's sortition seed. In Phase 1 —
-    /// single community, no federation — an empty anchor is correct (ADR-0014 §2);
-    /// a stable per-community anchor drops in here when federation arrives, and
-    /// every dispute call routes through this one helper so they never disagree.
-    fn dispute_anchor(&self) -> Vec<u8> {
-        Vec::new()
-    }
-
     /// The genesis founders of the effective Charter, or an empty set if none is
     /// published. Threaded into every dispute call: founders are in the jury pool
     /// and escalation electorate while the community is in bootstrap grace
@@ -4137,8 +4160,8 @@ impl Core {
         let disputes = dispute_view::disputes_view(
             &self.db,
             &self.dispute_founders()?,
-            &self.dispute_params(),
-            &self.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             self.clock.now(),
             &self.station_pubkey(),
         )
@@ -4153,8 +4176,8 @@ impl Core {
             &self.db,
             &self.dispute_founders()?,
             &tx_id,
-            &self.dispute_params(),
-            &self.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             self.clock.now(),
             &self.station_pubkey(),
         )
@@ -4183,7 +4206,7 @@ impl Core {
         let signed = SignedDispute::sign(record, &station);
         let mut engine = self.engine();
         engine
-            .raise_dispute(signed, &self.settlement, now)
+            .raise_dispute(signed, &self.settlement(), now)
             .map_err(ledger_err)?;
         ok(&rpc::DisputeRaiseResult {
             tx_id: params.tx_id,
@@ -4231,8 +4254,8 @@ impl Core {
         append_verdict(
             &self.db,
             &self.dispute_founders()?,
-            &self.dispute_params(),
-            &self.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             signed,
             now,
             &self.station_pubkey(),
@@ -4249,6 +4272,12 @@ impl Core {
     /// sweeps every disputed transaction (the same work the resolution timer does).
     fn m_dispute_resolve(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
         let params: rpc::DisputeResolveParams = parse_params(req)?;
+        if self.awaits_restore_review() {
+            return Err(invalid_params(
+                "a restore is waiting to be reviewed: no dispute is resolved until \
+                 `station restore-review --confirm`",
+            ));
+        }
         // A targeted single-tx request surfaces its error to the caller; the
         // unfiltered sweep skips-and-warns per dispute, exactly like the background
         // resolution timer (`do_resolve_disputes`), so one un-resolvable dispute
@@ -4261,8 +4290,8 @@ impl Core {
         };
         let now = self.clock.now();
         let station = self.station_keypair();
-        let disp_params = self.dispute_params();
-        let anchor = self.dispute_anchor();
+        let disp_params = dispute_params();
+        let anchor = dispute_anchor();
         let founders = self.dispute_founders()?;
         let mut resolved = Vec::with_capacity(ids.len());
         for id in ids {
@@ -4313,8 +4342,8 @@ impl Core {
         open_escalation(
             &self.db,
             &self.dispute_founders()?,
-            &self.dispute_params(),
-            &self.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             signed,
             now,
             &self.station_pubkey(),
@@ -4347,7 +4376,7 @@ impl Core {
         append_escalation_ballot(
             &self.db,
             &self.dispute_founders()?,
-            &self.dispute_params(),
+            &dispute_params(),
             signed,
             now,
             &self.station_pubkey(),
@@ -4366,8 +4395,8 @@ impl Core {
         dispute_view::equivocation_cases_view(
             &self.db,
             &self.dispute_founders()?,
-            &self.dispute_params(),
-            &self.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             self.admission_instant().map_err(internal)?,
             &self.station_pubkey(),
         )
@@ -4383,8 +4412,8 @@ impl Core {
             &self.db,
             &self.dispute_founders()?,
             &id,
-            &self.dispute_params(),
-            &self.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             self.admission_instant().map_err(internal)?,
             &self.station_pubkey(),
         )
@@ -4402,8 +4431,8 @@ impl Core {
             &self.db,
             &self.dispute_founders()?,
             &case,
-            &self.dispute_params(),
-            &self.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             self.admission_instant().map_err(internal)?,
             &self.station_pubkey(),
         )
@@ -4424,8 +4453,8 @@ impl Core {
             &self.db,
             &self.dispute_founders()?,
             &case,
-            &self.dispute_params(),
-            &self.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             now,
             &self.station_pubkey(),
         )
@@ -4459,8 +4488,8 @@ impl Core {
         append_equivocation_ballot(
             &self.db,
             &self.dispute_founders()?,
-            &self.dispute_params(),
-            &self.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             SignedEquivocationBallot::sign(ballot, &self.station_keypair()),
             now,
             &self.station_pubkey(),
@@ -4490,8 +4519,8 @@ impl Core {
         append_equivocation_reseat(
             &self.db,
             &self.dispute_founders()?,
-            &self.dispute_params(),
-            &self.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             SignedEquivocationReseat::sign(reseat, &self.station_keypair()),
             now,
             &self.station_pubkey(),
@@ -4709,8 +4738,8 @@ impl Core {
             &self.db,
             &self.dispute_founders()?,
             tx_id,
-            &self.dispute_params(),
-            &self.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             self.clock.now(),
             &self.station_pubkey(),
         )
@@ -4733,7 +4762,7 @@ impl Core {
 
     fn channel_my_cases(&self, envelope: &RequestEnvelope) -> Result<serde_json::Value, Refusal> {
         let MyCasesParams { skip } = json_params(&envelope.params)?;
-        let (params, anchor) = (self.dispute_params(), self.dispute_anchor());
+        let (params, anchor) = (dispute_params(), dispute_anchor());
         let station = self.station_pubkey();
         let docket =
             match Docket::kept(&self.db, &params, &anchor, &station).map_err(dispute_err)? {
@@ -4765,8 +4794,8 @@ impl Core {
             &self.dispute_founders()?,
             &tx_id,
             &Address::from_public_key(envelope.signer),
-            &self.dispute_params(),
-            &self.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             self.clock.now(),
             &self.station_pubkey(),
         )
@@ -4821,7 +4850,7 @@ impl Core {
         let now = self.clock.now();
         let mut engine = self.engine();
         engine
-            .raise_dispute(signed, &self.settlement, now)
+            .raise_dispute(signed, &self.settlement(), now)
             .map_err(ledger_err)?;
         Ok(serde_json::json!({ "tx_id": tx_id, "state": "Disputed" }))
     }
@@ -4864,8 +4893,8 @@ impl Core {
         append_verdict(
             &self.db,
             &self.dispute_founders()?,
-            &self.dispute_params(),
-            &self.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             signed,
             now,
             &self.station_pubkey(),
@@ -4899,8 +4928,8 @@ impl Core {
         open_escalation(
             &self.db,
             &self.dispute_founders()?,
-            &self.dispute_params(),
-            &self.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             signed,
             now,
             &self.station_pubkey(),
@@ -4931,7 +4960,7 @@ impl Core {
         append_escalation_ballot(
             &self.db,
             &self.dispute_founders()?,
-            &self.dispute_params(),
+            &dispute_params(),
             signed,
             now,
             &self.station_pubkey(),
@@ -4963,8 +4992,8 @@ impl Core {
         append_equivocation_ballot(
             &self.db,
             &self.dispute_founders()?,
-            &self.dispute_params(),
-            &self.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             signed,
             now,
             &self.station_pubkey(),
@@ -4997,8 +5026,8 @@ impl Core {
         append_equivocation_reseat(
             &self.db,
             &self.dispute_founders()?,
-            &self.dispute_params(),
-            &self.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             signed,
             now,
             &self.station_pubkey(),
@@ -5035,10 +5064,13 @@ impl Core {
     /// inside its window with no majority is left `Pending` and untouched; a failing
     /// resolution is logged and skipped so one bad dispute cannot stall the sweep.
     fn do_resolve_disputes(&mut self) -> usize {
+        if self.awaits_restore_review() {
+            return 0;
+        }
         let now = self.clock.now();
         let station = self.station_keypair();
-        let params = self.dispute_params();
-        let anchor = self.dispute_anchor();
+        let params = dispute_params();
+        let anchor = dispute_anchor();
         // Founders decide who is called (ADR-0043) and what this sweep enacts is
         // permanent, so if the charter cannot be read it judges nothing and tries
         // again at the next tick.
@@ -6018,7 +6050,7 @@ impl Core {
                         signer,
                         signature,
                     },
-                    &self.settlement,
+                    &self.settlement(),
                     now,
                 ),
                 Err(_) => return Ok(refused_disposition(RefusalReason::Rejected)),
@@ -7847,8 +7879,7 @@ impl Core {
             check_contract_termination(&AppendLog::new(&self.db), &signed, station_pk, now)
                 .map_err(marketplace_write_err)?;
         if signed.payload.terminated_by == TerminatedBy::Provider {
-            self.charge_before_provider_termination(&records, now)
-                .map_err(|e| internal(format!("{e:#}")))?;
+            self.charge_before_provider_termination(&records, now)?;
         }
         let mut log = AppendLog::new(&self.db);
         rrn_marketplace::contract::append_contract_termination(&mut log, signed, station_pk, now)
@@ -8686,6 +8717,14 @@ impl Core {
 /// with the same text is still a different body.
 fn dated_after(dropped: Option<&SignedCharter>, now: i64) -> i64 {
     dropped.map_or(now, |d| now.max(d.charter().created_at.saturating_add(1)))
+}
+
+pub(crate) fn dispute_params() -> DisputeParams {
+    DisputeParams::default()
+}
+
+pub(crate) fn dispute_anchor() -> Vec<u8> {
+    Vec::new()
 }
 
 /// Why [`Core::append_charter_enrolling_founders`] did not append.
@@ -9570,7 +9609,7 @@ fn resolution_name(r: Resolution) -> &'static str {
 }
 
 /// ADR-0014 §5, §6.
-fn settles(r: Resolution) -> bool {
+pub(crate) fn settles(r: Resolution) -> bool {
     match r {
         Resolution::Rejected
         | Resolution::Lapsed
@@ -11425,7 +11464,11 @@ mod tests {
             opened_at: NOW,
         };
         engine
-            .raise_dispute(SignedDispute::sign(dispute, &alice), &core.settlement, NOW)
+            .raise_dispute(
+                SignedDispute::sign(dispute, &alice),
+                &core.settlement(),
+                NOW,
+            )
             .unwrap();
 
         assert_eq!(
@@ -11541,7 +11584,11 @@ mod tests {
             opened_at: NOW,
         };
         engine
-            .raise_dispute(SignedDispute::sign(dispute, &payer), &core.settlement, NOW)
+            .raise_dispute(
+                SignedDispute::sign(dispute, &payer),
+                &core.settlement(),
+                NOW,
+            )
             .unwrap();
         ask(
             core,
@@ -16848,7 +16895,7 @@ mod tests {
     /// window, then 11 s on, so the seeded listing (on offer until
     /// `NOW + 10_000`) is still active when the sweep attests.
     fn sweep_after_window(core: &mut Core) -> usize {
-        core.settlement = SettlementConfig::uniform(10);
+        core.configured_settlement = SettlementConfig::uniform(10);
         core.clock.advance(11);
         core.do_sweep()
     }
@@ -17083,8 +17130,8 @@ mod tests {
         append_verdict(
             &core.db,
             &core.dispute_founders().unwrap(),
-            &core.dispute_params(),
-            &core.dispute_anchor(),
+            &dispute_params(),
+            &dispute_anchor(),
             SignedVerdict::sign(verdict, juror),
             now,
             &core.station_pubkey(),
@@ -17232,7 +17279,7 @@ mod tests {
             opened_at: now,
         };
         Engine::new(&core.db, core.station_keypair())
-            .raise_dispute(SignedDispute::sign(dispute, &a1), &core.settlement, now)
+            .raise_dispute(SignedDispute::sign(dispute, &a1), &core.settlement(), now)
             .unwrap();
 
         assert_eq!(lapse_over_rpc(&mut core), "lapsed");
@@ -23721,9 +23768,178 @@ mod tests {
             opened_at: now,
         };
         engine
-            .raise_dispute(SignedDispute::sign(dispute, payer), &core.settlement, now)
+            .raise_dispute(SignedDispute::sign(dispute, payer), &core.settlement(), now)
             .unwrap();
         tx
+    }
+
+    fn confirmed_payment(
+        core: &mut Core,
+        payer: &Keypair,
+        seller: &Keypair,
+        nonce: u64,
+    ) -> TransactionId {
+        enroll(core, payer);
+        enroll(core, seller);
+        let now = core.clock.now();
+        let proposal = member_proposal(payer, seller, 10, nonce, now, now + 86_400);
+        let tx = proposal.payload.id;
+        AppendLog::new(&core.db)
+            .append(proposal.clone(), now)
+            .unwrap();
+        Engine::new(&core.db, core.station_keypair())
+            .submit_confirmation(member_confirmation(seller, &proposal, now), now)
+            .unwrap();
+        tx
+    }
+
+    fn a_core_awaiting_review() -> (Core, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("restore_review.json"), "{}").unwrap();
+        let core = test_core().with_restore_review(dir.path().to_path_buf());
+        core.clock.set(NOW);
+        (core, dir)
+    }
+
+    #[test]
+    fn nothing_moves_while_a_restore_awaits_review() {
+        let (mut core, dir) = a_core_awaiting_review();
+        let [payer, seller, disputer, other, provider, buyer] =
+            std::array::from_fn(|_| Keypair::generate());
+        confirmed_payment(&mut core, &payer, &seller, 0);
+        disputed_payment(&mut core, &disputer, &other, 0);
+        seed_daily_contract(&core, &provider, &buyer, 30, 0, 0);
+        core.clock.advance(20 * 86_400);
+
+        assert_eq!(core.do_sweep(), 0, "settled");
+        assert_eq!(core.do_resolve_disputes(), 0, "judged");
+        assert_eq!(core.do_charge_contracts(), 0, "charged");
+        call_err(&mut core, "dispute_resolve", serde_json::json!({}));
+
+        std::fs::remove_file(dir.path().join("restore_review.json")).unwrap();
+        assert_eq!(core.do_resolve_disputes(), 1);
+        assert!(core.do_sweep() >= 1);
+        assert!(core.do_charge_contracts() > 0);
+    }
+
+    fn settle_by(core: &mut Core, who: &Keypair, tx: TransactionId) -> i64 {
+        let rows = call(
+            core,
+            "transactions",
+            serde_json::json!({ "address": addr_of(who).to_string() }),
+        );
+        let row = rows["transactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == tx.0.to_string())
+            .unwrap();
+        row["settle_by"].as_i64().unwrap()
+    }
+
+    #[test]
+    fn a_waiting_payment_gets_its_whole_window_again_once_members_are_let_in() {
+        let (mut core, dir) = a_core_awaiting_review();
+        let window = SettlementConfig::default().window_for(1) as i64;
+        let station = core.station_keypair();
+        let [payer, seller, contesting, provider, buyer] =
+            std::array::from_fn(|_| Keypair::generate());
+        let waiting = confirmed_payment(&mut core, &payer, &seller, 0);
+        let contested = confirmed_payment(&mut core, &contesting, &station, 0);
+        seed_daily_contract(&core, &provider, &buyer, 30, 0, 0);
+        core.clock.advance(20 * 86_400);
+        let confirmed_at = core.clock.now();
+        crate::restore_review::confirm(dir.path(), confirmed_at).unwrap();
+
+        assert_eq!(core.do_sweep(), 0);
+        assert_eq!(core.do_charge_contracts(), 0);
+        assert_eq!(
+            settle_by(&mut core, &seller, waiting),
+            confirmed_at + window
+        );
+
+        core.clock.advance(window - 1);
+        assert_eq!(core.do_sweep(), 0);
+        assert_eq!(core.do_charge_contracts(), 0);
+        dispute_as_station(&mut core, contested);
+
+        core.clock.advance(1);
+        assert_eq!(core.do_sweep(), 1);
+        assert!(core.do_charge_contracts() > 0);
+    }
+
+    #[test]
+    fn a_payment_confirmed_after_members_are_let_in_has_the_plain_window() {
+        let (mut core, dir) = a_core_awaiting_review();
+        let window = SettlementConfig::default().window_for(1) as i64;
+        let [payer, seller] = std::array::from_fn(|_| Keypair::generate());
+        crate::restore_review::confirm(dir.path(), core.clock.now()).unwrap();
+        core.clock.advance(100);
+        let later = confirmed_payment(&mut core, &payer, &seller, 0);
+        let admitted = core.clock.now();
+        assert_eq!(settle_by(&mut core, &seller, later), admitted + window);
+    }
+
+    #[test]
+    fn a_confirmation_time_that_cannot_be_read_leaves_the_windows_alone() {
+        let (mut core, dir) = a_core_awaiting_review();
+        let window = SettlementConfig::default().window_for(1) as i64;
+        let [payer, seller] = std::array::from_fn(|_| Keypair::generate());
+        let waiting = confirmed_payment(&mut core, &payer, &seller, 0);
+        let admitted = core.clock.now();
+        crate::restore_review::confirm(dir.path(), admitted + 100).unwrap();
+        assert_eq!(
+            settle_by(&mut core, &seller, waiting),
+            admitted + 100 + window
+        );
+
+        std::fs::write(dir.path().join("restore_confirmed.json"), "{").unwrap();
+        assert_eq!(settle_by(&mut core, &seller, waiting), admitted + window);
+        core.clock.advance(window - 1);
+        assert_eq!(core.do_sweep(), 0, "never earlier than the plain window");
+        core.clock.advance(1);
+        assert_eq!(core.do_sweep(), 1);
+    }
+
+    #[test]
+    fn the_operator_is_told_which_disputes_will_close() {
+        let mut core = test_core();
+        core.clock.set(NOW);
+        let [payer, seller] = std::array::from_fn(|_| Keypair::generate());
+        let tx = disputed_payment(&mut core, &payer, &seller, 0);
+        let station = core.wallet.address;
+        let closing =
+            |now| crate::restore_review::closing_disputes(&core.db, station, now).unwrap();
+
+        assert!(closing(NOW).is_empty());
+        let over = closing(NOW + 20 * 86_400);
+        assert_eq!(over.len(), 1);
+        assert_eq!((over[0].tx, over[0].payer), (tx, addr_of(&payer)));
+        assert!(over[0].goes_through);
+    }
+
+    #[test]
+    fn a_provider_cannot_end_a_service_while_charges_wait() {
+        for door in [Door::Operator, Door::Mobile] {
+            let (core, dir) = a_core_awaiting_review();
+            let mut contract = DoorContract::on(core, door, TerminatedBy::Provider);
+            contract.core.clock.advance(3 * WEEK_SECS);
+            let before = contract.core.tail_seq();
+
+            if let Door::Operator = door {
+                contract.terminate(TerminatedBy::Provider).unwrap_err();
+            }
+            let at = contract.core.clock.now();
+            crate::restore_review::confirm(dir.path(), at).unwrap();
+            contract.terminate(TerminatedBy::Provider).unwrap_err();
+            assert_eq!(contract.core.tail_seq(), before, "nothing was charged");
+
+            contract
+                .core
+                .clock
+                .advance(SettlementConfig::default().window_for(1) as i64);
+            contract.terminate(TerminatedBy::Provider).unwrap();
+        }
     }
 
     #[test]
@@ -23995,7 +24211,7 @@ mod tests {
                 &[outbox_entry(&bob, nonce, zero(), &c, now)],
                 now,
             );
-            core.clock.advance(core.settlement.window_for(1) as i64);
+            core.clock.advance(core.settlement().window_for(1) as i64);
             assert_eq!(core.do_sweep(), 1);
             let address = kaddr(&bob).to_string();
             call(

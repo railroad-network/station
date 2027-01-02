@@ -68,15 +68,16 @@ pub fn member_transactions(
                 .clone();
         }
         // Once confirmed, the settlement window is the tier's window measured from
-        // when this station *admitted* the confirmation (ADR-0022 §2), not from
-        // the receiver-claimed `confirmed_at` the row still echoes for display.
+        // when this station *admitted* the confirmation (ADR-0022 §2), or from a
+        // later restore's confirmation (ADR-0055), not from the receiver-claimed
+        // `confirmed_at` the row still echoes for display.
         // The phone counts down to this instant; derived here, not stored, exactly
         // like the tier and the window itself (ADR-0011).
         if let Some(admitted_at) = snapshot
             .admission(id)
             .and_then(|a| a.confirmation_admitted_at)
         {
-            row.settle_by = Some(admitted_at + settlement.window_for(row.oracle_tier) as i64);
+            row.settle_by = Some(settlement.deadline(admitted_at, row.oracle_tier));
         }
     }
     rows.into_iter().map(|(_, row)| row).collect()
