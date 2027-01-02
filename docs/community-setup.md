@@ -2425,6 +2425,12 @@ rrn governance emergency-lapse <declaration-hash>    # start an early lift; need
 rrn governance emergency-report            # afterwards: how many signed, and how each measure came out
 ```
 
+`emergency-declare` and `emergency-cosign` say what came of the signature:
+`in force`, `waiting: 2 of 3 signed`, `ended` for a request to end that now has
+enough, or `stopped by the limits` and which limit. A stopped declaration takes
+no more signatures. `emergency-lapse` says when asking was already enough to end
+the emergency.
+
 `rrn governance emergency-status` is the console banner. It lists every emergency
 in force, what waits for signatures, counted and not named, and what the limits
 stopped. `rrn status` and `rrn whoami` carry the same `emergency` field in their

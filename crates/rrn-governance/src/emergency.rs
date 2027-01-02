@@ -915,29 +915,38 @@ fn fold_chain(activations: &[(i64, i64)]) -> Option<ChainState> {
     chain
 }
 
-/// The renewal count a new activation would take, or `None` if the §4 caps or the
-/// cooldown refuse it (it "simply does not activate"). `existing` is the legitimate
-/// activations already on the log, in order.
+/// Which §4 cap on a run of emergencies refused one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainLimit {
+    /// It would renew more times in a row than the charter allows.
+    Renewals,
+    /// It would take the lengths declared for the run past
+    /// [`EMERGENCY_CHAIN_MAX_SECS`].
+    TotalLength,
+}
+
 fn chain_decision(
     existing: &[(i64, i64)],
     cand_instant: i64,
     cand_expiry: i64,
     max_renewals: u32,
-) -> Option<u32> {
+) -> Result<u32, ChainLimit> {
     let cand_active = cand_expiry - cand_instant;
     match fold_chain(existing) {
-        None => Some(0),
+        None => Ok(0),
         Some(cur) if cand_instant < cur.end_instant + EMERGENCY_COOLDOWN_SECS => {
             let new_consecutive = cur.consecutive + 1;
             let new_total = cur.total_active + cand_active;
-            if new_consecutive > max_renewals || new_total > EMERGENCY_CHAIN_MAX_SECS {
-                None
+            if new_consecutive > max_renewals {
+                Err(ChainLimit::Renewals)
+            } else if new_total > EMERGENCY_CHAIN_MAX_SECS {
+                Err(ChainLimit::TotalLength)
             } else {
-                Some(new_consecutive)
+                Ok(new_consecutive)
             }
         }
         // Beyond the cooldown of the previous chain's end — a fresh chain.
-        Some(_) => Some(0),
+        Some(_) => Ok(0),
     }
 }
 
@@ -973,7 +982,7 @@ pub fn emergency_timeline(
 struct EmergencyDerivation {
     /// Legitimate activations, in log order (the public [`emergency_timeline`]).
     timeline: Vec<ActiveEmergency>,
-    refused_at: std::collections::HashMap<Hash, i64>,
+    refused_at: std::collections::HashMap<Hash, (i64, ChainLimit)>,
     /// Each declaration's station-signed admission instant, from the earliest
     /// (log-order) [`EmergencyDeclarationAdmitted`] anchor.
     anchors: std::collections::HashMap<Hash, i64>,
@@ -1029,7 +1038,7 @@ fn derive_emergencies(
     let mut timeline: Vec<ActiveEmergency> = Vec::new();
     let mut chain_pairs: Vec<(i64, i64)> = Vec::new();
     let mut seen_decls = std::collections::HashSet::new();
-    let mut refused_at: std::collections::HashMap<Hash, i64> = std::collections::HashMap::new();
+    let mut refused_at = std::collections::HashMap::new();
     let mut anchors: std::collections::HashMap<Hash, i64> = std::collections::HashMap::new();
 
     // Re-derives the distinct-eligible crossing for `decl` at the pin
@@ -1109,12 +1118,12 @@ fn derive_emergencies(
                 continue; // never actually reached the supermajority — not a real refusal
             }
             let scheduled = pin_time.saturating_add(clamp_duration(decl.duration_secs));
-            if chain_decision(&chain_pairs, pin_time, scheduled, max_renewals).is_some() {
-                // The caps would have *admitted* this crossing — a genuine refusal
-                // marker is written only when they bind. Ignore a spurious one.
+            // The caps would have *admitted* this crossing — a genuine refusal
+            // marker is written only when they bind. Ignore a spurious one.
+            let Err(limit) = chain_decision(&chain_pairs, pin_time, scheduled, max_renewals) else {
                 continue;
-            }
-            refused_at.insert(dh, refused.refused_instant);
+            };
+            refused_at.insert(dh, (refused.refused_instant, limit));
             continue;
         }
 
@@ -1175,7 +1184,7 @@ fn derive_emergencies(
         if act.scheduled_expiry != scheduled {
             continue;
         }
-        let Some(renewal_count) = chain_decision(
+        let Ok(renewal_count) = chain_decision(
             &chain_pairs,
             act.activation_instant,
             scheduled,
@@ -1416,6 +1425,21 @@ pub struct Progress {
     pub needed: usize,
     /// Whether the emergency is in force.
     pub active: bool,
+    /// What has come of the declaration or request itself.
+    pub outcome: Outcome,
+}
+
+/// What has come of a declaration, or of a request to end an emergency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Neither in force nor stopped.
+    Waiting,
+    /// The declaration's emergency is in force.
+    InForce,
+    /// A §4 cap stopped the declaration for good.
+    Stopped(ChainLimit),
+    /// The emergency is over.
+    Ended,
 }
 
 /// A declaration or a request to end that still wants signatures. It says how
@@ -1513,11 +1537,19 @@ impl<'a> SignatureCounter<'a> {
             &self.station,
         )?
         .len();
+        let active = activation.is_some_and(|e| e.is_active_at(now));
+        let outcome = match self.derived.refused_at.get(&declaration_hash) {
+            Some(&(_, limit)) => Outcome::Stopped(limit),
+            None if activation.is_none() => Outcome::Waiting,
+            None if active => Outcome::InForce,
+            None => Outcome::Ended,
+        };
         Ok(Progress {
             declaration_hash,
             signed,
             needed: self.needed(pin_time, pin_seq)?,
-            active: activation.is_some_and(|e| e.is_active_at(now)),
+            active,
+            outcome,
         })
     }
 
@@ -1532,11 +1564,17 @@ impl<'a> SignatureCounter<'a> {
             &self.station,
         )?
         .len();
+        let active = e.is_active_at(now);
         Ok(Progress {
             declaration_hash: e.declaration_hash,
             signed,
             needed: self.needed(e.activation_instant, e.activation_seq)?,
-            active: e.is_active_at(now),
+            active,
+            outcome: if active {
+                Outcome::Waiting
+            } else {
+                Outcome::Ended
+            },
         })
     }
 
@@ -1723,7 +1761,7 @@ pub fn stopped_requests(
             continue;
         };
         let hash = decl.hash();
-        let (Some(&stopped_at), Some(&admitted_at)) = (
+        let (Some(&(stopped_at, _)), Some(&admitted_at)) = (
             counting.derived.refused_at.get(&hash),
             counting.derived.anchors.get(&hash),
         ) else {
@@ -2430,7 +2468,7 @@ fn try_activate(
         .map(|e| (e.activation_instant, e.scheduled_expiry))
         .collect();
     match chain_decision(&existing, act_time, scheduled, max_renewals) {
-        Some(renewal_count) => {
+        Ok(renewal_count) => {
             batch.append(
                 SignedPayload::sign(
                     EmergencyActivated {
@@ -2444,7 +2482,7 @@ fn try_activate(
                 now,
             )?;
         }
-        None => {
+        Err(_) => {
             batch.append(
                 SignedPayload::sign(
                     EmergencyRefused {

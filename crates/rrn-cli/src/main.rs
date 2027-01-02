@@ -44,10 +44,10 @@ use rrn_station::rpc::{
     CloseListingResult, ConfirmResult, ContractStateResult, CreateListingResult,
     DisputeEscalateResult, DisputeEscalationVoteResult, DisputeRaiseResult, DisputeResolveResult,
     DisputeRuleResult, DtnAnswersResult, DtnBindResult, DtnPushResult, DtnPushesResult,
-    EditListingResult, GovCharterResult, GovCosignResult, GovEmergencyActionResult,
-    GovProposeResult, HistoryResult, InquireResult, InquiryStateResult, LastBackup, ProposeResult,
-    RecoverImportResult, StatusResult, TransactionRow, TransactionsResult, VouchResult,
-    WhoamiResult,
+    EditListingResult, EmergencyLimit, EmergencyOutcome, GovCharterResult, GovCosignResult,
+    GovEmergencyActionResult, GovProposeResult, HistoryResult, InquireResult, InquiryStateResult,
+    LastBackup, ProposeResult, RecoverImportResult, StatusResult, TransactionRow,
+    TransactionsResult, VouchResult, WhoamiResult,
 };
 use rrn_station::rpc_client::UnixClient;
 
@@ -1670,11 +1670,7 @@ async fn cmd_governance(
                 Ok(format!(
                     "declaration {} ({})",
                     r.declaration_hash,
-                    if r.active {
-                        "active"
-                    } else {
-                        "pending co-signatures"
-                    }
+                    emergency_outcome(&r)
                 ))
             })
         }
@@ -1690,7 +1686,7 @@ async fn cmd_governance(
                 Ok(format!(
                     "co-signed {} ({})",
                     r.declaration_hash,
-                    if r.active { "active" } else { "pending" }
+                    emergency_outcome(&r)
                 ))
             })
         }
@@ -1703,10 +1699,17 @@ async fn cmd_governance(
                 .await?;
             emit(fmt, &v, |v| {
                 let r: GovEmergencyActionResult = parse(v)?;
-                Ok(format!(
-                    "lapse {} raised — co-sign it to end the emergency",
-                    r.declaration_hash
-                ))
+                Ok(match r.outcome {
+                    EmergencyOutcome::Ended => format!(
+                        "lapse {} raised: the emergency has ended",
+                        r.declaration_hash
+                    ),
+                    _ => format!(
+                        "lapse {} raised — co-sign it to end the emergency ({})",
+                        r.declaration_hash,
+                        emergency_outcome(&r)
+                    ),
+                })
             })
         }
         GovernanceCmd::EmergencyStatus => {
@@ -1721,6 +1724,23 @@ async fn cmd_governance(
                 .await?;
             emit(fmt, &v, |v| Ok(render_emergency_report(v)))
         }
+    }
+}
+
+fn emergency_outcome(r: &GovEmergencyActionResult) -> String {
+    match (r.outcome, r.limit) {
+        (EmergencyOutcome::Waiting, _) => {
+            format!("waiting: {} of {} signed", r.signed, r.needed)
+        }
+        (EmergencyOutcome::InForce, _) => "in force".to_string(),
+        (EmergencyOutcome::Ended, _) => "ended".to_string(),
+        (EmergencyOutcome::Stopped, Some(EmergencyLimit::Renewals)) => {
+            "stopped by the limits: too many renewals in a row".to_string()
+        }
+        (EmergencyOutcome::Stopped, Some(EmergencyLimit::TotalLength)) => {
+            "stopped by the limits: over 14 days of emergencies declared in a row".to_string()
+        }
+        (EmergencyOutcome::Stopped, None) => "stopped by the limits".to_string(),
     }
 }
 
