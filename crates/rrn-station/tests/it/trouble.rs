@@ -11,10 +11,16 @@ const WRITTEN: i64 = 1_800_000_000;
 
 async fn open(dir: &Path, clock: Clock) -> Station {
     Station::init(dir, PASSPHRASE).unwrap();
+    start(dir, "writer", clock).await
+}
+
+async fn start(dir: &Path, role: &str, clock: Clock) -> Station {
     std::fs::write(
         dir.join("config.toml"),
-        "[network]\nlisten = \"127.0.0.1:0\"\n\n\
-         [mobile]\nadvertise = false\nlisten = \"127.0.0.1:0\"\n",
+        format!(
+            "[network]\nlisten = \"127.0.0.1:0\"\nrole = \"{role}\"\n\n\
+             [mobile]\nadvertise = false\nlisten = \"127.0.0.1:0\"\n"
+        ),
     )
     .unwrap();
     Station::open(StationParams {
@@ -53,6 +59,8 @@ async fn a_clock_behind_the_newest_record_is_a_warning_and_writes_go_on() {
     let said = warnings(&client).await;
     assert!(said.contains("clock 2027-01-14 08:00 UTC"), "{said}");
     assert!(said.contains("dated 2027-01-15 08:00 UTC"), "{said}");
+    // Deadlines are judged by the newest record's date too, not only waits.
+    assert!(said.contains("already closed"), "{said}");
 
     vouch(&client).await.unwrap();
     station.shutdown().await;
@@ -96,4 +104,21 @@ async fn status_says_a_restore_is_still_holding_members_out() {
     let said = warnings(&client).await;
     assert!(said.contains("station restore-review"), "{said}");
     station.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_with_a_slow_clock_speaks_of_phones_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = open(dir.path(), Clock::manual(WRITTEN)).await;
+    vouch(&UnixClient::new(writer.socket_path())).await.unwrap();
+    writer.shutdown().await;
+
+    let replica = start(dir.path(), "replica", Clock::manual(WRITTEN - 86_400)).await;
+    let said = warnings(&UnixClient::new(replica.socket_path())).await;
+    replica.shutdown().await;
+
+    assert!(said.contains("station clock"), "{said}");
+    assert!(said.contains("phones"), "{said}");
+    assert!(!said.contains("waiting times"), "{said}");
+    assert!(!said.contains("already closed"), "{said}");
 }

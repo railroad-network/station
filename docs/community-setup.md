@@ -402,9 +402,10 @@ date -u                               # what the station thinks
 sudo date -u -s "2027-01-31 18:05"    # the true time
 ```
 
-Never set it ahead. A record written while the clock is fast keeps that date, and
-later payments wait until then. `rrn status` opens with a warning while the clock
-is behind the newest record.
+Never set it ahead. A record written while the clock is fast keeps that date:
+later payments start their wait only then, and a vote or jury ruling due before
+then is closed. `rrn status` opens with a warning while the clock is behind the
+newest record.
 
 **Check it's alive** (on the station machine; on Linux, `sudo -iu railroad`
 again):

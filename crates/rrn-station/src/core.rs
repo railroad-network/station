@@ -759,9 +759,9 @@ pub struct Core {
     /// no daemon around it — `status` then reports the configured surface with no
     /// live reachability. Purely derived degradation-legibility state.
     connectivity: Option<std::sync::Arc<crate::gossip::ConnectivityState>>,
-    ledger_dir: Option<PathBuf>,
-    out_of_room_at: Option<i64>,
     last_backup_path: Option<PathBuf>,
+    volumes: Vec<PathBuf>,
+    out_of_room_at: Option<i64>,
     /// The wake channel to the Reticulum DTN outbound loop. `Some` only
     /// when a DTN transport is configured (`[lora] adapter_script` set); `None`
     /// otherwise — the `dtn_push` RPC then refuses rather than queue a push
@@ -823,9 +823,9 @@ impl Core {
             listings,
             dtn_receipt_retention_secs: DEFAULT_RECEIPT_RETENTION_SECS,
             connectivity: None,
-            ledger_dir: None,
-            out_of_room_at: None,
             last_backup_path: None,
+            volumes: Vec::new(),
+            out_of_room_at: None,
             dtn_outbound: None,
             binding_dir: None,
             restore_review_dir: None,
@@ -905,9 +905,15 @@ impl Core {
         self
     }
 
-    /// Has `status` watch the room left where the ledger is kept.
-    pub fn with_ledger_dir(mut self, dir: PathBuf) -> Self {
-        self.ledger_dir = Some(dir);
+    /// Has `status` report the nightly backup recorded at `path`. Builder-style.
+    pub fn with_backup_record(mut self, path: PathBuf) -> Self {
+        self.last_backup_path = Some(path);
+        self
+    }
+
+    /// Has `status` watch the room left on the volumes of `dirs`.
+    pub fn with_volumes(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.volumes = dirs;
         self
     }
 
@@ -919,21 +925,12 @@ impl Core {
 
     fn warnings(&self) -> Vec<String> {
         let now = self.clock.now();
-        let mut warnings = self
-            .ledger_dir
-            .as_deref()
-            .map_or_else(Vec::new, |dir| crate::trouble::standing(&self.db, now, dir));
+        let mut warnings = crate::trouble::standing(&self.db, now, self.role, &self.volumes);
         warnings.extend(self.out_of_room_at.map(crate::trouble::failed_write));
         if self.awaits_restore_review() {
             warnings.insert(0, crate::trouble::RESTORE_NOT_REVIEWED.to_string());
         }
         warnings
-    }
-
-    /// Has `status` report the nightly backup recorded at `path`. Builder-style.
-    pub fn with_backup_record(mut self, path: PathBuf) -> Self {
-        self.last_backup_path = Some(path);
-        self
     }
 
     /// Spawns the core on a dedicated thread and returns a handle to it.
@@ -1018,7 +1015,14 @@ impl Core {
                 // the reply names what happened instead of "core dropped reply".
                 match std::panic::catch_unwind(AssertUnwindSafe(|| self.handle_call(&request))) {
                     Ok(result) => {
-                        if let Some(cause) = result.as_ref().err().and_then(Refusal::fault) {
+                        // `backup_export` writes wherever the operator points it,
+                        // which says nothing about the station's own disk.
+                        if let Some(cause) = result
+                            .as_ref()
+                            .err()
+                            .and_then(Refusal::fault)
+                            .filter(|_| request.method != "backup_export")
+                        {
                             self.note_if_out_of_room(cause);
                         }
                         let _ = reply.send(result.map_err(Into::into));

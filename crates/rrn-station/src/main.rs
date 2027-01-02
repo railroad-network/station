@@ -651,8 +651,9 @@ fn cmd_run(data_dir: &std::path::Path) -> Result<()> {
         })
         .await
         .map_err(|error| {
-            let ledger_dir = ops_dir(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-            rrn_station::trouble::blame_the_disk(error, &ledger_dir)
+            let mut volumes = vec![data_dir.to_path_buf()];
+            volumes.extend(ops_dir(data_dir));
+            rrn_station::trouble::blame_the_disk(error, &volumes)
         })?;
 
         wait_for_shutdown().await;

@@ -1,12 +1,13 @@
 //! What is wrong with the machine the station runs on, in the words `status`,
 //! the start-up log and a failed start print.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
 use crate::clock::utc;
+use crate::config::StationRole;
 use crate::rpc_envelope::TIMESTAMP_SKEW_SECS;
 
 const MIB: u64 = 1024 * 1024;
@@ -19,31 +20,44 @@ pub const RESTORE_NOT_REVIEWED: &str =
     "restored from a backup and not yet reviewed: members are refused until you run `station \
      restore-review` and confirm it.";
 
-/// The warnings that hold now, for a station whose ledger is `db`, kept in
-/// `ledger_dir`. A ledger that cannot be read has no newest record to compare
-/// with.
-pub fn standing(db: &Database, now: i64, ledger_dir: &Path) -> Vec<String> {
+/// The warnings that hold now, for a station whose ledger is `db`. `dirs` are
+/// the directories whose volumes it writes to; under the encrypted profile the
+/// ledger's container has a size of its own inside the volume that holds it. A
+/// ledger that cannot be read has no newest record to compare with.
+pub fn standing(db: &Database, now: i64, role: StationRole, dirs: &[PathBuf]) -> Vec<String> {
     let newest = AppendLog::new(db).tail().ok().flatten();
+    let tightest = dirs
+        .iter()
+        .filter_map(|dir| Some((free_bytes(dir)?, dir)))
+        .min_by_key(|(free, _)| *free);
     [
-        newest.and_then(|entry| clock_behind_newest_record(now, entry.created_at)),
-        free_bytes(ledger_dir).and_then(|free| little_room(free, ledger_dir)),
+        newest.and_then(|entry| clock_behind_newest_record(now, entry.created_at, role)),
+        tightest.and_then(|(free, dir)| little_room(free, dir)),
     ]
     .into_iter()
     .flatten()
     .collect()
 }
 
-fn clock_behind_newest_record(now: i64, newest_record: i64) -> Option<String> {
+/// The station cannot tell a slow clock from a record written while the clock
+/// was fast, so the warning says what each means. A replica times nothing by its
+/// records.
+fn clock_behind_newest_record(now: i64, newest_record: i64, role: StationRole) -> Option<String> {
     if newest_record.saturating_sub(now) <= TIMESTAMP_SKEW_SECS {
         return None;
     }
     let (now, newest) = (utc(now), utc(newest_record));
-    Some(format!(
-        "station clock {now} is behind the newest record, dated {newest}. If the clock is wrong, \
-         set it: until then phones with the right time are refused. If it is right, that record \
-         was written while the clock was ahead, and what is recorded before {newest} is dated \
-         {newest}, so its waiting times run from then."
-    ))
+    let behind = format!("station clock {now} is behind the newest record, dated {newest}.");
+    Some(if role.admits() {
+        format!(
+            "{behind} If the clock is wrong, set it: until then phones with the right time are \
+             refused. If it is right, that record was written while the clock was ahead: what is \
+             recorded before {newest} is dated {newest}, so waiting times run from then, and a \
+             vote or jury ruling due before then is already closed."
+        )
+    } else {
+        format!("{behind} If the clock is wrong, set it: until then phones with the right time are refused.")
+    })
 }
 
 fn little_room(free: u64, ledger_dir: &Path) -> Option<String> {
@@ -78,20 +92,38 @@ pub fn is_out_of_room(error: &str) -> bool {
     .any(|words| error.contains(words))
 }
 
-/// A failed start, saying first that it is the disk when it is. SQLite reports a
-/// full disk in more than one way, so a volume with under 1 MiB left counts
-/// whatever the error says.
-pub fn blame_the_disk(error: anyhow::Error, ledger_dir: &Path) -> anyhow::Error {
-    let full = is_out_of_room(&format!("{error:#}"))
-        || free_bytes(ledger_dir).is_some_and(|free| free < MIB);
-    if !full {
+/// A failed start, saying first that it is the disk when it is.
+pub fn blame_the_disk(error: anyhow::Error, dirs: &[PathBuf]) -> anyhow::Error {
+    let full = dirs
+        .iter()
+        .find(|dir| free_bytes(dir).is_some_and(|free| free < MIB));
+    let Some(dir) = at_fault(&format!("{error:#}"), full, dirs.last()) else {
         return error;
-    }
+    };
+    let dir = dir.display();
     error.context(format!(
-        "the disk is full, so the station cannot start. Free some room on the volume holding {} \
-         and start it again",
-        ledger_dir.display()
+        "the disk is full, so the station cannot start. Free some room on the volume holding \
+         {dir} and start it again"
     ))
+}
+
+/// The directory whose full volume stopped a start that failed with `error`.
+/// `full` has under 1 MiB left, which alone proves nothing: a station starts on
+/// far less than it needs to run, and can fail there for any other reason.
+fn at_fault<'a>(
+    error: &str,
+    full: Option<&'a PathBuf>,
+    ledger: Option<&'a PathBuf>,
+) -> Option<&'a PathBuf> {
+    if is_out_of_room(error) {
+        return full.or(ledger);
+    }
+    // SQLite reports a full volume in these words too.
+    ["unable to open database file", "disk I/O error"]
+        .iter()
+        .any(|words| error.contains(words))
+        .then_some(full)
+        .flatten()
 }
 
 // The two counts are narrower than 64 bits on some systems.
@@ -114,14 +146,21 @@ mod tests {
     }
 
     #[test]
-    fn a_start_that_failed_for_lack_of_room_says_so_first() {
-        let dir = tempfile::tempdir().unwrap();
-        let cause = anyhow::anyhow!("No space left on device (os error 28)").context("open wallet");
-        let said = format!("{:#}", blame_the_disk(cause, dir.path()));
-        assert!(said.starts_with("the disk is full"), "{said}");
+    fn a_failed_start_is_blamed_on_the_disk_only_when_it_can_be() {
+        let ledger = PathBuf::from("/ledger");
+        let blamed = |error, full| at_fault(error, full, Some(&ledger)).is_some();
 
-        let other = anyhow::anyhow!("wrong passphrase");
-        let said = format!("{:#}", blame_the_disk(other, dir.path()));
-        assert_eq!(said, "wrong passphrase");
+        assert!(blamed("No space left on device (os error 28)", None));
+        assert!(blamed(
+            "sqlite: unable to open database file",
+            Some(&ledger)
+        ));
+        assert!(blamed("sqlite: disk I/O error", Some(&ledger)));
+        assert!(!blamed("sqlite: disk I/O error", None));
+        assert!(!blamed("wrong passphrase", Some(&ledger)));
+        assert!(!blamed(
+            "another station process is using it",
+            Some(&ledger)
+        ));
     }
 }

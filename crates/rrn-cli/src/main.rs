@@ -808,6 +808,9 @@ async fn run(cli: Cli) -> Result<()> {
                     .iter()
                     .map(|warning| format!("WARNING: {warning}\n"))
                     .collect();
+                if r.last_backup.as_ref().is_some_and(backup_is_late) {
+                    out.push_str("WARNING: the nightly backup is overdue, see the last line.\n");
+                }
                 out.push_str(&format!("{}\n", r.address));
                 out.push_str(&version_lines(r.version.as_deref()));
                 // The role governs whether this station admits records or is a
@@ -3051,14 +3054,17 @@ const BACKUP_OVERDUE_SECS: i64 = BACKUP_INTERVAL_SECS + BACKUP_GRACE_SECS;
 /// How far ahead of the station's clock a record may be before it is not believed.
 const CLOCK_SLACK_SECS: i64 = 5 * 60;
 
+/// A record from the future counts: it would never grow old enough.
+fn backup_is_late(backup: &LastBackup) -> bool {
+    backup.age_secs < -CLOCK_SLACK_SECS || backup.age_secs > BACKUP_OVERDUE_SECS
+}
+
 fn describe_backup(last: Option<&LastBackup>) -> String {
     let Some(backup) = last else {
         return "none recorded".to_string();
     };
     let hours = backup.age_secs / 3600;
-    // A record from the future would never grow old enough to be overdue.
-    let from_the_future = backup.age_secs < -CLOCK_SLACK_SECS;
-    let age = if from_the_future {
+    let age = if backup.age_secs < -CLOCK_SLACK_SECS {
         "dated in the future (check the clock)".to_string()
     } else if hours < 48 {
         format!("{hours} h ago")
@@ -3069,7 +3075,7 @@ fn describe_backup(last: Option<&LastBackup>) -> String {
         Some(to) => format!("copied to {to}"),
         None => "on this machine only".to_string(),
     };
-    let late = if from_the_future || backup.age_secs > BACKUP_OVERDUE_SECS {
+    let late = if backup_is_late(backup) {
         " — OVERDUE"
     } else {
         ""

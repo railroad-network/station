@@ -178,6 +178,17 @@ fn verify_log_at_startup(db: &Database) -> Result<()> {
     Ok(())
 }
 
+/// The directories whose volumes a station writes to, the ledger's last.
+fn volumes(layout: &Layout) -> Vec<PathBuf> {
+    let mut dirs = vec![layout.boot_dir().to_path_buf()];
+    // A config may keep the container, a sparse file, on yet another volume.
+    if layout.is_encrypted() {
+        dirs.extend(layout.container_path().parent().map(Path::to_path_buf));
+    }
+    dirs.push(layout.state_dir().to_path_buf());
+    dirs
+}
+
 /// Inputs needed to bring a station up.
 pub struct StationParams {
     /// The station's data directory (wallet, db, socket, config live here).
@@ -342,7 +353,8 @@ impl Station {
         let db = Database::open(&layout.db_path()).context("open database")?;
         migrations::run(&db).context("run migrations")?;
         verify_log_at_startup(&db)?;
-        for warning in crate::trouble::standing(&db, params.clock.now(), layout.state_dir()) {
+        let now = params.clock.now();
+        for warning in crate::trouble::standing(&db, now, config.network.role, &volumes(&layout)) {
             tracing::warn!("{warning}");
         }
 
@@ -502,7 +514,7 @@ impl Station {
         .with_backup_record(data_dir.join(crate::backup::LAST_BACKUP_FILE))
         .with_role(config.network.role)
         .with_restore_review(layout.state_dir().to_path_buf())
-        .with_ledger_dir(layout.state_dir().to_path_buf());
+        .with_volumes(volumes(&layout));
         if crate::restore_review::is_pending(layout.state_dir()) {
             tracing::warn!(
                 "restored from a backup and not yet reviewed: phones, radio, SMS and carried \
