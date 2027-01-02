@@ -1700,7 +1700,7 @@ async fn cmd_governance(
             emit(fmt, &v, |v| {
                 let r: GovEmergencyActionResult = parse(v)?;
                 Ok(match r.outcome {
-                    EmergencyOutcome::Ended => format!(
+                    Some(EmergencyOutcome::Ended) => format!(
                         "lapse {} raised: the emergency has ended",
                         r.declaration_hash
                     ),
@@ -1728,7 +1728,14 @@ async fn cmd_governance(
 }
 
 fn emergency_outcome(r: &GovEmergencyActionResult) -> String {
-    match (r.outcome, r.limit) {
+    let Some(outcome) = r.outcome else {
+        return if r.active {
+            "in force".to_string()
+        } else {
+            "not in force; restart the station, then see emergency-status".to_string()
+        };
+    };
+    match (outcome, r.limit) {
         (EmergencyOutcome::Waiting, _) => {
             format!("waiting: {} of {} signed", r.signed, r.needed)
         }
@@ -3240,6 +3247,19 @@ fn answer_sheets(answers_hex: &[String]) -> Result<(Vec<String>, Vec<AnswerSheet
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_from_an_older_station_is_still_read() {
+        let said = |active: bool| {
+            let reply = json!({ "declaration_hash": "ab", "active": active });
+            emergency_outcome(&serde_json::from_value(reply).unwrap())
+        };
+        assert_eq!(said(true), "in force");
+        assert_eq!(
+            said(false),
+            "not in force; restart the station, then see emergency-status"
+        );
+    }
 
     #[test]
     fn the_status_line_says_how_old_the_backup_is_and_where_it_went() {

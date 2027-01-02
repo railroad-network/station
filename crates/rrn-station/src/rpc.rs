@@ -1441,11 +1441,14 @@ pub struct GovEmergencyActionResult {
     pub declaration_hash: String,
     /// Whether the emergency concerned is in force after this action.
     pub active: bool,
-    /// What came of it.
-    pub outcome: EmergencyOutcome,
+    /// What came of it; `None` from a daemon too old to say.
+    #[serde(default)]
+    pub outcome: Option<EmergencyOutcome>,
     /// Distinct eligible signatures so far, the author's included.
+    #[serde(default)]
     pub signed: u64,
     /// How many it takes.
+    #[serde(default)]
     pub needed: u64,
     /// The limit that stopped a declaration; absent unless `outcome` is
     /// `stopped`.

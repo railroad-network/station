@@ -4108,7 +4108,7 @@ impl Core {
         ok(&rpc::GovEmergencyActionResult {
             declaration_hash: target.to_string(),
             active: progress.active,
-            outcome,
+            outcome: Some(outcome),
             signed: progress.signed as u64,
             needed: progress.needed as u64,
             limit,
