@@ -979,8 +979,9 @@ month, such as `station-backup-1a2b3c4d-day-07.rrnbak`, where `1a2b3c4d` names
 the machine, so two machines can share a second place. Nothing is deleted: a
 file is replaced a month later, and only by a newer complete one. Each is about
 the size of the ledger, so keep room for 31. A machine that was off at 02:30
-backs up when it next starts, and a run that fails is tried again every ten
-minutes until one succeeds. The script it runs is
+backs up when it next starts, and a run that fails is tried again every hour
+until one succeeds. A restart of the machine ends those tries, so look at
+`rrn status` after one. The script it runs is
 [`deploy/linux/backup.sh`](../deploy/linux/backup.sh). (If you set the service up
 before the timer existed: `sudo systemctl enable --now rrn-backup.timer`.)
 
