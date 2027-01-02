@@ -4063,7 +4063,7 @@ impl Core {
     /// (ADR-0023 §6): every activation, its co-signers, and the measures passed
     /// under it. No new record kinds — a pure replay of the log.
     fn m_governance_emergency_report(&self) -> Result<serde_json::Value, Refusal> {
-        let now = self.clock.now();
+        let now = self.admission_instant().map_err(internal)?;
         let station = self.wallet.address.public_key();
         let activations = emergency::emergency_report(&self.db, station)
             .map_err(internal)?

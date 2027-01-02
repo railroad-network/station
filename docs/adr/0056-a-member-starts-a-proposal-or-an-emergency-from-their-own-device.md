@@ -40,10 +40,11 @@ before its own vote did, and so never be in force.
    taken back (ADR-0044 gives jurors the same). The text is read from the signed
    record alone, which `signed_record` serves. Raising a request to end an
    emergency is signing it, so the first request for an emergency is the one
-   listed and served, and a later member's own request is served to them alone,
-   and co-signed live by them alone. A co-signature is never served. A carried
-   co-signature of any request is still taken, and counts with the rest
-   (ADR-0023, clarification of 2026-09-10).
+   listed and served, and a later member's own request is served to them alone;
+   the live co-sign method takes it from them alone. A co-signature is never
+   served. A co-signature of any request that arrives in a delivery is still
+   taken, and counts with the rest (ADR-0023, clarification of 2026-09-10), so a
+   voter who guesses that a member has asked can confirm it that way.
 
 3. **Every emergency in force is listed**, in the order they took force. Two
    requests for one crisis can both take force, and ending one leaves the other.

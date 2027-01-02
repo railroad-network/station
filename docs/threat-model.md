@@ -4112,9 +4112,11 @@ then lapses* — and withhold every adjacent one.
   the live co-sign method answers any other as one it has never seen. Names are
   shown once it is in force. *Residual:* whoever runs the station can read the
   log; the operator's report names the signers of a declaration that expired or
-  was refused; and a voter who carries a co-signature of a second member's
-  request to end, guessing that it exists, learns from its being taken while the
-  emergency is in force that it does. It counts toward ending.
+  was refused; and a voter who sends co-signatures of guessed requests in a
+  delivery, over the member channel or by courier, while that emergency is the
+  first in force, learns from which are taken who asked. However many are sent
+  they count as one signature toward ending, so a voter who has already signed
+  learns it at no cost.
 - *Tampering — a durable measure from a fast vote.* An `Emergency` measure's
   `expires_at` is bounded and **enforced**: refused at admission with no emergency
   in force, if it is not after its own vote closes, or if it exceeds the

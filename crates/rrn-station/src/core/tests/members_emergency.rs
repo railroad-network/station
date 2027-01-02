@@ -678,6 +678,8 @@ fn a_station_clock_behind_its_log_still_shows_what_is_in_force() {
     assert_eq!(seen["active"]["declaration_hash"], hash.to_string());
     let whoami = ask(&mut core, &f[4], "whoami", json!({})).unwrap();
     assert_eq!(whoami["emergency"]["active"], json!(true));
+    let report = call(&mut core, "governance_emergency_report", json!({}));
+    assert_eq!(report["activations"][0]["emergency"]["active"], json!(true));
 
     ask_to_end(&mut core, &f[4], hash).unwrap();
     let waiting = &status(&mut core, &f[0])["waiting_endings"];
