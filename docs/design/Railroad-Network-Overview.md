@@ -523,6 +523,8 @@ Dispute resolution is where the system gets tested. Everything works when people
 #### Layer 1 — Automated Resolution
 For small, clear-cut cases, resolution costs nothing: a transaction not confirmed within its window auto-cancels; a sender may withdraw and a receiver may reject an unconfirmed proposal with no reputation impact; and a dispute nobody resolves within its bounded window **lapses to the confirmed status quo** — the bilaterally-confirmed transaction settles as agreed, so a meritless dispute costs at most a delay, never an indefinite freeze.
 
+> **Updated 2027-01-02 (ADR-0057).** A receiver may say no, and the sender of a request for money may take it back. The sender of a payment is not offered a withdrawal. Whether they should be is not yet decided.
+
 #### Layer 2 — Sortition Jury *(implemented — ADR-0014, ADR-0043)*
 
 > **Updated 2027-01-01 (ADR-0043, ADR-0045).** Who is called, when, and what an appeal takes changed: see below.

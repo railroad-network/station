@@ -276,3 +276,9 @@ its credit and its vouches.
 6. **Every copy of the key can use the pairing while it stands.** Holding the
    key proves nothing, so the operator pairs it for the person it belonged to,
    known to them, and unpairs it once they have paid.
+
+## Amended by ADR-0057 (Accepted, 2027-01-02)
+
+A close of an unconfirmed proposal ([ADR-0057](0057-a-receiver-can-say-no-to-a-payment.md)) is among the
+declines taken from a key whose enrollment has ended. A device paired for its
+money only cannot send one.

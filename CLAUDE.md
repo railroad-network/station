@@ -146,6 +146,10 @@ new ADR. Core library choices:
 | License | Apache-2.0 OR MIT (dual) |
 
 Key protocol-level decisions (see the ADR for the full rule):
+- **Saying no** (ADR-0057): a party ends an unconfirmed proposal with a signed
+  `rrn.tx.close`, and the station appends it with its own cancellation. The receiver may
+  close any; the sender only a request for money. A payer cannot take a payment back, and
+  whether they should is not yet decided.
 - **Reputation** is one locked formula, derived from the log, never stored authoritatively;
   snapshot tables are caches (ADR-0009).
 - **Oracle tiers**: Phase 1 serves Tiers 1–2 only; a Tier-3+ amount (≥ 50 Commons) is
