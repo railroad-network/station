@@ -51,6 +51,7 @@ use rrn_storage::log::AppendLog;
 use rrn_storage::outbox::OutboxStore;
 use rrn_storage::wallet_meta::WalletMeta;
 
+mod money_only;
 mod restore_and_vouch;
 mod two_copies;
 

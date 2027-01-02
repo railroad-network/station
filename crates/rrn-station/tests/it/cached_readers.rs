@@ -1618,7 +1618,16 @@ fn market_answers(db: &Database, cast: &Cast, script: &Script) -> Vec<(String, S
             format!("listings of {i}"),
             format!(
                 "{:?}",
-                marketplace_view::my_listings(db, &who, &station, now, 3_600)
+                marketplace_view::my_listings(
+                    db,
+                    &who,
+                    &station,
+                    now,
+                    3_600,
+                    rrn_ledger::cache::ledger(db, &station)
+                        .unwrap()
+                        .enrollments(),
+                )
             ),
         );
         say(

@@ -269,16 +269,28 @@ pub fn search(
         .collect())
 }
 
+fn as_offered(state: ListingState, enrollments: &Enrollments) -> ListingState {
+    match state {
+        ListingState::Active(listing) => match ended(enrollments, &listing.provider) {
+            Some(ending) => ListingState::Closed {
+                listing,
+                reason: CloseReason::StationCleanup,
+                closed_at: ending.at,
+            },
+            None => ListingState::Active(listing),
+        },
+        other => other,
+    }
+}
+
 /// The full view of one listing, or `None` when this log has never seen it
 /// created.
 ///
 /// Reads the listing's state from the **log**, not the index: a detail screen is
 /// the one place a stale cache would be read as authoritative, and the log is
 /// what ADR-0010 says is canonical. The provider's band comes from the snapshot
-/// cache as everywhere else.
-///
-/// A listing whose provider's enrollment is ended reads as closed by the
-/// station at the ending, with no close record on the log (ADR-0049).
+/// cache as everywhere else. An ended provider's listing reads as closed by the
+/// station (ADR-0049).
 pub fn detail(
     db: &Database,
     listing_id: &ListingId,
@@ -292,17 +304,7 @@ pub fn detail(
     else {
         return Ok(None);
     };
-    let state = match state {
-        ListingState::Active(listing) => match ended(enrollments, &listing.provider) {
-            Some(ending) => ListingState::Closed {
-                listing,
-                reason: CloseReason::StationCleanup,
-                closed_at: ending.at,
-            },
-            None => ListingState::Active(listing),
-        },
-        other => other,
-    };
+    let state = as_offered(state, enrollments);
     // `Draft` is the one state carrying no listing, and `compute_state` never
     // returns it (an absent listing is `None` above).
     let Some(listing) = state.listing() else {
@@ -363,12 +365,14 @@ pub fn my_listings(
     station: &rrn_crypto::keypair::PublicKey,
     now: i64,
     standing_max_age: i64,
+    enrollments: &Enrollments,
 ) -> rrn_marketplace::Result<Vec<MyListingRow>> {
     let log = AppendLog::new(db);
     let composite = provider_composite(db, provider, now, standing_max_age);
     let mut rows: Vec<MyListingRow> = rrn_marketplace::lifecycle::compute_all(&log, station, now)?
         .into_values()
         .filter_map(|state| {
+            let state = as_offered(state, enrollments);
             let listing = state.listing().filter(|l| l.provider == *provider)?;
             Some(MyListingRow {
                 card: card_of(listing, composite),

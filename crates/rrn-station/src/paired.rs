@@ -40,6 +40,12 @@ pub struct PairedMobile {
     /// parses as 0.
     #[serde(default)]
     pub last_nonce: u64,
+    /// Whether this is a retired key's pairing for its money only (ADR-0049):
+    /// the station serves it nothing but paying out. Kept in the file as a list
+    /// of its own, not as a field, so that a build that predates it reads the
+    /// address as not paired.
+    #[serde(skip)]
+    pub money_only: bool,
 }
 
 impl PairedMobile {
@@ -73,6 +79,8 @@ pub struct PairedMobiles {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Stored {
     mobiles: Vec<PairedMobile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    money_only: Vec<PairedMobile>,
     /// `#[serde(default)]` so a file written before nonce retention parses.
     #[serde(default)]
     retired_nonces: Vec<RetiredNonce>,
@@ -103,9 +111,14 @@ impl PairedMobiles {
             .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
         let stored: Stored = serde_json::from_str(&text)
             .map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
+        let money_only = stored.money_only.into_iter().map(|m| PairedMobile {
+            money_only: true,
+            ..m
+        });
         let mobiles = stored
             .mobiles
             .into_iter()
+            .chain(money_only)
             .map(|m| (m.address.clone(), m))
             .collect();
         let retired = stored
@@ -124,8 +137,10 @@ impl PairedMobiles {
     /// rename) so a crash mid-write cannot leave a truncated list that would
     /// silently unpair everyone.
     pub fn save(&self) -> anyhow::Result<()> {
+        let (money_only, mobiles) = self.mobiles.values().cloned().partition(|m| m.money_only);
         let stored = Stored {
-            mobiles: self.mobiles.values().cloned().collect(),
+            mobiles,
+            money_only,
             retired_nonces: self
                 .retired
                 .iter()
@@ -149,6 +164,16 @@ impl PairedMobiles {
     /// still lands above the mark. Does **not** persist — call
     /// [`save`](Self::save).
     pub fn add(&mut self, address: String, now: i64) {
+        self.insert(address, now, false);
+    }
+
+    /// [`add`](Self::add) for a pairing that only pays out
+    /// ([`PairedMobile::money_only`]).
+    pub fn add_money_only(&mut self, address: String, now: i64) {
+        self.insert(address, now, true);
+    }
+
+    fn insert(&mut self, address: String, now: i64, money_only: bool) {
         let current = self.mobiles.get(&address).map_or(0, |m| m.last_nonce);
         let retired = self.retired.remove(&address).unwrap_or(0);
         self.mobiles.insert(
@@ -157,6 +182,7 @@ impl PairedMobiles {
                 address,
                 paired_at: now,
                 last_nonce: current.max(retired),
+                money_only,
             },
         );
     }
@@ -195,6 +221,11 @@ impl PairedMobiles {
     /// request channel will gate on.
     pub fn contains(&self, address: &str) -> bool {
         self.mobiles.contains_key(address)
+    }
+
+    /// Whether `address` is paired for its money only.
+    pub fn is_money_only(&self, address: &str) -> bool {
+        self.mobiles.get(address).is_some_and(|m| m.money_only)
     }
 
     /// The addresses unpaired now, having been paired.
@@ -342,6 +373,23 @@ mod tests {
         // Other addresses start from zero.
         paired.add("rrn1bob".to_string(), 3_000);
         assert!(paired.accept_nonce("rrn1bob", 1));
+    }
+
+    #[test]
+    fn a_money_only_pairing_is_not_in_the_list_an_older_build_reads() {
+        let dir = tmp_dir();
+        let mut paired = PairedMobiles::load(dir.path()).unwrap();
+        paired.add("rrn1alice".to_string(), 1_000);
+        paired.add_money_only("rrn1bob".to_string(), 2_000);
+        paired.save().unwrap();
+
+        let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["mobiles"].as_array().unwrap().len(), 1);
+        assert_eq!(file["mobiles"][0]["address"], "rrn1alice");
+        let reloaded = PairedMobiles::load(dir.path()).unwrap();
+        assert!(reloaded.is_money_only("rrn1bob"));
+        assert!(!reloaded.is_money_only("rrn1alice"));
     }
 
     #[test]

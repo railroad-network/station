@@ -1322,8 +1322,31 @@ could mint credit by generating throwaway keys, each taken to the floor
   Pairing and `station enroll` enroll whatever key they are given, and a thief
   holding a stolen key can ask to pair it. *Mitigation:* both say how and when
   the key was ended and ask, and the writer refuses either without that
-  agreement (`enroll_again`). *Residual:* the operator can say yes. A replica
-  cannot tell, and pairs such a key to browse.
+  agreement (`enroll_again`). A pairing for money only (below) needs no such
+  agreement, because it enrolls nothing. *Residual:* the operator can say yes. A
+  replica cannot tell, and pairs such a key to browse.
+- *Spoofing — a holder of a stolen copy asks to be paid out.* A retired key can
+  be paired for its money only, so that its owner, having rebuilt it, can move
+  what it holds. The station cannot tell the owner's copy from a thief's.
+  *Mitigation:* the operator must ask for it by name, the command says to do it
+  only for a person they know as the key's owner, and it asks again.
+  *Residual:* an operator who is fooled, or takes part, lets that holder read
+  the key's balance and payments and pay the balance out over the channel. A
+  holder could already pay it out by paper or radio (ADR-0049 §6). The operator
+  gains no power to move money: only a holder of the key signs.
+- *Elevation of privilege — a money-only pairing does more than pay out.*
+  *Mitigation:* the channel serves it a fixed list (own balance, payments, next
+  number, receipts, and sending a payment of its own), refusing every other
+  method, one added later too; a delivery it presents is judged record by record
+  in the same way; a certificate it still holds is not spent through it, so it
+  goes no lower than zero; vouches are left out of its push feed; and it is
+  served only while the key is retired. *Residual:* every copy of the key shares
+  the one pairing until the operator unpairs it. Records carried by paper,
+  bundle or radio are judged as before.
+- *Tampering — an older build reads the paired list.* *Mitigation:* money-only
+  pairings are kept in a list of their own in `paired_mobiles.json`, which an
+  older build ignores, so it serves them nothing; if it saves the file, the
+  pairing is gone.
 - *Elevation of privilege — an ended key goes on trading.* Its listings stayed
   on offer for good, and whoever held it could publish, say yes and be signed up
   to. *Mitigation:* the station's views read the ending, so browse, search,
