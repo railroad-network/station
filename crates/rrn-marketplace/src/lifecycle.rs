@@ -421,9 +421,8 @@ impl ListingRecords {
         self.current.clone()
     }
 
-    /// Whether any unit has been sold from a listing that counts its stock.
-    /// While it is open its view then counts down, and its signed creation
-    /// record does not.
+    /// Whether any unit has been sold from a listing that counts its stock. Its
+    /// view then counts down, and its signed creation record does not.
     pub fn has_sold_stock(&self) -> bool {
         let counted = self
             .current
@@ -975,6 +974,13 @@ fn has_expired(listing: &Listing, now: i64) -> bool {
 /// Resolves records into the state they add up to at `now`.
 fn state_of(records: &ListingRecords, now: i64) -> Option<ListingState> {
     let mut listing = records.current()?;
+    // Sales consume stock. Only a listing that *tracks* stock
+    // (goods with a capacity) is affected; a service slot or a commons offer has
+    // `capacity == None` and sells indefinitely. Taken off first, so that a
+    // listing reads the units left however it ended.
+    if let Some(capacity) = listing.availability.capacity.as_mut() {
+        *capacity = capacity.saturating_sub(records.units_consumed());
+    }
     // A signed close is terminal and records *why* the listing ended, so it wins
     // over a derived sold-out: a listing closed after its expiry passed reads as
     // `Closed`, not `Expired`, and the same holds for a provider close that
@@ -986,20 +992,14 @@ fn state_of(records: &ListingRecords, now: i64) -> Option<ListingState> {
             closed_at: closed.closed_at,
         });
     }
-    // Sales consume stock. Only a listing that *tracks* stock
-    // (goods with a capacity) is affected; a service slot or a commons offer has
-    // `capacity == None` and sells indefinitely. When the last unit goes, the
-    // listing is sold out — derived here, never a stored close.
-    if let Some(capacity) = listing.availability.capacity {
-        let remaining = capacity.saturating_sub(records.units_consumed());
-        listing.availability.capacity = Some(remaining);
-        if remaining == 0 {
-            return Some(ListingState::Closed {
-                listing,
-                reason: CloseReason::SoldOut,
-                closed_at: records.last_consumed_at().unwrap_or(now),
-            });
-        }
+    // When the last unit goes, the listing is sold out — derived here, never a
+    // stored close.
+    if listing.availability.capacity == Some(0) {
+        return Some(ListingState::Closed {
+            listing,
+            reason: CloseReason::SoldOut,
+            closed_at: records.last_consumed_at().unwrap_or(now),
+        });
     }
     if has_expired(&listing, now) {
         return Some(ListingState::Expired { listing });

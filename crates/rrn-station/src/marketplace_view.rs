@@ -62,7 +62,8 @@ pub const MAX_SEARCH_LIMIT: usize = 100;
 pub struct AvailabilityRow {
     /// `available`, `limited_stock`, or `unavailable`.
     pub status: &'static str,
-    /// Units left, for Goods.
+    /// Units left, for Goods, whether the listing is open or closed. A replica
+    /// counts no sales, so there it is the count the provider last stated.
     pub capacity: Option<u32>,
     /// Unix seconds of the next open slot, for Services.
     pub next_slot: Option<i64>,
