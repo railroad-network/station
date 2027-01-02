@@ -24,6 +24,11 @@ pub enum StationReason {
         /// Seconds until something new is stored for them again.
         retry_after_secs: i64,
     },
+    /// A member's request was stamped too far from the station's clock.
+    ClockSkew {
+        /// The station's clock, Unix seconds.
+        station_time: i64,
+    },
 }
 
 rrn_reason::reasons! {
@@ -36,5 +41,6 @@ rrn_reason::reasons! {
         CharterAlreadyPublished => "charter_already_published",
         OwnLedgerOnly => "own_ledger_only",
         WriteAllowanceExhausted { retry_after_secs } => "write_allowance_exhausted",
+        ClockSkew { station_time } => "clock_skew",
     }
 }

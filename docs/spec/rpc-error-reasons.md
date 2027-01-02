@@ -26,6 +26,7 @@ sends.
 | `station.charter_already_published` |  | `governance_submit_charter_signature` | The charter already has enough signatures. |
 | `station.own_ledger_only` |  | `balance`, `transactions`, `next_nonce` | You can only see your own balance and payments. |
 | `station.write_allowance_exhausted` | `retry_after_secs` (seconds) | `submit_proposal`, `cert_request`, `submit_vouch`, `submit_listing`, `submit_listing_update`, `submit_listing_close`, `submit_inquiry`, `submit_inquiry_message`, `governance_submit_proposal`, `governance_submit_emergency_declaration`, `bundle_submit` | You have sent your station as much as it takes from one member for now. Try again later. You can still confirm, dispute and vote. |
+| `station.clock_skew` | `station_time` (unix seconds) | `any` | This phone’s clock and your station’s are more than five minutes apart. Your station says {station_time}. |
 | `ledger.bad_nonce` | `expected` (count), `got` (count) | `submit_proposal`, `cert_request` | This arrived out of order. Try again. If that fails, send anything still waiting, sync with your station, then try again. |
 | `ledger.expired` |  | `submit_confirmation` | This request has expired. Ask the sender to make it again. |
 | `ledger.tier_not_supported` | `tier` (count), `max` (count) | `submit_proposal` | This amount is too large for one payment. |

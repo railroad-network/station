@@ -7500,3 +7500,28 @@ async fn a_confirmation_is_sent_ahead_of_payments_that_are_waiting() {
     assert_eq!(next["applied"], 1, "{next}");
     h.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wallet_refused_for_the_time_says_both_times_and_which_looks_wrong() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+
+    // The station's clock goes back after this wallet has heard it.
+    h.station.clock().set(now_secs() - 86_400);
+    let stderr = wfail(&home, Some(PASS), &["sync"]).await;
+    assert!(stderr.contains("the station says"), "{stderr}");
+    assert!(stderr.contains("station's clock looks wrong"), "{stderr}");
+
+    // A wallet that never heard it cannot tell which is wrong.
+    let (fresh, member) = init_wallet(dir.path(), "fresh", &h.station_addr).await;
+    h.station.clock().set(now_secs());
+    pair_and_confirm(&h, &fresh, &member).await;
+    h.station.clock().set(now_secs() + 86_400);
+    let stderr = wfail(&fresh, Some(PASS), &["sync"]).await;
+    assert!(stderr.contains("the station says"), "{stderr}");
+    assert!(stderr.contains("cannot tell which"), "{stderr}");
+    h.shutdown().await;
+}

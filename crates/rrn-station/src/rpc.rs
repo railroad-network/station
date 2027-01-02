@@ -39,6 +39,11 @@ pub const PEER_NOT_ALLOWED: i32 = -32011;
 
 /// A write from a member whose allowance is used up (ADR-0054).
 pub const OVER_ALLOWANCE: i32 = -32012;
+
+/// A paired member's request was stamped too far from the station's clock.
+/// Sent only in the sealed reply beside the plain refusal (ADR-0008
+/// Clarification 2027-01-01).
+pub const CLOCK_SKEW: i32 = -32013;
 /// The constant message sent with [`PEER_NOT_ALLOWED`]; it names no address,
 /// method detail, or log state.
 pub const PEER_NOT_ALLOWED_MESSAGE: &str = "this address is not a configured replica";

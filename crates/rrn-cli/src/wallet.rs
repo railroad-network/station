@@ -131,6 +131,7 @@ const K_TRANSPORT_NONCE: &str = "transport_nonce";
 const K_NONCE_CURSOR: &str = "nonce_cursor";
 const K_REFUSED: &str = "refused_payments";
 const K_OPEN_PAYMENTS: &str = "open_payments";
+const K_STATION_TIME: &str = "station_time_seen";
 const K_CHAIN_STATE: &str = "chain_state";
 const K_LAST_SYNC_AT: &str = "last_sync_at";
 const K_INSTANCE_BINDING: &str = "instance_binding";
@@ -3029,16 +3030,9 @@ impl Wallet {
         for record in records {
             let id = Hash::from_hex(record)
                 .map_err(|_| anyhow!("station returned a malformed record id {record:?}"))?;
-            let nonce = self.next_transport_nonce(now_millis())?;
-            let served = client
-                .call(
-                    keypair,
-                    "signed_record",
-                    &json!({ "id": record }),
-                    nonce,
-                    now(),
-                )
-                .await;
+            let served = self
+                .send(client, keypair, "signed_record", &json!({ "id": record }))
+                .await?;
             proofs.push(match served {
                 Ok(served) => proof::open(&served, &id, &station, &expected),
                 // The one answer for a record that is not this member's to read.
@@ -3341,16 +3335,10 @@ impl Wallet {
         self.remember_delivery(Hash::of(&bundle_bytes), None)?;
         // Call the raw client here (not the anyhow-mapping helper) so the typed
         // READ_REPLICA method error can be recognized and re-couriered.
-        let nonce = self.next_transport_nonce(now_millis())?;
-        let result = client
-            .call(
-                &keypair,
-                "bundle_submit",
-                &json!({ "bundle_hex": hex(&bundle_bytes) }),
-                nonce,
-                now(),
-            )
-            .await;
+        let params = json!({ "bundle_hex": hex(&bundle_bytes) });
+        let result = self
+            .send(&client, &keypair, "bundle_submit", &params)
+            .await?;
         let result = match result {
             Ok(v) => v,
             Err(ChannelClientError::Method { code, .. })
@@ -3720,11 +3708,38 @@ impl Wallet {
         method: &str,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let nonce = self.next_transport_nonce(now_millis())?;
-        client
-            .call(keypair, method, params, nonce, now())
-            .await
+        self.send(client, keypair, method, params)
+            .await?
             .map_err(|e| self.channel_error(e))
+    }
+
+    /// Sends one live request and remembers the time the station signed in an
+    /// answer it accepted.
+    async fn send(
+        &self,
+        client: &ChannelClient,
+        keypair: &Keypair,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<Result<serde_json::Value, ChannelClientError>> {
+        let nonce = self.next_transport_nonce(now_millis())?;
+        let answer = client.call(keypair, method, params, nonce, now()).await;
+        if let Some(at) = client.station_time() {
+            let seen = self.station_time_seen()?.map_or(at, |seen| seen.max(at));
+            WalletMeta::new(&self.db).set(&self.station_time_key()?, &seen.to_string())?;
+        }
+        Ok(answer)
+    }
+
+    fn station_time_key(&self) -> Result<String> {
+        Ok(format!("{K_STATION_TIME}:{}", self.pin_address()?))
+    }
+
+    /// The latest time the pinned station has signed for this wallet.
+    fn station_time_seen(&self) -> Result<Option<i64>> {
+        Ok(WalletMeta::new(&self.db)
+            .get(&self.station_time_key()?)?
+            .and_then(|at| at.parse().ok()))
     }
 
     /// Maps a channel-client error for the member. A stale transport nonce
@@ -3733,6 +3748,12 @@ impl Wallet {
     /// signing until a sync re-anchors it.
     fn channel_error(&self, e: ChannelClientError) -> anyhow::Error {
         match e {
+            ChannelClientError::ClockSkew {
+                station_time: Some(station),
+            } => match self.station_time_seen() {
+                Ok(seen) => anyhow!(clock_advice(now(), station, seen)),
+                Err(e) => e,
+            },
             ChannelClientError::StaleNonce => {
                 // A home already known to be old keeps that reason.
                 if let Err(e) = self.demote(UnknownReason::StaleTransportNonce) {
@@ -5099,6 +5120,34 @@ fn offline_error() -> anyhow::Error {
     )
 }
 
+/// What to tell a member whose request the station refused for its time.
+/// `seen` is the latest time the station had signed for this wallet before.
+fn clock_advice(mine: i64, station: i64, seen: Option<i64>) -> String {
+    let skew = rrn_station::rpc_envelope::TIMESTAMP_SKEW_SECS;
+    let verdict = match seen {
+        Some(seen) if station.saturating_add(skew) < seen => format!(
+            "The station's clock looks wrong: it has told this wallet it was {}, later than it \
+             says now. Tell whoever runs it. If they have just set it right, check this \
+             computer's clock instead.",
+            refused::utc(seen)
+        ),
+        Some(seen) if mine.saturating_add(skew) < seen => format!(
+            "This computer's clock looks wrong: the station has already said it was {}. Set it \
+             and try again.",
+            refused::utc(seen)
+        ),
+        _ => "This wallet cannot tell which is wrong. Check this computer's date, time and time \
+              zone first; if they are right, tell whoever runs your station."
+            .to_string(),
+    };
+    format!(
+        "your station refused this: this computer's clock and the station's are more than five \
+         minutes apart. This computer says {}, the station says {}. {verdict}",
+        refused::utc(mine),
+        refused::utc(station)
+    )
+}
+
 /// Maps a channel-client error to an anyhow error, with a friendlier line for
 /// the pairing-not-confirmed case.
 fn map_channel_error(e: ChannelClientError) -> anyhow::Error {
@@ -5905,6 +5954,16 @@ fn named_record(requested: &str, case: &EquivocationCaseView) -> Result<Equivoca
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_clock_is_blamed_only_on_what_the_station_has_signed_before() {
+        let at = 1_800_000_000;
+        let said = |mine, station, seen| super::clock_advice(mine, station, seen);
+        assert!(said(at, at - 900, Some(at)).contains("station's clock looks wrong"));
+        assert!(said(at - 900, at, Some(at)).contains("This computer's clock looks wrong"));
+        assert!(said(at + 900, at, Some(at)).contains("cannot tell which"));
+        assert!(said(at - 900, at, None).contains("cannot tell which"));
+    }
+
     #[test]
     fn a_bundle_cut_short_takes_what_cannot_wait_only_from_waiting_payments() {
         use Standing::{Payment, PaymentWaiting, Tried, Untried};

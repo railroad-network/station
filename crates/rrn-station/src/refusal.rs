@@ -60,6 +60,17 @@ impl Refusal {
     }
 
     /// A member with no write allowance left (ADR-0054).
+    /// A member's request stamped too far from the station's clock, which
+    /// reads `station_time`.
+    pub fn clock_skew(station_time: i64) -> Self {
+        Self::new(
+            rpc::CLOCK_SKEW,
+            crate::rpc_envelope::ChannelError::StaleTimestamp.as_str(),
+        )
+        .explained_by(&StationReason::ClockSkew { station_time })
+    }
+
+    /// A member with no write allowance left (ADR-0054).
     pub fn over_allowance(message: impl Into<String>) -> Self {
         Self::new(rpc::OVER_ALLOWANCE, message)
     }

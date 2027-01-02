@@ -70,6 +70,10 @@ pub const REQUEST_HASH_TAG: &[u8] = b"rrn-channel-request-v2";
 /// signature.
 pub const RESPONSE_SIGN_TAG: &[u8] = b"rrn-channel-resp-v2";
 
+/// The HTTP header that carries, in hex, a sealed reply beside a plain refusal
+/// (ADR-0008 Clarification 2027-01-01).
+pub const SEALED_REPLY_HEADER: &str = "x-rrn-sealed-reply";
+
 /// How far a request's `timestamp` may sit from the station's clock, in seconds
 /// — the replay window. Matches the pairing skew ([`crate::pairing`]).
 pub const TIMESTAMP_SKEW_SECS: i64 = 300;
@@ -232,6 +236,26 @@ fn extract_pubkey(map: &dcbor::Map, key: &str) -> Result<PublicKey, dcbor::Error
     PublicKey::from_bytes(bytes).map_err(|_| dcbor::Error::WrongType)
 }
 
+/// A channel request turned away before it reached a method.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejection {
+    /// Why, as anyone may be told.
+    pub error: ChannelError,
+    /// A reply only the member who signed the request can open, sent as
+    /// [`SEALED_REPLY_HEADER`]: the station's time, to a paired member whose
+    /// request was out of time. Nothing for any other reason.
+    pub sealed: Option<Vec<u8>>,
+}
+
+impl From<ChannelError> for Rejection {
+    fn from(error: ChannelError) -> Self {
+        Rejection {
+            error,
+            sealed: None,
+        }
+    }
+}
+
 /// A method-level error inside a [`ResponseEnvelope`]: a JSON-RPC-style code, a
 /// human-readable message, and, where a member can act on it, a stable `reason`
 /// (ADR-0037 §1, `docs/spec/rpc-error-reasons.md`).
@@ -273,6 +297,11 @@ pub struct ResponseEnvelope {
     /// checked like `recipient`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_hash: Option<String>,
+    /// The station's clock when it signed the reply, Unix seconds. A client
+    /// keeps the latest it has seen: a station that later says an earlier time
+    /// has had its clock go back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station_time: Option<i64>,
     /// The method result as a JSON string on success; absent on failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
@@ -310,6 +339,7 @@ impl ReplyBinding {
             nonce: self.nonce,
             recipient: Some(crate::core::hex(&self.recipient.to_bytes())),
             request_hash: Some(crate::core::hex(&self.request_hash)),
+            station_time: None,
             result,
             error,
         }

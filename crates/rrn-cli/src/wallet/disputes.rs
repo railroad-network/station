@@ -622,17 +622,6 @@ impl Wallet {
         Ok((self.client()?, self.unlock()?))
     }
 
-    async fn send(
-        &self,
-        client: &ChannelClient,
-        keypair: &Keypair,
-        method: &str,
-        params: serde_json::Value,
-    ) -> Result<Result<serde_json::Value, ChannelClientError>> {
-        let nonce = self.next_transport_nonce(now_millis())?;
-        Ok(client.call(keypair, method, &params, nonce, now()).await)
-    }
-
     /// A failed dispute read, or a refused write, in words that say what to do.
     fn told(&self, e: ChannelClientError) -> anyhow::Error {
         match e {
@@ -657,7 +646,7 @@ impl Wallet {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        self.send(client, keypair, method, params)
+        self.send(client, keypair, method, &params)
             .await?
             .map_err(|e| self.told(e))
     }
@@ -672,13 +661,13 @@ impl Wallet {
         params: serde_json::Value,
         tx_id: &str,
     ) -> Result<()> {
-        match self.send(client, keypair, method, params).await? {
+        match self.send(client, keypair, method, &params).await? {
             Ok(_) => Ok(()),
             Err(
                 e @ (ChannelClientError::Method { .. }
                 | ChannelClientError::NotPaired
                 | ChannelClientError::StaleNonce
-                | ChannelClientError::ClockSkew),
+                | ChannelClientError::ClockSkew { .. }),
             ) => Err(self.told(e)),
             Err(e) => bail!(
                 "no usable answer came from your station ({}), so this may or may not have \
@@ -737,7 +726,7 @@ impl Wallet {
         let tx_id = hex(&bytes);
         // The read answers an outsider and an unknown id alike, with no code.
         let reply = match self
-            .send(client, keypair, "dispute", json!({ "tx_id": tx_id }))
+            .send(client, keypair, "dispute", &json!({ "tx_id": tx_id }))
             .await?
         {
             Ok(reply) => reply,
