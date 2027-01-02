@@ -1242,3 +1242,29 @@ fn a_loop_device_on_its_way_out_does_not_stop_a_reopen() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn a_restore_awaiting_review_is_migrated_and_still_awaits_it() {
+    use rrn_station::restore_review::{is_pending, RESTORE_REVIEW_FILE};
+    use rrn_station::storage::admin;
+    require_dmcrypt();
+    let (_kps, holders) = holder_set(3);
+    let work = tempfile::tempdir().unwrap();
+    let boot = work.path().join("boot");
+    rrn_station::Station::init(&boot, "old-pass").unwrap();
+    std::fs::write(boot.join(RESTORE_REVIEW_FILE), b"{}").unwrap();
+    let _vol = TestVolume::at(work, boot.clone());
+
+    admin::encrypt_in_place(&boot, "old-pass", "new-pass", &holders, 2, &mut |_| Ok(())).unwrap();
+
+    let encrypted = admin::status(&boot).unwrap().encrypted.unwrap();
+    assert!(
+        is_pending(Path::new(&encrypted.state_dir)),
+        "members would be let in before the review"
+    );
+    assert!(
+        !boot.join(RESTORE_REVIEW_FILE).exists(),
+        "the list of members' keys stayed outside the volume"
+    );
+}

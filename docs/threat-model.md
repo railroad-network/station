@@ -2898,7 +2898,8 @@ core, a panic restarts the station (see the denial-of-service entry below).
   commands that shut one out. Where a forced restore replaces station files that
   are still readable, keys they had unpaired or ended are marked. The operator
   lifts the hold with `station restore-review --confirm`, which is refused while
-  a restore is half done; `station encrypt-in-place` refuses until then.
+  a restore is half done. `station encrypt-in-place` moves a pending review into
+  the volume with the ledger, where it goes on holding members out.
 - *Residual:* the station cannot know what it has forgotten, so on a new machine
   nothing is marked and the operator works from memory. The list names keys, not
   people. A confirmation is not checked against anything. A new pairing is still taken
