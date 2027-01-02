@@ -2488,9 +2488,14 @@ reaches it, its payer can void it by using its number for another record.
 member sent, so the wallet never signs a close of its member's own payment. Both
 ask first. The wallet refuses to sign a yes while its outbox holds a no to the
 same proposal, and the reverse, and for one answered by its id it first asks the
-station whether it is still waiting. *Residual:* one read from a file
-(`--from`) has the outbox alone, which drops what has been delivered and never
-held what another copy or the phone signed. A copy of an abandoned answer that
+station whether it is still waiting. A station restored from a backup lists as
+waiting again what it was answered since: there the wallet sends a no or a
+take-back again, lets the member answer differently, and asks before a yes to
+anything a station once took a no to. *Residual:* one read from a file
+(`--from`) has no station's list, only the outbox, which drops what has been
+delivered and never held what another copy or the phone signed, and the
+wallet's note of a delivered no. A receipt from before a restore also settles a
+resent no or take-back that was never sent; giving the answer again sends it. A copy of an abandoned answer that
 was already carried can still arrive. Of two answers, the first the station
 admits stands.
 
