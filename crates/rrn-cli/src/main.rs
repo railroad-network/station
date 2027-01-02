@@ -1506,7 +1506,7 @@ async fn cmd_governance(
             emit(fmt, &v, |v| {
                 Ok(format!(
                     "{}{}",
-                    render_dropped_charter(&v["dropped"]),
+                    render_dropped_charter(v),
                     render_pending_charter(v)
                 ))
             })
@@ -2045,10 +2045,14 @@ fn i(v: &serde_json::Value, key: &str) -> Option<i64> {
 
 // --- governance text rendering ----------------------------------------------
 
-fn render_dropped_charter(dropped: &serde_json::Value) -> String {
+fn render_dropped_charter(begun: &serde_json::Value) -> String {
+    let dropped = &begun["dropped"];
     if dropped.is_null() {
         return String::new();
     }
+    let names = |list: &serde_json::Value, who: &serde_json::Value| {
+        list.as_array().is_some_and(|l| l.contains(who))
+    };
     let signed = dropped["signed_founders"]
         .as_array()
         .cloned()
@@ -2061,14 +2065,17 @@ fn render_dropped_charter(dropped: &serde_json::Value) -> String {
     if signed.is_empty() {
         out.push_str("  nobody had signed it\n");
     } else {
-        out.push_str(
-            "  these founders had signed it. Their signatures do not count for the new one,\n  \
-             so tell them to read it and sign again:",
-        );
-        for a in signed {
-            out.push_str(&format!("\n    {}", a.as_str().unwrap_or("")));
+        out.push_str("  signed by, and no signature carries over:\n");
+        for who in &signed {
+            let next = if names(&begun["signed_founders"], who) {
+                "has signed the new one"
+            } else if names(&begun["founders"], who) {
+                "ask them to sign the new one"
+            } else {
+                "not a founder of the new one"
+            };
+            out.push_str(&format!("    {}  {next}\n", who.as_str().unwrap_or("")));
         }
-        out.push('\n');
     }
     out.push('\n');
     out
@@ -3211,6 +3218,32 @@ mod tests {
         assert_eq!(parse_points("1.50").unwrap(), 1.5);
         assert_eq!(parse_points("0").unwrap(), 0.0);
         assert_eq!(parse_points("3.50").unwrap(), 3.5);
+    }
+
+    #[test]
+    fn a_replaced_charter_says_who_still_has_to_sign() {
+        let said = render_dropped_charter(&serde_json::json!({
+            "founders": ["rrn1station", "rrn1bea"],
+            "signed_founders": ["rrn1station"],
+            "dropped": {
+                "community_id": "maple-stret",
+                "charter_hash": "abc",
+                "signed_founders": ["rrn1station", "rrn1bea", "rrn1gone"],
+            },
+        }));
+        let line = |who: &str| said.lines().find(|l| l.contains(who)).unwrap();
+        assert!(
+            line("rrn1station").ends_with("has signed the new one"),
+            "{said}"
+        );
+        assert!(
+            line("rrn1bea").ends_with("ask them to sign the new one"),
+            "{said}"
+        );
+        assert!(
+            line("rrn1gone").ends_with("not a founder of the new one"),
+            "{said}"
+        );
     }
 
     #[test]
