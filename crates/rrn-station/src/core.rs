@@ -23726,6 +23726,56 @@ mod tests {
         tx
     }
 
+    /// A payment `seller` has confirmed and nobody has contested.
+    fn confirmed_payment(
+        core: &mut Core,
+        payer: &Keypair,
+        seller: &Keypair,
+        nonce: u64,
+    ) -> TransactionId {
+        enroll(core, payer);
+        enroll(core, seller);
+        let now = core.clock.now();
+        let proposal = member_proposal(payer, seller, 10, nonce, now, now + 86_400);
+        let tx = proposal.payload.id;
+        AppendLog::new(&core.db)
+            .append(proposal.clone(), now)
+            .unwrap();
+        Engine::new(&core.db, core.station_keypair())
+            .submit_confirmation(member_confirmation(seller, &proposal, now), now)
+            .unwrap();
+        tx
+    }
+
+    fn a_core_awaiting_review() -> (Core, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("restore_review.json"), "{}").unwrap();
+        let core = test_core().with_restore_review(dir.path().to_path_buf());
+        core.clock.set(NOW);
+        (core, dir)
+    }
+
+    #[test]
+    fn nothing_moves_while_a_restore_awaits_review() {
+        let (mut core, dir) = a_core_awaiting_review();
+        let [payer, seller, disputer, other, provider, buyer] =
+            std::array::from_fn(|_| Keypair::generate());
+        confirmed_payment(&mut core, &payer, &seller, 0);
+        disputed_payment(&mut core, &disputer, &other, 0);
+        seed_daily_contract(&core, &provider, &buyer, 30, 0, 0);
+        core.clock.advance(20 * 86_400);
+
+        assert_eq!(core.do_sweep(), 0, "settled");
+        assert_eq!(core.do_resolve_disputes(), 0, "judged");
+        assert_eq!(core.do_charge_contracts(), 0, "charged");
+        call_err(&mut core, "dispute_resolve", serde_json::json!({}));
+
+        std::fs::remove_file(dir.path().join("restore_review.json")).unwrap();
+        assert_eq!(core.do_resolve_disputes(), 1);
+        assert!(core.do_sweep() >= 1);
+        assert!(core.do_charge_contracts() > 0);
+    }
+
     #[test]
     fn the_community_is_asked_only_when_a_vote_could_cancel() {
         let mut core = test_core();
