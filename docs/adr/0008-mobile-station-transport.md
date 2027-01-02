@@ -247,8 +247,8 @@ The transition in Part B, point 2, is over. The station answers a channel reques
 of version 2 only. It refuses any other version, 1 included, as
 `unsupported envelope version` (HTTP 400), before it checks the signature or uses
 up a nonce. No released app sends version 1. A test build of the app made before
-2026-12-27 does, and stops working, paired or not. The station produces no
-unbound reply, so that residual is closed.
+2026-12-28 does, and stops working even where it is already paired. The station
+produces no unbound reply, so that residual is closed.
 
 ## Alternatives Considered
 

@@ -127,7 +127,8 @@ pub enum ChannelClientError {
         got: u64,
     },
     /// The reply is station-signed but does not answer this request: it names
-    /// another member or another request, or carries another version.
+    /// another member or another request, lacks the binding, or carries another
+    /// version.
     #[error("station reply does not answer this request")]
     RequestMismatch,
     /// The station named a different identity than the one this wallet pinned —
