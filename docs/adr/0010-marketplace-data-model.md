@@ -545,6 +545,13 @@ A client that shows a contract with `may_leave_at_once` says that the reader may
 end it now with no notice and no fee, and why, and offers that even while a
 notice is running.
 
+## Clarification (2027-01-01) — an ended key is off the market
+
+A key whose enrollment has ended has nothing on offer, and the station admits no
+new listing, update, inquiry, yes or contract with it:
+[ADR-0049](0049-a-lost-key-is-retired-not-revoked.md), Clarification "what an
+ending takes off the market".
+
 ## Alternatives Considered
 
 - **Listings in a mutable SQLite table, log only the transactions.** The obvious

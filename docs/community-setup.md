@@ -509,7 +509,7 @@ There are two endings, and you have to say which:
 | | `--retire-key` | `--revoke-fake` |
 |---|---|---|
 | Use it for | A lost phone that cannot be recovered, a stolen one someone else can open (§4.3), someone who left, someone who died | A fake, or a second key for one person |
-| The key | Spends only what it holds, vouches for nobody, joins no electorate or jury pool drawn afterwards | The same |
+| The key | Spends only what it holds, vouches for nobody, joins no electorate or jury pool drawn afterwards, and has nothing on offer | The same |
 | The people it vouched for | **Keep their place** | Lose it, unless someone else's vouch holds them |
 | The people who vouched for it | Lose nothing | Lose standing |
 
@@ -519,6 +519,18 @@ again, how many established members remain, whether the founders would hold the
 vote again, and which open proposals the key can still vote on. `--yes` skips
 the question, for scripts. Read the list of vouches: one that was not the
 member's own stands after a retirement.
+
+**An ending also takes the key off the market.** Its listings leave browse and
+search, and nobody can start an inquiry or a regular service with it, say yes to
+one, or publish under it. Enrolling the key again brings back every listing that
+has not closed or expired meanwhile. Nothing is cancelled: a payment already
+accepted settles, a running service goes on being charged until somebody ends
+it, and **the key can still be paid and can still accept a payment that is
+waiting for it**.
+
+Before it asks, the command names the listings, the members with a payment to
+the key still waiting, and the other side of each running service. The station
+tells none of them, so note the names and tell them yourself.
 
 `--revoke-fake` is your statement, on the community's log, that the key is not
 a real, separate person. Use it only when that is what you mean.
@@ -1282,9 +1294,12 @@ seat listed in section 2.3. They can also still confirm payments to it, and
 contest or answer a dispute over its payments. Vouches made before you unpaired
 stand after a retirement; read the list the command shows.
 
-So tell members to stop paying the old address. Anyone paying it under a
-recurring contract may end it at once, with no notice and no fee: see
-*Contracts with someone you removed* in Part 5. If the member held recovery
+So tell members to stop paying the old address: the station still takes those
+payments, and the thief can still accept the ones waiting. The command that ends
+the key names who has one waiting and who has a running service with it. Anyone
+paying it under a recurring contract may end it at once, with no notice and no
+fee: see *Contracts with someone you removed* in Part 5. The old key's listings
+leave the market, and the member writes them again under the new key. If the member held recovery
 pieces for others (a member's key, the station key, the encrypted volume),
 tell those owners to set their circles up again (§4.2): the member no longer
 has the piece, and a thief who opens the wallet does.
@@ -1844,7 +1859,7 @@ week.
 When you end a member's enrollment, or a proven equivocation stands against
 them, the other side of each of their regular services may end it **at once,
 with no notice and no fee**. Nothing ends by itself, and the station tells
-nobody, so tell the other side.
+nobody, so tell the other side. The command that ends an enrollment names them.
 
 They end it the usual way: the end button on the phone, or `rrn
 terminate-contract <contract-id>` for one the station is in. `rrn show-contract`

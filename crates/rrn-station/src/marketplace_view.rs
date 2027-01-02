@@ -30,6 +30,7 @@
 use serde::Serialize;
 
 use rrn_identity::address::Address;
+use rrn_ledger::state::Enrollments;
 use rrn_marketplace::lifecycle::{CloseReason, ListingState};
 use rrn_marketplace::listing::{Frequency, Listing, ListingId, RecurringTerms, Surface};
 use rrn_marketplace::search::{SearchHit, SearchIndex, SearchQuery};
@@ -37,6 +38,7 @@ use rrn_reputation::model::ReputationBand;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
+use crate::enrollment_view::ended;
 use crate::reputation_view::band_name;
 
 /// The controlled category vocabulary, re-exported so a client can name it
@@ -274,24 +276,38 @@ pub fn search(
 /// the one place a stale cache would be read as authoritative, and the log is
 /// what ADR-0010 says is canonical. The provider's band comes from the snapshot
 /// cache as everywhere else.
+///
+/// A listing whose provider's enrollment is ended reads as closed by the
+/// station at the ending, with no close record on the log (ADR-0049).
 pub fn detail(
     db: &Database,
     listing_id: &ListingId,
     station: &rrn_crypto::keypair::PublicKey,
     now: i64,
     standing_max_age: i64,
+    enrollments: &Enrollments,
 ) -> rrn_marketplace::Result<Option<ListingDetailView>> {
     let log = AppendLog::new(db);
     let Some(state) = rrn_marketplace::lifecycle::compute_state(&log, listing_id, station, now)?
     else {
         return Ok(None);
     };
+    let state = match state {
+        ListingState::Active(listing) => match ended(enrollments, &listing.provider) {
+            Some(ending) => ListingState::Closed {
+                listing,
+                reason: CloseReason::StationCleanup,
+                closed_at: ending.at,
+            },
+            None => ListingState::Active(listing),
+        },
+        other => other,
+    };
     // `Draft` is the one state carrying no listing, and `compute_state` never
     // returns it (an absent listing is `None` above).
     let Some(listing) = state.listing() else {
         return Ok(None);
     };
-
     // Both of these are reads of derived caches/scans, and neither is worth
     // failing a detail view over: a provider with an unreadable snapshot still
     // has a listing to show. Fall back to what an unscored, unvouched provider

@@ -110,6 +110,8 @@ const ENTRIES: &[Entry] = &[
         "This station only shows records. Connect to your community’s main station to send this."),
     entry("station.listing_not_on_offer", &[INQUIRE],
         "This listing is no longer on offer."),
+    entry("station.member_ended", &[LIST, EDIT, INQUIRE, END_INQUIRY, SUBSCRIBE],
+        "A membership this needs has ended, so it can’t be done. Ask whoever runs your station."),
     entry("station.confirmation_needs_standing", &[CONFIRM],
         "Confirming a payment this large needs Member standing. Build your standing first."),
     entry("station.charter_already_published", &[SIGN_CHARTER],

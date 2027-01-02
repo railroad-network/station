@@ -197,3 +197,43 @@ is empty either way (§2), so it shows nobody enrolled, anchored or established.
 
 [ADR-0051](0051-vouching-for-a-fake-costs-standing.md) charges whoever vouched for a key revoked as a fake, until
 the key is enrolled again. The preview of §7 lists them.
+
+## Clarification (2027-01-01): what an ending takes off the market
+
+*In force with the change that appends this section.*
+
+§2 did not say what becomes of an ended key's place in the marketplace
+(ADR-0010). Its listings stayed on offer for good, and whoever held it could
+publish, say yes to an inquiry and be signed up to.
+
+1. **An ended key has nothing on offer.** Browse, search and matches leave its
+   listings out, and a listing's page reads as closed by the station
+   (`station_cleanup`) at the ending. Nothing is written: this is read from the
+   enrollment records, so enrolling the key again puts back every listing that
+   has not closed or expired meanwhile.
+2. **The station admits no new tie to it.** A listing, a listing update, an
+   inquiry, a yes to an inquiry or a contract is refused where either side's
+   enrollment is ended, on every door that takes one, as
+   `station.member_ended`; an inquiry on an ended provider's listing is refused
+   as one on any listing that is not on offer. The refusal says neither which
+   side nor which ending, and is not final: the same signed record is taken
+   once the key is enrolled again. This is asked at admission and never on
+   replay. Declines, messages, listing closes and contract terminations are
+   taken as before.
+3. **What the station had accepted from both sides when the key was ended
+   stands.** A confirmed payment settles, and a signed contract runs and charges
+   until a party ends it, which the other side may do at once (ADR-0010). A yes
+   to a recurring service that nobody has signed up to is not yet a contract: it
+   can be signed only if the key is enrolled again while the yes still stands.
+4. **Payments are not changed.** An ended key can still be paid, and can still
+   confirm a payment that waits for it.
+5. **The preview of §7 also lists** the titles of the listings the ending takes
+   off the market, the members with a payment to the key still waiting for a
+   yes, and the other parties of its running contracts. Each list is cut at 50
+   names and says how many there are.
+
+No signed record or fixture changes, and a replay derives the same ledger,
+contracts and standing. What is on offer is now derived from the enrollments
+too, and an older build would offer an ended key's listings again, so the schema
+version goes up with an empty migration. A replica reads nobody as ended (§8):
+it goes on showing the listings, and admits nothing.

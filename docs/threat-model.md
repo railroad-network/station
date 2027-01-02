@@ -1245,7 +1245,9 @@ could mint credit by generating throwaway keys, each taken to the floor
 - *What an unenrolled key can do:* receive; spend what it holds, including
   confirming a payment request within it; raise and answer disputes on its own
   transactions; return a certificate, and request one only against positive
-  settled headroom. It cannot go below zero or land a binding.
+  settled headroom. It cannot go below zero or land a binding. One whose
+  enrollment was ended also gets no new listing, inquiry, yes or contract
+  (below).
 - *Self-payments:* a proposal whose sender is its receiver is refused at the
   engine front door (`Error::SelfPayment`, receipt slug `rejected`, ADR-0038
   §7), on every door. One already on a log settles as before, with zero net
@@ -1311,6 +1313,21 @@ could mint credit by generating throwaway keys, each taken to the floor
   the key was ended and ask, and the writer refuses either without that
   agreement (`enroll_again`). *Residual:* the operator can say yes. A replica
   cannot tell, and pairs such a key to browse.
+- *Elevation of privilege — an ended key goes on trading.* Its listings stayed
+  on offer for good, and whoever held it could publish, say yes and be signed up
+  to. *Mitigation:* the station's views read the ending, so browse, search,
+  matches and the listing page show nothing of it on offer, and it admits no new
+  listing, update, inquiry, yes or contract with an ended key on either side.
+  The preview names the listings, the members with a payment to it still
+  waiting, and the other parties of its running contracts. *Residual:* payments
+  are unchanged: an ended key can still be paid, and whoever holds it can still
+  confirm a waiting payment, by paper too. A running contract charges until a
+  party ends it. A replica reads nobody as ended and shows the listings.
+- *Information disclosure — others learn that a membership ended.* A member with
+  one of its listings or an inquiry with it sees the listing closed by the
+  station, or is refused `station.member_ended`. *Mitigation:* the refusal says
+  neither which side it means nor how the key ended. *Residual:* accepted. A
+  refusal leaves no record, so nobody sees that it was tried.
 - *Tampering — two records alike.* A replica and a history verifier hold
   byte-identical entries once, so a key enrolled, ended and enrolled again
   within one second read as still ended there. *Mitigation:* no two records of a
@@ -3110,7 +3127,9 @@ credit and never delivers.
   `StationCleanup`. The station may attest to what happened with no party present
   (ADR-0005) but may never claim a member withdrew an offer, and the reason is
   inside the signed content, so the record itself carries which kind of authority
-  produced it. Both directions are enforced on write and again on replay.
+  produced it. Both directions are enforced on write and again on replay. The
+  page of an ended key's listing also reads `StationCleanup` with no close
+  record (ADR-0049): the station-signed ending is what it stands on.
 - *Residual risk:* a compromised station can still close listings as
   `StationCleanup` — a denial of service against its own members' discovery, but
   one that is attributable in the log and cannot be disguised as a member's
@@ -3163,7 +3182,9 @@ credit and never delivers.
   back out of the index takes its id from the row's primary key and never from
   the decoded bytes, because an updated listing deliberately keeps the id it was
   published under while its content moves on — trusting the recomputed id would
-  silently detach every edited listing from its own history.
+  silently detach every edited listing from its own history. The index leaves
+  out the listings of ended keys (ADR-0049), and is rebuilt whole at an ending
+  and at an enrolling again.
 - *Residual risk:* the tantivy index sits outside the SQLite transaction that
   writes the log, so the two **can** diverge — the cost ADR-0010 accepted
   knowingly when it chose tantivy over FTS5. Divergence degrades discovery until
@@ -6028,9 +6049,10 @@ label for a person; the correctness of the community a vouch is stamped into.
   has to ask the operator, whose only tool ends an enrollment.
 - **What a vouch's effect tells its giver.** The given rows of `list_vouches`
   carry `counts`, `waiting`, `not_enrolled` or `never` (ADR-0050), so a voucher
-  can learn that the enrollment of someone they vouched for has ended. Nobody
-  else is told, and received rows carry nothing. *Residual risk:* accepted; the
-  voucher named that person themself.
+  can learn that the enrollment of someone they vouched for has ended. Received
+  rows carry nothing. Members dealing with an ended key in the marketplace learn
+  it too ("Ending an enrollment"). *Residual risk:* accepted; the voucher named
+  that person themself.
 - **Disclosing the vouch social graph.** *Threat:* the read and push surfaces let
   one member enumerate *others'* vouch relationships — a privacy-sensitive social
   graph. *Mitigation (shipped):* the reads are **member-scoped
