@@ -43,7 +43,7 @@ impl From<Note> for CBOR {
     }
 }
 
-const SLUGS: [&str; 35] = [
+const SLUGS: [&str; 40] = [
     "bad-signature",
     "nonce-gap",
     "debt-floor",
@@ -78,6 +78,11 @@ const SLUGS: [&str; 35] = [
     "not-a-cosigner",
     "already-cosigned",
     "write-limit",
+    "not-a-proposer",
+    "too-many-open",
+    "no-emergency",
+    "charter-frozen",
+    "charter-changed",
     "rejected",
 ];
 

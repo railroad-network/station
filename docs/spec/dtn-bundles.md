@@ -281,6 +281,19 @@ table above (`rejected`, or `tx-closed` for a confirmation).
 | `not-a-cosigner` | `governance.proposal.cosigner_not_established` | final |
 | `already-cosigned` | `governance.proposal.already_cosigned` | final |
 | `write-limit` | `station.write_allowance_exhausted` | transient |
+| `not-a-proposer` | `governance.proposal.author_not_established` | transient |
+| `too-many-open` | `governance.proposal.too_many_open` | transient |
+| `no-emergency` | `governance.proposal.no_emergency` | transient |
+| `charter-frozen` | `governance.proposal.charter_frozen` | transient |
+| `charter-changed` | `governance.proposal.amendment_out_of_date` | final |
+
+A proposal is judged at each admission, so `not-a-proposer`, `too-many-open`,
+`no-emergency` and `charter-frozen` are transient: the same bytes can be admitted
+later. `no-emergency` answers an emergency measure with no emergency in force
+(ADR-0056); whoever holds the delivery keeps it and presents it again once one
+is. `charter-changed` answers an amendment whose place in the charter's lineage
+is taken. One written ahead of the charter in force is `rejected`, since it can
+still chain.
 
 The three window slugs are transient because the station's clock judges the
 window: one that ran ahead and is set back would admit the same record. `expired`

@@ -2202,11 +2202,25 @@ the sharpest capture lever in the system, so know exactly what it does:
   expires after 7 days. Every measure passed under it carries an enforced
   expiry. A community can also lift it early with the same supermajority.
 
-**What works today.** Neither the app nor `rrn wallet` can declare an emergency
-or co-sign one. Only the station's wallet can, so a declaration collects that one
-signature. It takes force only where the station is the sole founder (Option A,
-Part 3). Anywhere else the station refuses it, or it waits for signatures and
-expires. Do not count on emergency powers. The station's commands:
+**What works today.** The station takes a declaration, a co-signature and an
+early ending from a paired member's own device (ADR-0056), and from a carried
+delivery. Neither the app nor `rrn wallet` has a screen or command for them yet,
+so with the shipped tools only the station's wallet signs. A declaration then
+collects that one signature and takes force only where the station is the sole
+founder (Option A, Part 3). Anywhere else the station refuses it, or it waits for
+signatures and expires. Do not count on emergency powers.
+
+**Set the station's clock first.** A computer with no clock battery comes back
+from a power cut behind. Every window and expiry is read from its clock, and it
+refuses a phone whose clock differs from its own by more than five minutes.
+
+A member may have two declarations waiting. A measure is taken only while an
+emergency is in force, and must end after its own vote closes. `rrn paper ingest`
+answers `no-emergency` for one that came too early: keep the sheet and scan it
+again once an emergency is in force. A rehearsal is a real emergency, and counts
+toward the renewals and the 14-day limit.
+
+The station's commands:
 
 ```sh
 rrn governance emergency-declare "Flood — river road closed" "logistics" \
@@ -2218,7 +2232,8 @@ rrn governance emergency-lapse <declaration-hash>    # start an early lift; need
 rrn governance emergency-report            # afterwards: who declared, who signed, what passed
 ```
 
-`rrn governance emergency-status` is the console banner; `rrn status` and
+`rrn governance emergency-status` is the console banner. It lists every emergency
+in force and what waits for signatures, counted and not named. `rrn status` and
 `rrn whoami` carry the same `emergency` field in their `--format json` output
 (the plain text renderers do not print it). The app shows no banner. Read
 the report together when it is over; the design relies on that review being

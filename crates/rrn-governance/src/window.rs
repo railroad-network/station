@@ -116,10 +116,9 @@ pub fn compressed_emergency_window(admitted_at: i64, emergency_window_secs: i64)
 /// `admitted_at` under `charter`.
 ///
 /// `emergency_window_secs` is `Some` only for an [`Emergency`](ProposalKind::Emergency)
-/// proposal admitted while a declaration is active (ADR-0023 §3a): the window then
-/// compresses to that many seconds from admission. For every other case it is
-/// `None` and the ordinary [`window_for`] windows apply — so an `Emergency` proposal
-/// raised with no active declaration keeps its Phase-1 full window (ADR-0023 §1).
+/// proposal, which is admitted only while a declaration is active (ADR-0023 §3a,
+/// ADR-0056): the window then compresses to that many seconds from admission. For
+/// every other kind it is `None` and the ordinary [`window_for`] windows apply.
 pub fn build_window(
     station: &Keypair,
     proposal_id: ProposalId,

@@ -709,7 +709,8 @@ enum GovernanceCmd {
         /// The scope, required for `administrative_rule`.
         #[arg(long)]
         scope: Option<String>,
-        /// Unix seconds an `emergency` measure expires.
+        /// Unix seconds an `emergency` measure expires. Such a measure is taken
+        /// only while an emergency is in force, and must outlast its own vote.
         #[arg(long)]
         expires_at: Option<i64>,
     },
@@ -753,7 +754,8 @@ enum GovernanceCmd {
         /// The hex hash of the declaration whose emergency to end.
         declaration_hash: String,
     },
-    /// Show the active emergency (if any) and the full derived timeline.
+    /// Show the emergencies in force, what waits for signatures, and the full
+    /// derived timeline.
     EmergencyStatus,
     /// The post-emergency report: every activation, its co-signers, and the
     /// measures passed under it (ADR-0023 §6).
@@ -1685,21 +1687,38 @@ async fn cmd_governance(
     }
 }
 
-/// Renders the emergency status: the active emergency (if any) and the timeline.
+/// Renders the emergency status: every emergency in force, what waits for
+/// signatures, and the timeline.
 fn render_emergency_status(v: &serde_json::Value) -> String {
     let mut out = String::new();
-    match v.get("active") {
-        Some(a) if !a.is_null() => {
+    let in_force = v["in_force"].as_array().cloned().unwrap_or_default();
+    if in_force.is_empty() {
+        out.push_str("no active emergency\n");
+    }
+    for a in in_force {
+        out.push_str(&format!(
+            "ACTIVE emergency: {} — {}\n  scope: {}  expires_at: {}  renewals: {}\n",
+            a["declaration_hash"].as_str().unwrap_or(""),
+            a["reason"].as_str().unwrap_or(""),
+            a["scope"].as_str().unwrap_or(""),
+            a["scheduled_expiry"].as_i64().unwrap_or(0),
+            a["renewal_count"].as_u64().unwrap_or(0),
+        ));
+    }
+    for (list, what, id) in [
+        ("waiting_declarations", "declaration", "declaration_hash"),
+        ("waiting_endings", "request to end", "lapse_hash"),
+    ] {
+        for w in v[list].as_array().into_iter().flatten() {
             out.push_str(&format!(
-                "ACTIVE emergency: {} — {}\n  scope: {}  expires_at: {}  renewals: {}\n",
-                a["declaration_hash"].as_str().unwrap_or(""),
-                a["reason"].as_str().unwrap_or(""),
-                a["scope"].as_str().unwrap_or(""),
-                a["scheduled_expiry"].as_i64().unwrap_or(0),
-                a["renewal_count"].as_u64().unwrap_or(0),
+                "waiting {what}: {}\n  from {}  signed {} of {}  signs_until: {}\n",
+                w[id].as_str().unwrap_or(""),
+                w["author"].as_str().unwrap_or(""),
+                w["signed"].as_u64().unwrap_or(0),
+                w["needed"].as_u64().unwrap_or(0),
+                w["signs_until"].as_i64().unwrap_or(0),
             ));
         }
-        _ => out.push_str("no active emergency\n"),
     }
     let history = v["history"].as_array().cloned().unwrap_or_default();
     if !history.is_empty() {

@@ -5476,6 +5476,17 @@ fn next_step(reason: RefusalReason) -> Option<&'static str> {
             "you have already co-signed this proposal, so there is nothing more to send"
         }
         R::WriteLimit => WRITE_LIMIT_WORDS,
+        R::NotAProposer => "only members who can vote here may start a proposal",
+        R::TooManyOpen => {
+            "you have as many proposals open as one member may, so wait for one to close"
+        }
+        R::NoEmergency => {
+            "a measure waits for an emergency: keep it and send it again once one is in force"
+        }
+        R::CharterFrozen => "the charter can't be changed while an emergency is in force",
+        R::CharterChanged => {
+            "the charter has changed since this was written, so write it again from the new one"
+        }
         R::BadSignature
         | R::NonceGap
         | R::DebtFloor
