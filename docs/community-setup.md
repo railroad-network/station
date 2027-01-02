@@ -71,7 +71,7 @@ not optional homework for later — do it the same day you found the community.
 On Debian, Ubuntu or Raspberry Pi OS, first install the tools the build needs:
 
 ```sh
-sudo apt-get update && sudo apt-get install -y build-essential curl git
+sudo apt-get update && sudo apt-get install -y build-essential curl git rsync
 ```
 
 Install the Rust toolchain (from [rustup.rs](https://rustup.rs)):
@@ -106,7 +106,8 @@ sudo deploy/linux/install.sh
 
 [`deploy/linux/install.sh`](../deploy/linux/install.sh) copies both programs to
 `/usr/local/bin`, creates the account `railroad` that the station runs as, and
-installs the service that §1.4 starts. It starts nothing by itself. Now open a
+installs the service and the nightly backup timer that §1.4 starts. It starts
+nothing by itself. Now open a
 shell as that account:
 
 ```sh
@@ -322,7 +323,7 @@ station shell (`exit`), then store the passphrase and start the service:
 ```sh
 sudo sh -c 'umask 077; systemd-ask-password "Station passphrase:" > /etc/railroad/passphrase'
 sudo chown railroad /etc/railroad/passphrase
-sudo systemctl enable --now rrn-station
+sudo systemctl enable --now rrn-station rrn-backup.timer
 systemctl status rrn-station      # should say "active (running)"
 ```
 
@@ -333,6 +334,9 @@ it, `sudo systemctl reset-failed rrn-station && sudo systemctl restart rrn-stati
 refused while the station runs: `sudo systemctl stop rrn-station` first, and
 `sudo systemctl start rrn-station` afterwards. If the passphrase changed, store
 it again with the first two commands above before you start it.
+
+The timer backs the station up every night. Name the second place for its
+copies now (§4.1).
 
 That file holds the passphrase on disk, readable by root and by `railroad`,
 whose process holds the opened key anyway — an accepted pilot-grade trade-off so
@@ -927,6 +931,57 @@ Because the archive is encrypted, it is safe to copy anywhere convenient —
 a USB stick in a drawer, another machine, a cloud drive. What it is *not*
 safe to do is keep the only copy on the station machine itself.
 
+#### The nightly backup (Linux)
+
+The timer from §1.4 runs `station backup` at 02:30 every night, while the station
+serves, into `/var/lib/railroad/backups`. There is one file for each day of the
+month, such as `station-backup-day-07.rrnbak`. Nothing is deleted: a file is
+replaced a month later, and only by a newer complete one. A machine that was off
+at 02:30 backs up when it next starts. The script it runs is
+[`deploy/linux/backup.sh`](../deploy/linux/backup.sh). (If you set the service up
+before the timer existed: `sudo systemctl enable --now rrn-backup.timer`.)
+
+A backup that stays on the station machine is lost with it, and nothing is sent
+anywhere until you **name a second place**. Use one of these.
+
+*A drive mounted on this machine*, such as a USB stick that `railroad` can write
+to (§1.1). Add it to `/etc/fstab` with `uid=railroad,nofail`, so that it is back
+after a reboot:
+
+```sh
+echo 'RRN_BACKUP_COPY_TO=/mnt/stick' | sudo tee /etc/railroad/backup.conf
+```
+
+*Another machine you reach over SSH*, with `rsync` installed on it. The timer
+cannot type anything, so the key it logs in with has no passphrase:
+
+```sh
+sudo -u railroad -H ssh-keygen -t ed25519 -N ''        # press Enter at the file name
+sudo -u railroad -H ssh-copy-id <user>@<host>          # check the fingerprint; asks for that account's password
+sudo -u railroad -H ssh <user>@<host> mkdir -p rrn-backups
+echo 'RRN_BACKUP_COPY_TO=<user>@<host>:rrn-backups' | sudo tee /etc/railroad/backup.conf
+```
+
+Then run it once and look:
+
+```sh
+sudo systemctl start rrn-backup
+sudo -iu railroad rrn status     # last nightly backup: 0 h ago, copied to …
+```
+
+**When it fails**, `sudo journalctl -u rrn-backup -n 20` says why,
+`systemctl --failed` lists it, and `rrn status` goes on showing the age of the
+last backup that finished, marked `OVERDUE` after 36 hours. Nothing tells you
+unless you look, so look at `rrn status` every week.
+
+**What protects the copy.** The archive is encrypted under the station passphrase
+(and to the station key, for key recovery, §4.2), so the second place needs no
+encryption of its own. The passphrase is its only protection there: whoever holds
+a copy can try passphrases against it for as long as they like. Choose a long one
+and never keep it beside the copies. The SSH key on the station can also change
+or delete what is in that account, so use an account that holds nothing else, and
+now and then take a copy somewhere the station cannot reach.
+
 Restore checks that the archive was signed by this station's key and verifies
 every ledger entry before it replaces anything; a forged or damaged archive
 is refused and no file is replaced. Stop the station before you restore. Only
@@ -944,9 +999,10 @@ say), the station refuses to start until you run the same restore again with
 
 A pilot-grade routine:
 
-- **Weekly**, and additionally before any software upgrade: run
-  `station backup`, copy the archive off the machine.
-- **Keep the last three or four** archives, not just the newest.
+- **On Linux, the nightly backup** above, with a second place named.
+- **Without it, weekly by hand**: run `station backup`, copy the archive off the
+  machine, and keep the last three or four.
+- **Before any software upgrade**, run `station backup` too.
 - **Once, early on: rehearse the restore** into a scratch directory so you
   know it works and you know the passphrase does too:
 
@@ -1262,6 +1318,11 @@ volume, and `station backup` refuses a destination on the boot directory's
 filesystem or the root filesystem. You can also skip the service (`sudo
 systemctl disable rrn-station`) and type the passphrase at `station run` after
 each unlock.
+
+**The nightly backup** needs the same two lines, with `sudo systemctl edit
+rrn-backup`, and its local copies must stay off the root filesystem: add
+`RRN_BACKUP_DIR=<state-dir>/backups` as a line of `/etc/railroad/backup.conf`. It
+fails while the volume is locked.
 
 **Every boot from now on — the unlock ceremony.** After any power loss the
 station will not start until K holders help:
@@ -2168,6 +2229,7 @@ rrn governance charter            # the effective Charter
 
 # safety net
 station backup [--out <file>]     # encrypted archive; safe while running
+sudo systemctl start rrn-backup   # Linux: run the nightly backup now (§4.1)
 station restore <archive> [--force]
 station recovery setup --threshold K --holder <addr> …   # arm; prints shard QRs
 station recovery status | show-shard <addr>
