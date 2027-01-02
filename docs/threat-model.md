@@ -425,8 +425,9 @@ of committed writes.
   anything in it is changed.
 - *Residual:* only a change that adds a migration is caught, so a new record
   kind or rule without one is not. Builds from before this check open anything.
-  A replica older than its writer copies the newer records into a database it
-  still accepts: the schema version does not travel with the log.
+  A writer's handshake names its ledger's schema version, and a replica that
+  reads less pulls nothing and says so in `status`; one from before that check
+  copies the newer records into a database it still accepts.
 - *Residual risk:* the hash chain proves *integrity and order within one log*,
   not *uniqueness* — two replicas can still fork (conflicting valid chains).
   Within a community this cannot happen by construction, because only the
@@ -5022,6 +5023,16 @@ pipeline enforces.
   `/rpc` itself and prints the body of every other refusal, pairing included.
   It also prints the station address of a pairing offer that does not match its
   pin, before it checks the signature.
+- **Which clock is wrong.** *Threat:* a member refused for the time is sent to
+  fix the wrong clock, or a party on the path persuades them to set theirs to a
+  false one. *Mitigation (shipped):* a paired member whose request was out of
+  time gets the station's clock in a reply sealed to them, station-signed and
+  bound to that request, beside the unchanged refusal (ADR-0008, Clarification
+  2027-01-01); every sealed reply carries it, and `rrn wallet` keeps the latest
+  it has seen. Nobody else learns anything new. *Residual risk:* the station's
+  clock is what it is: a member can be told a wrong time truthfully, and a party
+  on the path can drop the header, which leaves the plain refusal. The phone app
+  does not read either yet.
 - **Redirects.** *Threat:* a host at the saved address redirects the request,
   and the client's platform sends it on to a URL of that host's choosing.
   *Planned mitigation (a client must):* not follow a redirect, and treat a 3xx

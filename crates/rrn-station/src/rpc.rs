@@ -39,6 +39,11 @@ pub const PEER_NOT_ALLOWED: i32 = -32011;
 
 /// A write from a member whose allowance is used up (ADR-0054).
 pub const OVER_ALLOWANCE: i32 = -32012;
+
+/// A paired member's request was stamped too far from the station's clock.
+/// Sent only in the sealed reply beside the plain refusal (ADR-0008
+/// Clarification 2027-01-01).
+pub const CLOCK_SKEW: i32 = -32013;
 /// The constant message sent with [`PEER_NOT_ALLOWED`]; it names no address,
 /// method detail, or log state.
 pub const PEER_NOT_ALLOWED_MESSAGE: &str = "this address is not a configured replica";
@@ -514,7 +519,8 @@ pub struct PeerStatus {
     pub address: String,
     /// Whether the most recent gossip round with this peer succeeded.
     pub reachable: bool,
-    /// Clock time (Unix seconds) of the last successful round, omitted if never.
+    /// Clock time (Unix seconds) of the last round that could copy from the
+    /// peer, omitted if never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_success_at: Option<i64>,
     /// Clock time (Unix seconds) this peer was last attempted, omitted if never.

@@ -296,8 +296,9 @@ opening the port to the internet. For an SSH tunnel, keep the writer's `listen`
 at the loopback default and tunnel to `127.0.0.1:7400` on the writer — the
 replica then arrives from loopback and needs no `replicas` entry. Over a VPN,
 list the replica's VPN address. Upgrade the writer and its replicas
-together — a replica and a writer on different versions cannot copy the chain,
-and the writer shows as unreachable in the replica's `rrn status`.
+together: one left behind may be unable to copy the chain. A replica that finds
+its writer records a newer ledger format stops copying it and says so at the top
+of `rrn status`: update the replica.
 
 **Upgrading from a release that kept one record per content.** Delete each
 replica's log and let it pull again from the start: stop the replica, remove

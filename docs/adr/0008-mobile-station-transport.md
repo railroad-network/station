@@ -250,6 +250,40 @@ up a nonce. No released app sends version 1. A test build of the app made before
 2026-12-28 does, and stops working even where it is already paired. The station
 produces no unbound reply, so that residual is closed.
 
+## Clarification (2027-01-01) — a paired member out of time is told the station's time
+
+A phone refused for its timestamp could not tell whether its own clock or the
+station's was wrong, and told its member to fix the phone's.
+
+1. **Who is told.** A request that opens, whose signature verifies, that names
+   this station, whose signer is paired, and whose `timestamp` is more than the
+   allowed skew from the station's clock. Every other refusal is as before and
+   carries nothing new: a caller the station does not know learns nothing here.
+2. **How.** The answer is the same `401` with the same text, and also the header
+   `x-rrn-sealed-reply`: lowercase hex of a reply sealed to the member, signed by
+   the station under the v2 reply tag and bound to the request (Part B). Its
+   error is code `-32013`, reason `station.clock_skew`, param `station_time`.
+3. **It is no verdict on the record.** Nothing was processed and the record
+   stays queued. The status and body are unchanged so that a client that does
+   not read the header goes on reading it that way. A sealed method error in a
+   `200` would read as the station refusing the record.
+4. **Every sealed reply** carries `station_time`, the station's clock when it
+   signed. A client keeps the latest it has seen from its station in a reply to
+   a request the station accepted. **The time in a refusal for the time does not
+   count:** it is the one in question. A later one that is more than the skew
+   earlier means the station's clock has gone back, or was fast before and has
+   been put right. A client whose own clock is more than the skew before the
+   latest it has seen is itself slow.
+   A client reads code `-32013` as a refusal for the time wherever the reply
+   reaches it, since whoever carries it chooses where, and never as a verdict on
+   a record.
+5. **Pairing is unchanged.** Whoever calls `/pair/start` is nobody the station
+   knows yet, so it gets the fixed text.
+
+A captured request replayed late draws a sealed reply that the replayer cannot
+open. The time itself is not secret: every HTTP response already carries it,
+unsigned, in its `Date` header.
+
 ## Alternatives Considered
 
 - **HTTPS with self-signed per-station certs, fingerprint-pinned at pairing**

@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{post, MethodRouter};
@@ -36,7 +36,7 @@ use tokio::sync::watch;
 use crate::core::{CoreHandle, SubscribeOutcome};
 use crate::edge::{Edge, EdgeLimits, LargePlace, SMALL_BODY_BYTES};
 use crate::pairing::{PairError, PairFinish, PairFinished, PairOffer, PairStart};
-use crate::rpc_envelope::ChannelError;
+use crate::rpc_envelope::{ChannelError, Rejection, SEALED_REPLY_HEADER};
 
 /// Request-body ceiling for the sealed channel. A `bundle_submit` carries a
 /// DTN bundle up to
@@ -189,13 +189,13 @@ async fn rpc(
     State(state): State<AppState>,
     Extension(large): Extension<Option<LargePlace>>,
     body: Bytes,
-) -> Result<Vec<u8>, (StatusCode, String)> {
+) -> Result<Vec<u8>, MemberRefusal> {
     let core = state.core.clone();
     state
         .edge
         .call(large, async move { core.rpc_request(body.into()).await })
         .await
-        .map_err(channel_refusal)
+        .map_err(MemberRefusal::from)
 }
 
 /// `POST /subscribe` — a paired mobile's long-poll for push updates.
@@ -212,7 +212,7 @@ async fn subscribe(
     State(state): State<AppState>,
     Extension(large): Extension<Option<LargePlace>>,
     body: Bytes,
-) -> Result<Vec<u8>, (StatusCode, String)> {
+) -> Result<Vec<u8>, MemberRefusal> {
     let core = &state.core;
     let arrived = {
         let core = core.clone();
@@ -222,7 +222,7 @@ async fn subscribe(
             .await
     };
     match arrived {
-        Err(e) => Err(channel_refusal(e)),
+        Err(e) => Err(e.into()),
         Ok(SubscribeOutcome::Ready(sealed)) => Ok(sealed),
         Ok(SubscribeOutcome::Waiting {
             member,
@@ -232,7 +232,7 @@ async fn subscribe(
             reported,
         }) => {
             let Some(mut place) = state.edge.park(member) else {
-                return Err(too_many_waiting());
+                return Err(too_many_waiting().into());
             };
             let mut tail = core.log_tail_watch();
             let hold = tokio::time::sleep(if past_end {
@@ -243,7 +243,7 @@ async fn subscribe(
             tokio::pin!(hold);
             loop {
                 tokio::select! {
-                    _ = &mut place.replaced => return Err(too_many_waiting()),
+                    _ = &mut place.replaced => return Err(too_many_waiting().into()),
                     _ = &mut hold => {
                         // Timeout: return a sealed empty heartbeat advancing the
                         // cursor. `None` here would only be a seal failure.
@@ -256,7 +256,8 @@ async fn subscribe(
                             None => Err((
                                 StatusCode::SERVICE_UNAVAILABLE,
                                 "could not seal subscribe reply".to_string(),
-                            )),
+                            )
+                                .into()),
                         };
                     }
                     changed = tail.changed() => {
@@ -265,7 +266,8 @@ async fn subscribe(
                             return Err((
                                 StatusCode::SERVICE_UNAVAILABLE,
                                 "station unavailable".to_string(),
-                            ));
+                            )
+                                .into());
                         }
                         if let Some(sealed) = core
                             .poll_events(member, last_seen, binding, reported, false)
@@ -291,6 +293,43 @@ fn too_many_waiting() -> (StatusCode, String) {
 
 fn channel_refusal(e: ChannelError) -> (StatusCode, String) {
     (channel_status(e), e.as_str().to_string())
+}
+
+struct MemberRefusal {
+    status: StatusCode,
+    reason: String,
+    sealed: Option<Vec<u8>>,
+}
+
+impl From<(StatusCode, String)> for MemberRefusal {
+    fn from((status, reason): (StatusCode, String)) -> Self {
+        MemberRefusal {
+            status,
+            reason,
+            sealed: None,
+        }
+    }
+}
+
+impl From<Rejection> for MemberRefusal {
+    fn from(rejection: Rejection) -> Self {
+        MemberRefusal {
+            sealed: rejection.sealed,
+            ..channel_refusal(rejection.error).into()
+        }
+    }
+}
+
+impl IntoResponse for MemberRefusal {
+    fn into_response(self) -> Response {
+        let mut headers = HeaderMap::new();
+        if let Some(sealed) = self.sealed {
+            let value = HeaderValue::from_str(&crate::core::hex(&sealed))
+                .expect("hex is a valid header value");
+            headers.insert(SEALED_REPLY_HEADER, value);
+        }
+        (self.status, headers, self.reason).into_response()
+    }
 }
 
 /// Maps a [`ChannelError`] to the HTTP status the mobile sees. Authentication
