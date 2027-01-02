@@ -250,6 +250,7 @@ pub fn boot_dir_plaintext_leftovers(boot_dir: &Path) -> Vec<std::path::PathBuf> 
         RETICULUM_DIR.to_string(),
         LISTING_INDEX_DIR.to_string(),
         RESTORE_MARKER_FILE.to_string(),
+        crate::restore_review::RESTORE_REVIEW_FILE.to_string(),
     ];
     let mut found: Vec<_> = names
         .into_iter()
@@ -480,13 +481,6 @@ mod linux {
         }
 
         crate::backup::refuse_interrupted_restore(data_dir)?;
-        if crate::restore_review::is_pending(data_dir) {
-            bail!(
-                "a restore is waiting to be reviewed, and migrating would drop the review: run \
-                 `station restore-review --confirm` before `station encrypt-in-place`"
-            );
-        }
-
         // Source (plaintext) and destination (encrypted) layouts. Build the encrypted
         // layout on the *canonical* (absolute) data dir so the `state_dir`/
         // `container_path` written into config.toml are absolute: `Layout::resolve` at
@@ -617,14 +611,15 @@ mod linux {
         if plain.paired_path().exists() {
             copy_private(&plain.paired_path(), &enc.paired_path()).context("move paired list")?;
         }
-        let confirmed = data_dir.join(crate::restore_review::RESTORE_CONFIRMED_FILE);
-        if confirmed.exists() {
-            copy_private(
-                &confirmed,
-                &enc.state_dir()
-                    .join(crate::restore_review::RESTORE_CONFIRMED_FILE),
-            )
-            .context("move the restore confirmation")?;
+        for name in [
+            crate::restore_review::RESTORE_REVIEW_FILE,
+            crate::restore_review::RESTORE_CONFIRMED_FILE,
+        ] {
+            let file = data_dir.join(name);
+            if file.exists() {
+                copy_private(&file, &enc.state_dir().join(name))
+                    .with_context(|| format!("move {name} inside"))?;
+            }
         }
         if plain.recovery_path().exists() {
             copy_private(&plain.recovery_path(), &enc.recovery_path())

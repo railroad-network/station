@@ -890,12 +890,12 @@ good, and no command takes the seat away. So where the Charter names three, one
 lost key leaves one person to co-sign where two are needed, and where it names
 four, two where three are needed. Such a community can publish no proposal
 until other members become established, which takes at least 49 days. Five
-survive one lost key, not two. The station's own address, if you add it so that
-proposals can be started (below), is one of those names: then five people and
-the station survive two lost keys, and four and the station only one. Name five
-people all the same, so that one lost phone does not leave you leaning on the
-operator. Have each founder set up their recovery circle at once (§2.2), so
-that a lost phone need not mean a lost key.
+survive one lost key, not two. The station's own address, if you add it
+(below), is one of those names, and co-signs only when the operator does it at
+the station: then five people and the station survive two lost keys, and four
+and the station only one. Name five people all the same, so that one lost phone
+does not leave you leaning on the operator. Have each founder set up their
+recovery circle at once (§2.2), so that a lost phone need not mean a lost key.
 
 **Vouch early.** A vouch from someone who has no standing yet waits, and
 starts by itself once they are vouched for and reach 2.0 (ADR‑0050), so nobody
@@ -953,9 +953,8 @@ also show up in `station list-mobiles`. Including the station's own address
 makes it co-sign immediately — leave it out for an all-phones founding. The
 station keeps its grace seat if you include it, but it is never a root of
 trust, so it does not count toward the people who can anchor new members.
-Leave it out, though, and nobody can start a proposal (below). Include it,
-and whoever runs the station writes the proposals and holds a founder's seat
-while grace lasts.)
+Include it only if the operator should be able to propose from the station;
+whoever runs it then holds a founder's seat while grace lasts.)
 
 Each phone-holding founder then opens the app: **Community → Governance**
 shows a *"Sign the founding charter"* nudge. They review the Charter — it
@@ -985,12 +984,13 @@ it again.
 Once the Charter is ratified, `--replace` is refused: a Charter changes only by
 amendment.
 
-**Starting a proposal.** No member can: neither the app nor `rrn wallet` has a
-way. Only the operator can, at the station, with `rrn governance propose`, and
-only while the station's own wallet is a voter, which means the Charter names it
-as a founder and fewer than three members are established. No tool writes a
-Charter amendment. Members co-sign a proposal in the app, and vote in the app or
-with `rrn wallet`. For disputes, see *A disputed payment* in Part 5.
+**Starting a proposal.** A member who can vote starts a rule in the app, either
+a statute or an administrative rule, and members co-sign and vote there. `rrn
+wallet` can vote, and cannot start or co-sign one. The operator can propose at
+the station with `rrn governance propose`, while the station's own wallet is a
+voter, which means the Charter names it as a founder and fewer than three
+members are established. No tool writes a Charter amendment, and the app does
+not co-sign or vote on one. For disputes, see *A disputed payment* in Part 5.
 
 ---
 
@@ -1548,21 +1548,69 @@ A refresh gives every holder a brand-new shard and makes old and new shards
 **not** change the underlying volume key, though, so a *full quorum of the former
 holders*, acting together, could still reconstruct it. If you need to lock former
 holders out completely (not just re-key who cooperates going forward), rotate the
-key onto a **new** container — `encrypt-in-place` refuses to run on a station that
-is already encrypted, so the rotation is a fresh migration:
+key onto a **new** container. `encrypt-in-place` refuses a station that is
+already encrypted, so a rotation is a fresh migration of a copy of the open
+volume. Nothing is restored from a backup, so no member's time to contest a
+payment starts again. Stop the station first, from your own shell:
 
 ```sh
-station unlock && station backup --out /media/<usb>/rotate.rrnbak   # while still unlocked
-station restore /media/<usb>/rotate.rrnbak --data-dir /path/to/fresh # a fresh, plaintext dir
-station --data-dir /path/to/fresh encrypt-in-place \
-    --holder … --holder … --threshold 3               # new holders, new VMK
-cp <old-boot-dir>/config.toml /path/to/fresh/          # backups omit the boot config
+sudo systemctl stop rrn-station rrn-backup.timer rrn-backup.service
 ```
 
-Then move the fresh dir into place and **physically destroy the old media** — on the
-same SD card the restore step re-writes the plaintext ledger, and secure erase is
-unreliable on flash. Only after this do the former holders' shards protect a key that
-no longer opens anything.
+Then, in the station shell, with the volume unlocked (`station status` says;
+`station unlock` if it is not):
+
+```sh
+station backup --out /mnt/stick/rotate.rrnbak     # in case; removable media
+mkdir -m 700 ~/fresh
+find ~/.railroad/station/state -mindepth 1 -maxdepth 1 \( -name station.db -o -name station.db-wal -o -name station.db-shm -o -name station.db-journal -o -name wallet.rrnwallet -o -name paired_mobiles.json -o -name recovery.rrnrecovery -o -name reticulum -o -name 'restore_*.json' \) -exec cp -a -t ~/fresh {} +
+station --data-dir ~/fresh encrypt-in-place \
+    --holder … --holder … --holder … --holder … --holder … --threshold 3   # new holders
+cp ~/.railroad/station/config.toml ~/fresh/       # the boot config
+```
+
+The `find` line copies only what `encrypt-in-place` moves inside: not the
+passphrase file, and not the old holders' package.
+
+These steps assume the default paths. If you set `state_dir`, use yours in the
+`find` line. If you set `container_path`, remove that line from
+`~/fresh/config.toml` after the `cp`, or the station opens the old container
+with the new key; and delete the old container file yourself at the end, or the
+former holders can still open it. If the new set needs a different number of
+holders, change `threshold` under `[storage.encrypted]` in
+`~/fresh/config.toml` to match.
+
+If you stop before you have typed the address (Ctrl-D), remove the copy before
+you start the station again, and later begin again from the top:
+
+```sh
+find ~/fresh -type f -exec shred -u {} +; rm -r ~/fresh
+```
+
+**Lock both volumes before you move anything: `sudo reboot`.** To move a data
+directory while its volume is open can write the ledger to the disk unencrypted,
+or leave a station that will not start. Then, in the station shell, put the new
+directory where the old one was, and unlock it with the **new** holders:
+
+```sh
+mv ~/.railroad/station ~/station-old
+mv ~/fresh ~/.railroad/station
+station unlock
+```
+
+Store the new passphrase inside the new volume (*Where the passphrase lives*,
+above), then `sudo systemctl start rrn-station rrn-backup.timer`. When the
+station runs on the new container, delete the old one. Until then the former
+holders can still open it.
+
+```sh
+rm -r ~/station-old
+```
+
+The copy wrote the ledger to this disk in the clear before it was encrypted, and
+secure erase is unreliable on flash. For a real threat model, move to a new card
+afterwards and **physically destroy the old one**, not while the station is on
+it.
 
 > **Backups under the encrypted profile** cover everything *inside* the container
 > (ledger, wallet, pairings), but not the boot-dir `config.toml` (peers, listen
@@ -1593,12 +1641,29 @@ What each profile actually checks:
   positive control proving the sweep works), the holder set is absent from the boot
   dir, and the LUKS header has zero keyslots.
 
-Recovering an **encrypted** station onto fresh hardware is a manual sequence, not
-something the drill runs for you: `station restore <archive>` (4.1) to get the
-ledger and wallet back, then `station encrypt-in-place` to provision a new
-keyslot-less container and re-arm the VMK to your (possibly changed) holder set,
-then the `station unlock` ceremony. The unlock ceremony and the ledger's
-durability across a remount are exercised by the `at-rest-dmcrypt` test lane.
+**Recovering onto new hardware** is a manual sequence, not something the drill
+runs for you. The archive holds no `config.toml`, and until `encrypt-in-place`
+the ledger is on the new disk in the clear. Install the software (§1.1), do the
+hardening and the sudoers rule above, and put the archive and your saved
+`config.toml` where `railroad` can read them (§1.1). Then, in the station shell:
+
+```sh
+station restore <archive>
+awk '/^\[/ {skip = /^\[storage/} !skip' <saved-config.toml> > ~/.railroad/station/config.toml
+station encrypt-in-place \
+    --holder … --holder … --holder … --holder … --holder … --threshold 3
+```
+
+The `awk` line copies your configuration without its `[storage]` sections, which
+describe a volume that does not exist yet. The restore's review goes into the new
+volume with the ledger, so members stay held out. Store the passphrase inside the
+volume and point the service at it (*Where the passphrase lives*), set the
+backup up again (*The nightly backup*, above, and §4.1), and start both with
+`sudo systemctl enable --now rrn-station rrn-backup.timer`. Last, do the
+review of §4.1: shut out again every key you had shut out, and only then `station
+restore-review --confirm`. Members' time to contest a payment runs from that
+moment (ADR-0055). Then run `station recovery setup` again, because a backup does
+not hold the station's key-recovery package.
 
 > **Heads-up for `systemd`:** under the encrypted profile `station run` exits
 > until the volume is unlocked (with `RRN_PASSPHRASE_FILE` inside the volume,
@@ -2293,13 +2358,12 @@ the sharpest capture lever in the system, so know exactly what it does:
   expires after 7 days. Every measure passed under it carries an enforced
   expiry. A community can also lift it early with the same supermajority.
 
-**What works today.** The station takes a declaration, a co-signature and an
-early ending from a paired member's own device (ADR-0056), and from a carried
-delivery. Neither the app nor `rrn wallet` has a screen or command for them yet,
-so with the shipped tools only the station's wallet signs. A declaration then
-collects that one signature and takes force only where the station is the sole
-founder (Option A, Part 3). Anywhere else the station refuses it, or it waits for
-signatures and expires. Do not count on emergency powers.
+**What works today.** A member who can vote asks for an emergency, signs one
+that waits and ends one in the app, which shows a banner while one is in force.
+`rrn wallet` cannot. Records signed on a member's device can also be carried.
+The station's wallet signs with the commands below. A temporary measure of the
+emergency kind can only be proposed at the station, so it needs the station's
+wallet to be a voter.
 
 **Set the station's clock first.** A computer with no clock battery comes back
 from a power cut behind. Every window and expiry is read from its clock, and it
@@ -2326,7 +2390,7 @@ rrn governance emergency-report            # afterwards: who declared, who signe
 `rrn governance emergency-status` is the console banner. It lists every emergency
 in force and what waits for signatures, counted and not named. `rrn status` and
 `rrn whoami` carry the same `emergency` field in their `--format json` output
-(the plain text renderers do not print it). The app shows no banner. Read
+(the plain text renderers do not print it). Read
 the report together when it is over; the design relies on that review being
 *possible*, not on it being compulsory.
 
@@ -2354,8 +2418,7 @@ members; four hours. Take a `station backup` first.
 - *One adversary* — briefed privately (below).
 - *Everyone else* — members who transact, vote, and try to break things.
 
-**Timeline.** There is no emergency step, because members cannot declare or
-co-sign one today (6.5).
+**Timeline.** The drill leaves emergencies out; 6.5 covers them.
 
 | Time | Phase | What happens |
 | --- | --- | --- |

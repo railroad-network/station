@@ -122,3 +122,27 @@ async fn a_replica_with_a_slow_clock_speaks_of_phones_only() {
     assert!(!said.contains("waiting times"), "{said}");
     assert!(!said.contains("already closed"), "{said}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_settlement_window_is_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "[network]\nlisten = \"127.0.0.1:0\"\n\n\
+         [mobile]\nadvertise = false\nlisten = \"127.0.0.1:0\"\n\n\
+         [settlement]\ntier1_window_seconds = 60\n",
+    )
+    .unwrap();
+    let station = Station::open(StationParams {
+        data_dir: dir.path().to_path_buf(),
+        passphrase: PASSPHRASE.into(),
+        clock: Clock::system(),
+    })
+    .await
+    .unwrap();
+
+    let said = warnings(&UnixClient::new(station.socket_path())).await;
+    assert!(said.contains("shorter than the default 86400"), "{said}");
+    station.shutdown().await;
+}
