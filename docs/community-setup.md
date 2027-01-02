@@ -348,7 +348,8 @@ security boundary, so do it face to face, reading the code aloud.
 > command-line wallet (§2.4, `rrn wallet pair`), which uses the same code. An app
 > built before 2026-12-28 cannot pair: it shows "pairing protocol v1 is retired;
 > update the app". Its 8-character code could be forged (security review finding
-> RRN-A-023).
+> RRN-A-023). One that is already paired stops working: the station refuses its
+> requests as `unsupported envelope version`.
 
 **On the phone:** after creating the wallet, the member taps **Join your
 community** (or later: Settings → Station pairing). The station appears in
