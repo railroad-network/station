@@ -213,8 +213,10 @@ pub struct Position {
 }
 
 /// `member`'s position as of `now`, at the end of `snapshot`'s prefix. The
-/// largest new debit [`check_floor`] admits is `balance_centi - committed_centi
-/// - floor_centi`, where that is above zero.
+/// largest new debit [`check_floor`] admits is what this gives, where it is
+/// above zero:
+///
+/// `balance_centi - committed_centi - floor_centi`
 pub fn position(
     snapshot: &LedgerSnapshot,
     member: &Address,
