@@ -895,6 +895,19 @@ rrn governance charter           # the effective Charter, once ratified
 When it flips to published, the phones' Governance screens show
 **Ratified** — your community exists.
 
+**Starting over before it is ratified.** For a typo, a wrong founder address or
+a founder who declines, run the whole `charter-begin` command again with the
+corrected values and `--replace`. It drops the pending Charter, prints who had
+signed it, and begins again. No signature carries over, so tell every founder to
+close the app's Charter screen, open it again, read the text and sign. If the
+app says the charter changed, they tap **Read the new version**. A founder
+station signs the new `body_hex`. The app does not show when a text was written,
+so a founder whose words did not change sees the same page and is asked to sign
+it again.
+
+Once the Charter is ratified, `--replace` is refused: a Charter changes only by
+amendment.
+
 **Starting a proposal.** No member can: neither the app nor `rrn wallet` has a
 way. Only the operator can, at the station, with `rrn governance propose`, and
 only while the station's own wallet is a voter, which means the Charter names it
@@ -2164,6 +2177,7 @@ station enroll --list             # the enrolled members, who is established, an
 
 # founding
 rrn governance charter-begin --community-id <id> --principle … --right … --founder <addr> …
+rrn governance charter-begin --replace …  # drop the unratified Charter and begin again
 rrn governance charter-status     # ceremony progress
 rrn governance charter            # the effective Charter
 

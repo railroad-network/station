@@ -3975,6 +3975,17 @@ channel.
   Phase 3.
 - *Residual risk:* a founder re-root is still selected over the whole log, not by
   position (the station refuses a second genesis).
+- *Threat (a dropped founding charter comes back):* the operator can drop a
+  pending charter and begin again (`charter-begin --replace`). The dropped one
+  stays on the log, and a founder may still hold it.
+- *Mitigation (shipped):* a signature is over one body. The station adds a
+  signature only to the latest pending charter, so the dropped one never gains
+  another, stays below its threshold and is skipped by every replay. Each new
+  pending charter has a later `created_at`, so two never have the same body even
+  when their text is the same. `--replace` is refused once a charter is adopted.
+- *Residual risk:* the operator can drop a pending charter at any time, and the
+  founders' protection is reading what they sign. The phone app does not show
+  when a charter was written, so a replacement with the same text looks the same.
 
 #### Founder key disclosure at multi-founder genesis
 
