@@ -368,7 +368,17 @@ fn remove_stranded_snapshots(data_dir: &Path) -> Result<()> {
 /// drop in this order, so the directory is gone before the hold is.
 struct Scratch {
     dir: tempfile::TempDir,
-    _in_use: std::fs::File,
+    _in_use: Hold,
+}
+
+struct Hold(std::fs::File);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        // Closing is not enough: a child that another thread is starting holds
+        // a copy of the file, and with it the lock, until it execs.
+        let _ = self.0.unlock();
+    }
 }
 
 /// Makes a scratch directory inside `data_dir`, holding a shared lock on
@@ -398,7 +408,7 @@ fn scratch_dir(data_dir: &Path) -> Result<Scratch> {
         .with_context(|| format!("create temp dir for db snapshot in {}", data_dir.display()))?;
     Ok(Scratch {
         dir,
-        _in_use: in_use,
+        _in_use: Hold(in_use),
     })
 }
 
