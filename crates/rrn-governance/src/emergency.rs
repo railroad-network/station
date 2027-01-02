@@ -117,11 +117,6 @@ pub const EMERGENCY_DECLARATION_TTL: i64 = EMERGENCY_DURATION_CEILING;
 /// enough to legislate a durable replacement through the full process (ADR-0023 §1).
 pub const EMERGENCY_MEASURE_GRACE: i64 = 7 * 86_400;
 
-/// Maximum `expires_at` beyond `voting_ends_at` for an Emergency-kind measure passed
-/// with **no** active declaration (the ordinary-path Emergency kind): 30 d, so it
-/// cannot be a permanent law either (ADR-0023 §1).
-pub const EMERGENCY_UNDECLARED_MEASURE_GRACE: i64 = 30 * 86_400;
-
 /// Hard ceiling on total active time across one proximity-derived chain: the whole
 /// ordinary time-to-effect (14 d). Whichever of this and the renewal count binds
 /// first ends the chain (ADR-0023 §4).
@@ -137,11 +132,11 @@ pub const EMERGENCY_COOLDOWN_SECS: i64 = 14 * 86_400;
 pub const MAX_CONSECUTIVE_RENEWALS_CEILING: u32 = 2;
 
 /// Discriminant in the `kind` field of an [`EmergencyDeclaration`]'s canonical CBOR.
-pub(crate) const DECLARATION_KIND: &str = "rrn.gov.emergency_declaration";
+pub const DECLARATION_KIND: &str = "rrn.gov.emergency_declaration";
 /// Discriminant in the `kind` field of an [`EmergencyCosign`]'s canonical CBOR.
 pub(crate) const COSIGN_KIND: &str = "rrn.gov.emergency_cosign";
 /// Discriminant in the `kind` field of an [`EmergencyLapse`]'s canonical CBOR.
-pub(crate) const LAPSE_KIND: &str = "rrn.gov.emergency_lapse";
+pub const LAPSE_KIND: &str = "rrn.gov.emergency_lapse";
 /// Discriminant in the `kind` field of an [`EmergencyActivated`]'s canonical CBOR.
 pub(crate) const ACTIVATED_KIND: &str = "rrn.gov.emergency_activated";
 /// Discriminant in the `kind` field of an [`EmergencyRefused`]'s canonical CBOR.
@@ -155,6 +150,10 @@ pub const MAX_REASON_BYTES: usize = 1024;
 
 /// Longest a declaration's scope may be admitted at, in bytes.
 pub const MAX_SCOPE_BYTES: usize = 200;
+
+/// Most declarations of one author that may wait for signatures at once
+/// (ADR-0056). The second allows for a mistake in the first.
+pub const MAX_WAITING_DECLARATIONS_PER_AUTHOR: usize = 2;
 
 /// A member's signed declaration that a community is in an emergency (ADR-0023 §2).
 ///
@@ -607,6 +606,19 @@ pub enum EmergencyError {
         /// The already-active declaration.
         declaration: Hash,
     },
+    /// The author already has [`MAX_WAITING_DECLARATIONS_PER_AUTHOR`]
+    /// declarations waiting for signatures.
+    #[error(
+        "author {author} already has {open} declarations waiting for signatures, the most is {max}"
+    )]
+    TooManyWaiting {
+        /// The author.
+        author: Address,
+        /// Their declarations still gathering signatures.
+        open: usize,
+        /// The limit.
+        max: usize,
+    },
     /// A reputation-scoring error while evaluating the electorate.
     #[error("reputation: {0}")]
     Reputation(#[from] rrn_reputation::Error),
@@ -704,23 +716,10 @@ pub struct ActiveEmergency {
 
 impl ActiveEmergency {
     /// Whether a record admitted at log position `seq` and station-admission
-    /// instant `admitted_at` falls under this emergency's active span: after
-    /// activation, at/before the scheduled expiry, and before any early lapse
-    /// (ADR-0023 §5). The lapse bound is a log **position** (replica-identical),
-    /// never a per-replica admission clock.
+    /// instant `admitted_at` falls under this emergency: after the activation in
+    /// log order, the same second included (ADR-0056), at or before the scheduled
+    /// expiry, and before any early lapse.
     pub fn governs(&self, admitted_at: i64, seq: u64) -> bool {
-        seq > self.activation_seq
-            && self.activation_instant < admitted_at
-            && admitted_at <= self.scheduled_expiry
-            && self.lapsed_at_seq.is_none_or(|lapse| seq < lapse)
-    }
-
-    /// Whether the §3b charter freeze holds for a record admitted at log position
-    /// `seq` and station-admission instant `admitted_at`: the span of
-    /// [`governs`](Self::governs), inclusive at the activation instant (ADR-0023
-    /// §3b, 2026-12-08 clarification). Write-door checks only; compression, the
-    /// electorate pin and replay use [`governs`](Self::governs).
-    pub fn freezes(&self, admitted_at: i64, seq: u64) -> bool {
         seq > self.activation_seq
             && self.activation_instant <= admitted_at
             && admitted_at <= self.scheduled_expiry
@@ -729,12 +728,8 @@ impl ActiveEmergency {
 
     /// Whether this emergency is in force *as a community-wide state* as of station
     /// instant `now`: activated at or before `now`, not past its scheduled expiry,
-    /// and not ended by a lapse. Unlike [`governs`](Self::governs) — which positions
-    /// a *record* strictly after activation — this is **inclusive** at the activation
-    /// instant, because the emergency is active from the moment it takes force. It is
-    /// a display/state predicate (status banners, action results), never used for
-    /// replay positioning, so the boundary difference cannot affect which window
-    /// governed a past vote.
+    /// and not ended by a lapse. It is a display/state predicate (status banners,
+    /// action results); [`governs`](Self::governs) positions a record.
     pub fn is_active_at(&self, now: i64) -> bool {
         self.lapsed_at_seq.is_none()
             && self.activation_instant <= now
@@ -1193,16 +1188,16 @@ fn derive_emergencies(
         // same activation position (the lapse answers to the same electorate and bar).
         let n = grace_electorate_asof(db, &founders, pin_time, activation_seq, station)?.len();
         let threshold = declaration_threshold(n, declaration_pct);
-        let lapsed_at_seq = lapse_boundary(
+        let lifts = lapse_signatures(
             &log,
             db,
             &founders,
             &act.declaration_hash,
             pin_time,
             activation_seq,
-            threshold,
             station,
         )?;
+        let lapsed_at_seq = crossing_seq(&lifts, threshold);
 
         seen_decls.insert(act.declaration_hash);
         chain_pairs.push((act.activation_instant, scheduled));
@@ -1224,10 +1219,8 @@ fn derive_emergencies(
     })
 }
 
-/// The log seq at which a lift for `decl_hash` crossed the supermajority (drawn from
-/// the emergency's own pinned electorate, §4), or `None` if no lift reached it.
-/// `threshold` is the emergency's own crossing threshold — the lift answers to
-/// exactly the same electorate and bar as the declaration.
+/// The distinct eligible signatures toward lifting the emergency of `decl_hash`,
+/// in log order, each with the seq it first appeared.
 ///
 /// Per the 2026-09-10 ADR-0023 clarification (option A), a lift's signatures are
 /// pooled **per emergency, not per lapse record**: every distinct eligible signer
@@ -1239,17 +1232,32 @@ fn derive_emergencies(
 /// is over signed records at fixed log positions and eligibility is judged at the
 /// emergency's pin, so it stays replica-deterministic (invariant 1); with a single
 /// lapse record it reduces to the earlier per-lapse crossing.
-#[allow(clippy::too_many_arguments)]
-fn lapse_boundary(
+fn lapse_signatures(
     log: &AppendLog,
     db: &Database,
     founders: &[Address],
     decl_hash: &Hash,
     pin_time: i64,
     pin_seq: u64,
-    threshold: usize,
     station: &PublicKey,
-) -> Result<Option<u64>, EmergencyError> {
+) -> Result<Vec<(u64, Address)>, EmergencyError> {
+    let mut seen = std::collections::HashSet::new();
+    let mut sigs: Vec<(u64, Address)> = Vec::new();
+    for (seq, addr) in all_lapse_signatures(log, decl_hash)? {
+        if !is_eligible_asof(db, founders, &addr, pin_time, pin_seq, station)? {
+            continue;
+        }
+        if seen.insert(addr) {
+            sigs.push((seq, addr));
+        }
+    }
+    Ok(sigs)
+}
+
+fn all_lapse_signatures(
+    log: &AppendLog,
+    decl_hash: &Hash,
+) -> Result<Vec<(u64, Address)>, EmergencyError> {
     // Pass 1: every self-signed lapse record for this declaration — collect its hash
     // (a valid co-sign target) and count its author as a candidate signature.
     let mut lapse_targets = std::collections::HashSet::new();
@@ -1269,7 +1277,7 @@ fn lapse_boundary(
         candidates.push((entry.seq, lapse.author));
     }
     if lapse_targets.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
     // Pass 2: every self-signed co-signature targeting any of those lapse records.
@@ -1286,22 +1294,8 @@ fn lapse_boundary(
         }
         candidates.push((entry.seq, cosign.signer));
     }
-
-    // Order by log position, then keep each distinct *eligible* signer at the first
-    // position it appears (a signer who both authored a lapse and co-signed another
-    // is counted once, at whichever came first). The crossing is the threshold-th.
     candidates.sort_by_key(|(seq, _)| *seq);
-    let mut seen = std::collections::HashSet::new();
-    let mut sigs: Vec<(u64, Address)> = Vec::new();
-    for (seq, addr) in candidates {
-        if !is_eligible_asof(db, founders, &addr, pin_time, pin_seq, station)? {
-            continue;
-        }
-        if seen.insert(addr) {
-            sigs.push((seq, addr));
-        }
-    }
-    Ok(crossing_seq(&sigs, threshold))
+    Ok(candidates)
 }
 
 // --- Public predicates ------------------------------------------------------
@@ -1322,28 +1316,14 @@ pub fn active_emergency_at(
         .find(|e| e.governs(admitted_at, seq)))
 }
 
-/// The emergency, if any, whose §3b charter freeze holds for a record admitted at
-/// station instant `admitted_at` and log position `seq` ([`ActiveEmergency::freezes`]).
-/// The earliest-activated one if several do.
-pub fn freezing_emergency_at(
-    db: &Database,
-    admitted_at: i64,
-    seq: u64,
-    station: &PublicKey,
-) -> Result<Option<ActiveEmergency>, EmergencyError> {
-    Ok(emergency_timeline(db, station)?
-        .into_iter()
-        .find(|e| e.freezes(admitted_at, seq)))
-}
-
-/// Whether *any* emergency freezes the charter ([`ActiveEmergency::freezes`]) at
-/// station instant `now`, regardless of log position (ADR-0023 §3b).
+/// Whether *any* emergency governs a record admitted at station instant `now`,
+/// regardless of log position (the §3b charter freeze, ADR-0023).
 pub fn is_emergency_active_now(
     db: &Database,
     now: i64,
     station: &PublicKey,
 ) -> Result<bool, EmergencyError> {
-    Ok(freezing_emergency_at(db, now, u64::MAX, station)?.is_some())
+    Ok(active_emergency_at(db, now, u64::MAX, station)?.is_some())
 }
 
 /// A declaration's activation status, as re-derived from the log (ADR-0027).
@@ -1421,6 +1401,294 @@ pub fn electorate_pin(
         }
     }
     Ok((open_time, open_seq))
+}
+
+// --- What waits for signatures (ADR-0056) -----------------------------------
+
+/// How far a declaration, or a request to end an emergency, has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    /// The declaration: the target itself, or the emergency a lapse would end.
+    pub declaration_hash: Hash,
+    /// Distinct eligible signatures so far, the author's included.
+    pub signed: usize,
+    /// How many it takes.
+    pub needed: usize,
+    /// Whether the emergency is in force.
+    pub active: bool,
+}
+
+/// A declaration or a request to end that still wants signatures. It says how
+/// many have signed and not who.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    /// The record a member co-signs: the declaration, or the first lapse raised
+    /// for the emergency.
+    pub target: Hash,
+    /// The target's author.
+    pub author: Address,
+    /// The station's admission of the target.
+    pub admitted_at: i64,
+    /// Until when a signature counts.
+    pub signs_until: i64,
+    /// The counts.
+    pub progress: Progress,
+    /// Whether the reader is among the signers.
+    pub signed_by_reader: bool,
+}
+
+/// Everything that waits for signatures, in log order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WaitingRequests {
+    /// Declarations still gathering signatures.
+    pub declarations: Vec<Waiting>,
+    /// One request per emergency in force that a member has asked to end.
+    pub endings: Vec<Waiting>,
+}
+
+struct SignatureCounter<'a> {
+    db: &'a Database,
+    log: AppendLog<'a>,
+    founders: Vec<Address>,
+    declaration_pct: u8,
+    station: PublicKey,
+    derived: EmergencyDerivation,
+}
+
+struct PendingDeclaration {
+    declaration: EmergencyDeclaration,
+    seq: u64,
+    admitted_at: i64,
+}
+
+impl<'a> SignatureCounter<'a> {
+    fn new(db: &'a Database, station: &PublicKey) -> Result<Self, EmergencyError> {
+        Ok(SignatureCounter {
+            db,
+            log: AppendLog::new(db),
+            founders: founder_set(db)?,
+            declaration_pct: emergency_params(db)?.0,
+            station: *station,
+            derived: derive_emergencies(db, station)?,
+        })
+    }
+
+    fn needed(&self, pin_time: i64, pin_seq: u64) -> Result<usize, EmergencyError> {
+        let n = grace_electorate_asof(self.db, &self.founders, pin_time, pin_seq, &self.station)?;
+        Ok(declaration_threshold(n.len(), self.declaration_pct))
+    }
+
+    fn activation(&self, decl_hash: &Hash) -> Option<&ActiveEmergency> {
+        self.derived
+            .timeline
+            .iter()
+            .find(|e| e.declaration_hash == *decl_hash)
+    }
+
+    fn declaration(
+        &self,
+        decl: &EmergencyDeclaration,
+        decl_seq: u64,
+        now: i64,
+    ) -> Result<Progress, EmergencyError> {
+        let declaration_hash = decl.hash();
+        let activation = self.activation(&declaration_hash);
+        let (pin_time, pin_seq) = match activation {
+            Some(e) => (e.activation_instant, e.activation_seq),
+            None => {
+                let (seq, time) = next_admission(&self.log, now)?;
+                (time, seq)
+            }
+        };
+        let signed = eligible_signatures(
+            &self.log,
+            self.db,
+            &self.founders,
+            &declaration_hash,
+            &decl.author,
+            decl_seq,
+            pin_time,
+            pin_seq,
+            pin_seq,
+            &self.station,
+        )?
+        .len();
+        Ok(Progress {
+            declaration_hash,
+            signed,
+            needed: self.needed(pin_time, pin_seq)?,
+            active: activation.is_some_and(|e| e.is_active_at(now)),
+        })
+    }
+
+    fn lift(&self, e: &ActiveEmergency, now: i64) -> Result<Progress, EmergencyError> {
+        let signed = lapse_signatures(
+            &self.log,
+            self.db,
+            &self.founders,
+            &e.declaration_hash,
+            e.activation_instant,
+            e.activation_seq,
+            &self.station,
+        )?
+        .len();
+        Ok(Progress {
+            declaration_hash: e.declaration_hash,
+            signed,
+            needed: self.needed(e.activation_instant, e.activation_seq)?,
+            active: e.is_active_at(now),
+        })
+    }
+
+    fn pending(&self, now: i64) -> Result<Vec<PendingDeclaration>, EmergencyError> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for entry in self.log.iter_kinds(1, &[DECLARATION_KIND]) {
+            let entry = entry?;
+            let Ok(decl) = from_canonical_bytes::<EmergencyDeclaration>(&entry.payload.bytes)
+            else {
+                continue;
+            };
+            let hash = decl.hash();
+            if Address::from_public_key(entry.payload.signer) != decl.author
+                || !seen.insert(hash)
+                || self.activation(&hash).is_some()
+                || self.derived.dead.contains(&hash)
+            {
+                continue;
+            }
+            let Some(&admitted_at) = self.derived.anchors.get(&hash) else {
+                continue;
+            };
+            if now.saturating_sub(admitted_at) > EMERGENCY_DECLARATION_TTL {
+                continue;
+            }
+            out.push(PendingDeclaration {
+                declaration: decl,
+                seq: entry.seq,
+                admitted_at,
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn first_lapse(
+    log: &AppendLog,
+    decl_hash: &Hash,
+) -> Result<Option<(EmergencyLapse, i64)>, EmergencyError> {
+    for entry in log.iter_kinds(1, &[LAPSE_KIND]) {
+        let entry = entry?;
+        let Ok(lapse) = from_canonical_bytes::<EmergencyLapse>(&entry.payload.bytes) else {
+            continue;
+        };
+        if lapse.declaration_hash == *decl_hash
+            && Address::from_public_key(entry.payload.signer) == lapse.author
+        {
+            return Ok(Some((lapse, entry.created_at)));
+        }
+    }
+    Ok(None)
+}
+
+fn waiting_declarations_by(
+    db: &Database,
+    author: &Address,
+    now: i64,
+    station: &PublicKey,
+) -> Result<usize, EmergencyError> {
+    Ok(SignatureCounter::new(db, station)?
+        .pending(now)?
+        .iter()
+        .filter(|p| p.declaration.author == *author)
+        .count())
+}
+
+/// What waits for signatures at station instant `now`, as `reader` sees it.
+pub fn waiting_requests(
+    db: &Database,
+    reader: &Address,
+    now: i64,
+    station: &PublicKey,
+) -> Result<WaitingRequests, EmergencyError> {
+    let counting = SignatureCounter::new(db, station)?;
+    let mut waiting = WaitingRequests::default();
+    for PendingDeclaration {
+        declaration,
+        seq,
+        admitted_at,
+    } in counting.pending(now)?
+    {
+        let progress = counting.declaration(&declaration, seq, now)?;
+        waiting.declarations.push(Waiting {
+            target: progress.declaration_hash,
+            author: declaration.author,
+            admitted_at,
+            signs_until: admitted_at.saturating_add(EMERGENCY_DECLARATION_TTL),
+            progress,
+            signed_by_reader: declaration_cosigners(db, &progress.declaration_hash)?
+                .contains(reader),
+        });
+    }
+    for e in counting
+        .derived
+        .timeline
+        .iter()
+        .filter(|e| e.is_active_at(now))
+    {
+        let Some((lapse, admitted_at)) = first_lapse(&counting.log, &e.declaration_hash)? else {
+            continue;
+        };
+        let signed_by_reader = all_lapse_signatures(&counting.log, &e.declaration_hash)?
+            .iter()
+            .any(|(_, signer)| signer == reader);
+        waiting.endings.push(Waiting {
+            target: lapse.hash(),
+            author: lapse.author,
+            admitted_at,
+            signs_until: e.scheduled_expiry,
+            progress: counting.lift(e, now)?,
+            signed_by_reader,
+        });
+    }
+    Ok(waiting)
+}
+
+/// How far `target`, a declaration or a lapse, has got, or `None` if this log
+/// holds neither.
+pub fn progress(
+    db: &Database,
+    target: &Hash,
+    now: i64,
+    station: &PublicKey,
+) -> Result<Option<Progress>, EmergencyError> {
+    let counting = SignatureCounter::new(db, station)?;
+    if let Some((decl, seq)) = find_declaration(&counting.log, target)? {
+        return Ok(Some(counting.declaration(&decl, seq, now)?));
+    }
+    let Some((lapse, _)) = find_lapse(&counting.log, target)? else {
+        return Ok(None);
+    };
+    counting
+        .activation(&lapse.declaration_hash)
+        .map(|e| counting.lift(e, now))
+        .transpose()
+}
+
+/// Whether `lapse_hash` is a request to end that `reader` is not shown. A second
+/// member's request is their signature, so it is shown to them alone.
+pub fn lapse_is_hidden(
+    db: &Database,
+    lapse_hash: &Hash,
+    reader: &Address,
+) -> Result<bool, EmergencyError> {
+    let log = AppendLog::new(db);
+    let Some((lapse, _)) = find_lapse(&log, lapse_hash)? else {
+        return Ok(false);
+    };
+    Ok(lapse.author != *reader
+        && first_lapse(&log, &lapse.declaration_hash)?
+            .is_none_or(|(first, _)| first.hash() != *lapse_hash))
 }
 
 // --- Derived accountability report (ADR-0023 §6) ----------------------------
@@ -1681,6 +1949,14 @@ pub fn append_declaration(
         &station.public_key(),
     )? {
         return Err(EmergencyError::NotEligible { who: decl.author });
+    }
+    let open = waiting_declarations_by(db, &decl.author, open_time, &station.public_key())?;
+    if open >= MAX_WAITING_DECLARATIONS_PER_AUTHOR {
+        return Err(EmergencyError::TooManyWaiting {
+            author: decl.author,
+            open,
+            max: MAX_WAITING_DECLARATIONS_PER_AUTHOR,
+        });
     }
     // ADR-0027 D2 atomicity: the declaration and its station-signed admission
     // anchor commit in one transaction, and — if the author's own signature
@@ -2094,12 +2370,18 @@ fn try_activate(
 
 rrn_reason::reasons! {
     EmergencyError = "governance.emergency";
+    coded {
+        AlreadyCosigned => "already_cosigned",
+        DeclarationDead => "declaration_dead",
+        DeclarationExpired => "declaration_expired",
+        AlreadyActivated => "already_activated",
+        TooManyWaiting { open, max } => "too_many_waiting",
+    }
     wraps { Proposal, Charter, Tally }
     internal { Reputation, Storage }
     unassigned {
         SignerMismatch, WrongCommunity, NotEligible, UnknownTarget, AlreadyPresent,
-        AlreadyCosigned, NotActive, DeclarationDead, DeclarationExpired, AlreadyActivated,
-        TextTooLong,
+        NotActive, TextTooLong,
     }
 }
 

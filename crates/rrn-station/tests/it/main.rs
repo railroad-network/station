@@ -13,6 +13,7 @@ mod backup_recover;
 mod cached_readers;
 #[cfg(unix)]
 mod ceremony_console;
+mod charter_changes;
 mod cross_platform_channel;
 mod cross_platform_contract;
 mod cross_platform_inquiry;

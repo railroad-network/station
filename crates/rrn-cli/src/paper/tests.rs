@@ -434,3 +434,15 @@ fn voucher_verdicts_come_from_the_shared_verifier() {
         assert!(insp.text.contains("verdict: not checked"), "{}", insp.text);
     }
 }
+
+#[test]
+fn a_measure_that_came_too_early_says_to_keep_the_sheet() {
+    let (text, seq) = disposition_text(&Disposition::Refused {
+        reason: RefusalReason::NoEmergency,
+    });
+    assert_eq!(
+        text,
+        "refused (no-emergency): keep the sheet and scan it again once an emergency is in force"
+    );
+    assert_eq!(seq, None);
+}

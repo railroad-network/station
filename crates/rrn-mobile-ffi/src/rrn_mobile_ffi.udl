@@ -122,13 +122,22 @@ namespace rrn_mobile_ffi {
     // over that id: checks that `kind` is served, that `body` hashes to
     // `expected_id`, that it is a canonical record of that kind, that
     // `signature` verifies over `body`, and that `signer` is the record's sender
-    // (transaction proposal), author (governance proposal), or `station_key`
-    // (equivocation record, whose evidence items must each be signed by its
-    // subject). `station_key` is the community station key, read only for an
-    // equivocation record. Render from the returned fields, never from the
-    // station's JSON.
+    // (transaction proposal), author (governance proposal, emergency
+    // declaration or ending), or `station_key` (equivocation record, whose
+    // evidence items must each be signed by its subject). `station_key` is the
+    // community station key, read only for an equivocation record. Render from
+    // the returned fields, never from the station's JSON.
     [Throws=RecordError]
     VerifiedRecord signed_record_open(string kind, bytes body, bytes signer, bytes signature, bytes expected_id, bytes station_key);
+
+    // Compares the Charter an amendment proposal would put in force with the
+    // one it replaces. `proposal_body` is the body `signed_record_open` opened.
+    // `replaced_charter_body` is the founding Charter's `body_hex`, or the
+    // `new_charter_body` of the amendment that put the replaced Charter in
+    // force; it must hash to the `previous_hash` the author signed. On any
+    // error, show no button that signs.
+    [Throws=AmendmentError]
+    CharterAmendment charter_amendment_open(bytes proposal_body, bytes replaced_charter_body);
 
     // Opens one of the `statements` the station's `dispute` read serves (a
     // dispute or a response to it) before the phone shows it: checks that
@@ -600,10 +609,64 @@ dictionary EquivocationEvidence {
 // proposal's voting window is not part of the signed record; read it from the
 // `governance_proposal` view. An EquivocationRecord's `basis` is
 // `cert_overspend` or `cert_return`; `cert_id` names the certificate;
-// `recorded_at` is the station's admission clock.
+// `recorded_at` is the station's admission clock. A charter amendment's
+// `amends_charter_hash` is what its author signed; `new_charter_body` is the
+// replacement Charter's canonical bytes.
 [Enum]
 interface VerifiedRecord {
     TransactionProposal(string id, string sender, string receiver, i64 amount_centi, string? memo, string? listing_id, string? cert_id, u8 effective_tier, u64 nonce, i64 proposed_at, i64 expires_at);
-    GovernanceProposal(string id, string author, string title, string body, string kind, string? scope, i64? emergency_expires_at, i64 created_at);
+    GovernanceProposal(string id, string author, string title, string body, string kind, string? scope, i64? emergency_expires_at, i64 created_at, string? amends_charter_hash, bytes? new_charter_body);
+    EmergencyDeclaration(string id, string community_id, string author, string reason, string scope, i64 duration_secs, i64 created_at);
+    EmergencyLapse(string id, string declaration_id, string author);
     EquivocationRecord(string id, string subject, string basis, string? cert_id, i64 recorded_at, sequence<EquivocationEvidence> evidence);
+};
+
+// ---------------------------------------------------------------------------
+// Charter amendments. See src/amendment.rs.
+
+// Why charter_amendment_open refused, in check order.
+[Error]
+enum AmendmentError {
+    "Malformed",
+    "NotAnAmendment",
+    "WrongCharter",
+    // The replaced Charter holds something this build does not read.
+    "UnreadableCharter",
+    // The two Charters differ, but in nothing that can be listed.
+    "NothingToShow",
+};
+
+// A Charter field's value: a number (percentage, count, days or seconds), one
+// text, or a list of clauses or founder addresses.
+[Enum]
+interface CharterValue {
+    Count(i64 value);
+    Words(string value);
+    Entries(sequence<string> values);
+};
+
+// What a written change does for members. `InForce` and `NoEffect` give the
+// values in force where the software limits the written number.
+[Enum]
+interface CharterEffect {
+    AsWritten();
+    InForce(i64 from, i64 to);
+    NoEffect(i64 in_force);
+    FixedAtFounding();
+    Reordered();
+};
+
+// One field an amendment changes. Text that looks like other text but differs
+// has the odd characters written out as ⟨U+XXXX⟩.
+dictionary CharterChange {
+    string field;
+    CharterValue from;
+    CharterValue to;
+    CharterEffect effect;
+};
+
+// `chains` is false for a replacement that can never take effect.
+dictionary CharterAmendment {
+    boolean chains;
+    sequence<CharterChange> changes;
 };

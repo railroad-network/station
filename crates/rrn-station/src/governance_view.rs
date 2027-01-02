@@ -17,7 +17,8 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use rrn_crypto::keypair::PublicKey;
-use rrn_governance::charter::{AmendmentRules, Charter, GovernanceStructure, VotingMechanism};
+use rrn_governance::charter::Charter;
+use rrn_governance::compare::{charter_changes, ChangeEffect, CharterValue};
 use rrn_governance::derive::{ConcludedMemo, GovernanceState};
 use rrn_governance::proposal::{
     check_amendment_chains, Proposal, ProposalId, ProposalKind, ProposalPhase,
@@ -84,8 +85,12 @@ pub struct ProposalSummary {
     /// The admin-rule scope, when the kind is `administrative_rule`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
-    /// Unix seconds the proposal was created — the start of its window.
+    /// Unix seconds the proposal was created, by its author's clock. Display
+    /// only; the window runs from [`admitted_at`](Self::admitted_at).
     pub created_at: i64,
+    /// Unix seconds the station admitted the proposal: the start of its window.
+    #[serde(default)]
+    pub admitted_at: i64,
     /// Unix seconds the combined deliberation/voting window closes.
     pub voting_ends_at: i64,
     /// Unix seconds a passed proposal takes effect.
@@ -96,6 +101,9 @@ pub struct ProposalSummary {
     pub published: bool,
     /// Distinct established co-signers gathered so far.
     pub cosigner_count: u32,
+    /// How many this proposal needs to publish (ADR-0039).
+    #[serde(default)]
+    pub cosign_threshold: u32,
     /// The tally so far (live while open, settled once closed).
     pub tally: TallyView,
     /// Whether the proposal has been enacted (in force).
@@ -132,10 +140,14 @@ pub struct ProposalDetail {
     /// never take effect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amendment_chains: Option<bool>,
-    /// For a charter amendment, every field the replacement changes that an
-    /// amendment can change ([`charter_changes`]), in a fixed field order.
+    /// For a charter amendment, what the replacement changes, in a fixed order:
+    /// `version`, then [`charter_changes`]' rows, then `previous_hash`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub charter_changes: Vec<CharterChange>,
+    /// Whether the two Charters differ in nothing that can be listed, so that
+    /// `charter_changes` must not be read as the whole difference.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub charter_changes_unshown: bool,
 }
 
 /// One field a charter amendment changes, with its value before and after.
@@ -147,6 +159,32 @@ pub struct CharterChange {
     pub from: serde_json::Value,
     /// Its value in the replacement.
     pub to: serde_json::Value,
+    /// Absent when members get `to` in place of `from`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<CharterEffect>,
+}
+
+/// Why a written change is not simply the change members get; see
+/// [`ChangeEffect`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CharterEffect {
+    /// The software's limit changes what is in force from `from` to `to`.
+    InForce {
+        /// In force now.
+        from: i64,
+        /// In force after the amendment.
+        to: i64,
+    },
+    /// The software's limit keeps `in_force`.
+    NoEffect {
+        /// In force before and after.
+        in_force: i64,
+    },
+    /// No amendment can change it.
+    FixedAtFounding,
+    /// The same entries in another order.
+    Reordered,
 }
 
 /// A proposal's counted ballots, flattened for the wire.
@@ -234,91 +272,52 @@ pub(crate) fn charter_view_of(charter: &Charter) -> CharterView {
     }
 }
 
-/// ADR-0023 Clarification 2026-09-09 (ii).
-const FOUNDER_GOVERNED: [&str; 2] = ["emergency_declaration_pct", "max_consecutive_renewals"];
-
-/// Every field `to` changes from `from` that an amendment can change, one entry
-/// per differing field, in a fixed order: the identity and text fields, the
-/// governance structure and the amendment rules in declaration order, then the
-/// founders and the lineage link.
-pub fn charter_changes(from: &Charter, to: &Charter) -> Vec<CharterChange> {
-    charter_fields(from)
-        .into_iter()
-        .zip(charter_fields(to))
-        .filter(|((field, _), _)| !FOUNDER_GOVERNED.contains(field))
-        .filter(|((_, before), (_, after))| before != after)
-        .map(|((field, from), (_, to))| CharterChange {
-            field: field.to_string(),
-            from,
-            to,
-        })
-        .collect()
+/// The proposal view's change list for `to` replacing `from`, and whether it
+/// leaves a difference unshown.
+fn change_rows(from: &Charter, to: &Charter) -> (Vec<CharterChange>, bool) {
+    let row = |field: &str, from, to, effect| CharterChange {
+        field: field.to_string(),
+        from,
+        to,
+        effect,
+    };
+    let mut rows = Vec::new();
+    if from.version != to.version {
+        rows.push(row("version", from.version.into(), to.version.into(), None));
+    }
+    let listed = charter_changes(from, to);
+    let unshown = listed.is_err();
+    rows.extend(listed.into_iter().flatten().map(|c| {
+        row(
+            c.field,
+            json_value(c.from),
+            json_value(c.to),
+            effect_view(c.effect),
+        )
+    }));
+    if from.previous_hash != to.previous_hash {
+        let hash = |c: &Charter| serde_json::json!(c.previous_hash.map(|h| h.to_string()));
+        rows.push(row("previous_hash", hash(from), hash(to), None));
+    }
+    (rows, unshown)
 }
 
-fn charter_fields(c: &Charter) -> [(&'static str, serde_json::Value); 19] {
-    use serde_json::json;
-    let Charter {
-        version,
-        community_id,
-        founding_principles,
-        rights_floor,
-        governance_structure,
-        amendment_rules,
-        created_at: _,
-        founders,
-        previous_hash,
-    } = c;
-    let GovernanceStructure {
-        voting_mechanism,
-        statute_quorum_pct,
-        statute_approval_pct,
-        deliberation_window_days,
-        implementation_delay_days,
-        emergency_threshold_pct,
-        emergency_window_secs,
-        emergency_declaration_pct,
-        emergency_quorum_pct,
-        max_consecutive_renewals,
-    } = governance_structure;
-    let AmendmentRules {
-        charter_quorum_pct,
-        charter_approval_pct,
-        charter_deliberation_window_days,
-    } = amendment_rules;
-    let voting_mechanism = match voting_mechanism {
-        VotingMechanism::Direct => "direct",
-    };
-    let founders: Vec<String> = founders.iter().map(|a| a.to_string()).collect();
-    [
-        ("version", json!(version)),
-        ("community_id", json!(community_id)),
-        ("founding_principles", json!(founding_principles)),
-        ("rights_floor", json!(rights_floor)),
-        ("voting_mechanism", json!(voting_mechanism)),
-        ("statute_quorum_pct", json!(statute_quorum_pct)),
-        ("statute_approval_pct", json!(statute_approval_pct)),
-        ("deliberation_window_days", json!(deliberation_window_days)),
-        (
-            "implementation_delay_days",
-            json!(implementation_delay_days),
-        ),
-        ("emergency_threshold_pct", json!(emergency_threshold_pct)),
-        ("emergency_window_secs", json!(emergency_window_secs)),
-        (
-            "emergency_declaration_pct",
-            json!(emergency_declaration_pct),
-        ),
-        ("emergency_quorum_pct", json!(emergency_quorum_pct)),
-        ("max_consecutive_renewals", json!(max_consecutive_renewals)),
-        ("charter_quorum_pct", json!(charter_quorum_pct)),
-        ("charter_approval_pct", json!(charter_approval_pct)),
-        (
-            "charter_deliberation_window_days",
-            json!(charter_deliberation_window_days),
-        ),
-        ("founders", json!(founders)),
-        ("previous_hash", json!(previous_hash.map(|h| h.to_string()))),
-    ]
+fn json_value(value: CharterValue) -> serde_json::Value {
+    match value {
+        CharterValue::Number(n) => n.into(),
+        CharterValue::Text(text) => text.into(),
+        CharterValue::List(list) => list.into(),
+    }
+}
+
+fn effect_view(effect: ChangeEffect) -> Option<CharterEffect> {
+    match effect {
+        ChangeEffect::AsWritten => None,
+        ChangeEffect::InForce { from, to } => Some(CharterEffect::InForce { from, to }),
+        ChangeEffect::NoEffect { in_force } => Some(CharterEffect::NoEffect { in_force }),
+        ChangeEffect::FixedAtFounding => Some(CharterEffect::FixedAtFounding),
+        ChangeEffect::Reordered => Some(CharterEffect::Reordered),
+    }
 }
 
 fn derive<'a>(
@@ -374,13 +373,15 @@ pub fn proposal_view(
         amends_charter_hash: None,
         amendment_chains: None,
         charter_changes: Vec::new(),
+        charter_changes_unshown: false,
     };
     if let ProposalKind::CharterAmendment { new_charter } = &proposal.kind {
         detail.new_charter = Some(charter_view_of(new_charter));
         if let Some(amends) = charter_in_force(state.charter_timeline()?, records.open_seq) {
             detail.amends_charter_hash = Some(amends.hash().to_string());
             detail.amendment_chains = Some(check_amendment_chains(new_charter, amends).is_ok());
-            detail.charter_changes = charter_changes(amends, new_charter);
+            (detail.charter_changes, detail.charter_changes_unshown) =
+                change_rows(amends, new_charter);
         }
     }
     Ok(Some(detail))
@@ -425,9 +426,8 @@ fn summarize(
     let id = &proposal.proposal_id;
     let records = state.records(id)?;
     let governing = charter_in_force(state.charter_timeline()?, records.open_seq);
-    let published = state
-        .cosign_threshold(id)?
-        .is_some_and(|threshold| records.is_published(threshold));
+    let cosign_threshold = state.cosign_threshold(id)?;
+    let published = cosign_threshold.is_some_and(|threshold| records.is_published(threshold));
     let phase = state
         .phase(id, now)?
         .map(phase_name)
@@ -468,11 +468,13 @@ fn summarize(
         kind: kind_name(&proposal.kind).to_string(),
         scope,
         created_at: proposal.created_at,
+        admitted_at: records.open_time,
         voting_ends_at: proposal.voting_ends_at,
         implementation_at: proposal.implementation_at,
         phase,
         published,
         cosigner_count: records.cosigner_count(),
+        cosign_threshold: cosign_threshold.unwrap_or_default(),
         tally: tally_view,
         enacted,
         governing_charter_hash: governing.map(|c| c.hash().to_string()),
@@ -530,34 +532,4 @@ pub enum GovernanceViewError {
     /// A statutes read failed.
     #[error("statute: {0}")]
     Statute(#[from] rrn_governance::statute::StatuteError),
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn charter_changes_omit_the_founder_governed_emergency_bars() {
-        let from = Charter {
-            version: 1,
-            community_id: "commons".into(),
-            founding_principles: vec![],
-            rights_floor: vec![],
-            governance_structure: GovernanceStructure::default(),
-            amendment_rules: AmendmentRules::default(),
-            created_at: 0,
-            founders: vec![],
-            previous_hash: None,
-        };
-        let mut to = from.clone();
-        to.governance_structure.emergency_declaration_pct = 90;
-        to.governance_structure.max_consecutive_renewals = 0;
-        to.governance_structure.emergency_quorum_pct = 80;
-
-        let fields: Vec<String> = charter_changes(&from, &to)
-            .into_iter()
-            .map(|c| c.field)
-            .collect();
-        assert_eq!(fields, ["emergency_quorum_pct"]);
-    }
 }

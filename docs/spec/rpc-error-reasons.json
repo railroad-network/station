@@ -61,6 +61,7 @@
         "submit_inquiry",
         "submit_inquiry_message",
         "governance_submit_proposal",
+        "governance_submit_emergency_declaration",
         "bundle_submit"
       ],
       "params": {
@@ -437,6 +438,161 @@
       "params": {},
       "reason": "marketplace.contract.already_terminated",
       "sentence": "This contract is already ending."
+    },
+    {
+      "methods": [
+        "governance_submit_proposal"
+      ],
+      "params": {},
+      "reason": "governance.proposal.author_not_established",
+      "sentence": "Only members who can vote here can start a proposal."
+    },
+    {
+      "methods": [
+        "governance_submit_proposal"
+      ],
+      "params": {},
+      "reason": "governance.proposal.already_proposed",
+      "sentence": "You’ve already sent this proposal."
+    },
+    {
+      "methods": [
+        "governance_submit_proposal"
+      ],
+      "params": {
+        "max": "count",
+        "open": "count"
+      },
+      "reason": "governance.proposal.too_many_open",
+      "sentence": "You already have {open} proposals open. Wait for one to close."
+    },
+    {
+      "methods": [
+        "governance_submit_proposal"
+      ],
+      "params": {
+        "bytes": "bytes",
+        "max": "bytes"
+      },
+      "reason": "governance.proposal.title_too_long",
+      "sentence": "The title is too long. Shorten it."
+    },
+    {
+      "methods": [
+        "governance_submit_proposal"
+      ],
+      "params": {
+        "bytes": "bytes",
+        "max": "bytes"
+      },
+      "reason": "governance.proposal.body_too_long",
+      "sentence": "The text is too long. Shorten it."
+    },
+    {
+      "methods": [
+        "governance_submit_proposal"
+      ],
+      "params": {
+        "bytes": "bytes",
+        "max": "bytes"
+      },
+      "reason": "governance.proposal.scope_too_long",
+      "sentence": "What it applies to is too long. Shorten it."
+    },
+    {
+      "methods": [
+        "governance_submit_proposal"
+      ],
+      "params": {},
+      "reason": "governance.proposal.amendment_out_of_date",
+      "sentence": "The charter has changed since this was written. Start again from the new one."
+    },
+    {
+      "methods": [
+        "governance_submit_proposal"
+      ],
+      "params": {},
+      "reason": "governance.proposal.charter_frozen",
+      "sentence": "The charter can’t be changed during an emergency."
+    },
+    {
+      "methods": [
+        "governance_submit_proposal"
+      ],
+      "params": {},
+      "reason": "governance.proposal.no_emergency",
+      "sentence": "No emergency is in force, so this can’t be decided faster. You can send it again once one is."
+    },
+    {
+      "methods": [
+        "governance_submit_proposal"
+      ],
+      "params": {
+        "max_at": "unix_seconds"
+      },
+      "reason": "governance.proposal.measure_too_long",
+      "sentence": "This measure lasts too long. Choose an end no later than {max_at}."
+    },
+    {
+      "methods": [
+        "governance_submit_proposal"
+      ],
+      "params": {
+        "voting_ends_at": "unix_seconds"
+      },
+      "reason": "governance.proposal.measure_ends_before_vote",
+      "sentence": "This measure would end before its vote does. Choose an end after {voting_ends_at}."
+    },
+    {
+      "methods": [
+        "governance_submit_cosign"
+      ],
+      "params": {},
+      "reason": "governance.proposal.author_cannot_cosign",
+      "sentence": "Others must co-sign your proposal."
+    },
+    {
+      "methods": [
+        "governance_submit_emergency_cosign"
+      ],
+      "params": {},
+      "reason": "governance.emergency.already_cosigned",
+      "sentence": "You’ve already signed this."
+    },
+    {
+      "methods": [
+        "governance_submit_emergency_cosign"
+      ],
+      "params": {},
+      "reason": "governance.emergency.already_activated",
+      "sentence": "The emergency is already in force."
+    },
+    {
+      "methods": [
+        "governance_submit_emergency_cosign"
+      ],
+      "params": {},
+      "reason": "governance.emergency.declaration_expired",
+      "sentence": "Too few people signed in 7 days. Someone can ask again."
+    },
+    {
+      "methods": [
+        "governance_submit_emergency_cosign"
+      ],
+      "params": {},
+      "reason": "governance.emergency.declaration_dead",
+      "sentence": "This can’t take effect. Emergencies have run too long lately."
+    },
+    {
+      "methods": [
+        "governance_submit_emergency_declaration"
+      ],
+      "params": {
+        "max": "count",
+        "open": "count"
+      },
+      "reason": "governance.emergency.too_many_waiting",
+      "sentence": "You already have {open} requests waiting."
     },
     {
       "methods": [

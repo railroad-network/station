@@ -33,7 +33,9 @@ use serde_json::json;
 use rrn_crypto::hash::Hash;
 use rrn_protocol::delivery::SealedAnswer;
 use rrn_station::dispute_view::{DisputeDetail, DisputeSummary};
-use rrn_station::governance_view::{CharterView, ProposalDetail, ProposalSummary, StatuteSummary};
+use rrn_station::governance_view::{
+    CharterEffect, CharterView, ProposalDetail, ProposalSummary, StatuteSummary,
+};
 use rrn_station::history::fmt_commons;
 use rrn_station::marketplace_view::CATEGORIES;
 use rrn_station::rpc::{
@@ -709,7 +711,8 @@ enum GovernanceCmd {
         /// The scope, required for `administrative_rule`.
         #[arg(long)]
         scope: Option<String>,
-        /// Unix seconds an `emergency` measure expires.
+        /// Unix seconds an `emergency` measure expires. Such a measure is taken
+        /// only while an emergency is in force, and must outlast its own vote.
         #[arg(long)]
         expires_at: Option<i64>,
     },
@@ -753,7 +756,8 @@ enum GovernanceCmd {
         /// The hex hash of the declaration whose emergency to end.
         declaration_hash: String,
     },
-    /// Show the active emergency (if any) and the full derived timeline.
+    /// Show the emergencies in force, what waits for signatures, and the full
+    /// derived timeline.
     EmergencyStatus,
     /// The post-emergency report: every activation, its co-signers, and the
     /// measures passed under it (ADR-0023 §6).
@@ -1693,21 +1697,38 @@ async fn cmd_governance(
     }
 }
 
-/// Renders the emergency status: the active emergency (if any) and the timeline.
+/// Renders the emergency status: every emergency in force, what waits for
+/// signatures, and the timeline.
 fn render_emergency_status(v: &serde_json::Value) -> String {
     let mut out = String::new();
-    match v.get("active") {
-        Some(a) if !a.is_null() => {
+    let in_force = v["in_force"].as_array().cloned().unwrap_or_default();
+    if in_force.is_empty() {
+        out.push_str("no active emergency\n");
+    }
+    for a in in_force {
+        out.push_str(&format!(
+            "ACTIVE emergency: {} — {}\n  scope: {}  expires_at: {}  renewals: {}\n",
+            a["declaration_hash"].as_str().unwrap_or(""),
+            a["reason"].as_str().unwrap_or(""),
+            a["scope"].as_str().unwrap_or(""),
+            a["scheduled_expiry"].as_i64().unwrap_or(0),
+            a["renewal_count"].as_u64().unwrap_or(0),
+        ));
+    }
+    for (list, what, id) in [
+        ("waiting_declarations", "declaration", "declaration_hash"),
+        ("waiting_endings", "request to end", "lapse_hash"),
+    ] {
+        for w in v[list].as_array().into_iter().flatten() {
             out.push_str(&format!(
-                "ACTIVE emergency: {} — {}\n  scope: {}  expires_at: {}  renewals: {}\n",
-                a["declaration_hash"].as_str().unwrap_or(""),
-                a["reason"].as_str().unwrap_or(""),
-                a["scope"].as_str().unwrap_or(""),
-                a["scheduled_expiry"].as_i64().unwrap_or(0),
-                a["renewal_count"].as_u64().unwrap_or(0),
+                "waiting {what}: {}\n  from {}  signed {} of {}  signs_until: {}\n",
+                w[id].as_str().unwrap_or(""),
+                w["author"].as_str().unwrap_or(""),
+                w["signed"].as_u64().unwrap_or(0),
+                w["needed"].as_u64().unwrap_or(0),
+                w["signs_until"].as_i64().unwrap_or(0),
             ));
         }
-        _ => out.push_str("no active emergency\n"),
     }
     let history = v["history"].as_array().cloned().unwrap_or_default();
     if !history.is_empty() {
@@ -2270,15 +2291,33 @@ fn render_proposal_detail(v: &serde_json::Value) -> String {
         ));
         for c in &d.charter_changes {
             out.push_str(&format!(
-                "\n    {}: {} → {}",
+                "\n    {}: {} → {}{}",
                 c.field,
                 plain_json(&c.from),
-                plain_json(&c.to)
+                plain_json(&c.to),
+                effect_note(c.effect)
             ));
+        }
+        if d.charter_changes_unshown {
+            out.push_str("\n    the two charters also differ in something not listed here");
         }
     }
     out.push_str(&format!("\n\n{}", d.body));
     out
+}
+
+fn effect_note(effect: Option<CharterEffect>) -> String {
+    match effect {
+        None => String::new(),
+        Some(CharterEffect::InForce { from, to }) => format!("  (in force: {from} → {to})"),
+        Some(CharterEffect::NoEffect { in_force }) => {
+            format!("  (no effect: stays {in_force})")
+        }
+        Some(CharterEffect::FixedAtFounding) => {
+            "  (no effect: an amendment cannot change this)".to_string()
+        }
+        Some(CharterEffect::Reordered) => "  (only the order changed)".to_string(),
+    }
 }
 
 fn plain_json(v: &serde_json::Value) -> String {
@@ -3259,6 +3298,29 @@ mod tests {
             "  governed by: {v1}\n  amends:     {v1} → {v2} (v1 → v2)\n  chains:     yes\n    version: 1 → 2\n    statute_approval_pct: 50 → 60\n    deliberation_window_days: 7 → 10\n    previous_hash: — → {v1}\n\nDetails."
         );
         assert!(out.ends_with(&expected), "{out}");
+
+        let mut limited = amendment.clone();
+        limited["charter_changes"] = serde_json::json!([
+            { "field": "founding_principles", "from": ["a", "b"], "to": ["b", "a"],
+              "effect": { "kind": "reordered" } },
+            { "field": "emergency_threshold_pct", "from": 80, "to": 1,
+              "effect": { "kind": "in_force", "from": 80, "to": 67 } },
+            { "field": "emergency_quorum_pct", "from": 50, "to": 1,
+              "effect": { "kind": "no_effect", "in_force": 50 } },
+            { "field": "max_consecutive_renewals", "from": 2, "to": 0,
+              "effect": { "kind": "fixed_at_founding" } },
+        ]);
+        limited["charter_changes_unshown"] = serde_json::json!(true);
+        let out = render_proposal_detail(&limited);
+        for line in [
+            r#"founding_principles: ["a","b"] → ["b","a"]  (only the order changed)"#,
+            "emergency_threshold_pct: 80 → 1  (in force: 80 → 67)",
+            "emergency_quorum_pct: 50 → 1  (no effect: stays 50)",
+            "max_consecutive_renewals: 2 → 0  (no effect: an amendment cannot change this)",
+            "the two charters also differ in something not listed here",
+        ] {
+            assert!(out.contains(&format!("\n    {line}\n")), "{line}: {out}");
+        }
 
         let mut broken = amendment.clone();
         broken["amendment_chains"] = serde_json::json!(false);

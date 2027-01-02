@@ -9,17 +9,22 @@
 //! carries a valid signature, and is signed by its own author. The UI renders
 //! from the returned fields, never from the station's JSON.
 //!
-//! No verification logic of its own: a transaction proposal opens through
-//! `rrn_ledger::transaction::open_signed_proposal`, the helper `rrn wallet
-//! confirm` uses; an equivocation record through
+//! Where a crate has an opener, this uses it: a transaction proposal opens
+//! through `rrn_ledger::transaction::open_signed_proposal`, the helper `rrn
+//! wallet confirm` uses; an equivocation record through
 //! `rrn_ledger::equivocation_proof::open_equivocation`, the one `rrn wallet
-//! equivocation` uses; a governance proposal through the same four checks over
-//! `rrn-governance`'s record type.
+//! equivocation` uses. The governance records (a proposal, an emergency
+//! declaration, an emergency ending) have none, so their checks are here, over
+//! `rrn-governance`'s record types.
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{PublicKey, Signature};
-use rrn_crypto::serialize::from_canonical_bytes;
+use rrn_crypto::serialize::{
+    from_canonical_bytes, from_canonical_bytes_if_kind, to_canonical_bytes,
+};
+use rrn_governance::emergency::{EmergencyDeclaration, EmergencyLapse};
 use rrn_governance::proposal::{Proposal, ProposalKind};
+use rrn_identity::address::Address;
 use rrn_ledger::dispute::{open_statement, OpenStatementError};
 use rrn_ledger::equivocation_proof::{self, OpenEquivocationError, OpenedEquivocation};
 use rrn_ledger::escrow::{CertificateReturn, EquivocationBasis, EQUIVOCATION_KIND};
@@ -27,8 +32,11 @@ use rrn_ledger::transaction::{
     self, OpenProposalError, TransactionId, TransactionProposal, PROPOSAL_KIND,
 };
 
-/// The governance proposal kind the station's `signed_record` read serves.
-const GOV_PROPOSAL_KIND: &str = "rrn.gov.proposal";
+/// The governance record kinds this opens, each named as its canonical body
+/// names it.
+pub(crate) const GOV_PROPOSAL_KIND: &str = "rrn.gov.proposal";
+const DECLARATION_KIND: &str = "rrn.gov.emergency_declaration";
+const LAPSE_KIND: &str = "rrn.gov.emergency_lapse";
 
 /// Why [`signed_record_open`] refused a served record. Flat, like the other
 /// FFI error enums; variants follow the order the checks run.
@@ -50,8 +58,8 @@ pub enum RecordError {
     /// A transaction proposal not signed by its sender.
     #[error("the proposal is not signed by its sender")]
     SignerNotSender,
-    /// A governance proposal not signed by its author.
-    #[error("the proposal is not signed by its author")]
+    /// A governance record not signed by its author.
+    #[error("the record is not signed by its author")]
     SignerNotAuthor,
     /// An equivocation record not signed by the community station key.
     #[error("the record is not signed by the station")]
@@ -147,6 +155,39 @@ pub enum VerifiedRecord {
         emergency_expires_at: Option<i64>,
         /// The author's clock at creation — testimony (ADR-0022).
         created_at: i64,
+        /// For a charter amendment, the hash of the Charter it replaces, as its
+        /// author signed it.
+        amends_charter_hash: Option<String>,
+        /// For a charter amendment, the canonical bytes of the replacement
+        /// Charter: what a later amendment of it is compared against.
+        new_charter_body: Option<Vec<u8>>,
+    },
+    /// A member's declaration of an emergency
+    /// (`rrn.gov.emergency_declaration`, ADR-0023).
+    EmergencyDeclaration {
+        /// The declaration's id (the hash of the body).
+        id: String,
+        /// The community it declares an emergency in.
+        community_id: String,
+        /// The member who raised and signed it.
+        author: String,
+        /// The crisis, in the author's words.
+        reason: String,
+        /// The domain it names, in the author's words.
+        scope: String,
+        /// The lifetime asked for; the station clamps it on activation.
+        duration_secs: i64,
+        /// The author's clock at creation — testimony (ADR-0022).
+        created_at: i64,
+    },
+    /// A member's motion to end an emergency (`rrn.gov.emergency_lapse`).
+    EmergencyLapse {
+        /// The ending's id (the hash of the body).
+        id: String,
+        /// The declaration whose emergency it would end.
+        declaration_id: String,
+        /// The member who raised and signed it.
+        author: String,
     },
     /// A station-signed record that `subject` equivocated
     /// (`rrn.credit.equivocation`, ADR-0021 §5): the case a juror rules on and
@@ -237,9 +278,11 @@ pub fn dispute_statement_open(
 /// order: the kind is served; the body hashes to `expected_id`; the body is a
 /// canonical record of that kind; the signature verifies over the body; the
 /// signer is the record's sender (a transaction proposal), author (a
-/// governance proposal), or `station_key` (an equivocation record, whose
-/// evidence must then prove the conflict its basis claims). `station_key` is
-/// the community station key and is read only for an equivocation record.
+/// governance proposal, emergency declaration or ending), or `station_key` (an
+/// equivocation record, whose evidence must then prove the conflict its basis
+/// claims). A governance record's body must also encode back to the same
+/// bytes. `station_key` is the community station key and is read only for an
+/// equivocation record.
 ///
 /// An opened `cert_overspend` record does not prove the certificate's cap was
 /// crossed: the cap is not in the record, so only the certificate shows it.
@@ -251,7 +294,14 @@ pub fn signed_record_open(
     expected_id: Vec<u8>,
     station_key: Vec<u8>,
 ) -> Result<VerifiedRecord, RecordError> {
-    if kind != PROPOSAL_KIND && kind != GOV_PROPOSAL_KIND && kind != EQUIVOCATION_KIND {
+    let served = [
+        PROPOSAL_KIND,
+        GOV_PROPOSAL_KIND,
+        DECLARATION_KIND,
+        LAPSE_KIND,
+        EQUIVOCATION_KIND,
+    ];
+    if !served.contains(&kind.as_str()) {
         return Err(RecordError::UnknownKind);
     }
     let expected: [u8; 32] = expected_id
@@ -308,23 +358,41 @@ pub fn signed_record_open(
         return open_equivocation(&body, expected, signer, signature, &station_key);
     }
 
-    let proposal: Proposal =
-        match rrn_crypto::serialize::from_canonical_bytes_if_kind(&body, GOV_PROPOSAL_KIND) {
-            Ok(Some(p)) => p,
-            _ => return Err(RecordError::Malformed),
-        };
-    if proposal.proposal_id.0 != expected {
-        return Err(RecordError::Malformed);
-    }
-    let (Some(signer), Some(signature)) = (signer, signature) else {
-        return Err(RecordError::BadSignature);
+    let authored = Authored {
+        body: &body,
+        signer,
+        signature,
     };
-    if signer.verify(&body, &signature).is_err() {
-        return Err(RecordError::BadSignature);
+    let id = hex::encode(expected.to_bytes());
+    if kind == DECLARATION_KIND {
+        let d = authored.open(DECLARATION_KIND, |d: &EmergencyDeclaration| d.author)?;
+        return Ok(VerifiedRecord::EmergencyDeclaration {
+            id,
+            community_id: d.community_id,
+            author: d.author.to_string(),
+            reason: d.reason,
+            scope: d.scope,
+            duration_secs: d.duration_secs,
+            created_at: d.created_at,
+        });
     }
-    if &signer != proposal.author.public_key() {
-        return Err(RecordError::SignerNotAuthor);
+    if kind == LAPSE_KIND {
+        let lapse = authored.open(LAPSE_KIND, |l: &EmergencyLapse| l.author)?;
+        return Ok(VerifiedRecord::EmergencyLapse {
+            id,
+            declaration_id: hex::encode(lapse.declaration_hash.to_bytes()),
+            author: lapse.author.to_string(),
+        });
     }
+
+    let proposal = authored.open(GOV_PROPOSAL_KIND, |p: &Proposal| p.author)?;
+    let (amends_charter_hash, new_charter_body) = match &proposal.kind {
+        ProposalKind::CharterAmendment { new_charter } => (
+            new_charter.previous_hash.map(|h| hex::encode(h.to_bytes())),
+            Some(to_canonical_bytes(new_charter.clone())),
+        ),
+        _ => (None, None),
+    };
     let (kind, scope, emergency_expires_at) = match &proposal.kind {
         ProposalKind::Statute => ("statute", None, None),
         ProposalKind::AdministrativeRule { scope } => {
@@ -334,7 +402,7 @@ pub fn signed_record_open(
         ProposalKind::Emergency { expires_at } => ("emergency", None, Some(*expires_at)),
     };
     Ok(VerifiedRecord::GovernanceProposal {
-        id: hex::encode(proposal.proposal_id.0.to_bytes()),
+        id,
         author: proposal.author.to_string(),
         title: proposal.title,
         body: proposal.body,
@@ -342,7 +410,48 @@ pub fn signed_record_open(
         scope,
         emergency_expires_at,
         created_at: proposal.created_at,
+        amends_charter_hash,
+        new_charter_body,
     })
+}
+
+/// A served record whose author signs it, its id already checked.
+struct Authored<'a> {
+    body: &'a [u8],
+    signer: Option<PublicKey>,
+    signature: Option<Signature>,
+}
+
+impl Authored<'_> {
+    /// Checks, in order: the body is a record of `kind` that encodes back to
+    /// the same bytes, so that no part of what is signed is left unread; the
+    /// signature verifies; the signer is the record's author.
+    fn open<T>(&self, kind: &str, author: fn(&T) -> Address) -> Result<T, RecordError>
+    where
+        T: Clone + Into<dcbor::CBOR> + TryFrom<dcbor::CBOR>,
+        <T as TryFrom<dcbor::CBOR>>::Error: std::fmt::Display,
+    {
+        let record: T = decode_exact(self.body, kind).ok_or(RecordError::Malformed)?;
+        let (Some(signer), Some(signature)) = (self.signer, self.signature) else {
+            return Err(RecordError::BadSignature);
+        };
+        if signer.verify(self.body, &signature).is_err() {
+            return Err(RecordError::BadSignature);
+        }
+        if &signer != author(&record).public_key() {
+            return Err(RecordError::SignerNotAuthor);
+        }
+        Ok(record)
+    }
+}
+
+pub(crate) fn decode_exact<T>(body: &[u8], kind: &str) -> Option<T>
+where
+    T: Clone + Into<dcbor::CBOR> + TryFrom<dcbor::CBOR>,
+    <T as TryFrom<dcbor::CBOR>>::Error: std::fmt::Display,
+{
+    let record: T = from_canonical_bytes_if_kind(body, kind).ok()??;
+    (to_canonical_bytes(record.clone()) == body).then_some(record)
 }
 
 fn open_equivocation(

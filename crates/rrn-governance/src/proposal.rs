@@ -43,8 +43,8 @@
 //! discuss and cast ballots over that one span. A passed non-emergency
 //! proposal takes effect after `implementation_delay_days` more
 //! ([`Proposal::implementation_at`]); an [`Emergency`](ProposalKind::Emergency)
-//! takes effect immediately on passing (its higher approval bar, not a shorter
-//! window, is what guards abuse — a dedicated emergency window is Phase 2).
+//! takes effect immediately on passing, and is admitted only while an emergency
+//! is in force, on its compressed window (ADR-0023, ADR-0056).
 //!
 //! # State is derived, never stored
 //!
@@ -74,11 +74,9 @@ use rrn_storage::log::{AppendLog, LogEntry};
 
 use crate::charter::{founder_charter, Charter, CharterError, VotingMechanism};
 use crate::derive::GovernanceState;
-use crate::emergency::{
-    active_emergency_at, freezing_emergency_at, EmergencyError, EMERGENCY_UNDECLARED_MEASURE_GRACE,
-};
+use crate::emergency::{active_emergency_at, ActiveEmergency, EmergencyError};
 use crate::window::WINDOW_KIND;
-use crate::window::{build_window, window_for, ProposalWindow};
+use crate::window::{build_window, ProposalWindow};
 
 /// Discriminant carried in the `kind` field of a [`Proposal`]'s canonical CBOR,
 /// so log replay can tell a proposal apart from other records.
@@ -283,7 +281,10 @@ impl Proposal {
     fn check_admission_size(&self, governing: &Charter) -> Result<(), ProposalError> {
         match &self.kind {
             ProposalKind::AdministrativeRule { scope } if scope.len() > MAX_SCOPE_BYTES => {
-                Err(ProposalError::ScopeTooLong { len: scope.len() })
+                Err(ProposalError::ScopeTooLong {
+                    bytes: scope.len(),
+                    max: MAX_SCOPE_BYTES,
+                })
             }
             ProposalKind::CharterAmendment { new_charter } => {
                 // Text the governing Charter already holds may be carried
@@ -320,7 +321,7 @@ impl Proposal {
         }
         if self.title.len() > MAX_TITLE_BYTES {
             return Err(ProposalError::TitleTooLong {
-                len: self.title.len(),
+                bytes: self.title.len(),
                 max: MAX_TITLE_BYTES,
             });
         }
@@ -329,7 +330,7 @@ impl Proposal {
         }
         if self.body.len() > MAX_BODY_BYTES {
             return Err(ProposalError::BodyTooLong {
-                len: self.body.len(),
+                bytes: self.body.len(),
                 max: MAX_BODY_BYTES,
             });
         }
@@ -633,50 +634,25 @@ pub fn append_proposal(
         });
     }
 
-    // Emergency-governance gates (ADR-0023), evaluated on the proposal's admission
-    // `(open_time, open_seq)`. An emergency is *active for this admission* iff a
-    // declaration's span covers it.
     let active = active_emergency_at(db, open_time, open_seq, &station_pk)
         .map_err(|e| ProposalError::Emergency(Box::new(e)))?;
 
-    if matches!(proposal.kind, ProposalKind::CharterAmendment { .. })
-        && freezing_emergency_at(db, open_time, open_seq, &station_pk)
-            .map_err(|e| ProposalError::Emergency(Box::new(e)))?
-            .is_some()
-    {
+    if matches!(proposal.kind, ProposalKind::CharterAmendment { .. }) && active.is_some() {
         return Err(ProposalError::CharterFrozenByEmergency);
     }
 
-    // §1 — an Emergency measure must lapse. During an emergency its `expires_at` is
-    // bounded by the emergency's *scheduled* expiry plus the measure grace; with no
-    // declaration active, the ordinary-path Emergency kind is bounded to
-    // voting_ends_at + 30 d. Refused at admission with a typed error, never silently
-    // downgraded (§1(i)); enforcement kind-wide is in `statute::enacted_statutes`.
-    if let ProposalKind::Emergency { expires_at } = proposal.kind {
-        let max = match &active {
-            Some(e) => e.scheduled_expiry + crate::emergency::EMERGENCY_MEASURE_GRACE,
-            None => {
-                window_for(charter, &proposal.kind, open_time).0
-                    + EMERGENCY_UNDECLARED_MEASURE_GRACE
-            }
-        };
-        if expires_at > max {
-            return Err(ProposalError::EmergencyMeasureTooLong { expires_at, max });
-        }
-    }
+    let emergency_window_secs = match proposal.kind {
+        ProposalKind::Emergency { expires_at } => Some(measure_window_secs(
+            charter,
+            active.as_ref(),
+            open_time,
+            expires_at,
+        )?),
+        _ => None,
+    };
 
     let proposal_id = proposal.proposal_id;
     let kind = proposal.kind.clone();
-    // A compressed window only for an Emergency proposal admitted under an active
-    // declaration (§3a); every other case keeps its ordinary window.
-    let emergency_window_secs = match (&kind, &active) {
-        (ProposalKind::Emergency { .. }, Some(_)) => Some(
-            charter
-                .governance_structure
-                .effective_emergency_window_secs(),
-        ),
-        _ => None,
-    };
     let entry = log.append(signed, now)?;
     // Restate the admission-anchored window in a station-signed record so the
     // window is replica-identical (ADR-0022 §1). Its admission time is the
@@ -691,6 +667,36 @@ pub fn append_proposal(
     );
     log.append(window, now)?;
     Ok(entry)
+}
+
+/// The compressed window of an emergency measure admitted at `open_time`
+/// (ADR-0023 §1, §3a). Refuses one with no emergency in force, one that would
+/// end before its vote closes, and one that would outlast the emergency by more
+/// than the grace (ADR-0056).
+fn measure_window_secs(
+    charter: &Charter,
+    active: Option<&ActiveEmergency>,
+    open_time: i64,
+    expires_at: i64,
+) -> Result<i64, ProposalError> {
+    let Some(emergency) = active else {
+        return Err(ProposalError::NoEmergency);
+    };
+    let window = charter
+        .governance_structure
+        .effective_emergency_window_secs();
+    let voting_ends_at = open_time.saturating_add(window);
+    if expires_at <= voting_ends_at {
+        return Err(ProposalError::EmergencyMeasureEndsBeforeVote {
+            expires_at,
+            voting_ends_at,
+        });
+    }
+    let max_at = emergency.scheduled_expiry + crate::emergency::EMERGENCY_MEASURE_GRACE;
+    if expires_at > max_at {
+        return Err(ProposalError::EmergencyMeasureTooLong { expires_at, max_at });
+    }
+    Ok(window)
 }
 
 fn open_proposals_by(
@@ -796,18 +802,20 @@ pub enum ProposalError {
     #[error("proposal title is empty")]
     EmptyTitle,
     /// The title was longer than [`MAX_TITLE_BYTES`].
-    #[error("proposal title is {len} bytes, over the {max}-byte limit")]
+    #[error("proposal title is {bytes} bytes, over the {max}-byte limit")]
     TitleTooLong {
         /// The title's length in bytes.
-        len: usize,
+        bytes: usize,
         /// The limit.
         max: usize,
     },
     /// An administrative rule's scope was longer than [`MAX_SCOPE_BYTES`].
-    #[error("rule scope is {len} bytes, over the {MAX_SCOPE_BYTES}-byte limit")]
+    #[error("rule scope is {bytes} bytes, over the {max}-byte limit")]
     ScopeTooLong {
         /// The scope's length in bytes.
-        len: usize,
+        bytes: usize,
+        /// The limit.
+        max: usize,
     },
     /// A replacement Charter's principles or rights are over their limits.
     #[error(
@@ -820,10 +828,10 @@ pub enum ProposalError {
     #[error("proposal body is empty")]
     EmptyBody,
     /// The body was longer than [`MAX_BODY_BYTES`].
-    #[error("proposal body is {len} bytes, over the {max}-byte limit")]
+    #[error("proposal body is {bytes} bytes, over the {max}-byte limit")]
     BodyTooLong {
         /// The body's length in bytes.
-        len: usize,
+        bytes: usize,
         /// The limit.
         max: usize,
     },
@@ -885,14 +893,29 @@ pub enum ProposalError {
     /// constitution is frozen for the emergency's life (ADR-0023 §3b).
     #[error("the charter is frozen while an emergency is active; amendments are refused")]
     CharterFrozenByEmergency,
+    /// An `Emergency` measure with no emergency in force (ADR-0056). Not final:
+    /// the same signed record is taken once one is.
+    #[error("no emergency is in force, so a measure cannot be decided; send it again once one is")]
+    NoEmergency,
     /// An `Emergency` measure's `expires_at` exceeds the cap that keeps a
     /// crisis measure from becoming permanent law (ADR-0023 §1).
-    #[error("emergency measure expires_at {expires_at} exceeds the cap {max}; it must lapse")]
+    #[error("emergency measure expires_at {expires_at} exceeds the cap {max_at}; it must lapse")]
     EmergencyMeasureTooLong {
         /// The measure's requested expiry.
         expires_at: i64,
         /// The maximum allowed expiry.
-        max: i64,
+        max_at: i64,
+    },
+    /// An `Emergency` measure would end before its own vote closes, so it could
+    /// never be in force (ADR-0056).
+    #[error(
+        "emergency measure expires_at {expires_at} is not after its vote closes at {voting_ends_at}"
+    )]
+    EmergencyMeasureEndsBeforeVote {
+        /// The measure's requested expiry.
+        expires_at: i64,
+        /// When the vote on it would close.
+        voting_ends_at: i64,
     },
     /// No authorized proposal with this id — nothing to co-sign.
     #[error("no proposal {0} on this log")]
@@ -1077,15 +1100,25 @@ rrn_reason::reasons! {
         WindowClosed => "window_closed",
         CosignerNotEstablished => "cosigner_not_established",
         AlreadyCosigned => "already_cosigned",
+        AuthorNotEstablished => "author_not_established",
+        AlreadyProposed => "already_proposed",
+        TooManyOpenProposals { open, max } => "too_many_open",
+        TitleTooLong { bytes, max } => "title_too_long",
+        BodyTooLong { bytes, max } => "body_too_long",
+        ScopeTooLong { bytes, max } => "scope_too_long",
+        AmendmentDoesNotChain => "amendment_out_of_date",
+        CharterFrozenByEmergency => "charter_frozen",
+        NoEmergency => "no_emergency",
+        EmergencyMeasureTooLong { max_at } => "measure_too_long",
+        EmergencyMeasureEndsBeforeVote { voting_ends_at } => "measure_ends_before_vote",
+        AuthorCannotCosign => "author_cannot_cosign",
     }
     wraps { Emergency, Charter }
     internal { Reputation, Storage }
     unassigned {
-        EmptyTitle, TitleTooLong, EmptyBody, BodyTooLong, NonDirectVotingMechanism,
-        InvalidReplacementCharter, AmendmentDoesNotChain, AmendmentChangesFounders,
-        AmendmentChangesCommunity, SignerNotAuthor, AuthorNotEstablished, AlreadyProposed,
-        TooManyOpenProposals, CharterFrozenByEmergency, EmergencyMeasureTooLong,
-        UnknownProposal, SignerNotCosigner, AuthorCannotCosign, ScopeTooLong, CharterTooLarge,
+        EmptyTitle, EmptyBody, NonDirectVotingMechanism, InvalidReplacementCharter,
+        AmendmentChangesFounders, AmendmentChangesCommunity, SignerNotAuthor,
+        UnknownProposal, SignerNotCosigner, CharterTooLarge,
     }
 }
 
