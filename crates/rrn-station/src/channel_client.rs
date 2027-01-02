@@ -127,8 +127,8 @@ pub enum ChannelClientError {
         got: u64,
     },
     /// The reply is station-signed but does not answer this request: it names
-    /// another member or another request, lacks the binding, or is an unbound
-    /// version-1 reply.
+    /// another member or another request, lacks the binding, or carries another
+    /// version.
     #[error("station reply does not answer this request")]
     RequestMismatch,
     /// The station named a different identity than the one this wallet pinned —
@@ -363,8 +363,8 @@ impl ChannelClient {
     /// the pinned station's signature verifies over the v2 reply tag followed
     /// by the exact JSON bytes received; the reply is version 2; it echoes the
     /// request's nonce; it names this member as recipient; it carries this
-    /// request's hash. An unbound v1 reply, a missing binding field, or a
-    /// binding to another member or request is a
+    /// request's hash. Another version, a missing binding field, or a binding
+    /// to another member or request is a
     /// [`ChannelClientError::RequestMismatch`].
     pub fn verify_reply(
         &self,
@@ -389,10 +389,8 @@ impl ChannelClient {
         let payload = &frame[4..end];
         let sig_bytes: [u8; 64] = frame[end..].try_into().unwrap();
         let signature = Signature::from_bytes(sig_bytes).map_err(|_| ChannelClientError::Verify)?;
-        // A v2 client verifies only the tagged form: an untagged (v1) signature
-        // fails here, whatever the JSON claims its version is.
         self.station
-            .verify(&response_signed_message(ENVELOPE_V2, payload), &signature)
+            .verify(&response_signed_message(payload), &signature)
             .map_err(|_| ChannelClientError::Verify)?;
         // The response is JSON (the mobile carries no dCBOR decoder); the request
         // was canonical dCBOR (see rpc_envelope for why they differ).
@@ -521,9 +519,7 @@ fn refusal(status: u16, body: &[u8]) -> ChannelClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rpc_envelope::{
-        frame_signed_response, parse_signed_request, ReplyBinding, ENVELOPE_V1, RESPONSE_SIGN_TAG,
-    };
+    use crate::rpc_envelope::{frame_signed_response, parse_signed_request, ReplyBinding};
 
     /// What the station does with a sealed request: open it, authenticate it,
     /// and build the binding its reply answers.
@@ -619,39 +615,24 @@ mod tests {
     }
 
     #[test]
-    fn a_v1_reply_is_refused_by_a_v2_client() {
+    fn a_tagged_reply_of_another_version_or_without_a_binding_is_refused() {
         let station = Keypair::generate();
         let alice = Keypair::generate();
         let client = ChannelClient::new("", station.public_key());
         let (req, sent) = client
             .seal_request(&alice, "whoami", "null", 1, 1_000)
             .unwrap();
-        let v2 = station_binding(&station, &req);
+        let binding = station_binding(&station, &req);
 
-        // A genuine v1 reply (the station's answer to a v1 request at this
-        // nonce): untagged signature, so it never verifies for a v2 client.
-        let v1 = ReplyBinding {
-            v: ENVELOPE_V1,
-            ..v2
-        };
-        let sealed = seal_to(&alice, &station_reply_frame(&station, &v1));
-        assert!(matches!(
-            client.verify_reply(&alice, &sealed, &sent),
-            Err(ChannelClientError::Verify)
-        ));
-
-        // Even under the v2 tag, a reply that says v1 — or that lacks either
-        // binding field — does not answer a v2 request.
-        let mut json_v1 = ResponseEnvelope::ok(&v2, "{}".into());
-        json_v1.v = ENVELOPE_V1;
-        let mut no_recipient = ResponseEnvelope::ok(&v2, "{}".into());
+        let mut version_1 = ResponseEnvelope::ok(&binding, "{}".into());
+        version_1.v = 1;
+        let mut no_recipient = ResponseEnvelope::ok(&binding, "{}".into());
         no_recipient.recipient = None;
-        let mut no_hash = ResponseEnvelope::ok(&v2, "{}".into());
+        let mut no_hash = ResponseEnvelope::ok(&binding, "{}".into());
         no_hash.request_hash = None;
-        for reply in [json_v1, no_recipient, no_hash] {
+        for reply in [version_1, no_recipient, no_hash] {
             let json = serde_json::to_vec(&reply).unwrap();
-            let mut tagged = RESPONSE_SIGN_TAG.to_vec();
-            tagged.extend_from_slice(&json);
+            let tagged = response_signed_message(&json);
             let sealed = seal_to(&alice, &frame_with_signature(&station, &json, &tagged));
             assert!(
                 matches!(
@@ -665,8 +646,6 @@ mod tests {
 
     #[test]
     fn a_reply_signed_without_the_tag_is_refused() {
-        // A correctly bound v2 reply whose station signature covers the bare
-        // JSON (no domain tag) is not a v2 reply signature.
         let station = Keypair::generate();
         let alice = Keypair::generate();
         let client = ChannelClient::new("", station.public_key());
