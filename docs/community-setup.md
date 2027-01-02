@@ -1195,6 +1195,8 @@ the clock before you confirm.
 backup:
 
 - Anything done after that date is gone, and has to be done again.
+- A payment or request answered after that date waits again. Answer it again:
+  yes, no or take-back.
 - A dispute raised after that date is gone too, and the payment it froze waits
   again. Raise it again within the window.
 - A service ended after that date is running again. End it again, best within

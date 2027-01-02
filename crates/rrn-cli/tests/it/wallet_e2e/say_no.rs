@@ -429,15 +429,12 @@ async fn a_no_from_a_wallet_paired_for_paying_out_says_to_have_it_carried() {
     h.shutdown().await;
 }
 
-/// A backup of the harness's station, to restore it from later.
 fn back_up(h: &Harness, to: &Path) -> PathBuf {
     let out = to.join("station.rrnbak");
     create_backup(&h.station_data_dir(), STATION_PASS, &out, now_secs()).unwrap();
     out
 }
 
-/// The station restored from `archive`, its review confirmed, serving again on a
-/// new port, and each of `homes` pointed at it.
 async fn restored(h: Harness, archive: &Path, homes: &[&Path]) -> Harness {
     let Harness {
         station,
@@ -460,7 +457,6 @@ async fn restored(h: Harness, archive: &Path, homes: &[&Path]) -> Harness {
     h
 }
 
-/// What the station lists `tx_id` as, to the member of `home`.
 async fn listed_as(home: &Path, tx_id: &str) -> String {
     let listed = wjson(home, &["transactions"]).await;
     let rows = listed["transactions"].as_array().unwrap();
@@ -470,21 +466,40 @@ async fn listed_as(home: &Path, tx_id: &str) -> String {
     })
 }
 
-/// Alice's payment to bob, admitted, and the station backed up with it waiting.
-async fn a_waiting_payment(dir: &Path) -> (Harness, PathBuf, PathBuf, String, PathBuf) {
+struct Unanswered {
+    h: Harness,
+    alice: PathBuf,
+    bob: PathBuf,
+    tx_id: String,
+    archive: PathBuf,
+}
+
+async fn a_waiting_payment(dir: &Path) -> Unanswered {
     let h = Harness::start(false).await;
     let (alice, _) = member(&h, dir, "alice").await;
     let (bob, bob_addr) = member(&h, dir, "bob").await;
     let tx_id = pay(&alice, &bob_addr, "3.00").await;
     wjson(&alice, &["submit"]).await;
     let archive = back_up(&h, dir);
-    (h, alice, bob, tx_id, archive)
+    Unanswered {
+        h,
+        alice,
+        bob,
+        tx_id,
+        archive,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_no_is_sent_again_where_a_restored_station_waits() {
     let dir = tempfile::tempdir().unwrap();
-    let (h, _, bob, tx_id, archive) = a_waiting_payment(dir.path()).await;
+    let Unanswered {
+        h,
+        bob,
+        tx_id,
+        archive,
+        ..
+    } = a_waiting_payment(dir.path()).await;
     let (ok, said) = answer(&bob, &["decline", &tx_id], "say no").await;
     assert!(ok, "{said}");
     wjson(&bob, &["submit"]).await;
@@ -502,7 +517,13 @@ async fn a_no_is_sent_again_where_a_restored_station_waits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_yes_is_sent_again_where_a_restored_station_waits() {
     let dir = tempfile::tempdir().unwrap();
-    let (h, _, bob, tx_id, archive) = a_waiting_payment(dir.path()).await;
+    let Unanswered {
+        h,
+        bob,
+        tx_id,
+        archive,
+        ..
+    } = a_waiting_payment(dir.path()).await;
     wjson(&bob, &["confirm", &tx_id]).await;
     wjson(&bob, &["submit"]).await;
     let h = restored(h, &archive, &[&bob]).await;
@@ -539,19 +560,26 @@ async fn a_take_back_is_sent_again_where_a_restored_station_waits() {
     h.shutdown().await;
 }
 
-/// Once the row of a delivered no is gone, a yes to the same payment is not
-/// signed without the member saying so again.
+async fn push_the_no_out_of_the_outbox(alice: &Path, bob: &Path) {
+    let alice_addr = wjson(alice, &["status"]).await["address"].clone();
+    pay(bob, alice_addr.as_str().unwrap(), "0.10").await;
+    wjson(bob, &["submit"]).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_yes_to_what_was_refused_asks_first() {
+async fn a_yes_to_what_was_refused_asks_once_the_no_is_pruned() {
     let dir = tempfile::tempdir().unwrap();
-    let (h, alice, bob, tx_id, archive) = a_waiting_payment(dir.path()).await;
+    let Unanswered {
+        h,
+        alice,
+        bob,
+        tx_id,
+        archive,
+    } = a_waiting_payment(dir.path()).await;
     let (ok, said) = answer(&bob, &["decline", &tx_id], "say no").await;
     assert!(ok, "{said}");
     wjson(&bob, &["submit"]).await;
-    // A later record of bob's, so that the no's row is pruned.
-    let alice_addr = wjson(&alice, &["status"]).await["address"].clone();
-    pay(&bob, alice_addr.as_str().unwrap(), "0.10").await;
-    wjson(&bob, &["submit"]).await;
+    push_the_no_out_of_the_outbox(&alice, &bob).await;
     let h = restored(h, &archive, &[&bob]).await;
 
     let (ok, said) = answer(&bob, &["confirm", &tx_id], "").await;
@@ -562,5 +590,78 @@ async fn a_yes_to_what_was_refused_asks_first() {
     assert!(ok, "{said}");
     wjson(&bob, &["submit"]).await;
     assert_eq!(listed_as(&bob, &tx_id).await, "confirmed");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_yes_asks_after_an_abandoned_no_that_arrived() {
+    let dir = tempfile::tempdir().unwrap();
+    let Unanswered {
+        h,
+        alice,
+        bob,
+        tx_id,
+        archive,
+    } = a_waiting_payment(dir.path()).await;
+    let (ok, said) = answer(&bob, &["decline", &tx_id], "say no").await;
+    assert!(ok, "{said}");
+    let (_, delivery) = exported(&bob, &dir.path().join("out")).await;
+    let no = pending_record(&bob).await;
+    wjson(&bob, &["abandon", &no]).await;
+    let reply = courier_submits(&h, &delivery).await;
+    let receipt = answer_file(&reply, &dir.path().join("receipt.txt"));
+    wjson(&bob, &["receipts", "apply", "--in", &receipt]).await;
+    push_the_no_out_of_the_outbox(&alice, &bob).await;
+    let h = restored(h, &archive, &[&bob]).await;
+
+    let (ok, said) = answer(&bob, &["confirm", &tx_id], "").await;
+
+    assert!(!ok && said.contains("You said no"), "{said}");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_yes_after_a_no_is_not_asked_about_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let Unanswered {
+        h,
+        bob,
+        tx_id,
+        archive,
+        ..
+    } = a_waiting_payment(dir.path()).await;
+    let (ok, said) = answer(&bob, &["decline", &tx_id], "say no").await;
+    assert!(ok, "{said}");
+    wjson(&bob, &["submit"]).await;
+    let h = restored(h, &archive, &[&bob]).await;
+    let (ok, said) = answer(&bob, &["confirm", &tx_id], "say yes").await;
+    assert!(ok, "{said}");
+
+    let (ok, said) = answer(&bob, &["confirm", &tx_id], "").await;
+
+    assert!(ok && !said.contains("You said no"), "{said}");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_no_the_station_forgot_is_not_called_final_once_it_is_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let Unanswered {
+        h,
+        bob,
+        tx_id,
+        archive,
+        ..
+    } = a_waiting_payment(dir.path()).await;
+    let (ok, said) = answer(&bob, &["decline", &tx_id], "say no").await;
+    assert!(ok, "{said}");
+    wjson(&bob, &["submit"]).await;
+    let h = restored(h, &archive, &[&bob]).await;
+    yes_from_the_phone(&h, &bob, &tx_id).await;
+
+    let stderr = wfail(&bob, Some(PASS), &["confirm", &tx_id]).await;
+
+    assert!(stderr.contains("already been confirmed"), "{stderr}");
+    assert!(!stderr.contains("It is final"), "{stderr}");
     h.shutdown().await;
 }
