@@ -320,7 +320,9 @@ writer's, and nothing compares the two. Because the writer signs its own
 settlement and governance records, a replica reads its own balance/governance
 views as empty (it cannot re-derive records signed by a different station's key)
 — use the replica for audit and as a spare set of records, and the writer for
-balances.
+balances. A replica counts no sales for the same reason, so its marketplace
+listings show the stock the provider last stated, not the units left, and one
+that has sold out on the writer still reads as on offer.
 
 ### 1.4 Run it
 

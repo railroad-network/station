@@ -156,6 +156,11 @@ jobs:
       - run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The phone bindings build rrn-marketplace without its default `search`
+      # feature, and a workspace build turns it back on, so build that shape by
+      # itself: the bindings alone, and the crate's own tests.
+      - run: cargo clippy -p rrn-mobile-ffi -- -D warnings
+      - run: cargo test -p rrn-marketplace --no-default-features
 
   fmt:
     name: fmt
