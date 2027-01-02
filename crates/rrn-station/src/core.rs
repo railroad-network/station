@@ -4987,8 +4987,8 @@ impl Core {
             .map_err(BundleIngestError::refusal)?;
         let mut reply = serde_json::json!({ "receipt_hex": hex(&stored.envelope) });
         if !waiting.is_empty() {
-            // The receipt can say only `rejected` for these, so the reply names
-            // them and says until when.
+            // A receipt carries no time, so the reply names these and says
+            // until when.
             let retry_after_secs = self.retry_after_secs(Account::Member(member));
             let reason = StationReason::WriteAllowanceExhausted { retry_after_secs }.reason();
             reply["write_allowance"] = serde_json::json!({
@@ -5390,7 +5390,7 @@ impl Core {
     }
 
     /// Returns the receipt, and the records `payer` had no allowance for, which
-    /// it answers `rejected` and nothing else remembers (ADR-0054).
+    /// are refused for now and nothing else remembers (ADR-0054).
     fn ingest_entries(
         &self,
         bundle: &Bundle,
@@ -5505,7 +5505,7 @@ impl Core {
             attested.push((outcomes.len(), author));
             match self.ingest_entry(pe, funded, now)? {
                 EntryResult::Unnoted(reason) => {
-                    if reason == RefusalReason::Rejected {
+                    if reason != RefusalReason::UnroutableKind {
                         waiting.push(record_hash);
                     }
                     outcomes.push(refused(record_hash, reason));
@@ -5648,6 +5648,8 @@ impl Core {
             });
             if !cannot_wait {
                 return Ok(EntryResult::Unnoted(match record {
+                    // Named to its signer alone (ADR-0053).
+                    Some(_) if entry.record_signer == pe.signed.signer => RefusalReason::WriteLimit,
                     Some(_) => RefusalReason::Rejected,
                     None => RefusalReason::UnroutableKind,
                 }));
@@ -21987,6 +21989,11 @@ mod tests {
         reason: RefusalReason::Rejected,
     };
 
+    /// A record of the presenter's own that waits for the write allowance.
+    const WAITS: Disposition = Disposition::Refused {
+        reason: RefusalReason::WriteLimit,
+    };
+
     fn channel_vouch(voucher: &Keypair, community: &str, statement: &str) -> RequestEnvelope {
         let subject = kaddr(&Keypair::generate());
         let vouch = create_vouch_at(voucher, &subject, community, statement, NOW);
@@ -23720,6 +23727,28 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn a_record_that_waits_is_named_only_to_its_signer() {
+        let mut core = limited_core(8 * 1024);
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let hers = member_proposal(&alice, &bob, 100, 0, NOW, NOW + 100_000);
+        let his = member_proposal(&bob, &alice, 100, 0, NOW, NOW + 100_000);
+        use_up_allowance(&mut core, &bob);
+
+        let entries = [
+            outbox_entry(&bob, 0, zero(), &his, NOW),
+            outbox_entry(&bob, 1, zero(), &hers, NOW),
+        ];
+        let (outcomes, waiting) = submit_own(&mut core, &bob, &entries);
+
+        assert_eq!(outcomes, [WAITS, REJECTED]);
+        assert_eq!(waiting["records"].as_array().unwrap().len(), 2);
+        assert_eq!(RefusalReason::WriteLimit.code(), waiting["reason"].as_str());
+        assert!(!RefusalReason::WriteLimit.is_final());
+    }
+
     /// Bob's chain: a payment to Alice, then his confirmation of hers.
     fn a_payment_and_a_confirmation(
         core: &mut Core,
@@ -23753,7 +23782,7 @@ mod tests {
 
         let (outcomes, waiting) = submit_own(&mut core, &bob, &entries);
 
-        assert_eq!(outcomes[0], REJECTED);
+        assert_eq!(outcomes[0], WAITS);
         assert!(matches!(outcomes[1], Disposition::Admitted { .. }));
         assert_eq!(waiting["reason"], "station.write_allowance_exhausted");
         assert_eq!(
@@ -23875,7 +23904,7 @@ mod tests {
 
         let (outcomes, waiting) = submit_own(&mut core, &alice, &second);
 
-        assert_eq!(outcomes, [REJECTED]);
+        assert_eq!(outcomes, [WAITS]);
         core.clock
             .advance(waiting["params"]["retry_after_secs"].as_i64().unwrap());
         let (outcomes, _) = submit_own(&mut core, &alice, &second);
@@ -23917,7 +23946,7 @@ mod tests {
 
         let outcomes = carry(&mut core, &bob, &delivery);
 
-        assert_eq!(outcomes[0], REJECTED);
+        assert_eq!(outcomes[0], WAITS);
         assert!(matches!(outcomes[1], Disposition::Admitted { .. }));
 
         core.clock.advance(86_400);
@@ -23947,7 +23976,7 @@ mod tests {
                 reason: RefusalReason::NotEnrolled
             }
         );
-        assert_eq!(outcomes[19], REJECTED);
+        assert_eq!(outcomes[19], WAITS);
     }
 
     #[test]

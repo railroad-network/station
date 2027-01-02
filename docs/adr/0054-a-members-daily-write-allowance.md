@@ -145,3 +145,10 @@ compile until it says whether it waits.
   ADR-0047
 - `crates/rrn-station/src/limits.rs`
 - Threat model, "Denial of service — filling the permanent store"
+
+## Clarification (2027-01-01) — the receipt names the wait
+
+A record that waits is answered `write-limit` in a receipt where its presenter
+signed it ([ADR-0053](0053-a-receipt-is-read-as-the-station-signed-it.md)), and
+`rejected` where another member did. It is not final, and `rrn wallet` keeps such
+a payment pending however the receipt reaches it. A receipt still carries no time.

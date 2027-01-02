@@ -145,6 +145,10 @@ pub enum RefusalReason {
     NotACosigner,
     /// The member has already co-signed this proposal.
     AlreadyCosigned,
+    /// The presenter's write allowance is used up and the record waits
+    /// (ADR-0054). Not final: nothing was examined or noted. A receipt cannot
+    /// say when to send it again.
+    WriteLimit,
     /// The engine refused the record for a reason without a more specific slug
     /// (a state-machine or plausibility fault). A machine-stable catch-all so the
     /// closed set need not grow a variant per ledger error.
@@ -187,6 +191,10 @@ const CODED: &[(RefusalReason, &str)] = &[
     (
         RefusalReason::AlreadyCosigned,
         "governance.proposal.already_cosigned",
+    ),
+    (
+        RefusalReason::WriteLimit,
+        "station.write_allowance_exhausted",
     ),
 ];
 
@@ -237,6 +245,7 @@ impl RefusalReason {
             RefusalReason::CosignClosed => "cosign-closed",
             RefusalReason::NotACosigner => "not-a-cosigner",
             RefusalReason::AlreadyCosigned => "already-cosigned",
+            RefusalReason::WriteLimit => "write-limit",
             RefusalReason::Rejected => "rejected",
             RefusalReason::Unrecognized => "unrecognized",
         }
@@ -288,6 +297,7 @@ impl RefusalReason {
             "cosign-closed" => Some(RefusalReason::CosignClosed),
             "not-a-cosigner" => Some(RefusalReason::NotACosigner),
             "already-cosigned" => Some(RefusalReason::AlreadyCosigned),
+            "write-limit" => Some(RefusalReason::WriteLimit),
             "rejected" => Some(RefusalReason::Rejected),
             "unrecognized" => Some(RefusalReason::Unrecognized),
             _ => None,
@@ -342,6 +352,7 @@ impl RefusalReason {
             | RefusalReason::DisputeClosed
             | RefusalReason::VotingClosed
             | RefusalReason::CosignClosed
+            | RefusalReason::WriteLimit
             | RefusalReason::Rejected
             | RefusalReason::Unrecognized => false,
         }
@@ -818,6 +829,7 @@ mod tests {
             RefusalReason::CosignClosed,
             RefusalReason::NotACosigner,
             RefusalReason::AlreadyCosigned,
+            RefusalReason::WriteLimit,
             RefusalReason::Rejected,
         ] {
             assert_eq!(RefusalReason::from_slug(reason.as_slug()), Some(reason));
@@ -864,6 +876,7 @@ mod tests {
             DisputeClosed,
             VotingClosed,
             CosignClosed,
+            WriteLimit,
             Rejected,
         ];
         for r in finals {
@@ -873,7 +886,7 @@ mod tests {
             assert!(!r.is_final(), "{} must be transient", r.as_slug());
         }
         // Every slug is classified exactly once across the two lists.
-        assert_eq!(finals.len() + transients.len(), 34);
+        assert_eq!(finals.len() + transients.len(), 35);
     }
 
     #[test]

@@ -291,6 +291,7 @@ fn disposition() -> impl Strategy<Value = Disposition> {
         "cosign-closed",
         "not-a-cosigner",
         "already-cosigned",
+        "write-limit",
         "rejected",
     ];
     prop_oneof![
