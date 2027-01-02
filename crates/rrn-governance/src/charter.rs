@@ -46,6 +46,8 @@ use rrn_identity::vouch::MAX_VOUCH_COMMUNITY_BYTES;
 use rrn_storage::db::Database;
 use rrn_storage::log::{AppendLog, LogBatch, LogEntry};
 
+use crate::compare::is_unseen;
+
 /// Discriminant carried in the `kind` field of a [`SignedCharter`]'s canonical
 /// CBOR, so log replay can tell it apart from other records.
 pub(crate) const CHARTER_KIND: &str = "rrn.gov.charter";
@@ -725,9 +727,9 @@ pub fn store_pending_charter_in(
 /// vouches carry it (ADR-0032 §7). [`Charter::validate`] does not apply this
 /// rule, because replay runs it.
 pub fn check_community_name(name: &str) -> Result<(), CharterError> {
-    let problem = if name.trim().is_empty() {
+    let problem = if name.chars().all(|c| c.is_whitespace() || is_unseen(c)) {
         "is empty".to_string()
-    } else if name.len() > MAX_VOUCH_COMMUNITY_BYTES {
+    } else if stored_len(name) > MAX_VOUCH_COMMUNITY_BYTES {
         format!("is longer than {MAX_VOUCH_COMMUNITY_BYTES} bytes")
     } else if name
         .chars()
@@ -738,6 +740,12 @@ pub fn check_community_name(name: &str) -> Result<(), CharterError> {
         return Ok(());
     };
     Err(CharterError::BadCommunityName(problem))
+}
+
+/// The bytes `name` takes once signed: a record holds text in NFC, which can be
+/// longer than what was typed.
+fn stored_len(name: &str) -> usize {
+    from_canonical_bytes::<String>(&to_canonical_bytes(name)).map_or(usize::MAX, |s| s.len())
 }
 
 /// The community's **genesis** founder charter: the first founder-signed charter

@@ -1424,7 +1424,7 @@ impl Core {
         }
         Err(invalid_params(
             "this was signed under a name your community does not use; sync with your \
-             station, then sign it again",
+             station, then sign it again; if that fails, update your app",
         )
         .explained_by(&StationReason::CommunityMismatch))
     }

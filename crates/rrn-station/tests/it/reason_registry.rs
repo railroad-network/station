@@ -117,7 +117,7 @@ const ENTRIES: &[Entry] = &[
     entry("station.member_ended", &[LIST, EDIT, INQUIRE, END_INQUIRY, SUBSCRIBE],
         "A membership this needs has ended, so it can’t be done. Ask whoever runs your station."),
     entry("station.community_mismatch", &["submit_vouch", LIST],
-        "This carries a name your community does not use. Sync with your station, then sign it again."),
+        "This carries a name your community does not use. Sync with your station and sign it again. If that fails, update your app."),
     entry("station.confirmation_needs_standing", &[CONFIRM],
         "Confirming a payment this large needs Member standing. Build your standing first."),
     entry("station.charter_already_published", &[SIGN_CHARTER],

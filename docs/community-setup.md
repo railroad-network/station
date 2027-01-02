@@ -917,8 +917,10 @@ anyone signs. A mistake can be corrected only while the Charter is still pending
 
 Vouches and listings carry the name. Before the Charter is adopted they carry a
 fixed placeholder, and those already on the station stay good afterwards. From
-then on the station takes a new one only under the community's name, so a phone
-or wallet that has not synced since is told to sync and sign again.
+then on the station takes a new one only under the community's name. The phone
+app and `rrn wallet` ask the station for it as they sign; anything that signs
+another name, such as an older wallet, is told to sync and sign again, and needs
+updating if that does not help.
 
 ### Option A — solo bootstrap (station is the only founder; trials only)
 

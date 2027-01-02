@@ -212,12 +212,32 @@ fn records_signed_before_the_name_stand_after_it() {
 }
 
 #[test]
+fn a_name_is_measured_as_the_log_stores_it() {
+    // A signed record holds text in NFC, where this letter is two.
+    let letter = "\u{9df}";
+    let mut core = test_core();
+    let grows = json!({ "community_id": letter.repeat(11) });
+    let refused = call_err(&mut core, "governance_init_charter", grows);
+    assert!(
+        refused.message.contains("longer than 64 bytes"),
+        "{refused:?}"
+    );
+
+    adopt_solo_charter(&mut core, &letter.repeat(10));
+    let [member] = members(&core);
+    let named = call(&mut core, "whoami", Value::Null);
+    vouches(&mut core, &member, named["community"].as_str().unwrap()).unwrap();
+}
+
+#[test]
 fn a_name_is_checked_where_a_charter_is_founded() {
     let two_founders: Vec<String> = (0..2)
         .map(|_| addr_of(&Keypair::generate()).to_string())
         .collect();
     let long = "é".repeat(33);
     for name in [
+        "\u{200b}\u{feff}",
+        "\u{3164}",
         "",
         "   ",
         &long,
