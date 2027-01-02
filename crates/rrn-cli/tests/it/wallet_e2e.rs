@@ -112,6 +112,11 @@ impl Harness {
         let dir = tempfile::tempdir().unwrap();
         Station::init(dir.path(), STATION_PASS).unwrap();
         write_config(dir.path(), replica, more);
+        Self::serve(dir, start).await
+    }
+
+    /// Serves the station already in `dir`.
+    async fn serve(dir: tempfile::TempDir, start: i64) -> Self {
         let station = Station::open(StationParams {
             data_dir: dir.path().to_path_buf(),
             passphrase: STATION_PASS.into(),

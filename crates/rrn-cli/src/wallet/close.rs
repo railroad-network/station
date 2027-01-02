@@ -21,6 +21,23 @@ const ENDINGS_NAMED: usize = 5;
 /// be the second ahead of the station's.
 const EXPIRED_AFTER_SECS: i64 = CLOCK_SKEW_TOLERANCE_SECS + TIMESTAMP_SKEW_SECS;
 
+/// Kept once the member has signed a no, which outlives its outbox row.
+pub(super) fn said_no_key(tx_id: &str) -> String {
+    format!("said_no:{tx_id}")
+}
+
+/// What the station's list says of a proposal the member may still answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OnStation {
+    /// Their own no or take-back already stands.
+    Closed,
+    /// Listed as waiting, whatever this home has delivered: a station restored
+    /// from a backup (ADR-0055) no longer has answers given since.
+    Waiting,
+    /// Not listed, or no longer waiting and left to the station to answer.
+    Unlisted,
+}
+
 /// A member's own answer to a proposal, as their outbox holds it.
 #[derive(Clone, Copy)]
 pub(super) enum Reply {
@@ -238,8 +255,9 @@ pub(super) fn waiting_for_you(
     waiting.retain(|row| !queued.contains_key(&row.id));
     if waiting.iter().any(|row| is_payment(row)) {
         text.push_str(
-            "\nAccept before you hand anything over: a payment is yours only once you confirm it \
-             (`rrn wallet confirm <id>`). `rrn wallet decline <id>` says no.",
+            "\nAccept before you hand anything over: a payment is yours only once your station \
+             has your yes, so run `rrn wallet confirm <id>` and then `rrn wallet submit` first. \
+             `rrn wallet decline <id>` says no.",
         );
     }
     if waiting.iter().any(|row| !is_payment(row)) {
@@ -252,7 +270,7 @@ pub(super) fn waiting_for_you(
 }
 
 /// Asks before something that cannot be undone, and takes only `word` for it.
-fn ask(question: &str, word: &str) -> Result<()> {
+pub(super) fn ask(question: &str, word: &str) -> Result<()> {
     eprintln!("{question}");
     eprint!("Type \"{word}\" to go on: ");
     std::io::stderr().flush().ok();
@@ -290,14 +308,12 @@ impl Wallet {
     /// Stops before signing `reply` where the station no longer lists `tx_id` as
     /// waiting, whoever answered it: this home forgets what it has delivered,
     /// and never knew what the phone did. A replica lists nobody's payments.
-    /// `true` where the member's own no or take-back already stands, so there is
-    /// nothing left to sign.
     pub(super) async fn stop_unless_waiting(
         &self,
         keypair: &Keypair,
         tx_id: &str,
         reply: Reply,
-    ) -> Result<bool> {
+    ) -> Result<OnStation> {
         let client = self.client()?;
         let address = self.address()?.to_string();
         let listed = self
@@ -311,19 +327,19 @@ impl Wallet {
         let rows: Vec<TransactionRow> = serde_json::from_value(listed["transactions"].clone())
             .context("decode transactions")?;
         let Some(row) = rows.iter().find(|row| row.id == tx_id) else {
-            return Ok(false);
+            return Ok(OnStation::Unlisted);
         };
         let refusing = matches!(reply, Reply::No);
         let mine = ended(row, now()).and_then(|how| how.by_me(row)) == Some(true);
         match row.state.as_str() {
-            "pending" => Ok(false),
-            "cancelled" if refusing && mine => Ok(true),
+            "pending" => Ok(OnStation::Waiting),
+            "cancelled" if refusing && mine => Ok(OnStation::Closed),
             "cancelled" => bail!(
                 "not signed: {tx_id} is no longer waiting. `rrn wallet transactions` shows how \
                  it ended."
             ),
             // A second yes is the station's to answer.
-            _ if !refusing => Ok(false),
+            _ if !refusing => Ok(OnStation::Unlisted),
             "confirmed" => bail!(
                 "not signed: {tx_id} has already been confirmed. If that was a mistake, dispute \
                  it before it settles."
@@ -336,7 +352,14 @@ impl Wallet {
     }
 
     /// Refuses to sign one answer to `tx_id` while this home holds the other.
-    pub(super) fn stop_if_answered(&self, tx_id: &str, earlier: Reply) -> Result<()> {
+    /// A delivered one no longer holds where the station lists the proposal as
+    /// `waiting` again; returns whether there is such a one.
+    pub(super) fn stop_if_answered(
+        &self,
+        tx_id: &str,
+        earlier: Reply,
+        waiting: bool,
+    ) -> Result<bool> {
         let rows = OutboxStore::new(&self.db).all_rows(&self.author()?)?;
         let answers: Vec<&OutboxRow> = rows
             .iter()
@@ -356,7 +379,8 @@ impl Wallet {
                 short_hex(&row.record_hash)
             );
         }
-        if answers.iter().any(|row| arrived(row)) {
+        let delivered = answers.iter().any(|row| arrived(row));
+        if delivered && !waiting {
             let after = match earlier {
                 Reply::Yes => " If that was a mistake, dispute it before it settles.",
                 Reply::No => " It is final.",
@@ -372,7 +396,7 @@ impl Wallet {
                  whichever of your two answers reaches the station first stands."
             );
         }
-        Ok(())
+        Ok(delivered)
     }
 
     /// Says no to a payment or a request made to this member. It signs only
@@ -404,12 +428,15 @@ impl Wallet {
             bail!("this proposal is not addressed to you");
         }
         self.require_signable()?;
-        self.stop_if_answered(&tx_id, Reply::Yes)?;
-        if let Some(keypair) = &online_key {
-            if self.stop_unless_waiting(keypair, &tx_id, Reply::No).await? {
-                return already_closed(fmt, &tx_id, "said no to");
-            }
+        let listed = match &online_key {
+            Some(keypair) => self.stop_unless_waiting(keypair, &tx_id, Reply::No).await?,
+            None => OnStation::Unlisted,
+        };
+        if listed == OnStation::Closed {
+            return already_closed(fmt, &tx_id, "said no to");
         }
+        let waiting = listed == OnStation::Waiting;
+        self.stop_if_answered(&tx_id, Reply::Yes, waiting)?;
         let them = p.sender;
         let amount = fmt_commons(p.amount_centi.saturating_abs());
         let (summary, question, word) = if p.amount_centi > 0 {
@@ -440,7 +467,7 @@ impl Wallet {
             Some(k) => k,
             None => self.unlock()?,
         };
-        self.queue_close(fmt, &keypair, p.id, "said no to")
+        self.queue_close(fmt, &keypair, p.id, "said no to", waiting)
     }
 
     /// Takes back a request for money this member made. A payment is never
@@ -472,10 +499,10 @@ impl Wallet {
             );
         }
         self.require_signable()?;
-        if self
+        let listed = self
             .stop_unless_waiting(&keypair, &tx_id, Reply::No)
-            .await?
-        {
+            .await?;
+        if listed == OnStation::Closed {
             return already_closed(fmt, &tx_id, "took back");
         }
         let amount = fmt_commons(p.amount_centi.saturating_abs());
@@ -487,7 +514,8 @@ impl Wallet {
             ),
             "take back",
         )?;
-        self.queue_close(fmt, &keypair, p.id, "took back")
+        let waiting = listed == OnStation::Waiting;
+        self.queue_close(fmt, &keypair, p.id, "took back", waiting)
     }
 
     /// Signs the close of `proposal_id` and queues it.
@@ -497,6 +525,7 @@ impl Wallet {
         keypair: &Keypair,
         proposal_id: TransactionId,
         done: &str,
+        waiting: bool,
     ) -> Result<()> {
         let close = ProposalClose {
             proposal_id,
@@ -505,15 +534,16 @@ impl Wallet {
         let signed = SignedProposalClose::sign(close, keypair);
         let record_hash = Hash::of(&to_canonical_bytes(signed.payload.clone())).to_bytes();
         self.give_up_a_close_ahead_of_its_payment(&record_hash, &proposal_id)?;
-        let arrived_already = match self.queue_again(&record_hash, &[])? {
+        let tx_id = hex(&proposal_id.to_bytes());
+        let mark = [(said_no_key(&tx_id), "yes".to_string())];
+        let arrived_already = match self.queue_again(&record_hash, &mark, waiting)? {
             Some(Queued::Arrived) => true,
             Some(Queued::Again) => false,
             None => {
-                self.append_record(keypair, &signed, now(), &[])?;
+                self.append_record(keypair, &signed, now(), &mark)?;
                 false
             }
         };
-        let tx_id = hex(&proposal_id.to_bytes());
         let (state, said) = if arrived_already {
             (
                 "admitted",

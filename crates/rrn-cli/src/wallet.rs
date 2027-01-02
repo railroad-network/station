@@ -107,7 +107,7 @@ mod disputes;
 mod other_copy;
 
 pub(crate) use close::ended;
-use close::Reply;
+use close::{said_no_key, OnStation, Reply};
 use disputes::WalletDisputeCmd;
 
 mod sheets;
@@ -2574,11 +2574,19 @@ impl Wallet {
         // Confirming a payment request pays its sender under their number, so
         // only confirming the same request again excludes a refused payment.
         let request_id = hex(&p.id.to_bytes());
-        self.stop_if_answered(&request_id, Reply::No)?;
-        if let Some(keypair) = &online_key {
-            self.stop_unless_waiting(keypair, &request_id, Reply::Yes)
-                .await?;
-        }
+        let waiting = match &online_key {
+            Some(keypair) => {
+                self.stop_unless_waiting(keypair, &request_id, Reply::Yes)
+                    .await?
+                    == OnStation::Waiting
+            }
+            None => false,
+        };
+        let delivered_no = self.stop_if_answered(&request_id, Reply::No, waiting)?;
+        let said_no = delivered_no
+            || self
+                .meta(&said_no_key(&request_id))?
+                .is_some_and(|mark| !mark.is_empty());
         let mut pays = Vec::new();
         if p.amount_centi < 0 {
             let sender = p.sender.to_string();
@@ -2599,6 +2607,19 @@ impl Wallet {
         eprintln!("{summary}");
         if unbacked_note {
             eprintln!("{UNBACKED_NOTE}");
+        }
+        if said_no {
+            let again = if waiting {
+                " Your station lists it as waiting again, as it would after being restored from \
+                 a backup taken before your no."
+            } else {
+                ""
+            };
+            close::ask(
+                &format!("You said no to this before.{again} Say yes now?"),
+                "say yes",
+            )?;
+            pays.push((said_no_key(&request_id), String::new()));
         }
         let keypair = match online_key {
             Some(k) => k,
@@ -2622,7 +2643,7 @@ impl Wallet {
         let mut arrived_already = false;
         if !reopened {
             let record_hash = Hash::of(&to_canonical_bytes(signed.payload.clone())).to_bytes();
-            match self.queue_again(&record_hash, &pays)? {
+            match self.queue_again(&record_hash, &pays, waiting)? {
                 Some(Queued::Arrived) => arrived_already = true,
                 Some(Queued::Again) => {}
                 None => self.append_record(&keypair, &signed, now, &pays)?,
@@ -2664,12 +2685,14 @@ impl Wallet {
     }
 
     /// For a record already in the outbox, which signing the same thing twice
-    /// within a second produces: queues that entry again where it may be sent.
-    /// `None` when the record has to be appended.
+    /// produces: queues that entry again where it may be sent. `None` when the
+    /// record has to be appended, which a delivered one does where the station
+    /// lists what it answered as `waiting` still.
     fn queue_again(
         &self,
         record_hash: &[u8; 32],
         meta: &[(String, String)],
+        waiting: bool,
     ) -> Result<Option<Queued>> {
         let author = self.author()?;
         let mut store = OutboxStore::new(&self.db);
@@ -2678,7 +2701,15 @@ impl Wallet {
             return Ok(None);
         };
         if arrived(row) {
-            return Ok(Some(Queued::Arrived));
+            if !waiting {
+                return Ok(Some(Queued::Arrived));
+            }
+            eprintln!(
+                "note: your station had this and lists it as waiting again, as it would after \
+                 being restored from an older backup, so it is queued to be sent again."
+            );
+            store.supersede(&author, record_hash)?;
+            return Ok(None);
         }
         // An entry a station refused as forked is not sent again, and none takes
         // a damaged one: the record goes in a new entry.
@@ -3722,6 +3753,10 @@ impl Wallet {
         }
         if !store.abandon(&author, &row.record_hash)? {
             bail!("{short} is not pending; there is nothing to abandon");
+        }
+        // A no the member stops sending is one they have taken back.
+        if let Some(tx_id) = close::closed_id(row) {
+            self.set_meta(&said_no_key(&tx_id), "")?;
         }
         if let Some(number) = unused_number {
             if let Some(note) = self.held_behind(&short, number)? {

@@ -2,6 +2,8 @@
 
 use std::io::Write;
 
+use rrn_station::backup::{create_backup, restore_backup, RestoreOptions};
+
 use super::*;
 
 /// Runs a wallet command that asks before it signs, and types `answer`.
@@ -143,9 +145,10 @@ async fn a_queued_yes_stops_a_no_and_a_queued_no_stops_a_yes() {
     let waiting = read(&bob, &["transactions"]).await;
     assert!(waiting.contains(&first), "{waiting}");
     assert!(
-        waiting.contains("before you hand anything over"),
+        waiting.contains("yours only once your station has your yes"),
         "{waiting}"
     );
+    assert!(waiting.contains("`rrn wallet submit`"), "{waiting}");
 
     wjson(&bob, &["confirm", &first]).await;
     let yes = pending_record(&bob).await;
@@ -221,7 +224,7 @@ async fn a_no_after_a_delivered_yes_is_not_taken() {
     wjson(&bob, &["confirm", &own]).await;
     wjson(&bob, &["submit"]).await;
     let (ok, said) = answer(&bob, &["decline", &own], "say no").await;
-    assert!(!ok && said.contains("your station has it"), "{said}");
+    assert!(!ok && said.contains("already been confirmed"), "{said}");
 
     // Once the row of a delivered yes is gone, and for a yes this home never
     // signed, the station is asked.
@@ -423,5 +426,141 @@ async fn a_no_from_a_wallet_paired_for_paying_out_says_to_have_it_carried() {
 
     assert!(submitted.contains("have it carried"), "{submitted}");
     assert!(!submitted.contains("ask your operator"), "{submitted}");
+    h.shutdown().await;
+}
+
+/// A backup of the harness's station, to restore it from later.
+fn back_up(h: &Harness, to: &Path) -> PathBuf {
+    let out = to.join("station.rrnbak");
+    create_backup(&h.station_data_dir(), STATION_PASS, &out, now_secs()).unwrap();
+    out
+}
+
+/// The station restored from `archive`, its review confirmed, serving again on a
+/// new port, and each of `homes` pointed at it.
+async fn restored(h: Harness, archive: &Path, homes: &[&Path]) -> Harness {
+    let Harness {
+        station,
+        socket: _,
+        station_addr: _,
+        url: _,
+        _dir: dir,
+    } = h;
+    station.shutdown().await;
+    let options = RestoreOptions {
+        force: true,
+        adopt_config: false,
+    };
+    restore_backup(archive, dir.path(), STATION_PASS, options).unwrap();
+    rrn_station::restore_review::confirm(dir.path(), now_secs()).unwrap();
+    let h = Harness::serve(dir, now_secs()).await;
+    for home in homes {
+        set_wallet_meta(home, "station_url", &h.url);
+    }
+    h
+}
+
+/// What the station lists `tx_id` as, to the member of `home`.
+async fn listed_as(home: &Path, tx_id: &str) -> String {
+    let listed = wjson(home, &["transactions"]).await;
+    let rows = listed["transactions"].as_array().unwrap();
+    let row = rows.iter().find(|row| row["id"] == tx_id);
+    row.map_or_else(String::new, |row| {
+        row["state"].as_str().unwrap().to_string()
+    })
+}
+
+/// Alice's payment to bob, admitted, and the station backed up with it waiting.
+async fn a_waiting_payment(dir: &Path) -> (Harness, PathBuf, PathBuf, String, PathBuf) {
+    let h = Harness::start(false).await;
+    let (alice, _) = member(&h, dir, "alice").await;
+    let (bob, bob_addr) = member(&h, dir, "bob").await;
+    let tx_id = pay(&alice, &bob_addr, "3.00").await;
+    wjson(&alice, &["submit"]).await;
+    let archive = back_up(&h, dir);
+    (h, alice, bob, tx_id, archive)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_no_is_sent_again_where_a_restored_station_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _, bob, tx_id, archive) = a_waiting_payment(dir.path()).await;
+    let (ok, said) = answer(&bob, &["decline", &tx_id], "say no").await;
+    assert!(ok, "{said}");
+    wjson(&bob, &["submit"]).await;
+    let h = restored(h, &archive, &[&bob]).await;
+    assert_eq!(listed_as(&bob, &tx_id).await, "pending");
+
+    let (ok, said) = answer(&bob, &["decline", &tx_id], "say no").await;
+    assert!(ok, "{said}");
+    wjson(&bob, &["submit"]).await;
+
+    assert_eq!(listed_as(&bob, &tx_id).await, "cancelled");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_yes_is_sent_again_where_a_restored_station_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _, bob, tx_id, archive) = a_waiting_payment(dir.path()).await;
+    wjson(&bob, &["confirm", &tx_id]).await;
+    wjson(&bob, &["submit"]).await;
+    let h = restored(h, &archive, &[&bob]).await;
+    assert_eq!(listed_as(&bob, &tx_id).await, "pending");
+
+    let again = wjson(&bob, &["confirm", &tx_id]).await;
+    assert_eq!(again["state"], "pending", "{again}");
+    wjson(&bob, &["submit"]).await;
+
+    assert_eq!(listed_as(&bob, &tx_id).await, "confirmed");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_back_is_sent_again_where_a_restored_station_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::start(false).await;
+    let (alice, _) = member(&h, dir.path(), "alice").await;
+    let (_, bob_addr) = member(&h, dir.path(), "bob").await;
+    let tx_id = request(&h, &alice, &bob_addr, 500).await;
+    wjson(&alice, &["sync"]).await;
+    let archive = back_up(&h, dir.path());
+    let (ok, said) = answer(&alice, &["take-back", &tx_id], "take back").await;
+    assert!(ok, "{said}");
+    wjson(&alice, &["submit"]).await;
+    let h = restored(h, &archive, &[&alice]).await;
+    assert_eq!(listed_as(&alice, &tx_id).await, "pending");
+
+    let (ok, said) = answer(&alice, &["take-back", &tx_id], "take back").await;
+    assert!(ok, "{said}");
+    wjson(&alice, &["submit"]).await;
+
+    assert_eq!(listed_as(&alice, &tx_id).await, "cancelled");
+    h.shutdown().await;
+}
+
+/// Once the row of a delivered no is gone, a yes to the same payment is not
+/// signed without the member saying so again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_yes_to_what_was_refused_asks_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, alice, bob, tx_id, archive) = a_waiting_payment(dir.path()).await;
+    let (ok, said) = answer(&bob, &["decline", &tx_id], "say no").await;
+    assert!(ok, "{said}");
+    wjson(&bob, &["submit"]).await;
+    // A later record of bob's, so that the no's row is pruned.
+    let alice_addr = wjson(&alice, &["status"]).await["address"].clone();
+    pay(&bob, alice_addr.as_str().unwrap(), "0.10").await;
+    wjson(&bob, &["submit"]).await;
+    let h = restored(h, &archive, &[&bob]).await;
+
+    let (ok, said) = answer(&bob, &["confirm", &tx_id], "").await;
+    assert!(!ok && said.contains("You said no"), "{said}");
+    assert!(said.contains("nothing was signed"), "{said}");
+
+    let (ok, said) = answer(&bob, &["confirm", &tx_id], "say yes").await;
+    assert!(ok, "{said}");
+    wjson(&bob, &["submit"]).await;
+    assert_eq!(listed_as(&bob, &tx_id).await, "confirmed");
     h.shutdown().await;
 }
