@@ -651,8 +651,7 @@ fn cmd_run(data_dir: &std::path::Path) -> Result<()> {
         })
         .await
         .map_err(|error| {
-            let mut volumes = vec![data_dir.to_path_buf()];
-            volumes.extend(ops_dir(data_dir));
+            let volumes = rrn_station::station::volumes_of(data_dir);
             rrn_station::trouble::blame_the_disk(error, &volumes)
         })?;
 

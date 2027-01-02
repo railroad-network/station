@@ -809,7 +809,7 @@ async fn run(cli: Cli) -> Result<()> {
                     .map(|warning| format!("WARNING: {warning}\n"))
                     .collect();
                 if r.last_backup.as_ref().is_some_and(backup_is_late) {
-                    out.push_str("WARNING: the nightly backup is overdue, see the last line.\n");
+                    out.push_str("WARNING: the nightly backup is overdue or wrongly dated, see the last line.\n");
                 }
                 out.push_str(&format!("{}\n", r.address));
                 out.push_str(&version_lines(r.version.as_deref()));

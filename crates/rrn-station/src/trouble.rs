@@ -15,6 +15,10 @@ const MIB: u64 = 1024 * 1024;
 /// Free room under which `status` says the disk is nearly full.
 pub const LITTLE_ROOM_BYTES: u64 = 256 * MIB;
 
+/// Free room under which a volume can be why a start failed. A full APFS volume
+/// still reports a MiB or two.
+const NEARLY_FULL_BYTES: u64 = 16 * MIB;
+
 /// The warning while a restore still holds members out.
 pub const RESTORE_NOT_REVIEWED: &str =
     "restored from a backup and not yet reviewed: members are refused until you run `station \
@@ -63,8 +67,8 @@ fn clock_behind_newest_record(now: i64, newest_record: i64, role: StationRole) -
 fn little_room(free: u64, ledger_dir: &Path) -> Option<String> {
     (free < LITTLE_ROOM_BYTES).then(|| {
         format!(
-            "only {} MiB free for the ledger in {}. Free some room: when it runs out, members are \
-             refused and the station cannot start.",
+            "only {} MiB free on the volume holding {}. Free some room: when it runs out, members \
+             are refused and the station cannot start.",
             free / MIB,
             ledger_dir.display()
         )
@@ -96,7 +100,7 @@ pub fn is_out_of_room(error: &str) -> bool {
 pub fn blame_the_disk(error: anyhow::Error, dirs: &[PathBuf]) -> anyhow::Error {
     let full = dirs
         .iter()
-        .find(|dir| free_bytes(dir).is_some_and(|free| free < MIB));
+        .find(|dir| free_bytes(dir).is_some_and(|free| free < NEARLY_FULL_BYTES));
     let Some(dir) = at_fault(&format!("{error:#}"), full, dirs.last()) else {
         return error;
     };
@@ -108,8 +112,8 @@ pub fn blame_the_disk(error: anyhow::Error, dirs: &[PathBuf]) -> anyhow::Error {
 }
 
 /// The directory whose full volume stopped a start that failed with `error`.
-/// `full` has under 1 MiB left, which alone proves nothing: a station starts on
-/// far less than it needs to run, and can fail there for any other reason.
+/// `full` is nearly full, which alone proves nothing: a station starts on far
+/// less than it needs to run, and can fail there for any other reason.
 fn at_fault<'a>(
     error: &str,
     full: Option<&'a PathBuf>,

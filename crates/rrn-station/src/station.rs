@@ -178,6 +178,14 @@ fn verify_log_at_startup(db: &Database) -> Result<()> {
     Ok(())
 }
 
+/// The directories whose volumes the station in `data_dir` writes to, for a
+/// start that failed before it could say.
+pub fn volumes_of(data_dir: &Path) -> Vec<PathBuf> {
+    crate::storage::admin::load_config(data_dir)
+        .and_then(|config| Layout::resolve(data_dir, &config))
+        .map_or_else(|_| vec![data_dir.to_path_buf()], |layout| volumes(&layout))
+}
+
 /// The directories whose volumes a station writes to, the ledger's last.
 fn volumes(layout: &Layout) -> Vec<PathBuf> {
     let mut dirs = vec![layout.boot_dir().to_path_buf()];
