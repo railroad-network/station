@@ -49,7 +49,7 @@ use rrn_protocol::paper::{
     encode_certificate, encode_chunks, PaperError, PaperKind, PaperPayloadKind, PaperReassembler,
     SpendVoucher,
 };
-use rrn_protocol::receipt::{self, Disposition};
+use rrn_protocol::receipt::{self, Disposition, RefusalReason};
 use rrn_station::core::{hex, unhex};
 use rrn_station::rpc::{
     CertExportResult, CertRequestResult, DeliverySubmitResult, ReceiptsFetchResult, WhoamiResult,
@@ -913,6 +913,15 @@ fn disposition_text(d: &Disposition) -> (String, Option<u64>) {
     match d {
         Disposition::Admitted { seq } => (format!("admitted (seq {seq})"), Some(*seq)),
         Disposition::Known { seq } => (format!("known (seq {seq})"), Some(*seq)),
+        Disposition::Refused {
+            reason: reason @ RefusalReason::NoEmergency,
+        } => (
+            format!(
+                "refused ({}): keep the sheet and scan it again once an emergency is in force",
+                reason.as_slug()
+            ),
+            None,
+        ),
         Disposition::Refused { reason } => (format!("refused ({})", reason.as_slug()), None),
     }
 }

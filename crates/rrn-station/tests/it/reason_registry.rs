@@ -78,10 +78,14 @@ const CLOSE: &str = "submit_listing_close";
 const INQUIRE: &str = "submit_inquiry";
 const MESSAGE: &str = "submit_inquiry_message";
 const END_INQUIRY: &str = "submit_inquiry_close";
+const PROPOSE: &str = "governance_submit_proposal";
+const DECLARE: &str = "governance_submit_emergency_declaration";
+const EMERGENCY_SIGN: &str = "governance_submit_emergency_cosign";
 const COSIGN: &str = "governance_submit_cosign";
 const VOTE: &str = "governance_submit_vote";
 const SIGN_CHARTER: &str = "governance_submit_charter_signature";
 const SECONDS: &str = "seconds";
+const UNIX_SECONDS: &str = "unix_seconds";
 /// The writes that wait for a member's allowance, and the bundle reply that
 /// names the records which did.
 const WAITS: &[&str] = &[
@@ -93,7 +97,8 @@ const WAITS: &[&str] = &[
     CLOSE,
     INQUIRE,
     MESSAGE,
-    "governance_submit_proposal",
+    PROPOSE,
+    DECLARE,
     "bundle_submit",
 ];
 
@@ -204,6 +209,47 @@ const ENTRIES: &[Entry] = &[
         "This agreement already has a contract."),
     entry("marketplace.contract.already_terminated", &["submit_contract_termination"],
         "This contract is already ending."),
+    entry("governance.proposal.author_not_established", &[PROPOSE],
+        "Only members who can vote here can start a proposal."),
+    entry("governance.proposal.already_proposed", &[PROPOSE],
+        "You’ve already sent this proposal."),
+    with_params("governance.proposal.too_many_open", &[PROPOSE],
+        &[("open", COUNT), ("max", COUNT)],
+        "You already have {open} proposals open. Wait for one to close."),
+    with_params("governance.proposal.title_too_long", &[PROPOSE],
+        &[("bytes", BYTES), ("max", BYTES)],
+        "The title is too long. Shorten it."),
+    with_params("governance.proposal.body_too_long", &[PROPOSE],
+        &[("bytes", BYTES), ("max", BYTES)],
+        "The text is too long. Shorten it."),
+    with_params("governance.proposal.scope_too_long", &[PROPOSE],
+        &[("bytes", BYTES), ("max", BYTES)],
+        "What it applies to is too long. Shorten it."),
+    entry("governance.proposal.amendment_out_of_date", &[PROPOSE],
+        "The charter has changed since this was written. Start again from the new one."),
+    entry("governance.proposal.charter_frozen", &[PROPOSE],
+        "The charter can’t be changed during an emergency."),
+    entry("governance.proposal.no_emergency", &[PROPOSE],
+        "No emergency is in force, so this can’t be decided faster. You can send it again once one is."),
+    with_params("governance.proposal.measure_too_long", &[PROPOSE],
+        &[("max_at", UNIX_SECONDS)],
+        "This measure lasts too long. Choose an end no later than {max_at}."),
+    with_params("governance.proposal.measure_ends_before_vote", &[PROPOSE],
+        &[("voting_ends_at", UNIX_SECONDS)],
+        "This measure would end before its vote does. Choose an end after {voting_ends_at}."),
+    entry("governance.proposal.author_cannot_cosign", &[COSIGN],
+        "Others must co-sign your proposal."),
+    entry("governance.emergency.already_cosigned", &[EMERGENCY_SIGN],
+        "You’ve already signed this."),
+    entry("governance.emergency.already_activated", &[EMERGENCY_SIGN],
+        "The emergency is already in force."),
+    entry("governance.emergency.declaration_expired", &[EMERGENCY_SIGN],
+        "Too few people signed in 7 days. Someone can ask again."),
+    entry("governance.emergency.declaration_dead", &[EMERGENCY_SIGN],
+        "This can’t take effect. Emergencies have run too long lately."),
+    with_params("governance.emergency.too_many_waiting", &[DECLARE],
+        &[("open", COUNT), ("max", COUNT)],
+        "You already have {open} requests waiting."),
     entry("governance.proposal.window_closed", &[COSIGN],
         "Co-signing on this proposal has closed."),
     entry("governance.proposal.cosigner_not_established", &[COSIGN],

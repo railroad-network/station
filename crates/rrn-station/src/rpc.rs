@@ -1428,15 +1428,71 @@ pub struct EmergencyStatus {
     pub active: bool,
     /// Whether it was ended early by a lapse.
     pub lapsed: bool,
+    /// Who signed the declaration. Filled by `governance_emergency_status`
+    /// alone: a request names nobody until it is in force (ADR-0056).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signed_by: Vec<String>,
 }
 
-/// `governance_emergency_status` result — the active emergency (if any) and the full
-/// derived timeline.
+/// A declaration that still wants signatures. It says how many have signed and
+/// not who (ADR-0056); its text is read from the signed record
+/// (`signed_record`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WaitingDeclaration {
+    /// The declaration's content hash, hex: what a member co-signs.
+    pub declaration_hash: String,
+    /// Who asked.
+    pub author: String,
+    /// The station's admission of the declaration.
+    pub admitted_at: i64,
+    /// Until when a signature counts.
+    pub signs_until: i64,
+    /// Signatures so far, the author's included.
+    pub signed: usize,
+    /// How many it takes.
+    pub needed: usize,
+    /// Whether the reader has signed.
+    pub signed_by_me: bool,
+}
+
+/// A request to end an emergency in force that still wants signatures.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WaitingEnding {
+    /// The request's content hash, hex: what a member co-signs.
+    pub lapse_hash: String,
+    /// The emergency it would end.
+    pub declaration_hash: String,
+    /// Who asked first.
+    pub author: String,
+    /// The station's admission of that request.
+    pub admitted_at: i64,
+    /// Until when a signature counts: the emergency's scheduled end.
+    pub signs_until: i64,
+    /// Signatures so far, across every request to end this emergency.
+    pub signed: usize,
+    /// How many it takes.
+    pub needed: usize,
+    /// Whether the reader has signed.
+    pub signed_by_me: bool,
+}
+
+/// `governance_emergency_status` result — the emergencies in force, what waits for
+/// signatures, and the full derived timeline.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GovEmergencyStatusResult {
-    /// The currently-active emergency, if one holds.
+    /// The first emergency in force, if one holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<EmergencyStatus>,
+    /// Every emergency in force: more than one can be, and ending one leaves
+    /// the others.
+    #[serde(default)]
+    pub in_force: Vec<EmergencyStatus>,
+    /// Declarations that still want signatures.
+    #[serde(default)]
+    pub waiting_declarations: Vec<WaitingDeclaration>,
+    /// Requests to end that still want signatures.
+    #[serde(default)]
+    pub waiting_endings: Vec<WaitingEnding>,
     /// Every emergency that legitimately took force, in log order.
     #[serde(default)]
     pub history: Vec<EmergencyStatus>,

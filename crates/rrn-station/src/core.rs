@@ -45,7 +45,9 @@ use rrn_governance::charter::{
     store_pending_charter_in, CharterError, CharterParams, SignedCharter,
 };
 use rrn_governance::derive::ConcludedMemo;
-use rrn_governance::emergency::{self, EmergencyCosign, EmergencyDeclaration, EmergencyLapse};
+use rrn_governance::emergency::{
+    self, EmergencyCosign, EmergencyDeclaration, EmergencyLapse, SignedDeclaration, SignedLapse,
+};
 use rrn_governance::proposal::{
     append_cosign, append_proposal, Proposal, ProposalCosign, ProposalId, ProposalKind,
 };
@@ -1254,7 +1256,9 @@ impl Core {
             "governance_emergency_declare" => self.m_governance_emergency_declare(req),
             "governance_emergency_cosign" => self.m_governance_emergency_cosign(req),
             "governance_emergency_lapse" => self.m_governance_emergency_lapse(req),
-            "governance_emergency_status" => self.m_governance_emergency_status(),
+            "governance_emergency_status" => {
+                self.m_governance_emergency_status(self.wallet.address)
+            }
             "governance_emergency_report" => self.m_governance_emergency_report(),
             // Operator-facing disputes. Reads answer with the same
             // views the mobile channel serves; the writes are signed by this
@@ -3835,6 +3839,7 @@ impl Core {
             activation_instant: e.activation_instant,
             scheduled_expiry: e.scheduled_expiry,
             renewal_count: e.renewal_count,
+            signed_by: Vec::new(),
             // Inclusive at the activation instant (`is_active_at`), so the action
             // that crosses the threshold reports `active: true` on its own tick — not
             // the strict record-positioning `governs`, which would read false until
@@ -4000,18 +4005,60 @@ impl Core {
         })
     }
 
-    /// `governance_emergency_status` — the active emergency (if any) and the full
-    /// derived timeline.
-    fn m_governance_emergency_status(&self) -> Result<serde_json::Value, Refusal> {
+    /// `governance_emergency_status` — every emergency in force, what waits for
+    /// `reader`'s or another member's signature, and the full derived timeline.
+    /// A waiting request is counted and not named (ADR-0056).
+    fn m_governance_emergency_status(&self, reader: Address) -> Result<serde_json::Value, Refusal> {
         let now = self.clock.now();
-        let timeline = emergency::emergency_timeline(&self.db, self.wallet.address.public_key())
-            .map_err(internal)?;
-        let history = timeline
+        let station = self.wallet.address.public_key();
+        let mut history = Vec::new();
+        let mut in_force = Vec::new();
+        for e in emergency::emergency_timeline(&self.db, station).map_err(internal)? {
+            let mut status = self.emergency_status(&e, now);
+            status.signed_by = emergency::declaration_cosigners(&self.db, &e.declaration_hash)
+                .map_err(internal)?
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            if status.active {
+                in_force.push(status.clone());
+            }
+            history.push(status);
+        }
+        let waiting =
+            emergency::waiting_requests(&self.db, &reader, now, station).map_err(internal)?;
+        let waiting_declarations = waiting
+            .declarations
             .iter()
-            .map(|e| self.emergency_status(e, now))
+            .map(|w| rpc::WaitingDeclaration {
+                declaration_hash: w.target.to_string(),
+                author: w.author.to_string(),
+                admitted_at: w.admitted_at,
+                signs_until: w.signs_until,
+                signed: w.progress.signed,
+                needed: w.progress.needed,
+                signed_by_me: w.signed_by_reader,
+            })
+            .collect();
+        let waiting_endings = waiting
+            .endings
+            .iter()
+            .map(|w| rpc::WaitingEnding {
+                lapse_hash: w.target.to_string(),
+                declaration_hash: w.progress.declaration_hash.to_string(),
+                author: w.author.to_string(),
+                admitted_at: w.admitted_at,
+                signs_until: w.signs_until,
+                signed: w.progress.signed,
+                needed: w.progress.needed,
+                signed_by_me: w.signed_by_reader,
+            })
             .collect();
         ok(&rpc::GovEmergencyStatusResult {
-            active: self.active_emergency_status(now)?,
+            active: in_force.first().cloned(),
+            in_force,
+            waiting_declarations,
+            waiting_endings,
             history,
         })
     }
@@ -4556,6 +4603,98 @@ impl Core {
         let mut log = AppendLog::new(&self.db);
         append_vote(&mut log, signed, &self.db, station, now).map_err(governance_write_err)?;
         Ok(serde_json::json!({ "ok": true }))
+    }
+
+    // --- emergency mobile writes (ADR-0056) --------------------------
+    //
+    // The same append guards as a carried record. The member's device signs;
+    // the station builds nothing.
+
+    /// `governance_submit_emergency_declaration`.
+    fn channel_governance_submit_emergency_declaration(
+        &mut self,
+        envelope: &RequestEnvelope,
+    ) -> Result<serde_json::Value, Refusal> {
+        let bytes = hex_param(&envelope.params, "signed_declaration")?;
+        let signed: SignedDeclaration = rpc_envelope::parse_signed_record(&bytes, "declaration")?;
+        if signed.signer.to_bytes() != envelope.signer.to_bytes() {
+            return Err(invalid_params(
+                "declaration author is not the authenticated mobile",
+            ));
+        }
+        let declaration_hash = signed.payload.hash();
+        let now = self.clock.now();
+        let station = self.station_keypair();
+        let mut log = AppendLog::new(&self.db);
+        emergency::append_declaration(&mut log, signed, &self.db, &station, now)
+            .map_err(governance_write_err)?;
+        let progress = self.emergency_progress(declaration_hash, now)?;
+        Ok(serde_json::json!({
+            "declaration_hash": progress.declaration_hash.to_string(),
+            "signed": progress.signed,
+            "needed": progress.needed,
+            "active": progress.active,
+        }))
+    }
+
+    /// `governance_submit_emergency_cosign` — toward a declaration or a lapse.
+    fn channel_governance_submit_emergency_cosign(
+        &mut self,
+        envelope: &RequestEnvelope,
+    ) -> Result<serde_json::Value, Refusal> {
+        let bytes = hex_param(&envelope.params, "signed_cosign")?;
+        let signed: rrn_governance::emergency::SignedCosign =
+            rpc_envelope::parse_signed_record(&bytes, "cosign")?;
+        if signed.signer.to_bytes() != envelope.signer.to_bytes() {
+            return Err(invalid_params("co-signer is not the authenticated mobile"));
+        }
+        let target = signed.payload.declaration_hash;
+        let now = self.clock.now();
+        let station = self.station_keypair();
+        let mut log = AppendLog::new(&self.db);
+        emergency::append_cosign(&mut log, signed, &self.db, &station, now)
+            .map_err(governance_write_err)?;
+        let progress = self.emergency_progress(target, now)?;
+        Ok(serde_json::json!({
+            "declaration_hash": progress.declaration_hash.to_string(),
+            "signed": progress.signed,
+            "needed": progress.needed,
+            "active": progress.active,
+        }))
+    }
+
+    /// `governance_submit_emergency_lapse` — ask to end an emergency early.
+    fn channel_governance_submit_emergency_lapse(
+        &mut self,
+        envelope: &RequestEnvelope,
+    ) -> Result<serde_json::Value, Refusal> {
+        let bytes = hex_param(&envelope.params, "signed_lapse")?;
+        let signed: SignedLapse = rpc_envelope::parse_signed_record(&bytes, "lapse")?;
+        if signed.signer.to_bytes() != envelope.signer.to_bytes() {
+            return Err(invalid_params(
+                "lapse author is not the authenticated mobile",
+            ));
+        }
+        let lapse_hash = signed.payload.hash();
+        let now = self.clock.now();
+        let station = self.wallet.address.public_key();
+        let mut log = AppendLog::new(&self.db);
+        emergency::append_lapse(&mut log, signed, &self.db, station, now)
+            .map_err(governance_write_err)?;
+        let progress = self.emergency_progress(lapse_hash, now)?;
+        Ok(serde_json::json!({
+            "lapse_hash": lapse_hash.to_string(),
+            "signed": progress.signed,
+            "needed": progress.needed,
+            "active": progress.active,
+        }))
+    }
+
+    /// How far a declaration or lapse this station just took part in has got.
+    fn emergency_progress(&self, target: Hash, now: i64) -> Result<emergency::Progress, Refusal> {
+        emergency::progress(&self.db, &target, now, self.wallet.address.public_key())
+            .map_err(internal)?
+            .ok_or_else(|| internal("an admitted emergency record is not on the log"))
     }
 
     /// `member`'s part in the open dispute over `tx_id`, if they have one.
@@ -5254,8 +5393,12 @@ impl Core {
     /// re-seat over an equivocation record id — fetches the record here and
     /// checks it, so what it shows is what the id names.
     ///
-    /// Serves only `rrn.tx.proposal`, `rrn.gov.proposal` and
-    /// `rrn.credit.equivocation`. A payment proposal goes to its sender and its
+    /// Serves only `rrn.tx.proposal`, `rrn.gov.proposal`,
+    /// `rrn.gov.emergency_declaration`, `rrn.gov.emergency_lapse` and
+    /// `rrn.credit.equivocation`. An emergency declaration goes to any paired
+    /// member; so does the first request to end one, and any other to its own
+    /// author alone, because asking is signing (ADR-0056). A co-signature is
+    /// never served. A payment proposal goes to its sender and its
     /// receiver, and while it is disputed to whoever else has a part in the
     /// dispute. An equivocation record, whose evidence holds payments, goes to
     /// the accused, the members who were to be paid and the jurors of its current
@@ -5269,9 +5412,11 @@ impl Core {
         &mut self,
         envelope: &RequestEnvelope,
     ) -> Result<serde_json::Value, Refusal> {
-        const SERVED_KINDS: [&str; 3] = [
+        const SERVED_KINDS: [&str; 5] = [
             rrn_ledger::transaction::PROPOSAL_KIND,
             KIND_GOV_PROPOSAL,
+            KIND_EMERGENCY_DECLARATION,
+            KIND_EMERGENCY_LAPSE,
             rrn_ledger::escrow::EQUIVOCATION_KIND,
         ];
         let replica = self.role == crate::config::StationRole::Replica;
@@ -5313,6 +5458,10 @@ impl Core {
             rrn_ledger::escrow::EQUIVOCATION_KIND => {
                 !replica
                     && self.may_read_evidence(&EquivocationId(Hash::from_bytes(id)), &member)?
+            }
+            KIND_EMERGENCY_LAPSE => {
+                emergency::lapse_is_readable(&self.db, &Hash::from_bytes(id), &member)
+                    .map_err(internal)?
             }
             _ => true,
         };
@@ -5938,7 +6087,7 @@ impl Core {
             // and eligibility run on this admission. They do not touch the
             // ledger engine, so each returns its own disposition early.
             MemberRecord::GovernanceProposal => {
-                return self.admit_gov_proposal(bytes, signer, signature, now)
+                return self.admit_gov_proposal(bytes, signer, signature, own, now)
             }
             MemberRecord::GovernanceCosign => {
                 return self.admit_gov_cosign(bytes, signer, signature, own, now)
@@ -6292,6 +6441,7 @@ impl Core {
         bytes: &[u8],
         signer: PublicKey,
         signature: Signature,
+        own: bool,
         now: i64,
     ) -> Result<Disposition, BundleIngestError> {
         let Ok(payload) = from_canonical_bytes::<Proposal>(bytes) else {
@@ -6309,13 +6459,25 @@ impl Core {
             // Not final: the same record can be admitted once there is one.
             return Ok(refused_disposition(RefusalReason::Rejected));
         };
+        // An amendment written ahead of the charter in force can still chain
+        // later, so it is not answered as one whose place is taken.
+        let ahead = matches!(
+            &signed.payload.kind,
+            ProposalKind::CharterAmendment { new_charter }
+                if new_charter.version > charter.version.saturating_add(1)
+        );
         let mut log = AppendLog::new(&self.db);
         match append_proposal(&mut log, signed, &self.db, &station, &charter, now) {
             Ok(entry) => Ok(Disposition::Admitted { seq: entry.seq }),
             Err(rrn_governance::proposal::ProposalError::AlreadyProposed(_)) => {
                 self.gov_known(bytes, RefusalReason::Rejected)
             }
-            Err(e) => Ok(refused_disposition(unadmitted(&e))),
+            Err(e @ rrn_governance::proposal::ProposalError::AmendmentDoesNotChain { .. })
+                if ahead =>
+            {
+                Ok(refused_disposition(unadmitted(&e)))
+            }
+            Err(e) => Ok(refused_disposition(refusal_slug(&e, own, unadmitted(&e)))),
         }
     }
 
@@ -7039,6 +7201,9 @@ impl Core {
             // the bytes hash to it first. A read; served on a replica.
             "signed_record" => self.channel_signed_record(envelope),
             "balance" | "transactions" | "next_nonce" => self.channel_own_ledger_read(envelope),
+            "governance_emergency_status" => {
+                self.m_governance_emergency_status(Address::from_public_key(envelope.signer))
+            }
             "my_cases" => self.channel_my_cases(envelope),
             "dispute" => self.channel_dispute(envelope),
             "equivocation_cases" => self.channel_equivocation_cases(envelope),
@@ -8649,6 +8814,18 @@ fn channel_write_method(method: &str) -> Option<(MemberRecord, ChannelHandler)> 
         ),
         "governance_submit_cosign" => (R::GovernanceCosign, Core::channel_governance_submit_cosign),
         "governance_submit_vote" => (R::GovernanceVote, Core::channel_governance_submit_vote),
+        "governance_submit_emergency_declaration" => (
+            R::EmergencyDeclaration,
+            Core::channel_governance_submit_emergency_declaration,
+        ),
+        "governance_submit_emergency_cosign" => (
+            R::EmergencyCosign,
+            Core::channel_governance_submit_emergency_cosign,
+        ),
+        "governance_submit_emergency_lapse" => (
+            R::EmergencyLapse,
+            Core::channel_governance_submit_emergency_lapse,
+        ),
         "governance_submit_charter_signature" => (
             R::CharterSignature,
             Core::channel_governance_submit_charter_signature,
@@ -9799,6 +9976,8 @@ mod tests {
     use rrn_identity::vouch::create_vouch;
     use rrn_ledger::enrollment::{append_enrollment, ENROLLMENT_KIND};
     use rrn_storage::migrations;
+
+    mod members_emergency;
 
     fn balance_of(db: &Database, who: &Address, station: &PublicKey) -> rrn_ledger::Result<i64> {
         let log = AppendLog::new(db);
@@ -13048,9 +13227,7 @@ mod tests {
         );
 
         // The station wrote the activation attestation on admission: the emergency
-        // is live, surfaced over the status RPC. (The activation boundary is strict —
-        // a record admitted *after* the activation instant is governed, §5 — so read
-        // status a tick later, as an operator would.)
+        // is live, surfaced over the status RPC.
         core.clock.advance(1); // clock = 1001
         let status = call(
             &mut core,
@@ -13067,7 +13244,7 @@ mod tests {
             "Authorize fuel run".into(),
             "Buy diesel.".into(),
             ProposalKind::Emergency {
-                expires_at: 2000 + 3600,
+                expires_at: 2000 + 48 * 3600,
             },
             1500,
         )
@@ -20798,10 +20975,12 @@ mod tests {
                 "tally",
                 "enacted",
                 "governing_charter_hash",
+                "admitted_at",
+                "cosign_threshold",
             ]
             .into_iter()
             .collect(),
-            "a statute row gains only the governing charter hash"
+            "a statute row carries no amendment fields"
         );
         let statute_detail = call(
             &mut core,

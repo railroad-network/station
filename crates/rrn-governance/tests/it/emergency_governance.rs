@@ -239,7 +239,7 @@ fn a_declaration_needs_the_supermajority_and_then_compresses_the_window() {
         .unwrap()
         .unwrap();
     let t1 = t0 + 10;
-    let p = propose_emergency(&db, &st, &charter, &founders[0], t1 + 3600, t1);
+    let p = propose_emergency(&db, &st, &charter, &founders[0], t1 + 3 * DAY, t1);
     assert_eq!(
         p.voting_ends_at,
         t1 + EMERGENCY_WINDOW_FLOOR_SECS,
@@ -249,17 +249,30 @@ fn a_declaration_needs_the_supermajority_and_then_compresses_the_window() {
 }
 
 #[test]
-fn an_emergency_proposal_with_no_declaration_keeps_the_full_phase1_window() {
-    // §1 backward-compat: an Emergency kind raised with no declaration active keeps
-    // its ordinary 7-day window and immediate effect — the intersection is what
-    // compresses, never the kind alone.
+fn an_emergency_measure_is_refused_with_no_emergency_in_force() {
     let (db, founders, st) = three_founder_community();
     let charter = rrn_governance::tally::effective_charter(&db, &station().public_key())
         .unwrap()
         .unwrap();
     let t0 = 1_000_000;
-    let p = propose_emergency(&db, &st, &charter, &founders[0], t0 + 3600, t0);
-    assert_eq!(p.voting_ends_at, t0 + 7 * DAY, "uncompressed 7-day window");
+    let p = Proposal::new(
+        addr(&founders[0]),
+        "Ordinary-path emergency".into(),
+        "b".into(),
+        ProposalKind::Emergency {
+            expires_at: t0 + 3 * DAY,
+        },
+        t0,
+    )
+    .unwrap();
+    let signed = SignedPayload::sign(p, &founders[0]);
+    let mut log = AppendLog::new(&db);
+    let err = append_proposal(&mut log, signed.clone(), &db, &st, &charter, t0).unwrap_err();
+    assert!(matches!(err, ProposalError::NoEmergency), "{err:?}");
+
+    // The same signed record is taken once an emergency is in force.
+    activate(&db, &st, &founders, t0);
+    append_proposal(&mut log, signed, &db, &st, &charter, t0).unwrap();
 }
 
 // --- Invariant 6: windows anchor on admission (ADR-0022) --------------------
@@ -275,7 +288,7 @@ fn compressed_window_anchors_on_admission_not_the_author_clock() {
     // `propose_emergency` sets an absurd created_at (-999_999); the window must run
     // from the admission `at`, never that testimony.
     let at = t0 + 100;
-    let p = propose_emergency(&db, &st, &charter, &founders[0], at + 3600, at);
+    let p = propose_emergency(&db, &st, &charter, &founders[0], at + 3 * DAY, at);
     assert_eq!(p.voting_ends_at, at + EMERGENCY_WINDOW_FLOOR_SECS);
 }
 
@@ -326,38 +339,6 @@ fn an_emergency_measure_that_would_not_lapse_is_refused_at_admission() {
 }
 
 #[test]
-fn an_undeclared_emergency_measure_is_bounded_to_thirty_days() {
-    let (db, founders, st) = three_founder_community();
-    let charter = rrn_governance::tally::effective_charter(&db, &station().public_key())
-        .unwrap()
-        .unwrap();
-    let at = 1_000_000;
-    // No declaration: bound is voting_ends_at (at + 7d) + 30 d.
-    let cap = at + 7 * DAY + 30 * DAY;
-    let mut log = AppendLog::new(&db);
-    let p = Proposal::new(
-        addr(&founders[0]),
-        "Ordinary-path emergency".into(),
-        "b".into(),
-        ProposalKind::Emergency {
-            expires_at: cap + 1,
-        },
-        at,
-    )
-    .unwrap();
-    let err = append_proposal(
-        &mut log,
-        SignedPayload::sign(p, &founders[0]),
-        &db,
-        &st,
-        &charter,
-        at,
-    )
-    .unwrap_err();
-    assert!(matches!(err, ProposalError::EmergencyMeasureTooLong { .. }));
-}
-
-#[test]
 fn a_hostile_sub_floor_charter_cannot_lower_the_window_or_the_bars() {
     // Derive tolerance: a charter that stored sub-floor emergency parameters still
     // yields the floors on use — the declaration bar stays two-thirds, and the
@@ -395,7 +376,7 @@ fn a_hostile_sub_floor_charter_cannot_lower_the_window_or_the_bars() {
         .unwrap()
         .unwrap();
     let at = t0 + 10;
-    let p = propose_emergency(&db, &st, &charter, &founders[0], at + 3600, at);
+    let p = propose_emergency(&db, &st, &charter, &founders[0], at + 3 * DAY, at);
     assert_eq!(p.voting_ends_at, at + EMERGENCY_WINDOW_FLOOR_SECS);
 }
 
@@ -603,7 +584,14 @@ fn a_regressed_station_clock_cannot_slip_a_founder_charter_past_the_freeze() {
     let charter = rrn_governance::tally::effective_charter(&db, &st.public_key())
         .unwrap()
         .unwrap();
-    propose_emergency(&db, &st, &charter, &founders[0], t0 + 100 + 3600, t0 + 100);
+    propose_emergency(
+        &db,
+        &st,
+        &charter,
+        &founders[0],
+        t0 + 100 + 3 * DAY,
+        t0 + 100,
+    );
 
     // Step the station clock *below* the activation instant. The guard consults the
     // monotone-clamped admission instant `now.max(tail.created_at)` = t0+100, not the
@@ -724,7 +712,7 @@ fn an_amendment_enactment_in_the_activation_second_is_deferred() {
 }
 
 #[test]
-fn an_emergency_proposal_in_the_activation_second_is_not_compressed() {
+fn an_emergency_proposal_in_the_activation_second_is_compressed() {
     let (db, founders, st) = three_founder_community();
     let charter = rrn_governance::tally::effective_charter(&db, &station().public_key())
         .unwrap()
@@ -732,8 +720,12 @@ fn an_emergency_proposal_in_the_activation_second_is_not_compressed() {
     let t0 = 1_000_000;
     activate(&db, &st, &founders, t0);
 
-    let p = propose_emergency(&db, &st, &charter, &founders[0], t0 + 3600, t0);
-    assert_eq!(p.voting_ends_at, t0 + 7 * DAY, "uncompressed 7-day window");
+    let p = propose_emergency(&db, &st, &charter, &founders[0], t0 + 3 * DAY, t0);
+    assert_eq!(
+        p.voting_ends_at,
+        t0 + EMERGENCY_WINDOW_FLOOR_SECS,
+        "log order decides in the same second"
+    );
 }
 
 #[test]
@@ -935,7 +927,7 @@ fn a_ballot_admitted_before_close_counts_even_after_the_emergency_lapses() {
 
     // File and publish a compressed Emergency proposal (grace publish bar = 2).
     let at = t0 + 10;
-    let p = propose_emergency(&db, &st, &charter, &founders[0], at + 3600, at);
+    let p = propose_emergency(&db, &st, &charter, &founders[0], at + 3 * DAY, at);
     let close = p.voting_ends_at; // at + 24 h
     cosign_prop(&db, &founders[1], &p, at);
     cosign_prop(&db, &founders[2], &p, at);
@@ -982,7 +974,7 @@ fn a_late_replica_derives_the_identical_emergency_state_and_tally() {
     let t0 = 1_000_000;
     let h = activate(&db1, &st, &founders, t0);
     let at = t0 + 10;
-    let p = propose_emergency(&db1, &st, &charter, &founders[0], at + 3600, at);
+    let p = propose_emergency(&db1, &st, &charter, &founders[0], at + 3 * DAY, at);
     cosign_prop(&db1, &founders[1], &p, at);
     cosign_prop(&db1, &founders[2], &p, at);
     for f in &founders {
@@ -1075,7 +1067,7 @@ fn the_raised_emergency_quorum_binds_where_the_statute_quorum_would_pass() {
 
     // A compressed Emergency measure with a single voter: emergency quorum is 50% of
     // the pinned electorate of 3 ⇒ needs 2 to turn out, so 1 of 3 fails quorum.
-    let em = propose_emergency(&db, &st, &charter, &founders[0], at + 3600, at);
+    let em = propose_emergency(&db, &st, &charter, &founders[0], at + 3 * DAY, at);
     cosign_prop(&db, &founders[1], &em, at);
     cosign_prop(&db, &founders[2], &em, at);
     vote_prop(&db, &founders[0], &em, VoteChoice::Yes, at + 1);
@@ -1152,7 +1144,7 @@ fn a_two_thirds_emergency_measure_carries_over_a_lone_dissent() {
     let t0 = 1_000_000;
     activate(&db, &st, &founders, t0);
     let at = t0 + 10;
-    let em = propose_emergency(&db, &st, &charter, &founders[0], at + 3600, at);
+    let em = propose_emergency(&db, &st, &charter, &founders[0], at + 3 * DAY, at);
     cosign_prop(&db, &founders[1], &em, at);
     cosign_prop(&db, &founders[2], &em, at);
     vote_prop(&db, &founders[0], &em, VoteChoice::Yes, at + 1);
@@ -1203,7 +1195,7 @@ fn a_sub_floor_emergency_threshold_cannot_lower_the_measure_bar() {
     let t0 = 1_000_000;
     activate(&db, &st, &founders, t0);
     let at = t0 + 10;
-    let em = propose_emergency(&db, &st, &charter, &founders[0], at + 3600, at);
+    let em = propose_emergency(&db, &st, &charter, &founders[0], at + 3 * DAY, at);
     cosign_prop(&db, &founders[1], &em, at);
     cosign_prop(&db, &founders[2], &em, at);
     vote_prop(&db, &founders[0], &em, VoteChoice::Yes, at + 1);
@@ -1439,7 +1431,7 @@ fn a_ballot_admitted_after_the_compressed_close_is_refused() {
     let t0 = 1_000_000;
     activate(&db, &st, &founders, t0);
     let at = t0 + 10;
-    let p = propose_emergency(&db, &st, &charter, &founders[0], at + 3600, at);
+    let p = propose_emergency(&db, &st, &charter, &founders[0], at + 3 * DAY, at);
     cosign_prop(&db, &founders[1], &p, at);
     cosign_prop(&db, &founders[2], &p, at);
 
@@ -1497,7 +1489,7 @@ mod reputation {
         let charter = rrn_governance::tally::effective_charter(&db, &station().public_key())
             .unwrap()
             .unwrap();
-        let p = propose_emergency(&db, &st, &charter, &members[0], AT + 3600, AT + 5);
+        let p = propose_emergency(&db, &st, &charter, &members[0], AT + 3 * DAY, AT + 5);
         for c in &members[1..4] {
             cosign_prop(&db, c, &p, AT + 5);
         }
@@ -1766,9 +1758,8 @@ fn an_ineligible_cosigner_is_refused_at_append() {
 }
 
 /// The state predicate `is_active_at` is inclusive at the activation instant — the
-/// action that crosses the threshold reads active on its own tick — while the
-/// record-positioning `governs` stays strict (a record admitted at the exact
-/// activation instant is not retroactively governed).
+/// action that crosses the threshold reads active on its own tick — and the
+/// record-positioning `governs` takes the same second by log order.
 #[test]
 fn is_active_at_is_inclusive_at_the_activation_instant() {
     let (db, founders, st) = three_founder_community();
@@ -1785,9 +1776,9 @@ fn is_active_at_is_inclusive_at_the_activation_instant() {
     assert!(e.is_active_at(e.scheduled_expiry), "active through expiry");
     assert!(!e.is_active_at(e.activation_instant - 1));
     assert!(!e.is_active_at(e.scheduled_expiry + 1));
-    // The strict positioning boundary is unchanged.
-    assert!(!e.governs(e.activation_instant, u64::MAX));
-    assert!(e.governs(e.activation_instant + 1, u64::MAX));
+    // Within the activation second, log order decides.
+    assert!(e.governs(e.activation_instant, u64::MAX));
+    assert!(!e.governs(e.activation_instant, e.activation_seq));
 }
 
 /// A community-renaming amendment must not silently make emergencies

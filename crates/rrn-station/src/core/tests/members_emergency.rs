@@ -1,0 +1,642 @@
+//! A member starts a proposal or an emergency from their own device (ADR-0056).
+
+use super::*;
+use serde_json::{json, Value};
+
+const DAY: i64 = 86_400;
+
+/// A founding of `n` founders whose keys are not the station's.
+fn founded(n: usize) -> (Core, Vec<Keypair>) {
+    let mut core = test_core();
+    let founders: Vec<Keypair> = (0..n).map(|_| Keypair::generate()).collect();
+    let secrets: Vec<String> = founders
+        .iter()
+        .map(|k| hex(&k.secret_key().to_bytes()))
+        .collect();
+    call(
+        &mut core,
+        "governance_init_charter",
+        json!({ "community_id": "commons", "founder_secrets_hex": secrets }),
+    );
+    (core, founders)
+}
+
+fn address(kp: &Keypair) -> Address {
+    Address::from_public_key(kp.public_key())
+}
+
+fn declaration(core: &Core, by: &Keypair, reason: &str) -> EmergencyDeclaration {
+    EmergencyDeclaration {
+        community_id: "commons".into(),
+        author: address(by),
+        reason: reason.into(),
+        scope: "water".into(),
+        duration_secs: 72 * 3600,
+        stated_renewal_index: 0,
+        previous_declaration_hash: None,
+        created_at: core.clock.now(),
+    }
+}
+
+fn send<T: Clone + Into<dcbor::prelude::CBOR>>(
+    core: &mut Core,
+    by: &Keypair,
+    method: &str,
+    param: &str,
+    record: T,
+) -> Result<Value, Refusal> {
+    let params = json!({ param: record_hex(record, by) });
+    ask(core, by, method, params)
+}
+
+fn declare(core: &mut Core, by: &Keypair, record: EmergencyDeclaration) -> Result<Value, Refusal> {
+    send(
+        core,
+        by,
+        "governance_submit_emergency_declaration",
+        "signed_declaration",
+        record,
+    )
+}
+
+fn sign(core: &mut Core, by: &Keypair, target: Hash) -> Result<Value, Refusal> {
+    let cosign = EmergencyCosign {
+        declaration_hash: target,
+        signer: address(by),
+    };
+    send(
+        core,
+        by,
+        "governance_submit_emergency_cosign",
+        "signed_cosign",
+        cosign,
+    )
+}
+
+fn ask_to_end(core: &mut Core, by: &Keypair, declaration_hash: Hash) -> Result<Value, Refusal> {
+    let lapse = EmergencyLapse {
+        declaration_hash,
+        author: address(by),
+    };
+    send(
+        core,
+        by,
+        "governance_submit_emergency_lapse",
+        "signed_lapse",
+        lapse,
+    )
+}
+
+/// Declares and collects `signers` by carried delivery, returning the
+/// declaration's hash.
+fn declared_by(core: &mut Core, signers: &[Keypair], reason: &str) -> Hash {
+    let record = declaration(core, &signers[0], reason);
+    let hash = record.hash();
+    let mut entries = vec![alone(&signers[0], record)];
+    for signer in &signers[1..] {
+        let cosign = EmergencyCosign {
+            declaration_hash: hash,
+            signer: address(signer),
+        };
+        entries.push(alone(signer, cosign));
+    }
+    for (slug, _) in carried(core, &entries) {
+        assert_eq!(slug, "admitted", "{reason}");
+    }
+    hash
+}
+
+fn status(core: &mut Core, reader: &Keypair) -> Value {
+    ask(core, reader, "governance_emergency_status", json!({})).unwrap()
+}
+
+fn proposal(core: &Core, by: &Keypair, title: &str, kind: ProposalKind) -> Proposal {
+    Proposal::new(
+        address(by),
+        title.into(),
+        "The text.".into(),
+        kind,
+        core.clock.now(),
+    )
+    .unwrap()
+}
+
+fn measure(core: &Core, by: &Keypair, title: &str, ends_in: i64) -> Proposal {
+    let expires_at = core.clock.now() + ends_in;
+    proposal(core, by, title, ProposalKind::Emergency { expires_at })
+}
+
+fn propose(core: &mut Core, by: &Keypair, record: Proposal) -> Result<Value, Refusal> {
+    send(
+        core,
+        by,
+        "governance_submit_proposal",
+        "signed_proposal",
+        record,
+    )
+}
+
+fn read_proposal(core: &mut Core, reader: &Keypair, record: &Proposal) -> Value {
+    ask(
+        core,
+        reader,
+        "governance_proposal",
+        json!({ "proposal_id": record.proposal_id.to_string() }),
+    )
+    .unwrap()
+}
+
+fn carried(core: &mut Core, entries: &[SignedOutboxEntry]) -> Vec<(&'static str, bool)> {
+    let now = core.clock.now();
+    submit_bundle(core, entries, now)
+        .payload()
+        .outcomes
+        .iter()
+        .map(|o| match o.disposition {
+            Disposition::Admitted { .. } => ("admitted", true),
+            Disposition::Known { .. } => ("known", true),
+            Disposition::Refused { reason } => (reason.as_slug(), reason.is_final()),
+        })
+        .collect()
+}
+
+fn alone<T: Clone + Into<dcbor::prelude::CBOR>>(by: &Keypair, record: T) -> SignedOutboxEntry {
+    outbox_entry(by, 0, zero(), &SignedPayload::sign(record, by), 900)
+}
+
+fn code(refused: Result<Value, Refusal>) -> (String, Value) {
+    let refusal = refused.expect_err("refused");
+    let reason = refusal
+        .reason()
+        .unwrap_or_else(|| panic!("no reason: {}", refusal.message()));
+    (
+        reason.slug().to_string(),
+        Value::Object(reason.params().clone()),
+    )
+}
+
+#[test]
+fn a_member_declares_co_signs_and_ends_an_emergency_from_their_own_device() {
+    let (mut core, f) = founded(5);
+    let record = declaration(&core, &f[0], "The river is over the bridge");
+    let hash = record.hash();
+
+    let first = declare(&mut core, &f[0], record).unwrap();
+    assert_eq!(
+        first,
+        json!({ "declaration_hash": hash.to_string(), "signed": 1, "needed": 4, "active": false })
+    );
+    sign(&mut core, &f[1], hash).unwrap();
+    sign(&mut core, &f[2], hash).unwrap();
+    let fourth = sign(&mut core, &f[3], hash).unwrap();
+    assert_eq!(
+        fourth,
+        json!({ "declaration_hash": hash.to_string(), "signed": 4, "needed": 4, "active": true })
+    );
+
+    let asked = ask_to_end(&mut core, &f[4], hash).unwrap();
+    let lapse = Hash::from_hex(asked["lapse_hash"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (&asked["signed"], &asked["needed"], &asked["active"]),
+        (&json!(1), &json!(4), &json!(true))
+    );
+    sign(&mut core, &f[0], lapse).unwrap();
+    sign(&mut core, &f[1], lapse).unwrap();
+    let ended = sign(&mut core, &f[2], lapse).unwrap();
+    assert_eq!(
+        ended,
+        json!({ "declaration_hash": hash.to_string(), "signed": 4, "needed": 4, "active": false })
+    );
+}
+
+#[test]
+fn a_request_that_waits_shows_how_many_have_signed_and_not_who() {
+    let (mut core, f) = founded(5);
+    let record = declaration(&core, &f[0], "The river is over the bridge");
+    let hash = record.hash();
+    declare(&mut core, &f[0], record).unwrap();
+    sign(&mut core, &f[1], hash).unwrap();
+    let admitted_at = core.clock.now();
+
+    let seen = status(&mut core, &f[2]);
+    assert_eq!(
+        seen["waiting_declarations"],
+        json!([{
+            "declaration_hash": hash.to_string(),
+            "author": address(&f[0]).to_string(),
+            "admitted_at": admitted_at,
+            "signs_until": admitted_at + 7 * DAY,
+            "signed": 2,
+            "needed": 4,
+            "signed_by_me": false,
+        }])
+    );
+    assert!(!seen.to_string().contains(&address(&f[1]).to_string()));
+    assert!(!seen.to_string().contains("river"));
+    assert_eq!(
+        status(&mut core, &f[1])["waiting_declarations"][0]["signed_by_me"],
+        json!(true)
+    );
+    let operator = call(&mut core, "governance_emergency_status", json!({}));
+    assert_eq!(operator["waiting_declarations"][0]["signed"], json!(2));
+    assert!(!operator.to_string().contains(&address(&f[1]).to_string()));
+    let report = call(&mut core, "governance_emergency_report", json!({}));
+    assert!(!report.to_string().contains(&address(&f[1]).to_string()));
+
+    let served = ask(
+        &mut core,
+        &f[2],
+        "signed_record",
+        json!({ "id": hash.to_string() }),
+    )
+    .unwrap();
+    assert_eq!(served["kind"], "rrn.gov.emergency_declaration");
+    let cosign = EmergencyCosign {
+        declaration_hash: hash,
+        signer: address(&f[1]),
+    };
+    let guessed = Hash::of(&to_canonical_bytes(cosign));
+    ask(
+        &mut core,
+        &f[2],
+        "signed_record",
+        json!({ "id": guessed.to_string() }),
+    )
+    .expect_err("a co-signature is not served");
+
+    sign(&mut core, &f[2], hash).unwrap();
+    sign(&mut core, &f[3], hash).unwrap();
+    let seen = status(&mut core, &f[4]);
+    assert_eq!(seen["waiting_declarations"], json!([]));
+    let mut names: Vec<String> = f[..4].iter().map(|k| address(k).to_string()).collect();
+    let mut signed_by: Vec<String> =
+        serde_json::from_value(seen["in_force"][0]["signed_by"].clone()).unwrap();
+    names.sort();
+    signed_by.sort();
+    assert_eq!(signed_by, names);
+}
+
+#[test]
+fn a_request_to_end_that_waits_gives_away_no_second_asker() {
+    let (mut core, f) = founded(5);
+    let hash = declared_by(&mut core, &f[..4], "storm");
+    let first = EmergencyLapse {
+        declaration_hash: hash,
+        author: address(&f[0]),
+    };
+    let second = EmergencyLapse {
+        declaration_hash: hash,
+        author: address(&f[1]),
+    };
+    ask_to_end(&mut core, &f[0], hash).unwrap();
+    ask_to_end(&mut core, &f[1], hash).unwrap();
+
+    let seen = status(&mut core, &f[2]);
+    let waiting = &seen["waiting_endings"];
+    assert_eq!(waiting.as_array().unwrap().len(), 1);
+    assert_eq!(waiting[0]["lapse_hash"], first.hash().to_string());
+    assert_eq!(waiting[0]["declaration_hash"], hash.to_string());
+    assert_eq!(waiting[0]["author"], address(&f[0]).to_string());
+    assert_eq!(waiting[0]["signed"], 2);
+    assert_eq!(waiting[0]["needed"], 4);
+    assert_eq!(waiting[0]["signed_by_me"], false);
+    assert!(!waiting.to_string().contains(&address(&f[1]).to_string()));
+
+    let fetch = |core: &mut Core, who: &Keypair, id: Hash| {
+        ask(core, who, "signed_record", json!({ "id": id.to_string() }))
+    };
+    let served = fetch(&mut core, &f[2], first.hash()).unwrap();
+    assert_eq!(served["kind"], "rrn.gov.emergency_lapse");
+    fetch(&mut core, &f[2], second.hash()).expect_err("who else asked is not said");
+    fetch(&mut core, &f[1], second.hash()).unwrap();
+}
+
+#[test]
+fn every_emergency_in_force_is_listed() {
+    let (mut core, f) = founded(5);
+    let one = declared_by(&mut core, &f[..3], "flood");
+    let two = {
+        let record = declaration(&core, &f[1], "the same flood");
+        let hash = record.hash();
+        declare(&mut core, &f[1], record).unwrap();
+        for signer in [&f[0], &f[2], &f[3]] {
+            sign(&mut core, signer, hash).unwrap();
+        }
+        hash
+    };
+    sign(&mut core, &f[3], one).unwrap();
+    let listed = |v: &Value| -> Vec<String> {
+        v["in_force"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["declaration_hash"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        listed(&status(&mut core, &f[4])),
+        [two.to_string(), one.to_string()]
+    );
+
+    let asked = ask_to_end(&mut core, &f[0], two).unwrap();
+    let lapse = Hash::from_hex(asked["lapse_hash"].as_str().unwrap()).unwrap();
+    for signer in &f[1..4] {
+        sign(&mut core, signer, lapse).unwrap();
+    }
+    assert_eq!(listed(&status(&mut core, &f[4])), [one.to_string()]);
+}
+
+#[test]
+fn a_measure_that_arrives_with_the_deciding_signature_gets_24_hours() {
+    let (mut core, f) = founded(5);
+    let hash = declared_by(&mut core, &f[..3], "storm");
+    let cosign = EmergencyCosign {
+        declaration_hash: hash,
+        signer: address(&f[3]),
+    };
+    let first = alone(&f[3], cosign);
+    let open_the_hall = measure(&core, &f[3], "Open the hall", 3 * DAY);
+    let second = outbox_entry(
+        &f[3],
+        1,
+        first.payload.entry_hash(),
+        &SignedPayload::sign(open_the_hall.clone(), &f[3]),
+        900,
+    );
+    assert_eq!(
+        carried(&mut core, &[first, second]),
+        [("admitted", true), ("admitted", true)]
+    );
+    let read = read_proposal(&mut core, &f[0], &open_the_hall);
+    assert_eq!(read["voting_ends_at"], json!(core.clock.now() + DAY));
+}
+
+#[test]
+fn a_measure_waits_for_an_emergency_and_the_same_sheet_is_taken_then() {
+    let (mut core, f) = founded(5);
+    let early = measure(&core, &f[4], "Open the hall", 3 * DAY);
+    let sheet = alone(&f[4], early.clone());
+    assert_eq!(
+        carried(&mut core, std::slice::from_ref(&sheet)),
+        [("no-emergency", false)]
+    );
+    assert_eq!(
+        code(propose(&mut core, &f[4], early)),
+        ("governance.proposal.no_emergency".into(), json!({}))
+    );
+
+    declared_by(&mut core, &f[..4], "storm");
+    assert_eq!(
+        carried(&mut core, std::slice::from_ref(&sheet)),
+        [("admitted", true)]
+    );
+}
+
+#[test]
+fn a_measure_that_ends_before_its_vote_does_is_refused() {
+    let (mut core, f) = founded(5);
+    declared_by(&mut core, &f[..4], "storm");
+    let tonight = measure(&core, &f[0], "Tonight only", DAY);
+    assert_eq!(
+        carried(&mut core, &[alone(&f[0], tonight.clone())]),
+        [("rejected", false)]
+    );
+    assert_eq!(
+        code(propose(&mut core, &f[0], tonight)),
+        (
+            "governance.proposal.measure_ends_before_vote".into(),
+            json!({ "voting_ends_at": core.clock.now() + DAY })
+        )
+    );
+    let a_second_longer = measure(&core, &f[0], "Just long enough", DAY + 1);
+    propose(&mut core, &f[0], a_second_longer).unwrap();
+}
+
+#[test]
+fn a_member_has_two_declarations_waiting_and_no_third() {
+    let (mut core, f) = founded(5);
+    declared_by(&mut core, &f[..1], "one");
+    declared_by(&mut core, &f[..1], "two");
+    let third = declaration(&core, &f[0], "three");
+    assert_eq!(
+        carried(&mut core, &[alone(&f[0], third.clone())]),
+        [("rejected", false)]
+    );
+    assert_eq!(
+        code(declare(&mut core, &f[0], third)),
+        (
+            "governance.emergency.too_many_waiting".into(),
+            json!({ "open": 2, "max": 2 })
+        )
+    );
+    let another_member = declaration(&core, &f[1], "mine");
+    declare(&mut core, &f[1], another_member).unwrap();
+
+    core.clock.advance(7 * DAY + 1);
+    let later = declaration(&core, &f[0], "four");
+    declare(&mut core, &f[0], later).unwrap();
+}
+
+#[test]
+fn a_refused_proposal_says_why() {
+    let (mut core, f) = founded(5);
+    let stranger = Keypair::generate();
+    let plain = proposal(&core, &stranger, "t", ProposalKind::Statute);
+    assert_eq!(
+        code(propose(&mut core, &stranger, plain.clone())).0,
+        "governance.proposal.author_not_established"
+    );
+    assert_eq!(
+        carried(&mut core, &[alone(&stranger, plain)]),
+        [("not-a-proposer", false)]
+    );
+
+    let mine = proposal(&core, &f[0], "first", ProposalKind::Statute);
+    propose(&mut core, &f[0], mine.clone()).unwrap();
+    assert_eq!(
+        code(propose(&mut core, &f[0], mine.clone())).0,
+        "governance.proposal.already_proposed"
+    );
+    assert_eq!(
+        code(send(
+            &mut core,
+            &f[0],
+            "governance_submit_cosign",
+            "signed_cosign",
+            ProposalCosign {
+                proposal_id: mine.proposal_id,
+                cosigner: address(&f[0]),
+                cosigned_at: 900,
+            },
+        ))
+        .0,
+        "governance.proposal.author_cannot_cosign"
+    );
+
+    for n in 1..5 {
+        let next = proposal(&core, &f[0], &format!("p{n}"), ProposalKind::Statute);
+        propose(&mut core, &f[0], next).unwrap();
+    }
+    let sixth = proposal(&core, &f[0], "sixth", ProposalKind::Statute);
+    assert_eq!(
+        code(propose(&mut core, &f[0], sixth.clone())),
+        (
+            "governance.proposal.too_many_open".into(),
+            json!({ "open": 5, "max": 5 })
+        )
+    );
+    assert_eq!(
+        carried(&mut core, &[alone(&f[0], sixth)]),
+        [("too-many-open", false)]
+    );
+
+    // Over-long text cannot be built with `Proposal::new`.
+    let mut long = proposal(&core, &f[1], "long", ProposalKind::Statute);
+    long.title = "a".repeat(201);
+    assert_eq!(
+        code(propose(&mut core, &f[1], long.clone())),
+        (
+            "governance.proposal.title_too_long".into(),
+            json!({ "bytes": 201, "max": 200 })
+        )
+    );
+    long.title = "t".into();
+    long.body = "a".repeat(16 * 1024 + 1);
+    assert_eq!(
+        code(propose(&mut core, &f[1], long.clone())),
+        (
+            "governance.proposal.body_too_long".into(),
+            json!({ "bytes": 16385, "max": 16384 })
+        )
+    );
+    long.body = "b".into();
+    long.kind = ProposalKind::AdministrativeRule {
+        scope: "a".repeat(201),
+    };
+    assert_eq!(
+        code(propose(&mut core, &f[1], long)),
+        (
+            "governance.proposal.scope_too_long".into(),
+            json!({ "bytes": 201, "max": 200 })
+        )
+    );
+}
+
+#[test]
+fn a_refused_amendment_or_measure_says_why() {
+    let (mut core, f) = founded(5);
+    let base = effective_charter(&core.db, &core.station_pubkey())
+        .unwrap()
+        .unwrap();
+    let amend = |version: u32, previous: Hash| {
+        let mut next = base.clone();
+        next.version = version;
+        next.previous_hash = Some(previous);
+        next.created_at = 900;
+        ProposalKind::CharterAmendment { new_charter: next }
+    };
+    let replaced = Hash::of(b"an earlier charter");
+    let stale = proposal(&core, &f[0], "stale", amend(base.version + 1, replaced));
+    assert_eq!(
+        code(propose(&mut core, &f[0], stale.clone())).0,
+        "governance.proposal.amendment_out_of_date"
+    );
+    assert_eq!(
+        carried(&mut core, &[alone(&f[0], stale)]),
+        [("charter-changed", true)]
+    );
+    // One written ahead of the charter in force could still chain later.
+    let ahead = proposal(&core, &f[0], "ahead", amend(base.version + 2, replaced));
+    assert_eq!(
+        carried(&mut core, &[alone(&f[0], ahead)]),
+        [("rejected", false)]
+    );
+
+    declared_by(&mut core, &f[..4], "storm");
+    let frozen = proposal(&core, &f[1], "frozen", amend(base.version + 1, base.hash()));
+    assert_eq!(
+        code(propose(&mut core, &f[1], frozen.clone())).0,
+        "governance.proposal.charter_frozen"
+    );
+    assert_eq!(
+        carried(&mut core, &[alone(&f[1], frozen)]),
+        [("charter-frozen", false)]
+    );
+    let forever = measure(&core, &f[1], "forever", 90 * DAY);
+    assert_eq!(
+        code(propose(&mut core, &f[1], forever)),
+        (
+            "governance.proposal.measure_too_long".into(),
+            json!({ "max_at": core.clock.now() + 3 * DAY + 7 * DAY })
+        )
+    );
+}
+
+#[test]
+fn a_refused_emergency_signature_says_why() {
+    let (mut core, f) = founded(5);
+    let hash = declared_by(&mut core, &f[..2], "storm");
+    assert_eq!(
+        code(sign(&mut core, &f[1], hash)).0,
+        "governance.emergency.already_cosigned"
+    );
+    sign(&mut core, &f[2], hash).unwrap();
+    sign(&mut core, &f[3], hash).unwrap();
+    assert_eq!(
+        code(sign(&mut core, &f[4], hash)).0,
+        "governance.emergency.already_activated"
+    );
+    let waiting = declared_by(&mut core, &f[..1], "another");
+    core.clock.advance(7 * DAY + 1);
+    assert_eq!(
+        code(sign(&mut core, &f[1], waiting)).0,
+        "governance.emergency.declaration_expired"
+    );
+}
+
+#[test]
+fn a_proposal_row_says_when_it_was_admitted_and_how_many_must_co_sign() {
+    let (mut core, f) = founded(3);
+    // The author's clock is testimony; the station's is what is shown.
+    let dated = Proposal::new(
+        address(&f[0]),
+        "t".into(),
+        "b".into(),
+        ProposalKind::Statute,
+        5,
+    )
+    .unwrap();
+    propose(&mut core, &f[0], dated.clone()).unwrap();
+    let list = ask(&mut core, &f[1], "governance_proposals", json!({})).unwrap();
+    assert_eq!(list["proposals"][0]["admitted_at"], json!(core.clock.now()));
+    assert_eq!(list["proposals"][0]["cosign_threshold"], json!(2));
+    assert_eq!(
+        read_proposal(&mut core, &f[1], &dated)["cosign_threshold"],
+        json!(2)
+    );
+}
+
+#[test]
+fn only_the_signer_sends_a_live_emergency_record_and_a_replica_takes_none() {
+    let (mut core, f) = founded(5);
+    let record = declaration(&core, &f[0], "storm");
+    let params = json!({ "signed_declaration": record_hex(record.clone(), &f[0]) });
+    ask(
+        &mut core,
+        &f[1],
+        "governance_submit_emergency_declaration",
+        params,
+    )
+    .expect_err("another member's declaration is not relayed live");
+
+    core.role = crate::config::StationRole::Replica;
+    for method in [
+        "governance_submit_emergency_declaration",
+        "governance_submit_emergency_cosign",
+        "governance_submit_emergency_lapse",
+        "governance_emergency_status",
+    ] {
+        let refused = ask(&mut core, &f[0], method, json!({})).unwrap_err();
+        assert_eq!(refused.code(), rpc::READ_REPLICA, "{method}");
+    }
+}

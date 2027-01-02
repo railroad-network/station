@@ -145,6 +145,18 @@ pub enum RefusalReason {
     NotACosigner,
     /// The member has already co-signed this proposal.
     AlreadyCosigned,
+    /// The author of a proposal was not in the electorate when it was admitted.
+    /// Not final: the next presentation is judged at its own admission.
+    NotAProposer,
+    /// The author already has as many proposals open as one may. Not final.
+    TooManyOpen,
+    /// An emergency measure with no emergency in force (ADR-0056). Not final:
+    /// the same bytes are admitted once one is.
+    NoEmergency,
+    /// A charter amendment while an emergency holds the charter. Not final.
+    CharterFrozen,
+    /// A charter amendment whose place in the charter's lineage is taken.
+    CharterChanged,
     /// The presenter's write allowance is used up and the record waits
     /// (ADR-0054). Not final: nothing was examined or noted. A receipt cannot
     /// say when to send it again.
@@ -196,6 +208,26 @@ const CODED: &[(RefusalReason, &str)] = &[
         RefusalReason::WriteLimit,
         "station.write_allowance_exhausted",
     ),
+    (
+        RefusalReason::NotAProposer,
+        "governance.proposal.author_not_established",
+    ),
+    (
+        RefusalReason::TooManyOpen,
+        "governance.proposal.too_many_open",
+    ),
+    (
+        RefusalReason::NoEmergency,
+        "governance.proposal.no_emergency",
+    ),
+    (
+        RefusalReason::CharterFrozen,
+        "governance.proposal.charter_frozen",
+    ),
+    (
+        RefusalReason::CharterChanged,
+        "governance.proposal.amendment_out_of_date",
+    ),
 ];
 
 impl RefusalReason {
@@ -246,6 +278,11 @@ impl RefusalReason {
             RefusalReason::NotACosigner => "not-a-cosigner",
             RefusalReason::AlreadyCosigned => "already-cosigned",
             RefusalReason::WriteLimit => "write-limit",
+            RefusalReason::NotAProposer => "not-a-proposer",
+            RefusalReason::TooManyOpen => "too-many-open",
+            RefusalReason::NoEmergency => "no-emergency",
+            RefusalReason::CharterFrozen => "charter-frozen",
+            RefusalReason::CharterChanged => "charter-changed",
             RefusalReason::Rejected => "rejected",
             RefusalReason::Unrecognized => "unrecognized",
         }
@@ -298,6 +335,11 @@ impl RefusalReason {
             "not-a-cosigner" => Some(RefusalReason::NotACosigner),
             "already-cosigned" => Some(RefusalReason::AlreadyCosigned),
             "write-limit" => Some(RefusalReason::WriteLimit),
+            "not-a-proposer" => Some(RefusalReason::NotAProposer),
+            "too-many-open" => Some(RefusalReason::TooManyOpen),
+            "no-emergency" => Some(RefusalReason::NoEmergency),
+            "charter-frozen" => Some(RefusalReason::CharterFrozen),
+            "charter-changed" => Some(RefusalReason::CharterChanged),
             "rejected" => Some(RefusalReason::Rejected),
             "unrecognized" => Some(RefusalReason::Unrecognized),
             _ => None,
@@ -341,7 +383,8 @@ impl RefusalReason {
             | RefusalReason::NotAVoter
             | RefusalReason::AlreadyVoted
             | RefusalReason::NotACosigner
-            | RefusalReason::AlreadyCosigned => true,
+            | RefusalReason::AlreadyCosigned
+            | RefusalReason::CharterChanged => true,
             RefusalReason::NonceGap
             | RefusalReason::DebtFloor
             | RefusalReason::NotEnrolled
@@ -353,6 +396,10 @@ impl RefusalReason {
             | RefusalReason::VotingClosed
             | RefusalReason::CosignClosed
             | RefusalReason::WriteLimit
+            | RefusalReason::NotAProposer
+            | RefusalReason::TooManyOpen
+            | RefusalReason::NoEmergency
+            | RefusalReason::CharterFrozen
             | RefusalReason::Rejected
             | RefusalReason::Unrecognized => false,
         }
@@ -830,6 +877,11 @@ mod tests {
             RefusalReason::NotACosigner,
             RefusalReason::AlreadyCosigned,
             RefusalReason::WriteLimit,
+            RefusalReason::NotAProposer,
+            RefusalReason::TooManyOpen,
+            RefusalReason::NoEmergency,
+            RefusalReason::CharterFrozen,
+            RefusalReason::CharterChanged,
             RefusalReason::Rejected,
         ] {
             assert_eq!(RefusalReason::from_slug(reason.as_slug()), Some(reason));
@@ -864,6 +916,7 @@ mod tests {
             AlreadyVoted,
             NotACosigner,
             AlreadyCosigned,
+            CharterChanged,
         ];
         let transients = [
             NonceGap,
@@ -877,6 +930,10 @@ mod tests {
             VotingClosed,
             CosignClosed,
             WriteLimit,
+            NotAProposer,
+            TooManyOpen,
+            NoEmergency,
+            CharterFrozen,
             Rejected,
         ];
         for r in finals {
@@ -886,7 +943,7 @@ mod tests {
             assert!(!r.is_final(), "{} must be transient", r.as_slug());
         }
         // Every slug is classified exactly once across the two lists.
-        assert_eq!(finals.len() + transients.len(), 35);
+        assert_eq!(finals.len() + transients.len(), 40);
     }
 
     #[test]

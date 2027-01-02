@@ -156,6 +156,48 @@ mod tests {
         )
     }
 
+    /// Puts an emergency in force: members[0] declares and two of the others sign.
+    fn declare_emergency(db: &Database, members: &[Keypair], at: i64) {
+        use crate::emergency::{
+            append_cosign, append_declaration, EmergencyCosign, EmergencyDeclaration,
+        };
+        let declaration = EmergencyDeclaration {
+            community_id: "commons".into(),
+            author: addr(&members[0]),
+            reason: "flood".into(),
+            scope: "workshop".into(),
+            duration_secs: 72 * 3600,
+            stated_renewal_index: 0,
+            previous_declaration_hash: None,
+            created_at: at,
+        };
+        let hash = declaration.hash();
+        let mut log = AppendLog::new(db);
+        let station = test_station();
+        append_declaration(
+            &mut log,
+            SignedPayload::sign(declaration, &members[0]),
+            db,
+            &station,
+            at,
+        )
+        .unwrap();
+        for member in &members[1..3] {
+            let cosign = EmergencyCosign {
+                declaration_hash: hash,
+                signer: addr(member),
+            };
+            append_cosign(
+                &mut log,
+                SignedPayload::sign(cosign, member),
+                db,
+                &station,
+                at,
+            )
+            .unwrap();
+        }
+    }
+
     /// Files `proposal` (author = members[0], co-signed by members[1..4]) and has
     /// every member cast `choice`. Leaves it published with ballots in.
     fn file_and_vote(db: &Database, members: &[Keypair], proposal: &Proposal, choice: VoteChoice) {
@@ -292,24 +334,29 @@ mod tests {
         let station = test_station();
         let members = establish_members(&db, &test_station(), 4, NOW);
         publish_genesis(&db, &members);
-        let charter = charter_body(1, None);
-        let emergency = with_window(
-            Proposal::new(
-                addr(&members[0]),
-                "Close the workshop after the flood".into(),
-                "No entry until the electrics are checked.".into(),
-                ProposalKind::Emergency {
-                    expires_at: NOW + MONTH,
-                },
-                NOW,
-            )
-            .unwrap(),
-            &charter,
+        declare_emergency(&db, &members, NOW);
+        let measure = Proposal::new(
+            addr(&members[0]),
+            "Close the workshop after the flood".into(),
+            "No entry until the electrics are checked.".into(),
+            ProposalKind::Emergency {
+                expires_at: NOW + 3 * DAY,
+            },
             NOW,
-        );
+        )
+        .unwrap();
+        file_and_vote(&db, &members, &measure, VoteChoice::Yes);
+        let emergency = crate::proposal::proposal_records(
+            &AppendLog::new(&db),
+            &measure.proposal_id,
+            &db,
+            &station.public_key(),
+        )
+        .unwrap()
+        .proposal
+        .unwrap();
         // An emergency takes effect the instant it passes — no implementation delay.
         assert_eq!(emergency.implementation_at, emergency.voting_ends_at);
-        file_and_vote(&db, &members, &emergency, VoteChoice::Yes);
 
         // The first sweep after the window closes enacts it immediately.
         let enacted = enact_due(&db, &station, emergency.voting_ends_at + 1).unwrap();
@@ -1322,7 +1369,22 @@ mod tests {
             &v1,
             NOW,
         );
-        file_at(&db, &members, &measure, &v1, NOW, &[Yes, Yes]);
+        // As a log holds a measure admitted before an emergency was required
+        // (ADR-0056), which replay still accepts.
+        let mut log = AppendLog::new(&db);
+        let entry = log
+            .append(SignedPayload::sign(measure.clone(), &members[0]), NOW)
+            .unwrap();
+        let window = crate::window::build_window(
+            &station,
+            measure.proposal_id,
+            &measure.kind,
+            &v1,
+            entry.created_at,
+            None,
+        );
+        log.append(window, NOW).unwrap();
+        cosign_and_vote(&db, &members, &measure, NOW, &[Yes, Yes]);
 
         let concluded = measure.voting_ends_at + 1;
         let mut memo = ConcludedMemo::default();
