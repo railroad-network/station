@@ -476,8 +476,19 @@ pub fn confirm(state_dir: &Path, now: i64) -> Result<()> {
     // Confirming would drop the marks the restore still has to carry over.
     crate::backup::refuse_interrupted_restore(state_dir)?;
     let confirmed = serde_json::to_vec(&Confirmation { confirmed_at: now })?;
-    crate::fsutil::write_private_atomic(&state_dir.join(RESTORE_CONFIRMED_FILE), &confirmed)
+    let record = state_dir.join(RESTORE_CONFIRMED_FILE);
+    crate::fsutil::write_private_atomic(&record, &confirmed)
         .context("record when members were let in")?;
+    // Confirmed with sudo, the file would be one the station cannot open, and
+    // it would settle as if there were none.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{lchown, MetadataExt};
+        let owner = std::fs::metadata(state_dir)?.uid();
+        // Not `chown`: as root it would follow a link put where the file was.
+        lchown(&record, Some(owner), None)
+            .with_context(|| format!("give {} to the station's user", record.display()))?;
+    }
     let path = state_dir.join(RESTORE_REVIEW_FILE);
     std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     crate::fsutil::fsync_dir(state_dir).with_context(|| format!("sync {}", state_dir.display()))

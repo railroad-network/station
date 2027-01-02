@@ -861,11 +861,14 @@ impl Core {
     /// window after it, which a buyer needs to end again a contract they had
     /// ended after the backup (ADR-0055).
     fn charges_wait(&self, now: i64) -> bool {
+        // Pending first: a confirmation writes its time before it lifts the hold.
+        if self.awaits_restore_review() {
+            return true;
+        }
         let settlement = self.settlement();
-        self.awaits_restore_review()
-            || settlement
-                .reopened_at
-                .is_some_and(|at| now < settlement.deadline(at, rrn_ledger::tier::MIN_TIER))
+        settlement
+            .reopened_at
+            .is_some_and(|at| now < settlement.deadline(at, rrn_ledger::tier::MIN_TIER))
     }
 
     /// Sets this station's role (`[network] role`). Builder-style; a core left
