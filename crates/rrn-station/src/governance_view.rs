@@ -19,12 +19,14 @@ use serde::{Deserialize, Serialize};
 use rrn_crypto::keypair::PublicKey;
 use rrn_governance::charter::Charter;
 use rrn_governance::compare::{charter_changes, ChangeEffect, CharterValue};
-use rrn_governance::derive::{ConcludedMemo, GovernanceState};
+use rrn_governance::derive::{ConcludedMemo, GovernanceState, ProposalMove};
+use rrn_governance::emergency::{emergency_timeline, requests_to_sign};
 use rrn_governance::proposal::{
     check_amendment_chains, Proposal, ProposalId, ProposalKind, ProposalPhase,
     DEFAULT_COSIGN_THRESHOLD,
 };
 use rrn_governance::tally::{charter_in_force, effective_charter, ProposalOutcome, VoteTally};
+use rrn_identity::address::Address;
 use rrn_storage::db::Database;
 
 use crate::refusal::is_station_fault;
@@ -349,6 +351,112 @@ pub fn measure_result(
     })
 }
 
+/// How many cards one `my_decisions` reply carries, as `my_cases` does
+/// (ADR-0048).
+pub const MAX_DECISIONS: usize = 50;
+
+/// What a decision card is about.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionKind {
+    /// A proposal: the id is its own.
+    Proposal,
+    /// A request for an emergency: the id is the declaration to co-sign.
+    Emergency,
+    /// A request to end one: the id is that request, to co-sign.
+    EmergencyEnd,
+    /// An emergency in force: the id is its declaration.
+    EmergencyInForce,
+}
+
+/// One thing that waits for the reader, or an emergency they are under. It
+/// holds no text and no name: a client reads the record itself and checks it.
+#[derive(Debug, Clone, Serialize)]
+pub struct DecisionCard {
+    /// What it is about.
+    pub kind: DecisionKind,
+    /// The record's id.
+    pub id: String,
+    /// `cosign`, `vote`, or `None` where nothing is asked.
+    pub your_move: Option<&'static str>,
+    /// Until when the move counts, or when the emergency in force ends.
+    pub move_by: i64,
+}
+
+/// One page of `my_decisions`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DecisionsPage {
+    /// At most [`MAX_DECISIONS`]: moves first, soonest first.
+    pub cards: Vec<DecisionCard>,
+    /// How many follow them.
+    pub more: usize,
+}
+
+/// What waits for `reader` at `now`, past the first `skip` cards.
+pub fn decisions_view(
+    db: &Database,
+    reader: &Address,
+    now: i64,
+    station: &PublicKey,
+    memo: Option<&mut ConcludedMemo>,
+    skip: usize,
+) -> Result<DecisionsPage, GovernanceViewError> {
+    let card = |kind, id: String, your_move, move_by| DecisionCard {
+        kind,
+        id,
+        your_move,
+        move_by,
+    };
+    let mut cards = Vec::new();
+    for (proposal, asked) in derive(db, station, now, memo)?.moves_for(reader, now)? {
+        let your_move = match asked {
+            ProposalMove::Cosign => "cosign",
+            ProposalMove::Vote => "vote",
+        };
+        cards.push(card(
+            DecisionKind::Proposal,
+            proposal.proposal_id.to_string(),
+            Some(your_move),
+            proposal.voting_ends_at,
+        ));
+    }
+    let waiting = requests_to_sign(db, reader, now, station)?;
+    let declarations = waiting
+        .declarations
+        .iter()
+        .map(|w| (DecisionKind::Emergency, w));
+    let endings = waiting
+        .endings
+        .iter()
+        .map(|w| (DecisionKind::EmergencyEnd, w));
+    for (kind, w) in declarations.chain(endings) {
+        cards.push(card(
+            kind,
+            w.target.to_string(),
+            Some("cosign"),
+            w.signs_until,
+        ));
+    }
+    for e in emergency_timeline(db, station)? {
+        if e.is_active_at(now) {
+            cards.push(card(
+                DecisionKind::EmergencyInForce,
+                e.declaration_hash.to_string(),
+                None,
+                e.scheduled_expiry,
+            ));
+        }
+    }
+
+    cards.sort_by(|a, b| {
+        (a.your_move.is_none(), a.move_by, &a.id).cmp(&(b.your_move.is_none(), b.move_by, &b.id))
+    });
+    let mut cards: Vec<_> = cards.into_iter().skip(skip).collect();
+    let more = cards.len().saturating_sub(MAX_DECISIONS);
+    cards.truncate(MAX_DECISIONS);
+    Ok(DecisionsPage { cards, more })
+}
+
 /// Every proposal on the log as browse rows, each with its phase and live tally,
 /// in log order (the order [`GovernanceState::proposals`] returns).
 pub fn proposals_view(
@@ -549,4 +657,7 @@ pub enum GovernanceViewError {
     /// A statutes read failed.
     #[error("statute: {0}")]
     Statute(#[from] rrn_governance::statute::StatuteError),
+    /// An emergency read failed.
+    #[error("emergency: {0}")]
+    Emergency(#[from] rrn_governance::emergency::EmergencyError),
 }

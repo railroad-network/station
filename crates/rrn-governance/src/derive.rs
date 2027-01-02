@@ -192,6 +192,20 @@ struct MemoUse<'a> {
     tail_seq: u64,
 }
 
+/// The electorate a co-signature on `c` is judged in: where it opened.
+fn cosign_pin(c: &Candidate) -> (i64, u64) {
+    (c.open_time, c.open_seq)
+}
+
+/// What an open proposal asks of a member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposalMove {
+    /// A co-signature, while the proposal is not yet published.
+    Cosign,
+    /// A ballot, once it is.
+    Vote,
+}
+
 /// Governance state derived from one pass over the log. See the module docs.
 pub struct GovernanceState<'a> {
     db: &'a Database,
@@ -595,6 +609,43 @@ impl<'a> GovernanceState<'a> {
             }
         }
         Ok(open)
+    }
+
+    /// The move each proposal open at `now` asks of `member`, in log order:
+    /// only one the write door would take from them.
+    pub fn moves_for(
+        &self,
+        member: &Address,
+        now: i64,
+    ) -> Result<Vec<(Proposal, ProposalMove)>, ProposalError> {
+        let mut moves = Vec::new();
+        for c in &self.candidates {
+            if now > c.proposal.voting_ends_at {
+                continue;
+            }
+            let Some(standing) = self.standing(c)? else {
+                continue;
+            };
+            let ((pin_time, pin_seq), asked) = if standing.published() {
+                if self.counted(c, &standing, u64::MAX)?.contains_key(member) {
+                    continue;
+                }
+                (self.ballot_pin(c), ProposalMove::Vote)
+            } else {
+                if c.proposal.author == *member || standing.cosigners.contains(member) {
+                    continue;
+                }
+                (cosign_pin(c), ProposalMove::Cosign)
+            };
+            if self
+                .electorate(pin_time, pin_seq)?
+                .eligible
+                .contains(member)
+            {
+                moves.push((c.proposal.clone(), asked));
+            }
+        }
+        Ok(moves)
     }
 
     /// Whether any emergency in force at `now` holds `member` in the electorate

@@ -124,3 +124,36 @@ the longest it could have waited: its id, who asked, when the station took it
 and when it was stopped, and whether the reader had signed. As for a waiting
 request (§2), not who signed. It is derived from the station's refusal marker;
 no record or rule changes. The operator's report already names its signers.
+
+## Clarification (2027-01-01): a member can ask what waits for them
+
+*In force with the change that appends this section.*
+
+§2 lets a member see what waits, but only on the screen for it. Nothing could
+tell a phone that a request waited for its owner's signature.
+
+1. **One read on the member channel, `my_decisions`**, lists what waits for the
+   signer, as `my_cases` does for disputes (ADR-0048). A card holds a `kind`, an
+   `id`, `your_move` and `move_by`, and nothing else:
+
+   | `kind` | `id` | `your_move` | `move_by` |
+   |---|---|---|---|
+   | `proposal` | the proposal | `cosign`, or `vote` once it is published | the close of its vote |
+   | `emergency` | the declaration to co-sign | `cosign` | until when a signature counts |
+   | `emergency_end` | the request to end, to co-sign | `cosign` | the emergency's end |
+   | `emergency_in_force` | its declaration | `null` | the emergency's end |
+
+2. **A move is listed only where the station would take it from the signer now**,
+   judged at the same log position as the write: a co-signer where the proposal
+   opened, a voter on an emergency measure where the emergency took force. The
+   author of a request, and whoever has signed or voted, is not asked again.
+3. **An emergency in force is listed for every paired member**, whether or not
+   they may act in it. A device paired for its money only is refused this read,
+   as it is every other (ADR-0049).
+4. **It holds no text and no names.** The client reads the record with
+   `signed_record` and checks it before it shows or signs anything.
+5. At most 50 cards, the ones that ask a move first and soonest first, then the
+   rest. `skip` leaves out that many, and `more` counts those that follow. A
+   replica answers `read_replica`.
+
+No signed record, receipt or rule for deriving state changes.
