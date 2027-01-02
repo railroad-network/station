@@ -4840,6 +4840,15 @@ fn check_writable(path: &Path) -> Result<()> {
 
 /// The current Unix time in seconds — read only at the CLI edge.
 fn now() -> i64 {
+    // Two commands sign the same bytes only inside one second, which a test
+    // cannot arrange on a loaded machine. Release builds have no such override.
+    #[cfg(debug_assertions)]
+    if let Some(at) = std::env::var("RRN_WALLET_TEST_CLOCK")
+        .ok()
+        .and_then(|at| at.parse().ok())
+    {
+        return at;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
