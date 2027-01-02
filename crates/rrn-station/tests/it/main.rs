@@ -40,3 +40,4 @@ mod reticulum_spike;
 mod rpc_channel;
 mod sms_carrier;
 mod two_station_e2e;
+mod version;

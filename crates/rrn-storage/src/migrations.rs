@@ -254,6 +254,30 @@ mod tests {
     }
 
     #[test]
+    fn a_database_a_newer_build_wrote_is_refused_untouched() {
+        let db = Database::open_in_memory().unwrap();
+        run_through(&db, 14).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO _migrations (version, applied_at, checksum) VALUES (999, 0, x'')",
+                [],
+            )
+            .unwrap();
+        let refusal = run(&db).unwrap_err().to_string();
+        assert!(refusal.contains("newer build"), "{refusal}");
+        assert!(refusal.contains("999"), "{refusal}");
+        let migration_15: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM _migrations WHERE version = 15",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(migration_15, 0, "a refused database is not migrated");
+    }
+
+    #[test]
     fn schema_matches_golden() {
         let db = Database::open_in_memory().unwrap();
         run(&db).unwrap();
