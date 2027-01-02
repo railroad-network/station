@@ -10,18 +10,22 @@ fn main() {
     for source in &sources {
         println!("cargo:rerun-if-changed={}", root.join(source).display());
     }
+    // Two checkouts sharing a target directory share this script's output, and
+    // only a path that differs between them tells Cargo to run it again.
+    if let Ok(package) = std::env::var("CARGO_MANIFEST_DIR") {
+        println!("cargo:rerun-if-changed={package}/Cargo.toml");
+    }
     let built_from = built_from(root, &sources).unwrap_or_else(|| "commit unknown".into());
     println!("cargo:rustc-env=RRN_BUILT_FROM={built_from}");
 }
 
 /// A change to anything listed reruns this script, which recompiles the package.
 fn sources(root: &Path) -> Vec<String> {
-    // Cargo reruns on every build for a listed path that is not there.
+    // Listed even when missing, so a deletion counts as modified. Cargo reruns
+    // this script on every build while one is.
     let mut sources: Vec<String> = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]
-        .into_iter()
-        .filter(|file| root.join(file).exists())
         .map(String::from)
-        .collect();
+        .into();
     let names = |dir: &str| {
         fs::read_dir(root.join(dir))
             .into_iter()
