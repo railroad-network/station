@@ -437,12 +437,12 @@ pub fn report(state_dir: &Path, station: &str, now: i64) -> Result<Option<String
                 Ending::RevokeFake => "--revoke-fake",
             };
             writeln!(out, "        {station} enroll {address} {flag}")?;
-        } else if before.unpaired {
+        } else if before.unpaired && !more_than_money {
             // The files may be an older backup's, from before it was let back.
             writeln!(
                 out,
-                "      It is paired here since {}: if you let it back in yourself after shutting\n      \
-                 it out, leave it.",
+                "      It is paired here since {}: if you let it back in yourself after you\n      \
+                 last shut it out, leave it.",
                 utc(key.paired_at)
             )?;
         }
