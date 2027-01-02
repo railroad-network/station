@@ -4177,6 +4177,24 @@ channel.
   founders' protection is reading what they sign. The phone app does not show
   when a charter was written, so a replacement with the same text looks the same.
 
+#### The community name is not authority
+
+- *Threat:* a community takes another's name, a station reports a name its
+  charter does not give, or a name carries characters that mislead the reader.
+- *Mitigation (shipped):* the name on a vouch or listing (`community`) is the
+  adopted charter's `community_id`, used for display and as a sanity check only
+  (ADR-0032 §7). No rule grants or refuses standing, a vote, money or a place in
+  the market by it once a record is on the log: admission takes a new vouch or
+  listing only under the current name, and replay never asks. Founding refuses a
+  name that is empty, over 64 bytes, or holds a control or line-break character.
+  Records signed with the placeholder from before the charter keep it and stay
+  good.
+- *Residual risk:* two communities may share a name; only the charter hash tells
+  them apart, and federation is not built. A member's device signs the name its
+  paired station gives it, which nothing on the device can check. Founding does
+  not refuse look-alike or direction-changing characters, so founders must read
+  the name they sign.
+
 #### Founder key disclosure at multi-founder genesis
 
 - *Threat:* the multi-founder `charter-init` path exposes founder secret keys.

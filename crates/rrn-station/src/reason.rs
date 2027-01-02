@@ -15,6 +15,9 @@ pub enum StationReason {
     /// A device paired for its money only asked for something other than its
     /// own money or paying it out (ADR-0049).
     MoneyOnly,
+    /// A new vouch or listing is signed under a community name this station
+    /// does not use (ADR-0032 §7).
+    CommunityMismatch,
     /// A Tier-2 confirmation by a member below the Member band.
     ConfirmationNeedsStanding,
     /// A founder signature for a charter that already has enough.
@@ -41,6 +44,7 @@ rrn_reason::reasons! {
         ListingNotOnOffer => "listing_not_on_offer",
         MemberEnded => "member_ended",
         MoneyOnly => "money_only",
+        CommunityMismatch => "community_mismatch",
         ConfirmationNeedsStanding => "confirmation_needs_standing",
         CharterAlreadyPublished => "charter_already_published",
         OwnLedgerOnly => "own_ledger_only",
