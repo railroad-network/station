@@ -4011,7 +4011,15 @@ channel.
   and chains onto both that charter and the latest one. The proposal view and
   `rrn governance show` carry the replacement charter, its hash, the charter it
   amends, whether it chains, and a
-  field-by-field change list, so a member sees what they are voting in.
+  field-by-field change list, so a member sees what they are voting in. That list
+  (`rrn_governance::compare`) compares what members would have: a number the
+  software limits by the value in force, a setting fixed at founding as having no
+  effect, a list in another order as reordered, and text that looks like other
+  text with the odd characters written as code points. Two charters that differ
+  in nothing it can list are said to, not shown as unchanged.
+- *Residual risk (reading the change):* a word written wholly in look-alike
+  letters can pass unmarked, and so can two ASCII characters that look alike in
+  some typefaces (`l` and `I`). The change is still listed.
 - *Residual risk (TOFU):* founding is **trust-on-first-use** — the first Charter
   that clears its own founder threshold defines who the founders are, with no
   prior authority to check it against. Whoever publishes the genesis Charter for a
