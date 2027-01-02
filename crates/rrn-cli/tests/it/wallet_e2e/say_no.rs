@@ -298,6 +298,9 @@ async fn a_request_is_declined() {
     let asked = format!("{alice_addr} asks you for 5.00 Commons");
     assert!(said.contains(&asked), "{said}");
     wjson(&bob, &["submit"]).await;
+    let again = read(&bob, &["decline", &request]).await;
+    assert!(again.contains("already said no"), "{again}");
+    assert_eq!(pending_rows(&bob, &bob_addr), 0);
 
     let synced = read(&alice, &["sync"]).await;
     let told = format!("{bob_addr} said no to your request for 5.00 Commons");

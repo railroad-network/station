@@ -191,8 +191,8 @@ impl News {
     }
 }
 
-/// What `transactions` adds under the list: each payment or request that waits
-/// for this member's answer, under its whole id.
+/// What `transactions` adds under the list: each payment or request `confirm`
+/// would still sign for, under its whole id.
 pub(super) fn waiting_for_you(
     rows: &[TransactionRow],
     queued: &BTreeMap<String, Reply>,
@@ -201,7 +201,10 @@ pub(super) fn waiting_for_you(
     let mut waiting: Vec<&TransactionRow> = rows
         .iter()
         .filter(|row| row.direction == "in" && row.state == "pending")
-        .filter(|row| ended(row, now).is_none())
+        .filter(|row| {
+            row.expires_at
+                .is_none_or(|until| now <= until.saturating_add(CLOCK_SKEW_TOLERANCE_SECS))
+        })
         .collect();
     if waiting.is_empty() {
         return String::new();
@@ -257,6 +260,13 @@ fn ask(question: &str, word: &str) -> Result<()> {
     Ok(())
 }
 
+/// Says that a no or a take-back the member asks for again already stands.
+fn already_closed(fmt: Format, tx_id: &str, done: &str) -> Result<()> {
+    crate::emit(fmt, &json!({ "tx_id": tx_id, "state": "admitted" }), |_| {
+        Ok(format!("already {done} {tx_id}: the station has it"))
+    })
+}
+
 impl Wallet {
     /// The member's answers this home still has to deliver, by transaction.
     pub(super) fn queued_answers(&self) -> Result<BTreeMap<String, Reply>> {
@@ -274,12 +284,14 @@ impl Wallet {
     /// Stops before signing `reply` where the station no longer lists `tx_id` as
     /// waiting, whoever answered it: this home forgets what it has delivered,
     /// and never knew what the phone did. A replica lists nobody's payments.
+    /// `true` where the member's own no or take-back already stands, so there is
+    /// nothing left to sign.
     pub(super) async fn stop_unless_waiting(
         &self,
         keypair: &Keypair,
         tx_id: &str,
         reply: Reply,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let client = self.client()?;
         let address = self.address()?.to_string();
         let listed = self
@@ -292,18 +304,27 @@ impl Wallet {
             .await?;
         let rows: Vec<TransactionRow> = serde_json::from_value(listed["transactions"].clone())
             .context("decode transactions")?;
-        match rows.iter().find(|row| row.id == tx_id) {
-            None => Ok(()),
-            Some(row) if row.state == "pending" => Ok(()),
-            Some(row) if row.state == "cancelled" => bail!(
+        let Some(row) = rows.iter().find(|row| row.id == tx_id) else {
+            return Ok(false);
+        };
+        let refusing = matches!(reply, Reply::No);
+        let mine = ended(row, now()).and_then(|how| how.by_me(row)) == Some(true);
+        match row.state.as_str() {
+            "pending" => Ok(false),
+            "cancelled" if refusing && mine => Ok(true),
+            "cancelled" => bail!(
                 "not signed: {tx_id} is no longer waiting. `rrn wallet transactions` shows how \
                  it ended."
             ),
             // A second yes is the station's to answer.
-            Some(_) if matches!(reply, Reply::Yes) => Ok(()),
-            Some(_) => bail!(
+            _ if !refusing => Ok(false),
+            "confirmed" => bail!(
                 "not signed: {tx_id} has already been confirmed. If that was a mistake, dispute \
                  it before it settles."
+            ),
+            state => bail!(
+                "not signed: {tx_id} is {}, so it is no longer waiting.",
+                display::one_line(state)
             ),
         }
     }
@@ -379,7 +400,9 @@ impl Wallet {
         self.require_signable()?;
         self.stop_if_answered(&tx_id, Reply::Yes)?;
         if let Some(keypair) = &online_key {
-            self.stop_unless_waiting(keypair, &tx_id, Reply::No).await?;
+            if self.stop_unless_waiting(keypair, &tx_id, Reply::No).await? {
+                return already_closed(fmt, &tx_id, "said no to");
+            }
         }
         let them = p.sender;
         let amount = fmt_commons(p.amount_centi.saturating_abs());
@@ -443,8 +466,12 @@ impl Wallet {
             );
         }
         self.require_signable()?;
-        self.stop_unless_waiting(&keypair, &tx_id, Reply::No)
-            .await?;
+        if self
+            .stop_unless_waiting(&keypair, &tx_id, Reply::No)
+            .await?
+        {
+            return already_closed(fmt, &tx_id, "took back");
+        }
         let amount = fmt_commons(p.amount_centi.saturating_abs());
         ask(
             &format!(
