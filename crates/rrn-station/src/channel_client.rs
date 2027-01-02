@@ -362,9 +362,9 @@ impl ChannelClient {
     /// the pinned station's signature verifies over the v2 reply tag followed
     /// by the exact JSON bytes received; the reply is version 2; it echoes the
     /// request's nonce; it names this member as recipient; it carries this
-    /// request's hash. Another version, member or request hash is a
-    /// [`ChannelClientError::RequestMismatch`]; a reply without a binding is
-    /// [`ChannelClientError::Malformed`].
+    /// request's hash. Another version, a missing binding field, or a binding
+    /// to another member or request is a
+    /// [`ChannelClientError::RequestMismatch`].
     pub fn verify_reply(
         &self,
         member: &Keypair,
@@ -404,10 +404,10 @@ impl ChannelClient {
                 got: reply.nonce,
             });
         }
-        if reply.recipient != hex(&member.public_key().to_bytes()) {
+        if reply.recipient.as_deref() != Some(hex(&member.public_key().to_bytes()).as_str()) {
             return Err(ChannelClientError::RequestMismatch);
         }
-        if reply.request_hash != hex(&sent.request_hash) {
+        if reply.request_hash.as_deref() != Some(hex(&sent.request_hash).as_str()) {
             return Err(ChannelClientError::RequestMismatch);
         }
         Ok(reply)
@@ -622,27 +622,23 @@ mod tests {
             .seal_request(&alice, "whoami", "null", 1, 1_000)
             .unwrap();
         let binding = station_binding(&station, &req);
-        let genuine = serde_json::to_value(ResponseEnvelope::ok(&binding, "{}".into())).unwrap();
-        let verify = |reply: &serde_json::Value| {
-            let json = serde_json::to_vec(reply).unwrap();
+
+        let mut version_1 = ResponseEnvelope::ok(&binding, "{}".into());
+        version_1.v = 1;
+        let mut no_recipient = ResponseEnvelope::ok(&binding, "{}".into());
+        no_recipient.recipient = None;
+        let mut no_hash = ResponseEnvelope::ok(&binding, "{}".into());
+        no_hash.request_hash = None;
+        for reply in [version_1, no_recipient, no_hash] {
+            let json = serde_json::to_vec(&reply).unwrap();
             let tagged = response_signed_message(&json);
             let sealed = seal_to(&alice, &frame_with_signature(&station, &json, &tagged));
-            client.verify_reply(&alice, &sealed, &sent)
-        };
-
-        let mut version_1 = genuine.clone();
-        version_1["v"] = 1.into();
-        assert!(matches!(
-            verify(&version_1),
-            Err(ChannelClientError::RequestMismatch)
-        ));
-
-        for field in ["recipient", "request_hash"] {
-            let mut unbound = genuine.clone();
-            unbound.as_object_mut().unwrap().remove(field).unwrap();
             assert!(
-                matches!(verify(&unbound), Err(ChannelClientError::Malformed)),
-                "{field}"
+                matches!(
+                    client.verify_reply(&alice, &sealed, &sent),
+                    Err(ChannelClientError::RequestMismatch)
+                ),
+                "{reply:?}"
             );
         }
     }

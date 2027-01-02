@@ -264,10 +264,14 @@ pub struct ResponseEnvelope {
     /// Echo of the request nonce this answers, so the mobile can correlate it.
     pub nonce: u64,
     /// Hex of the requesting member's 32-byte public key: the member this
-    /// reply was issued to.
-    pub recipient: String,
-    /// Hex of the [`request_hash`] of the request this answers.
-    pub request_hash: String,
+    /// reply was issued to. The station always sets it; a client refuses a
+    /// reply without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
+    /// Hex of the [`request_hash`] of the request this answers, set and
+    /// checked like `recipient`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_hash: Option<String>,
     /// The method result as a JSON string on success; absent on failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
@@ -303,8 +307,8 @@ impl ReplyBinding {
         ResponseEnvelope {
             v: ENVELOPE_V2,
             nonce: self.nonce,
-            recipient: crate::core::hex(&self.recipient.to_bytes()),
-            request_hash: crate::core::hex(&self.request_hash),
+            recipient: Some(crate::core::hex(&self.recipient.to_bytes())),
+            request_hash: Some(crate::core::hex(&self.request_hash)),
             result,
             error,
         }
@@ -692,9 +696,9 @@ mod tests {
         assert_eq!(decoded.v, ENVELOPE_V2);
         assert_eq!(decoded.nonce, 7);
         let recipient_hex = crate::core::hex(&mobile.public_key().to_bytes());
-        assert_eq!(decoded.recipient, recipient_hex);
+        assert_eq!(decoded.recipient.as_deref(), Some(recipient_hex.as_str()));
         let hash_hex = crate::core::hex(&request_hash(&request_payload_bytes(&env)));
-        assert_eq!(decoded.request_hash, hash_hex);
+        assert_eq!(decoded.request_hash.as_deref(), Some(hash_hex.as_str()));
         assert_eq!(decoded.result.as_deref(), Some("{\"balance_centi\":2400}"));
         assert!(decoded.error.is_none());
 
