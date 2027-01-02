@@ -27,7 +27,7 @@ use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
 use crate::clock::utc;
-use crate::core::{dispute_anchor, dispute_params, hex, settles};
+use crate::core::{dispute_anchor, dispute_params, settles};
 use crate::enrollment_view::{ended, Ending};
 use crate::paired::PairedMobiles;
 use crate::station::DB_FILE;
@@ -56,14 +56,11 @@ struct ShutOut {
     /// Paired, but for its money only: a full pairing would be more.
     #[serde(default)]
     money_only: bool,
-    /// Which unpairings and which ending records those were, empty naming one
-    /// nobody recorded. A restored station that shows the key let back in after
-    /// every one of them answers the mark; no time is compared, as two restored
-    /// histories have no order.
+    /// Which unpairings those were, the empty name standing for one nobody
+    /// named. Only a pairing that came after every one of them answers the
+    /// mark; no time is compared, as two restored histories have no order.
     #[serde(default)]
     unpairings: BTreeSet<String>,
-    #[serde(default)]
-    endings: BTreeSet<String>,
 }
 
 impl ShutOut {
@@ -71,7 +68,6 @@ impl ShutOut {
         self.unpaired |= other.unpaired;
         self.money_only |= other.money_only;
         self.unpairings.extend(other.unpairings);
-        self.endings.extend(other.endings);
         // A restore brings back the retirement under a fake revocation, and
         // the files it leaves then show only that.
         if !matches!(self.ended, Some(Ending::RevokeFake)) {
@@ -93,8 +89,6 @@ struct ActingKey {
     money_only: bool,
     /// What its pairing came after.
     followed: Vec<String>,
-    /// The ending records of it that the ledger holds.
-    endings: BTreeSet<String>,
     last_seen: Option<i64>,
 }
 
@@ -188,20 +182,23 @@ impl Review {
         let mut read = || -> Result<()> {
             let db = Database::open(&db_path)?;
             let snapshot = ledger(&db, station.public_key())?;
-            for (member, record) in endings_in(&db)? {
-                let Some(ending) = ended(snapshot.enrollments(), &member) else {
+            for entry in AppendLog::new(&db).iter_kinds(1, &[ENROLLMENT_KIND]) {
+                let Ok(record) = from_canonical_bytes::<EnrollmentRecord>(&entry?.payload.bytes)
+                else {
                     continue;
                 };
-                let how = Some(if ending.how == "revoked_fake" {
+                let Some(ending) = ended(snapshot.enrollments(), &record.member) else {
+                    continue;
+                };
+                let ended = Some(if ending.how == "revoked_fake" {
                     Ending::RevokeFake
                 } else {
                     Ending::Retire
                 });
                 self.mark(
-                    &member.to_string(),
+                    &record.member.to_string(),
                     ShutOut {
-                        ended: how,
-                        endings: [record].into(),
+                        ended,
                         ..ShutOut::default()
                     },
                 );
@@ -212,21 +209,6 @@ impl Review {
             tracing::warn!("the replaced ledger could not be read: {e:#}");
         }
     }
-}
-
-/// Every record in `db` that ends an enrollment: whose, and its hash.
-fn endings_in(db: &Database) -> Result<Vec<(Address, String)>> {
-    let mut endings = Vec::new();
-    for entry in AppendLog::new(db).iter_kinds(1, &[ENROLLMENT_KIND]) {
-        let entry = entry?;
-        match from_canonical_bytes::<EnrollmentRecord>(&entry.payload.bytes) {
-            Ok(record) if record.action.is_ending() => {
-                endings.push((record.member, hex(&entry.content_hash.to_bytes())));
-            }
-            _ => {}
-        }
-    }
-    Ok(endings)
 }
 
 fn keys(
@@ -251,7 +233,6 @@ fn keys(
                 paired: false,
                 money_only: false,
                 followed: Vec::new(),
-                endings: BTreeSet::new(),
                 last_seen: None,
             }
         });
@@ -292,11 +273,6 @@ fn keys(
             backup_taken_at.map_or(i64::MAX, |t| t.saturating_add(DEVICE_CLOCK_SLACK_SECS));
         key.last_seen = key.last_seen.max(mobile.last_request_at(latest));
     }
-    for (member, record) in endings_in(db)? {
-        if let Some(key) = keys.get_mut(&member.to_string()) {
-            key.endings.insert(record);
-        }
-    }
     Ok(keys)
 }
 
@@ -307,9 +283,16 @@ fn load(state_dir: &Path) -> Result<Option<Review>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .with_context(|| format!("parse {}", path.display()))
+    let mut review: Review =
+        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
+    // Written before unpairings were named: keep that one unnamed, so that
+    // names merged in later cannot answer for it.
+    for before in review.shut_out_before.values_mut() {
+        if before.unpaired && before.unpairings.is_empty() {
+            before.unpairings.insert(String::new());
+        }
+    }
+    Ok(Some(review))
 }
 
 pub(crate) struct ClosingDispute {
@@ -432,21 +415,17 @@ pub fn report(state_dir: &Path, station: &str, now: i64) -> Result<Option<String
             continue;
         };
         let more_than_money = before.money_only && !key.money_only;
-        // Answered only by cause: this pairing came after every unpairing the
-        // mark names, or this ledger went on to enroll the key again after
-        // every ending it names.
-        let paired_since = !before.unpairings.is_empty()
+        // An ended key stays marked unpaired too: ending it does not unpair.
+        let paired_since = before.ended.is_none()
+            && !before.unpairings.is_empty()
             && before.unpairings.iter().all(|u| key.followed.contains(u));
         let unpaired = before.unpaired && !paired_since;
-        let enrolled_since =
-            !key.ended && !before.endings.is_empty() && before.endings.is_subset(&key.endings);
         let unpair = key.paired && (unpaired || more_than_money);
         // A fake stays one: a restore that only brings back the retirement
         // still loses it.
         let end = before
             .ended
-            .filter(|how| !key.ended || (matches!(how, Ending::RevokeFake) && !key.fake))
-            .filter(|_| !enrolled_since);
+            .filter(|how| !key.ended || (matches!(how, Ending::RevokeFake) && !key.fake));
         let was = [
             unpair.then_some(if unpaired {
                 "unpaired"
@@ -573,4 +552,33 @@ pub fn confirm(state_dir: &Path, now: i64) -> Result<()> {
     let path = state_dir.join(RESTORE_REVIEW_FILE);
     std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     crate::fsutil::fsync_dir(state_dir).with_context(|| format!("sync {}", state_dir.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unpairing_an_older_review_did_not_name_is_not_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(RESTORE_REVIEW_FILE),
+            r#"{"station":"s","backup_taken_at":null,"newest_record_at":null,
+                "shut_out_before":{"rrn1alice":{"unpaired":true,"ended":null}}}"#,
+        )
+        .unwrap();
+        let mut review = load(dir.path()).unwrap().unwrap();
+
+        review.mark(
+            "rrn1alice",
+            ShutOut {
+                unpaired: true,
+                unpairings: ["a later one".to_string()].into(),
+                ..ShutOut::default()
+            },
+        );
+
+        let named = &review.shut_out_before["rrn1alice"].unpairings;
+        assert!(named.contains("") && named.contains("a later one"));
+    }
 }

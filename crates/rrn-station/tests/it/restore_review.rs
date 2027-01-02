@@ -514,7 +514,7 @@ async fn an_unpairing_made_during_a_review_counts_against_a_later_restore() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_key_enrolled_again_before_the_newer_backup_is_not_marked_from_the_older() {
+async fn a_key_retired_before_the_older_backup_stays_marked_after_the_newer_one() {
     let work = tempfile::tempdir().unwrap();
     let dir = work.path().join("station");
     let older = work.path().join("older.rrnbak");
@@ -535,13 +535,16 @@ async fn a_key_enrolled_again_before_the_newer_backup_is_not_marked_from_the_old
     run(&dir, &["backup", "--out", older]);
     let again = json!({ "address": member_address, "enroll_again": true });
     running.operator.call("enroll", again).await.unwrap();
+    running.pair(&member).await;
     run(&dir, &["backup", "--out", newer]);
     running.station.shutdown().await;
 
     run(&dir, &["restore", older, "--force"]);
     let said = run(&dir, &["restore", newer, "--force"]);
 
-    assert!(!said.contains("was retired"), "{said}");
+    // Trying to retire it again on the older files is refused and leaves no
+    // trace, so the ending from those files has to stand.
+    assert!(said.contains("was unpaired and retired"), "{said}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
