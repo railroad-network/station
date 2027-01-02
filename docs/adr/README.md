@@ -99,6 +99,7 @@ scheme (ADR-0017 renumbered: Phase 2 is now single-community resilience).
 | [0051](0051-vouching-for-a-fake-costs-standing.md) | Vouching for a fake costs standing | Accepted |
 | [0052](0052-an-outbox-position-is-not-a-promise.md) | An outbox position is not a promise: two copies of one wallet are no offence | Accepted |
 | [0053](0053-a-receipt-is-read-as-the-station-signed-it.md) | A receipt is read as the station signed it, and a refusal says why | Accepted |
+| [0054](0054-a-members-daily-write-allowance.md) | A member's daily write allowance | Accepted |
 
 See also [`docs/threat-model.md`](../threat-model.md) for the project's living
 threat model, which references decisions recorded here, and the docs site's

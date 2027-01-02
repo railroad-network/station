@@ -36,6 +36,9 @@ pub const READ_REPLICA: i32 = -32010;
 /// (ADR-0020 Clarification 2026-10-14); any other source gets this code with
 /// [`PEER_NOT_ALLOWED_MESSAGE`] and is served nothing.
 pub const PEER_NOT_ALLOWED: i32 = -32011;
+
+/// A write from a member whose allowance is used up (ADR-0054).
+pub const OVER_ALLOWANCE: i32 = -32012;
 /// The constant message sent with [`PEER_NOT_ALLOWED`]; it names no address,
 /// method detail, or log state.
 pub const PEER_NOT_ALLOWED_MESSAGE: &str = "this address is not a configured replica";

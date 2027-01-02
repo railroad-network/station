@@ -62,7 +62,7 @@ use rrn_ledger::cache::ledger;
 use rrn_ledger::contract::{ContractCharge, ContractRef, CONTRACT_CHARGE_KIND};
 use rrn_ledger::dispute::{DisputeRecord, DisputeResponse, SignedDispute, SignedDisputeResponse};
 use rrn_ledger::engine::{Engine, CLOCK_SKEW_TOLERANCE_SECS};
-use rrn_ledger::enrollment::{sign_enrollment, EnrollmentAction, EnrollmentBasis, ENROLLMENT_KIND};
+use rrn_ledger::enrollment::{sign_enrollment, EnrollmentAction, EnrollmentBasis};
 use rrn_ledger::escrow::{
     CertBreach, CertificateReturn, CertificateStatus, EquivocationBasis, EquivocationId,
     EquivocationRecord, EvidenceItem,
@@ -118,7 +118,10 @@ use crate::events::{self, EventPage};
 use crate::gossip::WireEntry;
 use crate::governance_view;
 use crate::inquiry_view;
-use crate::limits::MAX_MEMBER_RECORD_BYTES;
+use crate::limits::{
+    Account, MemberRecord, WriteAllowance, WriteLimits, MAX_MEMBER_RECORD_BYTES,
+    RECORD_OVERHEAD_BYTES,
+};
 use crate::marketplace_view;
 use crate::paired::PairedMobiles;
 use crate::pairing::{
@@ -777,6 +780,7 @@ pub struct Core {
     role: crate::config::StationRole,
     /// The writer's concluded-proposal cache; a replica never reads it.
     governance_memo: std::cell::RefCell<ConcludedMemo>,
+    allowance: std::cell::RefCell<WriteAllowance>,
 }
 
 /// Default DTN receipt retention (30 days), matching `[dtn]
@@ -821,6 +825,7 @@ impl Core {
             binding_dir: None,
             role: crate::config::StationRole::Writer,
             governance_memo: std::cell::RefCell::default(),
+            allowance: std::cell::RefCell::default(),
         }
     }
 
@@ -859,6 +864,13 @@ impl Core {
     /// `with_credit_config`; a core left unset keeps [`DEFAULT_RECEIPT_RETENTION_SECS`].
     pub fn with_receipt_retention_secs(mut self, secs: i64) -> Self {
         self.dtn_receipt_retention_secs = secs;
+        self
+    }
+
+    /// Sets the members' write allowance, from `[limits]`. Builder-style; a
+    /// core left unset has the defaults.
+    pub fn with_write_limits(mut self, limits: WriteLimits) -> Self {
+        self.allowance = std::cell::RefCell::new(WriteAllowance::new(limits));
         self
     }
 
@@ -1051,7 +1063,7 @@ impl Core {
                 }
                 let now = self.clock.now();
                 let answers = self
-                    .ingest_delivery(bytes, now)
+                    .ingest_delivery(bytes, Payer::Authors, now)
                     .and_then(|(stored, _)| self.sealed_answers(&stored))
                     .unwrap_or_else(|e| {
                         // Nothing goes back to the sender to say why, so log it
@@ -4932,7 +4944,7 @@ impl Core {
             unhex(&params.delivery_hex).ok_or_else(|| invalid_params("delivery_hex is not hex"))?;
         let now = self.clock.now();
         let (stored, author) = self
-            .ingest_delivery(bytes, now)
+            .ingest_delivery(bytes, Payer::Nobody, now)
             .map_err(BundleIngestError::refusal)?;
         let answers = self
             .sealed_answers(&stored)
@@ -4962,10 +4974,28 @@ impl Core {
             ));
         }
         let now = self.clock.now();
-        let stored = self
-            .ingest_bundle(&bundle_bytes, now)
+        let member = Address::from_public_key(envelope.signer);
+        let (stored, waiting) = self
+            .ingest_entries(
+                &bundle,
+                Hash::of(&bundle_bytes),
+                Payer::Presenter(member),
+                now,
+            )
             .map_err(BundleIngestError::refusal)?;
-        Ok(serde_json::json!({ "receipt_hex": hex(&stored.envelope) }))
+        let mut reply = serde_json::json!({ "receipt_hex": hex(&stored.envelope) });
+        if !waiting.is_empty() {
+            // The receipt can say only `rejected` for these, so the reply names
+            // them and says until when.
+            let retry_after_secs = self.retry_after_secs(Account::Member(member));
+            let reason = StationReason::WriteAllowanceExhausted { retry_after_secs }.reason();
+            reply["write_allowance"] = serde_json::json!({
+                "reason": reason.as_ref().map(|r| r.slug()),
+                "params": reason.as_ref().map(|r| r.params()),
+                "records": waiting.iter().map(|h| hex(&h.to_bytes())).collect::<Vec<_>>(),
+            });
+        }
+        Ok(reply)
     }
 
     /// The signed receipt `author` is given: the stored one, unless it also
@@ -5320,7 +5350,9 @@ impl Core {
     ) -> Result<StoredReceipt, BundleIngestError> {
         let bundle = Bundle::decode(bundle_bytes)
             .map_err(|e| BundleIngestError::Malformed(e.to_string()))?;
-        self.ingest_entries(&bundle, Hash::of(bundle_bytes), now)
+        let (stored, _) =
+            self.ingest_entries(&bundle, Hash::of(bundle_bytes), Payer::Nobody, now)?;
+        Ok(stored)
     }
 
     /// Opens a delivery sealed to this station and ingests what it holds, under
@@ -5328,13 +5360,14 @@ impl Core {
     fn ingest_delivery(
         &self,
         bytes: Vec<u8>,
+        payer: Payer,
         now: i64,
     ) -> Result<(StoredReceipt, PublicKey), BundleIngestError> {
         let delivery = SealedDelivery::parse(bytes).map_err(|e| self.not_taken(e))?;
         let opened = delivery
             .open(self.station_keypair().secret_key())
             .map_err(|e| self.not_taken(e))?;
-        let stored = self.ingest_entries(&opened.bundle, delivery.id(), now)?;
+        let (stored, _) = self.ingest_entries(&opened.bundle, delivery.id(), payer, now)?;
         Ok((stored, opened.author))
     }
 
@@ -5362,22 +5395,20 @@ impl Core {
         })
     }
 
+    /// Returns the receipt, and the records `payer` had no allowance for, which
+    /// it answers `rejected` and nothing else remembers (ADR-0054).
     fn ingest_entries(
         &self,
         bundle: &Bundle,
         delivery_id: Hash,
+        payer: Payer,
         now: i64,
-    ) -> Result<StoredReceipt, BundleIngestError> {
+    ) -> Result<(StoredReceipt, Vec<Hash>), BundleIngestError> {
         let delivery_id = Some(delivery_id.to_bytes());
 
         // Decode each carried entry once, up front, and capture the envelope
         // bytes (for the presentation hash) and the record hash (for dedup and
         // the receipt outcome).
-        struct Prepared {
-            signed: rrn_protocol::outbox::SignedOutboxEntry,
-            envelope_bytes: Vec<u8>,
-            record_hash: Hash,
-        }
         let mut entries = Vec::with_capacity(bundle.entries.len());
         for env in &bundle.entries {
             let signed = env
@@ -5398,10 +5429,11 @@ impl Core {
             ingest_presentation_key(entries.iter().map(|pe| pe.envelope_bytes.as_slice()));
 
         // Re-issue a stored answer verbatim only when nothing in it can change.
-        if let Some(stored) = DtnStore::new(&self.db)
+        let prior = DtnStore::new(&self.db)
             .receipt_for(&presentation_hash.to_bytes())
-            .map_err(|e| BundleIngestError::Internal(e.to_string()))?
-        {
+            .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
+        let new_presentation = prior.is_none();
+        if let Some(stored) = prior {
             match receipt::decode_signed(&stored.envelope) {
                 // A stored receipt this station did not sign, as the bytes now
                 // stand, is not served: the entries are judged again.
@@ -5419,7 +5451,12 @@ impl Core {
                     DtnStore::new(&self.db)
                         .put_receipt(&presentation_hash.to_bytes(), &stored, now)
                         .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
-                    return Ok(stored);
+                    if let Payer::Presenter(member) = payer {
+                        let account = Account::Member(member);
+                        let funded = self.funded(account);
+                        self.charge_records(account, funded, entries.len() as u64, 0);
+                    }
+                    return Ok((stored, Vec::new()));
                 }
                 Ok(_) => {}
                 Err(e) => tracing::warn!(
@@ -5430,6 +5467,9 @@ impl Core {
         }
 
         let mut outcomes = Vec::with_capacity(entries.len());
+        let mut waiting = Vec::new();
+        let mut receipt_payer = None;
+        let (mut ran_short, mut stored_any, mut settles) = (false, false, false);
         // Delivery-tracking candidates (record_hash, author, index of the
         // record's outcome), queued after the receipt is signed. Only entries
         // that passed `outbox::validate`
@@ -5438,98 +5478,86 @@ impl Core {
         // attacker-controlled — never enqueue a delivery row under it, or a courier
         // could inject junk "refused" receipts into any victim's pending queue.
         let mut deliveries: Vec<([u8; 32], [u8; 32], usize)> = Vec::with_capacity(entries.len());
+        // By the same rule, and including entries left waiting, which are
+        // still answered to their authors.
+        let mut attested: Vec<(usize, [u8; 32])> = Vec::with_capacity(entries.len());
         for pe in &entries {
             let entry = &pe.signed.payload;
             let record_hash = pe.record_hash;
 
-            // (a) Signature validation (outer entry sig, author == signer, inner
+            // Signature validation (outer entry sig, author == signer, inner
             // record sig). A failure is a refusal, never a bundle abort.
             if outbox::validate(&pe.signed).is_err() {
                 outcomes.push(refused(record_hash, RefusalReason::BadSignature));
+                // Never the named author: anyone can write the name.
+                if let Payer::Presenter(member) = payer {
+                    let account = Account::Member(member);
+                    let funded = self.funded(account);
+                    self.charge_records(account, funded, 1, 0);
+                }
                 continue;
             }
 
-            // (b) Chain tracking: record the entry against the author's seen
-            // positions. Neither a gap (couriers carry partial chains,
-            // ADR-0020 §2) nor a position another entry holds refuses it; a
-            // gap only stops the contiguous head advancing.
+            let account = match payer {
+                Payer::Nobody => None,
+                Payer::Presenter(member) => Some(Account::Member(member)),
+                Payer::Authors => Some(self.account_of(entry.author.public_key())?),
+            };
+            // Once short, short for the rest of the bundle: a refill partway
+            // would judge a payment after one that waited, by its number.
+            let funded = account.is_none_or(|account| !ran_short && self.funded(account));
+            ran_short |= !funded;
             let author = entry.author.public_key().to_bytes();
-            // The author is attested from here on (validate passed), so this record
-            // is a legitimate delivery-tracking candidate whatever its outcome
-            // below (known, admitted, or a routing refusal). Every branch
-            // below pushes exactly one outcome, at this index.
-            deliveries.push((record_hash.to_bytes(), author, outcomes.len()));
-            let entry_hash = entry.entry_hash().to_bytes();
-            // The copy of this record the log holds under its own signer's key.
-            // Another key's copy is not it: a ruling is short enough to guess,
-            // and `known` for a guess would say how a juror ruled (ADR-0044).
-            let held = AppendLog::new(&self.db)
-                .entry_signed_by(&record_hash, &entry.record_signer)
-                .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
-            if entry.record_bytes.len() > MAX_MEMBER_RECORD_BYTES && held.is_none() {
-                outcomes.push(refused(record_hash, RefusalReason::Rejected));
-                continue;
-            }
-            // Re-encoded before it is kept: the signature does not cover a key
-            // the entry's decoder ignores.
-            let kept =
-                to_canonical_bytes(rrn_protocol::bundle::EntryEnvelope::from_signed(&pe.signed));
-            {
-                let mut dtn = DtnStore::new(&self.db);
-                match dtn
-                    .note_entry(&author, entry.position, &entry_hash, &kept, now)
-                    .map_err(|e| BundleIngestError::Internal(e.to_string()))?
-                {
-                    NoteOutcome::Fresh => {
-                        // A gap: this entry sits ahead of the contiguous head
-                        // (`Some(head)` with `head.position < position`), or there
-                        // is no head at all yet (`None` — a *leading* gap, the
-                        // author's position 0 has not been seen). Either way the
-                        // head did not advance to this entry; log the hole so a
-                        // suppressed run is visible (ADR-0020 §2).
-                        let head = dtn
-                            .head(&author)
-                            .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
-                        let at_head = head.map(|h| h.position) == Some(entry.position);
-                        if !at_head {
-                            tracing::info!(
-                                author = %entry.author,
-                                position = entry.position,
-                                contiguous_head = head.map(|h| h.position as i64).unwrap_or(-1),
-                                "outbox gap: entry recorded ahead of the contiguous head"
-                            );
-                        }
+            attested.push((outcomes.len(), author));
+            match self.ingest_entry(pe, funded, now)? {
+                EntryResult::Unnoted(reason) => {
+                    if reason == RefusalReason::Rejected {
+                        waiting.push(record_hash);
                     }
-                    NoteOutcome::Duplicate => {}
-                    // Two copies of one wallet, usually. A position is how a
-                    // member's records are carried, not what they promise, so
-                    // the record is judged like any other (ADR-0052).
-                    NoteOutcome::Fork { .. } => {
-                        tracing::info!(
-                            author = %entry.author,
-                            position = entry.position,
-                            "outbox position used twice"
-                        );
+                    outcomes.push(refused(record_hash, reason));
+                }
+                EntryResult::Judged {
+                    disposition,
+                    owes_receipt,
+                    stored,
+                } => {
+                    let carried = matches!(payer, Payer::Authors);
+                    let row = if carried {
+                        DtnStore::new(&self.db)
+                            .delivery_of(&record_hash.to_bytes(), &author)
+                            .map_err(|e| BundleIngestError::Internal(e.to_string()))?
+                    } else {
+                        None
+                    };
+                    // An answer that can no longer change replaces one that
+                    // could, whatever the delivery stored.
+                    let settles_this = disposition.is_final()
+                        && row.as_ref().is_some_and(|row| !row.outcome_final);
+                    settles |= settles_this;
+                    // A carried entry refused with nothing kept for it gets no
+                    // row of its own: any number can be signed at one position,
+                    // and the answer goes straight back.
+                    let leaves_nothing = carried
+                        && stored == 0
+                        && row.is_none()
+                        && matches!(disposition, Disposition::Refused { .. });
+                    if settles_this || (owes_receipt && !leaves_nothing) {
+                        deliveries.push((record_hash.to_bytes(), author, outcomes.len()));
+                    }
+                    outcomes.push(Outcome {
+                        record_hash,
+                        disposition,
+                    });
+                    stored_any |= stored > 0;
+                    if let Some(account) = account {
+                        // A carried entry that adds nothing is free, so a
+                        // courier who brings it again takes nothing.
+                        let presented = funded && matches!(payer, Payer::Presenter(_));
+                        self.charge_records(account, presented, 1, stored);
+                        receipt_payer = Some(account);
                     }
                 }
             }
-
-            // (c) Dedup against the log: a record already admitted answers
-            // `known` with its sequence — never re-admitted.
-            if let Some(held) = held {
-                outcomes.push(Outcome {
-                    record_hash,
-                    disposition: Disposition::Known { seq: held.seq },
-                });
-                continue;
-            }
-
-            // (d) Route through the engine front door for the record's kind.
-            let disposition = self.route_dtn_record(&pe.signed, now)?;
-            outcomes.push(Outcome {
-                record_hash,
-                disposition,
-            });
         }
 
         // Build, sign, persist (keyed by presentation hash, replacing any earlier
@@ -5542,7 +5570,7 @@ impl Core {
         };
         let signed = SignedReceipt::sign(receipt, &self.station_keypair());
         let mut outcome_authors = vec![UNATTESTED; signed.payload().outcomes.len()];
-        for (_, author, at) in &deliveries {
+        for (at, author) in &attested {
             outcome_authors[*at] = *author;
         }
         let stored = StoredReceipt {
@@ -5550,7 +5578,17 @@ impl Core {
             outcome_authors,
             delivery_id,
         };
-        {
+        // A receipt is kept for a later fetch unless nothing in it verified, as
+        // no fetch could hand it out, or `payer` ran short: it can be a hundred
+        // times the size of the record that earned it, and records that cannot
+        // wait go on arriving. The answer is returned either way. A carried one
+        // is kept only if it adds or settles something, or replaces itself:
+        // whoever holds an author's entries can seal them again in another
+        // order or in part.
+        let keep = !attested.is_empty()
+            && !ran_short
+            && (!matches!(payer, Payer::Authors) || stored_any || settles || !new_presentation);
+        if keep {
             let mut dtn = DtnStore::new(&self.db);
             dtn.put_receipt(&presentation_hash.to_bytes(), &stored, now)
                 .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
@@ -5572,8 +5610,128 @@ impl Core {
                 )
                 .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
             }
+            if let Some(account) = receipt_payer {
+                if matches!(payer, Payer::Presenter(_)) || stored_any || settles {
+                    self.charge_writes(account, stored.envelope.len() as u64);
+                }
+            }
         }
-        Ok(stored)
+        Ok((stored, waiting))
+    }
+
+    /// Notes and routes one entry whose signatures verified. Out of allowance,
+    /// it is noted only once its record is admitted, so one that waits leaves
+    /// nothing that would stop a later retry.
+    fn ingest_entry(
+        &self,
+        pe: &Prepared,
+        funded: bool,
+        now: i64,
+    ) -> Result<EntryResult, BundleIngestError> {
+        let internal = |e: rrn_storage::Error| BundleIngestError::Internal(e.to_string());
+        let entry = &pe.signed.payload;
+        let record_hash = pe.record_hash;
+        // The copy of this record the log holds under its own signer's key.
+        // Another key's copy is not it: a ruling is short enough to guess,
+        // and `known` for a guess would say how a juror ruled (ADR-0044).
+        let held = AppendLog::new(&self.db)
+            .entry_signed_by(&record_hash, &entry.record_signer)
+            .map_err(internal)?;
+        if entry.record_bytes.len() > MAX_MEMBER_RECORD_BYTES && held.is_none() {
+            return Ok(EntryResult::Judged {
+                disposition: refused_disposition(RefusalReason::Rejected),
+                owes_receipt: funded,
+                stored: 0,
+            });
+        }
+        if !funded && held.is_none() {
+            let record = member_record(&entry.record_bytes);
+            let cannot_wait = record.is_some_and(|record| {
+                record.taken_over_allowance(|| {
+                    from_canonical_bytes::<TransactionProposal>(&entry.record_bytes)
+                        .is_ok_and(|p| p.cert_id.is_some())
+                })
+            });
+            if !cannot_wait {
+                return Ok(EntryResult::Unnoted(match record {
+                    Some(_) => RefusalReason::Rejected,
+                    None => RefusalReason::UnroutableKind,
+                }));
+            }
+        }
+
+        let tail = self.tail_seq();
+        let mut stored = 0;
+        if funded {
+            stored += self.note_entry(pe, now)?;
+        }
+
+        // Dedup against the log: a record already admitted answers `known`
+        // with its sequence — never re-admitted. Otherwise route through the
+        // engine front door for the record's kind.
+        let disposition = match held {
+            Some(held) => Disposition::Known { seq: held.seq },
+            None => self.route_dtn_record(&pe.signed, now)?,
+        };
+        if !funded && matches!(disposition, Disposition::Admitted { .. }) {
+            stored += self.note_entry(pe, now)?;
+        }
+        Ok(EntryResult::Judged {
+            disposition,
+            owes_receipt: funded || !matches!(disposition, Disposition::Refused { .. }),
+            stored: stored + self.log_payload_bytes_after(tail),
+        })
+    }
+
+    /// Records the entry against its author's seen positions and returns the
+    /// bytes newly kept for it. Neither a gap (couriers carry partial chains,
+    /// ADR-0020 §2) nor a position another entry holds refuses it; a gap only
+    /// stops the contiguous head advancing.
+    fn note_entry(&self, pe: &Prepared, now: i64) -> Result<u64, BundleIngestError> {
+        let internal = |e: rrn_storage::Error| BundleIngestError::Internal(e.to_string());
+        let entry = &pe.signed.payload;
+        let author = entry.author.public_key().to_bytes();
+        let entry_hash = entry.entry_hash().to_bytes();
+        // Re-encoded before it is kept: the signature does not cover a key
+        // the entry's decoder ignores.
+        let kept = to_canonical_bytes(rrn_protocol::bundle::EntryEnvelope::from_signed(&pe.signed));
+        let mut dtn = DtnStore::new(&self.db);
+        match dtn
+            .note_entry(&author, entry.position, &entry_hash, &kept, now)
+            .map_err(internal)?
+        {
+            NoteOutcome::Fresh => {
+                // A gap: this entry sits ahead of the contiguous head
+                // (`Some(head)` with `head.position < position`), or there
+                // is no head at all yet (`None` — a *leading* gap, the
+                // author's position 0 has not been seen). Either way the
+                // head did not advance to this entry; log the hole so a
+                // suppressed run is visible (ADR-0020 §2).
+                let head = dtn.head(&author).map_err(internal)?;
+                let at_head = head.map(|h| h.position) == Some(entry.position);
+                if !at_head {
+                    tracing::info!(
+                        author = %entry.author,
+                        position = entry.position,
+                        contiguous_head = head.map(|h| h.position as i64).unwrap_or(-1),
+                        "outbox gap: entry recorded ahead of the contiguous head"
+                    );
+                }
+                Ok(kept.len() as u64)
+            }
+            NoteOutcome::Duplicate => Ok(0),
+            // Two copies of one wallet, usually. A position is how a member's
+            // records are carried, not what they promise, so the record is
+            // judged like any other (ADR-0052). The position keeps its first.
+            NoteOutcome::Fork { .. } => {
+                tracing::info!(
+                    author = %entry.author,
+                    position = entry.position,
+                    "outbox position used twice"
+                );
+                Ok(0)
+            }
+        }
     }
 
     /// Routes one validated, not-yet-admitted outbox entry to the matching engine
@@ -5595,8 +5753,11 @@ impl Core {
         // canonical bytes selects the branch), rebuild the signed envelope from
         // the entry's carried signer/signature, and hand it to the engine. A
         // decode failure on a matched kind is a malformed record → `rejected`.
-        let result = match dtn_record_kind(bytes).as_deref() {
-            Some(KIND_PROPOSAL) => match from_canonical_bytes::<TransactionProposal>(bytes) {
+        let Some(record) = member_record(bytes) else {
+            return Ok(refused_disposition(RefusalReason::UnroutableKind));
+        };
+        let result = match record {
+            MemberRecord::Payment => match from_canonical_bytes::<TransactionProposal>(bytes) {
                 Ok(payload) => engine.submit_proposal(
                     SignedPayload {
                         payload,
@@ -5607,7 +5768,7 @@ impl Core {
                 ),
                 Err(_) => return Ok(refused_disposition(RefusalReason::Rejected)),
             },
-            Some(KIND_CONFIRMATION) => {
+            MemberRecord::Confirmation => {
                 match from_canonical_bytes::<TransactionConfirmation>(bytes) {
                     Ok(payload) => {
                         // Enforce the same Tier-2 staking gate the live paths do
@@ -5634,7 +5795,7 @@ impl Core {
                     Err(_) => return Ok(refused_disposition(RefusalReason::Rejected)),
                 }
             }
-            Some(KIND_DISPUTE) => match from_canonical_bytes::<DisputeRecord>(bytes) {
+            MemberRecord::Dispute => match from_canonical_bytes::<DisputeRecord>(bytes) {
                 Ok(payload) => engine.raise_dispute(
                     SignedPayload {
                         payload,
@@ -5646,7 +5807,7 @@ impl Core {
                 ),
                 Err(_) => return Ok(refused_disposition(RefusalReason::Rejected)),
             },
-            Some(KIND_DISPUTE_RESPONSE) => match from_canonical_bytes::<DisputeResponse>(bytes) {
+            MemberRecord::DisputeResponse => match from_canonical_bytes::<DisputeResponse>(bytes) {
                 Ok(payload) => engine.respond_to_dispute(
                     SignedPayload {
                         payload,
@@ -5660,22 +5821,24 @@ impl Core {
             // A certificate return releases escrow the station granted, down to
             // what it declares spent; late admission is safe (ADR-0021 §2,
             // ADR-0040 §1), so it rides DTN like any member record.
-            Some(KIND_CERT_RETURN) => match from_canonical_bytes::<CertificateReturn>(bytes) {
-                Ok(payload) => engine.submit_certificate_return(
-                    SignedPayload {
-                        payload,
-                        signer,
-                        signature,
-                    },
-                    now,
-                ),
-                Err(_) => return Ok(refused_disposition(RefusalReason::Rejected)),
-            },
+            MemberRecord::CertificateReturn => {
+                match from_canonical_bytes::<CertificateReturn>(bytes) {
+                    Ok(payload) => engine.submit_certificate_return(
+                        SignedPayload {
+                            payload,
+                            signer,
+                            signature,
+                        },
+                        now,
+                    ),
+                    Err(_) => return Ok(refused_disposition(RefusalReason::Rejected)),
+                }
+            }
             // A certificate request cannot be carried by a store-and-forward
             // bundle: issuance is a live round-trip for the station's signed
             // reply. Refuse it explicitly (not via the catch-all) so the reason is
             // a deliberate `unroutable-kind`, not an incidental one.
-            Some(KIND_CERT_REQUEST) => {
+            MemberRecord::CertificateRequest => {
                 return Ok(refused_disposition(RefusalReason::UnroutableKind))
             }
             // An SMS-reachability binding carries no engine semantics — it is a
@@ -5686,7 +5849,7 @@ impl Core {
             // A binding from a key the community never enrolled is refused: a
             // stranger's reachability claim carries no credit and would only
             // pollute the routing directory (ADR-0038 §3).
-            Some(KIND_SMS_BINDING) => {
+            MemberRecord::SmsBinding => {
                 if !self.is_enrolled_signer(&signer)? {
                     return Ok(refused_disposition(RefusalReason::NotEnrolled));
                 }
@@ -5698,41 +5861,59 @@ impl Core {
             // Handled off to the side and returned early, exactly like
             // the SMS binding — including its enrollment gate (ADR-0038 §3); it
             // never touches the ledger engine below.
-            Some(KIND_TRANSPORT_BINDING) => {
+            MemberRecord::TransportBinding => {
                 if !self.is_enrolled_signer(&signer)? {
                     return Ok(refused_disposition(RefusalReason::NotEnrolled));
                 }
                 return self.admit_transport_binding(bytes, signer, signature, now);
             }
-            // Enrollment is a station-only record the writer appends at an
-            // in-person ceremony (ADR-0038 §1); a carried one is never admitted.
-            Some(ENROLLMENT_KIND) => return Ok(refused_disposition(RefusalReason::UnroutableKind)),
             // Governance records ride DTN like any member record (ADR-0020): a
             // proposal, co-signature, or ballot authored offline is admitted on
             // arrival through the same append guards the live RPC uses, so windows
             // and eligibility run on this admission. They do not touch the
             // ledger engine, so each returns its own disposition early.
-            Some(KIND_GOV_PROPOSAL) => {
+            MemberRecord::GovernanceProposal => {
                 return self.admit_gov_proposal(bytes, signer, signature, now)
             }
-            Some(KIND_GOV_COSIGN) => return self.admit_gov_cosign(bytes, signer, signature, now),
-            Some(KIND_GOV_VOTE) => return self.admit_gov_vote(bytes, signer, signature, now),
+            MemberRecord::GovernanceCosign => {
+                return self.admit_gov_cosign(bytes, signer, signature, now)
+            }
+            MemberRecord::GovernanceVote => {
+                return self.admit_gov_vote(bytes, signer, signature, now)
+            }
             // Emergency-governance records (ADR-0023) ride DTN like any member
             // record: a declaration, its co-signature, or a lapse authored offline
             // is admitted through the same append guards the live RPC uses, and the
             // station writes the `emergency_activated` attestation on the crossing
             // co-signature just as it does on the live path. Each returns
             // its own disposition early.
-            Some(KIND_EMERGENCY_DECLARATION) => {
+            MemberRecord::EmergencyDeclaration => {
                 return self.admit_emergency_declaration(bytes, signer, signature, now)
             }
-            Some(KIND_EMERGENCY_COSIGN) => {
+            MemberRecord::EmergencyCosign => {
                 return self.admit_emergency_cosign(bytes, signer, signature, now)
             }
-            Some(KIND_EMERGENCY_LAPSE) => {
+            MemberRecord::EmergencyLapse => {
                 return self.admit_emergency_lapse(bytes, signer, signature, now)
             }
-            _ => return Ok(refused_disposition(RefusalReason::UnroutableKind)),
+            // No bundle carries these.
+            MemberRecord::Verdict
+            | MemberRecord::Escalation
+            | MemberRecord::EscalationBallot
+            | MemberRecord::EquivocationBallot
+            | MemberRecord::EquivocationReseat
+            | MemberRecord::Vouch
+            | MemberRecord::Listing
+            | MemberRecord::ListingUpdate
+            | MemberRecord::ListingClose
+            | MemberRecord::Inquiry
+            | MemberRecord::InquiryMessage
+            | MemberRecord::InquiryClose
+            | MemberRecord::ServiceContract
+            | MemberRecord::ContractTermination
+            | MemberRecord::CharterSignature => {
+                return Ok(refused_disposition(RefusalReason::UnroutableKind))
+            }
         };
 
         if result.as_ref().is_err_and(is_cert_breach) {
@@ -6741,41 +6922,21 @@ impl Core {
                 method => read_replica_refusal(method),
             });
         }
+        if let Some((record, handler)) = channel_write_method(&envelope.method) {
+            return self.channel_write(record, handler, envelope);
+        }
         match envelope.method.as_str() {
-            "submit_proposal" => self.channel_submit_proposal(envelope),
-            "submit_confirmation" => self.channel_submit_confirmation(envelope),
-            "submit_vouch" => self.channel_submit_vouch(envelope),
             "vouch_counts" => self.channel_vouch_counts(envelope),
             "list_vouches" => self.channel_list_vouches(envelope),
             "reputation" => self.channel_reputation(envelope),
             "reputation_band" => self.channel_reputation_band(envelope),
             "marketplace_search" => self.channel_marketplace_search(envelope),
             "marketplace_listing" => self.channel_marketplace_listing(envelope),
-            "submit_listing" => self.channel_submit_listing(envelope),
-            "submit_listing_update" => self.channel_submit_listing_update(envelope),
-            "submit_listing_close" => self.channel_submit_listing_close(envelope),
             "marketplace_my_listings" => self.channel_marketplace_my_listings(envelope),
-            "submit_inquiry" => self.channel_submit_inquiry(envelope),
-            "submit_inquiry_message" => self.channel_submit_inquiry_message(envelope),
-            "submit_inquiry_close" => self.channel_submit_inquiry_close(envelope),
             "inquiry_thread" => self.channel_inquiry_thread(envelope),
             "my_inquiries" => self.channel_my_inquiries(envelope),
-            "submit_contract" => self.channel_submit_contract(envelope),
-            "submit_contract_termination" => self.channel_submit_contract_termination(envelope),
             "marketplace_contracts" => self.channel_marketplace_contracts(envelope),
             "marketplace_contract_show" => self.channel_marketplace_contract_show(envelope),
-            // Governance writes: each carries a mobile-signed record, and
-            // the signer must be the authenticated mobile. Reads fall through to the
-            // shared, signer-less dispatch below.
-            "governance_submit_proposal" => self.channel_governance_submit_proposal(envelope),
-            "governance_submit_cosign" => self.channel_governance_submit_cosign(envelope),
-            "governance_submit_vote" => self.channel_governance_submit_vote(envelope),
-            "governance_submit_charter_signature" => {
-                self.channel_governance_submit_charter_signature(envelope)
-            }
-            // Dispute writes: each carries a mobile-signed record whose
-            // signer must be the authenticated mobile. Reads fall through to the
-            // shared, signer-less dispatch below.
             // DTN bundle ingest (ADR-0020). Unlike the other channel
             // writes, the paired mobile here is a **courier**, not the author:
             // the carried records may be signed by *other* members, so this
@@ -6797,22 +6958,10 @@ impl Core {
             // the bytes hash to it first. A read; served on a replica.
             "signed_record" => self.channel_signed_record(envelope),
             "balance" | "transactions" | "next_nonce" => self.channel_own_ledger_read(envelope),
-            // Live headroom-certificate issuance (ADR-0021 §1, ADR-0028 §4): a
-            // member submits their own signed request and gets the station-signed
-            // certificate back. Issuance is a live round-trip (refused over DTN),
-            // so this is a member's only door to a certificate.
-            "cert_request" => self.channel_cert_request(envelope),
             "my_cases" => self.channel_my_cases(envelope),
             "dispute" => self.channel_dispute(envelope),
             "equivocation_cases" => self.channel_equivocation_cases(envelope),
             "equivocation_case" => self.channel_equivocation_case(envelope),
-            "submit_dispute" => self.channel_submit_dispute(envelope),
-            "submit_dispute_response" => self.channel_submit_dispute_response(envelope),
-            "submit_verdict" => self.channel_submit_verdict(envelope),
-            "submit_escalation" => self.channel_submit_escalation(envelope),
-            "submit_escalation_ballot" => self.channel_submit_escalation_ballot(envelope),
-            "submit_equivocation_ballot" => self.channel_submit_equivocation_ballot(envelope),
-            "submit_equivocation_reseat" => self.channel_submit_equivocation_reseat(envelope),
             "whoami"
             | "governance_charter"
             | "governance_pending_charter"
@@ -6832,6 +6981,106 @@ impl Core {
                 "method not available to mobiles: {other}"
             ))),
         }
+    }
+
+    /// Runs one of the [`channel_write_method`]s for the paired member and
+    /// charges them for it (ADR-0054). A member with nothing left is refused
+    /// before the record is examined, unless it is one that cannot wait.
+    fn channel_write(
+        &mut self,
+        record: MemberRecord,
+        handler: ChannelHandler,
+        envelope: &RequestEnvelope,
+    ) -> Result<serde_json::Value, Refusal> {
+        let account = Account::Member(Address::from_public_key(envelope.signer));
+        let funded = self.funded(account);
+        if !funded && !record.taken_over_allowance(|| names_certificate(envelope)) {
+            return Err(self.over_allowance(account));
+        }
+        let tail = self.tail_seq();
+        let result = handler(self, envelope);
+        let stored = self.log_payload_bytes_after(tail);
+        self.charge_records(account, funded, 1, stored);
+        result
+    }
+
+    /// Charges for `records` and the bytes `stored` for them. Where nothing was
+    /// stored there is a charge only for a `presenter_in_credit`: otherwise
+    /// refusals alone would push the wait further and further out.
+    fn charge_records(
+        &self,
+        account: Account,
+        presenter_in_credit: bool,
+        records: u64,
+        stored: u64,
+    ) {
+        if presenter_in_credit || stored > 0 {
+            self.charge_writes(account, RECORD_OVERHEAD_BYTES * records + stored);
+        }
+    }
+
+    /// Whether `account` may have something new stored.
+    fn funded(&self, account: Account) -> bool {
+        self.allowance
+            .borrow_mut()
+            .funded(account, self.clock.now())
+    }
+
+    /// Takes `bytes` from `account`, telling the operator when that uses it up.
+    fn charge_writes(&self, account: Account, bytes: u64) {
+        let now = self.clock.now();
+        let mut allowance = self.allowance.borrow_mut();
+        if !allowance.charge(account, bytes, now) {
+            return;
+        }
+        let retry_after_secs = allowance.retry_after_secs(account, now);
+        match account {
+            Account::Member(member) => tracing::warn!(
+                %member,
+                retry_after_secs,
+                "a member's write allowance is used up; their new records wait (ADR-0054)"
+            ),
+            Account::Strangers => tracing::warn!(
+                retry_after_secs,
+                "the write allowance shared by keys that are not members is used up (ADR-0054)"
+            ),
+        }
+    }
+
+    /// The account a carried record is charged to: its author's.
+    fn account_of(&self, author: &PublicKey) -> Result<Account, BundleIngestError> {
+        let address = Address::from_public_key(*author);
+        let member =
+            self.paired.contains(&address.to_string()) || self.is_enrolled_signer(author)?;
+        Ok(if member {
+            Account::Member(address)
+        } else {
+            Account::Strangers
+        })
+    }
+
+    fn log_payload_bytes_after(&self, tail: u64) -> u64 {
+        AppendLog::new(&self.db)
+            .iter_from(tail.saturating_add(1))
+            .filter_map(Result::ok)
+            .map(|entry| entry.payload.bytes.len() as u64)
+            .sum()
+    }
+
+    fn retry_after_secs(&self, account: Account) -> i64 {
+        self.allowance
+            .borrow_mut()
+            .retry_after_secs(account, self.clock.now())
+    }
+
+    fn over_allowance(&self, account: Account) -> Refusal {
+        let retry_after_secs = self.retry_after_secs(account);
+        Refusal::over_allowance(format!(
+            "your write allowance at this station is used up: try again in {}. Confirmations, \
+             disputes, votes and other records with a deadline are still taken",
+            rounded_wait(retry_after_secs)
+        ))
+        .explained_by(&StationReason::WriteAllowanceExhausted { retry_after_secs })
     }
 
     /// `balance`, `transactions` and `next_nonce` for the authenticated member.
@@ -8240,6 +8489,128 @@ const KIND_EMERGENCY_DECLARATION: &str = "rrn.gov.emergency_declaration";
 const KIND_EMERGENCY_COSIGN: &str = "rrn.gov.emergency_cosign";
 const KIND_EMERGENCY_LAPSE: &str = "rrn.gov.emergency_lapse";
 
+/// The kind of member record a bundle entry carries, or `None` for one a
+/// bundle cannot carry.
+fn member_record(bytes: &[u8]) -> Option<MemberRecord> {
+    Some(match dtn_record_kind(bytes)?.as_str() {
+        KIND_PROPOSAL => MemberRecord::Payment,
+        KIND_CONFIRMATION => MemberRecord::Confirmation,
+        KIND_DISPUTE => MemberRecord::Dispute,
+        KIND_DISPUTE_RESPONSE => MemberRecord::DisputeResponse,
+        KIND_CERT_RETURN => MemberRecord::CertificateReturn,
+        KIND_CERT_REQUEST => MemberRecord::CertificateRequest,
+        KIND_SMS_BINDING => MemberRecord::SmsBinding,
+        KIND_TRANSPORT_BINDING => MemberRecord::TransportBinding,
+        KIND_GOV_PROPOSAL => MemberRecord::GovernanceProposal,
+        KIND_GOV_COSIGN => MemberRecord::GovernanceCosign,
+        KIND_GOV_VOTE => MemberRecord::GovernanceVote,
+        KIND_EMERGENCY_DECLARATION => MemberRecord::EmergencyDeclaration,
+        KIND_EMERGENCY_COSIGN => MemberRecord::EmergencyCosign,
+        KIND_EMERGENCY_LAPSE => MemberRecord::EmergencyLapse,
+        _ => return None,
+    })
+}
+
+type ChannelHandler = fn(&mut Core, &RequestEnvelope) -> Result<serde_json::Value, Refusal>;
+
+/// The channel methods that put a record on the station, each with the kind of
+/// record it takes. A write belongs here, not among the reads in
+/// `route_channel_method`, or it is never charged. Each handler binds the
+/// record's signer to the authenticated member.
+fn channel_write_method(method: &str) -> Option<(MemberRecord, ChannelHandler)> {
+    use MemberRecord as R;
+    let found: (MemberRecord, ChannelHandler) = match method {
+        "submit_proposal" => (R::Payment, Core::channel_submit_proposal),
+        "submit_confirmation" => (R::Confirmation, Core::channel_submit_confirmation),
+        // Headroom-certificate issuance is a live round-trip (ADR-0021 §1,
+        // ADR-0028 §4), so this is a member's only door to a certificate.
+        "cert_request" => (R::CertificateRequest, Core::channel_cert_request),
+        "submit_vouch" => (R::Vouch, Core::channel_submit_vouch),
+        "submit_listing" => (R::Listing, Core::channel_submit_listing),
+        "submit_listing_update" => (R::ListingUpdate, Core::channel_submit_listing_update),
+        "submit_listing_close" => (R::ListingClose, Core::channel_submit_listing_close),
+        "submit_inquiry" => (R::Inquiry, Core::channel_submit_inquiry),
+        "submit_inquiry_message" => (R::InquiryMessage, Core::channel_submit_inquiry_message),
+        "submit_inquiry_close" => (R::InquiryClose, Core::channel_submit_inquiry_close),
+        "submit_contract" => (R::ServiceContract, Core::channel_submit_contract),
+        "submit_contract_termination" => (
+            R::ContractTermination,
+            Core::channel_submit_contract_termination,
+        ),
+        "governance_submit_proposal" => (
+            R::GovernanceProposal,
+            Core::channel_governance_submit_proposal,
+        ),
+        "governance_submit_cosign" => (R::GovernanceCosign, Core::channel_governance_submit_cosign),
+        "governance_submit_vote" => (R::GovernanceVote, Core::channel_governance_submit_vote),
+        "governance_submit_charter_signature" => (
+            R::CharterSignature,
+            Core::channel_governance_submit_charter_signature,
+        ),
+        "submit_dispute" => (R::Dispute, Core::channel_submit_dispute),
+        "submit_dispute_response" => (R::DisputeResponse, Core::channel_submit_dispute_response),
+        "submit_verdict" => (R::Verdict, Core::channel_submit_verdict),
+        "submit_escalation" => (R::Escalation, Core::channel_submit_escalation),
+        "submit_escalation_ballot" => (R::EscalationBallot, Core::channel_submit_escalation_ballot),
+        "submit_equivocation_ballot" => (
+            R::EquivocationBallot,
+            Core::channel_submit_equivocation_ballot,
+        ),
+        "submit_equivocation_reseat" => (
+            R::EquivocationReseat,
+            Core::channel_submit_equivocation_reseat,
+        ),
+        _ => return None,
+    };
+    Some(found)
+}
+
+/// Whether a `submit_proposal` request is a certificate-backed spend.
+fn names_certificate(envelope: &RequestEnvelope) -> bool {
+    hex_param(&envelope.params, "signed_proposal")
+        .and_then(|bytes| rpc_envelope::parse_signed_record(&bytes, "proposal"))
+        .is_ok_and(|signed: SignedProposal| signed.payload.cert_id.is_some())
+}
+
+fn rounded_wait(secs: i64) -> String {
+    match secs {
+        ..=60 => "a minute".into(),
+        61..=5400 => format!("about {} minutes", (secs + 59) / 60),
+        _ => format!("about {} hours", (secs + 3599) / 3600),
+    }
+}
+
+/// Who pays for what an ingest stores (ADR-0054).
+#[derive(Clone, Copy, Debug)]
+enum Payer {
+    /// The operator's own socket, which is not limited.
+    Nobody,
+    /// The paired member on the sealed channel.
+    Presenter(Address),
+    /// A carried delivery: each entry's author pays for what it newly stores,
+    /// never whoever carried it.
+    Authors,
+}
+
+/// One entry of a bundle, decoded.
+struct Prepared {
+    signed: rrn_protocol::outbox::SignedOutboxEntry,
+    envelope_bytes: Vec<u8>,
+    record_hash: Hash,
+}
+
+enum EntryResult {
+    /// Refused for want of allowance without being examined or noted.
+    Unnoted(RefusalReason),
+    Judged {
+        disposition: Disposition,
+        /// Whether a delivery row is owed to the entry's author.
+        owes_receipt: bool,
+        /// Bytes newly kept for it: the entry, and what it put on the log.
+        stored: u64,
+    },
+}
+
 /// Why an ingest could not produce a receipt at all (as opposed to a per-record
 /// refusal, which *is* part of a receipt). A malformed bundle is the caller's
 /// fault (`invalid-params`); a storage fault is the station's (`internal`).
@@ -9290,7 +9661,7 @@ mod tests {
     use super::*;
     use rrn_crypto::serialize::to_canonical_bytes;
     use rrn_identity::vouch::create_vouch;
-    use rrn_ledger::enrollment::append_enrollment;
+    use rrn_ledger::enrollment::{append_enrollment, ENROLLMENT_KIND};
     use rrn_storage::migrations;
 
     fn balance_of(db: &Database, who: &Address, station: &PublicKey) -> rrn_ledger::Result<i64> {
@@ -19801,7 +20172,7 @@ mod tests {
         let entries = one_record_bundle(&alice, &bob);
         let here = recv.station_pubkey();
         let answer_to = |delivery: Vec<u8>| {
-            let (stored, _) = recv.ingest_delivery(delivery, 1000).unwrap();
+            let (stored, _) = recv.ingest_delivery(delivery, Payer::Nobody, 1000).unwrap();
             recv.sealed_answers(&stored).unwrap().remove(0)
         };
         let delivery = sealed_to(&here, &entries);
@@ -22494,5 +22865,905 @@ mod tests {
             .db
             .with_cache(|cache: &mut rrn_ledger::cache::LedgerCache| cache.entries_folded());
         assert_eq!(folded, Some(core.tail_seq()));
+    }
+
+    // --- write allowance (ADR-0054) -------------------------------
+
+    use crate::limits::{DEFAULT_WRITE_BURST_BYTES, DEFAULT_WRITE_BYTES_PER_DAY};
+
+    fn limited_core(bytes: u64) -> Core {
+        test_core().with_write_limits(WriteLimits {
+            burst_bytes: bytes,
+            bytes_per_day: bytes,
+        })
+    }
+
+    fn vouch_of(member: &Keypair, n: usize) -> RequestEnvelope {
+        let statement = format!("{n} {}", "x".repeat(1_000));
+        channel_vouch(member, VOUCH_COMMUNITY, &statement)
+    }
+
+    fn channel_code(core: &mut Core, env: &RequestEnvelope) -> Option<i32> {
+        core.route_channel_method(env).err().map(|e| e.code())
+    }
+
+    fn use_up_allowance(core: &mut Core, member: &Keypair) {
+        let code = (0..1_000)
+            .find_map(|n| channel_code(core, &vouch_of(member, n)))
+            .expect("the allowance ran out");
+        assert_eq!(code, rpc::OVER_ALLOWANCE);
+    }
+
+    fn may_write(core: &mut Core, member: &Keypair) -> bool {
+        channel_code(core, &vouch_of(member, usize::MAX)) != Some(rpc::OVER_ALLOWANCE)
+    }
+
+    /// A paired phone stuck in a loop must not be able to fill the store.
+    #[test]
+    fn a_member_writing_in_a_loop_is_stopped() {
+        let mut core = limited_core(64 * 1024);
+        let alice = Keypair::generate();
+
+        use_up_allowance(&mut core, &alice);
+
+        let error = dispatch(&mut core, &vouch_of(&alice, 2_000))
+            .0
+            .error
+            .unwrap();
+        assert_eq!(
+            error.reason.as_deref(),
+            Some("station.write_allowance_exhausted")
+        );
+        let wait = error.params.unwrap()["retry_after_secs"].as_i64().unwrap();
+        assert!((1..86_400).contains(&wait), "{wait}");
+        assert!(core.tail_seq() < 64, "{} records", core.tail_seq());
+        core.clock.advance(wait);
+        assert!(may_write(&mut core, &alice));
+    }
+
+    #[test]
+    fn the_operator_is_told_which_member_ran_out_once() {
+        let mut core = limited_core(8 * 1024);
+        let alice = Keypair::generate();
+
+        // With one subscriber alive, `tracing` lets whichever thread reaches a
+        // line first decide for all, and another test's has none. A second,
+        // silent one makes it ask them all.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+        let (_, logged) = logged_at(tracing::Level::WARN, || {
+            use_up_allowance(&mut core, &alice);
+            assert!(!may_write(&mut core, &alice));
+        });
+
+        let told: Vec<_> = logged.iter().filter(|l| l.contains("allowance")).collect();
+        assert_eq!(told.len(), 1, "{logged:?}");
+        assert!(told[0].contains(&kaddr(&alice).to_string()), "{told:?}");
+    }
+
+    #[test]
+    fn out_of_allowance_a_payment_can_still_be_confirmed_disputed_and_answered() {
+        let mut core = limited_core(8 * 1024);
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let proposal = member_proposal(&alice, &bob, 300, 0, NOW, NOW + 100_000);
+        let tx = proposal.payload.id;
+        ask(
+            &mut core,
+            &alice,
+            "submit_proposal",
+            serde_json::json!({ "signed_proposal": framed(&proposal) }),
+        )
+        .unwrap();
+        use_up_allowance(&mut core, &alice);
+        use_up_allowance(&mut core, &bob);
+
+        let confirmation = member_confirmation(&bob, &proposal, NOW);
+        ask(
+            &mut core,
+            &bob,
+            "submit_confirmation",
+            serde_json::json!({ "signed_confirmation": framed(&confirmation) }),
+        )
+        .unwrap();
+        let dispute = DisputeRecord {
+            proposal_id: tx,
+            raiser: addr_of(&alice),
+            reason: "never delivered".into(),
+            evidence_hash: None,
+            opened_at: NOW,
+        };
+        ask(
+            &mut core,
+            &alice,
+            "submit_dispute",
+            serde_json::json!({
+                "signed_dispute": framed(&SignedDispute::sign(dispute, &alice))
+            }),
+        )
+        .unwrap();
+        ask(
+            &mut core,
+            &bob,
+            "submit_dispute_response",
+            serde_json::json!({ "signed_response": signed_response_hex(&bob, tx) }),
+        )
+        .unwrap();
+
+        let next = member_proposal(&alice, &bob, 300, 1, NOW, NOW + 100_000);
+        let refused = ask(
+            &mut core,
+            &alice,
+            "submit_proposal",
+            serde_json::json!({ "signed_proposal": framed(&next) }),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code(), rpc::OVER_ALLOWANCE);
+    }
+
+    /// Sent with nothing in them, so a method that is not refused for the
+    /// allowance fails on its parameters instead.
+    #[test]
+    fn out_of_allowance_only_records_with_a_deadline_are_examined() {
+        let mut core = limited_core(8 * 1024);
+        let alice = Keypair::generate();
+        use_up_allowance(&mut core, &alice);
+        let waits = [
+            "submit_proposal",
+            "cert_request",
+            "submit_vouch",
+            "submit_listing",
+            "submit_listing_update",
+            "submit_listing_close",
+            "submit_inquiry",
+            "submit_inquiry_message",
+            "governance_submit_proposal",
+        ];
+        let taken = [
+            "submit_confirmation",
+            "submit_dispute",
+            "submit_dispute_response",
+            "submit_verdict",
+            "submit_escalation",
+            "submit_escalation_ballot",
+            "submit_equivocation_ballot",
+            "submit_equivocation_reseat",
+            "submit_inquiry_close",
+            "submit_contract",
+            "submit_contract_termination",
+            "governance_submit_cosign",
+            "governance_submit_vote",
+            "governance_submit_charter_signature",
+        ];
+        for (methods, refused_for_allowance) in [(&waits[..], true), (&taken[..], false)] {
+            for method in methods {
+                let env = envelope(&alice, method, serde_json::json!({}));
+                let code = channel_code(&mut core, &env).unwrap();
+                assert_eq!(
+                    code == rpc::OVER_ALLOWANCE,
+                    refused_for_allowance,
+                    "{method}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_allowance_a_certificate_backed_payment_is_taken() {
+        let mut core = limited_core(8 * 1024);
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &alice);
+        let cert = issue_cert_for(&core, &alice, 500, NOW);
+        use_up_allowance(&mut core, &alice);
+
+        let spend = TransactionProposal::new(
+            addr_of(&alice),
+            addr_of(&bob),
+            100,
+            None,
+            1,
+            NOW,
+            NOW + 86_400,
+        )
+        .with_certificate(cert);
+        ask(
+            &mut core,
+            &alice,
+            "submit_proposal",
+            serde_json::json!({ "signed_proposal": record_hex(spend, &alice) }),
+        )
+        .unwrap();
+    }
+
+    /// A member's own bundle on the channel, and the reply's words for what
+    /// waited.
+    fn submit_own(
+        core: &mut Core,
+        member: &Keypair,
+        entries: &[SignedOutboxEntry],
+    ) -> (Vec<Disposition>, serde_json::Value) {
+        let reply = ask(
+            core,
+            member,
+            "bundle_submit",
+            serde_json::json!({ "bundle_hex": encode_bundle(entries, NOW) }),
+        )
+        .unwrap();
+        (
+            outcomes_of(&reply["receipt_hex"]),
+            reply["write_allowance"].clone(),
+        )
+    }
+
+    fn outcomes_of(receipt_hex: &serde_json::Value) -> Vec<Disposition> {
+        let bytes = unhex(receipt_hex.as_str().unwrap()).unwrap();
+        receipt::decode_signed(&bytes)
+            .unwrap()
+            .payload()
+            .outcomes
+            .iter()
+            .map(|o| o.disposition)
+            .collect()
+    }
+
+    /// Bob's chain: a payment to Alice, then his confirmation of hers.
+    fn a_payment_and_a_confirmation(
+        core: &mut Core,
+        alice: &Keypair,
+        bob: &Keypair,
+    ) -> (Vec<SignedOutboxEntry>, TransactionId) {
+        let hers = member_proposal(alice, bob, 300, 0, NOW, NOW + 100_000);
+        Engine::new(&core.db, core.station_keypair())
+            .submit_proposal(hers.clone(), NOW)
+            .unwrap();
+        let his = member_proposal(bob, alice, 100, 0, NOW, NOW + 100_000);
+        let first = outbox_entry(bob, 0, zero(), &his, NOW);
+        let second = outbox_entry(
+            bob,
+            1,
+            first.payload.entry_hash(),
+            &member_confirmation(bob, &hers, NOW),
+            NOW,
+        );
+        (vec![first, second], his.payload.id)
+    }
+
+    #[test]
+    fn out_of_allowance_a_bundle_lands_its_confirmation_and_keeps_its_payment_for_later() {
+        let mut core = limited_core(8 * 1024);
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let (entries, his) = a_payment_and_a_confirmation(&mut core, &alice, &bob);
+        use_up_allowance(&mut core, &bob);
+
+        let (outcomes, waiting) = submit_own(&mut core, &bob, &entries);
+
+        assert_eq!(outcomes[0], REJECTED);
+        assert!(matches!(outcomes[1], Disposition::Admitted { .. }));
+        assert_eq!(waiting["reason"], "station.write_allowance_exhausted");
+        assert_eq!(
+            waiting["records"],
+            serde_json::json!([hex(&entries[0].payload.record_hash().to_bytes())])
+        );
+        let fetched = ask(&mut core, &bob, "receipts_fetch", serde_json::json!({})).unwrap();
+        assert_eq!(
+            fetched["receipts_hex"],
+            serde_json::json!([]),
+            "no later fetch calls the payment refused"
+        );
+
+        core.clock
+            .advance(waiting["params"]["retry_after_secs"].as_i64().unwrap());
+        let (outcomes, waiting) = submit_own(&mut core, &bob, &entries);
+
+        assert!(matches!(outcomes[0], Disposition::Admitted { .. }));
+        assert!(matches!(outcomes[1], Disposition::Known { .. }));
+        assert!(waiting.is_null(), "{waiting}");
+        assert!(core.engine().get_state(&his).unwrap().is_some());
+    }
+
+    #[test]
+    fn the_operator_socket_is_not_limited() {
+        let mut core = limited_core(8 * 1024);
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let (entries, _) = a_payment_and_a_confirmation(&mut core, &alice, &bob);
+        use_up_allowance(&mut core, &bob);
+
+        let receipt = submit_bundle(&mut core, &entries, NOW);
+
+        for outcome in &receipt.payload().outcomes {
+            assert!(
+                matches!(outcome.disposition, Disposition::Admitted { .. }),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    fn carry(core: &mut Core, author: &Keypair, delivery: &[u8]) -> Vec<Disposition> {
+        let (reply, mut answers) = tokio::sync::oneshot::channel();
+        let _ = core.dispatch(Command::IngestDelivery {
+            bytes: delivery.to_vec(),
+            reply,
+        });
+        let answers = answers.try_recv().unwrap();
+        let answer = SealedAnswer::parse(answers[0].clone()).unwrap();
+        let opened = answer
+            .open(author.secret_key(), &core.station_pubkey())
+            .unwrap();
+        opened
+            .receipt
+            .payload()
+            .outcomes
+            .iter()
+            .map(|o| o.disposition)
+            .collect()
+    }
+
+    #[test]
+    fn a_carried_delivery_costs_its_author_once_however_often_it_is_brought() {
+        let mut core = limited_core(8 * 1024);
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let (entries, _) = a_payment_and_a_confirmation(&mut core, &alice, &bob);
+        let delivery = sealed_to(&core.station_pubkey(), &entries);
+
+        for _ in 0..200 {
+            carry(&mut core, &bob, &delivery);
+        }
+
+        assert!(may_write(&mut core, &bob));
+    }
+
+    /// `member`'s entry at `position`: a confirmation of payment `n` from a key
+    /// that never sent one.
+    fn confirmation_of_nothing(
+        member: &Keypair,
+        position: u64,
+        prev: Hash,
+        n: u64,
+    ) -> SignedOutboxEntry {
+        let never_submitted =
+            member_proposal(&Keypair::generate(), member, 100, n, NOW, NOW + 100_000);
+        let confirmation = member_confirmation(member, &never_submitted, NOW);
+        outbox_entry(member, position, prev, &confirmation, NOW)
+    }
+
+    /// A second entry at a position is judged like any other (ADR-0052), so it
+    /// is charged like any other.
+    #[test]
+    fn entries_at_a_used_position_are_charged_as_they_are_presented() {
+        let mut core = limited_core(8 * 1024);
+        let alice = Keypair::generate();
+
+        for n in 0..20 {
+            let entry = confirmation_of_nothing(&alice, 0, zero(), n);
+            submit_own(&mut core, &alice, &[entry]);
+        }
+
+        assert!(!may_write(&mut core, &alice));
+    }
+
+    #[test]
+    fn out_of_allowance_a_payment_at_a_used_position_waits_and_is_taken_later() {
+        let mut core = limited_core(8 * 1024);
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let first = confirmation_of_nothing(&alice, 0, zero(), 0);
+        submit_own(&mut core, &alice, &[first]);
+        use_up_allowance(&mut core, &alice);
+        let payment = member_proposal(&alice, &bob, 100, 0, NOW, NOW + 100_000);
+        let second = [outbox_entry(&alice, 0, zero(), &payment, NOW)];
+
+        let (outcomes, waiting) = submit_own(&mut core, &alice, &second);
+
+        assert_eq!(outcomes, [REJECTED]);
+        core.clock
+            .advance(waiting["params"]["retry_after_secs"].as_i64().unwrap());
+        let (outcomes, _) = submit_own(&mut core, &alice, &second);
+        assert!(matches!(outcomes[0], Disposition::Admitted { .. }));
+    }
+
+    /// Any number of entries can be signed at one position, so a refused one
+    /// that leaves nothing gets no delivery row, even beside one that does.
+    #[test]
+    fn carried_entries_refused_at_a_used_position_leave_no_rows() {
+        let (mut core, dir) = limited_core_on_disk(64 * 1024);
+        let alice = Keypair::generate();
+        enroll(&core, &alice);
+        let first = confirmation_of_nothing(&alice, 0, zero(), 0);
+        let opening = sealed_to(&core.station_pubkey(), std::slice::from_ref(&first));
+        carry(&mut core, &alice, &opening);
+        let mut entries: Vec<SignedOutboxEntry> = (1..20)
+            .map(|n| confirmation_of_nothing(&alice, 0, zero(), n))
+            .collect();
+        let next = first.payload.entry_hash();
+        entries.push(confirmation_of_nothing(&alice, 1, next, 20));
+        let delivery = sealed_to(&core.station_pubkey(), &entries);
+
+        let outcomes = carry(&mut core, &alice, &delivery);
+
+        assert_eq!(outcomes.len(), 20);
+        assert_eq!(kept_rows(&dir, "receipt_deliveries"), 2);
+    }
+
+    #[test]
+    fn out_of_allowance_a_carried_delivery_lands_only_what_cannot_wait() {
+        let mut core = limited_core(8 * 1024);
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let (entries, his) = a_payment_and_a_confirmation(&mut core, &alice, &bob);
+        let delivery = sealed_to(&core.station_pubkey(), &entries);
+        use_up_allowance(&mut core, &bob);
+
+        let outcomes = carry(&mut core, &bob, &delivery);
+
+        assert_eq!(outcomes[0], REJECTED);
+        assert!(matches!(outcomes[1], Disposition::Admitted { .. }));
+
+        core.clock.advance(86_400);
+        let outcomes = carry(&mut core, &bob, &delivery);
+
+        assert!(matches!(outcomes[0], Disposition::Admitted { .. }));
+        assert!(core.engine().get_state(&his).unwrap().is_some());
+    }
+
+    #[test]
+    fn keys_that_are_not_members_share_one_allowance_over_a_carrier() {
+        let mut core = limited_core(8 * 1024);
+        let stranger_delivery = |core: &mut Core| {
+            let (stranger, other) = (Keypair::generate(), Keypair::generate());
+            let delivery = sealed_to(
+                &core.station_pubkey(),
+                &one_record_bundle(&stranger, &other),
+            );
+            carry(core, &stranger, &delivery)[0]
+        };
+
+        let outcomes: Vec<_> = (0..20).map(|_| stranger_delivery(&mut core)).collect();
+
+        assert_eq!(
+            outcomes[0],
+            Disposition::Refused {
+                reason: RefusalReason::NotEnrolled
+            }
+        );
+        assert_eq!(outcomes[19], REJECTED);
+    }
+
+    #[test]
+    fn refused_entries_use_up_the_allowance() {
+        let mut core = limited_core(8 * 1024);
+        let alice = Keypair::generate();
+        let bob = Keypair::generate();
+        enroll(&core, &alice);
+        let mut prev = zero();
+        let junk: Vec<SignedOutboxEntry> = (0..20)
+            .map(|n| {
+                let proposal = member_proposal(&bob, &alice, 100, n, NOW, NOW + 100_000);
+                let entry = outbox_entry(
+                    &alice,
+                    n,
+                    prev,
+                    &member_confirmation(&alice, &proposal, NOW),
+                    NOW,
+                );
+                prev = entry.payload.entry_hash();
+                entry
+            })
+            .collect();
+
+        submit_own(&mut core, &alice, &junk);
+
+        assert!(!may_write(&mut core, &alice));
+    }
+
+    /// A phone looping on a record that cannot wait, and that the station
+    /// refuses, must not push its owner's wait further and further out.
+    #[test]
+    fn out_of_allowance_what_is_refused_is_not_kept_or_charged() {
+        let (core, dir) = core_on_disk();
+        let mut core = core.with_write_limits(WriteLimits {
+            burst_bytes: 8 * 1024,
+            bytes_per_day: 8 * 1024,
+        });
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &alice);
+        let mut prev = zero();
+        let junk: Vec<SignedOutboxEntry> = (0..20)
+            .map(|n| {
+                let proposal = member_proposal(&bob, &alice, 100, n, NOW, NOW + 100_000);
+                let confirmation = member_confirmation(&alice, &proposal, NOW);
+                let entry = outbox_entry(&alice, n, prev, &confirmation, NOW);
+                prev = entry.payload.entry_hash();
+                entry
+            })
+            .collect();
+        use_up_allowance(&mut core, &alice);
+        let used_before = used(&core, &alice);
+        let store = rusqlite::Connection::open(dir.path().join("station.db")).unwrap();
+        let receipts = || {
+            store
+                .query_row("SELECT COUNT(*) FROM issued_receipts", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        let receipts_before = receipts();
+
+        for entry in &junk {
+            let proposal = member_proposal(&bob, &alice, 100, 0, NOW, NOW + 100_000);
+            let confirmation = member_confirmation(&alice, &proposal, NOW);
+            let _ = core.route_channel_method(&envelope(
+                &alice,
+                "submit_confirmation",
+                serde_json::json!({ "signed_confirmation": framed(&confirmation) }),
+            ));
+            let bundle = encode_bundle(std::slice::from_ref(entry), NOW);
+            core.route_channel_method(&envelope(
+                &alice,
+                "bundle_submit",
+                serde_json::json!({ "bundle_hex": bundle }),
+            ))
+            .unwrap();
+        }
+
+        assert_eq!(used(&core, &alice), used_before);
+        assert_eq!(receipts(), receipts_before);
+        assert!(DtnStore::new(&core.db)
+            .highest_seen(&alice.public_key().to_bytes())
+            .unwrap()
+            .is_none());
+    }
+
+    /// The store behind a core on disk, for counting what it keeps.
+    fn kept_rows(dir: &tempfile::TempDir, table: &str) -> i64 {
+        rusqlite::Connection::open(dir.path().join("station.db"))
+            .unwrap()
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn limited_core_on_disk(bytes: u64) -> (Core, tempfile::TempDir) {
+        let (core, dir) = core_on_disk();
+        let core = core.with_write_limits(WriteLimits {
+            burst_bytes: bytes,
+            bytes_per_day: bytes,
+        });
+        (core, dir)
+    }
+
+    /// `member`'s chain of `count` confirmations of payments nobody made.
+    fn empty_confirmations(member: &Keypair, count: u64) -> Vec<SignedOutboxEntry> {
+        let other = Keypair::generate();
+        let mut prev = zero();
+        (0..count)
+            .map(|n| {
+                let never_submitted = member_proposal(&other, member, 100, n, NOW, NOW + 100_000);
+                let confirmation = member_confirmation(member, &never_submitted, NOW);
+                let entry = outbox_entry(member, n, prev, &confirmation, NOW);
+                prev = entry.payload.entry_hash();
+                entry
+            })
+            .collect()
+    }
+
+    /// The outcomes in each receipt still owed to `author`.
+    fn fetched_outcomes(core: &mut Core, author: &Keypair) -> Vec<Vec<Disposition>> {
+        let reply = ask(core, author, "receipts_fetch", serde_json::json!({})).unwrap();
+        reply["receipts_hex"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(outcomes_of)
+            .collect()
+    }
+
+    /// Alice's payment over the debt floor, good for ten seconds, and a
+    /// confirmation of nothing after it.
+    fn a_payment_over_the_floor(core: &Core, alice: &Keypair) -> Vec<SignedOutboxEntry> {
+        let bob = Keypair::generate();
+        enroll(core, alice);
+        let payment = member_proposal(alice, &bob, 3_000, 0, NOW, NOW + 10);
+        let first = outbox_entry(alice, 0, zero(), &payment, NOW);
+        let never_submitted = member_proposal(&bob, alice, 100, 0, NOW, NOW + 100_000);
+        let second = outbox_entry(
+            alice,
+            1,
+            first.payload.entry_hash(),
+            &member_confirmation(alice, &never_submitted, NOW),
+            NOW,
+        );
+        vec![first, second]
+    }
+
+    #[test]
+    fn a_carried_record_brought_alone_once_settled_is_fetched_as_settled() {
+        let mut core = test_core();
+        let alice = Keypair::generate();
+        let entries = a_payment_over_the_floor(&core, &alice);
+        let both = sealed_to(&core.station_pubkey(), &entries);
+        carry(&mut core, &alice, &both);
+        core.clock.advance(1_000);
+
+        let alone = sealed_to(&core.station_pubkey(), &entries[..1]);
+        carry(&mut core, &alice, &alone);
+
+        let expired = Disposition::Refused {
+            reason: RefusalReason::Expired,
+        };
+        let fetched = fetched_outcomes(&mut core, &alice);
+        assert!(fetched.contains(&vec![expired]), "{fetched:?}");
+    }
+
+    #[test]
+    fn a_delivery_brought_again_out_of_allowance_keeps_the_answer_it_had() {
+        let mut core = limited_core(8 * 1024);
+        let alice = Keypair::generate();
+        let entries = a_payment_over_the_floor(&core, &alice);
+        let delivery = sealed_to(&core.station_pubkey(), &entries[..1]);
+        carry(&mut core, &alice, &delivery);
+        use_up_allowance(&mut core, &alice);
+
+        carry(&mut core, &alice, &delivery);
+
+        assert_eq!(
+            fetched_outcomes(&mut core, &alice),
+            [vec![Disposition::Refused {
+                reason: RefusalReason::DebtFloor
+            }]]
+        );
+    }
+
+    /// A receipt can be a hundred times the size of the record that earns it,
+    /// and records that cannot wait keep coming after the allowance is gone.
+    #[test]
+    fn out_of_allowance_no_receipt_is_stored() {
+        let (mut core, dir) = limited_core_on_disk(8 * 1024);
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let (entries, _) = a_payment_and_a_confirmation(&mut core, &alice, &bob);
+        use_up_allowance(&mut core, &bob);
+        let receipts = kept_rows(&dir, "issued_receipts");
+
+        let delivery = sealed_to(&core.station_pubkey(), &entries[1..]);
+        let carried = carry(&mut core, &bob, &delivery);
+        let (presented, _) = submit_own(&mut core, &bob, &entries[1..]);
+
+        assert!(matches!(carried[0], Disposition::Admitted { .. }));
+        assert!(matches!(presented[0], Disposition::Known { .. }));
+        assert_eq!(kept_rows(&dir, "issued_receipts"), receipts);
+    }
+
+    #[test]
+    fn a_carried_receipt_kept_for_settling_an_answer_is_charged() {
+        let mut core = limited_core(64 * 1024);
+        let alice = Keypair::generate();
+        let entries = a_payment_over_the_floor(&core, &alice);
+        let both = sealed_to(&core.station_pubkey(), &entries);
+        carry(&mut core, &alice, &both);
+        core.clock.advance(1_000);
+        let before = used(&core, &alice);
+
+        let alone = sealed_to(&core.station_pubkey(), &entries[..1]);
+        carry(&mut core, &alice, &alone);
+
+        assert!(used(&core, &alice) > before);
+    }
+
+    #[test]
+    fn a_record_that_settles_out_of_allowance_overwrites_no_other_answer() {
+        let mut core = limited_core(8 * 1024);
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        // Bob's delivery: a payment over the debt floor, and his confirmation
+        // of a payment of Alice's the station does not have yet.
+        let over_debt_floor = member_proposal(&bob, &alice, 3_000, 0, NOW, NOW + 100_000);
+        let first = outbox_entry(&bob, 0, zero(), &over_debt_floor, NOW);
+        let hers = member_proposal(&alice, &bob, 300, 0, NOW, NOW + 100_000);
+        let confirmation = member_confirmation(&bob, &hers, NOW);
+        let second = outbox_entry(&bob, 1, first.payload.entry_hash(), &confirmation, NOW);
+        let delivery = sealed_to(&core.station_pubkey(), &[first, second]);
+        carry(&mut core, &bob, &delivery);
+        // Both reach the station another way, and Bob runs out.
+        let mut engine = Engine::new(&core.db, core.station_keypair());
+        engine.submit_proposal(hers, NOW).unwrap();
+        engine.submit_confirmation(confirmation, NOW).unwrap();
+        use_up_allowance(&mut core, &bob);
+
+        carry(&mut core, &bob, &delivery);
+
+        let refused = |reason| Disposition::Refused { reason };
+        assert_eq!(
+            fetched_outcomes(&mut core, &bob),
+            [vec![
+                refused(RefusalReason::DebtFloor),
+                refused(RefusalReason::NotProposed)
+            ]]
+        );
+    }
+
+    /// No fetch can hand such a receipt out, and each changed byte would add
+    /// another.
+    #[test]
+    fn a_receipt_for_entries_that_none_verify_is_not_kept() {
+        let (mut core, dir) = limited_core_on_disk(8 * 1024);
+        let alice = Keypair::generate();
+        let mut forged = empty_confirmations(&alice, 1);
+        forged[0].signature = alice.sign(b"something else");
+        use_up_allowance(&mut core, &alice);
+
+        submit_own(&mut core, &alice, &forged);
+        let delivery = sealed_to(&core.station_pubkey(), &forged);
+        let _ = core.dispatch(Command::IngestDelivery {
+            bytes: delivery,
+            reply: tokio::sync::oneshot::channel().0,
+        });
+
+        assert_eq!(kept_rows(&dir, "issued_receipts"), 0);
+    }
+
+    /// Whoever holds an author's entries can seal them again in another order
+    /// or in part, which adds nothing to what the station has.
+    #[test]
+    fn a_carried_delivery_that_adds_nothing_costs_nothing_and_keeps_nothing() {
+        let (mut core, dir) = limited_core_on_disk(64 * 1024);
+        let (alice, bob) = (Keypair::generate(), Keypair::generate());
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let (entries, _) = a_payment_and_a_confirmation(&mut core, &alice, &bob);
+        let both = sealed_to(&core.station_pubkey(), &entries);
+        carry(&mut core, &bob, &both);
+        let (used_once, receipts_once) = (used(&core, &bob), kept_rows(&dir, "issued_receipts"));
+
+        let part = sealed_to(&core.station_pubkey(), &entries[..1]);
+        carry(&mut core, &bob, &part);
+
+        assert_eq!(used(&core, &bob), used_once);
+        assert_eq!(kept_rows(&dir, "issued_receipts"), receipts_once);
+    }
+
+    // --- the defaults against a heavy day --------------------------
+
+    fn used(core: &Core, member: &Keypair) -> u64 {
+        core.allowance
+            .borrow_mut()
+            .used(Account::Member(kaddr(member)), core.clock.now())
+    }
+
+    fn market_payment(from: &Keypair, to: &Keypair, number: u64) -> SignedProposal {
+        let memo = format!(
+            "{number}: {}",
+            "two jars of honey and a crate of squash ".repeat(3)
+        );
+        let p = TransactionProposal::new(
+            addr_of(from),
+            addr_of(to),
+            1,
+            Some(memo),
+            number,
+            NOW,
+            NOW + 1_000_000,
+        );
+        SignedProposal::sign(p, from)
+    }
+
+    fn delivery_from<T: Clone + Into<dcbor::CBOR>>(
+        core: &Core,
+        member: &Keypair,
+        start: &mut (u64, Hash),
+        records: &[SignedPayload<T>],
+    ) -> Vec<u8> {
+        let entries: Vec<_> = records
+            .iter()
+            .map(|record| {
+                let entry = outbox_entry(member, start.0, start.1, record, NOW);
+                *start = (start.0 + 1, entry.payload.entry_hash());
+                entry
+            })
+            .collect();
+        sealed_to(&core.station_pubkey(), &entries)
+    }
+
+    /// One seller takes 200 payments in a day, confirms each on the phone, pays
+    /// 30 suppliers and vouches for ten newcomers.
+    #[test]
+    fn a_sellers_market_day_stays_far_inside_the_allowance() {
+        let mut core = test_core();
+        let seller = Keypair::generate();
+        enroll(&core, &seller);
+        let buyers: Vec<Keypair> = (0..200).map(|_| Keypair::generate()).collect();
+        for buyer in &buyers {
+            enroll(&core, buyer);
+            let payment = market_payment(buyer, &seller, 0);
+            ask(
+                &mut core,
+                buyer,
+                "submit_proposal",
+                serde_json::json!({ "signed_proposal": framed(&payment) }),
+            )
+            .unwrap();
+            let confirmation = member_confirmation(&seller, &payment, NOW);
+            ask(
+                &mut core,
+                &seller,
+                "submit_confirmation",
+                serde_json::json!({ "signed_confirmation": framed(&confirmation) }),
+            )
+            .unwrap();
+        }
+        for (number, buyer) in (0..30).zip(&buyers) {
+            let payment = market_payment(&seller, buyer, number);
+            ask(
+                &mut core,
+                &seller,
+                "submit_proposal",
+                serde_json::json!({ "signed_proposal": framed(&payment) }),
+            )
+            .unwrap();
+        }
+        for n in 0..10 {
+            let statement = "I have bought from their stall all year. ".repeat(5);
+            ask_vouch(&mut core, &seller, &format!("{n} {statement}"));
+        }
+
+        let used = used(&core, &seller);
+
+        eprintln!("seller's market day: {used} bytes");
+        assert!(used * 4 < DEFAULT_WRITE_BYTES_PER_DAY, "{used}");
+    }
+
+    fn ask_vouch(core: &mut Core, member: &Keypair, statement: &str) {
+        core.route_channel_method(&channel_vouch(member, VOUCH_COMMUNITY, statement))
+            .unwrap();
+    }
+
+    /// Twenty members were cut off for 72 hours. Each signed fifteen payments
+    /// and fifteen confirmations, and one courier brings all their deliveries.
+    #[test]
+    fn a_courier_after_an_outage_costs_each_author_little_and_the_courier_nothing() {
+        let mut core = test_core();
+        let members: Vec<Keypair> = (0..20).map(|_| Keypair::generate()).collect();
+        for member in &members {
+            enroll(&core, member);
+        }
+        let payments: Vec<Vec<SignedProposal>> = (0..20)
+            .map(|i| {
+                (0..15)
+                    .map(|n| market_payment(&members[i], &members[(i + 1) % 20], n))
+                    .collect()
+            })
+            .collect();
+        let mut chains = vec![(0, zero()); 20];
+        for (i, member) in members.iter().enumerate() {
+            let delivery = delivery_from(&core, member, &mut chains[i], &payments[i]);
+            carry(&mut core, member, &delivery);
+        }
+        for (i, member) in members.iter().enumerate() {
+            let confirmations: Vec<_> = payments[(i + 19) % 20]
+                .iter()
+                .map(|p| member_confirmation(member, p, NOW))
+                .collect();
+            let delivery = delivery_from(&core, member, &mut chains[i], &confirmations);
+            let outcomes = carry(&mut core, member, &delivery);
+            assert!(outcomes
+                .iter()
+                .all(|o| matches!(o, Disposition::Admitted { .. })));
+        }
+
+        let each = members.iter().map(|m| used(&core, m)).max().unwrap();
+        let all: u64 = members.iter().map(|m| used(&core, m)).sum();
+
+        eprintln!("72 h outage: {each} bytes for one author, {all} for all twenty");
+        assert!(each * 20 < DEFAULT_WRITE_BYTES_PER_DAY, "{each}");
+        assert!(all < DEFAULT_WRITE_BURST_BYTES / 2, "{all}");
     }
 }

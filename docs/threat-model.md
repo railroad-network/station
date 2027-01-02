@@ -208,9 +208,10 @@ new surface, STRIDE by STRIDE:
   bundles, bounded evidence, bounded queues, and an airtime budget that sends
   money before anything else; the sidecar cannot take the station down; a
   jammed radio or a withheld receipt is a *legible* connectivity event (a push
-  goes `pending` → `abandoned`), never a silent one. What is still missing is
-  **per-member rate limiting** on any surface, the same gap Phase 1 carried,
-  now with more surfaces behind it. The **station is the liveness single point
+  goes `pending` → `abandoned`), never a silent one. What a member can make the
+  station store is limited by a daily allowance (ADR-0054). What is still
+  missing is a limit on **how often** a member may ask, the same gap Phase 1
+  carried, now with more surfaces behind it. The **station is the liveness single point
   of failure** by decision (ADR-0020): members' outboxes preserve everything
   signed while it is down, and the encrypted profile deliberately trades
   availability (a boot ceremony after every power loss) for seizure resistance.
@@ -2126,9 +2127,11 @@ ingest path against oversized carriage.
 - *Residual risk:* a later station could give an added key a meaning an older
   reader does not act on. The rule is that an added key is advisory, and nothing
   enforces it but review.
-- *Residual risk:* a carrier can still present many separate in-bound bundles;
-  per-member rate-limiting at the ingest edge was not built in Phase 2 and is a
-  [known limitation](#known-limitations), not this pure-data layer's concern.
+- *Residual risk:* a carrier can still present many separate in-bound bundles.
+  What they make the station store is charged to their authors
+  ([ADR-0054](adr/0054-a-members-daily-write-allowance.md)); how often they may
+  be presented is a [known limitation](#known-limitations), not this pure-data
+  layer's concern.
 
 #### Elevation of privilege
 
@@ -2270,7 +2273,8 @@ reorder, and duplication.
 **Residual / out of scope:** transport-level authentication and encryption of the
 carrier itself (the per-record signatures above it are the integrity guarantee,
 and nothing above it encrypts; the Reticulum sidecar is analyzed below), the federation surface (Phase 3), and
-per-member ingest rate-limiting (a known limitation). The retransmit loop
+how often a member may present (a known limitation; what is stored for them is
+limited at ingest, ADR-0054). The retransmit loop
 (`DtnSyncer`'s `RRNC` request-missing/ack over `missing()`) and the airtime
 budget (`rrn_protocol::airtime`, consuming `sustained_bytes_per_sec`) are built
 and analyzed under [DTN transport over a constrained
@@ -2895,7 +2899,10 @@ core, a panic restarts the station (see the denial-of-service entry below).
   at once, not how often one source reconnects, so a flood of connections can
   still crowd out a replica's round. The mobile listener bounds what a caller
   holds open, not how often it asks (see
-  [Mobile–station transport](#mobilestation-transport)). A replica's pull cursor is in memory, so a
+  [Mobile–station transport](#mobilestation-transport)). What a member can put
+  on the log through these doors is limited by the write allowance (see
+  [filling the permanent store](#denial-of-service--filling-the-permanent-store));
+  the operator's socket is not. A replica's pull cursor is in memory, so a
   replica restart re-pulls the chain once (deduplicated on append). Phase 2
   bounded the *size* of what each surface accepts (bundle caps,
   `MOBILE_BODY_LIMIT`, framing/paper/SMS reassembly bounds) and the *time* an
@@ -2989,8 +2996,8 @@ credit and never delivers.
   rejected rather than resolved in favour of either. `Listing::id` is the Blake3
   of the remaining fields, so a listing cannot be edited into a different offer
   while keeping the identity buyers know it by.
-- *Residual risk:* nothing rate-limits a member publishing under *their own*
-  name — see [Listing spam](#listing-spam).
+- *Residual risk:* only the write allowance (ADR-0054) limits a member
+  publishing under *their own* name — see [Listing spam](#listing-spam).
 
 #### Tampering — a record that never passed the write path
 
@@ -3100,6 +3107,54 @@ credit and never delivers.
   The sweep makes the derivation a fact on the log for peers replicating it; it is
   not what protects a buyer.
 
+#### Denial of service — filling the permanent store
+
+*Assets:* the station's disk, and the replay time of every derived view, neither
+of which junk on an append-only log ever gives back.
+
+- *Threat:* a paired member, or their broken phone, submits small valid records
+  in a loop. Size limits on each record do not stop it.
+- *Mitigation:* a write allowance for each member
+  ([ADR-0054](adr/0054-a-members-daily-write-allowance.md)): 4 MiB, refilling at
+  1 MiB a day, charged 512 bytes for each record presented plus the bytes newly
+  kept on the log, in the outbox chain tables and in the stored receipt.
+- *Threat:* a storage limit is turned against a member, so that they cannot
+  confirm, dispute, vote or end a contract in time.
+- *Mitigation:* records with a deadline are never refused for the allowance.
+  Each such kind is bounded by something else (one for each payment, juror,
+  voter or inquiry; fifteen spends for each certificate), listed in ADR-0054.
+  They are charged, so a member who only sends them still runs out for
+  everything else.
+- *Threat:* any number of entries can be signed at one outbox position
+  ([ADR-0052](adr/0052-an-outbox-position-is-not-a-promise.md)), so a loop needs
+  no new position.
+- *Mitigation:* each is judged and charged like any other entry. The position
+  keeps only its first, and a carried one refused with nothing stored for it
+  gets no delivery row.
+- *Threat:* entries that verify for nobody, changed by a byte each time, leave
+  a stored receipt each time.
+- *Mitigation:* a receipt in which no entry verifies is not stored.
+- *Threat:* records that cannot wait keep arriving after the allowance is gone,
+  each padded with old entries to earn a receipt many times its size.
+- *Mitigation:* out of allowance no receipt is stored. The answer goes back at
+  once.
+- *Threat:* a courier, or whoever picks up a sheet, brings a delivery again and
+  again to use up its author's allowance.
+- *Mitigation:* a carried delivery is charged to its author only for what it
+  newly makes the station keep. The courier pays nothing. An entry whose signatures do not verify charges nobody it names, and
+  on the sealed channel a member can present only their own entries (ADR-0047).
+- *Threat:* a stranger makes a new key for each delivery over radio, each with a
+  full allowance.
+- *Mitigation:* every key that is neither paired nor enrolled shares one
+  allowance.
+- *Residual risks:* the allowance is in memory, so a restart refills it, and a
+  replica has none because it admits nothing. The operator's socket is not
+  limited. Reading costs the station work and is not charged. Records that are
+  taken out of allowance push it below zero, which delays the member's other
+  records. Strangers can use up their shared allowance and delay each other's.
+  The chain tables are still never pruned; they are now bounded by what is
+  charged for them.
+
 #### Denial of service — what a member may write onto a permanent log
 
 - *Threat:* the log is append-only and replicated to every station in the
@@ -3154,7 +3209,8 @@ credit and never delivers.
 - *Residual risk:* `reputation_at_creation` **is** computed by a replay
   (`score_at`), once per listing at index time. That is the one place the cost is
   affordable and it is paid off the search path entirely, but a burst of new
-  listings is a burst of replays, and no rate limit stands behind it. **The RPC work
+  listings is a burst of replays, and only the write allowance (ADR-0054) bounds
+  how many one member can make. **The RPC work
   shipped the first write surface that can produce such a burst and did not add a
   budget** — deliberately, because that surface is the operator's own socket, where
   the only caller who can drive it is the one who already holds the station's key
@@ -3274,11 +3330,11 @@ credit and never delivers.
   below established members rather than burying them. A listing is content-
   addressed and `append_listing_created` refuses a duplicate id, so the same
   listing cannot simply be posted repeatedly.
-- *Residual risk:* **no rate limit exists.** A vouched member may publish
-  unlimited *distinct* listings, each permanently replicated to every station in
-  the community, and low ranking hides them from search without removing their
-  storage cost. Ranking is a discovery defence, not an admission-control one. A
-  per-identity publication budget is still the missing piece. The RPC work exposed
+- *Residual risk:* **no count limit exists.** A vouched member may publish
+  *distinct* listings for as long as their write allowance lasts (ADR-0054),
+  each permanently replicated to every station in the community, and low ranking
+  hides them from search without removing their storage cost. Ranking is a
+  discovery defence, not an admission-control one. The RPC work exposed
   publishing over a socket without adding one, which is defensible only because
   that socket is the operator's own (see the note at the head of this section);
   the paired-mobile work exposes it to paired mobiles, and that is where the budget has to land
@@ -3793,9 +3849,10 @@ channel.
   a sixth with `TooManyOpenProposals` (`rejected` over DTN). The bound is a
   front-door rule; replay does not re-apply it.
 - *Residual risk:* a colluding group of established members can hold 5 open
-  proposals each. Co-signature submission
-  has no per-identity rate limit, and un-cosigned proposals still occupy the log
-  and the derived list even though they cannot pass. The cosign threshold is a
+  proposals each. A proposal waits for its
+  author's write allowance (ADR-0054) and a co-signature does not, being one for
+  each member and proposal. Un-cosigned proposals still occupy the log and the
+  derived list even though they cannot pass. The cosign threshold is a
   fixed constant, not Charter-tunable in Phase 1, so a community cannot raise its
   own spam bar.
 
@@ -5050,11 +5107,11 @@ availability of the single-threaded core.
   can POST a bundle, and the axum body limit is raised precisely to the bundle
   worst case (`MOBILE_BODY_LIMIT`) so an oversize body is rejected at the edge,
   not after buffering unboundedly. The operator Unix-socket path is local-trust.
-- *Residual risk (backlog):* there is **no per-member rate limit** yet — a paired
-  member can still submit many well-formed bundles in a loop, and the pairing gate
-  bounds *who*, not *how often*. Rate limiting is tracked as backlog (the same gap
-  the read-path DoS note calls out); at 20-member pilot scale the pairing gate is
-  the accepted bound. The `seen_outbox_entries` table also grows
+- *Residual risk (backlog):* there is **no limit on how often** a paired member
+  may submit — a loop of well-formed bundles still costs the core its time. What
+  it can make the station *store* is bounded by the write allowance
+  (ADR-0054, [below](#denial-of-service--filling-the-permanent-store)); at
+  20-member pilot scale the pairing gate is the accepted bound on the work. The `seen_outbox_entries` table also grows
   with carried volume (one row per distinct seen position) — pruning of it is
   deferred (only `receipt_deliveries` is
   pruned); their at-rest posture is the database's (plaintext by default, inside
@@ -5129,8 +5186,8 @@ receipt discloses.
   oldest-first `since` cursor, bounding per-request work and response size; the
   paired-mobile surface is sealed, signed, and nonce-checked exactly like every
   other channel request, and the operator Unix-socket surface is local-trust.
-  *Residual:* as with the ingest path there is **no per-member rate limit** yet —
-  a paired member can fetch in a loop; rate limiting stays the same tracked
+  *Residual:* as with the ingest path there is **no limit on how often** — a
+  paired member can fetch in a loop; rate limiting stays the same tracked
   backlog. The `receipt_deliveries` table grows with carried volume, but unlike
   `seen_outbox_*` it is **actively pruned** on the retention timer
   (`dtn_prune_timer`), so its footprint is bounded by the retention window rather
@@ -5885,9 +5942,9 @@ label for a person; the correctness of the community a vouch is stamped into.
   *Mitigation:* `parse_signed_record` and `.verify()` reject malformed or forged
   vouches with a `Result`, never a panic (inherited crypto parse-boundary property),
   and every accepted vouch is signed by the authenticated paired mobile, so it is
-  attributable and per-identity rate-limitable. *Residual risk:* no vouch rate limit
-  is shipped yet (the same "no rate limiting" edge as marketplace / governance spam,
-  planned), and the append-only log grows unbounded (shared Phase-0 limitation).
+  attributable, and charged to that member's write allowance (ADR-0054).
+  *Residual risk:* within the allowance there is no count limit, and the
+  append-only log only grows (shared Phase-0 limitation).
 - **Manufacturing standing via vouches (elevation of privilege).** *Threat:*
   colluding identities vouch for each other to mint reputation or membership
   standing. *Mitigation:* a vouch grants **no authority on its own**. It anchors
@@ -6335,11 +6392,12 @@ entry citing its ADR or the section that owns it.
 - **No memory hardening beyond `zeroize`.** Keys are plaintext in RAM while in
   use; no `mlock`. `RRN_PASSPHRASE`, if used, is visible in the process
   environment.
-- **No per-member rate limiting anywhere.** Phase 2 bounded the *size* of every
+- **No per-member limit on how often.** Phase 2 bounded the *size* of every
   input (bundle, frame, sheet, SMS chunk, mobile body) and the *time* an
-  unreachable peer can cost, but no surface — bundle submission, receipt fetch,
-  marketplace, governance, vouches, the socket, the peer port — limits how
-  *often* one identity may call it. The transport-level exceptions are the SMS
+  unreachable peer can cost, and a daily allowance bounds what a member can make
+  the station *store* (ADR-0054). No surface — bundle submission, receipt fetch,
+  the read methods, the socket, the peer port — limits how *often* one identity
+  may call it. The transport-level exceptions are the SMS
   per-sender cap and the LoRa airtime budget; governance bounds how many
   proposals one author holds open (five), not how often they call. The pairing
   gate bounds *who*, not *how often*; at pilot scale that is the accepted bound. A replica pulls in

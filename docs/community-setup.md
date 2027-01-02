@@ -143,6 +143,12 @@ advertise = true             # announce the station on the LAN (mDNS) so phones 
 sweep_interval_secs = 30
 
 # [settlement] uses per-tier defaults: Tier 1 = 24h, Tier 2 = 48h.
+
+# How much one member can make the station store (ADR-0054). These are the
+# defaults: 4 MiB at once, and 1 MiB back each day.
+# [limits]
+# member_write_burst_bytes = 4194304
+# member_write_bytes_per_day = 1048576
 ```
 
 Your community's station is a **writer** — it owns the log, and there is exactly
@@ -1589,6 +1595,38 @@ the other side to.
 Unpairing alone changes nothing here. A contract someone has left this way stays
 ended if you enroll the person again, or if a jury later overturns the case.
 
+### When a member's writes run out
+
+Everything a member sends is kept for good, so the station takes only so much
+from each one: 4 MiB at once, and 1 MiB back each day. A seller taking 200
+payments in a day uses about a sixth of one day's share, so an ordinary member
+never meets the limit. When one does, the station log says so, at most once a
+day for each member, with their address:
+
+```
+WARN ... a member's write allowance is used up; their new records wait (ADR-0054) member=rrn1... retry_after_secs=...
+```
+
+The member is told the time they can send again. Until then they can still
+confirm, dispute, answer, judge, appeal, vote, co-sign, end a contract, take
+back a yes, return a certificate, and deliver a certificate-backed payment.
+Starting a payment, listing, vouching and asking wait.
+
+1. **Ask what the phone or wallet has been doing.** The usual cause is a fault
+   that sends the same kind of record over and over.
+2. **Look before you raise the limit.** `rrn history` lists what the ledger
+   log holds.
+3. **If it is a fault or abuse,** disconnect the phone (`station unpair
+   <rrn1...>`) until it is fixed. What is already on the log stays there.
+4. **If the member has a good reason,** raise `[limits]` in `config.toml` and
+   restart. A restart also gives every member a full allowance again.
+5. **Records brought to you on paper or in files** are not limited when you
+   submit them yourself.
+
+A line about "keys that are not members" means records arriving by radio or text
+from keys you have neither paired nor enrolled have used up the share they have
+between them.
+
 ### When a member reports a problem
 
 Every error the app hits is recorded on the phone, surviving restarts. Ask
@@ -1609,6 +1647,7 @@ nothing happened.)
 | App says the station "couldn't be verified" | Same as above — the endpoint can't prove it holds the station key. Refuse. |
 | Member gets no notifications when app is closed | Battery optimization → set Unrestricted (see above). |
 | A tap fails with a transient error, retry works | Usually a momentary network race; if a member can reproduce one, Diagnostics → copy → send it to the maintainers. |
+| A member is told they have sent as much as the station takes | Their write allowance is used up → "When a member's writes run out" above. |
 | Station machine won't start the daemon: wrong passphrase | It's the *wallet* passphrase from `init`, not the machine login. Lost it? → Part 4.2, today. |
 
 ---

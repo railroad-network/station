@@ -377,6 +377,14 @@ impl Station {
         }
         .with_refresh_interval(config.timers.reputation_refresh_interval_secs);
 
+        if config.limits.member_write_burst_bytes == 0
+            || config.limits.member_write_bytes_per_day == 0
+        {
+            anyhow::bail!(
+                "config: [limits] member_write_burst_bytes and member_write_bytes_per_day must \
+                 both be > 0"
+            );
+        }
         // The floor is "how far below zero", so it must not be positive — a
         // positive value would silently refuse every payment from members whose
         // projected balance sits below it (ADR-0018).
@@ -486,6 +494,7 @@ impl Station {
             listings,
         )
         .with_receipt_retention_secs(config.dtn.receipt_retention_secs as i64)
+        .with_write_limits(config.limits.write_limits())
         .with_connectivity(connectivity.clone())
         .with_role(config.network.role);
         if dtn_enabled {

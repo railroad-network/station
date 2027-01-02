@@ -213,6 +213,11 @@ re-evaluation changes a transient answer, that author's row is pointed at the
 new receipt and delivered again; a row whose answer was final keeps its
 delivery progress.
 
+The write allowance narrows this (ADR-0054). For a bundle whose payer ran out,
+no receipt is stored and no row queued, and the answer is returned at once. A
+carried entry refused with nothing stored for it gets no new row, and a carried
+delivery that adds and settles nothing gets no new receipt.
+
 ### Refusal-slug registry
 
 The station sends only the slugs in this table (`RefusalReason`), never free
@@ -258,6 +263,13 @@ A record whose `record_bytes` are over 128 KiB is refused `rejected` before the
 station records its chain position. It can never be admitted. Later entries of
 the same chain are processed as usual; as after any refused proposal, a payment
 signed for the nonce after a refused one answers `nonce-gap`.
+
+`rejected` also answers a record its author has no write allowance for
+(ADR-0054). The station has not examined it and has noted nothing, so the same
+bytes can be presented again. On the member's sealed channel the reply to
+`bundle_submit` names those records in a `write_allowance` field
+(`{"reason", "params": {"retry_after_secs"}, "records": [<record hash hex>]}`)
+beside `receipt_hex`.
 
 `rrn.member.enrollment` (ADR-0038 §1) is a station-only record: the writer appends
 it at an in-person ceremony, so a carried one is refused `unroutable-kind`, and a
