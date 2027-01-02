@@ -789,17 +789,19 @@ early community — for at least those first 49 days — and the app shows a
 banner while this grace is active.
 
 **Name five founders, each with their own phone.** A founder signs the Charter
-on their phone (`rrn wallet` cannot sign one). A proposal is published only when
-three eligible members besides its author co-sign it, or all the others where
-fewer than four are eligible. While the founders hold the vote, a founder keeps
-their seat and counts towards that number even when their key is lost for good,
-and no command takes the seat away. So with three founders, one lost key leaves
-one person to co-sign where two are needed; with four, two where three are
-needed. Such a community can publish no proposal until other members become
+on their phone (`rrn wallet` cannot sign one). A proposal is published only
+when three eligible members besides its author co-sign it, or all the others
+where fewer than four are eligible. While the founders hold the vote, a founder
+keeps their seat and counts towards that number even when their key is lost for
+good, and no command takes the seat away. So with three founders, one lost key
+leaves one person to co-sign where two are needed; with four, two where three
+are needed. Such a community can publish no proposal until other members become
 established, which takes at least 49 days. Five founders survive one lost key,
 not two. Have each founder set up their recovery circle at once (§2.2), so that
 a lost phone need not mean a lost key. The station's own address, if you add it
-(below), is not one of the five.
+so that proposals can be started (below), is a sixth seat and not one of the
+five: with it writing the proposal, the five and the station can still publish
+one with two keys lost.
 
 **Vouch early.** A vouch from someone who has no standing yet waits, and
 starts by itself once they are vouched for and reach 2.0 (ADR‑0050), so nobody
@@ -821,7 +823,6 @@ rrn governance charter-init \
   --community-id maple-street-commons \
   --principle "Mutual aid before profit" \
   --principle "Decisions in the open" \
-  --right "Any member may call a vote" \
   --right "Any member may contest a transaction"
 ```
 
@@ -844,7 +845,6 @@ rrn governance charter-begin \
   --community-id maple-street-commons \
   --principle "Mutual aid before profit" \
   --principle "Decisions in the open" \
-  --right "Any member may call a vote" \
   --right "Any member may contest a transaction" \
   --founder <station-rrn1-address> \
   --founder <alice-phone-rrn1-address> \
@@ -858,7 +858,10 @@ rrn governance charter-begin \
 also show up in `station list-mobiles`. Including the station's own address
 makes it co-sign immediately — leave it out for an all-phones founding. The
 station keeps its grace seat if you include it, but it is never a root of
-trust, so it does not count toward the people who can anchor new members.)
+trust, so it does not count toward the people who can anchor new members.
+Leave it out, though, and nobody can start a proposal (below). Include it,
+and whoever runs the station writes the proposals and holds a founder's seat
+while grace lasts.)
 
 Each phone-holding founder then opens the app: **Community → Governance**
 shows a *"Sign the founding charter"* nudge. They review the Charter — it
@@ -873,9 +876,14 @@ rrn governance charter           # the effective Charter, once ratified
 ```
 
 When it flips to published, the phones' Governance screens show
-**Ratified** — your community exists. From here on, day-to-day governance
-(proposals, co-signing, voting, statutes) and disputes all run from the
-phones and the `rrn governance` / `rrn dispute` commands.
+**Ratified** — your community exists.
+
+**Starting a proposal.** No member can: neither the app nor `rrn wallet` has a
+way. Only the operator can, at the station, with `rrn governance propose`, and
+only while the station's own wallet is a voter, which means the Charter names it
+as a founder and fewer than three members are established. No tool writes a
+Charter amendment. Members co-sign a proposal in the app, and vote in the app or
+with `rrn wallet`. For disputes, see *A disputed payment* in Part 5.
 
 ---
 
@@ -2006,13 +2014,16 @@ the sharpest capture lever in the system, so know exactly what it does:
   expires after 7 days. Every measure passed under it carries an enforced
   expiry. A community can also lift it early with the same supermajority.
 
-The console commands (members do the same from their phones; declarations and
-co-signatures also travel by courier):
+**What works today.** Neither the app nor `rrn wallet` can declare an emergency
+or co-sign one. Only the station's wallet can, so a declaration collects that one
+signature. It takes force only where the station is the sole founder (Option A,
+Part 3). Anywhere else the station refuses it, or it waits for signatures and
+expires. Do not count on emergency powers. The station's commands:
 
 ```sh
 rrn governance emergency-declare "Flood — river road closed" "logistics" \
     --duration-secs 172800                 # request 48 h (clamped to 24 h … 7 d)
-rrn governance emergency-cosign <declaration-hash>   # each electorate member
+rrn governance emergency-cosign <declaration-hash>   # the station wallet's signature
 rrn governance emergency-status            # active? reason, expiry, pinned electorate
 rrn governance propose "…" "…" --kind emergency --expires-at <unix-secs>
 rrn governance emergency-lapse <declaration-hash>    # start an early lift; needs co-signs too
@@ -2021,7 +2032,7 @@ rrn governance emergency-report            # afterwards: who declared, who signe
 
 `rrn governance emergency-status` is the console banner; `rrn status` and
 `rrn whoami` carry the same `emergency` field in their `--format json` output
-(the plain text renderers do not print it), and the phones show a banner. Read
+(the plain text renderers do not print it). The app shows no banner. Read
 the report together when it is over; the design relies on that review being
 *possible*, not on it being compulsory.
 
@@ -2049,7 +2060,8 @@ members; four hours. Take a `station backup` first.
 - *One adversary* — briefed privately (below).
 - *Everyone else* — members who transact, vote, and try to break things.
 
-**Timeline.**
+**Timeline.** There is no emergency step, because members cannot declare or
+co-sign one today (6.5).
 
 | Time | Phase | What happens |
 | --- | --- | --- |
@@ -2057,7 +2069,6 @@ members; four hours. Take a `station backup` first.
 | 0:00 | Normal | Fifteen minutes of ordinary trade on Wi-Fi. Steward notes `rrn balance` for a few members and the log length (`rrn history`). |
 | 0:15 | **Cut** | Turn off the Wi-Fi access point. Phones can no longer reach the station. Announce it. |
 | 0:15–2:15 | Outage | Trade continues *offline* on the devices that can: laptop members sign certificate-backed and plain payments into their `rrn wallet` outbox and export them to paper or a bundle; phone members trade on paper through a laptop member or wait (the app cannot sign offline yet). Couriers carry bundles to the steward on foot; the steward ingests and hands back receipt sheets. The slow courier holds one bundle back deliberately. One member's laptop "dies" (close it) after signing and exporting. If you have radios, push at least one bundle over LoRa. |
-| 1:15 | **Emergency** (optional) | Declare a drill emergency (6.5) and co-sign it in person; pass one temporary measure through the compressed window. Watch the banner appear. |
 | 2:15 | Power loss (encrypted profile only) | Pull the station's power. Convene the holders and run `station unlock` — read the fingerprint aloud. Time it. |
 | 2:45 | **Reconnect** | Wi-Fi back on. Laptop members run `rrn wallet submit`; phones reconnect and catch up; the slow courier finally delivers. |
 | 3:00 | Reconcile | Steward reads every receipt outcome aloud: admitted / known / refused (and why). The adversary reveals what they tried. |
@@ -2083,8 +2094,6 @@ members; four hours. Take a `station backup` first.
 4. Edit one character near the end of a one-page sheet's QR payload line before
    ingest (expect: that sheet is not ingested and is called damaged; the others
    are).
-5. Try to co-sign the emergency declaration with a phone that is not in the
-   electorate (expect: refused).
 
 **The log sheet.** Record, per event: time, who, what carrier, and the receipt
 outcome. Afterwards verify with the steward:
