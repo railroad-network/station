@@ -268,3 +268,11 @@ its only safe retry.
 [ADR-0042](0042-a-receiver-delivers-the-certificate-backed-spend-it-confirms.md) closes the residual above about a payer who never delivers the spend,
 for a receiver whose wallet carries it. The payer's rule is unchanged: the
 receiver delivers the same signed record, so it is the same payment.
+
+## Amended by ADR-0052 (Accepted, 2027-01-01)
+
+[ADR-0052](0052-an-outbox-position-is-not-a-promise.md) stops the station refusing
+any member's record `outbox-fork`, so the Clarifications about that refusal
+apply only to a station from before it. It also lets a queued ordinary payment
+be abandoned once another copy of the key has been found; the payment then
+stays on record as an unanswered one does.

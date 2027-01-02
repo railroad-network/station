@@ -836,9 +836,8 @@ requester's device before it is re-sealed under a new passphrase.
   reconstruct only *different* keys whose addresses do not match the target, which is reported as
   `NeedMoreResponses` — never returned as success (tested at the crate, FFI, and
   CLI layers). A recovered wallet is treated as *restored*: it refuses to sign
-  until one `sync` re-anchors it, so a botched recovery cannot self-equivocate on
-  first submission (ADR-0028 §7; a fork at a seen position is equivocation,
-  ADR-0021 §5 / ADR-0020 §2). A share numbered outside `1..=16` is rejected at
+  until one `sync` re-anchors it, so a botched recovery does not sign below what
+  the station has seen (ADR-0028 §7). A share numbered outside `1..=16` is rejected at
   `add_response`: no split produces it, and index `0` is the secret itself.
 - *Threat (denial of service):* the recovery public key is in the request, so
   anyone who sees it can seal *garbage* to it and produce a response that opens
@@ -1470,8 +1469,8 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
   `refused::search`, finds no order that pays a bill twice, and finds one with
   each guard off). One the station turns out to hold stays listed, blocking
   nothing, until it is confirmed or paid nothing and its outbox row is gone. A
-  courier that provokes `outbox-fork` or `bad-signature` by wrapping the record
-  badly does not lift the block. *Residual:* the record is the wallet's: a lost
+  courier that provokes `bad-signature` by wrapping the record badly does not
+  lift the block. *Residual:* the record is the wallet's: a lost
   or copied wallet, a backup taken before the latest payment to that receiver,
   and a second payment signed while the first still shows as pending are not
   covered, nor is a payment request confirmed and abandoned before any answer.
@@ -1551,7 +1550,7 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
 
 Offline double-commitment cannot be *prevented* under a partition, only made
 provable, attributable, and costly. When the station refuses a cert overspend or
-an outbox-chain fork, it appends a station-signed `EquivocationRecord`
+a spend past a return, it appends a station-signed `EquivocationRecord`
 (`rrn-ledger::escrow`) bundling the member-signed artifacts that jointly prove
 the conflict. A verified record **zeroes both of the equivocator's live
 reputation dimensions** (trade reliability and attestation accuracy — ADR-0009),
@@ -1570,8 +1569,9 @@ The record kinds are `rrn.credit.equivocation` and
   on the same log); for cert-return (ADR-0040 §3), that exactly one item is the
   member's return of the named certificate carrying `spent_centi` and the member's
   distinct spends against it sum past that declaration, with nothing read from the
-  log; for a fork, that two entries validate under
-  `outbox::is_fork` at one position by the named member. A station cannot forge
+  log; for an outbox-fork record from before ADR-0052, that two entries validate
+  under `outbox::is_fork` at one position by the named member. No station writes
+  that basis now. A station cannot forge
   member signatures, so it cannot manufacture the evidence. **Both reputation
   scoring and `LedgerSnapshot` derivation call `verify_evidence` on replay** and
   ignore any record that fails it, so a hostile or peer-gossiped log copy's bogus
@@ -1633,10 +1633,10 @@ The record kinds are `rrn.credit.equivocation` and
   (a full memo replaces the entry at a slot the new key's digest picks), lives
   only in memory, and is never persisted. The DoS bounds are checked before
   hashing, so an over-cap record is refused without being hashed.
-- *Threat: duplicate records amplifying one offence.* Repeated overspend attempts,
-  or repeated presentations of a fork, appending a record each time.
-- *Mitigation:* one record per `(member, basis, certificate)` and per `(member,
-  fork position)` (the ADR-0025 §1 case identity) — the snapshot indexes existing
+- *Threat: duplicate records amplifying one offence.* Repeated overspend attempts
+  appending a record each time.
+- *Mitigation:* one record per `(member, basis, certificate)` (the ADR-0025 §1
+  case identity) — the snapshot indexes existing
   records and the station consults it
   before appending, so a repeated attempt is refused without a second record
   (tested). A refused spend is never admitted, so it also cannot re-enter via the
@@ -1864,7 +1864,7 @@ is re-seatable by a member-signed `EquivocationReseat`
 distinct discriminators, canonical dCBOR, and cross-platform fixtures.
 
 - *Threat: the accused grinds the draw for a friendly panel.* The equivocator
-  authors the evidence (both fork entries; the spend set and its ordering), so
+  authors the evidence (the spend set and its ordering), so
   seeding the draw from the record's content address would let them re-mine their
   second commitment until the seed draws sympathisers.
 - *Mitigation:* the seed is `Blake3(case identity ‖ **digest of the log through
@@ -1942,12 +1942,11 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
   where each stands, but of a jury only their own seat (ADR-0044). The evidence
   goes to the accused, the members who were to be paid and the current round's
   jurors alone. For a certificate it embeds the conflicting spends with their
-  memos. For an outbox fork it embeds both conflicting entries with the records
-  they carry, of any kind: a vote or a dispute as much as a payment, including a
-  payment proposal that another member signed and the accused was carrying. An
-  honest restored or copied wallet can cause a fork.
-- *Known limitation:* the per-`(member, certificate)` / per-`(member, fork
-  position)` dedup is first-wins, so after a case is **overturned** a *later*
+  memos. An outbox-fork record from before ADR-0052 embeds both conflicting
+  entries with the records they carry, of any kind: a vote or a dispute as much
+  as a payment, including a payment proposal that another member signed and the
+  accused was carrying.
+- *Known limitation:* the per-`(member, certificate)` dedup is first-wins, so after a case is **overturned** a *later*
   genuine overspend on the same certificate is refused by the engine (no ledger
   loss) but records no fresh `EquivocationRecord` — hence no new penalty, gate, or
   proof for the stranded payee. Re-recording after an overturn (a new offence vs.
@@ -2040,8 +2039,7 @@ a carrier is a dumb pipe (ADR-0008/0013).
 
 **Assets:** the authenticity of each carried record (unchanged from live
 submission — it is the same signed bytes); the tamper-evidence of a device's
-outbox chain; the non-repudiable evidence of an outbox fork (device-owner
-equivocation, ADR-0021); the one-identifier property that a carried record's
+outbox chain; the one-identifier property that a carried record's
 `record_hash` equals the hash the log admits under; the availability of the
 ingest path against oversized carriage.
 
@@ -2080,21 +2078,17 @@ ingest path against oversized carriage.
   member, but delivery itself is best-effort (ADR-0020 accepts this — delayed,
   and re-sendable).
 
-#### Repudiation — and its inverse, provable equivocation
+#### Repudiation
 
-- *Threat:* a member denies authoring a record carried on their behalf; or,
-  conversely, a member double-spends offline by signing two conflicting records
-  at the same outbox position.
+- *Threat:* a member denies authoring a record carried on their behalf.
 - *Mitigation:* an outbox chain is a signed, hash-linked, per-device authorship
-  record — each entry is self-attributed and position-ordered. Two valid entries
-  by one author at the same `position` with different `entry_hash` are an
-  **outbox fork** (`is_fork`): a signed, self-incriminating pair that is the
-  evidence primitive ADR-0021 turn into an automatic dispute. Same
-  position *and* same hash is a duplicate, not a fork (idempotent re-carriage).
-- *Residual risk:* fork *detection* here is the primitive only; the consequence
-  (the station-signed record, reputation input, jury case) is the `rrn-ledger`
-  "Provable equivocation" section. A member who never lets an entry reach
-  the station leaves no fork evidence — but also achieves no admission.
+  record — each entry is self-attributed and position-ordered, and the record it
+  carries has its own signature.
+- *Residual risk:* two entries by one author at one position (`is_fork`) prove
+  nothing against them. A position is how a record is carried, not a promise,
+  and a member who means to commit twice uses two positions (ADR-0052). What
+  stops a second commitment is the payment number, a certificate's cap and the
+  log knowing a record it already holds.
 
 #### Information disclosure
 
@@ -2417,12 +2411,13 @@ cursors); the wallet's trust anchor (the pinned station address).
   seen, and a `sync` that could not read the writer's list says so and adds
   nothing. One confirmed, cancelled or refused since the last `sync` can still be
   named. A script that drops standard error sees no warning.
-- *Tampering / self-fork.* The outbox is a single hash chain over `OutboxStore`,
-  which enforces dense positions and prev-hash linkage. A restored wallet (`init
-  --restore`) is marked `unknown` and refuses every signing verb until one
-  `sync` re-anchors it on the station's **highest-seen** position, so it cannot
-  resume into a gap-ahead position the station already saw a different entry at
-  and self-equivocate (ADR-0028 §7; tests `restore_reanchors_and_never_forks`,
+- *Tampering / a chain resumed below what the station has seen.* The outbox is
+  a single hash chain over `OutboxStore`, which enforces dense positions and
+  prev-hash linkage. A restored wallet (`init --restore`) is marked `unknown`
+  and refuses every signing verb until one `sync` re-anchors it on the station's
+  **highest-seen** position, so it cannot resume into a gap-ahead position the
+  station already saw a different entry at (ADR-0028 §7; tests
+  `restore_reanchors_above_what_the_station_has_seen`,
   `restore_into_gap_still_admits_and_warns`). There is no manual position/hash
   override. A home that was copied or moved, or restored so that its `wallet.db`
   gets a new inode, is caught at open by its **instance binding** (a hash of the
@@ -2449,30 +2444,30 @@ cursors); the wallet's trust anchor (the pinned station address).
   seen that far, the sync anchors on the guard, so a re-anchor or a new chain
   never goes below a position some copy on this machine signed, and
   `--start-new-chain` is refused while the guard is ahead of the home or cannot
-  be read. A guard at the local head with a different hash blocks signing. One `rrn wallet` command runs per member key
+  be read. A guard at the local head with a different hash stops one `sync`.
+  One `rrn wallet` command runs per member key
   per machine, under an OS file lock the OS releases on exit, so two homes of
   one key cannot race the guard. `rrn wallet backup` writes a copy already
   marked `unknown` (`restored`), from a consistent `wallet.db` snapshot with no
   binding and no lock file (tests:
   `in_place_overwrite_restore_is_caught_by_the_guard`,
   `a_recreated_home_that_reuses_the_inode_is_caught`,
-  `two_homes_of_one_key_on_one_machine_never_fork`,
+  `two_homes_of_one_key_on_one_machine_chain_past_each_other`,
   `a_second_command_on_one_key_waits_for_the_first`,
   `a_signed_home_without_a_guard_is_unknown_until_sync`,
   `start_new_chain_is_refused_while_the_guard_is_ahead_of_the_home`,
   `start_new_chain_is_refused_while_the_guard_is_unreadable`,
-  `a_guard_with_another_record_at_the_head_blocks_signing`,
+  `a_guard_with_another_record_at_the_head_blocks_signing_once`,
   `a_guard_ahead_answered_by_a_replica_stays_unknown`,
   `wallet_backup_restores_as_unknown_restored`). When the station has seen
   positions above the restored chain, that sync anchors on the station's head
   (`OutboxStore::anchor_ahead`) only if it started `unknown`, and only on the
   writer's answer (a replica may lag); an anchored home the station is ahead of
-  stops (`behind-station`) and re-anchors on the next sync, naming any records
-  still pending below the new anchor. Running `sync` before signing after any
-  restore therefore prevents the fork whenever the station has seen anything
-  newer than the restored chain, detected or not (tests:
-  `station_ahead_of_an_anchored_home_blocks_then_reanchors_naming_pending_records`,
-  `a_different_record_at_the_head_position_blocks_signing`). A refused transport
+  stops (`behind-station`) and re-anchors on the next sync. A `sync` before
+  signing after any restore therefore signs above everything the station has
+  seen, whether or not the restore was detected (tests:
+  `station_ahead_of_an_anchored_home_blocks_once_naming_what_waits`,
+  `a_different_record_at_the_head_position_blocks_signing_once`). A refused transport
   nonce also demotes the chain (`stale-transport-nonce`) instead of reading as
   "not paired". A key the writer has no outbox record for (a phone-only key)
   starts its chain at position 0 only through `sync --start-new-chain`, honoured
@@ -2507,37 +2502,17 @@ cursors); the wallet's trust anchor (the pinned station address).
   certificates after any restore. Records an older copy signed that are still
   in carriage stay invisible to the station, and to the guard when that copy
   was on another machine. Signing from an undetected restore before that sync,
-  or a wrong `--start-new-chain`,
-  is a self-fork the member attests to; the station detects and records it as
-  equivocation evidence (ADR-0021 §5), and the member is accountable for their
-  own key, as on a phone.
-  A fork recorded against an honest member is overturned by its equivocation
-  jury (ADR-0025). The operator CLI casts the station wallet's ballot, one of
-  the two a ruling needs, and only when that wallet is called. Other called
-  jurors vote over the sealed channel with `rrn wallet equivocation rule` or on
-  the phone app's ballot screen. The app tells a called juror that the case
-  waits from its next release; an app built before 2027-01-01 does not. A case
-  lapses with its penalty standing when fewer than two called jurors rule.
-  *Residual:* after a `behind-station` re-anchor, a pending record below the
-  anchor can still conflict with the other device's entry there. The wallet
-  names it and the member can abandon it, but a pending proposal cannot be
-  abandoned, so `submit` and `export` carry it until its receipt arrives. The
-  wallet names such records only when the re-anchor follows its own
-  `behind-station` stop: a home demoted `upgraded`, `moved-or-restored` or
-  `stale-transport-nonce` while another device signs with the key re-anchors in
-  one sync without naming them. A home moved after a `behind-station` stop
-  keeps that reason, since a demotion now applies only to a signable chain. The
-  member is not warned there, and a conflicting
-  pending record forks on delivery, as it did before the binding existed.
+  or a wrong `--start-new-chain`, uses a position twice. That is no offence
+  (ADR-0052): the station judges each record, and only the payment number and a
+  certificate's cap stop a second commitment.
   *Residual:* restoring only the key file of a home whose records were abandoned
   forgets their positions. On the machine that signed them the guard keeps the
-  head, so the sync anchors there and a late delivery does not fork (test:
-  `restoring_only_the_key_on_this_machine_anchors_on_the_guard_and_never_forks`).
-  On another machine `--start-new-chain` restarts at 0 and an abandoned record a
-  courier still delivers forks (pinned by
-  `restoring_only_the_key_on_another_machine_restarts_at_zero_and_forks_with_a_late_abandoned_record`);
-  the member's attestation that nothing is in carriage covers it, and
-  `rrn wallet backup` avoids it. *Residual (upgrade):* a home written before the
+  head, so the sync anchors there (test:
+  `restoring_only_the_key_on_this_machine_anchors_on_the_guard`). On another
+  machine `--start-new-chain` restarts at 0, and an abandoned record a courier
+  still delivers is judged like any other (pinned by
+  `a_late_abandoned_record_beside_a_chain_restarted_at_zero_is_no_offence`).
+  *Residual (upgrade):* a home written before the
   binding existed is bound silently while it has never signed (so a backup of
   such a home restored in place is caught only by the guard), and demoted
   `upgraded` otherwise; a chain already `unknown` keeps its reason. A signed
@@ -2546,6 +2521,30 @@ cursors); the wallet's trust anchor (the pinned station address).
   return-only, and leaves a paper-only member unable to sign
   until they reach the writer once. A restored wallet re-anchors only against a
   writer new enough to name its role in `outbox_head`.
+- *Two copies of one key (ADR-0052).* Two records at one outbox position cost
+  the member nothing, so a restored or copied wallet is not convicted by any
+  carrier. *Threat:* a thief with a copy of the key signs alongside the member.
+  *Mitigation:* `sync` against the writer looks for another copy. An entry in a
+  chain head this home did not sign (the station's, or this machine's guard's)
+  stops the wallet once and leaves held certificates return-only; a station
+  whose next payment number is above every number this home signed is warned
+  of, and stops nothing. The warning is recorded as given only after it is
+  printed, so a `sync` that fails first says it again. It lists the queued
+  payments, and an ordinary one may then be abandoned; the dropped copy stays
+  guarded as an unanswered payment is (ADR-0041; the exhaustive search drops
+  payments too). The operator ends a stolen key (ADR-0049). Tests: the
+  `wallet_e2e::two_copies` module. *Residual:* a thief who signs carelessly no
+  longer loses the key its standing, so it keeps its vote, its weight as a
+  voucher and new certificates until the operator ends it. The warning sees only
+  the station's highest entry and next payment number: it misses another copy's
+  record that pays nothing and sits below that entry, and a payment at a number
+  this home signed and the station never took. A restored or moved home is not
+  told of payments made before its first `sync`, unless the station is ahead of
+  its chain and it has a payment queued that the station does not list. A member who only uses paper is never
+  warned. A payment from the member's own phone is warned of like any other. One
+  bill paid from two copies at two payment numbers is admitted twice if the
+  receiver confirms both. Two copies can still cost standing through a
+  certificate (the `cert-return` residual above).
 - *Spoofing — a forged stale-nonce refusal.* The `401` body that reports a stale
   nonce travels outside the sealed reply, so an on-path party can forge it. The
   wallet then drops the chain to `unknown`, and the next sync makes every held
@@ -2617,14 +2616,16 @@ cursors); the wallet's trust anchor (the pinned station address).
   view). Abandoning a record the station never received leaves that chain position
   empty on the station for good — the ADR-0028 §7 "hole below the head", which
   `sync` reports and the abandon command warns about; admission continues. A
-  proposal can never be abandoned, certificate-backed ones included (it is in
-  flight; test: `abandon_refuses_a_proposal`). *Residual:* until the member
+  certificate-backed proposal can never be abandoned, and an ordinary one only
+  once `sync` has found another copy of the key (it is in flight; tests:
+  `abandon_refuses_a_proposal`,
+  `a_queued_payment_can_be_abandoned_once_another_copy_is_found`). *Residual:* until the member
   abandons it, a stuck row still takes one bundle slot per submit and costs the
   station a re-validation per presentation.
 
 **Known limitations.** Concurrent use of one key on two devices cannot be
-prevented and is a self-fork (ADR-0028 §2 forbids it by policy, not by mechanism)
-— the advisory `wallet.lock` is belt-and-braces for one host only. A member whose
+prevented (ADR-0028 §2 forbids it by policy, not by mechanism). It is no offence
+by itself (ADR-0052); see *Two copies of one key* above. The advisory `wallet.lock` is belt-and-braces for one host only. A member whose
 station has a hole below its outbox head is told the chain will never be
 contiguous again but that admission continues (ADR-0028 §7). **Offline vouching is
 not supported** (a vouch is not nonce-tracked and DTN-routing it is a
@@ -4883,18 +4884,19 @@ the Unix socket (`delivery_submit` for a carried sheet, `bundle_submit` for a
 bundle that stays on the machine), a carrier (Reticulum, SMS), or a paired member
 over the sealed `/rpc` channel (`bundle_submit`, that member's own entries) —
 opens a sealed delivery, validates each entry, tracks
-each author's chain (fork/gap), routes each embedded record through the **same**
+each author's chain (head and gaps), routes each embedded record through the **same**
 engine front door the live path uses, and answers with one station-signed
 [`DeliveryReceipt`](spec/). Admission order is arrival order; no claimed timestamp
 enters any window (ADR-0022). Ingest is idempotent. Station-role bookkeeping
-(seen chains, fork evidence, issued receipts) lives in `rrn-storage::dtn`
-(`seen_outbox_*`, `outbox_forks`, `issued_receipts`) — caches and evidence, never
+(seen chains, issued receipts) lives in `rrn-storage::dtn`
+(`seen_outbox_*`, `issued_receipts`; `outbox_forks` is for a partner station's
+chain, ADR-0029, and a member's station writes nothing to it) — caches, never
 community-log state; the log stays the single source of truth (ADR-0020 §1).
 
 **Assets:** the single-writer log's integrity under multi-carrier submission; the
 debt-floor and every other front-door invariant applying identically to
 DTN-carried records; the idempotency guarantee (no record admitted twice, no
-duplicate settlement); fork evidence for the ADR-0021 equivocation work; the
+duplicate settlement); the
 availability of the single-threaded core.
 
 #### Spoofing / Tampering — a forged or altered bundle
@@ -4932,20 +4934,21 @@ availability of the single-threaded core.
   enrollment record is refused `unroutable-kind`. The outage harness leg
   `outage_unknown_key_refused` asserts an outsider's proposal admits nothing.
 
-#### Tampering — outbox forks and gaps (equivocation)
+#### Tampering — positions used twice, and gaps
 
-- *Threat:* an author equivocates — signs two different records at the same
-  outbox position — or a courier drops entries, hoping to double-spend or to
-  suppress a member's records undetectably.
-- *Mitigation:* the station records each `(author, position)` it sees. A second
-  validly-signed entry at a seen position with **different** content is an outbox
-  fork: the later side is refused `outbox-fork` and both envelopes are persisted
-  verbatim to `outbox_forks` as the equivocation evidence the record assembly consumes; the
-  bundle continues. A **gap** (a position beyond the contiguous head) does not
-  refuse the entry — couriers legitimately carry partial chains (ADR-0020 §2) —
-  but the contiguous head does not advance past the gap, so a suppressed entry
-  leaves a detectable hole that a later carriage can fill (advancing the head
-  across the now-contiguous run). Neither a fork nor a gap can cause a double
+- *Threat:* an author signs two different records at the same outbox position, or
+  a courier drops entries, hoping to double-spend or to suppress a member's
+  records undetectably.
+- *Mitigation:* the station records the first entry it sees at each `(author,
+  position)`. A second one with **different** content is judged like any record
+  (ADR-0052): a position is not a promise, and the engine's own rules (payment
+  number, certificate cap, debt floor) stop a second commitment. A **gap** (a
+  position beyond the contiguous head) does not refuse the entry — couriers
+  legitimately carry partial chains (ADR-0020 §2) — but the contiguous head does
+  not advance past the gap, so a suppressed entry leaves a detectable hole that a
+  later carriage can fill (advancing the head across the now-contiguous run).
+  Where two copies of a wallet used the same positions, a lost sheet may leave
+  no hole. Neither a reused position nor a gap can cause a double
   *admission*: the log's content-hash dedup (`AppendLog::admission_of`) answers an
   already-admitted record `known`, and the debt floor is checked at the one front
   door in arrival order (ADR-0018/0021). *Residual:* that `known` answer, like
@@ -5012,8 +5015,7 @@ availability of the single-threaded core.
   channel takes that member's own entries only, so what comes over it is theirs.
 - *Residual:* these are admission rules; replay never applies them, so a record
   already on a log stays at full size. They bound each record, **not how many a
-  member writes**. An entry refused for size is not recorded, so it is also not
-  evidence of an outbox fork. What arrives over the operator socket, by radio or
+  member writes**. An entry refused for size is not recorded. What arrives over the operator socket, by radio or
   by SMS has no authenticated sender beyond its entries' signatures. Carrying a record
   already on the log again records its envelope again, at any size, once per
   author and position. A founding charter is not size-limited, so a member's
@@ -5037,9 +5039,9 @@ availability of the single-threaded core.
   member can still submit many well-formed bundles in a loop, and the pairing gate
   bounds *who*, not *how often*. Rate limiting is tracked as backlog (the same gap
   the read-path DoS note calls out); at 20-member pilot scale the pairing gate is
-  the accepted bound. The `seen_outbox_entries`/`outbox_forks` tables also grow
-  with carried volume (one row per distinct seen position, plus retained fork
-  envelopes) — pruning of these is deferred (only `receipt_deliveries` is
+  the accepted bound. The `seen_outbox_entries` table also grows
+  with carried volume (one row per distinct seen position) — pruning of it is
+  deferred (only `receipt_deliveries` is
   pruned); their at-rest posture is the database's (plaintext by default, inside
   the container under the encrypted profile — ADR-0024).
 
@@ -6276,7 +6278,7 @@ entry citing its ADR or the section that owns it.
   disputed payment can find and rule on it with `rrn wallet dispute`, and from
   the phone app's next release; an app built before 2027-01-01 cannot.
 - **Equivocation cases cost a scoring replay each.** One member can open one
-  case per forked outbox position. Each case's jury is drawn from a scoring
+  case per certificate and basis. Each case's jury is drawn from a scoring
   replay of its own log prefix, so the case list read and the hourly sweep are
   quadratic in the number of cases: 64 cases take about 3.5 s to list and 5.3 s
   to sweep (release build, laptop). A follow-up reduces the constant; the
@@ -6327,7 +6329,7 @@ entry citing its ADR or the section that owns it.
   proposals one author holds open (five), not how often they call. The pairing
   gate bounds *who*, not *how often*; at pilot scale that is the accepted bound. A replica pulls in
   bounded pages from an in-memory cursor, so a replica restart re-pulls the chain
-  once; `seen_outbox_*`/`outbox_forks` are never
+  once; `seen_outbox_*` is never
   pruned; marketplace, contract and vouch-list reads read every record of their
   kinds per request, the history read and a subscribe from an old cursor read the
   log itself, and nothing derived from the log is persisted across restarts.

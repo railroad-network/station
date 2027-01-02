@@ -14,9 +14,9 @@
 //!   entry wrapping exactly one already-signed application record (a proposal,
 //!   confirmation, vote, vouch, …). One chain per signing key. The chain makes
 //!   a carried record tamper-evident, makes courier suppression detectable (a
-//!   gap in the chain), and makes device-owner double-authorship — two entries
-//!   at the same position, an *outbox fork* — provable equivocation, which
-//!   ADR-0021 builds on.
+//!   gap in the chain). Two entries at one position, an *outbox fork*, are no
+//!   offence in a member's chain (ADR-0052); in a partner station's they are
+//!   evidence against it (ADR-0029 §3).
 //! - [`bundle::Bundle`] — an **unsigned** carriage envelope: a run of signed
 //!   outbox entries from one or more devices. Integrity lives on each entry, so
 //!   couriers are dumb carriers (ADR-0008/0013) — a bundle is never the

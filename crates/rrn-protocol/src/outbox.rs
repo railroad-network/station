@@ -205,10 +205,11 @@ pub fn validate(signed: &SignedOutboxEntry) -> Result<()> {
 /// author claiming the same [`position`](OutboxEntry::position) with different
 /// content ([`entry_hash`](OutboxEntry::entry_hash)).
 ///
-/// This is the device-owner equivocation primitive ADR-0021 builds on.
-/// Two entries with the same position *and* the same hash are a duplicate (the
-/// same entry carried twice), **not** a fork. Both entries must independently
-/// [`validate`]; an entry that does not verify is not evidence of anything.
+/// Proof against a partner station (ADR-0029 §3), and against a member only in
+/// a record from before ADR-0052. Two entries with the same position *and* the
+/// same hash are a duplicate (the same entry carried twice), **not** a fork.
+/// Both entries must independently [`validate`]; an entry that does not verify
+/// is not evidence of anything.
 pub fn is_fork(a: &SignedOutboxEntry, b: &SignedOutboxEntry) -> bool {
     validate(a).is_ok()
         && validate(b).is_ok()

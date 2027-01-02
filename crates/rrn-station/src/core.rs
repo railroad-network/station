@@ -5131,13 +5131,13 @@ impl Core {
 
     /// `outbox_head` (paired member / sealed channel): the station's view of the
     /// authenticated author's DTN outbox chain, so a restored or paper-first
-    /// wallet can re-anchor and resume without forking (ADR-0028 §5/§7).
+    /// wallet can re-anchor and resume above it (ADR-0028 §5/§7).
     ///
     /// Signer-scoped — any params are ignored; a member reads only their own
     /// chain. `position`/`entry_hash` are the author's highest *seen* position
     /// (the re-anchor target: chaining onto anything below a gap-ahead entry would
-    /// re-use a position the station already saw a different entry at — a
-    /// self-fork). `contiguous_position` is additively the highest *contiguous*
+    /// re-use a position the station already saw a different entry at).
+    /// `contiguous_position` is additively the highest *contiguous*
     /// position, so the wallet can tell the member when a hole sits below the head
     /// (ADR-0028 §7); it is `null` when the chain has never reached position 0
     /// contiguously. A read: served on a replica, so `station_role` says which
@@ -5295,7 +5295,7 @@ impl Core {
 
     /// Ingests a DTN bundle (ADR-0020 §3-§4): decode it, then for each carried
     /// outbox entry in bundle order — validate signatures, track the author's
-    /// chain (detecting forks and gaps), and route the embedded record through
+    /// chain (for its head and its gaps), and route the embedded record through
     /// the **same** engine front door the live path uses — and answer with one
     /// station-signed [`SignedReceipt`], returned as a [`StoredReceipt`]: its
     /// envelope, whose entry each outcome answers, and the delivery it answers.
@@ -5450,14 +5450,13 @@ impl Core {
             }
 
             // (b) Chain tracking: record the entry against the author's seen
-            // positions, detecting an outbox fork (same position, different
-            // content) or a benign duplicate. A gap does not refuse (couriers
-            // carry partial chains, ADR-0020 §2) — the store simply does not
-            // advance the contiguous head past it.
+            // positions. Neither a gap (couriers carry partial chains,
+            // ADR-0020 §2) nor a position another entry holds refuses it; a
+            // gap only stops the contiguous head advancing.
             let author = entry.author.public_key().to_bytes();
             // The author is attested from here on (validate passed), so this record
             // is a legitimate delivery-tracking candidate whatever its outcome
-            // below (fork, known, admitted, or a routing refusal). Every branch
+            // below (known, admitted, or a routing refusal). Every branch
             // below pushes exactly one outcome, at this index.
             deliveries.push((record_hash.to_bytes(), author, outcomes.len()));
             let entry_hash = entry.entry_hash().to_bytes();
@@ -5502,41 +5501,15 @@ impl Core {
                         }
                     }
                     NoteOutcome::Duplicate => {}
-                    NoteOutcome::Fork {
-                        stored_entry_hash,
-                        stored_envelope,
-                    } => {
-                        dtn.record_fork(
-                            &author,
-                            entry.position,
-                            &stored_entry_hash,
-                            &stored_envelope,
-                            &entry_hash,
-                            &kept,
-                            now,
-                        )
-                        .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
-                        tracing::warn!(
+                    // Two copies of one wallet, usually. A position is how a
+                    // member's records are carried, not what they promise, so
+                    // the record is judged like any other (ADR-0052).
+                    NoteOutcome::Fork { .. } => {
+                        tracing::info!(
                             author = %entry.author,
                             position = entry.position,
-                            "outbox fork detected; refusing the conflicting entry (ADR-0021)"
+                            "outbox position used twice"
                         );
-                        // Provable equivocation (ADR-0021 §5): the two member-signed
-                        // entries at one position are a self-contained fork proof.
-                        // Record it once per `(author, position)`. Reconstruct the
-                        // stored entry from its persisted envelope; a decode failure
-                        // (should never happen — it validated when first admitted)
-                        // simply forgoes the record, the fork is still refused.
-                        if let Some(stored_signed) = from_canonical_bytes::<
-                            rrn_protocol::bundle::EntryEnvelope,
-                        >(&stored_envelope)
-                        .ok()
-                        .and_then(|env| env.to_signed().ok())
-                        {
-                            self.record_fork_equivocation(&stored_signed, &pe.signed, now)?;
-                        }
-                        outcomes.push(refused(record_hash, RefusalReason::OutboxFork));
-                        continue;
                     }
                 }
             }
@@ -6329,55 +6302,6 @@ impl Core {
             cert = ?cert_id,
             basis = basis.as_str(),
             "recorded certificate equivocation (ADR-0021 §5, ADR-0040 §3)"
-        );
-        Ok(())
-    }
-
-    /// Records a station-signed outbox-fork [`EquivocationRecord`] for two
-    /// conflicting entries the same author signed at one chain position (ADR-0021
-    /// §5, ADR-0020 §2) — unless one already stands for that `(author, position)`.
-    fn record_fork_equivocation(
-        &self,
-        stored: &outbox::SignedOutboxEntry,
-        incoming: &outbox::SignedOutboxEntry,
-        now: i64,
-    ) -> Result<(), BundleIngestError> {
-        let member = incoming.payload.author;
-        let position = incoming.payload.position;
-        let snapshot = self
-            .ledger()
-            .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
-        if snapshot.has_fork_equivocation(&member, position) {
-            return Ok(());
-        }
-        let evidence = vec![
-            EvidenceItem::from_signed(stored),
-            EvidenceItem::from_signed(incoming),
-        ];
-        // Append only a self-verifying proof: `verify_evidence` re-checks
-        // `is_fork` and both authors, and rejects an entry too large to embed
-        // (`MAX_EVIDENCE_ITEM_BYTES`) — so a fork whose entry carries an oversized
-        // record produces no unverifiable station-signed record. The fork is
-        // refused either way.
-        let Some(record) = EquivocationRecord::proven(
-            member,
-            EquivocationBasis::OutboxFork,
-            None,
-            evidence,
-            now,
-            None,
-        ) else {
-            tracing::debug!(author = %member, position, "outbox fork not self-verifying; no record");
-            return Ok(());
-        };
-        let signed = SignedPayload::sign(record, &self.station_keypair());
-        AppendLog::new(&self.db)
-            .append(signed, now)
-            .map_err(|e| BundleIngestError::Internal(e.to_string()))?;
-        tracing::warn!(
-            author = %member,
-            position,
-            "recorded outbox-fork equivocation (ADR-0021 §5)"
         );
         Ok(())
     }
@@ -12544,72 +12468,67 @@ mod tests {
         );
     }
 
-    /// An outbox fork carried by DTN appends one station-signed equivocation
-    /// record (ADR-0021 §5, ADR-0020 §2): the conflicting entry is refused
-    /// `outbox-fork`, the record's two-envelope evidence self-verifies, and a
-    /// further fork at the same position appends nothing new.
+    /// A used position is no reason to refuse a record or to record anything:
+    /// each is judged on its own (ADR-0052).
     #[test]
-    fn dtn_fork_records_exactly_one_equivocation() {
+    fn dtn_records_at_a_used_position_are_judged_on_their_own() {
         let mut core = test_core();
         let alice = Keypair::generate();
         let bob = Keypair::generate();
         enroll(&core, &alice);
         enroll(&core, &bob);
+        let mut at_position_zero = |amount, nonce, now| {
+            let proposal = member_proposal(&alice, &bob, amount, nonce, 900, 900 + 1_000_000);
+            let entry = outbox_entry(&alice, 0, zero(), &proposal, now);
+            let receipt = submit_bundle(&mut core, &[entry], now);
+            receipt.payload().outcomes[0].disposition
+        };
 
-        // Three distinct records alice could place at outbox position 0.
-        let p_a = member_proposal(&alice, &bob, 100, 0, 900, 900 + 1_000_000);
-        let p_b = member_proposal(&alice, &bob, 200, 0, 900, 900 + 1_000_000);
-        let p_c = member_proposal(&alice, &bob, 300, 0, 900, 900 + 1_000_000);
+        let first = at_position_zero(100, 0, 1000);
+        let same_number = at_position_zero(200, 0, 1001);
+        let next_number = at_position_zero(300, 1, 1002);
 
-        // The first admits and claims position 0.
-        let r_a = submit_bundle(
-            &mut core,
-            &[outbox_entry(&alice, 0, zero(), &p_a, 900)],
-            1000,
-        );
-        assert!(matches!(
-            r_a.payload().outcomes[0].disposition,
-            Disposition::Admitted { .. }
-        ));
-
-        // A different entry at position 0 forks → refused + one record.
-        let r_b = submit_bundle(
-            &mut core,
-            &[outbox_entry(&alice, 0, zero(), &p_b, 901)],
-            1001,
-        );
-        assert!(matches!(
-            r_b.payload().outcomes[0].disposition,
+        assert!(matches!(first, Disposition::Admitted { .. }));
+        assert_eq!(
+            same_number,
             Disposition::Refused {
-                reason: RefusalReason::OutboxFork
+                reason: RefusalReason::NonceGap
             }
-        ));
+        );
+        assert!(matches!(next_number, Disposition::Admitted { .. }));
+        assert!(equivocations(&core).is_empty());
+        let author = alice.public_key().to_bytes();
+        assert_eq!(DtnStore::new(&core.db).fork_at(&author, 0).unwrap(), None);
+    }
+
+    /// A certificate overspend carried at a used position is recorded as what
+    /// it is.
+    #[test]
+    fn dtn_overspend_at_a_used_position_is_recorded_as_cert_overspend() {
+        let mut core = test_core();
+        let alice = Keypair::generate();
+        let bob = Keypair::generate();
+        enroll(&core, &alice);
+        enroll(&core, &bob);
+        let cert = issue_cert_for(&core, &alice, 500, 1000); // alice nonce 0
+
+        let spend0 = cert_backed_proposal(&alice, &bob, 300, cert, 1, 900, 901_000);
+        let e0 = outbox_entry(&alice, 0, zero(), &spend0, 900);
+        let spend1 = cert_backed_proposal(&alice, &bob, 201, cert, 2, 900, 901_000);
+        let e1 = outbox_entry(&alice, 0, zero(), &spend1, 901);
+        let receipt = submit_bundle(&mut core, &[e0, e1], 1000);
+
+        assert_eq!(
+            receipt.payload().outcomes[1].disposition,
+            Disposition::Refused {
+                reason: RefusalReason::CertOverspent
+            }
+        );
         let recs = equivocations(&core);
         assert_eq!(recs.len(), 1);
         assert_eq!(
             recs[0].payload.basis,
-            rrn_ledger::escrow::EquivocationBasis::OutboxFork
-        );
-        assert_eq!(recs[0].payload.fork_position(), Some(0));
-        assert!(recs[0].payload.verify_evidence(None), "fork proof verifies");
-
-        // Yet another entry at position 0 forks again → refused, but the
-        // `(author, position)` is already recorded, so no second record.
-        let r_c = submit_bundle(
-            &mut core,
-            &[outbox_entry(&alice, 0, zero(), &p_c, 902)],
-            1002,
-        );
-        assert!(matches!(
-            r_c.payload().outcomes[0].disposition,
-            Disposition::Refused {
-                reason: RefusalReason::OutboxFork
-            }
-        ));
-        assert_eq!(
-            equivocations(&core).len(),
-            1,
-            "a second fork at the same position appends no new record"
+            rrn_ledger::escrow::EquivocationBasis::CertOverspend
         );
     }
 
@@ -14135,33 +14054,21 @@ mod tests {
         );
     }
 
-    /// A receipt whose every outcome is final (admitted, expired, outbox-fork)
-    /// is re-issued byte-identical on re-presentation — even with the clock
-    /// moved on, so a re-evaluation would have shown — and admits nothing new.
+    /// A receipt whose every outcome is final (admitted, expired) is re-issued
+    /// byte-identical on re-presentation — even with the clock moved on, so a
+    /// re-evaluation would have shown — and admits nothing new.
     #[test]
     fn a_final_receipt_is_reissued_verbatim() {
         let mut core = test_core();
         let alice = Keypair::generate();
         let bob = Keypair::generate();
-        let dave = Keypair::generate();
         enroll(&core, &alice);
-
-        // Dave's position 0 is first carried with one record; the presentation
-        // below carries a different entry at the same position — a fork.
-        let dave_first = member_proposal(&dave, &bob, 1, 0, 900, 900 + 1_000_000);
-        submit_bundle(
-            &mut core,
-            &[outbox_entry(&dave, 0, zero(), &dave_first, 900)],
-            1000,
-        );
-        let dave_second = member_proposal(&dave, &bob, 2, 0, 900, 900 + 1_000_000);
 
         let admitted = member_proposal(&alice, &bob, 300, 0, 900, 900 + 1_000_000);
         let expired = member_proposal(&bob, &alice, 100, 0, 0, 1);
         let entries = [
             outbox_entry(&alice, 0, zero(), &admitted, 900),
             outbox_entry(&bob, 0, zero(), &expired, 900),
-            outbox_entry(&dave, 0, zero(), &dave_second, 900),
         ];
         let bundle_hex = encode_bundle(&entries, 1000);
         let first = call(
@@ -14181,14 +14088,9 @@ mod tests {
         assert!(matches!(dispositions[0], Disposition::Admitted { .. }));
         assert_eq!(
             dispositions[1..],
-            [
-                Disposition::Refused {
-                    reason: RefusalReason::Expired
-                },
-                Disposition::Refused {
-                    reason: RefusalReason::OutboxFork
-                },
-            ]
+            [Disposition::Refused {
+                reason: RefusalReason::Expired
+            }]
         );
         let tail = core.tail_seq();
 
@@ -14203,57 +14105,6 @@ mod tests {
             "a final receipt is re-issued byte-identical"
         );
         assert_eq!(core.tail_seq(), tail, "nothing admitted on re-presentation");
-    }
-
-    /// Two validly-signed entries from one author at the same position with
-    /// different content: the second is refused `outbox-fork` and both envelopes
-    /// are persisted as evidence.
-    #[test]
-    fn dtn_fork_is_refused_and_evidence_persisted() {
-        let mut core = test_core();
-        let alice = Keypair::generate();
-        let bob = Keypair::generate();
-        enroll(&core, &alice);
-        enroll(&core, &bob);
-        // Two DIFFERENT proposals equivocating at nonce 0 / outbox position 0.
-        let a = member_proposal(&alice, &bob, 300, 0, 900, 900 + 1_000_000);
-        let b = member_proposal(&alice, &bob, 700, 0, 900, 900 + 1_000_000);
-        let entry_a = outbox_entry(&alice, 0, zero(), &a, 900);
-        let entry_b = outbox_entry(&alice, 0, zero(), &b, 900);
-        assert_ne!(
-            entry_a.payload.entry_hash(),
-            entry_b.payload.entry_hash(),
-            "a genuine fork"
-        );
-
-        let receipt = submit_bundle(&mut core, &[entry_a.clone(), entry_b.clone()], 1000);
-        assert!(matches!(
-            receipt.payload().outcomes[0].disposition,
-            Disposition::Admitted { .. }
-        ));
-        assert!(matches!(
-            receipt.payload().outcomes[1].disposition,
-            Disposition::Refused {
-                reason: RefusalReason::OutboxFork
-            }
-        ));
-
-        // Evidence: both envelopes, verbatim.
-        let author = alice.public_key().to_bytes();
-        let fork = DtnStore::new(&core.db)
-            .fork_at(&author, 0)
-            .unwrap()
-            .expect("fork evidence persisted");
-        assert_eq!(fork.entry_hash_a, entry_a.payload.entry_hash().to_bytes());
-        assert_eq!(fork.entry_hash_b, entry_b.payload.entry_hash().to_bytes());
-        assert_eq!(
-            fork.envelope_a,
-            to_canonical_bytes(EntryEnvelope::from_signed(&entry_a))
-        );
-        assert_eq!(
-            fork.envelope_b,
-            to_canonical_bytes(EntryEnvelope::from_signed(&entry_b))
-        );
     }
 
     /// A gap in an author's carried positions does not refuse the entry; the
@@ -18863,7 +18714,7 @@ mod tests {
     enum PutOut {
         Retired,
         RevokedAsFake,
-        /// Two records signed at one outbox position.
+        /// Two spends past one certificate's cap.
         Equivocated,
     }
 
@@ -18879,9 +18730,18 @@ mod tests {
                     let payee = Keypair::generate();
                     enroll(core, &payee);
                     let now = core.clock.now();
-                    for amount in [100, 200] {
-                        let spend = member_proposal(who, &payee, amount, 0, now, now + 1_000_000);
-                        let entry = outbox_entry(who, 0, zero(), &spend, now);
+                    let cert = issue_cert_for(core, who, 100, now);
+                    for (position, amount) in [(0, 60), (1, 70)] {
+                        let spend = cert_backed_proposal(
+                            who,
+                            &payee,
+                            amount,
+                            cert,
+                            position,
+                            now,
+                            now + 1_000_000,
+                        );
+                        let entry = outbox_entry(who, position, zero(), &spend, now);
                         submit_bundle(core, &[entry], now);
                     }
                 }

@@ -20,7 +20,7 @@
 //! is checked against that pin, not merely self-verified: a receipt must be
 //! signed by the pin *and* name it, mirroring the mobile FFI's `receipt_parse`.
 //!
-//! # No self-forking
+//! # One chain
 //!
 //! The outbox is a single hash chain. A restored or recovered wallet, and a
 //! home whose instance binding no longer matches (copied, moved, or restored
@@ -30,7 +30,8 @@
 //! reset from the station only when no ordinary proposal is pending. A
 //! certificate-backed spend takes no number from it, and a refused payment
 //! returns it to the refused number (ADR-0041).
-//! There is no manual position/hash override — that is the self-fork footgun.
+//! There is no manual position/hash override. Another copy of the key signing
+//! beside this one is noticed by `sync` and is no offence (ADR-0052).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -100,6 +101,7 @@ use crate::wallet_guard::{
 use crate::{ColorMode, Format};
 
 mod disputes;
+mod other_copy;
 
 use disputes::WalletDisputeCmd;
 
@@ -132,6 +134,8 @@ const K_CHAIN_STATE: &str = "chain_state";
 const K_LAST_SYNC_AT: &str = "last_sync_at";
 const K_INSTANCE_BINDING: &str = "instance_binding";
 const K_UNKNOWN_REASON: &str = "unknown_reason";
+/// The station's next payment number for this key, as the last `sync` heard it.
+const K_STATION_NEXT: &str = "station_next";
 
 /// Why a chain is `unknown`: what made the wallet stop trusting its local head.
 /// Cleared when a `sync` takes the chain out of `unknown`.
@@ -159,6 +163,20 @@ enum UnknownReason {
 }
 
 impl UnknownReason {
+    /// Whether this reason means the home may be older than what it signed, so
+    /// that finding the station ahead of it is to be expected.
+    fn is_older_home(reason: &str) -> bool {
+        [
+            Self::Restored,
+            Self::Recovered,
+            Self::MovedOrRestored,
+            Self::Upgraded,
+            Self::GuardMismatch,
+        ]
+        .iter()
+        .any(|r| r.as_str() == reason)
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             UnknownReason::Restored => "restored",
@@ -298,6 +316,11 @@ pub enum WalletCmd {
         url: String,
     },
     /// Re-anchor and sync: nonce, outbox head, balance, and delivery receipts.
+    ///
+    /// It warns when it finds that another copy of your key has signed, and
+    /// lists the payments still queued here. It may then ask you to run it
+    /// again before this wallet signs. It does not always find another copy,
+    /// and a wallet that only uses paper is not warned.
     Sync {
         /// Skip fetching and applying delivery receipts.
         #[arg(long)]
@@ -461,8 +484,6 @@ pub enum WalletCmd {
     },
     /// Export pending outbox entries as QR sheets or a raw file, sealed to the
     /// station so that whoever carries them cannot read them (offline path).
-    /// A payment you carry for its payer is left out once a `submit` is told
-    /// `outbox-fork`.
     ///
     /// The encoding is a positional argument (`qr` or `bundle`): the global
     /// `--format json|text` already owns `--format`, so this cannot reuse it.
@@ -481,9 +502,7 @@ pub enum WalletCmd {
         #[arg(long)]
         to: Option<String>,
     },
-    /// Submit pending entries online: bundle → channel → apply receipts. A
-    /// payment you carry for its payer is left out once a `submit` is told
-    /// `outbox-fork`.
+    /// Submit pending entries online: bundle → channel → apply receipts.
     Submit {
         /// Cap the number of pending entries submitted in one bundle.
         #[arg(long)]
@@ -500,8 +519,13 @@ pub enum WalletCmd {
     /// so it no longer holds up the outbox. Not a revocation: a copy already
     /// carried can still be admitted. A record the station never received leaves
     /// its chain position empty there for good, which `sync` reports. A proposal
-    /// you signed cannot be abandoned; a payer's, which `confirm --from` put in
-    /// your outbox, can. Local only: no passphrase, no station.
+    /// you signed cannot be abandoned until `sync` has found another copy of
+    /// your key, and then only without `--cert`; until the station is done with
+    /// it, you can sign its receiver only a payment that excludes it. Payments
+    /// you queued after it can be refused for it; the command names them.
+    /// A payer's
+    /// proposal, which `confirm --from` put in your outbox, can always be
+    /// abandoned. Local only: no passphrase, no station.
     Abandon {
         /// The record hash (hex), or a unique prefix of at least 8 hex
         /// characters, as `rrn wallet show` prints it.
@@ -658,10 +682,8 @@ fn not_re_anchored(e: rrn_storage::Error) -> anyhow::Error {
     anyhow!(
         "`sync` could not move this wallet's outbox up to the position your station has seen, so \
          this wallet will not sign. Nothing was signed and nothing in the outbox changed. Keep \
-         this wallet home: what it has signed and not delivered is only there. Deliver nothing \
-         from it for now: a record signed at a position another copy of this key used is \
-         recorded as equivocation. Update `rrn` and run `rrn wallet sync` again. If it still \
-         fails, give your operator this: {e}"
+         this wallet home: what it has signed and not delivered is only there. Update `rrn` and \
+         run `rrn wallet sync` again. If it still fails, give your operator this: {e}"
     )
 }
 
@@ -1647,9 +1669,10 @@ impl Wallet {
         // only the writer's answer makes it signable.
         let station_changed = self.chain_state()? == "unknown" && self.head_is_trusted()?;
         let was_unknown = self.chain_state()? == "unknown" && !station_changed;
-        let behind_another_device = was_unknown
-            && self.meta(K_UNKNOWN_REASON)?.as_deref()
-                == Some(UnknownReason::BehindStation.as_str());
+        let older_home = was_unknown
+            && self
+                .meta(K_UNKNOWN_REASON)?
+                .is_some_and(|reason| UnknownReason::is_older_home(&reason));
         let nothing_to_deliver = OutboxStore::new(&self.db)
             .pending(&author, Some(1))?
             .is_empty();
@@ -1672,30 +1695,56 @@ impl Wallet {
         // Applied once the next number is stored, so a `sync` cut off before
         // then leaves the wallet unable to sign.
         let mut becomes = None;
-        // A message that means "do not sign": set when the station's view and the
-        // local chain cannot be reconciled without a self-fork (ADR-0028 §7).
+        // A message that means "do not sign yet": set when the station's view
+        // and the local chain cannot be reconciled in this `sync`.
         let mut blocked: Option<String> = None;
-        let mut reanchored_over_other_device_at: Option<u64> = None;
+        // Read before the cursor takes the station's number.
+        let numbers_signed = self.numbers_signed()?;
 
-        // For two copies that signed one position. Not the head alone: a record
-        // below an abandoned one can conflict too.
-        let delivery_warning = if nothing_to_deliver {
-            ""
-        } else {
-            " Do not `submit` or `export` from this wallet home: what it has queued may conflict \
-             with what the other copy signed, and delivering a record that does would be recorded \
-             as equivocation."
+        // An entry this home did not sign: another copy of the key did. The
+        // member is told of each once, and it stops the wallet once, except
+        // that a home known to be old is expected to be behind.
+        let other = self.signed_elsewhere(match witness {
+            Witness::GuardConflict(_) => guard_head,
+            _ => seen_position
+                .zip(seen_hash)
+                .map(|(position, entry_hash)| ChainHead {
+                    position,
+                    entry_hash,
+                }),
+        })?;
+        let behind = other
+            .zip(local)
+            .is_some_and(|(other, local)| other.position > local.position);
+        let untold = match other {
+            Some(other) => self.untold_of(other)?,
+            None => false,
         };
+        let stop = if behind {
+            !was_unknown || (untold && !older_home)
+        } else {
+            untold
+        };
+        if stop {
+            // Stop signing first: cut off between the two, the next `sync`
+            // finds the same entry again.
+            self.demote(UnknownReason::BehindStation)?;
+            self.note_other_copy(other)?;
+            blocked = Some(
+                "Another copy of your key has signed, so this wallet will not sign yet. Run \
+                 `rrn wallet sync` again to go on from here; certificates held here can then only \
+                 be returned."
+                    .into(),
+            );
+        } else if behind && untold && matches!(witness, Witness::Station) {
+            // A guard alone is ahead after a crash too, so it says nothing here.
+            if let Some(head) = other {
+                self.suspect_other_copy(head)?;
+            }
+        }
 
         match (local, seen_position) {
-            _ if let Witness::GuardConflict(pos) = witness => {
-                blocked = Some(format!(
-                    "another copy of this key on this machine signed a different record at \
-                     position {pos}. Signing now would fork; do not sign.{delivery_warning} Use \
-                     the home whose record the station has, or the one that signed last if it has \
-                     neither."
-                ));
-            }
+            _ if stop => {}
             _ if (was_unknown || station_changed) && !from_writer => {
                 blocked = Some(
                     "this answer came from a read replica (or a station too old to say which \
@@ -1704,6 +1753,9 @@ impl Wallet {
                         .into(),
                 );
             }
+            // A different record at a position this home used, which the member
+            // has been told of: go on above this home's own head.
+            (Some(_), _) if other.is_some() && !behind => becomes = Some(Signable::Anchored),
             // No local chain, and the station has history for this key: anchor
             // onto its highest-seen position so the next record chains forward
             // (a restore, or a fresh key a paper submit already reached the
@@ -1742,44 +1794,16 @@ impl Wallet {
             // A local chain and the station has seen this author.
             (Some(h), Some(pos)) => {
                 if pos > h.position {
-                    if was_unknown {
-                        let bytes = seen_hash
-                            .ok_or_else(|| anyhow!("station returned a position with no hash"))?;
-                        OutboxStore::new(&self.db)
-                            .anchor_ahead(&author, pos, &bytes, now())
-                            .map_err(not_re_anchored)?;
-                        reanchored = true;
-                        if behind_another_device {
-                            reanchored_over_other_device_at = Some(pos);
-                        }
-                        becomes = Some(Signable::Anchored);
-                    } else {
-                        blocked = Some(format!(
-                            "your local outbox ends at position {}, but the station has seen up \
-                             to {pos} — this wallet home is behind the station (rolled back, or \
-                             another device signs with this key). Signing now would fork; do not \
-                             sign. Run `rrn wallet sync` again to re-anchor onto the station's \
-                             head once you are sure no other device is signing with this key",
-                            h.position
-                        ));
-                        self.mark_unknown(UnknownReason::BehindStation)?;
-                    }
-                } else if pos == h.position && seen_hash != Some(h.entry_hash) {
-                    blocked = Some(format!(
-                        "the station holds a different record at position {pos}, the head of \
-                         your local outbox — another copy of this key signed it. Signing now \
-                         would fork; do not sign.{delivery_warning} Use the other home, whose \
-                         record the station has."
-                    ));
-                    if !was_unknown {
-                        self.mark_unknown(UnknownReason::BehindStation)?;
-                    }
-                } else {
-                    // The station is at or behind our head with matching hashes:
-                    // we are level with it or ahead with pending, unsubmitted
-                    // entries. Anchored to real history.
-                    becomes = Some(Signable::Anchored);
+                    let bytes = seen_hash
+                        .ok_or_else(|| anyhow!("station returned a position with no hash"))?;
+                    OutboxStore::new(&self.db)
+                        .anchor_ahead(&author, pos, &bytes, now())
+                        .map_err(not_re_anchored)?;
+                    reanchored = true;
                 }
+                // Otherwise the station is level with our head, or behind it
+                // with entries still to be delivered.
+                becomes = Some(Signable::Anchored);
             }
             // A local chain the station has not seen at all.
             (Some(_), None) if station_changed => becomes = Some(Signable::Fresh),
@@ -1822,6 +1846,18 @@ impl Wallet {
             )
             .await?;
         let station_next = nn.get("nonce").and_then(|v| v.as_u64()).unwrap_or(0);
+        if from_writer {
+            self.set_meta(K_STATION_NEXT, &station_next.to_string())?;
+            // A number above all this home signed was used by another copy. A
+            // home known to be old expects that.
+            if station_next > numbers_signed {
+                if older_home {
+                    self.count_numbers_below(station_next)?;
+                } else {
+                    self.note_other_copy(None)?;
+                }
+            }
+        }
         let mut numbering = self.numbering()?;
         numbering.synced(station_next, !self.pending_ordinary_numbers()?.is_empty());
         self.store_numbering(&numbering)?;
@@ -1868,6 +1904,13 @@ impl Wallet {
                 );
             }
         }
+        let station_rows = match &listed {
+            Ok(rows) if from_writer => {
+                self.settle_suspicion(rows)?;
+                rows.clone()
+            }
+            _ => Vec::new(),
+        };
         if !numbering.refused.is_empty() {
             let rows = listed?;
             let settled = numbering.resolve(&StationWord {
@@ -1917,15 +1960,6 @@ impl Wallet {
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
 
-        let still_pending_below_anchor: Vec<OutboxRow> = match reanchored_over_other_device_at {
-            Some(anchor) => OutboxStore::new(&self.db)
-                .pending(&author, None)?
-                .into_iter()
-                .filter(|r| r.position < anchor)
-                .collect(),
-            None => Vec::new(),
-        };
-
         self.set_meta(K_PAIRED, "yes")?;
         self.set_meta(K_LAST_SYNC_AT, &now().to_string())?;
         if self.chain_state()? != "unknown" {
@@ -1965,29 +1999,13 @@ impl Wallet {
                  attempt to fill the gap. New records still admit."
             ));
         }
-        if let Some(msg) = &blocked {
-            text.push_str(&format!("\nWARNING: {msg}"));
-        }
-        if !still_pending_below_anchor.is_empty() {
-            let listed: Vec<String> = still_pending_below_anchor
-                .iter()
-                .map(|r| {
-                    format!(
-                        "position {} {} {}",
-                        r.position,
-                        r.record_kind,
-                        hex(&r.record_hash)
-                    )
-                })
-                .collect();
-            text.push_str(&format!(
-                "\nWARNING: these records were signed on this home at positions another device \
-                 may have signed different records at: {}. Delivering one the station holds a \
-                 different entry for records equivocation. If another device signed there, stop \
-                 carrying each with `rrn wallet abandon <hash>`; a proposal you signed cannot be \
-                 abandoned, and `submit` and `export` carry it until its receipt arrives.",
-                listed.join("; ")
-            ));
+        let waiting_payments = match self.owes_other_copy_warning()? {
+            true => Some(self.waiting_payments(&station_rows)?),
+            false => None,
+        };
+        let other_copy = waiting_payments.as_deref().map(other_copy::warning);
+        for warning in other_copy.iter().chain(&blocked) {
+            text.push_str(&format!("\nWARNING: {warning}"));
         }
         // 6. The cases that ask something of this member. A replica derives
         // none.
@@ -2024,17 +2042,19 @@ impl Wallet {
                 "refused_payments": refused_json(&self.numbering()?.refused),
                 "hole": hole.map(|(f, t)| json!({ "from": f, "to": t })),
                 "blocked": blocked,
-                "pending_below_anchor": still_pending_below_anchor
-                    .iter()
-                    .map(|r| json!({
-                        "position": r.position,
-                        "record_kind": r.record_kind,
-                        "record_hash": hex(&r.record_hash),
-                    }))
-                    .collect::<Vec<_>>(),
+                "other_copy": other_copy,
+                "waiting_payments": waiting_payments.unwrap_or_default(),
             }),
             |_| Ok(text),
-        )
+        )?;
+        // Last, once it has been printed.
+        if other_copy.is_some() {
+            if from_writer {
+                self.count_numbers_below(station_next)?;
+            }
+            self.told_of_other_copy()?;
+        }
+        Ok(())
     }
 
     /// Writes a copy of this home that is already a restored wallet (ADR-0028
@@ -2330,6 +2350,9 @@ impl Wallet {
             )],
             None => Vec::new(),
         };
+        if cert_state.is_none() {
+            history_committed_with_spend.push(self.numbers_signed_below(nonce.saturating_add(1))?);
+        }
         if let Some(signing) = Open::signed_here(&proposal) {
             let mut listed = open.clone();
             listed.push(signing);
@@ -2525,19 +2548,8 @@ impl Wallet {
     /// refused payments, so that paying its receiver by hand is stopped.
     fn guard_unanswered(&self, signed: Signed) -> Result<()> {
         let mut numbering = self.numbering()?;
-        let on_record = numbering
-            .refused
-            .iter()
-            .any(|r| r.signed.record_hash == signed.record_hash);
-        if !on_record {
-            numbering.refused.push(Refused {
-                signed,
-                reason: refused::UNANSWERED.to_string(),
-                held: None,
-            });
-            self.store_numbering(&numbering)?;
-        }
-        Ok(())
+        numbering.unanswered(signed);
+        self.store_numbering(&numbering)
     }
 
     /// For a record already in the outbox, which signing the same thing twice
@@ -2557,8 +2569,8 @@ impl Wallet {
         if arrived(row) {
             return Ok(Some(Queued::Arrived));
         }
-        // The station will not take a forked entry, and none takes a damaged
-        // one: the record goes in a new entry.
+        // An entry a station refused as forked is not sent again, and none takes
+        // a damaged one: the record goes in a new entry.
         let forked = row.refusal_reason.as_deref() == Some(RefusalReason::OutboxFork.as_slug())
             || self.is_forked_entry(row)?;
         if below_anchor(row, &rows) || forked || !entry_verifies(row) {
@@ -3038,6 +3050,8 @@ impl Wallet {
         let signed: SignedCertificateRequest = SignedPayload::sign(request, &keypair);
         let frame = channel_frame(&signed);
         let client = self.client()?;
+        // Before it is sent: the station may count it and the reply be lost.
+        self.count_numbers_below(nonce.saturating_add(1))?;
         let result = self
             .call(
                 &client,
@@ -3441,7 +3455,7 @@ impl Wallet {
         Ok(())
     }
 
-    /// Marks one pending, non-proposal outbox row abandoned (local only).
+    /// Marks one pending outbox row abandoned (local only).
     fn cmd_abandon(&self, fmt: Format, wanted: &str) -> Result<()> {
         let wanted = wanted.trim().to_ascii_lowercase();
         if wanted.len() < 8 || !wanted.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -3460,20 +3474,48 @@ impl Wallet {
             _ => bail!("{wanted} matches more than one record; give more of the hash"),
         };
         let short = short_hex(&row.record_hash);
+        // A proposal this member signed. Once another copy has signed, which
+        // may have made the same payment, an ordinary one can be dropped.
+        let mut payment = None;
         if row.record_kind == rrn_ledger::transaction::PROPOSAL_KIND && !is_carried(row) {
-            if row.last_refusal_reason.as_deref() == Some(RefusalReason::Unrecognized.as_slug()) {
+            let found = self.other_copy()?.is_some();
+            let Some(proposal) = proposal_of(row).filter(|_| found) else {
+                if row.last_refusal_reason.as_deref() == Some(RefusalReason::Unrecognized.as_slug())
+                {
+                    bail!(
+                        "a proposal cannot be abandoned. The station refused it for a reason \
+                         this version does not know: update `rrn`, then run `rrn wallet submit`"
+                    );
+                }
+                bail!("a proposal cannot be abandoned: it is in flight — wait for its receipt");
+            };
+            if proposal.cert_id.is_some() {
                 bail!(
-                    "a proposal cannot be abandoned. The station refused it for a reason this \
-                     version does not know: update `rrn`, then run `rrn wallet submit`"
+                    "{short} is a certificate payment, which cannot be abandoned: its receiver \
+                     can still deliver it, and it spends your certificate"
                 );
             }
-            bail!("a proposal cannot be abandoned: it is in flight — wait for its receipt");
+            payment = Some(signed_facts(row, &proposal));
         }
         if row.acked_outcome.is_some() {
             bail!("{short} is not pending; there is nothing to abandon");
         }
+        // The dropped copy may still arrive, so its receiver stays guarded.
+        let mut unused_number = None;
+        if let Some(payment) = payment.filter(|p| p.amount_centi > 0) {
+            let station_next = self.meta_u64(K_STATION_NEXT)?;
+            unused_number = payment.number().filter(|n| *n >= station_next);
+            let mut numbering = self.numbering()?;
+            numbering.abandoned(payment, station_next);
+            self.store_numbering(&numbering)?;
+        }
         if !store.abandon(&author, &row.record_hash)? {
             bail!("{short} is not pending; there is nothing to abandon");
+        }
+        if let Some(number) = unused_number {
+            if let Some(note) = self.held_behind(&short, number)? {
+                eprintln!("{note}");
+            }
         }
         // No prune here: the row stays until the next receipt application, so
         // a receipt saying it was admitted after all can still replace the mark.
@@ -3615,7 +3657,8 @@ impl Wallet {
     fn channel_error(&self, e: ChannelClientError) -> anyhow::Error {
         match e {
             ChannelClientError::StaleNonce => {
-                if let Err(e) = self.mark_unknown(UnknownReason::StaleTransportNonce) {
+                // A home already known to be old keeps that reason.
+                if let Err(e) = self.demote(UnknownReason::StaleTransportNonce) {
                     return e;
                 }
                 anyhow!(
@@ -4249,8 +4292,9 @@ impl Wallet {
                     signed,
                     // An abandoned copy already carried can still be admitted.
                     unanswered: matches!(row.acked_outcome, None | Some(AckOutcome::Abandoned)),
-                    // A member cannot abandon a proposal: `sync` did, having
-                    // found that it can no longer be admitted.
+                    // `sync` gave it up as past admission, or the member
+                    // dropped it. Either way only an admission changes what is
+                    // on record.
                     ended: row.record_kind == rrn_ledger::transaction::PROPOSAL_KIND
                         && row.acked_outcome == Some(AckOutcome::Abandoned),
                 });
@@ -5015,7 +5059,7 @@ enum Answers {
 struct Payment {
     signed: Signed,
     unanswered: bool,
-    /// Given up by `sync` as past admission.
+    /// A proposal no longer carried: dead to `sync`, or dropped by the member.
     ended: bool,
 }
 
@@ -5144,7 +5188,7 @@ fn arrived(row: &OutboxRow) -> bool {
 }
 
 /// Whether `row` sits below a restore anchor, where another copy of the key may
-/// have signed: presenting its entry could record an outbox fork.
+/// have signed: a station from before ADR-0052 records that against the member.
 fn below_anchor(row: &OutboxRow, rows: &[OutboxRow]) -> bool {
     rows.iter()
         .any(|r| r.record_kind == ANCHOR_KIND && r.position > row.position)

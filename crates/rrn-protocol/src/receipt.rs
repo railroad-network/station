@@ -55,7 +55,9 @@ pub enum RefusalReason {
     Expired,
     /// The record's `kind` is not one the station admits over DTN.
     UnroutableKind,
-    /// The entry is one side of an outbox fork (ADR-0020 §2 / ADR-0021).
+    /// The entry is one side of an outbox fork. Not issued for a member's entry
+    /// (ADR-0052); kept for a partner station's chain (ADR-0029 §3) and to read
+    /// an older station's answer.
     OutboxFork,
     /// A record content-identical to one already in the log was re-presented as
     /// a *new* admission (the ledger's own duplicate guard fired). Distinct from

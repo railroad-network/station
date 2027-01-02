@@ -314,12 +314,16 @@ impl Wallet {
                 serde_json::from_str(&theirs).context("read the stored refused payments")?,
             );
         }
+        // Before the reset, for a home from before the numbers it signed were
+        // kept: it counts them from the cursor.
+        self.numbers_signed()?;
         // Numbers are counted by a station, and `sync` reads the new one's.
         numbering.cursor = 0;
         self.store_numbering(&numbering)?;
         let mut meta = WalletMeta::new(&self.db);
         meta.delete(K_STATION_URL)?;
         meta.delete(K_LAST_SYNC_AT)?;
+        meta.delete(K_STATION_NEXT)?;
         meta.delete(&previous_station_key(new))?;
         meta.set(K_PAIRED, "no")?;
         meta.set(&previous_station_key(current), "yes")?;

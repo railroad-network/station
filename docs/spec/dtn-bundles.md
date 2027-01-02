@@ -31,9 +31,9 @@ Every signing device keeps its own append-only, hash-chained **outbox**: one
 chain per signing key. Each entry wraps exactly one already-signed application
 record and is itself a `SignedPayload<OutboxEntry>` signed by that device
 (member) key. The chain makes carried records tamper-evident, makes a courier
-that drops an entry leave a detectable **gap**, and makes an owner who signs two
-entries at the same position an **outbox fork** — provable equivocation
-(ADR-0021).
+that drops an entry leave a detectable **gap**. A position is how a record is
+carried, not a promise: two entries at one position are no offence for a member,
+and each record is judged on its own (ADR-0052).
 
 The format carries any signed record. The station admits only some kinds this
 way and refuses the rest `unroutable-kind`; a vouch is one it refuses.
@@ -60,7 +60,8 @@ The carried record travels as the `record_signer` / `record_sig` /
 identifiers:
 
 - **`entry_hash`** = Blake3 of the entry body's canonical bytes. This is what the
-  *next* entry's `prev_hash` chains to, and what fork detection compares.
+  *next* entry's `prev_hash` chains to, and what tells two entries at one
+  position apart.
 - **`record_hash`** = Blake3 of `record_bytes` — the *same* content hash the log
   admits under, so receipts, dedup, and admission all speak one identifier.
 
@@ -72,7 +73,7 @@ identifiers:
    verifies.
 
 `record_signer` need not be `author`. The station judges the record by its
-signer, while chain positions, forks and receipts follow the author: a receiver
+signer, while chain positions and receipts follow the author: a receiver
 carries the payer's certificate-backed proposal this way (ADR-0042).
 
 **Chain validation** (`outbox::validate_chain`) additionally requires positions
@@ -80,7 +81,11 @@ carries the payer's certificate-backed proposal this way (ADR-0042).
 
 **Fork** (`outbox::is_fork`): two *valid* entries, same `author`, same
 `position`, different `entry_hash`. Same position **and** same hash is a
-duplicate (the same entry carried twice), not a fork.
+duplicate (the same entry carried twice), not a fork. A fork in a member's chain
+is two copies of one wallet: the station keeps the first entry it saw at the
+position and admits or refuses each record as it would any other (ADR-0052). A
+fork in a partner station's chain is evidence against that station
+(ADR-0029 §3).
 
 ---
 
@@ -132,14 +137,13 @@ therefore key on `record_hash`, never on `bundle_id`.
 
 Entries from multiple authors may share a bundle. For one author, the carried
 positions must be **non-decreasing** in carriage order — a **gap is legal**
-(partial carriage), and an **equal position is legal** too: both sides of an
-outbox fork (§1), or a byte-identical duplicate, may ride in one bundle, so a
-witness need not split equivocation evidence across bundles and one fork pair
-cannot poison an otherwise-valid bundle. Only a strictly **decreasing** position
+(partial carriage), and an **equal position is legal** too: both sides of a
+fork (§1), or a byte-identical duplicate, may ride in one bundle, so two copies'
+records cannot poison an otherwise-valid bundle. Only a strictly **decreasing** position
 is refused (the courier-reorder tripwire). Signatures are **not** checked at
 decode — this order check is structural hygiene over *claimed* authors, not a
-security boundary; ingest verifies signatures and answers a fork's
-losing side per record (`outbox-fork`, or `known` for a duplicate).
+security boundary; ingest verifies signatures and answers each record on its
+own.
 
 ---
 
@@ -233,7 +237,7 @@ compile until it does.
 | `not-enrolled` | transient | the signer is not enrolled in this community, so it may spend only what it holds and this record would take it below zero; or an unenrolled key presented an `rrn.net.binding` / `rrn.net.sms_binding` (ADR-0038 §3–§4). State-dependent: the record can be admitted after an inflow or after enrollment when presented again |
 | `expired` | final | the proposal had expired by the admission clock (ADR-0022 §4) |
 | `unroutable-kind` | final | the record's `kind` is not one the station admits over DTN (e.g. a certificate *request*, which needs a live signed reply — ADR-0021 §1; or an `rrn.member.enrollment`, which is station-only — ADR-0038 §1) |
-| `outbox-fork` | final | the entry is one side of an outbox fork (ADR-0020 §2 / ADR-0021) |
+| `outbox-fork` | final | **not issued for a member's entry** (ADR-0052). A station from before that decision answers it, and it is kept for a partner station's chain (ADR-0029 §3) |
 | `duplicate` | final | a record content-identical to one already on the log was re-presented as a *new* admission (distinct from the benign `known` outcome) |
 | `tier-unsupported` | final | the record's oracle tier is above what this phase admits — blocked, never clamped (ADR-0011) |
 | `not-proposed` | transient | the referenced transaction is absent from the log — e.g. a confirmation whose proposal has not been admitted yet (couriers must keep outbox order, ADR-0020 §4); it may still arrive |
@@ -270,9 +274,9 @@ ADR-0053 rejects a receipt carrying any slug it does not know.
   envelope. A tampered bundle can corrupt or drop entries — which then fail
   `outbox::validate` at ingest, or show as a chain gap — but can never forge a
   signed record or admission.
-- **Fork = equivocation evidence.** An outbox fork (`is_fork`) is a signed,
-  self-incriminating pair: two entries the same key signed at one position. It
-  is the evidence primitive ADR-0021 turn into an automatic dispute.
+- **A position used twice is no offence.** A member who means to cheat uses two
+  positions. What stops a second commitment is the payment number, a
+  certificate's cap and the log knowing a record it already holds (ADR-0052).
 - **`bundle_id` is unstable by design.** It names a carriage unit, not content;
   never use it to identify or dedup a record. `record_hash` is the content
   identifier.

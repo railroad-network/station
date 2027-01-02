@@ -42,7 +42,7 @@
 //! - **The activity structure is fixed; the seed varies keypairs, content-id
 //!   ordering, and the mock-carrier fault pattern.** The scenario is a fixed matrix
 //!   rather than a randomly drawn one, so the exact-count invariants (one planted
-//!   double-spend, one fork) stay assertable; every invariant nonetheless holds for
+//!   double-spend) stay assertable; every invariant nonetheless holds for
 //!   any seed, which is assertion 9's property.
 //! - **Not exercised here (covered elsewhere or out of scope):** disputes
 //!   (rrn-dispute has its own suites), payment requests (the receiver-side floor
@@ -242,7 +242,7 @@ impl Outboxes {
 }
 
 /// A signed outbox entry authored by member `i` at an explicit position — for the
-/// fork and gap cases, which need control of the outbox position independent of
+/// reused-position and gap cases, which need control of the outbox position independent of
 /// the contiguous chain the [`Outboxes`] helper builds.
 fn raw_entry<T: Clone + Into<dcbor::CBOR>>(
     cast: &Cast,
@@ -676,7 +676,7 @@ async fn run_and_assert(seed: u64) -> Hash {
     narrate(
         "\n[T1] Connectivity lost. 72 simulated hours of activity flow over offline channels:\n\
          courier bundles (with gaps, duplication, loss), a paper leg, and a mock-LoRa leg —\n\
-         plus a planted cert double-spend, an outbox fork, a floor bounce, and adversarial inputs.",
+         plus a planted cert double-spend, a reused outbox position, a floor bounce, and adversarial inputs.",
     );
     let outage_start = h.now();
     h.clock.set(outage_start); // (outage begins; the station keeps running LAN-less)
@@ -705,8 +705,8 @@ async fn run_and_assert(seed: u64) -> Hash {
     // -- Operator cert flow: an at-cap spend, and the planted DOUBLE-SPEND. ----
     outage_cert_flow(&mut h).await;
 
-    // -- The planted OUTBOX FORK (member 7). ----------------------------------
-    outage_fork_leg(&mut h).await;
+    // -- Two copies of one wallet use one outbox position (member 13). ---------
+    outage_reused_position_leg(&mut h).await;
 
     // -- The engineered FLOOR BOUNCE (member 5, still settled at -1700). -------
     outage_floor_bounce(&mut h).await;
@@ -780,7 +780,6 @@ async fn run_and_assert(seed: u64) -> Hash {
     let db_path = h.db_path.clone();
     let admitted_hashes = h.admitted_hashes.clone();
     let operator_addr = h.cast.addr(0);
-    let forker_addr = h.cast.addr(13);
     let socket = h.station.socket_path().to_path_buf();
     h.station.shutdown().await;
     assert!(
@@ -798,8 +797,8 @@ async fn run_and_assert(seed: u64) -> Hash {
     narrate("  [4] floor invariant: held at every log prefix, for every participant.");
     assert_escrow_honored(&db_path); // assertion 5
     narrate("  [5] escrow honored: no cert overspent; the at-cap spend consumed to cap.");
-    assert_exactly_the_planted_equivocations(&db_path, operator_addr, forker_addr); // assertion 6
-    narrate("  [6] equivocation: exactly the planted double-spend + fork were recorded.");
+    assert_exactly_the_planted_equivocations(&db_path, operator_addr); // assertion 6
+    narrate("  [6] equivocation: exactly the planted double-spend was recorded.");
     assert_windows_respected(&db_path); // assertion 7
     narrate("  [7] windows: no transaction settled before confirmation admission + window.");
     assert_no_phantom_admissions(&db_path, &admitted_hashes); // assertion 8
@@ -1108,36 +1107,26 @@ async fn cert_spend(h: &mut Harness, cert: &(CertId, i64), to: usize, amount: i6
     }
 }
 
-/// The planted outbox fork: member 13 (who authors nothing else, so position 0 is
-/// pristine) signs two DIFFERENT records at the same outbox position 0. The first
-/// (a real payment) is admitted and settles; the second is refused `outbox-fork`,
-/// and the station records exactly one outbox-fork equivocation (ADR-0021 §5).
-async fn outage_fork_leg(h: &mut Harness) {
-    const FORKER: usize = 13;
+/// Member 13 (who authors nothing else, so position 0 is pristine) signs two
+/// different payments at the same outbox position 0, as two copies of one wallet
+/// would. Each is judged on its own (ADR-0052): both are admitted and settle, and
+/// nothing is recorded against member 13.
+async fn outage_reused_position_leg(h: &mut Harness) {
+    const TWO_COPIES: usize = 13;
     h.clock.advance(OUTAGE_SECS / 12);
     let expires = START + 100 * OUTAGE_SECS;
     let zero = Hash::from_bytes([0u8; 32]);
 
-    // Chain A: the honest payment, member 13 -> 8, 300.
-    let prop_a = h.proposal(FORKER, 8, 300, expires);
-    let conf_a = h.confirmation(8, &prop_a);
-    let e_a = raw_entry(&h.cast, FORKER, 0, zero, &prop_a, h.now());
-    let e_a_conf = h.outboxes.wrap(&h.cast, 8, &conf_a, h.now());
-    let r1 = h.submit(&[e_a, e_a_conf]).await;
-    h.reconcile("fork: chain A", &r1, &[Expect::Admit, Expect::Admit]);
-    h.bump_nonce(FORKER);
-    h.expect_balance(FORKER, 8, 300);
-
-    // Chain B: a conflicting record at the SAME outbox position 0 (member 13 -> 9,
-    // 250, a distinct proposal). Refused as an outbox fork.
-    let prop_b = h.proposal(FORKER, 9, 250, expires); // nonce 1, but rejected before the engine
-    let e_b = raw_entry(&h.cast, FORKER, 0, zero, &prop_b, h.now());
-    let r2 = h.submit(&[e_b]).await;
-    h.reconcile(
-        "fork: chain B",
-        &r2,
-        &[Expect::Refuse(RefusalReason::OutboxFork)],
-    );
+    for (label, payee, amount) in [("first copy", 8, 300), ("second copy", 9, 250)] {
+        let prop = h.proposal(TWO_COPIES, payee, amount, expires);
+        let conf = h.confirmation(payee, &prop);
+        let e = raw_entry(&h.cast, TWO_COPIES, 0, zero, &prop, h.now());
+        let e_conf = h.outboxes.wrap(&h.cast, payee, &conf, h.now());
+        let r = h.submit(&[e, e_conf]).await;
+        h.reconcile(label, &r, &[Expect::Admit, Expect::Admit]);
+        h.bump_nonce(TWO_COPIES);
+        h.expect_balance(TWO_COPIES, payee, amount);
+    }
 }
 
 /// Member 5, still settled at -1700, proposes a debit that would breach the floor.
@@ -1370,40 +1359,19 @@ fn assert_escrow_honored(db_path: &Path) {
     );
 }
 
-/// Assertion 6: EXACTLY the planted double-spend and fork produced equivocation
-/// records — one cert-overspend attributed to the operator, one outbox-fork
-/// attributed to the forker — and nothing else.
-fn assert_exactly_the_planted_equivocations(db_path: &Path, operator: Address, forker: Address) {
+/// Assertion 6: EXACTLY the planted double-spend produced an equivocation record,
+/// one cert-overspend attributed to the operator, and nothing else.
+fn assert_exactly_the_planted_equivocations(db_path: &Path, operator: Address) {
     let db = Database::open(db_path).unwrap();
     let snapshot = LedgerSnapshot::derive(&AppendLog::new(&db), &station_pk(db_path)).unwrap();
-    let mut cert_overspend = 0;
-    let mut outbox_fork = 0;
-    for rec in snapshot.equivocations() {
-        match rec.payload.basis {
-            EquivocationBasis::CertOverspend => {
-                cert_overspend += 1;
-                assert_eq!(
-                    rec.payload.member, operator,
-                    "the cert-overspend equivocation must be attributed to the operator"
-                );
-            }
-            EquivocationBasis::OutboxFork => {
-                outbox_fork += 1;
-                assert_eq!(
-                    rec.payload.member, forker,
-                    "the outbox-fork equivocation must be attributed to the forker"
-                );
-            }
-            EquivocationBasis::CertReturn => panic!("no cert-return equivocation was planted"),
-        }
-    }
+    let recorded: Vec<_> = snapshot
+        .equivocations()
+        .map(|rec| (rec.payload.member, rec.payload.basis))
+        .collect();
     assert_eq!(
-        cert_overspend, 1,
+        recorded,
+        [(operator, EquivocationBasis::CertOverspend)],
         "exactly one cert-overspend equivocation (the planted double-spend)"
-    );
-    assert_eq!(
-        outbox_fork, 1,
-        "exactly one outbox-fork equivocation (the planted fork)"
     );
 }
 

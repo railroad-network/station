@@ -538,14 +538,7 @@ station refuses *for now* (a confirmation that arrived before its payment) stays
 pending and is retried on the next submit; `rrn wallet show --pending` says why.
 A refused ordinary payment is closed instead; a certificate payment (the
 payer's, or the copy its receiver carries) or the confirmation of a payment
-request stays pending. An `outbox-fork` refusal means another copy of the key
-signed at that position. When `rrn wallet submit` is told so, a confirmation is
-closed and has to be signed again, and a receiver's carried copy is kept but not
-sent again. A fetched or carried receipt cannot say whose entry was refused, so
-it leaves a confirmation pending. If `rrn wallet sync` then warns of another copy
-or lists that record, abandon it and confirm again; otherwise `rrn wallet submit`
-settles it. A member who only uses couriers ends it with `rrn wallet abandon
-<hash>`. The wallet says what to do. See the note on refused
+request stays pending. See the note on refused
 payments in §6.2.
 `rrn wallet pay` warns when an earlier payment to the same member has no
 confirmation it knows of, naming the amount, memo and date, and signs all the
@@ -600,6 +593,8 @@ spend against the certificate, and a spend past what the return declared is
 recorded as equivocation against them.
 Upgrade the station before the wallets: a restored or moved wallet re-anchors
 only on an answer that names the writer, which an older station does not give.
+An older station also still records two records at one outbox position as
+equivocation, which a newer wallet no longer steers around (ADR-0052).
 A wallet home that has already signed is treated as restored the first time
 the upgraded `rrn wallet` opens it, so the member reaches the writer once and
 runs `rrn wallet sync` before signing again (a paper-only member included), and
@@ -626,10 +621,35 @@ backup, however they restore it, they reach the writer and run
 asks. This works on every filesystem: if the station has seen newer records
 from this key than the restored chain holds, the wallet finds itself behind the
 station, stops, and re-anchors on the station's head at the next `sync`, so a
-restore can take two. Signing before that sync can fork the chain, which the
-station records as equivocation. Restore only once everything the old copy
-signed has reached the station: records it signed that are still being carried
-on paper, radio or SMS are invisible to the station and to the wallet.
+restore can take two. Restore only once everything the old copy signed has
+reached the station: records it signed that are still being carried on paper,
+radio or SMS are invisible to the station and to the wallet, so a bill paid
+again can be paid twice.
+
+**If a wallet is used from two copies.** It is no offence: each record is judged
+on its own, whichever copy signed it (ADR-0052). `rrn wallet sync` says so when
+it finds that another copy has signed, by an entry in the outbox chain that
+this wallet did not sign, or a payment number it did not use, such as a payment
+from the member's phone. For an entry it asks for a second `sync` before it
+signs again, and certificates held there can then only be returned. It lists
+the payments still queued. From then on `rrn wallet abandon <hash>` stops
+sending an ordinary one, for when the other copy has already paid that bill. A
+copy already handed to a courier can still arrive, so until it is settled the
+wallet signs that receiver only a payment that excludes it. `abandon` also
+names any payments queued after it that can be refused for it.
+
+What to tell members:
+
+- **Use your wallet on one device.** Two copies can have payments refused, can
+  cost a laptop the use of its certificates, and can pay one bill twice. A
+  certificate used from both copies can still cost your standing (§6.1).
+- **A member who wants offline credit keeps the wallet on the laptop**, not on
+  the phone: only the laptop can spend a certificate.
+- **If the wallet says another copy has signed and it was not you**, someone
+  else has your key. Tell your operator now, who ends it (§4.3). The station
+  does not freeze it for you.
+- **The warning can be missing.** It does not find every other copy, and a
+  member who only uses paper never gets it.
 
 The wallet also notices a restore by itself. For each key, it records the
 latest outbox position on this machine outside every wallet home, in a small
@@ -1008,9 +1028,8 @@ get past the phone's lock or break into it counts as yes.
 
 - **No:** the member recovers the same key and pairs again, and keeps their
   address, balance and standing. From a laptop, first make sure everything the
-  old one signed has reached the station: a record still on paper or radio that
-  arrives after the new laptop has signed counts as signing twice, which zeroes
-  standing (§2.4). If that cannot be known, retire the key instead. The stolen
+  old one signed has reached the station: a payment still on paper or radio can
+  be made again from the new laptop, and then paid twice (§2.4). The stolen
   copy stays a copy of their key: if they later learn it was opened, retire the
   key then.
 - **Yes:** do not recover and pair that key again. Retire it and start a new
@@ -1952,17 +1971,18 @@ members; four hours. Take a `station backup` first.
 
 **The adversary's brief** (choose two or three; the software should catch every one):
 
-1. Spend from two copies of one wallet, with a throwaway identity: the penalty
-   is real. Before the cut, the throwaway makes one payment and runs
-   `rrn wallet submit`. Then put a copy of its `member.rrnwallet` on a second
-   laptop, run `rrn wallet init --station <rrn1…> --restore <copy>` and
-   `rrn wallet pair --url <host:port>`, confirm the pair, and run
-   `rrn wallet sync`. During the
-   outage, sign one payment on each laptop and send both to the station.
-   Expect: the one that arrives second is refused `outbox-fork`, the member's
-   standing drops to nothing, and a jury case opens. Going over a
-   certificate's limit cannot be drilled this way: `rrn wallet` refuses to
-   sign it.
+1. Pay from two copies of one wallet, with a throwaway identity: no penalty,
+   and the payment number still holds. Before the cut, the throwaway makes one
+   payment and runs `rrn wallet submit`. Then put a copy of its
+   `member.rrnwallet` on a second laptop, run `rrn wallet init --station
+   <rrn1…> --restore <copy>` and `rrn wallet pair --url <host:port>`, confirm
+   the pair, and run `rrn wallet sync`. During the outage, sign one payment on
+   each laptop and send both to the station. Expect: each is judged on its own.
+   Both used the same payment number, so the one that arrives second is refused
+   `nonce-gap`; the member's standing is unchanged and no case opens.
+   `rrn wallet sync` on that laptop then says another copy of the key has
+   signed. Going over a certificate's limit, which is still punished, cannot be
+   drilled this way: `rrn wallet` refuses to sign it.
 2. Lose one member's sheet on the way (expect: the others land; that member's
    `rrn wallet status` still lists the sheet, and they export again).
 3. Re-scan the same sheet twice (expect: same receipt, nothing double-counted).
@@ -1979,8 +1999,8 @@ outcome. Afterwards verify with the steward:
   members; the harness's `assert_conservation` is the software version);
 - no record was silently lost — everything on the log sheet has a receipt or a
   known re-send;
-- the two-copy spend, if you planted it, was flagged
-  (`rrn dispute equivocation list`), and nothing honest was;
+- the two-copy payment, if you planted it, cost nobody their standing, and no
+  case was opened for it (`rrn dispute equivocation list`);
 - no settlement happened before its window elapsed from *arrival*;
 - the ceremony completed with the holders you actually had.
 

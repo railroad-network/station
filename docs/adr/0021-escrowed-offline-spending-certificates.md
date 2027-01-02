@@ -228,3 +228,9 @@ The voucher container is now version 2, without the `history` field. A version 1
 voucher is still read, and its history is ignored. The consequence above about
 presented history, and demanding the spender's outbox segment, no longer apply
 to vouchers.
+
+## Amended by ADR-0052 (Accepted, 2027-01-01)
+
+[ADR-0052](0052-an-outbox-position-is-not-a-promise.md) ends the penalty decision 5
+extends to an outbox-chain fork, for a member's chain. The overspend rule and
+its penalty are unchanged.

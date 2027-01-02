@@ -353,6 +353,13 @@ carried bundle to its reader, and a sealed delivery holds one member's entries.
 operator socket and paired channel, and on federation's direct TCP method. The
 carriers do not seal yet.
 
+## Amended by ADR-0052 (Accepted, 2027-01-01)
+
+[ADR-0052](0052-an-outbox-position-is-not-a-promise.md) withdraws the part of decision 2
+that made a member's two outbox entries at one position provable equivocation.
+The chain still makes a carried bundle tamper-evident and a suppressed entry
+visible, but a position promises nothing and no record is refused for it.
+
 ## Amended by ADR-0053 (Accepted, 2027-01-01)
 
 [ADR-0053](0053-a-receipt-is-read-as-the-station-signed-it.md) says how §3's
