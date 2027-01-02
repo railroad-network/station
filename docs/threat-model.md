@@ -4776,7 +4776,7 @@ either argument: the caller checks that. The work grows in step with the size of
 the two Charters, which a hostile station chooses.
 
 The phone app calls both. It offers to co-sign or vote on an amendment only when
-this comparison could be made, the amendment can still take effect, and the
+this comparison could be made, the amendment is one that can take effect, and the
 Charter it replaces is the one in force.
 
 *Residual:* which Charter is in force is the station's word, which nothing on the

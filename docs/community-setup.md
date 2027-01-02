@@ -993,8 +993,8 @@ means the Charter names it as a founder and fewer than three members are
 established. No tool writes a Charter amendment. Where one is on the station, the
 app lists what it changes above the author's words, and members co-sign and vote
 on it there. It offers neither when it cannot make that list, when the amendment
-can no longer take effect, or when the Charter it replaces is no longer the one
-in force. For disputes, see *A disputed payment* in Part 5.
+can never take effect, or when the Charter it replaces is no longer the one in
+force. For disputes, see *A disputed payment* in Part 5.
 
 ---
 
