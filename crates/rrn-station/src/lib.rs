@@ -71,6 +71,7 @@ pub mod sms;
 pub mod station;
 pub mod storage;
 pub mod transaction_view;
+pub mod trouble;
 pub mod vouch_view;
 
 /// The release and the commit this build came from.

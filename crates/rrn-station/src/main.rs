@@ -658,7 +658,11 @@ fn cmd_run(data_dir: &std::path::Path) -> Result<()> {
             passphrase,
             clock: Clock::system(),
         })
-        .await?;
+        .await
+        .map_err(|error| {
+            let volumes = rrn_station::station::volumes_of(data_dir);
+            rrn_station::trouble::blame_the_disk(error, &volumes)
+        })?;
 
         wait_for_shutdown().await;
         station.shutdown().await;

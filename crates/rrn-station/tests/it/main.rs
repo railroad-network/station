@@ -44,5 +44,6 @@ mod rpc_channel;
 #[cfg(unix)]
 mod settlement_windows;
 mod sms_carrier;
+mod trouble;
 mod two_station_e2e;
 mod version;

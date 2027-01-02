@@ -762,6 +762,8 @@ pub struct Core {
     /// live reachability. Purely derived degradation-legibility state.
     connectivity: Option<std::sync::Arc<crate::gossip::ConnectivityState>>,
     last_backup_path: Option<PathBuf>,
+    volumes: Vec<PathBuf>,
+    out_of_room_at: Option<i64>,
     /// The wake channel to the Reticulum DTN outbound loop. `Some` only
     /// when a DTN transport is configured (`[lora] adapter_script` set); `None`
     /// otherwise — the `dtn_push` RPC then refuses rather than queue a push
@@ -824,6 +826,8 @@ impl Core {
             dtn_receipt_retention_secs: DEFAULT_RECEIPT_RETENTION_SECS,
             connectivity: None,
             last_backup_path: None,
+            volumes: Vec::new(),
+            out_of_room_at: None,
             dtn_outbound: None,
             binding_dir: None,
             restore_review_dir: None,
@@ -934,6 +938,28 @@ impl Core {
         self
     }
 
+    /// Has `status` watch the room left on the volumes of `dirs`.
+    pub fn with_volumes(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.volumes = dirs;
+        self
+    }
+
+    fn note_if_out_of_room(&mut self, cause: &str) {
+        if crate::trouble::is_out_of_room(cause) {
+            self.out_of_room_at = Some(self.clock.now());
+        }
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        let now = self.clock.now();
+        let mut warnings = crate::trouble::standing(&self.db, now, self.role, &self.volumes);
+        warnings.extend(self.out_of_room_at.map(crate::trouble::failed_write));
+        if self.awaits_restore_review() {
+            warnings.insert(0, crate::trouble::RESTORE_NOT_REVIEWED.to_string());
+        }
+        warnings
+    }
+
     /// Spawns the core on a dedicated thread and returns a handle to it.
     ///
     /// If a command handler panics, the core answers that caller, stops, and then
@@ -1016,6 +1042,16 @@ impl Core {
                 // the reply names what happened instead of "core dropped reply".
                 match std::panic::catch_unwind(AssertUnwindSafe(|| self.handle_call(&request))) {
                     Ok(result) => {
+                        // `backup_export` writes wherever the operator points it,
+                        // which says nothing about the station's own disk.
+                        if let Some(cause) = result
+                            .as_ref()
+                            .err()
+                            .and_then(Refusal::fault)
+                            .filter(|_| request.method != "backup_export")
+                        {
+                            self.note_if_out_of_room(cause);
+                        }
                         let _ = reply.send(result.map_err(Into::into));
                     }
                     Err(payload) => {
@@ -1117,6 +1153,7 @@ impl Core {
                         // Nothing goes back to the sender to say why, so log it
                         // (a transient DB error must not vanish silently).
                         tracing::warn!(error = %e, "a carried delivery was not ingested");
+                        self.note_if_out_of_room(&e.to_string());
                         Vec::new()
                     });
                 let _ = reply.send(answers);
@@ -1448,6 +1485,7 @@ impl Core {
 
         ok(&rpc::StatusResult {
             address: self.wallet.address.to_string(),
+            warnings: self.warnings(),
             version: Some(crate::VERSION.to_string()),
             community: VOUCH_COMMUNITY.to_string(),
             bootstrap_in_grace: established < threshold,
@@ -7087,6 +7125,7 @@ impl Core {
         // could not record — surface it as unavailable so the mobile retries.
         if let Err(e) = self.paired.save() {
             tracing::error!(error = %e, "failed to persist mobile request nonce");
+            self.note_if_out_of_room(&format!("{e:#}"));
             return Err(ChannelError::Unavailable);
         }
         Ok((envelope, binding))
@@ -7196,6 +7235,7 @@ impl Core {
                         %cause,
                         "the station failed a member's request"
                     );
+                    self.note_if_out_of_room(cause);
                 }
                 ResponseEnvelope::err(binding, refusal)
             }
