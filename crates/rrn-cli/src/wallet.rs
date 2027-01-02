@@ -3424,6 +3424,7 @@ impl Wallet {
                 record_hash: r.record_hash,
                 record_kind: r.record_kind.clone(),
                 what: what_was_sent(r),
+                carried: is_carried(r),
                 fate: Fate::Unanswered,
                 status_line: None,
             })
@@ -3728,7 +3729,7 @@ impl Wallet {
             }
             .filter(|_| held.is_none())
             .and_then(RefusalReason::from_slug)
-            .map(refusal_words);
+            .map(|reason| refusal_words(reason, is_carried(r)));
             let (disposition, shown) = match held {
                 Some(held) => (held.clone(), held),
                 None => (disposition, shown),
@@ -4169,7 +4170,7 @@ impl Wallet {
                             format!(
                                 "{}. It stays pending and is retried on the next submit — run \
                                  `rrn wallet abandon {short}` if it can never succeed",
-                                refusal_words(*reason)
+                                refusal_words(*reason, carried.contains_key(&record_hash))
                             )
                         };
                         eprintln!("{short}: refused for now ({}); {next}", reason.as_slug());
@@ -4193,7 +4194,7 @@ impl Wallet {
                                     "{}: refused ({}): {}",
                                     short_hex(&record_hash),
                                     reason.as_slug(),
-                                    refusal_words(reason)
+                                    refusal_words(reason, carried.contains_key(&record_hash))
                                 );
                             }
                         }
@@ -5515,6 +5516,7 @@ struct Sent {
     record_hash: [u8; 32],
     record_kind: String,
     what: String,
+    carried: bool,
     fate: Fate,
     status_line: Option<String>,
 }
@@ -5545,13 +5547,17 @@ impl Sent {
                 format!(
                     "refused for now ({}): {}. It stays in your outbox",
                     reason.as_slug(),
-                    refusal_words(reason)
+                    refusal_words(reason, self.carried)
                 ),
             ),
             Fate::RefusedDropped(reason) => (
                 "refused",
                 Some(reason),
-                format!("refused ({}): {}", reason.as_slug(), refusal_words(reason)),
+                format!(
+                    "refused ({}): {}",
+                    reason.as_slug(),
+                    refusal_words(reason, self.carried)
+                ),
             ),
             Fate::Unanswered => (
                 "unanswered",
@@ -5613,7 +5619,14 @@ fn what_was_sent(row: &OutboxRow) -> String {
     if let Some(tx_id) = confirmed_id(row) {
         return format!("your confirmation of {tx_id}");
     }
-    format!("your {}", row.record_kind)
+    let noun = match row.record_kind.as_str() {
+        rrn_ledger::dispute::DISPUTE_KIND => "dispute",
+        rrn_ledger::dispute::DISPUTE_RESPONSE_KIND => "answer to a dispute",
+        "rrn.gov.vote" => "vote",
+        "rrn.credit.cert_return" => "return of a certificate",
+        other => other,
+    };
+    format!("your {noun}")
 }
 
 fn is_carried(row: &OutboxRow) -> bool {
@@ -5711,9 +5724,19 @@ fn signed_facts(row: &OutboxRow, proposal: &TransactionProposal) -> Signed {
     }
 }
 
-fn refusal_words(reason: RefusalReason) -> &'static str {
+fn refusal_words(reason: RefusalReason, carried: bool) -> &'static str {
     use RefusalReason as R;
     match reason {
+        R::DebtFloor if carried => "it would leave the payer owing more than this community allows",
+        R::NotEnrolled if carried => {
+            "the payer is not enrolled here, so may spend only what they hold"
+        }
+        R::NonceGap if carried => "it is out of order with the payer's other payments",
+        R::CertUnknown if carried => "the station issued the payer no such certificate",
+        R::CertOverspent if carried => {
+            "it is more than the payer's certificate had left, which the station records \
+             against the payer"
+        }
         R::NotConfirmed => {
             "the station has no payment here to dispute: it is not confirmed yet, is already \
              disputed, or has settled or been cancelled (`rrn wallet transactions` shows which, \
@@ -5765,8 +5788,8 @@ fn refusal_words(reason: RefusalReason) -> &'static str {
         R::OutboxFork => "another copy of your key signed at the same place",
         R::Duplicate => "the station already holds the same record",
         R::TierUnsupported => "the amount is more than this community can take yet",
-        R::NotProposed => "the station has not received the payment it confirms yet",
-        R::TransactionClosed => "the payment it confirms is no longer open",
+        R::NotProposed => "the station does not have the payment this is about",
+        R::TransactionClosed => "the payment this is about is no longer open",
         R::Tier2Stake => "you do not yet have the standing to confirm a payment this large",
         R::CertMisuse => "a certificate cannot be used for this",
         R::CertUnknown => "the station issued you no such certificate",

@@ -5926,8 +5926,14 @@ async fn an_overspent_certificate_tells_the_receiver_they_are_not_paid() {
     o.confirm(&voucher).await;
     courier_delivers(&o.h, &hidden).await;
 
-    let said = wsaid(&o.receiver, &["submit"]).await;
+    let receiver = o.receiver.clone();
+    let (_, listed, said) =
+        tokio::task::spawn_blocking(move || run_wallet(&receiver, Some(PASS), &["submit"]))
+            .await
+            .unwrap();
 
+    assert!(listed.contains("against the payer"), "got: {listed}");
+    assert!(!listed.contains("against you"), "got: {listed}");
     assert!(said.contains("have not been paid"), "got: {said}");
     assert!(said.contains("cert-overspent"), "got: {said}");
     assert!(!said.contains("since"), "got: {said}");

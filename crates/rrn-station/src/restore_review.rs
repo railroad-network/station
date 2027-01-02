@@ -20,7 +20,7 @@ use rrn_governance::charter::root_founder_charter;
 use rrn_governance::tally::effective_charter;
 use rrn_identity::address::Address;
 use rrn_ledger::cache::ledger;
-use rrn_ledger::enrollment::{EnrollmentRecord, ENROLLMENT_KIND};
+use rrn_ledger::enrollment::{EnrollmentBasis, EnrollmentRecord, ENROLLMENT_KIND};
 use rrn_ledger::state::TransactionState;
 use rrn_ledger::transaction::TransactionId;
 use rrn_storage::db::Database;
@@ -47,40 +47,36 @@ struct Review {
     backup_taken_at: Option<i64>,
     newest_record_at: Option<i64>,
     shut_out_before: BTreeMap<String, ShutOut>,
-    #[serde(default)]
-    came_with: BTreeMap<String, ShutOut>,
-    #[serde(default)]
-    earlier_archives: Vec<Archive>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Archive {
-    taken_at: Option<i64>,
-    shut_out: BTreeMap<String, ShutOut>,
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct ShutOut {
     unpaired: bool,
     ended: Option<Ending>,
     /// Paired, but for its money only: a full pairing would be more.
     #[serde(default)]
     money_only: bool,
+    /// When each of the above last happened. A pairing or enrollment made
+    /// later answers it, so a time nobody recorded is the latest there is.
+    #[serde(default = "not_recorded")]
+    unpaired_at: i64,
+    #[serde(default = "not_recorded")]
+    ended_at: i64,
+    #[serde(default = "not_recorded")]
+    money_only_at: i64,
+}
+
+fn not_recorded() -> i64 {
+    i64::MAX
 }
 
 impl ShutOut {
-    fn beyond(mut self, archive: &ShutOut) -> ShutOut {
-        self.unpaired &= !archive.unpaired;
-        self.money_only &= !archive.money_only;
-        if self.ended == archive.ended {
-            self.ended = None;
-        }
-        self
-    }
-
     fn merge(&mut self, other: ShutOut) {
         self.unpaired |= other.unpaired;
         self.money_only |= other.money_only;
+        self.unpaired_at = self.unpaired_at.max(other.unpaired_at);
+        self.ended_at = self.ended_at.max(other.ended_at);
+        self.money_only_at = self.money_only_at.max(other.money_only_at);
         // A restore brings back the retirement under a fake revocation, and
         // the files it leaves then show only that.
         if !matches!(self.ended, Some(Ending::RevokeFake)) {
@@ -100,6 +96,9 @@ struct ActingKey {
     fake: bool,
     paired: bool,
     money_only: bool,
+    paired_at: i64,
+    /// When the key was last enrolled by someone's choice, unless ended since.
+    enrolled_at: Option<i64>,
     last_seen: Option<i64>,
 }
 
@@ -134,125 +133,93 @@ pub(crate) fn prepare(
     let db = Database::open(&staging.join(DB_FILE)).context("open the restored ledger")?;
     let newest_record_at = AppendLog::new(&db).tail()?.map(|entry| entry.created_at);
 
-    let earlier = load(dest).unwrap_or_else(|e| {
-        tracing::warn!("the earlier review could not be read: {e:#}");
-        None
-    });
     let mut review = Review {
         station: station.to_string(),
         backup_taken_at,
         newest_record_at,
         shut_out_before: BTreeMap::new(),
-        came_with: shut_out_by(staging, station),
-        earlier_archives: Vec::new(),
     };
-    let mut on_dest = shut_out_by(dest, station);
-    if let Some(earlier) = earlier {
-        for (address, seen) in &mut on_dest {
-            if let Some(had) = earlier.came_with.get(address) {
-                *seen = std::mem::take(seen).beyond(had);
-            }
-        }
-        review.shut_out_before = earlier.shut_out_before;
-        review.earlier_archives = earlier.earlier_archives;
-        review.earlier_archives.push(Archive {
-            taken_at: earlier.backup_taken_at,
-            shut_out: earlier.came_with,
-        });
+    match load(dest) {
+        Ok(Some(earlier)) => review.shut_out_before = earlier.shut_out_before,
+        Ok(None) => {}
+        Err(e) => tracing::warn!("the earlier review could not be read: {e:#}"),
     }
-    for (address, seen) in on_dest {
-        review
-            .shut_out_before
-            .entry(address)
-            .or_default()
-            .merge(seen);
-    }
+    review.add_shut_out_by(dest, station);
     Ok(serde_json::to_vec_pretty(&review)?)
 }
 
-/// Every key the station files in `dir` have unpaired or ended, whether or not
-/// the ledger there knows it: a later restore of a newer archive may. A file
-/// that cannot be read may be why the operator restores, so it does not stop
-/// the restore.
-fn shut_out_by(dir: &Path, station: Address) -> BTreeMap<String, ShutOut> {
-    let mut shut_out: BTreeMap<String, ShutOut> = BTreeMap::new();
-    let mut mark = |address: &str, seen: ShutOut| {
-        shut_out.entry(address.to_string()).or_default().merge(seen);
-    };
-    match PairedMobiles::load(dir) {
-        Ok(paired) => {
-            for address in paired.unpaired() {
-                mark(
-                    address,
-                    ShutOut {
-                        unpaired: true,
-                        ..ShutOut::default()
-                    },
-                );
-            }
-            for mobile in paired.list().into_iter().filter(|m| m.money_only) {
-                mark(
-                    &mobile.address,
-                    ShutOut {
-                        money_only: true,
-                        ..ShutOut::default()
-                    },
-                );
-            }
-        }
-        Err(e) => tracing::warn!("a paired list could not be read: {e:#}"),
-    }
-    let db_path = dir.join(DB_FILE);
-    if !db_path.exists() {
-        return shut_out;
-    }
-    let mut read = || -> Result<()> {
-        let db = Database::open(&db_path)?;
-        let snapshot = ledger(&db, station.public_key())?;
-        for entry in AppendLog::new(&db).iter_kinds(1, &[ENROLLMENT_KIND]) {
-            let Ok(record) = from_canonical_bytes::<EnrollmentRecord>(&entry?.payload.bytes) else {
-                continue;
-            };
-            let Some(ending) = ended(snapshot.enrollments(), &record.member) else {
-                continue;
-            };
-            let ended = Some(if ending.how == "revoked_fake" {
-                Ending::RevokeFake
-            } else {
-                Ending::Retire
-            });
-            mark(
-                &record.member.to_string(),
-                ShutOut {
-                    ended,
-                    ..ShutOut::default()
-                },
-            );
-        }
-        Ok(())
-    };
-    if let Err(e) = read() {
-        tracing::warn!("a ledger could not be read: {e:#}");
-    }
-    shut_out
-}
-
 impl Review {
-    fn marks(&self) -> BTreeMap<String, ShutOut> {
-        let mut marks = self.shut_out_before.clone();
-        let newer = self.earlier_archives.iter().filter(|archive| {
-            match (archive.taken_at, self.backup_taken_at) {
-                (Some(other), Some(this)) => other > this,
-                _ => true,
+    fn mark(&mut self, address: &str, seen: ShutOut) {
+        self.shut_out_before
+            .entry(address.to_string())
+            .or_default()
+            .merge(seen);
+    }
+
+    /// Marks every key the station files now in `dir` have unpaired or ended,
+    /// whether or not the ledger being restored knows it: a later restore of a
+    /// newer archive may. A file that cannot be read may be why the operator
+    /// restores, so it does not stop the restore.
+    fn add_shut_out_by(&mut self, dir: &Path, station: Address) {
+        match PairedMobiles::load(dir) {
+            Ok(paired) => {
+                for (address, at) in paired.unpaired() {
+                    self.mark(
+                        address,
+                        ShutOut {
+                            unpaired: true,
+                            unpaired_at: at.unwrap_or_else(not_recorded),
+                            ..ShutOut::default()
+                        },
+                    );
+                }
+                for mobile in paired.list().into_iter().filter(|m| m.money_only) {
+                    self.mark(
+                        &mobile.address,
+                        ShutOut {
+                            money_only: true,
+                            money_only_at: mobile.paired_at,
+                            ..ShutOut::default()
+                        },
+                    );
+                }
             }
-        });
-        for (address, seen) in newer.flat_map(|archive| &archive.shut_out) {
-            marks
-                .entry(address.clone())
-                .or_default()
-                .merge(seen.clone());
+            Err(e) => tracing::warn!("the replaced paired list could not be read: {e:#}"),
         }
-        marks
+        let db_path = dir.join(DB_FILE);
+        if !db_path.exists() {
+            return;
+        }
+        let mut read = || -> Result<()> {
+            let db = Database::open(&db_path)?;
+            let snapshot = ledger(&db, station.public_key())?;
+            for entry in AppendLog::new(&db).iter_kinds(1, &[ENROLLMENT_KIND]) {
+                let Ok(record) = from_canonical_bytes::<EnrollmentRecord>(&entry?.payload.bytes)
+                else {
+                    continue;
+                };
+                let Some(ending) = ended(snapshot.enrollments(), &record.member) else {
+                    continue;
+                };
+                let how = Some(if ending.how == "revoked_fake" {
+                    Ending::RevokeFake
+                } else {
+                    Ending::Retire
+                });
+                self.mark(
+                    &record.member.to_string(),
+                    ShutOut {
+                        ended: how,
+                        ended_at: ending.at,
+                        ..ShutOut::default()
+                    },
+                );
+            }
+            Ok(())
+        };
+        if let Err(e) = read() {
+            tracing::warn!("the replaced ledger could not be read: {e:#}");
+        }
     }
 }
 
@@ -274,9 +241,18 @@ fn keys(
             ActingKey {
                 founder: founders.contains(&address),
                 ended: ending.is_some(),
-                fake: ending.is_some_and(|ending| ending.how == "revoked_fake"),
+                fake: ending
+                    .as_ref()
+                    .is_some_and(|ending| ending.how == "revoked_fake"),
                 paired: false,
                 money_only: false,
+                paired_at: 0,
+                enrolled_at: snapshot
+                    .enrollments()
+                    .events(&address)
+                    .last()
+                    .filter(|last| ending.is_none() && last.basis != EnrollmentBasis::Founder)
+                    .map(|last| last.recorded_at),
                 last_seen: None,
             }
         });
@@ -311,6 +287,7 @@ fn keys(
         };
         key.paired = true;
         key.money_only = mobile.money_only;
+        key.paired_at = mobile.paired_at;
         key.last_seen = key.last_seen.max(Some(mobile.paired_at));
         let latest =
             backup_taken_at.map_or(i64::MAX, |t| t.saturating_add(DEVICE_CLOCK_SLACK_SECS));
@@ -428,7 +405,6 @@ pub fn report(state_dir: &Path, station: &str, now: i64) -> Result<Option<String
          charges wait one window too.\n"
     )?;
 
-    let marks = review.marks();
     writeln!(out, "Keys that can act now ({}):", keys.len())?;
     for (address, key) in &keys {
         writeln!(
@@ -448,18 +424,21 @@ pub fn report(state_dir: &Path, station: &str, now: i64) -> Result<Option<String
             },
             key.last_seen.map_or_else(|| "not known".into(), utc),
         )?;
-        let Some(before) = marks.get(address) else {
+        let Some(before) = review.shut_out_before.get(address) else {
             continue;
         };
-        let more_than_money = before.money_only && !key.money_only;
-        let unpair = key.paired && (before.unpaired || more_than_money);
+        let unpaired = before.unpaired && key.paired_at <= before.unpaired_at;
+        let more_than_money =
+            before.money_only && !key.money_only && key.paired_at <= before.money_only_at;
+        let unpair = key.paired && (unpaired || more_than_money);
         // A fake stays one: a restore that only brings back the retirement
         // still loses it.
         let end = before
             .ended
-            .filter(|how| !key.ended || (matches!(how, Ending::RevokeFake) && !key.fake));
+            .filter(|how| !key.ended || (matches!(how, Ending::RevokeFake) && !key.fake))
+            .filter(|_| key.enrolled_at.is_none_or(|at| at <= before.ended_at));
         let was = [
-            unpair.then_some(if before.unpaired {
+            unpair.then_some(if unpaired {
                 "unpaired"
             } else {
                 "paired for its money only"

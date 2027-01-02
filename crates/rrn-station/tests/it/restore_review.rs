@@ -369,8 +369,8 @@ async fn an_older_backup_restored_first_leaves_no_mark_against_a_newer_one() {
         .await
         .unwrap();
     run(&dir, &["backup", "--out", older]);
-    running.pair(&member).await;
     next_backup_second().await;
+    running.pair(&member).await;
     run(&dir, &["backup", "--out", newer]);
     running.station.shutdown().await;
 
@@ -425,7 +425,6 @@ async fn an_older_backup_restored_second_marks_what_the_newer_one_had_shut_out()
     let running = Running::open(&dir).await;
     running.pair(&member).await;
     run(&dir, &["backup", "--out", older]);
-    next_backup_second().await;
     running
         .operator
         .call("unpair", json!({ "address": member_address }))
@@ -442,4 +441,114 @@ async fn an_older_backup_restored_second_marks_what_the_newer_one_had_shut_out()
         said.contains(&format!("unpair {member_address}")),
         "unpaired when the newer backup was taken:\n{said}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_made_from_an_older_ledger_does_not_clear_a_newer_unpairing() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("station");
+    let paired = work.path().join("paired.rrnbak");
+    let paired = paired.to_str().unwrap();
+    let unpaired = work.path().join("unpaired.rrnbak");
+    let unpaired = unpaired.to_str().unwrap();
+    let rebuilt = work.path().join("rebuilt.rrnbak");
+    let rebuilt = rebuilt.to_str().unwrap();
+    Station::init(&dir, PASSPHRASE).unwrap();
+    write_config(&dir, 0);
+
+    let member = Keypair::generate();
+    let member_address = address(&member);
+    let running = Running::open(&dir).await;
+    running.pair(&member).await;
+    run(&dir, &["backup", "--out", paired]);
+    running
+        .operator
+        .call("unpair", json!({ "address": member_address }))
+        .await
+        .unwrap();
+    run(&dir, &["backup", "--out", unpaired]);
+    running.station.shutdown().await;
+
+    run(&dir, &["restore", paired, "--force"]);
+    run(&dir, &["restore-review", "--confirm", "--yes"]);
+    next_backup_second().await;
+    run(&dir, &["backup", "--out", rebuilt]);
+    run(&dir, &["restore", unpaired, "--force"]);
+    let said = run(&dir, &["restore", rebuilt, "--force"]);
+
+    assert!(
+        said.contains(&format!("unpair {member_address}")),
+        "unpaired after the last pairing this backup knows:\n{said}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unpairing_made_during_a_review_counts_against_a_later_restore() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("station");
+    let older = work.path().join("older.rrnbak");
+    let older = older.to_str().unwrap();
+    let newer = work.path().join("newer.rrnbak");
+    let newer = newer.to_str().unwrap();
+    Station::init(&dir, PASSPHRASE).unwrap();
+    write_config(&dir, 0);
+
+    let member = Keypair::generate();
+    let named = json!({ "address": address(&member) });
+    let running = Running::open(&dir).await;
+    running.pair(&member).await;
+    running
+        .operator
+        .call("unpair", named.clone())
+        .await
+        .unwrap();
+    run(&dir, &["backup", "--out", older]);
+    next_backup_second().await;
+    running.pair(&member).await;
+    run(&dir, &["backup", "--out", newer]);
+    running.station.shutdown().await;
+
+    run(&dir, &["restore", older, "--force"]);
+    next_backup_second().await;
+    let running = Running::open(&dir).await;
+    running.operator.call("unpair", named).await.unwrap();
+    running.station.shutdown().await;
+    let said = run(&dir, &["restore", newer, "--force"]);
+
+    assert!(
+        said.contains(&format!("unpair {}", address(&member))),
+        "{said}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_enrolled_again_before_the_newer_backup_is_not_marked_from_the_older() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("station");
+    let older = work.path().join("older.rrnbak");
+    let older = older.to_str().unwrap();
+    let newer = work.path().join("newer.rrnbak");
+    let newer = newer.to_str().unwrap();
+    Station::init(&dir, PASSPHRASE).unwrap();
+    write_config(&dir, 0);
+
+    let member = Keypair::generate();
+    let member_address = address(&member);
+    let named = json!({ "address": member_address });
+    let running = Running::open(&dir).await;
+    running.pair(&member).await;
+    for method in ["unpair", "enroll_retire"] {
+        running.operator.call(method, named.clone()).await.unwrap();
+    }
+    run(&dir, &["backup", "--out", older]);
+    next_backup_second().await;
+    let again = json!({ "address": member_address, "enroll_again": true });
+    running.operator.call("enroll", again).await.unwrap();
+    run(&dir, &["backup", "--out", newer]);
+    running.station.shutdown().await;
+
+    run(&dir, &["restore", older, "--force"]);
+    let said = run(&dir, &["restore", newer, "--force"]);
+
+    assert!(!said.contains("was retired"), "{said}");
 }

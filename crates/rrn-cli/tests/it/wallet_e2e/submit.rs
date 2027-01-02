@@ -16,7 +16,7 @@ async fn submit_says_what_became_of_each_record_and_fails_on_a_refusal() {
     pair_and_confirm(&h, &home, &member).await;
     wjson(&home, &["sync"]).await;
     let (taken, refused) = (h.station_addr.clone(), someone_else());
-    wjson(&home, &["pay", &taken, "1.00"]).await;
+    let paid = wjson(&home, &["pay", &taken, "1.00"]).await;
     wjson(&home, &["pay", &refused, "25.00"]).await;
 
     let (ok, stdout, stderr) = submit_text(&home).await;
@@ -33,5 +33,10 @@ async fn submit_says_what_became_of_each_record_and_fails_on_a_refusal() {
     assert!(line(&refused).contains("owing more"), "{stdout}");
     assert!(!ok, "a refusal is a failure: {stdout:?}");
     assert!(stderr.contains("1 record"), "{stderr}");
+
+    let tx_id = paid["tx_id"].as_str().unwrap();
+    wjson(&home, &["dispute", "raise", tx_id, "not what we agreed"]).await;
+    let (_, stdout, _) = submit_text(&home).await;
+    assert!(stdout.contains("your dispute: refused for now"), "{stdout}");
     h.shutdown().await;
 }
