@@ -1,0 +1,18 @@
+[Unit]
+Description=Back up the Railroad Network station
+After=network-online.target
+Wants=network-online.target
+# A failed run is tried again until one succeeds or the machine restarts. A
+# start limit would also turn away the next night's run. Each try writes the
+# whole ledger, so they are an hour apart.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=railroad
+Environment=RRN_PASSPHRASE_FILE=/etc/railroad/passphrase
+EnvironmentFile=-/etc/railroad/backup.conf
+ExecStart=/usr/local/libexec/rrn-backup
+Restart=on-failure
+RestartSec=1h
+TimeoutStartSec=1h

@@ -2855,6 +2855,24 @@ core, a panic restarts the station (see the denial-of-service entry below).
   made before manifests existed is still accepted with the passphrase, where the
   passphrase wrap authenticates it.
 
+#### Information disclosure and tampering — the nightly copy
+
+- *Threat:* the Linux timer (`deploy/linux/backup.sh`) puts archives on a second
+  drive or machine, with an SSH key that has no passphrase on the station.
+  Someone reads or destroys the copies, or the operator believes a copy exists
+  that does not.
+- *Mitigation:* nothing is copied until the operator names a destination. The
+  archive is the sealed one above. A local destination on the filesystem of the
+  station or of `/` is refused. Only a backup that finished, its copy included,
+  is recorded for `status`, and the script deletes nothing: it replaces a
+  day-of-month file, named for the machine, only with a newer complete archive.
+- *Residual risk:* a holder of a copy can guess the passphrase offline without
+  limit. The station's account, and anything it runs, can use the SSH key to
+  overwrite or delete the copies, and under the encrypted profile the key sits
+  outside the volume. A second partition of the same disk passes the filesystem
+  check, as does an empty mount point on a third filesystem. The `last-backup` record is unsigned and `status` reports it
+  as written. Nothing alerts the operator beyond `status` and systemd.
+
 #### Repudiation
 
 - *Threat:* the station denies having authored a settlement or vouch it wrote.

@@ -389,6 +389,22 @@ pub struct StatusResult {
     pub emergency: Option<EmergencyStatus>,
     /// The connectivity / offline-posture snapshot.
     pub connectivity: ConnectivityBlock,
+    /// The last backup the backup job finished, if it ever has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_backup: Option<LastBackup>,
+}
+
+/// A finished backup, as the backup job recorded it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LastBackup {
+    /// When it finished, in Unix seconds.
+    pub at: i64,
+    /// How long ago that is on the station's clock.
+    pub age_secs: i64,
+    /// The second place the archive was copied to. Absent if it is only on the
+    /// station's own machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_to: Option<String>,
 }
 
 /// The connectivity portion of a [`StatusResult`]: peer reachability, the

@@ -114,7 +114,7 @@ station/
 │   ├── rrn-station/            # `station` daemon: core, RPC, mobile server, DTN loop, Reticulum sidecar, SMS relay, backup/recovery, at-rest encryption
 │   └── rrn-cli/                # `rrn` binary: operator console, `rrn paper` courier tools, `rrn wallet` member wallet (ADR-0028)
 ├── fuzz/                       # cargo-fuzz targets (own nightly workspace)
-├── deploy/linux/               # the systemd unit and the install/update script the runbook points to
+├── deploy/linux/               # systemd units, nightly backup and install/update script the runbook points to
 └── scripts/                    # demos (phase-0, phase-2-{paper,wallet,outage}), drill-seizure-recovery, field-test-lora, test-{deep,timings}, target-hygiene, install-hooks
 ```
 

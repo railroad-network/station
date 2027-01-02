@@ -88,3 +88,50 @@ async fn ipc_envelope_contract() {
 
     station.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_reports_the_last_nightly_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    write_config(dir.path());
+    let station = Station::open(StationParams {
+        data_dir: dir.path().to_path_buf(),
+        passphrase: PASSPHRASE.into(),
+        clock: Clock::system(),
+    })
+    .await
+    .unwrap();
+    let last_backup = || async {
+        let resp = round_trip(
+            station.socket_path(),
+            r#"{"id":"s","method":"status","params":{}}"#,
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        v["result"]["last_backup"].clone()
+    };
+
+    assert!(last_backup().await.is_null(), "no backup recorded yet");
+
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 7_200;
+    for (copied_to_line, copied_to) in [
+        ("/mnt/stick", serde_json::json!("/mnt/stick")),
+        ("", serde_json::Value::Null),
+    ] {
+        std::fs::write(
+            dir.path().join("last-backup"),
+            format!("{at}\n{copied_to_line}\n"),
+        )
+        .unwrap();
+        let seen = last_backup().await;
+        assert_eq!(seen["at"], at);
+        assert!(seen["age_secs"].as_i64().unwrap() >= 7_200, "{seen}");
+        assert_eq!(seen["copied_to"], copied_to, "{seen}");
+    }
+
+    station.shutdown().await;
+}

@@ -277,3 +277,24 @@ fn startup_verification_cost_100k() {
         (total - chain).as_millis()
     );
 }
+
+#[test]
+fn a_restore_forgets_the_nightly_backup_record() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    let archive = dir.path().join("station.rrnbak");
+    rrn_station::backup::create_backup(dir.path(), PASSPHRASE, &archive, 1_790_000_000).unwrap();
+    let record = dir.path().join("last-backup");
+    std::fs::write(&record, "1790000000\n/mnt/stick\n").unwrap();
+
+    let options = rrn_station::backup::RestoreOptions {
+        force: true,
+        adopt_config: true,
+    };
+    rrn_station::backup::restore_backup(&archive, dir.path(), PASSPHRASE, options).unwrap();
+
+    assert!(
+        !record.exists(),
+        "status would report a backup of the ledger the restore replaced"
+    );
+}

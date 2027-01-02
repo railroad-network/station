@@ -42,7 +42,7 @@ use rrn_station::rpc::{
     DisputeEscalateResult, DisputeEscalationVoteResult, DisputeRaiseResult, DisputeResolveResult,
     DisputeRuleResult, DtnAnswersResult, DtnBindResult, DtnPushResult, DtnPushesResult,
     EditListingResult, GovCharterResult, GovCosignResult, GovEmergencyActionResult,
-    GovProposeResult, HistoryResult, InquireResult, InquiryStateResult, ProposeResult,
+    GovProposeResult, HistoryResult, InquireResult, InquiryStateResult, LastBackup, ProposeResult,
     RecoverImportResult, StatusResult, TransactionRow, TransactionsResult, VouchResult,
     WhoamiResult,
 };
@@ -865,6 +865,10 @@ async fn run(cli: Cli) -> Result<()> {
                         .unwrap_or_default();
                     out.push_str(&format!("\nradio adapter: {}{}", c.adapter.state, detail));
                 }
+                out.push_str(&format!(
+                    "\nlast nightly backup: {}",
+                    describe_backup(r.last_backup.as_ref())
+                ));
                 Ok(out)
             })
         }
@@ -3036,6 +3040,38 @@ fn parse_signed_amount(s: &str) -> Result<i64> {
     }
 }
 
+const BACKUP_INTERVAL_SECS: i64 = 24 * 60 * 60;
+const BACKUP_GRACE_SECS: i64 = 12 * 60 * 60;
+const BACKUP_OVERDUE_SECS: i64 = BACKUP_INTERVAL_SECS + BACKUP_GRACE_SECS;
+/// How far ahead of the station's clock a record may be before it is not believed.
+const CLOCK_SLACK_SECS: i64 = 5 * 60;
+
+fn describe_backup(last: Option<&LastBackup>) -> String {
+    let Some(backup) = last else {
+        return "none recorded".to_string();
+    };
+    let hours = backup.age_secs / 3600;
+    // A record from the future would never grow old enough to be overdue.
+    let from_the_future = backup.age_secs < -CLOCK_SLACK_SECS;
+    let age = if from_the_future {
+        "dated in the future (check the clock)".to_string()
+    } else if hours < 48 {
+        format!("{hours} h ago")
+    } else {
+        format!("{} days ago", hours / 24)
+    };
+    let place = match &backup.copied_to {
+        Some(to) => format!("copied to {to}"),
+        None => "on this machine only".to_string(),
+    };
+    let late = if from_the_future || backup.age_secs > BACKUP_OVERDUE_SECS {
+        " — OVERDUE"
+    } else {
+        ""
+    };
+    format!("{age}, {place}{late}")
+}
+
 fn default_socket() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -3075,6 +3111,32 @@ fn answer_sheets(answers_hex: &[String]) -> Result<(Vec<String>, Vec<AnswerSheet
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_status_line_says_how_old_the_backup_is_and_where_it_went() {
+        let backup = |age_secs, copied_to: Option<&str>| LastBackup {
+            at: 0,
+            age_secs,
+            copied_to: copied_to.map(str::to_string),
+        };
+        assert_eq!(describe_backup(None), "none recorded");
+        assert_eq!(
+            describe_backup(Some(&backup(7_200, Some("pi@shed:backups")))),
+            "2 h ago, copied to pi@shed:backups"
+        );
+        assert_eq!(
+            describe_backup(Some(&backup(BACKUP_OVERDUE_SECS, None))),
+            "36 h ago, on this machine only"
+        );
+        assert_eq!(
+            describe_backup(Some(&backup(3 * 86_400, Some("/mnt/stick")))),
+            "3 days ago, copied to /mnt/stick — OVERDUE"
+        );
+        assert_eq!(
+            describe_backup(Some(&backup(-86_400, None))),
+            "dated in the future (check the clock), on this machine only — OVERDUE"
+        );
+    }
 
     #[test]
     fn an_answer_too_large_for_paper_does_not_keep_back_the_rest() {
