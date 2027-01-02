@@ -161,7 +161,16 @@ fn sealed_request(
         nonce,
         timestamp,
     };
-    let payload = request_payload_bytes(&envelope);
+    seal_envelope(mobile, station_pk, &envelope)
+}
+
+/// Signs `envelope` as `mobile` and seals it to the station.
+fn seal_envelope(
+    mobile: &Keypair,
+    station_pk: &PublicKey,
+    envelope: &RequestEnvelope,
+) -> SealedReq {
+    let payload = request_payload_bytes(envelope);
     let signature = mobile.sign(&payload);
     let frame = frame_signed_request(&payload, &signature);
     SealedReq {
@@ -169,7 +178,7 @@ fn sealed_request(
             .unwrap()
             .to_bytes(),
         sent: SentRequest {
-            nonce,
+            nonce: envelope.nonce,
             request_hash: request_hash(&payload),
         },
     }
@@ -1009,6 +1018,57 @@ async fn a_request_below_the_mark_after_re_pairing_is_a_replay() {
     assert_eq!(String::from_utf8_lossy(&body), "stale or replayed nonce");
     // Above the mark, the re-paired device is served.
     let req = whoami(7);
+    let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
+    assert_eq!(status, 200);
+    open_reply(&mobile, &station_pk, &body, &req.sent);
+
+    station.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_version_1_request_is_refused_as_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    write_config(dir.path());
+    let station = open_station(dir.path()).await;
+    let port = mobile_port(&station);
+    let socket = station.socket_path().to_path_buf();
+    let station_pk = station_key(&station);
+    let mobile = Keypair::generate();
+    pair_mobile_on(port, &socket, &station_pk, &mobile).await;
+
+    for (path, method, params) in [
+        ("/rpc", "whoami", "null"),
+        ("/subscribe", "subscribe", "{\"last_seen_event_id\":0}"),
+    ] {
+        let envelope = RequestEnvelope {
+            v: 1,
+            method: method.into(),
+            params: params.into(),
+            signer: mobile.public_key(),
+            recipient: station_pk,
+            nonce: 1,
+            timestamp: now_secs(),
+        };
+        let old = seal_envelope(&mobile, &station_pk, &envelope);
+        let (status, body) = http_post_on(port, path, "application/octet-stream", &old).await;
+        assert_eq!(
+            (status, String::from_utf8_lossy(&body).as_ref()),
+            (400, "unsupported envelope version"),
+            "{path}"
+        );
+    }
+
+    // A refused request uses up no nonce.
+    let req = sealed_request(
+        &mobile,
+        &station_pk,
+        &station_pk,
+        "whoami",
+        "null",
+        1,
+        now_secs(),
+    );
     let (status, body) = http_post_on(port, "/rpc", "application/octet-stream", &req).await;
     assert_eq!(status, 200);
     open_reply(&mobile, &station_pk, &body, &req.sent);

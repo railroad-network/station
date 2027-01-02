@@ -138,7 +138,7 @@ fn request_envelope(member: &Keypair, station: &Keypair) -> RequestEnvelope {
 
 fn reply_vector(station: &Keypair, response: &ResponseEnvelope) -> ReplyVector {
     let json = serde_json::to_vec(response).unwrap();
-    let signed_message = response_signed_message(response.v, &json);
+    let signed_message = response_signed_message(&json);
     let frame = frame_signed_response(response, station);
     let signature = &frame[frame.len() - 64..];
     ReplyVector {

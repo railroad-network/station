@@ -4687,10 +4687,10 @@ pipeline enforces.
   re-pair or restore) never verifies as the answer to another (RRN-A-024;
   `/subscribe` events and heartbeats included).
   *Residual risk:* see TOFU below — the bind is only as trustworthy as the moment
-  pairing was made. v1 (unbound) replies are still issued to clients that send v1
-  requests, until the updated app ships; only those clients are exposed. A v2
-  client cannot be downgraded: the request's version is inside the member's
-  signature, and a v2 client accepts only a tag-signed v2 reply.
+  pairing was made. A version-1 request, whose reply named no member and no
+  request, is refused as `unsupported envelope version` (ADR-0008, Clarification
+  2027-01-01). The request's version is inside the member's signature, and a
+  client accepts only a tag-signed version-2 reply.
 - **Signer impersonation / unpaired access.** *Threat:* a device that is not the
   member — an unpaired key, or one paired mobile trying to act as another —
   submits requests. *Mitigation (shipped):* the station authorizes on the

@@ -737,9 +737,6 @@ pub struct Core {
     /// unconfirmed pairing has no standing to survive a restart, and each
     /// session expires [`pairing::PENDING_TTL_SECS`] after entering its stage.
     pending: BTreeMap<String, PendingPair>,
-    /// Signers already warned (once per process) for sending an unbound v1
-    /// channel envelope, so the deprecation log names each legacy client once.
-    legacy_v1_warned: std::collections::HashSet<String>,
     /// Publishes the log tail after every append so a parked `/subscribe`
     /// long-poll wakes and re-polls for events.
     tail_tx: watch::Sender<u64>,
@@ -818,7 +815,6 @@ impl Core {
             clock,
             paired,
             pending: BTreeMap::new(),
-            legacy_v1_warned: std::collections::HashSet::new(),
             tail_tx,
             listings,
             dtn_receipt_retention_secs: DEFAULT_RECEIPT_RETENTION_SECS,
@@ -6789,9 +6785,6 @@ impl Core {
         if let Err(e) = self.paired.save() {
             tracing::error!(error = %e, "failed to persist mobile request nonce");
             return Err(ChannelError::Unavailable);
-        }
-        if envelope.v == rpc_envelope::ENVELOPE_V1 && self.legacy_v1_warned.insert(signer.clone()) {
-            tracing::warn!(signer = %signer, "legacy unbound channel envelope (v1)");
         }
         Ok((envelope, binding))
     }
@@ -22466,7 +22459,6 @@ mod tests {
 
     fn reply_binding(env: &RequestEnvelope) -> ReplyBinding {
         ReplyBinding {
-            v: env.v,
             nonce: env.nonce,
             recipient: env.signer,
             request_hash: [0; 32],

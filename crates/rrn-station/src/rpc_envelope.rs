@@ -38,15 +38,13 @@
 //!
 //! ## Replies are bound to their request (envelope v2)
 //!
-//! A version-2 request gets a reply that names the member it is for
-//! (`recipient`) and the exact request it answers (`request_hash`, a tagged
-//! blake3 of the signed request payload bytes as received), and the station
-//! signs `"rrn-channel-resp-v2" ‖ reply JSON`. Without that binding a reply
-//! signed for one member's request would verify as the answer to another's
-//! request with the same nonce, since anyone can re-seal a signed frame to any
-//! key (ADR-0008, Clarification 2026-10-14, Part B). A version-1 request still
-//! gets the unbound version-1 reply — the bare JSON, signed untagged — until
-//! the clients that send v1 are retired.
+//! A reply names the member it is for (`recipient`) and the exact request it
+//! answers (`request_hash`, a tagged blake3 of the signed request payload bytes
+//! as received), and the station signs `"rrn-channel-resp-v2" ‖ reply JSON`.
+//! Without that binding a reply signed for one member's request would verify as
+//! the answer to another's request with the same nonce, since anyone can
+//! re-seal a signed frame to any key (ADR-0008, Clarification 2026-10-14, Part
+//! B). Version 1, whose reply carried no binding, is refused as unsupported.
 
 use dcbor::prelude::*;
 use unicode_normalization::UnicodeNormalization;
@@ -59,24 +57,17 @@ use rrn_crypto::signed::SignedPayload;
 use crate::limits::MAX_MEMBER_RECORD_BYTES;
 use crate::refusal::Refusal;
 
-/// The original envelope version: its reply names neither the member nor the
-/// request it answers. Still answered (with an unbound v1 reply) until the
-/// clients that send it are retired.
-pub const ENVELOPE_V1: u64 = 1;
-
-/// The current envelope version: the request is unchanged from v1, but its
-/// reply is bound to the requesting member and the exact request (see
-/// [`ReplyBinding`]). The version is bound inside the member's signed bytes, so
-/// nobody can downgrade a v2 request to a v1 one.
+/// The one envelope version the station answers. Its reply is bound to the
+/// requesting member and the exact request (see [`ReplyBinding`]).
 pub const ENVELOPE_V2: u64 = 2;
 
 /// Domain tag of a v2 request hash: [`request_hash`] is
 /// `blake3(REQUEST_HASH_TAG ‖ request payload)`.
 pub const REQUEST_HASH_TAG: &[u8] = b"rrn-channel-request-v2";
 
-/// Domain tag the station prefixes to a v2 reply's JSON before signing, so its
+/// Domain tag the station prefixes to a reply's JSON before signing, so its
 /// raw-JSON reply signatures can never be mistaken for any other station
-/// signature (or for an untagged v1 reply).
+/// signature.
 pub const RESPONSE_SIGN_TAG: &[u8] = b"rrn-channel-resp-v2";
 
 /// How far a request's `timestamp` may sit from the station's clock, in seconds
@@ -154,8 +145,7 @@ impl ChannelError {
 /// signs and the station verifies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestEnvelope {
-    /// The envelope version, [`ENVELOPE_V1`] or [`ENVELOPE_V2`]. Inside the
-    /// signed bytes, so the reply form it selects cannot be downgraded.
+    /// The envelope version, [`ENVELOPE_V2`].
     pub v: u64,
     /// The method name, e.g. `"balance"` — routed through the same dispatch the
     /// Unix-socket RPC uses.
@@ -197,7 +187,7 @@ impl TryFrom<CBOR> for RequestEnvelope {
             _ => return Err(dcbor::Error::WrongType),
         };
         let v = map.extract::<&str, u64>("v")?;
-        if !is_supported_version(v) {
+        if v != ENVELOPE_V2 {
             return Err(dcbor::Error::WrongType);
         }
         Ok(RequestEnvelope {
@@ -228,11 +218,6 @@ fn split_composed_escapes(json: &str) -> String {
         }
     }
     out
-}
-
-/// Whether `v` is an envelope version this station answers.
-fn is_supported_version(v: u64) -> bool {
-    v == ENVELOPE_V1 || v == ENVELOPE_V2
 }
 
 /// Extracts a 32-byte public key from a byte-string map field.
@@ -274,19 +259,15 @@ pub struct ResponseError {
 /// and the station must decode, stays canonical dCBOR.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResponseEnvelope {
-    /// The envelope version, echoed from the request it answers. It selects the
-    /// signed form: a v2 reply is signed under [`RESPONSE_SIGN_TAG`].
+    /// The envelope version, [`ENVELOPE_V2`].
     pub v: u64,
     /// Echo of the request nonce this answers, so the mobile can correlate it.
     pub nonce: u64,
-    /// v2 only: hex of the requesting member's 32-byte public key — the member
-    /// this reply was issued to. Absent (not null) on a v1 reply, so a v1
-    /// reply's JSON is byte-identical to before v2 existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recipient: Option<String>,
-    /// v2 only: hex of the [`request_hash`] of the request this answers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_hash: Option<String>,
+    /// Hex of the requesting member's 32-byte public key: the member this
+    /// reply was issued to.
+    pub recipient: String,
+    /// Hex of the [`request_hash`] of the request this answers.
+    pub request_hash: String,
     /// The method result as a JSON string on success; absent on failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
@@ -300,12 +281,9 @@ pub struct ResponseEnvelope {
 /// [`ResponseEnvelope`], so no reply path can answer from a bare nonce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplyBinding {
-    /// The request's envelope version; the reply echoes it.
-    pub v: u64,
     /// The request's nonce; the reply echoes it.
     pub nonce: u64,
-    /// The requesting member's key: the reply is sealed to it and, for v2,
-    /// names it.
+    /// The requesting member's key: the reply is sealed to it and names it.
     pub recipient: PublicKey,
     /// [`request_hash`] of the request's payload bytes as received.
     pub request_hash: [u8; 32],
@@ -315,22 +293,19 @@ impl ReplyBinding {
     /// The binding for an authenticated request.
     pub fn for_request(request: &AuthenticatedRequest) -> Self {
         ReplyBinding {
-            v: request.envelope.v,
             nonce: request.envelope.nonce,
             recipient: request.envelope.signer,
             request_hash: request.request_hash,
         }
     }
 
-    /// A reply skeleton for this binding: the version and nonce echoed, and for
-    /// v2 the recipient and request hash set; neither for v1.
+    /// A reply skeleton carrying this binding.
     fn reply(&self, result: Option<String>, error: Option<ResponseError>) -> ResponseEnvelope {
-        let bound = self.v == ENVELOPE_V2;
         ResponseEnvelope {
-            v: self.v,
+            v: ENVELOPE_V2,
             nonce: self.nonce,
-            recipient: bound.then(|| crate::core::hex(&self.recipient.to_bytes())),
-            request_hash: bound.then(|| crate::core::hex(&self.request_hash)),
+            recipient: crate::core::hex(&self.recipient.to_bytes()),
+            request_hash: crate::core::hex(&self.request_hash),
             result,
             error,
         }
@@ -349,7 +324,7 @@ impl ResponseEnvelope {
     }
 }
 
-/// `blake3(REQUEST_HASH_TAG ‖ payload)` — the hash a v2 reply carries of the
+/// `blake3(REQUEST_HASH_TAG ‖ payload)` — the hash a reply carries of the
 /// request it answers, over the **exact** signed payload bytes (as received on
 /// the station, as sent on the client), never a re-encoding.
 pub fn request_hash(payload: &[u8]) -> [u8; 32] {
@@ -359,18 +334,14 @@ pub fn request_hash(payload: &[u8]) -> [u8; 32] {
     Hash::of(&input).to_bytes()
 }
 
-/// The bytes the station signs for a reply of version `v` whose JSON is
-/// `json`: `RESPONSE_SIGN_TAG ‖ json` for v2, the bare `json` for v1. The JSON
-/// framed on the wire is exactly the bytes that follow the tag.
-pub fn response_signed_message(v: u64, json: &[u8]) -> Vec<u8> {
-    if v == ENVELOPE_V2 {
-        let mut msg = Vec::with_capacity(RESPONSE_SIGN_TAG.len() + json.len());
-        msg.extend_from_slice(RESPONSE_SIGN_TAG);
-        msg.extend_from_slice(json);
-        msg
-    } else {
-        json.to_vec()
-    }
+/// The bytes the station signs for a reply whose JSON is `json`:
+/// `RESPONSE_SIGN_TAG ‖ json`. The JSON framed on the wire is exactly the bytes
+/// that follow the tag.
+pub fn response_signed_message(json: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(RESPONSE_SIGN_TAG.len() + json.len());
+    msg.extend_from_slice(RESPONSE_SIGN_TAG);
+    msg.extend_from_slice(json);
+    msg
 }
 
 /// The canonical dCBOR bytes of a request envelope — what the mobile signs and
@@ -390,7 +361,7 @@ pub fn frame_signed_request(payload: &[u8], signature: &Signature) -> Vec<u8> {
 }
 
 /// A request whose signature verified, with the hash of the exact payload bytes
-/// it arrived as — what a v2 reply echoes.
+/// it arrived as — what its reply echoes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedRequest {
     /// The decoded, signature-verified envelope.
@@ -426,7 +397,7 @@ pub fn parse_signed_request(frame: &[u8]) -> Result<AuthenticatedRequest, Channe
     let cbor = checked_from_data(payload).map_err(|_| ChannelError::Malformed)?;
     if let CBORCase::Map(map) = cbor.as_case() {
         if let Ok(v) = map.extract::<&str, u64>("v") {
-            if !is_supported_version(v) {
+            if v != ENVELOPE_V2 {
                 return Err(ChannelError::UnsupportedVersion);
             }
         }
@@ -447,13 +418,12 @@ pub fn parse_signed_request(frame: &[u8]) -> Result<AuthenticatedRequest, Channe
 
 /// Signs and frames a response: `payload_len ‖ payload ‖ signature`, where the
 /// payload is the response's **JSON** bytes and the station signs
-/// [`response_signed_message`] of them — tagged for v2, bare for v1, picked by
-/// the response's `v`. The caller seals the result to the mobile's key. JSON
-/// serialization is infallible for this type (only integers and strings), so
-/// this cannot fail.
+/// [`response_signed_message`] of them. The caller seals the result to the
+/// mobile's key. JSON serialization is infallible for this type (only integers
+/// and strings), so this cannot fail.
 pub fn frame_signed_response(response: &ResponseEnvelope, station: &Keypair) -> Vec<u8> {
     let payload = serde_json::to_vec(response).expect("ResponseEnvelope serializes");
-    let signature = station.sign(&response_signed_message(response.v, &payload));
+    let signature = station.sign(&response_signed_message(&payload));
     frame_signed_request(&payload, &signature)
 }
 
@@ -706,7 +676,6 @@ mod tests {
         let station = Keypair::generate();
         let env = sample(&mobile, &station, 7, 1_000);
         let binding = binding_for(&mobile, &env);
-        assert_eq!(binding.v, ENVELOPE_V2);
         assert_eq!(binding.recipient, mobile.public_key());
 
         let resp = ResponseEnvelope::ok(&binding, "{\"balance_centi\":2400}".into());
@@ -724,9 +693,9 @@ mod tests {
         assert_eq!(decoded.v, ENVELOPE_V2);
         assert_eq!(decoded.nonce, 7);
         let recipient_hex = crate::core::hex(&mobile.public_key().to_bytes());
-        assert_eq!(decoded.recipient.as_deref(), Some(recipient_hex.as_str()));
+        assert_eq!(decoded.recipient, recipient_hex);
         let hash_hex = crate::core::hex(&request_hash(&request_payload_bytes(&env)));
-        assert_eq!(decoded.request_hash.as_deref(), Some(hash_hex.as_str()));
+        assert_eq!(decoded.request_hash, hash_hex);
         assert_eq!(decoded.result.as_deref(), Some("{\"balance_centi\":2400}"));
         assert!(decoded.error.is_none());
 
@@ -737,36 +706,10 @@ mod tests {
     }
 
     #[test]
-    fn v1_request_gets_an_unbound_v1_reply() {
-        let mobile = Keypair::generate();
-        let station = Keypair::generate();
-        let mut env = sample(&mobile, &station, 7, 1_000);
-        env.v = ENVELOPE_V1;
-        let binding = binding_for(&mobile, &env);
-        assert_eq!(binding.v, ENVELOPE_V1);
-
-        let resp = ResponseEnvelope::ok(&binding, "{\"balance_centi\":2400}".into());
-        let frame = frame_signed_response(&resp, &station);
-        let (payload, sig) = split_response(&frame);
-        // Untagged signature over the bare JSON, and the JSON is byte-identical to
-        // the reply a station sent before v2 existed: no binding fields at all.
-        assert!(station.public_key().verify(payload, &sig).is_ok());
-        assert_eq!(
-            payload,
-            br#"{"v":1,"nonce":7,"result":"{\"balance_centi\":2400}"}"#
-        );
-        let err = ResponseEnvelope::err(&binding, Refusal::method_not_found("nope"));
-        assert_eq!(
-            serde_json::to_vec(&err).unwrap(),
-            br#"{"v":1,"nonce":7,"error":{"code":-32601,"message":"nope"}}"#
-        );
-    }
-
-    #[test]
     fn unknown_request_version_is_unsupported() {
         let mobile = Keypair::generate();
         let station = Keypair::generate();
-        for v in [0, 3, u64::MAX] {
+        for v in [0, 1, 3, u64::MAX] {
             let mut env = sample(&mobile, &station, 7, 1_000);
             env.v = v;
             assert_eq!(
@@ -775,22 +718,5 @@ mod tests {
                 "version {v}"
             );
         }
-    }
-
-    #[test]
-    fn the_request_version_is_inside_the_signature() {
-        // Rewriting a signed v2 request as v1 (to get an unbound reply) breaks the
-        // member's signature: a v2 client cannot be downgraded.
-        let mobile = Keypair::generate();
-        let station = Keypair::generate();
-        let env = sample(&mobile, &station, 7, 1_000);
-        let signature = mobile.sign(&request_payload_bytes(&env));
-        let mut downgraded = env.clone();
-        downgraded.v = ENVELOPE_V1;
-        let frame = frame_signed_request(&request_payload_bytes(&downgraded), &signature);
-        assert_eq!(
-            parse_signed_request(&frame).unwrap_err(),
-            ChannelError::BadSignature
-        );
     }
 }

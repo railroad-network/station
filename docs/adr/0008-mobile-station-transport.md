@@ -241,6 +241,14 @@ security boundary.
    re-paired device stays above any mark it set before, with no extra round
    trip.
 
+## Clarification (2027-01-01) — version 1 is refused
+
+The transition in Part B, point 2, is over. The station answers a channel request
+of version 2 only. It refuses any other version, 1 included, as
+`unsupported envelope version` (HTTP 400), before it checks the signature or uses
+up a nonce. No app that sends version 1 was ever released. The station produces
+no unbound reply, so that residual is closed.
+
 ## Alternatives Considered
 
 - **HTTPS with self-signed per-station certs, fingerprint-pinned at pairing**
