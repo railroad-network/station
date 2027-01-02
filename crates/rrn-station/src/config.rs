@@ -51,7 +51,9 @@ use rrn_ledger::credit::{
     DEFAULT_CERT_DELIVERY_GRACE_SECS, DEFAULT_CERT_MAX_CAP_CENTI, DEFAULT_CERT_MAX_OUTSTANDING,
     DEFAULT_CERT_VALIDITY_SECS, DEFAULT_DEBT_FLOOR_CENTI,
 };
-use rrn_ledger::settlement::{DEFAULT_TIER1_WINDOW_SECONDS, DEFAULT_TIER2_WINDOW_SECONDS};
+use rrn_ledger::settlement::{
+    SettlementConfig, DEFAULT_TIER1_WINDOW_SECONDS, DEFAULT_TIER2_WINDOW_SECONDS,
+};
 
 use crate::limits::{WriteLimits, DEFAULT_WRITE_BURST_BYTES, DEFAULT_WRITE_BYTES_PER_DAY};
 
@@ -575,6 +577,42 @@ pub struct SettlementSection {
     /// to [`DEFAULT_TIER2_WINDOW_SECONDS`] (48h).
     #[serde(default = "default_tier2_window_seconds")]
     pub tier2_window_seconds: u64,
+}
+
+/// What is wrong with the settlement windows a station runs, by ADR-0011
+/// (clarification 2027-01-01): the defaults are the floor, and the Tier-1 window
+/// is no longer than the Tier-2 window. A station warns and runs all the same,
+/// because demos and tests use short ones.
+pub fn window_warnings(windows: &SettlementConfig) -> Vec<String> {
+    let mut warnings: Vec<String> = [
+        (
+            1,
+            windows.tier1_window_seconds,
+            DEFAULT_TIER1_WINDOW_SECONDS,
+        ),
+        (
+            2,
+            windows.tier2_window_seconds,
+            DEFAULT_TIER2_WINDOW_SECONDS,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, set, floor)| set < floor)
+    .map(|(tier, set, floor)| {
+        format!(
+            "the Tier-{tier} settlement window is {set} seconds, shorter than the default \
+             {floor}: members have less time to contest a payment (ADR-0011)"
+        )
+    })
+    .collect();
+    let (tier1, tier2) = (windows.tier1_window_seconds, windows.tier2_window_seconds);
+    if tier1 > tier2 {
+        warnings.push(format!(
+            "the Tier-1 settlement window ({tier1} seconds) is longer than the Tier-2 window \
+             ({tier2}): the larger payments get less time to be contested (ADR-0011)"
+        ));
+    }
+    warnings
 }
 
 /// `[credit]` — how far into debt a member may sign themselves (ADR-0018) and

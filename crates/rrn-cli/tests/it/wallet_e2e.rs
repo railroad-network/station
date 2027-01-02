@@ -51,6 +51,7 @@ use rrn_storage::log::AppendLog;
 use rrn_storage::outbox::OutboxStore;
 use rrn_storage::wallet_meta::WalletMeta;
 
+mod restore_and_vouch;
 mod two_copies;
 
 const RRN: &str = env!("CARGO_BIN_EXE_rrn");

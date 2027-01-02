@@ -52,7 +52,8 @@ CI runs the actions recorded in `.github/workflows/actions.lock`. Write each
 
 Conventions the code and docs follow:
 
-- **No `unsafe` outside `rrn-crypto`.** A workspace-wide lint enforces it.
+- **No `unsafe` outside `rrn-crypto`.** An attribute in each crate root refuses
+  it. `rrn-mobile-ffi` cannot carry it, because of its generated bindings.
 - **The log is the source of truth.** Balances, standing, tallies, and indexes
   are derived by replay and must be re-derivable. Caches are caches.
 - **Anything signed goes through `SignedPayload<T>`**, signing the canonical

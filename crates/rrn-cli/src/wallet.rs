@@ -39,13 +39,14 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
 use clap::{Subcommand, ValueEnum};
 use dcbor::prelude::*;
 use serde_json::json;
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{Keypair, PublicKey};
-use rrn_crypto::serialize::to_canonical_bytes;
+use rrn_crypto::serialize::{from_canonical_bytes, to_canonical_bytes};
 use rrn_crypto::signed::SignedPayload;
 use rrn_dispute::equivocation::{
     EquivocationBallot, EquivocationReseat, SignedEquivocationBallot, SignedEquivocationReseat,
@@ -55,7 +56,7 @@ use rrn_governance::vote::{Vote, VoteChoice};
 use rrn_identity::address::Address;
 use rrn_identity::recovery::ceremony::RecoverySession;
 use rrn_identity::vouch::{create_vouch, MAX_VOUCH_STATEMENT_BYTES};
-use rrn_identity::wallet::WalletContents;
+use rrn_identity::wallet::{EncryptedWallet, WalletContents};
 use rrn_ledger::dispute::{DisputeRecord, DisputeResponse, MAX_DISPUTE_REASON_BYTES};
 use rrn_ledger::engine::CLOCK_SKEW_TOLERANCE_SECS;
 use rrn_ledger::escrow::{
@@ -280,8 +281,10 @@ pub enum WalletCmd {
         /// person — the pin is the security boundary).
         #[arg(long)]
         station: String,
-        /// Restore from a backed-up `member.rrnwallet` instead of a fresh key.
-        /// The restored wallet refuses signing until one `sync` re-anchors it.
+        /// Restore from a backed-up `member.rrnwallet`, or from a file holding
+        /// the text the phone app shows when it exports a wallet, instead of a
+        /// fresh key. The restored wallet refuses signing until one `sync`
+        /// re-anchors it.
         #[arg(long)]
         restore: Option<PathBuf>,
     },
@@ -914,7 +917,8 @@ fn cmd_init(fmt: Format, home: &Path, station: &str, restore: Option<&Path>) -> 
         }
         Some(src) => {
             let passphrase = read_passphrase(true)?;
-            let mut c = WalletContents::load_from_file(src, &passphrase)
+            let mut c = read_backup_wallet(src)?
+                .decrypt(&passphrase)
                 .map_err(|e| anyhow!("could not open the backup wallet: {e}"))?;
             adopt_restored_metadata(&mut c, &station_addr)?;
             let passphrase = if passphrase.chars().count() < MIN_NEW_PASSPHRASE_CHARS {
@@ -955,11 +959,41 @@ fn cmd_init(fmt: Format, home: &Path, station: &str, restore: Option<&Path>) -> 
     } else {
         "fresh"
     };
+    if restore.is_some() {
+        eprintln!(
+            "Restored the wallet of {address}. An identity lives on one device at a time \
+             (ADR-0028): stop using it on the other device before you sign here."
+        );
+    }
     crate::emit(
         fmt,
         &json!({ "address": address, "chain_state": chain_state }),
         |_| Ok(address.clone()),
     )
+}
+
+/// Reads the sealed wallet in `path`: the file's bytes as they are, or else the
+/// base64 text of them that the phone app shows, however it was wrapped.
+fn read_backup_wallet(path: &Path) -> Result<EncryptedWallet> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("could not open the backup wallet {}", path.display()))?;
+    if let Ok(sealed) = from_canonical_bytes(&bytes) {
+        return Ok(sealed);
+    }
+    let text: Vec<u8> = bytes
+        .into_iter()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .ok()
+        .and_then(|decoded| from_canonical_bytes(&decoded).ok())
+        .ok_or_else(|| {
+            anyhow!(
+                "{} is neither a wallet file nor the text of a phone export",
+                path.display()
+            )
+        })
 }
 
 /// Checks a restored wallet file's sealed metadata and fills in what a phone

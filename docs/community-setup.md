@@ -88,7 +88,8 @@ then does the operator set them, in seconds, and restart the station.
 `config.toml` (§1.3) already has a `[settlement]` section: change the two numbers
 in it, and do not add a second section, which stops the station from starting.
 Set them longer than the defaults, never shorter, and Tier 1 no longer than Tier
-2. The station does not check either rule.
+2. If either rule is broken the station runs all the same, and warns when it
+starts.
 
 ```toml
 [settlement]

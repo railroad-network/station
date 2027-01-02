@@ -291,8 +291,8 @@ is dated in `fuzz/rust-toolchain.toml`.
 ## Conventions
 
 - **No `unsafe` outside `rrn-crypto`** — an attribute in each crate root, not a workspace
-  lint. `rrn-mobile-ffi` cannot carry it (generated bindings); `rrn-dispute` lacks it and
-  should. This is the point of choosing Rust for the audit-everything posture.
+  lint. `rrn-mobile-ffi` cannot carry it (generated bindings). This is the point of
+  choosing Rust for the audit-everything posture.
 - **ADRs**: every locked design decision gets `docs/adr/NNNN-kebab-case-title.md` (MADR
   format). ADRs are append-only — a changed decision gets a new ADR that supersedes the old
   one, not an edit.

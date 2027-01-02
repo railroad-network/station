@@ -356,6 +356,9 @@ impl Station {
                 tier2_window_seconds: config.settlement.tier2_window_seconds,
             },
         };
+        for warning in crate::config::window_warnings(&settlement) {
+            tracing::warn!("{warning}");
+        }
         let paired =
             paired::PairedMobiles::load(layout.state_dir()).context("load paired mobiles")?;
 

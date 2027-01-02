@@ -40,6 +40,8 @@ mod refusals;
 mod restore_review;
 mod reticulum_spike;
 mod rpc_channel;
+#[cfg(unix)]
+mod settlement_windows;
 mod sms_carrier;
 mod two_station_e2e;
 mod version;
