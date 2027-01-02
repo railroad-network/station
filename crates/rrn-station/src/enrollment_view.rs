@@ -13,6 +13,7 @@ use rrn_governance::derive::GovernanceState;
 use rrn_identity::address::Address;
 use rrn_identity::vouch::{Vouch, VOUCH_KIND_TAG};
 use rrn_ledger::cache::ledger;
+use rrn_ledger::credit::CreditConfig;
 use rrn_ledger::enrollment::{
     sign_enrollment, sign_fake_revocation, EnrollmentAction, EnrollmentBasis, SignedEnrollment,
 };
@@ -175,8 +176,8 @@ pub struct EndingPreview {
     /// The other members of the payments still waiting for a yes that would pay
     /// the member. The ending does not stop that yes.
     pub waiting_payers: Cut,
-    /// The other parties of the member's running contracts, who may leave them
-    /// at once afterwards (ADR-0010).
+    /// The other parties of the member's running contracts. Those not put out
+    /// themselves may leave at once afterwards (ADR-0010).
     pub contract_partners: Cut,
 }
 
@@ -212,6 +213,7 @@ pub fn ending_preview(
     ending: Ending,
     now: i64,
     paired: bool,
+    credit: &CreditConfig,
 ) -> anyhow::Result<EndingPreview> {
     let station_key = station.public_key();
     let before = ScoringContext::unbounded(db, &station_key)?;
@@ -281,7 +283,7 @@ pub fn ending_preview(
 
     let charter_founder = root_founder_charter(db)?
         .is_some_and(|charter| charter.charter().founders.contains(&member));
-    let market = MarketEffect::of(db, &station_key, member, now)?;
+    let market = MarketEffect::of(db, &station_key, member, now, credit)?;
 
     Ok(EndingPreview {
         address: member.to_string(),
@@ -313,7 +315,13 @@ struct MarketEffect {
 }
 
 impl MarketEffect {
-    fn of(db: &Database, station: &PublicKey, member: Address, now: i64) -> anyhow::Result<Self> {
+    fn of(
+        db: &Database,
+        station: &PublicKey,
+        member: Address,
+        now: i64,
+        credit: &CreditConfig,
+    ) -> anyhow::Result<Self> {
         let log = AppendLog::new(db);
         let snapshot = ledger(db, station)?;
 
@@ -337,7 +345,7 @@ impl MarketEffect {
             } else {
                 (p.receiver, p.sender)
             };
-            if paid == member && now <= p.expires_at {
+            if paid == member && now <= snapshot.confirmable_until(p, credit) {
                 payers.insert(payer.to_string());
             }
         }

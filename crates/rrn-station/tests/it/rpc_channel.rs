@@ -1316,7 +1316,7 @@ async fn the_ending_preview_prints_what_leaves_the_market_and_who_is_waiting() {
         "rrn-phase0".into(),
         Surface::Goods,
         "food".into(),
-        "Eggs\u{1b}[31m, by the dozen".into(),
+        "Mum's \"best\" eggs\u{1b}[31m".into(),
         "From the yard.".into(),
         Pricing {
             amount_centi: 100,
@@ -1361,7 +1361,7 @@ async fn the_ending_preview_prints_what_leaves_the_market_and_who_is_waiting() {
     let said = String::from_utf8(said).unwrap();
     let listed = concat!(
         "Taken off the market, until the key is enrolled again:\n",
-        r"  Eggs\u{1b}[31m, by the dozen",
+        r#"  Mum's "best" eggs\u{1b}[31m"#,
     );
     assert!(said.contains(listed), "{said}");
     assert!(said.contains(&format!("  {payer_addr}\n")), "{said}");

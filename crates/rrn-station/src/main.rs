@@ -1106,9 +1106,9 @@ fn print_ending_preview(address: &str, ending: Ending, preview: &serde_json::Val
     );
     print_market_list(
         &preview["contract_partners"],
-        "Each of these has a regular service with it still running. It goes on until they end\n\
-         it, which they may now do at once, with no notice and no fee. Nothing tells them, so\n\
-         you should:",
+        "Each of these has a regular service with it still running. It goes on until somebody\n\
+         ends it. Unless put out themselves, they may now do that at once, with no notice and\n\
+         no fee. Nothing tells them, so you should:",
     );
 
     let proposals = list("open_proposals");
@@ -1144,7 +1144,9 @@ fn print_market_list(list: &serde_json::Value, heading: &str) {
     }
     eprintln!("\n{heading}");
     for name in &first {
-        eprintln!("  {}", name.as_str().unwrap_or("?").escape_debug());
+        // Escaped so that a title cannot write to the terminal; quotes are harmless.
+        let shown = name.as_str().unwrap_or("?").escape_debug().to_string();
+        eprintln!("  {}", shown.replace("\\'", "'").replace("\\\"", "\""));
     }
     let unlisted = list["total"].as_u64().unwrap_or(0) - first.len() as u64;
     if unlisted > 0 {

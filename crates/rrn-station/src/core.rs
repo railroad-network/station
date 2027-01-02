@@ -8709,6 +8709,7 @@ impl Core {
             params.ending,
             self.clock.now(),
             self.paired.contains(&member.to_string()),
+            &self.credit,
         )
         .map_err(internal)?;
         ok(&preview)
@@ -24460,7 +24461,7 @@ mod tests {
         .unwrap();
         propose(&mut core, &late, &gone, 100, 10);
         propose(&mut core, &gone, &owed, 100, DAY);
-        core.clock.advance(11);
+        core.clock.advance(11 + CLOCK_SKEW_TOLERANCE_SECS);
 
         let tail = log_len(&core);
         let shown = preview(&mut core, &gone, "retire");
@@ -24483,6 +24484,48 @@ mod tests {
         let again = preview(&mut core, &gone, "revoke_fake");
         assert_eq!(again["listings"]["total"], 0);
         assert_eq!(again["contract_partners"]["total"], 2);
+    }
+
+    #[test]
+    fn the_preview_lists_a_payer_for_as_long_as_the_yes_is_taken() {
+        let mut core = test_core();
+        let [gone, payer, holder] = enrolled(&core);
+        let now = core.clock.now();
+        propose(&mut core, &payer, &gone, 300, 10);
+        let certificate = issue_cert_for(&core, &holder, 500, now);
+        let backed =
+            cert_backed_proposal(&holder, &gone, 100, certificate, 0, now, now + DAY).payload;
+        submit(
+            &mut core,
+            &holder,
+            "submit_proposal",
+            "signed_proposal",
+            backed.clone(),
+        )
+        .unwrap();
+        let waiting =
+            |core: &mut Core| strings(&preview(core, &gone, "retire")["waiting_payers"]["first"]);
+
+        // Just past its expiry an ordinary payment is still within clock skew.
+        core.clock.advance(11);
+        assert_eq!(waiting(&mut core), names(&[&payer, &holder]));
+        // A certificate-backed one lasts as long as its certificate allows.
+        core.clock.advance(2 * DAY);
+        assert_eq!(waiting(&mut core), names(&[&holder]));
+
+        let yes = TransactionConfirmation {
+            proposal_id: backed.id,
+            confirmer: addr_of(&gone),
+            confirmed_at: core.clock.now(),
+        };
+        submit(
+            &mut core,
+            &gone,
+            "submit_confirmation",
+            "signed_confirmation",
+            yes,
+        )
+        .unwrap();
     }
 
     #[test]
