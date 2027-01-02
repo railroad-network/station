@@ -29,7 +29,7 @@ use serde_json::json;
 
 /// The Railroad Network station daemon.
 #[derive(Parser)]
-#[command(name = "station", version, about)]
+#[command(name = "station", version = rrn_station::VERSION, about)]
 struct Cli {
     /// Data directory (wallet, database, socket, config).
     #[arg(long, global = true)]
@@ -615,6 +615,7 @@ fn cmd_init(data_dir: &std::path::Path) -> Result<()> {
 fn cmd_run(data_dir: &std::path::Path) -> Result<()> {
     let passphrase = read_run_passphrase(data_dir)?;
     let runtime = tokio::runtime::Runtime::new().context("build tokio runtime")?;
+    tracing::info!(version = rrn_station::VERSION, "starting the station");
     runtime.block_on(async move {
         let station = Station::open(StationParams {
             data_dir: data_dir.to_path_buf(),

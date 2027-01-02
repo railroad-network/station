@@ -411,6 +411,15 @@ of committed writes.
   text; re-running is a no-op. A golden-schema test (`tests/schema.golden.sql`)
   fails CI on any unintended change to table or index definitions. Tables are
   declared `STRICT` so column types are enforced rather than coerced.
+- *Threat (older build, newer store):* a build that predates a change runs over
+  a database a newer one wrote, and derives a different state without saying so.
+- *Mitigation:* opening a database that records a migration this build does not
+  have is refused, on a writer, a replica and a member wallet alike, before
+  anything in it is changed.
+- *Residual:* only a change that adds a migration is caught, so a new record
+  kind or rule without one is not. Builds from before this check open anything.
+  A replica older than its writer copies the newer records into a database it
+  still accepts: the schema version does not travel with the log.
 - *Residual risk:* the hash chain proves *integrity and order within one log*,
   not *uniqueness* — two replicas can still fork (conflicting valid chains).
   Within a community this cannot happen by construction, because only the
@@ -1308,8 +1317,9 @@ could mint credit by generating throwaway keys, each taken to the floor
   key carry the same `recorded_at`.
 - *Tampering — an older station reads the log.* It cannot decode `retire`, skips
   the record and treats the key as enrolled, with credit and a vote. It never
-  reads it as another ending. *Residual:* nothing stops an older build from
-  running on a newer log.
+  reads it as another ending. *Residual:* a build refuses a database that
+  records a schema version it does not have (see Storage), but this record came
+  with no new version, so an older build still runs over it.
 
 #### Vouching for a fake (ADR-0051)
 

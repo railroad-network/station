@@ -1403,6 +1403,10 @@ phone is on the right Wi‑Fi is what's worth investigating.
   On macOS, stop the station, copy the programs as in §1.1, and start it again.
   Do the same around `install.sh` if you run a Linux station by hand: it restarts
   only the service. The phones reconnect by themselves.
+  `station --version` names the release and commit of the program on disk, and
+  `rrn status` those of the daemon that is running. Do not go back to an older
+  build afterwards: one that finds a newer ledger format refuses to start, and
+  not every change is caught that way.
 - Update the station before the app when a release notes say they moved
   together — the app is built against a pinned station version.
 

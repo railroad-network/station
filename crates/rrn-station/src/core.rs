@@ -1396,6 +1396,7 @@ impl Core {
 
         ok(&rpc::StatusResult {
             address: self.wallet.address.to_string(),
+            version: Some(crate::VERSION.to_string()),
             community: VOUCH_COMMUNITY.to_string(),
             bootstrap_in_grace: established < threshold,
             established_members: established as u64,
