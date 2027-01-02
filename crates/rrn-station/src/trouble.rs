@@ -17,7 +17,7 @@ pub const LITTLE_ROOM_BYTES: u64 = 256 * MIB;
 
 /// Free room under which a volume can be why a start failed. A full APFS volume
 /// still reports a MiB or two.
-const NEARLY_FULL_BYTES: u64 = 16 * MIB;
+const NEARLY_FULL_BYTES: u64 = 4 * MIB;
 
 /// The warning while a restore still holds members out.
 pub const RESTORE_NOT_REVIEWED: &str =
@@ -30,13 +30,9 @@ pub const RESTORE_NOT_REVIEWED: &str =
 /// ledger that cannot be read has no newest record to compare with.
 pub fn standing(db: &Database, now: i64, role: StationRole, dirs: &[PathBuf]) -> Vec<String> {
     let newest = AppendLog::new(db).tail().ok().flatten();
-    let tightest = dirs
-        .iter()
-        .filter_map(|dir| Some((free_bytes(dir)?, dir)))
-        .min_by_key(|(free, _)| *free);
     [
         newest.and_then(|entry| clock_behind_newest_record(now, entry.created_at, role)),
-        tightest.and_then(|(free, dir)| little_room(free, dir)),
+        tightest(dirs).and_then(|(free, dir)| little_room(free, dir)),
     ]
     .into_iter()
     .flatten()
@@ -98,9 +94,9 @@ pub fn is_out_of_room(error: &str) -> bool {
 
 /// A failed start, saying first that it is the disk when it is.
 pub fn blame_the_disk(error: anyhow::Error, dirs: &[PathBuf]) -> anyhow::Error {
-    let full = dirs
-        .iter()
-        .find(|dir| free_bytes(dir).is_some_and(|free| free < NEARLY_FULL_BYTES));
+    let full = tightest(dirs)
+        .filter(|(free, _)| *free < NEARLY_FULL_BYTES)
+        .map(|(_, dir)| dir);
     let Some(dir) = at_fault(&format!("{error:#}"), full, dirs.last()) else {
         return error;
     };
@@ -128,6 +124,13 @@ fn at_fault<'a>(
         .any(|words| error.contains(words))
         .then_some(full)
         .flatten()
+}
+
+/// The directory in `dirs` with the least free room on its volume.
+fn tightest(dirs: &[PathBuf]) -> Option<(u64, &PathBuf)> {
+    dirs.iter()
+        .filter_map(|dir| Some((free_bytes(dir)?, dir)))
+        .min_by_key(|(free, _)| *free)
 }
 
 // The two counts are narrower than 64 bits on some systems.
