@@ -1,0 +1,13 @@
+[Unit]
+Description=Railroad Network station
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=railroad
+Environment=RRN_PASSPHRASE_FILE=/etc/railroad/passphrase
+ExecStart=/usr/local/bin/station run
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

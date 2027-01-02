@@ -31,7 +31,7 @@ runs_the_build() {
 
 cargo build --release -p rrn-station -p rrn-cli
 sudo deploy/linux/install.sh
-systemd-analyze verify /etc/systemd/system/rrn-station.service
+systemd-analyze verify /usr/local/lib/systemd/system/rrn-station.service
 
 sudo -iu railroad env RRN_PASSPHRASE=ci-only station init
 echo ci-only | sudo sh -c 'umask 077; cat > /etc/railroad/passphrase'

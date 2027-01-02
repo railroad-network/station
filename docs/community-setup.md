@@ -68,10 +68,17 @@ not optional homework for later — do it the same day you found the community.
 
 ### 1.1 Build the software
 
-Install the Rust toolchain (one command, from [rustup.rs](https://rustup.rs)):
+On Debian, Ubuntu or Raspberry Pi OS, first install the tools the build needs:
+
+```sh
+sudo apt-get update && sudo apt-get install -y build-essential curl git
+```
+
+Install the Rust toolchain (from [rustup.rs](https://rustup.rs)):
 
 ```sh
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+. "$HOME/.cargo/env"    # so this shell finds cargo
 ```
 
 Then fetch and build the station:
@@ -89,9 +96,35 @@ This produces two programs:
 - `target/release/rrn` — the **CLI client**: your admin tool. It talks to the
   running daemon over a local socket; it only works while the daemon is up.
 
-For convenience, put both on your `PATH` (e.g.
-`sudo cp target/release/{station,rrn} /usr/local/bin/`). The commands below
-assume you did.
+Install them. The commands below assume you did.
+
+**On Linux** with systemd (Raspberry Pi OS, Debian, Ubuntu):
+
+```sh
+sudo deploy/linux/install.sh
+```
+
+[`deploy/linux/install.sh`](../deploy/linux/install.sh) copies both programs to
+`/usr/local/bin`, creates the account `railroad` that the station runs as, and
+installs the service that §1.4 starts. It starts nothing by itself. Now open a
+shell as that account:
+
+```sh
+sudo -iu railroad
+```
+
+**On Linux, type every `station` and `rrn` command in this guide in that
+shell.** The station's files belong to `railroad`, so the same command in your
+own shell does not find them. Commands that use `sudo`, `git` or `cargo` go in
+your own shell (`exit` returns to it). `railroad` cannot read your home folder,
+so move files in and out with `sudo`. To let a command write straight to a USB
+stick, mount the stick so that `railroad` can write to it.
+
+**On macOS:**
+
+```sh
+sudo install -m 755 target/release/station target/release/rrn /usr/local/bin/
+```
 
 ### 1.2 Initialize the station
 
@@ -110,7 +143,8 @@ carefully:
   history. Part 4.2 builds a safety net for a lost passphrase, but the net
   only exists if you set it up.
 
-`init` creates the data directory — `~/.railroad/station` by default (use
+`init` creates the data directory — `~/.railroad/station` by default, which in
+the Linux station shell is `/var/lib/railroad/.railroad/station` (use
 `--data-dir` everywhere if you want it elsewhere) — and prints your station's
 address: a long string starting `rrn1…`. That address *is* the station's
 identity. Inside the directory:
@@ -268,34 +302,28 @@ security add-generic-password -a "$USER" -s rrn-station-passphrase -w
 RRN_PASSPHRASE=$(security find-generic-password -s rrn-station-passphrase -w) station run
 ```
 
-**Surviving reboots (Linux/Pi), plaintext profile.** A minimal systemd
-service:
-
-```ini
-# /etc/systemd/system/rrn-station.service
-[Unit]
-Description=Railroad Network station
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-User=railroad
-EnvironmentFile=/etc/railroad/station.env   # contains RRN_PASSPHRASE=…; chmod 600, owned by root
-ExecStart=/usr/local/bin/station run
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
-```
+**Surviving reboots (Linux/Pi), plaintext profile.** The service that the
+Linux install put in place,
+[`deploy/linux/rrn-station.service`](../deploy/linux/rrn-station.service), runs
+`station run` as `railroad` and reads the passphrase from
+`/etc/railroad/passphrase`. Stop a `station run` you started by hand, leave the
+station shell (`exit`), then store the passphrase and start the service:
 
 ```sh
+sudo sh -c 'umask 077; systemd-ask-password "Station passphrase:" > /etc/railroad/passphrase'
+sudo chown railroad /etc/railroad/passphrase
 sudo systemctl enable --now rrn-station
+systemctl status rrn-station      # should say "active (running)"
 ```
 
-The `EnvironmentFile` holds the passphrase on disk readable by root only —
-an accepted pilot-grade trade-off so the station comes back by itself after a
-power cut. If that's not acceptable to your community, skip the service and
-start it by hand after each reboot. Under the encrypted profile (§4.4) the
+If it does not, `sudo journalctl -u rrn-station -n 20` says why; after fixing
+it, `sudo systemctl reset-failed rrn-station && sudo systemctl restart rrn-station`.
+
+That file holds the passphrase on disk, readable by root and by `railroad`,
+whose process holds the opened key anyway — an accepted pilot-grade trade-off so
+the station comes back by itself after a power cut. If that's not acceptable to
+your community, skip this and start it by hand after each reboot
+(`sudo -iu railroad station run`). Under the encrypted profile (§4.4) the
 passphrase must not live on this disk — see there.
 
 `Restart=on-failure` also matters while the station is up: if the station hits
@@ -303,7 +331,8 @@ an internal error it stops on purpose (exit status 70) instead of carrying on
 half-working, and the restart brings it back from its log with nothing lost. A
 station you start by hand needs to be restarted by hand in that case too.
 
-**Check it's alive** (from the station machine):
+**Check it's alive** (on the station machine; on Linux, `sudo -iu railroad`
+again):
 
 ```sh
 rrn whoami        # prints the station's rrn1… address
@@ -1102,12 +1131,13 @@ echo 'kernel.core_pattern=|/bin/false' | sudo tee /etc/sysctl.d/50-no-cores.conf
 
 **Privileged helper commands.** `encrypt-in-place` and `unlock` drive the kernel's
 `cryptsetup`/`losetup`/`mount`/`mkfs.ext4`/`chown` via `sudo -n` (the daemon itself
-stays unprivileged). If you run the station as a dedicated non-root user, give that
-user a **scoped** sudoers rule for exactly those tools — do not grant blanket sudo:
+stays unprivileged). The Linux install (§1.1) runs the station as `railroad`, so
+give that user a **scoped** sudoers rule for exactly those tools — do not grant
+blanket sudo:
 
 ```
-# /etc/sudoers.d/rrn-station  (visudo -f), for user "rrn":
-rrn ALL=(root) NOPASSWD: /usr/sbin/cryptsetup, /usr/sbin/losetup, /bin/mount, \
+# /etc/sudoers.d/rrn-station  (visudo -f), for user "railroad":
+railroad ALL=(root) NOPASSWD: /usr/sbin/cryptsetup, /usr/sbin/losetup, /bin/mount, \
     /bin/umount, /sbin/mkfs.ext4, /bin/chown
 ```
 
@@ -1116,9 +1146,10 @@ close to root-equivalent on that host. This is the trade for a code-driven,
 testable key ceremony; a community that wants a smaller privileged surface can run
 the ceremony as root interactively instead of via a service account.
 
-**Turn it on — one-way migration.** Take a backup first, then migrate. You need
-each key-holder's `rrn1…` address (they read it from their wallet app), and every
-key-holder must be present, with their phone, for the whole command:
+**Turn it on — one-way migration.** Take a backup first, stop the service
+(`sudo systemctl stop rrn-station`), then migrate. You need each key-holder's
+`rrn1…` address (they read it from their wallet app), and every key-holder must
+be present, with their phone, for the whole command:
 
 ```sh
 station backup --out /media/<usb>/before-encrypt.rrnbak   # separate removable media — never the node's own card or disk
@@ -1135,7 +1166,7 @@ station encrypt-in-place \
 ```
 
 `encrypt-in-place` asks for a **new** station passphrase: the old one may have
-sat in `/etc/railroad/station.env` on this disk, and it still opens every
+sat in `/etc/railroad/passphrase` on this disk, and it still opens every
 archive made before the migration. Restoring a pre-migration archive brings
 back the wallet sealed under the old passphrase, and every archive made after
 that restore opens under the old passphrase again. Keep the pre-migration
@@ -1173,11 +1204,17 @@ disk. Store it once, inside the volume, while the volume is unlocked:
 sudo -u railroad sh -c 'umask 077; systemd-ask-password "Station passphrase:" > <state-dir>/station.passphrase'
 ```
 
-In the systemd unit, replace the `EnvironmentFile=…` line with
-`Environment=RRN_PASSPHRASE_FILE=<state-dir>/station.passphrase`, and remove the
-old file if it exists: `sudo shred -u /etc/railroad/station.env`. The file
-must belong to the `railroad` user, which is why the command above runs as
-that user. `station run` refuses a passphrase file outside the mounted volume,
+Point the service at it with `sudo systemctl edit rrn-station`, adding these two
+lines:
+
+```ini
+[Service]
+Environment=RRN_PASSPHRASE_FILE=<state-dir>/station.passphrase
+```
+
+Then remove the old file if it exists: `sudo shred -u /etc/railroad/passphrase`.
+The new file must belong to the `railroad` user, which is why the command above
+runs as that user. `station run` refuses a passphrase file outside the mounted volume,
 and `station backup` refuses a destination on the boot directory's filesystem
 or the root filesystem. You can also leave the variable unset and type the
 passphrase after each unlock.
@@ -1270,8 +1307,8 @@ durability across a remount are exercised by the `at-rest-dmcrypt` test lane.
 > **Heads-up for `systemd`:** under the encrypted profile `station run` exits until
 > the volume is unlocked, so a unit with `Restart=always` will crash-loop after a
 > reboot until someone runs `station unlock`. That is expected — unlock is a
-> deliberate human step. Use `Restart=on-failure` (as the sample unit in §3 does)
-> and start the service *after* the ceremony, or leave it enabled and simply expect
+> deliberate human step. Use `Restart=on-failure` (as
+> `deploy/linux/rrn-station.service` does) and start the service *after* the ceremony, or leave it enabled and simply expect
 > the restart backoff until K holders have gathered. With
 > `RRN_PASSPHRASE_FILE` pointing inside the volume, the unit also fails until
 > unlock because the passphrase file is not there yet — also expected.
@@ -1310,9 +1347,17 @@ phone is on the right Wi‑Fi is what's worth investigating.
 - **The app:** build a new signed APK (bump `versionCode`), hand it out;
   members install it *over* the old one — never uninstall first, that erases
   the wallet. Details in `SIDELOAD.md`.
-- **The station:** take a backup first (4.1), then
-  `git pull && cargo build --release -p rrn-station -p rrn-cli`, stop the
-  daemon, and start the new one. The phones reconnect by themselves.
+- **The station:** take a backup first (4.1). Then, in your own shell, in your
+  copy of the repository:
+
+  ```sh
+  git pull && cargo build --release -p rrn-station -p rrn-cli
+  sudo deploy/linux/install.sh    # Linux: copies the new programs in, restarts the service
+  ```
+
+  On macOS, stop the station, copy the programs as in §1.1, and start it again.
+  Do the same around `install.sh` if you run a Linux station by hand: it restarts
+  only the service. The phones reconnect by themselves.
 - Update the station before the app when a release notes say they moved
   together — the app is built against a pinned station version.
 
@@ -1431,7 +1476,8 @@ It is **off unless you turn it on** (`[sidecar] enabled = false` by default), an
 turning it on asks something of you first:
 
 - **Install the daemon yourself.** `rnsd` is not bundled with the station — you
-  install it separately, as the user that runs the station, with
+  install it separately, as the user that runs the station (on Linux, in the
+  station shell of §1.1, with its own clone of the repository), with
   `scripts/reticulum/install.sh` from a checkout of this repository. It installs
   only the packages listed with their hashes in
   [`scripts/reticulum/requirements.txt`](../scripts/reticulum/requirements.txt),
@@ -2052,7 +2098,8 @@ on the docs site.
 ## Appendix — command quick reference
 
 ```sh
-# lifecycle
+# lifecycle (on Linux, station and rrn commands go in `sudo -iu railroad`)
+sudo deploy/linux/install.sh      # Linux: install, and again after every update
 station init                      # once: create identity + storage (prompts passphrase)
 station run                       # serve (prompts passphrase, or RRN_PASSPHRASE_FILE / RRN_PASSPHRASE)
 

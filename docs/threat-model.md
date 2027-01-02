@@ -2850,8 +2850,12 @@ core, a panic restarts the station (see the denial-of-service entry below).
 - *Residual risk:* a daemon necessarily holds the key decrypted in RAM while
   running; per the device-trust assumption an attacker with code execution as the
   same user, or with physical memory access, can recover it. `RRN_PASSPHRASE`, if
-  used, is visible in the process environment. Phase 0 does not lock memory or
-  guard against swap.
+  used, is visible in the process environment. The Linux service
+  (`deploy/linux/rrn-station.service`) reads the passphrase from
+  `/etc/railroad/passphrase`, owned by the account the station runs as, so root,
+  that account and anything it runs can read it, and so can whoever holds the
+  powered-off disk of a plaintext-profile station. Phase 0 does not lock memory
+  or guard against swap.
 
 #### Information disclosure — the replica copy
 

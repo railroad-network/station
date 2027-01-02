@@ -316,6 +316,8 @@ are minute-scale because radio is slow.
 - **No serial port / permission denied.** On Linux your user must be in the serial
   group (`dialout` on Debian/Ubuntu, `uucp` on Arch): `sudo usermod -aG dialout
   $USER`, then log out and back in. Confirm the device with `ls -l /dev/ttyACM* /dev/ttyUSB*`.
+  The Linux service runs as `railroad`, which needs the group too:
+  `sudo usermod -aG dialout railroad`, then `sudo systemctl restart rrn-station`.
 - **`rnodeconf`/`rnstatus` not found.** Run `scripts/reticulum/install.sh` and put
   its `bin` directory on your `PATH` (see Prerequisites).
 - **No carrier / no path to B.** Both radios must share frequency, bandwidth, and
