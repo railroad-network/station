@@ -3614,22 +3614,32 @@ impl Wallet {
             };
             // The row keeps the disposition its receipt gave; a payment the
             // station turned out to hold is not shown as merely refused.
-            let (disposition, shown) = match refused
+            let held = refused
                 .iter()
                 .find(|x| x.signed.record_hash == r.record_hash)
-                .and_then(held_words)
-            {
-                Some(words) => (words.clone(), words),
+                .and_then(held_words);
+            // What the refusal said is outdated once the station holds it.
+            let words = match &r.acked_outcome {
+                Some(AckOutcome::Refused) => r.refusal_reason.as_deref(),
+                None => r.last_refusal_reason.as_deref(),
+                _ => None,
+            }
+            .filter(|_| held.is_none())
+            .and_then(RefusalReason::from_slug)
+            .and_then(next_step);
+            let (disposition, shown) = match held {
+                Some(held) => (held.clone(), held),
                 None => (disposition, shown),
             };
             let carried = is_carried(r);
             lines.push(format!(
-                "{}\t{}\t{}\t{}{}",
+                "{}\t{}\t{}\t{}{}{}",
                 r.position,
                 r.record_kind,
                 shown,
                 short_hex(&r.record_hash),
-                if carried { " (carried)" } else { "" }
+                if carried { " (carried)" } else { "" },
+                words.map(|w| format!("\t{w}")).unwrap_or_default()
             ));
             json_rows.push(json!({
                 "position": r.position,
@@ -3867,15 +3877,6 @@ impl Wallet {
             let oversize = oversize_pending
                 .get(&record_hash)
                 .filter(|_| matches!(outcome.disposition, Disposition::Refused { .. }));
-            if let Some(why) = oversize {
-                let short = short_hex(&record_hash);
-                let next = if is_proposal {
-                    String::new()
-                } else {
-                    format!(" Run `rrn wallet abandon {short}`.")
-                };
-                eprintln!("{short}: {why}, so the station will never admit it.{next}");
-            }
             // A refusal that can change (the confirmation's proposal has not
             // landed yet, the debt floor, standing…) leaves a nonce-free record
             // pending, so the next submit carries the same bytes again and the
@@ -3919,6 +3920,16 @@ impl Wallet {
                         && !is_proposal
                         && kind_of.contains_key(&record_hash)
                 };
+                if let Some(why) = oversize {
+                    let short = short_hex(&record_hash);
+                    // Only a record the wallet goes on holding can be abandoned.
+                    let next = if stays && !is_proposal {
+                        format!(" Run `rrn wallet abandon {short}`.")
+                    } else {
+                        String::new()
+                    };
+                    eprintln!("{short}: {why}, so the station will never admit it.{next}");
+                }
                 if stays {
                     // Remember why it is still pending (`show`, `status`). A row
                     // the member already abandoned is left alone, silently.
@@ -4002,6 +4013,11 @@ impl Wallet {
                             )
                         } else if awaiting_carried.contains(&record_hash) {
                             "it stays pending and is retried on the next submit".to_string()
+                        } else if let Some(words) = next_step(*reason) {
+                            format!(
+                                "{words}. It stays pending and is retried on the next submit — \
+                                 run `rrn wallet abandon {short}` if it can never succeed"
+                            )
                         } else {
                             format!(
                                 "it stays pending and is retried on the next submit — run `rrn \
@@ -4023,6 +4039,15 @@ impl Wallet {
                 Ok(matched) => {
                     if matched && pending_before.contains(&record_hash) {
                         applied += 1;
+                        if let Disposition::Refused { reason } = outcome.disposition {
+                            if let Some(words) = next_step(reason) {
+                                eprintln!(
+                                    "{}: refused ({}): {words}",
+                                    short_hex(&record_hash),
+                                    reason.as_slug()
+                                );
+                            }
+                        }
                         let forked = matches!(
                             outcome.disposition,
                             Disposition::Refused {
@@ -5387,6 +5412,64 @@ fn signed_facts(row: &OutboxRow, proposal: &TransactionProposal) -> Signed {
     }
 }
 
+/// What a member does about a refusal whose slug names its reason (ADR-0053),
+/// or `None` for a slug that does not. A new slug has to choose.
+fn next_step(reason: RefusalReason) -> Option<&'static str> {
+    use RefusalReason as R;
+    Some(match reason {
+        R::NotConfirmed => {
+            "the station has no payment here to dispute: it is not confirmed yet, is already \
+             disputed, or has settled or been cancelled (`rrn wallet transactions` shows which, \
+             when you can reach the station)"
+        }
+        R::NotDisputed => {
+            "there is no open dispute to answer (`rrn wallet transactions` shows the payment, \
+             when you can reach the station)"
+        }
+        R::DisputeClosed => "the time to dispute this payment has passed",
+        R::TextTooLong => "the text is over the length limit, so send a shorter one",
+        R::AlreadyAnswered => "your first answer stands, so there is nothing more to send",
+        R::AlreadyConfirmed => "the payment had already been confirmed, so do not confirm it again",
+        R::VotingClosed => "voting on this proposal has closed",
+        R::NotAVoter => {
+            "you could not vote on this proposal when its voters were decided, so there is nothing \
+             more to send"
+        }
+        R::AlreadyVoted => "your first vote stands, so there is nothing more to send",
+        R::CosignClosed => "the time to co-sign this proposal has passed",
+        R::NotACosigner => {
+            "only members who were eligible when the proposal opened may co-sign it, so there is \
+             nothing more to send"
+        }
+        R::AlreadyCosigned => {
+            "you have already co-signed this proposal, so there is nothing more to send"
+        }
+        R::BadSignature
+        | R::NonceGap
+        | R::DebtFloor
+        | R::NotEnrolled
+        | R::Expired
+        | R::UnroutableKind
+        | R::OutboxFork
+        | R::Duplicate
+        | R::TierUnsupported
+        | R::NotProposed
+        | R::TransactionClosed
+        | R::Tier2Stake
+        | R::CertMisuse
+        | R::CertUnknown
+        | R::CertReturned
+        | R::CertWrongMember
+        | R::CertExpired
+        | R::CertOverspent
+        | R::DeclarationDead
+        | R::DeclarationExpired
+        | R::AlreadyActivated
+        | R::Rejected
+        | R::Unrecognized => return None,
+    })
+}
+
 fn lifts_when(blocker: &Refused) -> String {
     // A request's confirmation may have been abandoned, with nothing left to
     // submit, so it keeps the remedy below.
@@ -5450,7 +5533,7 @@ fn which(r: &Refused) -> String {
 /// Refused because the request was no longer open, which leaves only whether
 /// another confirmation paid it.
 fn closed(r: &Refused) -> bool {
-    r.reason == RefusalReason::TransactionClosed.as_slug()
+    RefusalReason::from_slug(&r.reason).is_some_and(refused::says_closed)
 }
 
 /// How a refused payment the station turned out to hold stands.

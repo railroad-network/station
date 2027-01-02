@@ -74,7 +74,9 @@ pub enum RefusalReason {
     /// A confirmation names a transaction that exists but is no longer open to
     /// confirmation — already confirmed (by another confirmation), settled,
     /// cancelled, or disputed. Final: a transaction never returns to the
-    /// proposed state (ADR-0020 Clarification, receipt idempotency).
+    /// proposed state (ADR-0020 Clarification, receipt idempotency). A
+    /// confirmer's own record of a confirmed one answers
+    /// [`AlreadyConfirmed`](Self::AlreadyConfirmed).
     TransactionClosed,
     /// The confirmer of a Tier-2 payment does not clear the Member band and the
     /// community is past bootstrap grace, so the reputation-staking gate
@@ -114,6 +116,35 @@ pub enum RefusalReason {
     /// A co-signature targets an emergency declaration that has already taken
     /// force; further co-signatures are dead weight (ADR-0027 D3).
     AlreadyActivated,
+    /// A dispute names a payment that is not awaiting settlement. Not final:
+    /// its confirmation may still arrive.
+    NotConfirmed,
+    /// A response names a payment that is not under dispute. Not final: the
+    /// dispute may still arrive.
+    NotDisputed,
+    /// A dispute arrived after the payment's settlement window. Not final, as
+    /// for [`VotingClosed`](Self::VotingClosed).
+    DisputeClosed,
+    /// The text of a dispute or a response is over its bound.
+    TextTooLong,
+    /// The signer has already responded to this dispute.
+    AlreadyAnswered,
+    /// The confirmer's transaction is already confirmed.
+    AlreadyConfirmed,
+    /// A ballot arrived after its proposal's voting window. Not final: the
+    /// station's clock judges the window, and one set back would admit it.
+    VotingClosed,
+    /// The voter is not in the electorate pinned for this proposal.
+    NotAVoter,
+    /// The voter already has a ballot on this proposal.
+    AlreadyVoted,
+    /// A co-signature arrived after its proposal's window. Not final, as for
+    /// [`VotingClosed`](Self::VotingClosed).
+    CosignClosed,
+    /// The co-signer was not eligible when the proposal opened.
+    NotACosigner,
+    /// The member has already co-signed this proposal.
+    AlreadyCosigned,
     /// The engine refused the record for a reason without a more specific slug
     /// (a state-machine or plausibility fault). A machine-stable catch-all so the
     /// closed set need not grow a variant per ledger error.
@@ -127,7 +158,49 @@ pub enum RefusalReason {
 /// The longest slug a reader takes, known or not.
 const MAX_SLUG_BYTES: usize = 64;
 
+/// The slugs that stand for one reason code (ADR-0037). A station gives one
+/// only for a record of the member who presented it (ADR-0053).
+const CODED: &[(RefusalReason, &str)] = &[
+    (RefusalReason::NotConfirmed, "ledger.not_confirmed"),
+    (RefusalReason::NotDisputed, "ledger.not_disputed"),
+    (RefusalReason::DisputeClosed, "ledger.dispute_window_closed"),
+    (RefusalReason::TextTooLong, "ledger.dispute_reason_too_long"),
+    (RefusalReason::AlreadyAnswered, "ledger.already_responded"),
+    (RefusalReason::AlreadyConfirmed, "ledger.already_confirmed"),
+    (
+        RefusalReason::VotingClosed,
+        "governance.vote.outside_voting_window",
+    ),
+    (
+        RefusalReason::NotAVoter,
+        "governance.vote.voter_not_established",
+    ),
+    (RefusalReason::AlreadyVoted, "governance.vote.already_voted"),
+    (
+        RefusalReason::CosignClosed,
+        "governance.proposal.window_closed",
+    ),
+    (
+        RefusalReason::NotACosigner,
+        "governance.proposal.cosigner_not_established",
+    ),
+    (
+        RefusalReason::AlreadyCosigned,
+        "governance.proposal.already_cosigned",
+    ),
+];
+
 impl RefusalReason {
+    /// The reason code this slug stands for, if it stands for one.
+    pub fn code(&self) -> Option<&'static str> {
+        CODED.iter().find(|(r, _)| r == self).map(|(_, code)| *code)
+    }
+
+    /// The reason whose [`code`](Self::code) is `code`, or `None`.
+    pub fn for_code(code: &str) -> Option<Self> {
+        CODED.iter().find(|(_, c)| *c == code).map(|(r, _)| *r)
+    }
+
     /// The wire slug for this reason.
     pub fn as_slug(&self) -> &'static str {
         match self {
@@ -152,6 +225,18 @@ impl RefusalReason {
             RefusalReason::DeclarationDead => "declaration-dead",
             RefusalReason::DeclarationExpired => "declaration-expired",
             RefusalReason::AlreadyActivated => "already-activated",
+            RefusalReason::NotConfirmed => "not-confirmed",
+            RefusalReason::NotDisputed => "not-disputed",
+            RefusalReason::DisputeClosed => "dispute-closed",
+            RefusalReason::TextTooLong => "text-too-long",
+            RefusalReason::AlreadyAnswered => "already-answered",
+            RefusalReason::AlreadyConfirmed => "tx-confirmed",
+            RefusalReason::VotingClosed => "voting-closed",
+            RefusalReason::NotAVoter => "not-a-voter",
+            RefusalReason::AlreadyVoted => "already-voted",
+            RefusalReason::CosignClosed => "cosign-closed",
+            RefusalReason::NotACosigner => "not-a-cosigner",
+            RefusalReason::AlreadyCosigned => "already-cosigned",
             RefusalReason::Rejected => "rejected",
             RefusalReason::Unrecognized => "unrecognized",
         }
@@ -191,6 +276,18 @@ impl RefusalReason {
             "declaration-dead" => Some(RefusalReason::DeclarationDead),
             "declaration-expired" => Some(RefusalReason::DeclarationExpired),
             "already-activated" => Some(RefusalReason::AlreadyActivated),
+            "not-confirmed" => Some(RefusalReason::NotConfirmed),
+            "not-disputed" => Some(RefusalReason::NotDisputed),
+            "dispute-closed" => Some(RefusalReason::DisputeClosed),
+            "text-too-long" => Some(RefusalReason::TextTooLong),
+            "already-answered" => Some(RefusalReason::AlreadyAnswered),
+            "tx-confirmed" => Some(RefusalReason::AlreadyConfirmed),
+            "voting-closed" => Some(RefusalReason::VotingClosed),
+            "not-a-voter" => Some(RefusalReason::NotAVoter),
+            "already-voted" => Some(RefusalReason::AlreadyVoted),
+            "cosign-closed" => Some(RefusalReason::CosignClosed),
+            "not-a-cosigner" => Some(RefusalReason::NotACosigner),
+            "already-cosigned" => Some(RefusalReason::AlreadyCosigned),
             "rejected" => Some(RefusalReason::Rejected),
             "unrecognized" => Some(RefusalReason::Unrecognized),
             _ => None,
@@ -227,12 +324,24 @@ impl RefusalReason {
             | RefusalReason::DeclarationDead
             | RefusalReason::DeclarationExpired
             | RefusalReason::AlreadyActivated
-            | RefusalReason::TransactionClosed => true,
+            | RefusalReason::TransactionClosed
+            | RefusalReason::TextTooLong
+            | RefusalReason::AlreadyAnswered
+            | RefusalReason::AlreadyConfirmed
+            | RefusalReason::NotAVoter
+            | RefusalReason::AlreadyVoted
+            | RefusalReason::NotACosigner
+            | RefusalReason::AlreadyCosigned => true,
             RefusalReason::NonceGap
             | RefusalReason::DebtFloor
             | RefusalReason::NotEnrolled
             | RefusalReason::NotProposed
             | RefusalReason::Tier2Stake
+            | RefusalReason::NotConfirmed
+            | RefusalReason::NotDisputed
+            | RefusalReason::DisputeClosed
+            | RefusalReason::VotingClosed
+            | RefusalReason::CosignClosed
             | RefusalReason::Rejected
             | RefusalReason::Unrecognized => false,
         }
@@ -697,6 +806,18 @@ mod tests {
             RefusalReason::DeclarationDead,
             RefusalReason::DeclarationExpired,
             RefusalReason::AlreadyActivated,
+            RefusalReason::NotConfirmed,
+            RefusalReason::NotDisputed,
+            RefusalReason::DisputeClosed,
+            RefusalReason::TextTooLong,
+            RefusalReason::AlreadyAnswered,
+            RefusalReason::AlreadyConfirmed,
+            RefusalReason::VotingClosed,
+            RefusalReason::NotAVoter,
+            RefusalReason::AlreadyVoted,
+            RefusalReason::CosignClosed,
+            RefusalReason::NotACosigner,
+            RefusalReason::AlreadyCosigned,
             RefusalReason::Rejected,
         ] {
             assert_eq!(RefusalReason::from_slug(reason.as_slug()), Some(reason));
@@ -724,6 +845,13 @@ mod tests {
             DeclarationExpired,
             AlreadyActivated,
             TransactionClosed,
+            TextTooLong,
+            AlreadyAnswered,
+            AlreadyConfirmed,
+            NotAVoter,
+            AlreadyVoted,
+            NotACosigner,
+            AlreadyCosigned,
         ];
         let transients = [
             NonceGap,
@@ -731,6 +859,11 @@ mod tests {
             NotEnrolled,
             NotProposed,
             Tier2Stake,
+            NotConfirmed,
+            NotDisputed,
+            DisputeClosed,
+            VotingClosed,
+            CosignClosed,
             Rejected,
         ];
         for r in finals {
@@ -740,7 +873,7 @@ mod tests {
             assert!(!r.is_final(), "{} must be transient", r.as_slug());
         }
         // Every slug is classified exactly once across the two lists.
-        assert_eq!(finals.len() + transients.len(), 22);
+        assert_eq!(finals.len() + transients.len(), 34);
     }
 
     #[test]

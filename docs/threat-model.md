@@ -2133,6 +2133,20 @@ ingest path against oversized carriage.
   be presented is a [known limitation](#known-limitations), not this pure-data
   layer's concern.
 
+#### Information disclosure through a refusal's reason
+
+- *Threat:* a member who presents another member's record (a courier, or the
+  receiver who delivers a payer's payment) learns from the refusal something
+  about its signer: that they already voted, say.
+- *Mitigation:* a slug that names an ADR-0037 reason is given only where the
+  record's signer is the member who presented it; otherwise the outcome is
+  `rejected` or `tx-closed` (ADR-0053; tests:
+  `a_carried_payment_or_dispute_is_refused_with_the_live_reason`,
+  `a_carried_vote_or_cosign_is_refused_with_the_live_reason`).
+- *Accepted:* the slugs older than that rule, such as `debt-floor`,
+  `not-enrolled` and `cert-overspent`, still tell the presenter something about
+  the signer. That is how a receiver learns why they are not paid (ADR-0042).
+
 #### Elevation of privilege
 
 - *Threat:* a carrier gains authority by relaying.
@@ -2601,10 +2615,14 @@ cursors); the wallet's trust anchor (the pinned station address).
   `transient_refusal_of_a_confirmation_stays_pending_and_retries`). *Residual:*
   some faults behind a transient slug are permanent for that record — a
   confirmation whose proposal never reaches the writer answers `not-proposed`
-  forever, and several catch-all `rejected` faults (a confirmer mismatch, a
-  closed dispute window) never clear. A confirmation of a transaction that exists
+  forever, a dispute of a payment that has settled answers `not-confirmed`, a
+  record that missed its window answers `dispute-closed`, `voting-closed` or
+  `cosign-closed` (a station clock set back would admit it), and
+  several catch-all `rejected` faults (a confirmer mismatch, a record another
+  member signed) never clear. A confirmation of a transaction that exists
   but is no longer open (already confirmed, settled, cancelled, disputed) is
-  instead refused `tx-closed`, a final answer the wallet acks at once (test:
+  instead refused `tx-confirmed` or `tx-closed`, a final answer the wallet acks
+  at once (test:
   `a_second_confirmation_of_a_paid_transaction_is_refused_for_good`). The wallet never
   gives up on its own (an absent proposal legitimately arrives days later under
   DTN), but it remembers the last transient refusal on the row, `rrn wallet

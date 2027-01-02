@@ -279,6 +279,18 @@ fn disposition() -> impl Strategy<Value = Disposition> {
         "declaration-dead",
         "declaration-expired",
         "already-activated",
+        "not-confirmed",
+        "not-disputed",
+        "dispute-closed",
+        "text-too-long",
+        "already-answered",
+        "tx-confirmed",
+        "voting-closed",
+        "not-a-voter",
+        "already-voted",
+        "cosign-closed",
+        "not-a-cosigner",
+        "already-cosigned",
         "rejected",
     ];
     prop_oneof![

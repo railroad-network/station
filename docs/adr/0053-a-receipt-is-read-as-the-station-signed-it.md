@@ -9,9 +9,6 @@ Date: 2027-01-01
 Amends [ADR-0020](0020-single-writer-log-dtn-submission.md) §3. Keeps the answer
 lengths of [ADR-0047](0047-a-delivery-and-its-answer-open-only-to-their-reader.md).
 
-**The reading rules (decisions 1, 2 and 6) are built. The station sends no new
-slug yet**, so decisions 3 to 5 describe what it will send.
-
 ## Context
 
 A member who carries a record by courier, radio or text learns what became of it

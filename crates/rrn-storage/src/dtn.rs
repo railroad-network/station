@@ -120,6 +120,10 @@ pub struct PendingReceipt {
     /// The stored receipt that answers their records. It may answer other
     /// authors' too, which the caller leaves out before handing it over.
     pub receipt: StoredReceipt,
+    /// The delivery rows this receipt covers for `author`. The caller bumps or
+    /// confirms exactly those of the receipts it hands over, so a receipt held
+    /// back or truncated out is untouched.
+    pub rows: Vec<DeliveryKey>,
 }
 
 /// A page of pending delivery receipts for one fetch ([`DtnStore::pending_receipts_for`]).
@@ -128,11 +132,6 @@ pub struct PendingReceipts {
     /// One for each receipt and author, oldest first, at most the requested
     /// `limit`.
     pub receipts: Vec<PendingReceipt>,
-    /// The delivery rows this fetch acted on — the `(record_hash, author)` keys
-    /// (matching the author filter) covered by the returned receipts. The caller
-    /// bumps or confirms exactly these, so a receipt truncated out by `limit` is
-    /// untouched.
-    pub rows: Vec<DeliveryKey>,
     /// Whether more distinct pending receipts existed than `limit` returned.
     pub truncated: bool,
 }
@@ -503,7 +502,6 @@ impl<'a> DtnStore<'a> {
 
         let truncated = order.len() > limit;
         let mut receipts = Vec::new();
-        let mut keys = Vec::new();
         for owed in order.into_iter().take(limit) {
             let (presentation, author) = owed;
             let receipt = self.receipt_for(&presentation)?.ok_or_else(|| {
@@ -514,14 +512,15 @@ impl<'a> DtnStore<'a> {
                     hex_short(&presentation)
                 ))
             })?;
-            receipts.push(PendingReceipt { author, receipt });
-            if let Some(mut rows) = grouped.remove(&owed) {
-                keys.append(&mut rows);
-            }
+            let rows = grouped.remove(&owed).unwrap_or_default();
+            receipts.push(PendingReceipt {
+                author,
+                receipt,
+                rows,
+            });
         }
         Ok(PendingReceipts {
             receipts,
-            rows: keys,
             truncated,
         })
     }
@@ -1148,7 +1147,7 @@ mod tests {
         assert!(!a.outcome_final);
         let alice_pending = s.pending_receipts_for(&[alice], None, 256).unwrap();
         assert_eq!(envelopes(&alice_pending), vec![b"rcpt-alice".to_vec()]);
-        assert_eq!(alice_pending.rows, vec![(record, alice)]);
+        assert_eq!(rows(&alice_pending), vec![(record, alice)]);
 
         // Alice's transient row: a confirmed delivery, then a re-evaluation with
         // a final answer re-points and re-arms it.
@@ -1265,12 +1264,12 @@ mod tests {
         // A fetch scoped to author A returns only receipt 1, and only A's row.
         let a = s.pending_receipts_for(&[h(0xA)], None, 256).unwrap();
         assert_eq!(a.receipts.len(), 1);
-        assert_eq!(a.rows, vec![(h(10), h(0xA))]);
+        assert_eq!(rows(&a), vec![(h(10), h(0xA))]);
 
         // An author with no pending receipts gets nothing.
         let none = s.pending_receipts_for(&[h(0xF)], None, 256).unwrap();
         assert!(none.receipts.is_empty());
-        assert!(none.rows.is_empty());
+        assert!(rows(&none).is_empty());
 
         // Confirming A's record leaves B's still pending on the same receipt.
         assert_eq!(s.mark_confirmed(&[(h(10), h(0xA))], 300).unwrap(), 1);
@@ -1278,7 +1277,7 @@ mod tests {
         assert!(a_again.receipts.is_empty(), "A's row now confirmed");
         let b = s.pending_receipts_for(&[h(0xB)], None, 256).unwrap();
         assert_eq!(
-            b.rows,
+            rows(&b),
             vec![(h(11), h(0xB))],
             "B still pending on receipt 1"
         );
@@ -1298,12 +1297,16 @@ mod tests {
         assert!(page.truncated, "a third receipt was held back");
         // Oldest first: the two returned rows are the earliest presentations, and
         // the truncated one is not among the acted-on record hashes.
-        assert_eq!(page.rows, vec![(h(11), h(0xA)), (h(22), h(0xA))]);
+        assert_eq!(rows(&page), vec![(h(11), h(0xA)), (h(22), h(0xA))]);
 
         // `since` pages past the receipts already carried.
         let rest = s.pending_receipts_for(&[], Some(200), 256).unwrap();
-        assert_eq!(rest.rows, vec![(h(33), h(0xA))]);
+        assert_eq!(rows(&rest), vec![(h(33), h(0xA))]);
         assert!(!rest.truncated);
+    }
+
+    fn rows(page: &PendingReceipts) -> Vec<DeliveryKey> {
+        page.receipts.iter().flat_map(|r| r.rows.clone()).collect()
     }
 
     #[test]
