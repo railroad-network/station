@@ -133,5 +133,13 @@ restored() { sudo -iu railroad rrn --socket /var/lib/railroad/restored/station.s
 wait_for restored whoami || fail "the restored station does not answer"
 [ "$(restored whoami)" = "$address" ] || fail "the restored station is not the same station"
 [ "$(restored history)" = "$history" ] || fail "the restored ledger differs"
+restored status | grep -q '^last nightly backup: none recorded' ||
+    fail "the restored station reports a backup it never made"
+# It holds members out until the operator has reviewed who can act.
+review() { sudo -iu railroad station --data-dir /var/lib/railroad/restored restore-review "$@"; }
+restored_has() { sudo test -f "/var/lib/railroad/restored/$1"; }
+restored_has restore_review.json || fail "the restored station awaits no review"
+review --confirm --yes
+if restored_has restore_review.json; then fail "the review did not confirm"; fi
 sudo systemctl stop rrn-restored
 echo "the nightly backup leaves the machine and restores"

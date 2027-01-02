@@ -1030,6 +1030,11 @@ and never keep it beside the copies. The SSH key on the station can also change
 or delete what is in that account, so use an account that holds nothing else, and
 now and then take a copy somewhere the station cannot reach.
 
+**To restore from a nightly copy**, take the newest one (`ls -t` lists newest
+first), hand it to `railroad` (§1.1), and restore it as below. Then do the review
+that follows every restore, `station restore-review`: the station holds members
+out until you confirm it.
+
 Restore checks that the archive was signed by this station's key and verifies
 every ledger entry before it replaces anything; a forged or damaged archive
 is refused and no file is replaced. Stop the station before you restore. Only

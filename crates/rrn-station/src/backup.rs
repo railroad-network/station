@@ -101,6 +101,12 @@ pub(crate) fn last_backup(path: &Path, now: i64) -> Option<LastBackup> {
     })
 }
 
+/// Removes the nightly backup record in `dir`. A restore does this, because the
+/// record speaks of the ledger the restore replaced.
+pub fn forget_last_backup(dir: &Path) -> Result<()> {
+    remove_if_present(&dir.join(LAST_BACKUP_FILE))
+}
+
 /// Refuses to go on when a restore into `dir` started its swap and did not
 /// finish, because the files there may then come from two different stations.
 pub fn refuse_interrupted_restore(dir: &Path) -> Result<()> {
@@ -939,6 +945,7 @@ impl StagedRestore {
             .context("record that the restore awaits review")?;
             sync_dest()?;
 
+            forget_last_backup(dest)?;
             for suffix in DB_SIDECAR_SUFFIXES {
                 remove_if_present(&dest.join(format!("{DB_FILE}{suffix}")))?;
             }
