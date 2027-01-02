@@ -935,20 +935,25 @@ safe to do is keep the only copy on the station machine itself.
 
 The timer from §1.4 runs `station backup` at 02:30 every night, while the station
 serves, into `/var/lib/railroad/backups`. There is one file for each day of the
-month, such as `station-backup-day-07.rrnbak`. Nothing is deleted: a file is
-replaced a month later, and only by a newer complete one. A machine that was off
-at 02:30 backs up when it next starts. The script it runs is
+month, such as `station-backup-1a2b3c4d-day-07.rrnbak`, where `1a2b3c4d` names
+the machine, so two machines can share a second place. Nothing is deleted: a
+file is replaced a month later, and only by a newer complete one. Each is about
+the size of the ledger, so keep room for 31. A machine that was off at 02:30
+backs up when it next starts, and a run that fails is tried again every ten
+minutes for two hours. The script it runs is
 [`deploy/linux/backup.sh`](../deploy/linux/backup.sh). (If you set the service up
 before the timer existed: `sudo systemctl enable --now rrn-backup.timer`.)
 
 A backup that stays on the station machine is lost with it, and nothing is sent
 anywhere until you **name a second place**. Use one of these.
 
-*A drive mounted on this machine*, such as a USB stick that `railroad` can write
-to (§1.1). Add it to `/etc/fstab` with `uid=railroad,nofail`, so that it is back
-after a reboot:
+*A drive mounted on this machine*, such as a USB stick formatted FAT or exFAT.
+These lines mount it for `railroad`, now and after every reboot:
 
 ```sh
+lsblk -f                        # find the stick's UUID
+echo 'UUID=<uuid> /mnt/stick auto uid=railroad,nofail 0 0' | sudo tee -a /etc/fstab
+sudo mkdir -p /mnt/stick && sudo systemctl daemon-reload && sudo mount -a
 echo 'RRN_BACKUP_COPY_TO=/mnt/stick' | sudo tee /etc/railroad/backup.conf
 ```
 
@@ -969,10 +974,11 @@ sudo systemctl start rrn-backup
 sudo -iu railroad rrn status     # last nightly backup: 0 h ago, copied to …
 ```
 
-**When it fails**, `sudo journalctl -u rrn-backup -n 20` says why,
-`systemctl --failed` lists it, and `rrn status` goes on showing the age of the
-last backup that finished, marked `OVERDUE` after 36 hours. Nothing tells you
-unless you look, so look at `rrn status` every week.
+**When it fails**, `sudo journalctl -u rrn-backup -n 20` says why, and `rrn
+status` goes on showing the age of the last backup that finished, marked
+`OVERDUE` after 36 hours. After two hours of tries `systemctl --failed` lists
+it; run `sudo systemctl reset-failed rrn-backup` before you start it by hand.
+Nothing tells you unless you look, so look at `rrn status` every week.
 
 **What protects the copy.** The archive is encrypted under the station passphrase
 (and to the station key, for key recovery, §4.2), so the second place needs no
@@ -1245,7 +1251,7 @@ testable key ceremony; a community that wants a smaller privileged surface can r
 the ceremony as root interactively instead of via a service account.
 
 **Turn it on — one-way migration.** Take a backup first, stop the service
-(`sudo systemctl stop rrn-station`), then migrate. You need each key-holder's
+(`sudo systemctl stop rrn-station rrn-backup.timer`), then migrate. You need each key-holder's
 `rrn1…` address (they read it from their wallet app), and every key-holder must
 be present, with their phone, for the whole command:
 
@@ -1269,7 +1275,8 @@ archive made before the migration. Restoring a pre-migration archive brings
 back the wallet sealed under the old passphrase, and every archive made after
 that restore opens under the old passphrase again. Keep the pre-migration
 archive only until your first post-migration backup restores in a drill, then
-destroy it.
+destroy it, along with `/var/lib/railroad/backups` and the nightly copies made
+before the migration, at the second place too.
 
 Have each holder scan their QR **in person**. Their phone stores it as an
 ordinary recovery shard (it will read "a shard for `rrn1…`" — that is expected).
@@ -1320,9 +1327,13 @@ systemctl disable rrn-station`) and type the passphrase at `station run` after
 each unlock.
 
 **The nightly backup** needs the same two lines, with `sudo systemctl edit
-rrn-backup`, and its local copies must stay off the root filesystem: add
-`RRN_BACKUP_DIR=<state-dir>/backups` as a line of `/etc/railroad/backup.conf`. It
-fails while the volume is locked.
+rrn-backup`. Its local copies go on a separate drive, not in the volume, which
+the ledger would have to share with them, and not on the root filesystem, which
+`station backup` refuses: add `RRN_BACKUP_DIR=/mnt/stick/backups` as a line of
+`/etc/railroad/backup.conf` (§4.1 mounts the stick). Then
+`sudo systemctl start rrn-backup.timer`. It fails while the volume is locked.
+The SSH key of §4.1 stays on the unencrypted disk, so whoever takes the machine
+can read or delete the copies in that account.
 
 **Every boot from now on — the unlock ceremony.** After any power loss the
 station will not start until K holders help:

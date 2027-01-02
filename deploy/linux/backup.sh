@@ -4,7 +4,11 @@ set -eu
 dir=${RRN_BACKUP_DIR:-$HOME/backups}
 to=${RRN_BACKUP_COPY_TO:-}
 data_dir=$HOME/.railroad/station
-day_of_month_archive=$dir/station-backup-day-$(date +%d).rrnbak
+# Two machines may share one destination.
+machine=$(cut -c1-8 /etc/machine-id)
+day_of_month_archive=$dir/station-backup-$machine-day-$(date +%d).rrnbak
+
+device() { stat -L -c %d "$1"; }
 
 station backup --out "$day_of_month_archive"
 
@@ -14,15 +18,21 @@ case $to in
     ;;
 /*)
     # An unplugged drive leaves an empty folder on this disk behind.
-    if [ ! -d "$to" ] || [ "$(stat -c %d "$to")" = "$(stat -c %d "$data_dir")" ]; then
+    if [ ! -d "$to" ] || [ "$(device "$to")" = "$(device "$data_dir")" ] ||
+        [ "$(device "$to")" = "$(device /)" ]; then
         echo "$to is not a folder on another drive, so nothing was copied: is the drive mounted?" >&2
         exit 1
     fi
-    rsync --times --chmod=F600 "$day_of_month_archive" "$to/"
+    rsync --times --chmod=F600 -- "$day_of_month_archive" "$to/"
+    sync -f "$to"
+    ;;
+[!-]*:?*)
+    rsync --times --chmod=F600 --timeout=300 -e 'ssh -o BatchMode=yes -o ConnectTimeout=30' \
+        -- "$day_of_month_archive" "$to/"
     ;;
 *)
-    rsync --times --chmod=F600 --timeout=300 -e 'ssh -o BatchMode=yes -o ConnectTimeout=30' \
-        "$day_of_month_archive" "$to/"
+    echo "RRN_BACKUP_COPY_TO=$to is neither a full path nor user@host:folder" >&2
+    exit 1
     ;;
 esac
 

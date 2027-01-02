@@ -2,6 +2,10 @@
 Description=Back up the Railroad Network station
 After=network-online.target
 Wants=network-online.target
+# A failed run is tried again for two hours: at boot a drive may not be mounted
+# yet, or the other machine not awake.
+StartLimitIntervalSec=12h
+StartLimitBurst=12
 
 [Service]
 Type=oneshot
@@ -9,4 +13,6 @@ User=railroad
 Environment=RRN_PASSPHRASE_FILE=/etc/railroad/passphrase
 EnvironmentFile=-/etc/railroad/backup.conf
 ExecStart=/usr/local/libexec/rrn-backup
+Restart=on-failure
+RestartSec=10min
 TimeoutStartSec=1h

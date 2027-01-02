@@ -45,11 +45,18 @@ runs_the_build || fail "the service does not run the programs just built"
 # A byte on the end stands in for a newer build: the program still runs.
 printf x >>target/release/station
 printf x >>target/release/rrn
+for file in backup.sh rrn-station.service rrn-backup.service rrn-backup.timer; do
+    echo '# newer' >>"deploy/linux/$file"
+done
 sudo deploy/linux/install.sh
 answers || fail "the service does not answer rrn after an update"
 runs_the_build || fail "after an update the service still runs the old programs"
 systemctl is-active rrn-backup.timer || fail "the update stopped the backup timer"
 cmp deploy/linux/backup.sh /usr/local/libexec/rrn-backup || fail "the update left an old script"
+for unit in rrn-station.service rrn-backup.service rrn-backup.timer; do
+    cmp "deploy/linux/$unit" "/usr/local/lib/systemd/system/$unit" ||
+        fail "the update left an old $unit"
+done
 echo "the service runs, and an update reaches it"
 
 sudo -iu railroad rrn governance charter-init \
@@ -59,10 +66,11 @@ history=$(sudo -iu railroad rrn history)
 address=$(sudo -iu railroad rrn whoami)
 
 record=/var/lib/railroad/.railroad/station/last-backup
-name=station-backup-day-$(date +%d).rrnbak
+name=station-backup-$(cut -c1-8 /etc/machine-id)-day-$(date +%d).rrnbak
 copy_to() { echo "RRN_BACKUP_COPY_TO=$1" | sudo tee /etc/railroad/backup.conf >/dev/null; }
 status_says() { sudo -iu railroad rrn status | grep "^last nightly backup: $1"; }
 back_up() {
+    sudo systemctl stop rrn-backup
     sudo systemctl reset-failed rrn-backup 2>/dev/null || true
     sudo systemctl start rrn-backup
 }
@@ -81,11 +89,25 @@ sudo test -f "/mnt/second/$name" || fail "no copy on the second drive"
 status_says "0 h ago, copied to /mnt/second$" || fail "status does not show the backup"
 
 before=$(sudo cat "$record")
-for nowhere in /var/tmp /mnt/missing railroad@127.0.0.1:nowhere; do
+for nowhere in /var/tmp /mnt/missing mnt/second -n:x railroad@127.0.0.1:nowhere; do
     copy_to "$nowhere"
     if back_up; then fail "a backup that could not be copied to $nowhere succeeded"; fi
     [ "$(sudo cat "$record")" = "$before" ] || fail "a failed copy to $nowhere was recorded"
 done
+
+# A failed run tries again by itself. The wait is cut short for this.
+sudo mkdir -p /etc/systemd/system/rrn-backup.service.d
+printf '[Service]\nRestartSec=5s\n' |
+    sudo tee /etc/systemd/system/rrn-backup.service.d/soon.conf >/dev/null
+sudo systemctl daemon-reload
+copy_to /mnt/later
+if back_up; then fail "a backup to a missing folder succeeded"; fi
+sudo mkdir /mnt/later
+sudo mount -t tmpfs -o uid=railroad,mode=0700 tmpfs /mnt/later
+wait_for sudo test -f "/mnt/later/$name" || fail "the failed backup was not tried again"
+wait_for status_says "0 h ago, copied to /mnt/later$" || fail "the retry was not recorded"
+sudo rm -r /etc/systemd/system/rrn-backup.service.d
+sudo systemctl daemon-reload
 
 sudo systemctl start ssh
 sudo useradd --create-home --shell /bin/bash backupbox
