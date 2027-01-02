@@ -72,3 +72,19 @@ Deterministic (blake3 seeds + RFC 8032 Ed25519). Regenerate:
 ```sh
 RRN_REGEN=1 cargo test -p rrn-ledger --test it cross_platform_enrollment
 ```
+
+## `cross_platform_proposal_close.json` — mobile/station parity for a "no"
+
+The `rrn.tx.close` record (ADR-0057), which a member device signs to end an
+unconfirmed proposal: `canonical_hex` is its canonical dCBOR
+(== `From<ProposalClose> for CBOR`), `payload` the mobile tagged-value model of
+the same bytes, checked through the real `canonical_bytes` FFI, and
+`signature_hex` the closer's Ed25519 signature. Generated and verified by
+[`tests/it/cross_platform_proposal_close.rs`](../it/cross_platform_proposal_close.rs).
+Deterministic (blake3 seeds + RFC 8032 Ed25519). Regenerate:
+
+```sh
+RRN_REGEN=1 cargo test -p rrn-ledger --test it cross_platform_proposal_close
+cp crates/rrn-ledger/tests/fixtures/cross_platform_proposal_close.json \
+   ../mobile/__tests__/fixtures/cross_platform_proposal_close.json
+```
