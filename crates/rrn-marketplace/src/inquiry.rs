@@ -479,8 +479,7 @@ pub type SignedInquiryClosed = SignedPayload<InquiryClosed>;
 /// - `buyer_capped_composite` is the **capped (public)** composite, never the
 ///   raw score, which exists only to make anchoring computable (ADR-0009).
 /// - `buyer_in_listing_community` answers `community_member_only`; in Phase 1
-///   the station treats any paired member as in `rrn-phase0`, which is what
-///   every listing is stamped with.
+///   the station treats any paired member as in the one community it serves.
 pub fn check_requirements(
     reqs: &Requirements,
     listing_community: &str,

@@ -81,6 +81,7 @@ use rrn_station::channel_client::{ChannelClient, ChannelClientError};
 use rrn_station::dispute_view::{EquivocationCaseView, EquivocationResolutionView};
 use rrn_station::history::fmt_commons;
 use rrn_station::limits::MAX_MEMBER_RECORD_BYTES;
+use rrn_station::rpc::WhoamiResult;
 use rrn_station::rpc::{EquivocationDecision, EquivocationReseatResult, EquivocationRuleResult};
 use rrn_station::station::{CONFIG_FILE, DB_FILE, SOCKET_FILE, WALLET_FILE};
 use rrn_storage::db::Database;
@@ -114,8 +115,6 @@ mod station;
 
 /// The wallet's on-disk metadata schema version.
 const SCHEMA: &str = "1";
-/// The community stamped on vouches (mirrors the station's placeholder).
-const VOUCH_COMMUNITY: &str = "rrn-phase0";
 /// Default proposal validity, matching the station's `PROPOSAL_TTL_SECS`.
 const PROPOSAL_TTL_SECS: i64 = 24 * 3600;
 /// The wallet file name — deliberately *not* the station's `wallet.rrnwallet`.
@@ -2896,12 +2895,17 @@ impl Wallet {
             );
         }
         let keypair = self.unlock()?;
-        let signed = create_vouch(&keypair, &subject, VOUCH_COMMUNITY, statement);
+        const NEEDS_STATION: &str = "nothing was signed: vouching needs the station reachable, \
+                                     to learn your community's name. Connect once and run this again";
+        let client = self.client().context(NEEDS_STATION)?;
+        let answer = self
+            .call(&client, &keypair, "whoami", &json!({}))
+            .await
+            .context(NEEDS_STATION)?;
+        let station: WhoamiResult =
+            serde_json::from_value(answer).context("decode the station's answer")?;
+        let signed = create_vouch(&keypair, &subject, &station.community, statement);
         let frame = channel_frame(&signed);
-        // Submit directly; refuse cleanly when offline.
-        let client = self
-            .client()
-            .context("vouching needs the station reachable — there is no offline vouch")?;
         let result = self
             .call(
                 &client,

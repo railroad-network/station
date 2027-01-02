@@ -468,7 +468,7 @@ fn is_emoji_base(chars: &[char], i: usize) -> bool {
 
 /// A control, format or other character that draws nothing or passes for a
 /// plain space.
-fn is_unseen(c: char) -> bool {
+pub(crate) fn is_unseen(c: char) -> bool {
     if matches!(c, ' ' | '\n') {
         return false;
     }

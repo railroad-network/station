@@ -360,6 +360,84 @@ async fn charter_sign_renders_the_charter_before_the_signature() {
     result.unwrap();
 }
 
+#[test]
+fn a_community_name_is_checked_before_anything_is_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let nobody = dir.path().join("no-station.sock");
+    let long = "a".repeat(65);
+    for begin in ["charter-init", "charter-begin"] {
+        for name in ["", "Maple\nStreet", &long] {
+            let out = Command::new(RRN)
+                .arg("--socket")
+                .arg(&nobody)
+                .args(["governance", begin, "--community-id", name])
+                .output()
+                .expect("spawn rrn");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{begin} {name:?}");
+            assert!(stderr.contains("the community name"), "{begin}: {stderr}");
+        }
+        let help = Command::new(RRN)
+            .args(["governance", begin, "--help"])
+            .output()
+            .expect("spawn rrn");
+        let help = String::from_utf8_lossy(&help.stdout);
+        assert!(help.contains("can never be changed"), "{begin}: {help}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operator_is_told_the_name_is_permanent() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    write_config(dir.path());
+    let station = Station::open(StationParams {
+        data_dir: dir.path().to_path_buf(),
+        passphrase: PASSPHRASE.into(),
+        clock: Clock::manual(1_000),
+    })
+    .await
+    .unwrap();
+    let socket = station.socket_path().to_path_buf();
+
+    let result = tokio::task::spawn_blocking(move || {
+        let before = rrn(&socket, &["status"]);
+        assert!(before.contains("community: no name yet"), "{before}");
+        let founder = Address::from_public_key(Keypair::generate().public_key()).to_string();
+        let begun = rrn(
+            &socket,
+            &[
+                "governance",
+                "charter-begin",
+                "--community-id",
+                "Maple Street",
+                "--founder",
+                &founder,
+            ],
+        );
+        assert!(begun.contains("can never be changed"), "{begun}");
+        let me = rrn(&socket, &["whoami"]);
+        rrn(
+            &socket,
+            &[
+                "governance",
+                "charter-begin",
+                "--community-id",
+                "Maple Street",
+                "--founder",
+                me.trim(),
+                "--replace",
+            ],
+        );
+        let after = rrn(&socket, &["status"]);
+        assert!(after.contains("community: Maple Street"), "{after}");
+    })
+    .await;
+
+    station.shutdown().await;
+    result.unwrap();
+}
+
 fn active_besides_newline(out: &str) -> Vec<char> {
     out.chars()
         .filter(|&c| {

@@ -923,6 +923,20 @@ being paid as well as from paying, so **founders need to be paid most weeks,
 not only to pay**. `rrn wallet vouch` says whether a vouch counts yet; the
 phone app does not.
 
+**Choose the community's name with care: it can never be changed.** It is the
+`--community-id` below, members see it in place of "Your community", and no
+amendment alters it. It may be at most 64 bytes, and may not be empty or hold a
+line break or other control character; `rrn` refuses one that breaks this before
+anyone signs. A mistake can be corrected only while the Charter is still pending
+(`--replace`, below).
+
+Vouches and listings carry the name. Before the Charter is adopted they carry a
+fixed placeholder, and those already on the station stay good afterwards. From
+then on the station takes a new one only under the community's name. The phone
+app and `rrn wallet` ask the station for it as they sign; anything that signs
+another name, such as an older wallet, is told to sync and sign again, and needs
+updating if that does not help.
+
 ### Option A — solo bootstrap (station is the only founder; trials only)
 
 One command, no ceremony:
