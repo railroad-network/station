@@ -79,9 +79,14 @@ sudo reboot
 On macOS, run `sudo pmset -a sleep 0` and leave the lid open: a MacBook with its
 lid shut sleeps all the same.
 
-**If your power is unreliable**, you can give everyone longer to contest a
-payment. Set the windows, in seconds, in `config.toml` (§1.3), and restart the
-station:
+**If your power is unreliable**, your community can agree to give everyone longer
+to contest a payment
+([ADR-0011](adr/0011-oracle-tier-model-phase-1.md), clarification). The community
+decides first: by a statute where one can be voted, and otherwise by the founders
+together before members start trading. Then tell everyone the new times. Only
+then does the operator set them, in seconds, in `config.toml` (§1.3), and restart
+the station. Set them longer than the defaults, never shorter, and Tier 1 no
+longer than Tier 2. The station does not check either rule.
 
 ```toml
 [settlement]
@@ -89,8 +94,9 @@ tier1_window_seconds = 259200   # 3 days instead of 24 hours
 tier2_window_seconds = 432000   # 5 days instead of 48 hours
 ```
 
-The new windows hold for every member, including payments already waiting, and
-payments take that much longer to settle.
+The new windows hold for every member. A change also reaches payments that are
+already waiting: that helps whoever may contest, and makes whoever is paid wait
+longer.
 
 ---
 
