@@ -227,7 +227,7 @@ pub enum Command {
     /// handshake).
     Handshake {
         /// `(our_address, log_tail_seq)`.
-        reply: oneshot::Sender<(String, u64)>,
+        reply: oneshot::Sender<(String, u64, Option<i64>)>,
     },
     /// The current log tail sequence number.
     LogTail {
@@ -581,8 +581,9 @@ impl CoreHandle {
         }
     }
 
-    /// Returns `(our_address, log_tail_seq)`.
-    pub async fn handshake(&self) -> Option<(String, u64)> {
+    /// Returns `(our_address, log_tail_seq, the schema version our ledger
+    /// records)`.
+    pub async fn handshake(&self) -> Option<(String, u64, Option<i64>)> {
         let (reply, rx) = oneshot::channel();
         self.tx.send(Command::Handshake { reply }).ok()?;
         rx.await.ok()
@@ -957,6 +958,13 @@ impl Core {
         let now = self.clock.now();
         let mut warnings = crate::trouble::standing(&self.db, now, self.role, &self.volumes);
         warnings.extend(self.out_of_room_at.map(crate::trouble::failed_write));
+        if let Some(connectivity) = &self.connectivity {
+            let health = connectivity.peer_health.lock().expect("peer_health mutex");
+            warnings.extend(connectivity.peers.iter().filter_map(|peer| {
+                let theirs = health.get(peer)?.newer_schema?;
+                Some(crate::trouble::newer_writer(peer, theirs))
+            }));
+        }
         if self.awaits_restore_review() {
             warnings.insert(0, crate::trouble::RESTORE_NOT_REVIEWED.to_string());
         }
@@ -1187,7 +1195,8 @@ impl Core {
             }
             Command::Handshake { reply } => {
                 let tail = self.tail_seq();
-                let _ = reply.send((self.wallet.address.to_string(), tail));
+                let schema = rrn_storage::migrations::recorded_version(&self.db).ok();
+                let _ = reply.send((self.wallet.address.to_string(), tail, schema));
             }
             Command::LogTail { reply } => {
                 let _ = reply.send(self.tail_seq());
