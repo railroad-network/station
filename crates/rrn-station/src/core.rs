@@ -42,7 +42,7 @@ use rrn_dispute::verdict::{JurorVerdict, SignedVerdict};
 use rrn_dispute::DisputeParams;
 use rrn_governance::charter::{
     create_charter, founder_charter, latest_charter, root_founder_charter, store_charter_in,
-    store_pending_charter_in, CharterParams, SignedCharter,
+    store_pending_charter_in, CharterError, CharterParams, SignedCharter,
 };
 use rrn_governance::derive::ConcludedMemo;
 use rrn_governance::emergency::{self, EmergencyCosign, EmergencyDeclaration, EmergencyLapse};
@@ -3441,15 +3441,10 @@ impl Core {
         let station = self.station_keypair();
         let now = self.clock.now();
         self.ensure_charter_not_frozen(now)?;
-        // Refuse to mint a second genesis charter (the same guard `charter_begin`
-        // carries). Without it, re-running init-charter writes a fresh v1 charter that
-        // `founder_charter` (highest-version, latest-seq) would then return, silently
-        // moving the community id / founding set that `emergency_timeline` anchors an
-        // active emergency's legitimacy on — rewriting past-activation history and
-        // breaking the replica-determinism the genesis-charter resolution relies on.
-        if latest_charter(&self.db).map_err(internal)?.is_some() {
+        if self.unadopted_charter()?.is_some() {
             return Err(invalid_params(
-                "a charter already exists for this community (pending or published)",
+                "a founding charter is pending; to drop it and begin again, run \
+                 `rrn governance charter-begin --replace`",
             ));
         }
 
@@ -3492,6 +3487,19 @@ impl Core {
         })
     }
 
+    /// The pending founding charter, if there is one. Refused once a charter is
+    /// adopted: a second genesis would move the community id and founding set
+    /// that past records are judged by.
+    fn unadopted_charter(&self) -> Result<Option<SignedCharter>, Refusal> {
+        let latest = latest_charter(&self.db).map_err(internal)?;
+        if latest.as_ref().is_some_and(|c| c.verify_founders().is_ok()) {
+            return Err(invalid_params(
+                "a charter is adopted for this community; it changes only by amendment",
+            ));
+        }
+        Ok(latest)
+    }
+
     /// `governance_charter_begin` — open a distributed founding ceremony. The
     /// operator declares the founders **by address** (not by secret key), so
     /// founders who hold their keys on a phone can take part: the coordinator
@@ -3506,10 +3514,14 @@ impl Core {
         req: &rpc::Request,
     ) -> Result<serde_json::Value, Refusal> {
         let params: rpc::GovCharterBeginParams = parse_params(req)?;
-        if latest_charter(&self.db).map_err(internal)?.is_some() {
-            return Err(invalid_params(
-                "a charter already exists for this community (pending or published)",
-            ));
+        let pending = self.unadopted_charter()?;
+        if let Some(existing) = pending.as_ref().filter(|_| !params.replace) {
+            return Err(invalid_params(format!(
+                "a founding charter is pending ({} of {} founders have signed it); to drop it \
+                 and begin again, add --replace",
+                existing.signed_founders().len(),
+                existing.charter().founders.len(),
+            )));
         }
         let station = self.station_keypair();
         let now = self.clock.now();
@@ -3528,7 +3540,7 @@ impl Core {
             governance_structure: rrn_governance::charter::GovernanceStructure::default(),
             amendment_rules: rrn_governance::charter::AmendmentRules::default(),
             founders,
-            created_at: now,
+            created_at: dated_after(pending.as_ref(), now),
             previous_hash: None,
         };
         // The coordinator co-signs at once only if it is itself a declared founder.
@@ -3544,14 +3556,29 @@ impl Core {
                 CharterAppendError::Refused(e) => governance_write_err(e),
                 CharterAppendError::Internal(e) => internal(e),
             })?;
-        ok(&self.pending_charter_view(&signed))
+        let mut view = self.pending_charter_view(&signed);
+        view.dropped = pending.map(|dropped| rpc::GovDroppedCharter {
+            charter_hash: dropped.charter_hash().to_string(),
+            community_id: dropped.charter().community_id.clone(),
+            signed_founders: dropped
+                .signed_founders()
+                .iter()
+                .map(|a| a.to_string())
+                .collect(),
+        });
+        ok(&view)
     }
 
     /// `governance_pending_charter` — the state of the founding ceremony: the
     /// Charter body being signed, which founders have signed, the threshold, and
-    /// whether it has published. `None` before any `charter-begin`.
+    /// whether it has published. Once one is adopted it is the founding Charter.
+    /// `exists: false` before any `charter-begin`.
     fn m_governance_pending_charter(&self) -> Result<serde_json::Value, Refusal> {
-        match latest_charter(&self.db).map_err(internal)? {
+        let charter = match root_founder_charter(&self.db).map_err(internal)? {
+            Some(root) => Some(root),
+            None => latest_charter(&self.db).map_err(internal)?,
+        };
+        match charter {
             Some(signed) => ok(&self.pending_charter_view(&signed)),
             None => ok(&serde_json::json!({ "exists": false })),
         }
@@ -3644,7 +3671,14 @@ impl Core {
         }
         signed
             .add_remote_signature(signer, signature)
-            .map_err(domain_refusal)?;
+            .map_err(|e| match e {
+                CharterError::BadSignature => invalid_params(
+                    "that signature is not over the pending charter. One given for a charter \
+                     that was dropped does not count: read the pending one and sign it",
+                )
+                .explained_by(&e),
+                e => domain_refusal(e),
+            })?;
         let station = self.station_keypair();
         let now = self.clock.now();
         // §3b founder-charter freeze: do not advance the founding ceremony while an
@@ -3689,6 +3723,7 @@ impl Core {
             created_at: charter.created_at,
             version: charter.version,
             body_hex: hex(&to_canonical_bytes(charter.clone())),
+            dropped: None,
         }
     }
 
@@ -8468,6 +8503,12 @@ impl Core {
         members.sort_by_key(|m| m["seq"].as_u64());
         ok(&serde_json::json!({ "members": members }))
     }
+}
+
+/// `now`, or the first second after `dropped` was dated, so that a replacement
+/// with the same text is still a different body.
+fn dated_after(dropped: Option<&SignedCharter>, now: i64) -> i64 {
+    dropped.map_or(now, |d| now.max(d.charter().created_at.saturating_add(1)))
 }
 
 /// Why [`Core::append_charter_enrolling_founders`] did not append.
@@ -20301,6 +20342,227 @@ mod tests {
             serde_json::json!({ "community_id": "pilot", "founders": founders }),
         );
         assert_eq!(err.code, rpc::INVALID_PARAMS);
+    }
+
+    fn four_outside_founders() -> Vec<Keypair> {
+        (0..4).map(|_| Keypair::generate()).collect()
+    }
+
+    fn begin_params(community: &str, founders: &[&Keypair], replace: bool) -> serde_json::Value {
+        serde_json::json!({
+            "community_id": community,
+            "founders": founders.iter().map(|k| addr_of(k).to_string()).collect::<Vec<_>>(),
+            "replace": replace,
+        })
+    }
+
+    fn signature_over(view: &serde_json::Value, founder: &Keypair) -> String {
+        let body = unhex(view["body_hex"].as_str().unwrap()).unwrap();
+        hex(&founder.sign(&body).to_bytes())
+    }
+
+    fn sign_by_phone(
+        core: &mut Core,
+        founder: &Keypair,
+        view: &serde_json::Value,
+    ) -> Result<serde_json::Value, rpc::RpcError> {
+        ask(
+            core,
+            founder,
+            "governance_submit_charter_signature",
+            serde_json::json!({ "charter_signature": signature_over(view, founder) }),
+        )
+        .map_err(Into::into)
+    }
+
+    fn sign_by_operator(
+        core: &mut Core,
+        founder: &Keypair,
+        view: &serde_json::Value,
+    ) -> Result<serde_json::Value, rpc::RpcError> {
+        let request = rpc::Request {
+            id: "1".into(),
+            method: "governance_add_charter_signature".into(),
+            params: serde_json::json!({
+                "signer_pubkey_hex": hex(&founder.public_key().to_bytes()),
+                "signature_hex": signature_over(view, founder),
+            }),
+        };
+        core.handle_call(&request).map_err(Into::into)
+    }
+
+    fn adopted_by_both_readings(core: &Core) -> Option<String> {
+        let root = root_founder_charter(&core.db).unwrap();
+        let current = founder_charter(&core.db).unwrap();
+        let hash = root.map(|c| c.charter_hash().to_string());
+        assert_eq!(hash, current.map(|c| c.charter_hash().to_string()));
+        hash
+    }
+
+    fn adopted_on_a_replica(core: &Core) -> Option<String> {
+        let entries = AppendLog::new(&core.db)
+            .iter_from(1)
+            .map(|entry| {
+                let payload = entry.unwrap().payload;
+                WireEntry {
+                    signer: payload.signer.to_bytes().to_vec(),
+                    signature: payload.signature.to_bytes().to_vec(),
+                    bytes: payload.bytes,
+                }
+            })
+            .collect::<Vec<_>>();
+        let len = entries.len();
+        let mut replica = test_core().with_role(crate::config::StationRole::Replica);
+        assert_eq!(replica.do_append_entries(entries), Some(len));
+        adopted_by_both_readings(&replica)
+    }
+
+    #[test]
+    fn a_dropped_charter_takes_no_signature_and_is_never_adopted() {
+        let mut core = test_core();
+        let keys = four_outside_founders();
+        let founders: Vec<&Keypair> = keys.iter().collect();
+        let first = call(
+            &mut core,
+            "governance_charter_begin",
+            begin_params("maple-stret", &founders, false),
+        );
+        sign_by_phone(&mut core, &keys[0], &first).unwrap();
+        sign_by_operator(&mut core, &keys[1], &first).unwrap();
+
+        let refused = call_err(
+            &mut core,
+            "governance_charter_begin",
+            begin_params("maple-street", &founders, false),
+        );
+        assert!(refused.message.contains("--replace"), "{}", refused.message);
+
+        let second = call(
+            &mut core,
+            "governance_charter_begin",
+            begin_params("maple-street", &founders, true),
+        );
+        assert_eq!(second["dropped"]["community_id"], "maple-stret");
+        assert_eq!(second["dropped"]["charter_hash"], first["charter_hash"]);
+        assert_eq!(
+            second["dropped"]["signed_founders"],
+            serde_json::json!([addr_of(&keys[0]).to_string(), addr_of(&keys[1]).to_string()])
+        );
+        assert_eq!(second["signed_founders"], serde_json::json!([]));
+
+        for sign in [sign_by_phone, sign_by_operator] {
+            let refused = sign(&mut core, &keys[2], &first).unwrap_err();
+            assert!(refused.message.contains("dropped"), "{}", refused.message);
+            assert_eq!(
+                refused.reason.as_deref(),
+                Some("governance.charter.bad_signature")
+            );
+        }
+        assert_eq!(adopted_by_both_readings(&core), None);
+        assert_eq!(adopted_on_a_replica(&core), None);
+
+        for founder in &keys[..3] {
+            sign_by_phone(&mut core, founder, &second).unwrap();
+        }
+        let second_hash = second["charter_hash"].as_str().unwrap().to_string();
+        for sign in [sign_by_phone, sign_by_operator] {
+            sign(&mut core, &keys[3], &first).unwrap_err();
+        }
+        assert_eq!(adopted_by_both_readings(&core).as_ref(), Some(&second_hash));
+        assert_eq!(adopted_on_a_replica(&core).as_ref(), Some(&second_hash));
+
+        let served = call(
+            &mut core,
+            "governance_pending_charter",
+            serde_json::json!({}),
+        );
+        assert_eq!(served["published"], true);
+        assert_eq!(served["charter_hash"], second["charter_hash"]);
+        assert_eq!(served["body_hex"], second["body_hex"]);
+    }
+
+    #[test]
+    fn the_same_text_begun_again_needs_its_own_signatures() {
+        let mut core = test_core();
+        let keys = four_outside_founders();
+        let founders: Vec<&Keypair> = keys.iter().collect();
+        let begin = |core: &mut Core, replace| {
+            call(
+                core,
+                "governance_charter_begin",
+                begin_params("maple-street", &founders, replace),
+            )
+        };
+        let first = begin(&mut core, false);
+        let second = begin(&mut core, true);
+        let third = begin(&mut core, true);
+        assert_ne!(first["body_hex"], second["body_hex"]);
+        assert_ne!(first["body_hex"], third["body_hex"]);
+        assert_ne!(second["body_hex"], third["body_hex"]);
+        sign_by_phone(&mut core, &keys[0], &first).unwrap_err();
+    }
+
+    #[test]
+    fn an_adopted_charter_cannot_be_replaced() {
+        let mut core = test_core();
+        let keys = four_outside_founders();
+        let founders: Vec<&Keypair> = keys.iter().collect();
+        let begun = call(
+            &mut core,
+            "governance_charter_begin",
+            begin_params("maple-street", &founders, false),
+        );
+        for founder in &keys[..2] {
+            sign_by_phone(&mut core, founder, &begun).unwrap();
+        }
+        let last = sign_by_phone(&mut core, &keys[2], &begun).unwrap();
+        assert_eq!(last["published"], true);
+
+        let before = core.tail_seq();
+        let refused = call_err(
+            &mut core,
+            "governance_charter_begin",
+            begin_params("other", &founders, true),
+        );
+        assert!(refused.message.contains("amendment"), "{}", refused.message);
+        assert_eq!(core.tail_seq(), before);
+        assert_eq!(
+            adopted_by_both_readings(&core).as_deref(),
+            begun["charter_hash"].as_str()
+        );
+    }
+
+    #[test]
+    fn a_founder_dropped_with_the_charter_gets_nothing_from_having_signed_it() {
+        let mut core = test_core();
+        let keys = four_outside_founders();
+        let (leaves, joins) = (&keys[0], Keypair::generate());
+        let before: Vec<&Keypair> = keys.iter().collect();
+        let after: Vec<&Keypair> = keys[1..].iter().chain([&joins]).collect();
+        let first = call(
+            &mut core,
+            "governance_charter_begin",
+            begin_params("maple-street", &before, false),
+        );
+        sign_by_phone(&mut core, leaves, &first).unwrap();
+        let second = call(
+            &mut core,
+            "governance_charter_begin",
+            begin_params("maple-street", &after, true),
+        );
+        sign_by_phone(&mut core, leaves, &second).unwrap_err();
+        for founder in [&keys[1], &keys[2], &joins] {
+            sign_by_phone(&mut core, founder, &second).unwrap();
+        }
+
+        let root = root_founder_charter(&core.db).unwrap().unwrap();
+        assert!(!root.charter().founders.contains(&addr_of(leaves)));
+        let snapshot = snapshot_of(&core);
+        assert_eq!(snapshot.enrollment_basis(&addr_of(leaves)), None);
+        assert_eq!(
+            snapshot.enrollment_basis(&addr_of(&joins)),
+            Some(EnrollmentBasis::Founder)
+        );
     }
 
     #[test]
