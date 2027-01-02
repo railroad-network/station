@@ -107,7 +107,7 @@ mod disputes;
 mod other_copy;
 
 pub(crate) use close::ended;
-use close::{said_no_key, OnStation, Reply};
+use close::{close_of_key, said_no_key, OnStation, Reply};
 use disputes::WalletDisputeCmd;
 
 mod sheets;
@@ -2583,8 +2583,10 @@ impl Wallet {
         };
         let delivered_no = self.stop_if_answered(&request_id, Reply::No, listed)?;
         let yes_queued = matches!(self.queued_answers()?.get(&request_id), Some(Reply::Yes));
-        let said_no =
-            !yes_queued && (delivered_no || self.meta(&said_no_key(&request_id))?.is_some());
+        // Where the station already has a yes, another changes nothing.
+        let said_no = listed != OnStation::Confirmed
+            && !yes_queued
+            && (delivered_no || self.meta(&said_no_key(&request_id))?.is_some());
         let mut pays = Vec::new();
         if p.amount_centi < 0 {
             let sender = p.sender.to_string();
@@ -4133,8 +4135,14 @@ impl Wallet {
             }
             // Kept for good, so that a yes after it is never signed unasked.
             let took_a_no = matches!(ack, AckOutcome::Admitted | AckOutcome::Known);
-            if let Some(tx_id) = closes.get(&record_hash).filter(|_| took_a_no) {
-                self.set_meta(&said_no_key(tx_id), "yes")?;
+            if took_a_no {
+                let tx_id = match closes.get(&record_hash) {
+                    Some(tx_id) => Some(tx_id.clone()),
+                    None => self.meta(&close_of_key(&record_hash))?,
+                };
+                if let Some(tx_id) = tx_id {
+                    self.set_meta(&said_no_key(&tx_id), "yes")?;
+                }
             }
             let is_proposal = kind_of.get(&record_hash).map(String::as_str)
                 == Some(rrn_ledger::transaction::PROPOSAL_KIND);

@@ -608,10 +608,11 @@ async fn a_yes_asks_after_an_abandoned_no_that_arrived() {
     let (_, delivery) = exported(&bob, &dir.path().join("out")).await;
     let no = pending_record(&bob).await;
     wjson(&bob, &["abandon", &no]).await;
+    // Its row is gone before the wallet hears that the no arrived.
+    push_the_no_out_of_the_outbox(&alice, &bob).await;
     let reply = courier_submits(&h, &delivery).await;
     let receipt = answer_file(&reply, &dir.path().join("receipt.txt"));
     wjson(&bob, &["receipts", "apply", "--in", &receipt]).await;
-    push_the_no_out_of_the_outbox(&alice, &bob).await;
     let h = restored(h, &archive, &[&bob]).await;
 
     let (ok, said) = answer(&bob, &["confirm", &tx_id], "").await;
@@ -638,7 +639,10 @@ async fn a_queued_yes_after_a_no_is_not_asked_about_again() {
     assert!(ok, "{said}");
 
     let (ok, said) = answer(&bob, &["confirm", &tx_id], "").await;
+    assert!(ok && !said.contains("You said no"), "{said}");
 
+    wjson(&bob, &["submit"]).await;
+    let (ok, said) = answer(&bob, &["confirm", &tx_id], "").await;
     assert!(ok && !said.contains("You said no"), "{said}");
     h.shutdown().await;
 }
@@ -663,5 +667,13 @@ async fn a_no_the_station_forgot_is_not_called_final_once_it_is_confirmed() {
 
     assert!(stderr.contains("already been confirmed"), "{stderr}");
     assert!(!stderr.contains("It is final"), "{stderr}");
+
+    h.station.clock().advance(3 * 86_400);
+    assert_eq!(h.station.sweep().await, 1);
+    h.station.clock().set(now_secs());
+    assert_eq!(listed_as(&bob, &tx_id).await, "settled");
+    let stderr = wfail(&bob, Some(PASS), &["confirm", &tx_id]).await;
+    assert!(stderr.contains("already been confirmed"), "{stderr}");
+    assert!(!stderr.contains("before it settles"), "{stderr}");
     h.shutdown().await;
 }

@@ -21,6 +21,12 @@ const ENDINGS_NAMED: usize = 5;
 /// be the second ahead of the station's.
 const EXPIRED_AFTER_SECS: i64 = CLOCK_SKEW_TOLERANCE_SECS + TIMESTAMP_SKEW_SECS;
 
+/// A close's record hash is fixed by what it answers and who signs, so this
+/// names the payment for a receipt that arrives after the row is gone.
+pub(super) fn close_of_key(record_hash: &[u8; 32]) -> String {
+    format!("close_of:{}", hex(record_hash))
+}
+
 pub(super) fn said_no_key(tx_id: &str) -> String {
     format!("said_no:{tx_id}")
 }
@@ -334,7 +340,7 @@ impl Wallet {
                  it ended."
             ),
             // A second yes is the station's to answer.
-            "confirmed" if !refusing => Ok(OnStation::Confirmed),
+            "confirmed" | "settled" | "disputed" if !refusing => Ok(OnStation::Confirmed),
             _ if !refusing => Ok(OnStation::Silent),
             "confirmed" => bail!(
                 "not signed: {tx_id} has already been confirmed. If that was a mistake, dispute \
@@ -377,8 +383,8 @@ impl Wallet {
         if delivered && listed != OnStation::Waiting {
             if listed == OnStation::Confirmed {
                 bail!(
-                    "not signed: {tx_id} has already been confirmed. If that was a mistake, \
-                     dispute it before it settles."
+                    "not signed: {tx_id} has already been confirmed: `rrn wallet transactions` \
+                     shows how it stands."
                 );
             }
             let after = match earlier {
@@ -532,15 +538,16 @@ impl Wallet {
         let signed = SignedProposalClose::sign(close, keypair);
         let record_hash = Hash::of(&to_canonical_bytes(signed.payload.clone())).to_bytes();
         self.give_up_a_close_ahead_of_its_payment(&record_hash, &proposal_id)?;
-        let arrived_already = match self.queue_again(&record_hash, &[], listed)? {
+        let tx_id = hex(&proposal_id.to_bytes());
+        let named = [(close_of_key(&record_hash), tx_id.clone())];
+        let arrived_already = match self.queue_again(&record_hash, &named, listed)? {
             Some(Queued::Arrived) => true,
             Some(Queued::Again) => false,
             None => {
-                self.append_record(keypair, &signed, now(), &[])?;
+                self.append_record(keypair, &signed, now(), &named)?;
                 false
             }
         };
-        let tx_id = hex(&proposal_id.to_bytes());
         let (state, said) = if arrived_already {
             (
                 "admitted",
