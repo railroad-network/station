@@ -342,16 +342,13 @@ step that proves to the phone it's talking to the real station, and to the
 station that this phone is welcome — the code comparison below is the actual
 security boundary, so do it face to face, reading the code aloud.
 
-> **Note (2026-10-14): phone pairing is unavailable until the app is
-> updated.** The station now speaks only the new pairing handshake (a
-> 10-character code, `XXXXX-XXXXX`); the old one, with an 8-character code,
-> was retired because its code could be forged (security review finding
-> RRN-A-023). The current phone app still speaks the old one, so a phone
-> pairing attempt fails with "pairing protocol v1 is retired; update the app",
-> and no updated app has shipped yet. Phones paired before the station update
-> keep working. Until the app ships, a new member pairs with the
-> command-line wallet (§2.4, `rrn wallet pair`), which already speaks the new
-> handshake. The steps below describe the phone once it does.
+> **Note (2027-01-01): no version of the app has been published yet.** The steps
+> below are for the current app, with its 10-character code (`XXXXX-XXXXX`).
+> Until you have a signed app to hand out, a new member pairs with the
+> command-line wallet (§2.4, `rrn wallet pair`), which uses the same code. An app
+> built before 2026-12-28 cannot pair: it shows "pairing protocol v1 is retired;
+> update the app". Its 8-character code could be forged (security review finding
+> RRN-A-023).
 
 **On the phone:** after creating the wallet, the member taps **Join your
 community** (or later: Settings → Station pairing). The station appears in
@@ -721,14 +718,13 @@ Tell each member this before they join.
   else is told it exists. A juror sees only their own
   ruling until the jury has ruled; after that the count is shown, and no member
   is told who ruled which way.
-- **That someone signed two things that conflict is not private.** Every member
+- **That someone went past an offline certificate is not private.** Every member
   can see who is accused, on what basis and where the case stands. The proof is
-  shown only to the accused, the members who were to be paid and the jurors. For
-  a certificate, it is the payments that conflict, with their notes. A case also
-  opens when one member key signs two different records at the same place in its
-  outbox, which a restored or copied wallet can do by accident. Then the proof is
-  whatever those two records are: a vote or a dispute as much as a payment, even
-  a payment another member signed and this one was carrying.
+  enough of the payments made on the certificate to show it, with their notes,
+  and the certificate's return where that is what they went against. It is shown
+  only to the accused, the members those payments were to and the jurors. Two
+  copies of one wallet that sign different records at the same place in its
+  outbox open no case (ADR-0052).
 - **A record on its way to the station is sealed to the station.** Paper, a
   file, a text message and the radio carry it so that only the station opens it.
   A voucher, a payment note, a certificate card and a recovery piece are **not**
@@ -762,8 +758,8 @@ fewer than three established members, the electorate is the founders plus
 whoever is established. Your founders *are* the functioning government of the
 early community — for at least those first 49 days — and the app shows a
 banner while this grace is active. Choose founders accordingly: three to five
-trusted people, each with their own phone or wallet, is a good shape for a
-~20-person pilot.
+trusted people, each with their own phone, is a good shape for a ~20-person
+pilot. A founder signs the Charter in the app. `rrn wallet` cannot sign it.
 
 **Vouch early.** A vouch from someone who has no standing yet waits, and
 starts by itself once they are vouched for and reach 2.0 (ADR‑0050), so nobody
