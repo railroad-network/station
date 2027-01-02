@@ -759,6 +759,11 @@ pub struct Core {
     /// no daemon around it — `status` then reports the configured surface with no
     /// live reachability. Purely derived degradation-legibility state.
     connectivity: Option<std::sync::Arc<crate::gossip::ConnectivityState>>,
+    /// Where the ledger is kept, for the room left on its volume. `None` in a
+    /// core with no daemon around it.
+    data_dir: Option<PathBuf>,
+    /// When a write last failed for lack of room, since the station started.
+    out_of_room_at: Option<i64>,
     /// The wake channel to the Reticulum DTN outbound loop. `Some` only
     /// when a DTN transport is configured (`[lora] adapter_script` set); `None`
     /// otherwise — the `dtn_push` RPC then refuses rather than queue a push
@@ -820,6 +825,8 @@ impl Core {
             listings,
             dtn_receipt_retention_secs: DEFAULT_RECEIPT_RETENTION_SECS,
             connectivity: None,
+            data_dir: None,
+            out_of_room_at: None,
             dtn_outbound: None,
             binding_dir: None,
             restore_review_dir: None,
@@ -897,6 +904,30 @@ impl Core {
     ) -> Self {
         self.connectivity = Some(connectivity);
         self
+    }
+
+    /// Has `status` watch the room left where the ledger is kept.
+    /// Builder-style.
+    pub fn with_ledger_dir(mut self, dir: PathBuf) -> Self {
+        self.data_dir = Some(dir);
+        self
+    }
+
+    /// Remembers `cause` for `status` if it is a write that found no room.
+    fn note_failure(&mut self, cause: &str) {
+        if crate::trouble::is_out_of_room(cause) {
+            self.out_of_room_at = Some(self.clock.now());
+        }
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        let now = self.clock.now();
+        let mut warnings = self
+            .data_dir
+            .as_deref()
+            .map_or_else(Vec::new, |dir| crate::trouble::standing(&self.db, now, dir));
+        warnings.extend(self.out_of_room_at.map(crate::trouble::failed_write));
+        warnings
     }
 
     /// Spawns the core on a dedicated thread and returns a handle to it.
@@ -981,6 +1012,9 @@ impl Core {
                 // the reply names what happened instead of "core dropped reply".
                 match std::panic::catch_unwind(AssertUnwindSafe(|| self.handle_call(&request))) {
                     Ok(result) => {
+                        if let Some(cause) = result.as_ref().err().and_then(Refusal::fault) {
+                            self.note_failure(cause);
+                        }
                         let _ = reply.send(result.map_err(Into::into));
                     }
                     Err(payload) => {
@@ -1082,6 +1116,7 @@ impl Core {
                         // Nothing goes back to the sender to say why, so log it
                         // (a transient DB error must not vanish silently).
                         tracing::warn!(error = %e, "a carried delivery was not ingested");
+                        self.note_failure(&e.to_string());
                         Vec::new()
                     });
                 let _ = reply.send(answers);
@@ -1411,6 +1446,7 @@ impl Core {
 
         ok(&rpc::StatusResult {
             address: self.wallet.address.to_string(),
+            warnings: self.warnings(),
             version: Some(crate::VERSION.to_string()),
             community: VOUCH_COMMUNITY.to_string(),
             bootstrap_in_grace: established < threshold,
@@ -6846,6 +6882,7 @@ impl Core {
         // could not record — surface it as unavailable so the mobile retries.
         if let Err(e) = self.paired.save() {
             tracing::error!(error = %e, "failed to persist mobile request nonce");
+            self.note_failure(&format!("{e:#}"));
             return Err(ChannelError::Unavailable);
         }
         Ok((envelope, binding))
@@ -6955,6 +6992,7 @@ impl Core {
                         %cause,
                         "the station failed a member's request"
                     );
+                    self.note_failure(cause);
                 }
                 ResponseEnvelope::err(binding, refusal)
             }

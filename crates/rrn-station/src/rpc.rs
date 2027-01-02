@@ -369,6 +369,9 @@ pub struct RecoverImportResult {
 pub struct StatusResult {
     /// The station's own `rrn1…` address.
     pub address: String,
+    /// What is wrong with the machine, one warning an item, to be shown first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// The running daemon's [`VERSION`](crate::VERSION); `None` from a daemon
     /// too old to say.
     #[serde(default)]

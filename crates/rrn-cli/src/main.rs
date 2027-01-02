@@ -803,7 +803,13 @@ async fn run(cli: Cli) -> Result<()> {
             emit(fmt, &v, |v| {
                 let r: StatusResult = parse(v)?;
                 let c = &r.connectivity;
-                let mut out = format!("{}\n", r.address);
+                // First, so a glance is enough.
+                let mut out: String = r
+                    .warnings
+                    .iter()
+                    .map(|warning| format!("WARNING: {warning}\n"))
+                    .collect();
+                out.push_str(&format!("{}\n", r.address));
                 out.push_str(&version_lines(r.version.as_deref()));
                 // The role governs whether this station admits records or is a
                 // read-only copy of the writer's chain (ADR-0020 §7).
