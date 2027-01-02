@@ -149,6 +149,8 @@ async fn a_queued_yes_stops_a_no_and_a_queued_no_stops_a_yes() {
 
     wjson(&bob, &["confirm", &first]).await;
     let yes = pending_record(&bob).await;
+    let waiting = read(&bob, &["transactions"]).await;
+    assert!(waiting.contains("your yes is queued"), "{waiting}");
     let (ok, said) = answer(&bob, &["decline", &first], "say no").await;
     assert!(!ok && said.contains("you already said yes"), "{said}");
     assert!(
@@ -221,12 +223,24 @@ async fn a_no_after_a_delivered_yes_is_not_taken() {
     let (ok, said) = answer(&bob, &["decline", &own], "say no").await;
     assert!(!ok && said.contains("your station has it"), "{said}");
 
+    // Once the row of a delivered yes is gone, and for a yes this home never
+    // signed, the station is asked.
     yes_from_the_phone(&h, &bob, &phones).await;
     let (ok, said) = answer(&bob, &["decline", &phones], "say no").await;
+    assert!(!ok && said.contains("already been confirmed"), "{said}");
+    let (ok, said) = answer(&bob, &["decline", &own], "say no").await;
+    assert!(!ok, "{said}");
+    assert_eq!(pending_rows(&bob, &bob_addr), 0);
+
+    // The phone's yes lands between a queued no and its submit.
+    let late = pay(&alice, &bob_addr, "0.50").await;
+    wjson(&alice, &["submit"]).await;
+    let (ok, said) = answer(&bob, &["decline", &late], "say no").await;
     assert!(ok, "{said}");
+    yes_from_the_phone(&h, &bob, &late).await;
     let submitted = everything_said(&bob, &["submit"]).await;
 
-    let refused = format!("your no or take-back of {phones}");
+    let refused = format!("your no or take-back of {late}");
     assert!(submitted.contains(&refused), "{submitted}");
     assert!(submitted.contains("tx-confirmed"), "{submitted}");
     assert_eq!(pending_rows(&bob, &bob_addr), 0);
@@ -288,6 +302,60 @@ async fn a_request_is_declined() {
     let synced = read(&alice, &["sync"]).await;
     let told = format!("{bob_addr} said no to your request for 5.00 Commons");
     assert!(synced.contains(&told), "{synced}");
+    h.shutdown().await;
+}
+
+/// The record hash of the pending row of `kind`.
+async fn pending_of_kind(home: &Path, kind: &str) -> String {
+    let shown = wjson(home, &["show", "--pending"]).await;
+    let rows = shown["rows"].as_array().unwrap();
+    let row = rows.iter().find(|row| row["record_kind"] == kind).unwrap();
+    row["record_hash"].as_str().unwrap().to_string()
+}
+
+/// A payee who delivers a voucher's payment themselves, changing their mind
+/// twice, still lands the no in one delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_no_never_travels_ahead_of_the_payment_it_carries() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _) = member(&h, dir.path(), "alice").await;
+    let (bob, bob_addr) = member(&h, dir.path(), "bob").await;
+    let issued = wjson(&alice, &["cert", "request", "5"]).await;
+    let cert = issued["cert_id"].as_str().unwrap();
+    let voucher = dir.path().join("voucher.txt");
+    let voucher = voucher.to_str().unwrap();
+    let paid = [
+        "pay",
+        &bob_addr,
+        "2.00",
+        "--cert",
+        cert,
+        "--voucher-out",
+        voucher,
+    ];
+    wjson(&alice, &paid).await;
+    let decline = ["decline", "--from", voucher];
+
+    let (ok, said) = answer(&bob, &decline, "say no").await;
+    assert!(ok, "{said}");
+    let early = wsaid(&bob, &["submit"]).await;
+    assert!(
+        early.contains("has not received that payment yet"),
+        "{early}"
+    );
+    let no = pending_of_kind(&bob, "rrn.tx.close").await;
+    wjson(&bob, &["abandon", &no]).await;
+    wjson(&bob, &["confirm", "--from", voucher]).await;
+    let yes = pending_of_kind(&bob, "rrn.tx.confirmation").await;
+    wjson(&bob, &["abandon", &yes]).await;
+    let (ok, said) = answer(&bob, &decline, "say no").await;
+    assert!(ok, "{said}");
+    wjson(&bob, &["submit"]).await;
+
+    assert_eq!(pending_rows(&bob, &bob_addr), 0);
+    let listed = read(&bob, &["transactions"]).await;
+    assert!(listed.contains("said no"), "{listed}");
     h.shutdown().await;
 }
 

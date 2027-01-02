@@ -943,6 +943,8 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Transactions { address, limit } => {
             // `transactions` is expressed relative to a member; default to this
             // station's own address, as `balance` does.
+            // "By you" is said only of the station's own payments.
+            let yours = address.is_none();
             let address = match address {
                 Some(a) => a,
                 None => {
@@ -957,7 +959,12 @@ async fn run(cli: Cli) -> Result<()> {
             let v = client.call("transactions", params).await?;
             emit(fmt, &v, |v| {
                 let r: TransactionsResult = parse(v)?;
-                Ok(render_transactions(&r.transactions, unix_now(), color))
+                Ok(render_transactions(
+                    &r.transactions,
+                    unix_now(),
+                    yours,
+                    color,
+                ))
             })
         }
         Command::Vouch { subject, statement } => {
@@ -2599,7 +2606,7 @@ fn unix_now() -> i64 {
 /// Renders `transactions` rows: id, state, the amount signed relative to the
 /// viewer, the counterparty, and — for a marketplace payment — the listing it
 /// settled (falling back to the memo). One greppable line each.
-fn render_transactions(rows: &[TransactionRow], now: i64, color: ColorMode) -> String {
+fn render_transactions(rows: &[TransactionRow], now: i64, yours: bool, color: ColorMode) -> String {
     if rows.is_empty() {
         return "no transactions".to_string();
     }
@@ -2619,7 +2626,7 @@ fn render_transactions(rows: &[TransactionRow], now: i64, color: ColorMode) -> S
                 Some(how) => how.state(),
                 None => &r.state,
             };
-            let by = match ending.and_then(|how| how.by_me(r)) {
+            let by = match ending.and_then(|how| how.by_me(r)).filter(|_| yours) {
                 Some(true) => "  (by you)",
                 Some(false) => "  (by them)",
                 None => "",
@@ -3542,7 +3549,7 @@ mod tests {
             "no needs announced"
         );
         assert_eq!(
-            render_transactions(&[], 0, ColorMode::Never),
+            render_transactions(&[], 0, true, ColorMode::Never),
             "no transactions"
         );
     }
@@ -3570,7 +3577,8 @@ mod tests {
             nonce: 0,
         };
         // The resolved listing title wins over the memo.
-        let with_title = render_transactions(std::slice::from_ref(&base), 0, ColorMode::Never);
+        let with_title =
+            render_transactions(std::slice::from_ref(&base), 0, true, ColorMode::Never);
         assert!(with_title.contains("Fresh eggs"), "{with_title}");
         assert!(with_title.contains("-4.00 Commons"), "{with_title}");
         assert!(with_title.contains("abcdef012345"), "{with_title}");
@@ -3582,7 +3590,7 @@ mod tests {
             memo: Some("lunch".into()),
             ..base
         };
-        let out = render_transactions(&[direct], 0, ColorMode::Never);
+        let out = render_transactions(&[direct], 0, true, ColorMode::Never);
         assert!(out.contains("lunch"), "{out}");
     }
 

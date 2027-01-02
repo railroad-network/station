@@ -2571,6 +2571,10 @@ impl Wallet {
         // only confirming the same request again excludes a refused payment.
         let request_id = hex(&p.id.to_bytes());
         self.stop_if_answered(&request_id, Reply::No)?;
+        if let Some(keypair) = &online_key {
+            self.stop_unless_waiting(keypair, &request_id, Reply::Yes)
+                .await?;
+        }
         let mut pays = Vec::new();
         if p.amount_centi < 0 {
             let sender = p.sender.to_string();
@@ -3719,7 +3723,11 @@ impl Wallet {
             }
             .filter(|_| held.is_none())
             .and_then(RefusalReason::from_slug)
-            .and_then(next_step);
+            .and_then(|reason| {
+                close::closed_id(r)
+                    .and_then(|_| close::refused_words(reason))
+                    .or_else(|| next_step(reason))
+            });
             let (disposition, shown) = match held {
                 Some(held) => (held.clone(), held),
                 None => (disposition, shown),
@@ -3768,8 +3776,8 @@ impl Wallet {
         crate::emit(fmt, &v, |v| {
             let rows: Vec<rrn_station::rpc::TransactionRow> =
                 serde_json::from_value(v["transactions"].clone()).context("decode transactions")?;
-            Ok(crate::render_transactions(&rows, now(), color)
-                + &close::waiting_for_you(&rows, now()))
+            Ok(crate::render_transactions(&rows, now(), true, color)
+                + &close::waiting_for_you(&rows, &self.queued_answers()?, now()))
         })
     }
 
@@ -4160,6 +4168,12 @@ impl Wallet {
                             )
                         } else if awaiting_carried.contains(&record_hash) {
                             "it stays pending and is retried on the next submit".to_string()
+                        } else if closes.contains_key(&record_hash)
+                            && *reason == RefusalReason::NotProposed
+                        {
+                            "the station has not received that payment yet. It stays pending and \
+                             is retried on the next submit"
+                                .to_string()
                         } else if let Some(words) = next_step(*reason) {
                             format!(
                                 "{words}. It stays pending and is retried on the next submit — \
@@ -4648,6 +4662,7 @@ impl Wallet {
             // and a carried copy or a confirmation would stay to be sent again.
             // Given up here, its record can be signed or carried afresh.
             let replaceable = row.record_kind == rrn_ledger::transaction::CONFIRMATION_KIND
+                || row.record_kind == rrn_ledger::transaction::PROPOSAL_CLOSE_KIND
                 || carries_a_payment_from_another(&row, &own);
             if replaceable && !entry_verifies(&row) {
                 // A copy sent earlier may still arrive, so where the entry still
@@ -5473,6 +5488,11 @@ fn intact_confirmation(row: &OutboxRow) -> Option<String> {
 /// Another copy of it may have reached the station, so nothing here says that
 /// the payment went unpaid.
 fn after_a_damaged_entry(row: &OutboxRow) -> String {
+    if row.record_kind == rrn_ledger::transaction::PROPOSAL_CLOSE_KIND {
+        return "It was a no or a take-back: look at `rrn wallet transactions`, and if what it \
+                answered is still pending, decline or take it back again."
+            .to_string();
+    }
     let look = |tx_id: &str| {
         format!("Look at `rrn wallet transactions`: if {tx_id} is not there, or is pending")
     };

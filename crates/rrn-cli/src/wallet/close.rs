@@ -1,11 +1,12 @@
 //! Saying no to a payment or a request, taking a request back (ADR-0057), and
 //! saying how one ended unpaid.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rrn_ledger::state::CancelReason;
 use rrn_ledger::transaction::{ProposalClose, SignedProposalClose};
 use rrn_station::rpc::TransactionRow;
+use rrn_station::rpc_envelope::TIMESTAMP_SKEW_SECS;
 
 use super::*;
 
@@ -14,6 +15,11 @@ const K_TOLD_ENDED: &str = "told_ended";
 
 /// The most endings one `sync` spells out.
 const ENDINGS_NAMED: usize = 5;
+
+/// How long past `expires_at` before this wallet calls a row expired. The
+/// station still takes a yes for the first margin, and this machine's clock may
+/// be the second ahead of the station's.
+const EXPIRED_AFTER_SECS: i64 = CLOCK_SKEW_TOLERANCE_SECS + TIMESTAMP_SKEW_SECS;
 
 /// A member's own answer to a proposal, as their outbox holds it.
 #[derive(Clone, Copy)]
@@ -54,7 +60,6 @@ pub(super) fn refused_words(reason: RefusalReason) -> Option<&'static str> {
              it settles",
         ),
         RefusalReason::TransactionClosed => Some("it was no longer waiting"),
-        RefusalReason::NotProposed => Some("the station has not received that payment yet"),
         _ => None,
     }
 }
@@ -80,7 +85,7 @@ pub(crate) fn ended(row: &TransactionRow, now: i64) -> Option<Ended> {
         }
         "pending" => row
             .expires_at
-            .filter(|until| now > until.saturating_add(CLOCK_SKEW_TOLERANCE_SECS))
+            .filter(|until| now > until.saturating_add(EXPIRED_AFTER_SECS))
             .map(|_| Ended::Expired),
         _ => None,
     }
@@ -114,11 +119,16 @@ fn is_payment(row: &TransactionRow) -> bool {
     }
 }
 
-/// What `sync` says of `row`, unless the member ended it themselves.
-fn ending_line(row: &TransactionRow, how: Ended) -> Option<String> {
-    if how.by_me(row) == Some(true) {
+/// What `sync` says of `row`, unless the member ended it themselves. `queued`
+/// is an answer of theirs the station has not had.
+fn ending_line(row: &TransactionRow, how: Ended, queued: Option<Reply>) -> Option<String> {
+    if how.by_me(row) == Some(true) || matches!(queued, Some(Reply::No)) {
         return None;
     }
+    let before = match queued {
+        Some(_) => "your yes reached your station",
+        None => "you confirmed it",
+    };
     let them = display::one_line(&row.counterparty_address);
     let amount = fmt_commons(row.amount_centi.saturating_abs());
     Some(match (how, row.direction == "out", is_payment(row)) {
@@ -143,12 +153,13 @@ fn ending_line(row: &TransactionRow, how: Ended) -> Option<String> {
         (Ended::Expired, true, false) => {
             format!("your request to {them} for {amount} expired: nothing was paid.")
         }
-        (Ended::Expired, false, true) => format!(
-            "the payment of {amount} from {them} expired before you confirmed it: you were not \
-             paid."
-        ),
+        (Ended::Expired, false, true) => {
+            format!(
+                "the payment of {amount} from {them} expired before {before}: you were not paid."
+            )
+        }
         (Ended::Expired, false, false) => {
-            format!("{them}'s request for {amount} expired: you pay nothing.")
+            format!("{them}'s request for {amount} expired before {before}: you pay nothing.")
         }
     })
 }
@@ -182,8 +193,12 @@ impl News {
 
 /// What `transactions` adds under the list: each payment or request that waits
 /// for this member's answer, under its whole id.
-pub(super) fn waiting_for_you(rows: &[TransactionRow], now: i64) -> String {
-    let waiting: Vec<&TransactionRow> = rows
+pub(super) fn waiting_for_you(
+    rows: &[TransactionRow],
+    queued: &BTreeMap<String, Reply>,
+    now: i64,
+) -> String {
+    let mut waiting: Vec<&TransactionRow> = rows
         .iter()
         .filter(|row| row.direction == "in" && row.state == "pending")
         .filter(|row| ended(row, now).is_none())
@@ -200,8 +215,18 @@ pub(super) fn waiting_for_you(rows: &[TransactionRow], now: i64) -> String {
         } else {
             format!("{them} asks you for {amount}")
         };
-        text.push_str(&format!("\n  {}  {what}", display::one_line(&row.id)));
+        let answered = queued.get(&row.id).map_or_else(String::new, |reply| {
+            format!(
+                ": your {} is queued, so `rrn wallet submit` or `export` it",
+                reply.word()
+            )
+        });
+        text.push_str(&format!(
+            "\n  {}  {what}{answered}",
+            display::one_line(&row.id)
+        ));
     }
+    waiting.retain(|row| !queued.contains_key(&row.id));
     if waiting.iter().any(|row| is_payment(row)) {
         text.push_str(
             "\nAccept before you hand anything over: a payment is yours only once you confirm it \
@@ -233,6 +258,56 @@ fn ask(question: &str, word: &str) -> Result<()> {
 }
 
 impl Wallet {
+    /// The member's answers this home still has to deliver, by transaction.
+    pub(super) fn queued_answers(&self) -> Result<BTreeMap<String, Reply>> {
+        let pending = OutboxStore::new(&self.db).pending(&self.author()?, None)?;
+        Ok(pending
+            .iter()
+            .filter_map(|row| {
+                [Reply::Yes, Reply::No]
+                    .into_iter()
+                    .find_map(|reply| Some((reply.to(row)?, reply)))
+            })
+            .collect())
+    }
+
+    /// Stops before signing `reply` where the station no longer lists `tx_id` as
+    /// waiting, whoever answered it: this home forgets what it has delivered,
+    /// and never knew what the phone did. A replica lists nobody's payments.
+    pub(super) async fn stop_unless_waiting(
+        &self,
+        keypair: &Keypair,
+        tx_id: &str,
+        reply: Reply,
+    ) -> Result<()> {
+        let client = self.client()?;
+        let address = self.address()?.to_string();
+        let listed = self
+            .call(
+                &client,
+                keypair,
+                "transactions",
+                &json!({ "address": address }),
+            )
+            .await?;
+        let rows: Vec<TransactionRow> = serde_json::from_value(listed["transactions"].clone())
+            .context("decode transactions")?;
+        match rows.iter().find(|row| row.id == tx_id) {
+            None => Ok(()),
+            Some(row) if row.state == "pending" => Ok(()),
+            Some(row) if row.state == "cancelled" => bail!(
+                "not signed: {tx_id} is no longer waiting. `rrn wallet transactions` shows how \
+                 it ended."
+            ),
+            // A second yes is the station's to answer.
+            Some(_) if matches!(reply, Reply::Yes) => Ok(()),
+            Some(_) => bail!(
+                "not signed: {tx_id} has already been confirmed. If that was a mistake, dispute \
+                 it before it settles."
+            ),
+        }
+    }
+
     /// Refuses to sign one answer to `tx_id` while this home holds the other.
     pub(super) fn stop_if_answered(&self, tx_id: &str, earlier: Reply) -> Result<()> {
         let rows = OutboxStore::new(&self.db).all_rows(&self.author()?)?;
@@ -303,6 +378,9 @@ impl Wallet {
         }
         self.require_signable()?;
         self.stop_if_answered(&tx_id, Reply::Yes)?;
+        if let Some(keypair) = &online_key {
+            self.stop_unless_waiting(keypair, &tx_id, Reply::No).await?;
+        }
         let them = p.sender;
         let amount = fmt_commons(p.amount_centi.saturating_abs());
         let (summary, question, word) = if p.amount_centi > 0 {
@@ -365,6 +443,8 @@ impl Wallet {
             );
         }
         self.require_signable()?;
+        self.stop_unless_waiting(&keypair, &tx_id, Reply::No)
+            .await?;
         let amount = fmt_commons(p.amount_centi.saturating_abs());
         ask(
             &format!(
@@ -391,6 +471,7 @@ impl Wallet {
         };
         let signed = SignedProposalClose::sign(close, keypair);
         let record_hash = Hash::of(&to_canonical_bytes(signed.payload.clone())).to_bytes();
+        self.give_up_a_close_ahead_of_its_payment(&record_hash, &proposal_id)?;
         let arrived_already = match self.queue_again(&record_hash, &[])? {
             Some(Queued::Arrived) => true,
             Some(Queued::Again) => false,
@@ -425,6 +506,26 @@ impl Wallet {
         )
     }
 
+    /// A close queued before this home carried the payment it ends (`confirm
+    /// --from`) would be judged first and refused, so it is signed afresh.
+    fn give_up_a_close_ahead_of_its_payment(
+        &self,
+        record_hash: &[u8; 32],
+        proposal_id: &TransactionId,
+    ) -> Result<()> {
+        let author = self.author()?;
+        let mut store = OutboxStore::new(&self.db);
+        let rows = store.all_rows(&author)?;
+        let at = |hash: [u8; 32]| rows.iter().find(|row| row.record_hash == hash);
+        let payment = at(proposal_id.to_bytes()).filter(|row| row.acked_outcome.is_none());
+        if let (Some(close), Some(payment)) = (at(*record_hash), payment) {
+            if !arrived(close) && close.position < payment.position {
+                store.supersede(&author, record_hash)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The endings among `rows`, the writer's list, that `sync` has not said.
     pub(super) fn ending_news(&self, rows: &[TransactionRow], now: i64) -> Result<News> {
         let mut news = News {
@@ -434,11 +535,12 @@ impl Wallet {
                 .unwrap_or_default(),
             ..News::default()
         };
+        let queued = self.queued_answers()?;
         for row in rows {
             let Some(how) = ended(row, now) else {
                 continue;
             };
-            let Some(line) = ending_line(row, how) else {
+            let Some(line) = ending_line(row, how, queued.get(&row.id).copied()) else {
                 continue;
             };
             if !news.told.insert(row.id.clone()) {
@@ -485,9 +587,9 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_row_is_expired_once_the_station_would_refuse_a_yes() {
+    fn a_pending_row_is_expired_only_when_no_clock_could_still_confirm_it() {
         let paid = row("out", -300);
-        let last_second = 2_000 + CLOCK_SKEW_TOLERANCE_SECS;
+        let last_second = 2_000 + CLOCK_SKEW_TOLERANCE_SECS + TIMESTAMP_SKEW_SECS;
 
         assert_eq!(ended(&paid, last_second), None);
         assert_eq!(ended(&paid, last_second + 1), Some(Ended::Expired));
@@ -496,7 +598,7 @@ mod tests {
     #[test]
     fn an_expiry_is_told_to_both_sides_in_their_own_words() {
         let said =
-            |direction, amount| ending_line(&row(direction, amount), Ended::Expired).unwrap();
+            |direction, amount| ending_line(&row(direction, amount), Ended::Expired, None).unwrap();
 
         assert!(said("out", -300).starts_with("your payment of 3.00 Commons to rrn1them"));
         assert!(said("out", 300).starts_with("your request to rrn1them for 3.00 Commons"));

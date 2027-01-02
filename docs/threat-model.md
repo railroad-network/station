@@ -2486,11 +2486,12 @@ reaches it, its payer can void it by using its number for another record.
 *Mitigation:* `rrn wallet decline` signs only over a proposal it checked as
 `confirm` does, addressed to the member, and `take-back` only over a request the
 member sent, so the wallet never signs a close of its member's own payment. Both
-ask first. The wallet refuses to sign a yes while it holds a no to the same
-proposal, queued or delivered, and the reverse. *Residual:* that check reads
-this home's outbox alone. Another copy of the key, or a copy of an abandoned
-answer that was already carried, can still deliver the other one, and the first
-the station admits stands.
+ask first. The wallet refuses to sign a yes while its outbox holds a no to the
+same proposal, and the reverse, and when online it first asks the station
+whether the proposal is still waiting. *Residual:* offline it has its outbox
+alone, which drops what has been delivered and never held what another copy or
+the phone signed. A copy of an abandoned answer that was already carried can
+still arrive. Of two answers, the first the station admits stands.
 
 #### CLI member wallet (`rrn wallet`, ADR-0028)
 
