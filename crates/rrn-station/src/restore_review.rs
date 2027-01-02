@@ -46,10 +46,21 @@ struct Review {
     station: String,
     backup_taken_at: Option<i64>,
     newest_record_at: Option<i64>,
+    /// What the station itself had shut out, on the files a restore replaced.
     shut_out_before: BTreeMap<String, ShutOut>,
+    /// The archives restored since the last confirmation, this one last.
+    #[serde(default)]
+    archives: Vec<Archive>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+/// What an archive had already shut out when it was taken.
+#[derive(Serialize, Deserialize)]
+struct Archive {
+    taken_at: Option<i64>,
+    shut_out: BTreeMap<String, ShutOut>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct ShutOut {
     unpaired: bool,
     ended: Option<Ending>,
@@ -59,6 +70,17 @@ struct ShutOut {
 }
 
 impl ShutOut {
+    /// What this says beyond `archive`: what was shut out after the files were
+    /// restored from it.
+    fn since(mut self, archive: &ShutOut) -> ShutOut {
+        self.unpaired &= !archive.unpaired;
+        self.money_only &= !archive.money_only;
+        if self.ended == archive.ended {
+            self.ended = None;
+        }
+        self
+    }
+
     fn merge(&mut self, other: ShutOut) {
         self.unpaired |= other.unpaired;
         self.money_only |= other.money_only;
@@ -115,90 +137,127 @@ pub(crate) fn prepare(
     let db = Database::open(&staging.join(DB_FILE)).context("open the restored ledger")?;
     let newest_record_at = AppendLog::new(&db).tail()?.map(|entry| entry.created_at);
 
+    let earlier = load(dest).unwrap_or_else(|e| {
+        tracing::warn!("the earlier review could not be read: {e:#}");
+        None
+    });
     let mut review = Review {
         station: station.to_string(),
         backup_taken_at,
         newest_record_at,
         shut_out_before: BTreeMap::new(),
+        archives: Vec::new(),
     };
-    match load(dest) {
-        Ok(Some(earlier)) => review.shut_out_before = earlier.shut_out_before,
-        Ok(None) => {}
-        Err(e) => tracing::warn!("the earlier review could not be read: {e:#}"),
+    if let Some(earlier) = earlier {
+        review.shut_out_before = earlier.shut_out_before;
+        review.archives = earlier.archives;
     }
-    review.add_shut_out_by(dest, station);
-    Ok(serde_json::to_vec_pretty(&review)?)
-}
-
-impl Review {
-    fn mark(&mut self, address: &str, seen: ShutOut) {
-        self.shut_out_before
-            .entry(address.to_string())
+    // Files an unconfirmed restore put there repeat what its archive had shut
+    // out, which says nothing against a newer archive.
+    let restored = review.archives.last();
+    for (address, mut seen) in shut_out_by(dest, station) {
+        if let Some(had) = restored.and_then(|a| a.shut_out.get(&address)) {
+            seen = seen.since(had);
+        }
+        review
+            .shut_out_before
+            .entry(address)
             .or_default()
             .merge(seen);
     }
+    review.archives.push(Archive {
+        taken_at: backup_taken_at,
+        shut_out: shut_out_by(staging, station),
+    });
+    Ok(serde_json::to_vec_pretty(&review)?)
+}
 
-    /// Marks every key the station files now in `dir` have unpaired or ended,
-    /// whether or not the ledger being restored knows it: a later restore of a
-    /// newer archive may. A file that cannot be read may be why the operator
-    /// restores, so it does not stop the restore.
-    fn add_shut_out_by(&mut self, dir: &Path, station: Address) {
-        match PairedMobiles::load(dir) {
-            Ok(paired) => {
-                for address in paired.unpaired() {
-                    self.mark(
-                        address,
-                        ShutOut {
-                            unpaired: true,
-                            ..ShutOut::default()
-                        },
-                    );
-                }
-                for mobile in paired.list().into_iter().filter(|m| m.money_only) {
-                    self.mark(
-                        &mobile.address,
-                        ShutOut {
-                            money_only: true,
-                            ..ShutOut::default()
-                        },
-                    );
-                }
-            }
-            Err(e) => tracing::warn!("the replaced paired list could not be read: {e:#}"),
-        }
-        let db_path = dir.join(DB_FILE);
-        if !db_path.exists() {
-            return;
-        }
-        let mut read = || -> Result<()> {
-            let db = Database::open(&db_path)?;
-            let snapshot = ledger(&db, station.public_key())?;
-            for entry in AppendLog::new(&db).iter_kinds(1, &[ENROLLMENT_KIND]) {
-                let Ok(record) = from_canonical_bytes::<EnrollmentRecord>(&entry?.payload.bytes)
-                else {
-                    continue;
-                };
-                let Some(ending) = ended(snapshot.enrollments(), &record.member) else {
-                    continue;
-                };
-                let ended = Some(if ending.how == "revoked_fake" {
-                    Ending::RevokeFake
-                } else {
-                    Ending::Retire
-                });
-                self.mark(
-                    &record.member.to_string(),
+/// Every key the station files in `dir` have unpaired or ended, whether or not
+/// the ledger there knows it: a later restore of a newer archive may. A file
+/// that cannot be read may be why the operator restores, so it does not stop
+/// the restore.
+fn shut_out_by(dir: &Path, station: Address) -> BTreeMap<String, ShutOut> {
+    let mut shut_out: BTreeMap<String, ShutOut> = BTreeMap::new();
+    let mut mark = |address: &str, seen: ShutOut| {
+        shut_out.entry(address.to_string()).or_default().merge(seen);
+    };
+    match PairedMobiles::load(dir) {
+        Ok(paired) => {
+            for address in paired.unpaired() {
+                mark(
+                    address,
                     ShutOut {
-                        ended,
+                        unpaired: true,
                         ..ShutOut::default()
                     },
                 );
             }
-            Ok(())
-        };
-        if let Err(e) = read() {
-            tracing::warn!("the replaced ledger could not be read: {e:#}");
+            for mobile in paired.list().into_iter().filter(|m| m.money_only) {
+                mark(
+                    &mobile.address,
+                    ShutOut {
+                        money_only: true,
+                        ..ShutOut::default()
+                    },
+                );
+            }
         }
+        Err(e) => tracing::warn!("a paired list could not be read: {e:#}"),
+    }
+    let db_path = dir.join(DB_FILE);
+    if !db_path.exists() {
+        return shut_out;
+    }
+    let mut read = || -> Result<()> {
+        let db = Database::open(&db_path)?;
+        let snapshot = ledger(&db, station.public_key())?;
+        for entry in AppendLog::new(&db).iter_kinds(1, &[ENROLLMENT_KIND]) {
+            let Ok(record) = from_canonical_bytes::<EnrollmentRecord>(&entry?.payload.bytes) else {
+                continue;
+            };
+            let Some(ending) = ended(snapshot.enrollments(), &record.member) else {
+                continue;
+            };
+            let ended = Some(if ending.how == "revoked_fake" {
+                Ending::RevokeFake
+            } else {
+                Ending::Retire
+            });
+            mark(
+                &record.member.to_string(),
+                ShutOut {
+                    ended,
+                    ..ShutOut::default()
+                },
+            );
+        }
+        Ok(())
+    };
+    if let Err(e) = read() {
+        tracing::warn!("a ledger could not be read: {e:#}");
+    }
+    shut_out
+}
+
+impl Review {
+    /// What the operator may have to shut out again: what the station had, and
+    /// what any archive taken after this one had.
+    fn marks(&self) -> BTreeMap<String, ShutOut> {
+        let mut marks = self.shut_out_before.clone();
+        let newer =
+            self.archives
+                .iter()
+                .filter(|archive| match (archive.taken_at, self.backup_taken_at) {
+                    (Some(other), Some(this)) => other > this,
+                    _ => true,
+                });
+        for (address, seen) in newer.flat_map(|archive| &archive.shut_out) {
+            marks
+                .entry(address.clone())
+                .or_default()
+                .merge(seen.clone());
+        }
+        marks
     }
 }
 
@@ -374,6 +433,7 @@ pub fn report(state_dir: &Path, station: &str, now: i64) -> Result<Option<String
          charges wait one window too.\n"
     )?;
 
+    let marks = review.marks();
     writeln!(out, "Keys that can act now ({}):", keys.len())?;
     for (address, key) in &keys {
         writeln!(
@@ -393,7 +453,7 @@ pub fn report(state_dir: &Path, station: &str, now: i64) -> Result<Option<String
             },
             key.last_seen.map_or_else(|| "not known".into(), utc),
         )?;
-        let Some(before) = review.shut_out_before.get(address) else {
+        let Some(before) = marks.get(address) else {
             continue;
         };
         let more_than_money = before.money_only && !key.money_only;
