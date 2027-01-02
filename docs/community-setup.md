@@ -346,6 +346,22 @@ an internal error it stops on purpose (exit status 70) instead of carrying on
 half-working, and the restart brings it back from its log with nothing lost. A
 station you start by hand needs to be restarted by hand in that case too.
 
+**Keep its clock right.** The station times every wait by its own clock, and
+refuses a phone that is more than five minutes away from it. A machine on the
+internet keeps itself right. A Raspberry Pi 4 has no battery clock: after a power
+cut with no internet it starts from about the time it last saved, slow by as long
+as it was off. Fit a battery clock board, or after every such cut set the time
+yourself before members use it, in UTC, from a watch or a phone you trust:
+
+```sh
+date -u                               # what the station thinks
+sudo date -u -s "2027-01-31 18:05"    # the true time
+```
+
+Never set it ahead. A record written while the clock is fast keeps that date, and
+later payments wait until then. `rrn status` opens with a warning while the clock
+is behind the newest record.
+
 **Check it's alive** (on the station machine; on Linux, `sudo -iu railroad`
 again):
 

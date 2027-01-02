@@ -411,6 +411,13 @@ of committed writes.
   text; re-running is a no-op. A golden-schema test (`tests/schema.golden.sql`)
   fails CI on any unintended change to table or index definitions. Tables are
   declared `STRICT` so column types are enforced rather than coerced.
+- *Threat (full disk):* writes fail, members are told only that the station is
+  unavailable, and a restart may not come up.
+- *Mitigation:* `status` warns when little room is left where the ledger is
+  kept, and after a write has failed for lack of room; a start that fails for
+  that reason says so. *Residual:* the operator has to look. Only requests and
+  carried deliveries are remembered as failed writes, not the station's own
+  timed work.
 - *Threat (older build, newer store):* a build that predates a change runs over
   a database a newer one wrote, and derives a different state without saying so.
 - *Mitigation:* opening a database that records a migration this build does not
@@ -470,6 +477,10 @@ of committed writes.
   guarantee (recovering downward would let a backward step reorder windows,
   the very attack the clamp exists to stop); the mitigation is operational —
   the operator must not step the station clock forward past the true time.
+  The station warns, at start and in `status`, while its clock is more than the
+  request skew behind the newest record, which is how both a slow clock and a
+  past forward glitch look. It refuses nothing on that account, and cannot tell
+  that a clock is fast before a record has outrun the true time.
   A replica's re-stamped `created_at` values are cosmetic; any consumer needing
   authoritative times reads the station-signed records, not a replica's log.
 
