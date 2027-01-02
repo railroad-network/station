@@ -1699,17 +1699,7 @@ async fn cmd_governance(
                 .await?;
             emit(fmt, &v, |v| {
                 let r: GovEmergencyActionResult = parse(v)?;
-                Ok(match r.outcome {
-                    Some(EmergencyOutcome::Ended) => format!(
-                        "lapse {} raised: the emergency has ended",
-                        r.declaration_hash
-                    ),
-                    _ => format!(
-                        "lapse {} raised — co-sign it to end the emergency ({})",
-                        r.declaration_hash,
-                        emergency_outcome(&r)
-                    ),
-                })
+                Ok(emergency_lapse_said(&r))
             })
         }
         GovernanceCmd::EmergencyStatus => {
@@ -1727,12 +1717,29 @@ async fn cmd_governance(
     }
 }
 
+fn emergency_lapse_said(r: &GovEmergencyActionResult) -> String {
+    // A lapse is taken only while its emergency is in force, so one no longer
+    // in force has just ended, also where an older station names no outcome.
+    if r.outcome == Some(EmergencyOutcome::Ended) || !r.active {
+        return format!(
+            "lapse {} raised: the emergency has ended",
+            r.declaration_hash
+        );
+    }
+    format!(
+        "lapse {} raised — co-sign it to end the emergency ({})",
+        r.declaration_hash,
+        emergency_outcome(r)
+    )
+}
+
 fn emergency_outcome(r: &GovEmergencyActionResult) -> String {
     let Some(outcome) = r.outcome else {
         return if r.active {
             "in force".to_string()
         } else {
-            "not in force; restart the station, then see emergency-status".to_string()
+            "the station is older than this command: restart it, then see emergency-status"
+                .to_string()
         };
     };
     match (outcome, r.limit) {
@@ -3250,14 +3257,23 @@ mod tests {
 
     #[test]
     fn a_reply_from_an_older_station_is_still_read() {
-        let said = |active: bool| {
-            let reply = json!({ "declaration_hash": "ab", "active": active });
-            emergency_outcome(&serde_json::from_value(reply).unwrap())
+        let reply = |active: bool| -> GovEmergencyActionResult {
+            serde_json::from_value(json!({ "declaration_hash": "ab", "active": active })).unwrap()
         };
-        assert_eq!(said(true), "in force");
+        assert_eq!(emergency_outcome(&reply(true)), "in force");
+        // An older station also answers `false` for every co-signed request to
+        // end, whether or not the emergency still runs.
         assert_eq!(
-            said(false),
-            "not in force; restart the station, then see emergency-status"
+            emergency_outcome(&reply(false)),
+            "the station is older than this command: restart it, then see emergency-status"
+        );
+        assert_eq!(
+            emergency_lapse_said(&reply(false)),
+            "lapse ab raised: the emergency has ended"
+        );
+        assert_eq!(
+            emergency_lapse_said(&reply(true)),
+            "lapse ab raised — co-sign it to end the emergency (in force)"
         );
     }
 
