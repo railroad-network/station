@@ -1,8 +1,11 @@
 //! What the operator reviews after a restore (ADR-0016). A backup does not hold
 //! what happened after it was taken, so a key unpaired or ended since then can
-//! act again. While [`RESTORE_REVIEW_FILE`] is present the station refuses
-//! members' phones and carried deliveries; the operator reads the list, ends
-//! what has to be ended again, and removes the file with [`confirm`].
+//! act again, and a dispute raised since then is gone. While
+//! [`RESTORE_REVIEW_FILE`] is present the station refuses members' phones and
+//! carried deliveries, settles nothing, resolves no dispute and charges no
+//! service. The operator reads the list, ends what has to be ended again, and
+//! lets members in with [`confirm`], from which the windows of the payments
+//! still waiting start again (ADR-0055).
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -12,20 +15,28 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use rrn_crypto::serialize::from_canonical_bytes;
+use rrn_dispute::resolution::{find_disputed, preview, Resolution};
 use rrn_governance::charter::root_founder_charter;
+use rrn_governance::tally::effective_charter;
 use rrn_identity::address::Address;
 use rrn_ledger::cache::ledger;
 use rrn_ledger::enrollment::{EnrollmentRecord, ENROLLMENT_KIND};
+use rrn_ledger::state::TransactionState;
+use rrn_ledger::transaction::TransactionId;
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
 use crate::clock::utc;
+use crate::core::{dispute_anchor, dispute_params, settles};
 use crate::enrollment_view::{ended, Ending};
 use crate::paired::PairedMobiles;
 use crate::station::DB_FILE;
 
 /// Present from a restore until the operator confirms who can act.
 pub const RESTORE_REVIEW_FILE: &str = "restore_review.json";
+
+/// Holds when the operator last confirmed a restore.
+pub const RESTORE_CONFIRMED_FILE: &str = "restore_confirmed.json";
 
 /// How far past the backup's time a device's own clock may put its last request.
 const DEVICE_CLOCK_SLACK_SECS: i64 = 600;
@@ -51,11 +62,30 @@ impl ShutOut {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct Confirmation {
+    confirmed_at: i64,
+}
+
 struct ActingKey {
     founder: bool,
     ended: bool,
     paired: bool,
     last_seen: Option<i64>,
+}
+
+/// Marks `state_dir` as awaiting review, with `review` from [`prepare`]. Any
+/// earlier confirmation goes: it was for an earlier restore.
+pub(crate) fn begin(state_dir: &Path, review: &[u8]) -> Result<()> {
+    crate::fsutil::write_private_atomic(&state_dir.join(RESTORE_REVIEW_FILE), review)
+        .context("record that the restore awaits review")?;
+    let confirmed = state_dir.join(RESTORE_CONFIRMED_FILE);
+    match std::fs::remove_file(&confirmed) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("remove {}", confirmed.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Whether a restore into `state_dir` still awaits the operator's review. A
@@ -223,22 +253,81 @@ fn load(state_dir: &Path) -> Result<Option<Review>> {
         .with_context(|| format!("parse {}", path.display()))
 }
 
+pub(crate) struct ClosingDispute {
+    pub(crate) tx: TransactionId,
+    pub(crate) payer: Address,
+    pub(crate) payee: Address,
+    pub(crate) amount_centi: u64,
+    pub(crate) goes_through: bool,
+}
+
+pub(crate) fn closing_disputes(
+    db: &Database,
+    station: Address,
+    now: i64,
+) -> Result<Vec<ClosingDispute>> {
+    let key = station.public_key();
+    let founders = effective_charter(db, key)?
+        .map(|charter| charter.founders)
+        .unwrap_or_default();
+    let snapshot = ledger(db, key)?;
+    let mut closing = Vec::new();
+    for id in find_disputed(db, key)? {
+        let outcome = match preview(
+            db,
+            &founders,
+            &id,
+            &dispute_params(),
+            &dispute_anchor(),
+            now,
+            key,
+        ) {
+            Ok(
+                Resolution::Pending | Resolution::AwaitingAppeal | Resolution::EscalationPending,
+            ) => continue,
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::warn!(tx = ?id, "a dispute could not be read: {e}");
+                continue;
+            }
+        };
+        let Some(TransactionState::Disputed { proposal, .. }) = snapshot.get(&id) else {
+            continue;
+        };
+        let p = &proposal.payload;
+        let (payer, payee) = if p.amount_centi < 0 {
+            (p.receiver, p.sender)
+        } else {
+            (p.sender, p.receiver)
+        };
+        closing.push(ClosingDispute {
+            tx: id,
+            payer,
+            payee,
+            amount_centi: p.amount_centi.unsigned_abs(),
+            goes_through: settles(outcome),
+        });
+    }
+    Ok(closing)
+}
+
 /// What the operator must read before letting members in, or `None` when no
 /// review is pending. It is built from the station's files, so it shows what
 /// has been ended since the restore too. `station` is how the operator invokes
 /// the daemon binary, for the commands it names.
-pub fn report(state_dir: &Path, station: &str) -> Result<Option<String>> {
+pub fn report(state_dir: &Path, station: &str, now: i64) -> Result<Option<String>> {
     let Some(review) = load(state_dir)? else {
         return Ok(None);
     };
     let db = Database::open(&state_dir.join(DB_FILE)).context("open database")?;
+    let address = review
+        .station
+        .parse()
+        .context("the station address does not parse")?;
     let keys = keys(
         &db,
         &PairedMobiles::load(state_dir)?,
-        review
-            .station
-            .parse()
-            .context("the station address does not parse")?,
+        address,
         review.backup_taken_at,
     )?;
     let dated = |at: Option<i64>| at.map_or_else(|| "a time not recorded".into(), utc);
@@ -255,7 +344,10 @@ pub fn report(state_dir: &Path, station: &str) -> Result<Option<String>> {
         out,
         "Every unpairing, and every key retired or revoked as fake, after the backup was\n\
          taken is undone: a lost or stolen key you shut out can act again. Phones, radio,\n\
-         SMS and carried deliveries are refused until you confirm.\n"
+         SMS and carried deliveries are refused until you confirm, nothing settles, no\n\
+         dispute closes and no service is charged. Once you confirm, each payment still\n\
+         waiting gets its whole window again, to settle and to be disputed, and service\n\
+         charges wait one window too.\n"
     )?;
 
     writeln!(out, "Keys that can act now ({}):", keys.len())?;
@@ -314,6 +406,34 @@ pub fn report(state_dir: &Path, station: &str) -> Result<Option<String>> {
          station files it replaced had recorded, and could read."
     )?;
 
+    let closing = closing_disputes(&db, address, now)?;
+    if !closing.is_empty() {
+        writeln!(
+            out,
+            "\nDisputes whose time ran out, which close as soon as members are let in ({}):\n{}\n\
+             Tell those members. Nobody can act in these any more; the two can agree a\n\
+             payment back.",
+            closing.len(),
+            closing
+                .iter()
+                .map(|d| format!(
+                    "  {}\n      {} pays {} {}.{:02} Commons: the payment {}",
+                    d.tx.0,
+                    d.payer,
+                    d.payee,
+                    d.amount_centi / 100,
+                    d.amount_centi % 100,
+                    if d.goes_through {
+                        "goes through"
+                    } else {
+                        "is cancelled"
+                    },
+                ))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )?;
+    }
+
     writeln!(
         out,
         "\nTo finish:\n  \
@@ -328,10 +448,36 @@ pub fn report(state_dir: &Path, station: &str) -> Result<Option<String>> {
     Ok(Some(out))
 }
 
-/// Ends the review: members' phones and deliveries are taken again.
-pub fn confirm(state_dir: &Path) -> Result<()> {
+/// When the operator last confirmed a restore in `state_dir`. A file that
+/// cannot be read says nothing, which leaves every window as it was.
+pub fn confirmed_at(state_dir: &Path) -> Option<i64> {
+    let path = state_dir.join(RESTORE_CONFIRMED_FILE);
+    let read = match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        read => read
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| Ok(serde_json::from_slice::<Confirmation>(&bytes)?)),
+    };
+    read.inspect_err(|e| tracing::warn!("{} could not be read: {e:#}", path.display()))
+        .ok()
+        .map(|confirmation| confirmation.confirmed_at)
+}
+
+/// The station's time at the newest record in `state_dir`'s ledger.
+pub fn newest_record_at(state_dir: &Path) -> Result<Option<i64>> {
+    let db = Database::open(&state_dir.join(DB_FILE)).context("open database")?;
+    let tail = AppendLog::new(&db).tail()?;
+    Ok(tail.map(|entry| entry.created_at))
+}
+
+/// Ends the review at `now`: members' phones and deliveries are taken again,
+/// and the payments still waiting have their windows counted from `now`.
+pub fn confirm(state_dir: &Path, now: i64) -> Result<()> {
     // Confirming would drop the marks the restore still has to carry over.
     crate::backup::refuse_interrupted_restore(state_dir)?;
+    let confirmed = serde_json::to_vec(&Confirmation { confirmed_at: now })?;
+    crate::fsutil::write_private_atomic(&state_dir.join(RESTORE_CONFIRMED_FILE), &confirmed)
+        .context("record when members were let in")?;
     let path = state_dir.join(RESTORE_REVIEW_FILE);
     std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     crate::fsutil::fsync_dir(state_dir).with_context(|| format!("sync {}", state_dir.display()))

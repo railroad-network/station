@@ -31,10 +31,14 @@ struct Running {
 
 impl Running {
     async fn open(dir: &Path) -> Self {
+        Self::open_at(dir, Clock::system()).await
+    }
+
+    async fn open_at(dir: &Path, clock: Clock) -> Self {
         let station = Station::open(StationParams {
             data_dir: dir.to_path_buf(),
             passphrase: PASSPHRASE.into(),
-            clock: Clock::system(),
+            clock,
         })
         .await
         .unwrap();
@@ -197,9 +201,55 @@ async fn a_restore_names_the_keys_it_brings_back_and_keeps_them_out_until_confir
         .status()
         .unwrap()
         .success());
-    run(&dir, &confirm);
+    let said = run(&dir, &confirm);
     assert!(
         !review.exists(),
         "a damaged list does not strand the operator"
     );
+    assert!(said.contains("Windows will be counted from"), "{said}");
+    assert!(!said.contains("WARNING"), "{said}");
+}
+
+#[test]
+fn a_later_restore_does_not_keep_the_earlier_confirmation() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("station");
+    let archive = work.path().join("backup.rrnbak");
+    let archive = archive.to_str().unwrap();
+    Station::init(&dir, PASSPHRASE).unwrap();
+    write_config(&dir, 0);
+    run(&dir, &["backup", "--out", archive]);
+    run(&dir, &["restore", archive, "--force"]);
+    run(&dir, &["restore-review", "--confirm", "--yes"]);
+
+    let confirmed = dir.join("restore_confirmed.json");
+    assert!(confirmed.exists());
+    run(&dir, &["restore", archive, "--force"]);
+    assert!(!confirmed.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clock_behind_the_ledger_is_named_before_members_are_let_in() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("station");
+    let archive = work.path().join("backup.rrnbak");
+    let archive = archive.to_str().unwrap();
+    Station::init(&dir, PASSPHRASE).unwrap();
+    write_config(&dir, 0);
+
+    let running = Running::open_at(&dir, Clock::manual(now_secs() + 86_400)).await;
+    running
+        .operator
+        .call(
+            "enroll",
+            json!({ "address": address(&Keypair::generate()) }),
+        )
+        .await
+        .unwrap();
+    run(&dir, &["backup", "--out", archive]);
+    running.station.shutdown().await;
+
+    run(&dir, &["restore", archive, "--force"]);
+    let said = run(&dir, &["restore-review", "--confirm", "--yes"]);
+    assert!(said.contains("This clock is behind"), "{said}");
 }

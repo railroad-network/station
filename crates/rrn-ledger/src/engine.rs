@@ -552,14 +552,14 @@ impl<'db> Engine<'db> {
         }
 
         // The dispute window is the settlement window, measured from when this
-        // station *admitted* the confirmation (ADR-0022 §2) — not from the
+        // station *admitted* the confirmation (ADR-0022 §2), or from a later
+        // restore's confirmation (ADR-0055) — not from the
         // receiver's claimed `confirmed_at`, which is testimony. A confirmation
         // carried offline for days therefore serves its full window from arrival.
         // The station's own clock decides the window is shut ("first" means first
         // admitted, §5); the raiser's `opened_at` is testimony too, bounded only
         // against future-dating. A dispute that arrives after settlement finds the
         // transaction already `Settled` and fails the `Confirmed` check above.
-        let window = settlement.window_for(p.effective_tier()) as i64;
         let admitted_at = snapshot
             .admission(&d.proposal_id)
             .and_then(|a| a.confirmation_admitted_at)
@@ -568,8 +568,8 @@ impl<'db> Engine<'db> {
                     "confirmed transaction missing confirmation admission metadata".into(),
                 )
             })?;
-        let deadline = admitted_at
-            .saturating_add(window)
+        let deadline = settlement
+            .deadline(admitted_at, p.effective_tier())
             .saturating_add(CLOCK_SKEW_TOLERANCE_SECS);
         if d.opened_at > now.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
             return Err(Error::FutureDated);

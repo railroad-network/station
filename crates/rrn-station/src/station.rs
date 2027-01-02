@@ -354,6 +354,7 @@ impl Station {
             None => SettlementConfig {
                 tier1_window_seconds: config.settlement.tier1_window_seconds,
                 tier2_window_seconds: config.settlement.tier2_window_seconds,
+                reopened_at: None,
             },
         };
         let paired =

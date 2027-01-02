@@ -71,6 +71,10 @@ pub struct SettlementConfig {
     /// How long a confirmed **Tier-2** transaction waits before settling.
     /// Defaults to [`DEFAULT_TIER2_WINDOW_SECONDS`].
     pub tier2_window_seconds: u64,
+    /// When a restored station's operator last let members in: a payment still
+    /// waiting then has its window counted from it (ADR-0055). `None` where no
+    /// such time is known.
+    pub reopened_at: Option<i64>,
 }
 
 impl Default for SettlementConfig {
@@ -78,6 +82,7 @@ impl Default for SettlementConfig {
         Self {
             tier1_window_seconds: DEFAULT_TIER1_WINDOW_SECONDS,
             tier2_window_seconds: DEFAULT_TIER2_WINDOW_SECONDS,
+            reopened_at: None,
         }
     }
 }
@@ -89,7 +94,19 @@ impl SettlementConfig {
         Self {
             tier1_window_seconds: window_seconds,
             tier2_window_seconds: window_seconds,
+            reopened_at: None,
         }
+    }
+
+    /// When a payment of `tier` whose confirmation was admitted at
+    /// `confirmation_admitted_at` settles, and until when it can be disputed.
+    /// Never earlier than the tier's window after that admission.
+    pub fn deadline(&self, confirmation_admitted_at: i64, tier: u8) -> i64 {
+        self.reopened_at
+            .map_or(confirmation_admitted_at, |at| {
+                at.max(confirmation_admitted_at)
+            })
+            .saturating_add(self.window_for(tier) as i64)
     }
 
     /// The settlement window, in seconds, that governs a transaction of the given
@@ -182,21 +199,21 @@ impl<'db> Settler<'db> {
     }
 
     /// Transaction ids that are confirmed and whose settlement window has now
-    /// elapsed (`admitted_at(confirmation) + window_seconds <= now`).
+    /// elapsed ([`SettlementConfig::deadline`] `<= now`).
     pub fn find_eligible(&self, now: i64) -> Result<Vec<TransactionId>> {
         let snapshot = self.snapshot()?;
         let mut eligible = Vec::new();
         for (id, state) in snapshot.iter() {
             if let TransactionState::Confirmed { proposal, .. } = state {
-                // The window is a pure function of the transaction's tier (derived
-                // from the immutable signed proposal), measured from when this
-                // station *admitted* the confirmation (ADR-0022 §2). The
+                // The window's length is a function of the transaction's tier
+                // (derived from the immutable signed proposal), measured from when
+                // this station *admitted* the confirmation (ADR-0022 §2), or from
+                // a later restore's confirmation (ADR-0055). The
                 // receiver-supplied `confirmed_at` is plausibility-bounded
                 // testimony carrying no window weight: a confirmation carried
                 // offline for days becomes eligible a full window after it
                 // arrives, so late knowledge delays settlement without ever
                 // truncating the dispute window that shares this instant.
-                let window = self.config.window_for(proposal.payload.effective_tier()) as i64;
                 // Every `Confirmed` state carries confirmation admission metadata:
                 // replay seeds it on the confirm transition (an invariant), so
                 // `None` here is a snapshot-derivation bug, not reachable data. Fail
@@ -209,7 +226,8 @@ impl<'db> Settler<'db> {
                             "confirmed transaction missing confirmation admission metadata".into(),
                         )
                     })?;
-                if admitted_at.saturating_add(window) <= now {
+                let tier = proposal.payload.effective_tier();
+                if self.config.deadline(admitted_at, tier) <= now {
                     eligible.push(*id);
                 }
             }
@@ -439,6 +457,7 @@ mod tests {
             SettlementConfig {
                 tier1_window_seconds: 100,
                 tier2_window_seconds: 200,
+                reopened_at: None,
             },
         );
 

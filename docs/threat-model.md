@@ -2843,11 +2843,21 @@ core, a panic restarts the station (see the denial-of-service entry below).
   a restore is half done; `station encrypt-in-place` refuses until then.
 - *Residual:* the station cannot know what it has forgotten, so on a new machine
   nothing is marked and the operator works from memory. The list names keys, not
-  people. A confirmation is not checked against anything. Settlement and dispute
-  windows keep running while members are held out. A new pairing is still taken
+  people. A confirmation is not checked against anything. A new pairing is still taken
   during the hold, because the operator confirms each one in person. A key that
   is unpaired but not retired can still submit by paper or radio, as it could
   before the restore.
+- *Threat (a restore settles what a member meant to contest):* a dispute
+  raised after the backup is gone, and its payment's window may have passed.
+- *Mitigation:* while the review is pending the station settles nothing,
+  resolves no dispute or equivocation case and charges no service. From the
+  operator's confirmation each waiting payment has its whole window again, to
+  settle and to be disputed, and service charges wait one window (ADR-0055).
+- *Residual:* a dispute already in the backup keeps its jury, appeal and vote
+  windows, and one whose time has run out closes at the first sweep. The review
+  lists them. An operator can delay payments by restoring, again and again; the
+  delay is on no log and shows in `station status` and to members as payments
+  that do not settle. Governance is not held.
 - *Residual:* a genuine older archive can be substituted for a newer one
   (rollback); it verifies, and the operator sees it only as the backup time and
   ledger length the restore prints. A passphrase holder who also has the wallet

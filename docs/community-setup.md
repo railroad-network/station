@@ -1113,18 +1113,29 @@ station restore-review --confirm   # let members in
 ```
 
 A key with no mark may still be one you shut out. A member who paired after the
-backup pairs again, and is let in once you confirm. Confirm soon: settlement and
-dispute windows keep running while members are held out.
+backup pairs again, and is let in once you confirm.
 
-**A dispute raised after the backup is gone too**, and the payment it froze can
-then settle. If the backup holds the confirmed payment and not the dispute, the
-restored station sees an ordinary confirmed payment. The dispute window is 24
-hours, or 48 for a Tier-2 amount, from when the station received the
-confirmation, and it has usually passed by the time you restore. The payment then
-settles about 30 seconds after the station starts, and nobody can dispute it
-again. Only a payment back undoes it. If the window is still open, the member
-raises the dispute again, once you have let members in, before it closes. Tell
-members to check for this after a restore.
+**While the station waits for you, nothing moves.** No payment settles, no
+dispute closes and no service is charged. From the moment you confirm, every
+payment still waiting gets its whole window again, 24 hours or 48 for a Tier-2
+amount, to settle and to be disputed. Service charges wait 24 hours. The command
+prints the time it counts from, which is this machine's clock: if it warns that
+the clock is behind, set the clock before you confirm.
+
+**Tell every member that you restored**, when you confirm and the date of the
+backup:
+
+- Anything done after that date is gone, and has to be done again.
+- A dispute raised after that date is gone too, and the payment it froze waits
+  again. Raise it again within the window.
+- A service ended after that date is running again. End it again within 24
+  hours.
+
+A dispute that was already in the backup keeps its own time limits. The review
+lists the ones whose time has run out, which close as soon as you confirm. Note
+them and tell those members: if the outcome is wrong, the two can agree a
+payment back. An emergency measure still expires on its date, and a vote whose
+time ran out is counted on the ballots in the backup.
 
 ### 4.2 Key recovery — the lost-passphrase net
 
