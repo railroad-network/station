@@ -1052,12 +1052,11 @@ contest or answer a dispute over its payments. Vouches made before you unpaired
 stand after a retirement; read the list the command shows.
 
 So tell members to stop paying the old address. Anyone paying it under a
-recurring contract should compare what ending it costs (the notice period and
-any early-termination penalty, both paid to the old key) with what is left to
-pay, and end it if that is less. If the member held recovery pieces for others
-(a member's key, the station key, the encrypted volume), tell those owners to
-set their circles up again (§4.2): the member no longer has the piece, and a
-thief who opens the wallet does.
+recurring contract may end it at once, with no notice and no fee: see
+*Contracts with someone you removed* in Part 5. If the member held recovery
+pieces for others (a member's key, the station key, the encrypted volume),
+tell those owners to set their circles up again (§4.2): the member no longer
+has the piece, and a thief who opens the wallet does.
 
 **A member who cannot recover** (no circle, or not enough holders), **or whose
 key someone else can open**, starts again with a new identity. Unpair the old

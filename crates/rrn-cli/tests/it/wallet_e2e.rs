@@ -185,6 +185,17 @@ fn finish(mut cmd: Command) -> (bool, String, String) {
     )
 }
 
+/// Runs a wallet command with the wallet's clock held at `at`, so that two
+/// commands can sign the same bytes.
+async fn run_wallet_at(home: &Path, at: i64, args: &[&str]) -> (bool, String, String) {
+    let mut cmd = wallet_command(home, "json", args);
+    cmd.env("RRN_WALLET_PASSPHRASE", PASS)
+        .env("RRN_WALLET_TEST_CLOCK", at.to_string());
+    tokio::task::spawn_blocking(move || finish(cmd))
+        .await
+        .unwrap()
+}
+
 /// A wallet command expected to succeed; returns parsed JSON stdout.
 async fn wjson(home: &Path, args: &[&str]) -> serde_json::Value {
     let home = home.to_path_buf();
@@ -2990,60 +3001,24 @@ async fn confirming_again_in_the_same_second_queues_it_again() {
     let tx = pending_hashes(&payer).await.remove(0);
     wjson(&payer, &["submit"]).await;
 
-    // Each command takes a fraction of a second, so an attempt started as a
-    // second begins signs both times within it.
-    let confirmations = || pending_rows(&payee, &payee_addr);
-    let mut same_second = false;
-    for _ in 0..20 {
-        let into_second = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-        std::thread::sleep(std::time::Duration::from_nanos(
-            u64::from(1_000_000_000 - into_second) + 1_000_000,
-        ));
-        wjson(&payee, &["confirm", &tx]).await;
-        let first = wjson(&payee, &["show", "--pending"]).await["rows"][0]["record_hash"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        wjson(&payee, &["abandon", &first]).await;
-        wjson(&payee, &["confirm", &tx]).await;
-        assert_eq!(confirmations(), 1);
-        let again = wjson(&payee, &["show", "--pending"]).await["rows"][0]["record_hash"].clone();
-        wjson(&payee, &["abandon", again.as_str().unwrap()]).await;
-        if again == first.as_str() {
-            same_second = true;
-            break;
-        }
-    }
-    assert!(same_second, "no attempt signed twice within one second");
+    let at = now_secs();
+    let confirm_and_abandon = || async {
+        let (ok, _, stderr) = run_wallet_at(&payee, at, &["confirm", &tx]).await;
+        assert!(ok, "{stderr}");
+        assert_eq!(pending_rows(&payee, &payee_addr), 1);
+        let hash = pending_hashes(&payee).await.remove(0);
+        wjson(&payee, &["abandon", &hash]).await;
+        hash
+    };
+    let first = confirm_and_abandon().await;
+    assert_eq!(confirm_and_abandon().await, first, "the same record");
 
     // Any other record signed twice in a second is refused in words.
     let vote = ["vote", &"ab".repeat(32), "yes"];
-    let mut refused = None;
-    for _ in 0..20 {
-        let into_second = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-        std::thread::sleep(std::time::Duration::from_nanos(
-            u64::from(1_000_000_000 - into_second) + 1_000_000,
-        ));
-        wjson(&payer, &vote).await;
-        let (home, args) = (payer.clone(), vote.map(String::from));
-        let (ok, _, stderr) = tokio::task::spawn_blocking(move || {
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            run_wallet(&home, Some(PASS), &args)
-        })
-        .await
-        .unwrap();
-        if !ok {
-            refused = Some(stderr);
-            break;
-        }
-    }
-    let refused = refused.expect("no attempt signed twice within one second");
+    let (ok, _, stderr) = run_wallet_at(&payer, at, &vote).await;
+    assert!(ok, "{stderr}");
+    let (ok, _, refused) = run_wallet_at(&payer, at, &vote).await;
+    assert!(!ok);
     assert!(refused.contains("already in your outbox"), "got: {refused}");
 
     // What was queued again is admitted like any confirmation.
@@ -3175,27 +3150,20 @@ async fn a_confirmation_refused_as_forked_is_not_queued_again_in_its_old_entry()
             )
             .unwrap();
     };
-    for _ in 0..20 {
-        let into_second = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-        std::thread::sleep(std::time::Duration::from_nanos(
-            u64::from(1_000_000_000 - into_second) + 1_000_000,
-        ));
-        wjson(&payee, &["confirm", &tx]).await;
-        let first = newest().unwrap();
-        refuse(first.record_hash);
-        wjson(&payee, &["confirm", &tx]).await;
-        let again = newest().unwrap();
-        refuse(again.record_hash);
-        if again.record_hash == first.record_hash {
-            assert!(again.position > first.position, "{}", again.position);
-            h.shutdown().await;
-            return;
-        }
-    }
-    panic!("no attempt signed twice within one second");
+    let at = now_secs();
+    let confirm_and_refuse = || async {
+        let (ok, _, stderr) = run_wallet_at(&payee, at, &["confirm", &tx]).await;
+        assert!(ok, "{stderr}");
+        let row = newest().unwrap();
+        refuse(row.record_hash);
+        row
+    };
+    let first = confirm_and_refuse().await;
+    let again = confirm_and_refuse().await;
+
+    assert_eq!(again.record_hash, first.record_hash, "the same record");
+    assert!(again.position > first.position, "{}", again.position);
+    h.shutdown().await;
 }
 
 /// Names another key as the signer of the record in the entry.

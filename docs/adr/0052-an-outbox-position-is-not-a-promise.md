@@ -120,3 +120,15 @@ recorded an overspend carried that way under the wrong basis.
 - ADR-0020, ADR-0021, ADR-0025, ADR-0028, ADR-0040, ADR-0041, ADR-0042
 - `docs/spec/dtn-bundles.md` §1 and §3
 - `crates/rrn-cli/src/wallet.rs`, `crates/rrn-cli/src/wallet/other_copy.rs`
+
+## Clarification (2027-01-01) — the basis is removed
+
+Decision 3's removal has been made in signed records, the jury and the phone
+bindings. A log written before it keeps any `outbox-fork` record it holds, and
+no reader decodes one: it opens no case and the penalty it carried lifts. What
+it had already decided is worked out again without it: a contract the other
+side left at once because of it is judged as an ordinary termination, with its
+notice and fee, and a jury drawn while it stood is drawn from a pool that
+includes the member. The jury draw's byte 1 is not used again. The phone bindings lose the case's
+position and the two evidence fields that only an outbox entry filled,
+`record_kind` and `record_signer`.

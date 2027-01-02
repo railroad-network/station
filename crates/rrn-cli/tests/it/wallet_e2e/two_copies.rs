@@ -387,7 +387,10 @@ async fn a_queued_payment_can_be_abandoned_once_another_copy_is_found() {
     let issued = wjson(&home, &["cert", "request", "5"]).await;
     let cert = issued["cert_id"].as_str().unwrap().to_string();
     wjson(&home, &["pay", &bob, "0.50", "--cert", &cert]).await;
-    wjson(&home, &["pay", &bob, "2.00"]).await;
+    // Signed at an earlier second: paid again in the same one, the payment
+    // would be the dropped one over again.
+    let (ok, _, stderr) = run_wallet_at(&home, now_secs() - 5, &["pay", &bob, "2.00"]).await;
+    assert!(ok, "{stderr}");
     let hashes = pending_hashes(&home).await;
     let (by_certificate, ordinary) = (&hashes[0], &hashes[1]);
     let stderr = wfail(&home, Some(PASS), &["abandon", ordinary]).await;

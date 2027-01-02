@@ -1,7 +1,7 @@
 //! Cross-platform equivocation wire fixtures (ADR-0021 §5).
 //!
 //! One byte-stable vector per new signed record kind: a station-signed
-//! [`EquivocationRecord`] on each basis (cert-overspend and outbox-fork) and a
+//! [`EquivocationRecord`] on each basis (cert-overspend and cert-return) and a
 //! station-signed [`EquivocationVerdictRecord`] (overturn). The mobile repo
 //! verifies it produces **byte-identical** canonical dCBOR and signatures
 //! (ADR-0002) — including the embedded member-signed evidence envelopes, which
@@ -18,7 +18,7 @@ use std::path::PathBuf;
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{Keypair, SecretKey};
-use rrn_crypto::serialize::to_canonical_bytes;
+use rrn_crypto::serialize::{from_canonical_bytes, to_canonical_bytes};
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_ledger::escrow::{
@@ -26,7 +26,6 @@ use rrn_ledger::escrow::{
     EvidenceItem, VerdictDecision,
 };
 use rrn_ledger::transaction::TransactionProposal;
-use rrn_protocol::outbox::OutboxEntry;
 use serde::{Deserialize, Serialize};
 
 fn keypair(label: &str) -> Keypair {
@@ -84,7 +83,6 @@ struct Fixture {
     #[serde(rename = "_comment")]
     comment: String,
     cert_overspend: EquivocationVector,
-    outbox_fork: EquivocationVector,
     verdict: VerdictVector,
     /// A cert-return record (ADR-0040 §3): the member's return declaring
     /// `DECLARED_CENTI`, then spends past it.
@@ -102,23 +100,6 @@ fn cert_spend(member: &Keypair, receiver: &Address, amount: i64, nonce: u64) -> 
     let p = TransactionProposal::new(member_addr, *receiver, amount, None, nonce, 1, i64::MAX / 2)
         .with_certificate(CertId(Hash::of(b"rrn-equiv-fixture:v1:cert")));
     EvidenceItem::from_signed(&SignedPayload::sign(p, member))
-}
-
-/// A member-authored outbox entry at `position` wrapping a plain spend.
-fn fork_entry(member: &Keypair, receiver: &Address, amount: i64, position: u64) -> EvidenceItem {
-    let member_addr = Address::from_public_key(member.public_key());
-    let inner = SignedPayload::sign(
-        TransactionProposal::new(member_addr, *receiver, amount, None, 0, 1, i64::MAX / 2),
-        member,
-    );
-    let entry = OutboxEntry::wrapping(
-        member_addr,
-        position,
-        Hash::from_bytes([0u8; 32]),
-        &inner,
-        position as i64,
-    );
-    EvidenceItem::from_signed(&SignedPayload::sign(entry, member))
 }
 
 fn build_fixture() -> Fixture {
@@ -147,23 +128,6 @@ fn build_fixture() -> Fixture {
     let overspend_id = overspend.equivocation_id;
     let signed_overspend = SignedPayload::sign(overspend.clone(), &station);
     assert!(signed_overspend.verify().is_ok());
-
-    // Outbox-fork: two entries at position 0, different content.
-    let fork_evidence = vec![
-        fork_entry(&member, &receiver, 100, 0),
-        fork_entry(&member, &receiver, 200, 0),
-    ];
-    let fork = EquivocationRecord::new(
-        member_addr,
-        EquivocationBasis::OutboxFork,
-        None,
-        fork_evidence.clone(),
-        RECORDED_AT,
-    );
-    assert!(fork.verify_evidence(None), "fork proof");
-    let fork_id = fork.equivocation_id;
-    let signed_fork = SignedPayload::sign(fork.clone(), &station);
-    assert!(signed_fork.verify().is_ok());
 
     let declared_return = SignedPayload::sign(
         CertificateReturn {
@@ -202,9 +166,9 @@ fn build_fixture() -> Fixture {
 
     Fixture {
         comment: "Cross-platform equivocation wire fixtures (ADR-0021 §5). A \
-            station-signed EquivocationRecord on each basis (cert-overspend, with a cert_id; \
-            outbox-fork, without) and a station-signed EquivocationVerdictRecord (overturn), then \
-            a cert-return record (ADR-0040), whose evidence opens with the member's return. \
+            station-signed cert-overspend EquivocationRecord and a station-signed \
+            EquivocationVerdictRecord (overturn), then a cert-return record (ADR-0040), whose \
+            evidence opens with the member's return. \
             Evidence items carry each member-signed artifact in full as a signer/sig/body triple. \
             canonical_hex is each record's canonical dCBOR (== From<T> for CBOR); signature_hex is \
             the station's Ed25519 signature over it; equivocation_id is the Blake3 content address \
@@ -224,17 +188,6 @@ fn build_fixture() -> Fixture {
             canonical_hex: hex::encode(to_canonical_bytes(overspend)),
             signature_hex: hex::encode(signed_overspend.signature.to_bytes()),
             equivocation_id: overspend_id.0.to_hex(),
-        },
-        outbox_fork: EquivocationVector {
-            station_pubkey: hex::encode(station.public_key().to_bytes()),
-            member_pubkey: hex::encode(member.public_key().to_bytes()),
-            basis: EquivocationBasis::OutboxFork.as_str().to_string(),
-            cert_id: None,
-            recorded_at: RECORDED_AT.to_string(),
-            evidence: fork_evidence.iter().map(EvidenceItemVector::of).collect(),
-            canonical_hex: hex::encode(to_canonical_bytes(fork)),
-            signature_hex: hex::encode(signed_fork.signature.to_bytes()),
-            equivocation_id: fork_id.0.to_hex(),
         },
         verdict: VerdictVector {
             station_pubkey: hex::encode(station.public_key().to_bytes()),
@@ -293,8 +246,6 @@ fn regeneration_is_stable() {
 /// recorded station signatures reproduce.
 #[test]
 fn committed_bytes_match_the_typed_encoders() {
-    use rrn_crypto::serialize::from_canonical_bytes;
-
     let text = std::fs::read_to_string(fixture_path())
         .expect("committed fixture missing — run with RRN_REGEN=1 to create it");
     let fx: Fixture = serde_json::from_str(&text).expect("committed fixture is not valid JSON");
@@ -315,20 +266,6 @@ fn committed_bytes_match_the_typed_encoders() {
     assert_eq!(rec.basis, EquivocationBasis::CertOverspend);
     assert!(rec.verify_evidence(Some(CAP_CENTI)));
 
-    // Fork record decodes, carries no cert_id, verifies with no cap.
-    let bytes = hex::decode(&fx.outbox_fork.canonical_hex).unwrap();
-    assert!(
-        !bytes.windows(b"cert_id".len()).any(|w| w == b"cert_id"),
-        "fork record must omit the cert_id key"
-    );
-    let rec: EquivocationRecord = from_canonical_bytes(&bytes).unwrap();
-    assert_eq!(
-        rec.equivocation_id.0.to_hex(),
-        fx.outbox_fork.equivocation_id
-    );
-    assert_eq!(rec.basis, EquivocationBasis::OutboxFork);
-    assert!(rec.verify_evidence(None));
-
     let bytes = hex::decode(&fx.cert_return.canonical_hex).unwrap();
     let rec: EquivocationRecord = from_canonical_bytes(&bytes).unwrap();
     assert_eq!(
@@ -346,4 +283,15 @@ fn committed_bytes_match_the_typed_encoders() {
         verdict.equivocation_id.0.to_hex(),
         fx.cert_overspend.equivocation_id
     );
+}
+
+/// A log may hold an `outbox-fork` record for good. It no longer decodes, so
+/// every reader skips it (ADR-0052).
+#[test]
+fn a_retired_outbox_fork_record_does_not_decode() {
+    let json: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/retired_outbox_fork.json")).unwrap();
+    let bytes = hex::decode(json["canonical_hex"].as_str().unwrap()).unwrap();
+
+    assert!(from_canonical_bytes::<EquivocationRecord>(&bytes).is_err());
 }

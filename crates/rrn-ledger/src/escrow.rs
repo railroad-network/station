@@ -39,7 +39,6 @@ use rrn_crypto::keypair::{PublicKey, Signature};
 use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
-use rrn_protocol::outbox::{self, OutboxEntry, SignedOutboxEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
@@ -287,7 +286,7 @@ pub type SignedHeadroomCertificate = SignedPayload<HeadroomCertificate>;
 
 /// Encodes a signed headroom certificate as portable `{signer, sig, body}`
 /// envelope bytes: the same canonical-dCBOR triple
-/// [`rrn_protocol::receipt::encode_signed`] and the DTN entry envelope use,
+/// `rrn_protocol::receipt::encode_signed` and the DTN entry envelope use,
 /// where `body` is the canonical bytes of the [`HeadroomCertificate`] the
 /// station signed. This is the exact byte form a `rrncert:` QR carries and the
 /// mobile FFI's `certificate_parse` decodes.
@@ -565,11 +564,6 @@ pub fn spend_admissible_until(cert: &HeadroomCertificate, config: &CreditConfig)
 // record is on-log community-public state: a dispute case opens on it and it is
 // a negative reputation input (ADR-0009), gated by
 // [`EquivocationRecord::verify_evidence`] so a bogus record convicts no one.
-//
-// Evidence is embedded **in full** (signer/sig/bytes envelope triples, the shape
-// [`rrn_protocol::outbox::OutboxEntry`] carries a wrapped record as) rather than
-// by content hash, because the refused spend that completes an overspend proof
-// never entered the log — this record is the only place it is preserved.
 
 /// Discriminant string carried in an [`EquivocationRecord`]'s canonical CBOR.
 pub const EQUIVOCATION_KIND: &str = "rrn.credit.equivocation";
@@ -649,9 +643,6 @@ pub enum EquivocationBasis {
     /// cert-referenced spends sum past it (ADR-0040 §3). `cert_id` names the
     /// certificate.
     CertReturn,
-    /// Two independently-valid outbox entries by the member at one chain
-    /// position (ADR-0020 §2). Carries no `cert_id`.
-    OutboxFork,
 }
 
 impl EquivocationBasis {
@@ -660,7 +651,6 @@ impl EquivocationBasis {
         match self {
             EquivocationBasis::CertOverspend => "cert-overspend",
             EquivocationBasis::CertReturn => "cert-return",
-            EquivocationBasis::OutboxFork => "outbox-fork",
         }
     }
 
@@ -668,7 +658,6 @@ impl EquivocationBasis {
         match s {
             "cert-overspend" => Some(EquivocationBasis::CertOverspend),
             "cert-return" => Some(EquivocationBasis::CertReturn),
-            "outbox-fork" => Some(EquivocationBasis::OutboxFork),
             _ => None,
         }
     }
@@ -676,8 +665,8 @@ impl EquivocationBasis {
 
 /// One member-signed artifact embedded verbatim as equivocation evidence: the
 /// signer, the signature, and the canonical signed bytes — the same
-/// signer/sig/body envelope triple [`rrn_protocol::receipt::encode_signed`] and
-/// [`rrn_protocol::outbox::OutboxEntry`]'s `record_*` fields use. Embedded in
+/// signer/sig/body envelope triple `rrn_protocol::receipt::encode_signed` and
+/// `rrn_protocol::outbox::OutboxEntry`'s `record_*` fields use. Embedded in
 /// full (not by hash) so the proof is self-contained even for the refused spend
 /// that never reached the log.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -769,10 +758,9 @@ pub struct EquivocationRecord {
     pub member: Address,
     /// What proved the equivocation.
     pub basis: EquivocationBasis,
-    /// The certificate concerned — `Some` iff `basis` is
-    /// [`CertOverspend`](EquivocationBasis::CertOverspend) or
-    /// [`CertReturn`](EquivocationBasis::CertReturn), omitted from the CBOR
-    /// otherwise (ADR-0010 additive-field discipline).
+    /// The certificate concerned. Every basis names one; a record without it
+    /// proves nothing, and `None` is omitted from the CBOR (ADR-0010
+    /// additive-field discipline).
     pub cert_id: Option<CertId>,
     /// The member-signed artifacts that jointly prove the conflict (see the
     /// module docs). Bounded by [`MAX_EVIDENCE_ITEMS`] /
@@ -840,10 +828,6 @@ impl EquivocationRecord {
     ///   [`CertificateReturn`] of `cert_id` carrying `spent_centi`; every other
     ///   item (at least one) is a distinct positive spend as above, and they sum
     ///   **past the declared `spent_centi`** (ADR-0040 §3).
-    /// - **Outbox-fork** (`cap_centi` ignored): exactly two items that
-    ///   reconstruct to valid [`SignedOutboxEntry`]s which
-    ///   [`is_fork`](rrn_protocol::outbox::is_fork) — same author (= `member`),
-    ///   same position, different content.
     ///
     /// The DoS bounds ([`MAX_EVIDENCE_ITEMS`], [`MAX_EVIDENCE_ITEM_BYTES`]) are
     /// re-enforced here too: a decoded record that exceeds them verifies as
@@ -922,7 +906,6 @@ impl EquivocationRecord {
         match self.basis {
             EquivocationBasis::CertOverspend => self.verify_cert_overspend(cap_centi),
             EquivocationBasis::CertReturn => self.verify_cert_return(),
-            EquivocationBasis::OutboxFork => self.verify_outbox_fork(),
         }
     }
 
@@ -996,43 +979,6 @@ impl EquivocationRecord {
         }
         Some(sum)
     }
-
-    fn verify_outbox_fork(&self) -> bool {
-        if self.cert_id.is_some() || self.evidence.len() != 2 {
-            return false;
-        }
-        let (Some(a), Some(b)) = (
-            self.reconstruct_entry(&self.evidence[0]),
-            self.reconstruct_entry(&self.evidence[1]),
-        ) else {
-            return false;
-        };
-        // `is_fork` re-validates both entries (outer sig, author==signer, embedded
-        // sig) and checks same author + same position + different content.
-        outbox::is_fork(&a, &b)
-            && a.payload.author == self.member
-            && b.payload.author == self.member
-    }
-
-    fn reconstruct_entry(&self, item: &EvidenceItem) -> Option<SignedOutboxEntry> {
-        let payload = from_canonical_bytes::<OutboxEntry>(&item.bytes).ok()?;
-        Some(SignedOutboxEntry {
-            payload,
-            signer: item.signer,
-            signature: item.signature,
-        })
-    }
-
-    /// The forked chain position, for `basis` [`OutboxFork`](EquivocationBasis::OutboxFork)
-    /// — the second half of the `(member, position)` dedup key. `None` for a
-    /// certificate record or unparseable fork evidence.
-    pub fn fork_position(&self) -> Option<u64> {
-        if self.basis != EquivocationBasis::OutboxFork {
-            return None;
-        }
-        self.reconstruct_entry(self.evidence.first()?)
-            .map(|e| e.payload.position)
-    }
 }
 
 impl From<EquivocationRecord> for CBOR {
@@ -1043,7 +989,6 @@ impl From<EquivocationRecord> for CBOR {
         m.insert("kind", EQUIVOCATION_KIND);
         m.insert("member", r.member);
         m.insert("basis", r.basis.as_str());
-        // Omit-when-`None`: a fork record carries no `cert_id` key at all.
         if let Some(cid) = r.cert_id {
             m.insert("cert_id", cid);
         }
@@ -1412,53 +1357,10 @@ mod tests {
         SignedPayload::sign(p, member_kp)
     }
 
-    /// A `member`-signed plain spend (no certificate link), for wrapping inside
-    /// fork evidence where an embedded `cert_id` would confuse a byte-scan.
-    fn plain_spend(
-        member_kp: &Keypair,
-        amount: i64,
-        nonce: u64,
-    ) -> SignedPayload<TransactionProposal> {
-        let member = Address::from_public_key(member_kp.public_key());
-        SignedPayload::sign(
-            TransactionProposal::new(member, addr(), amount, None, nonce, 1_000, 9_000),
-            member_kp,
-        )
-    }
-
-    /// A `member`-authored outbox entry at `position` wrapping `inner`.
-    fn signed_entry(
-        member_kp: &Keypair,
-        position: u64,
-        inner: &SignedPayload<TransactionProposal>,
-    ) -> SignedOutboxEntry {
-        let author = Address::from_public_key(member_kp.public_key());
-        let entry = OutboxEntry::wrapping(
-            author,
-            position,
-            Hash::from_bytes([0u8; 32]),
-            inner,
-            position as i64,
-        );
-        SignedPayload::sign(entry, member_kp)
-    }
-
     impl EquivocationRecord {
         fn verify_evidence_fresh(&self, cap_centi: Option<i64>) -> bool {
             self.within_evidence_bounds() && self.evidence_proves(cap_centi)
         }
-    }
-
-    fn fork_record(member_kp: &Keypair) -> EquivocationRecord {
-        let a = signed_entry(member_kp, 4, &plain_spend(member_kp, 100, 0));
-        let b = signed_entry(member_kp, 4, &plain_spend(member_kp, 200, 1));
-        EquivocationRecord::new(
-            Address::from_public_key(member_kp.public_key()),
-            EquivocationBasis::OutboxFork,
-            None,
-            vec![EvidenceItem::from_signed(&a), EvidenceItem::from_signed(&b)],
-            7_000,
-        )
     }
 
     fn cert_overspend_record(member_kp: &Keypair) -> (EquivocationRecord, i64) {
@@ -1556,26 +1458,6 @@ mod tests {
     }
 
     #[test]
-    fn fork_record_omits_cert_id_from_cbor() {
-        let member_kp = Keypair::generate();
-        let a = signed_entry(&member_kp, 0, &plain_spend(&member_kp, 100, 0));
-        let b = signed_entry(&member_kp, 0, &plain_spend(&member_kp, 200, 1));
-        let member = Address::from_public_key(member_kp.public_key());
-        let record = EquivocationRecord::new(
-            member,
-            EquivocationBasis::OutboxFork,
-            None,
-            vec![EvidenceItem::from_signed(&a), EvidenceItem::from_signed(&b)],
-            7_000,
-        );
-        let bytes = to_canonical_bytes(record.clone());
-        // A fork record carries no `cert_id` key at all (omit-when-`None`).
-        assert!(!bytes.windows(b"cert_id".len()).any(|w| w == b"cert_id"));
-        let decoded: EquivocationRecord = from_canonical_bytes(&bytes).unwrap();
-        assert_eq!(record, decoded);
-    }
-
-    #[test]
     fn verify_evidence_accepts_a_genuine_overspend() {
         let (record, cap) = cert_overspend_record(&Keypair::generate());
         assert!(record.verify_evidence(Some(cap)));
@@ -1625,15 +1507,12 @@ mod tests {
         relabelled.basis = EquivocationBasis::CertReturn;
         assert_eq!(tampered.equivocation_id, overspend.equivocation_id);
         assert_eq!(relabelled.equivocation_id, overspend.equivocation_id);
-        let fork = fork_record(&member_kp);
         let cases = [
             (&overspend, Some(cap), true),
             (&overspend, Some(i64::MAX), false),
             (&overspend, None, false),
             (&tampered, Some(cap), false),
             (&relabelled, Some(cap), false),
-            (&fork, None, true),
-            (&fork, Some(cap), true),
         ];
         for _ in 0..2 {
             for (record, cap, proves) in cases {
@@ -1658,7 +1537,6 @@ mod tests {
         for basis in [
             EquivocationBasis::CertOverspend,
             EquivocationBasis::CertReturn,
-            EquivocationBasis::OutboxFork,
         ] {
             edit(format!("basis={basis:?}"), &|r| r.basis = basis);
         }
@@ -1726,7 +1604,6 @@ mod tests {
         let (overspend, cap) = cert_overspend_record(&member_kp);
         let cert_return =
             cert_return_record(&member_kp, CertId(Hash::of(b"cert")), Some(100), &[80, 80]);
-        let fork = fork_record(&member_kp);
         let caps = [
             None,
             Some(cap),
@@ -1738,7 +1615,7 @@ mod tests {
             Some(i64::MAX),
         ];
         let mut passes_an_edit_must_not_inherit = 0usize;
-        for base in [&overspend, &cert_return, &fork] {
+        for base in [&overspend, &cert_return] {
             for c in caps {
                 assert_eq!(base.verify_evidence(c), base.verify_evidence_fresh(c));
             }
@@ -1844,10 +1721,10 @@ mod tests {
         assert_ne!(early.evidence_digest(), late.evidence_digest());
 
         // An absent cert id against an all-zero one.
-        let none = EquivocationRecord::new(member, EquivocationBasis::OutboxFork, None, vec![], 1);
+        let none = EquivocationRecord::new(member, EquivocationBasis::CertReturn, None, vec![], 1);
         let some = EquivocationRecord::new(
             member,
-            EquivocationBasis::OutboxFork,
+            EquivocationBasis::CertReturn,
             Some(CertId(Hash::from_bytes([0u8; 32]))),
             vec![],
             1,
@@ -1950,41 +1827,6 @@ mod tests {
     }
 
     #[test]
-    fn verify_evidence_accepts_a_genuine_fork_and_reports_its_position() {
-        let member_kp = Keypair::generate();
-        // Same author, same position 4, different content → a fork.
-        let a = signed_entry(&member_kp, 4, &plain_spend(&member_kp, 100, 0));
-        let b = signed_entry(&member_kp, 4, &plain_spend(&member_kp, 200, 1));
-        let member = Address::from_public_key(member_kp.public_key());
-        let record = EquivocationRecord::new(
-            member,
-            EquivocationBasis::OutboxFork,
-            None,
-            vec![EvidenceItem::from_signed(&a), EvidenceItem::from_signed(&b)],
-            7_000,
-        );
-        assert!(record.verify_evidence(None));
-        assert_eq!(record.fork_position(), Some(4));
-    }
-
-    #[test]
-    fn verify_evidence_rejects_entries_at_different_positions() {
-        let member_kp = Keypair::generate();
-        // Different positions are not a fork (they are just two chain entries).
-        let a = signed_entry(&member_kp, 0, &plain_spend(&member_kp, 100, 0));
-        let b = signed_entry(&member_kp, 1, &plain_spend(&member_kp, 200, 1));
-        let member = Address::from_public_key(member_kp.public_key());
-        let record = EquivocationRecord::new(
-            member,
-            EquivocationBasis::OutboxFork,
-            None,
-            vec![EvidenceItem::from_signed(&a), EvidenceItem::from_signed(&b)],
-            7_000,
-        );
-        assert!(!record.verify_evidence(None));
-    }
-
-    #[test]
     fn equivocation_kinds_do_not_cross_decode() {
         let (record, _) = cert_overspend_record(&Keypair::generate());
         let record_bytes = to_canonical_bytes(record.clone());
@@ -2041,25 +1883,6 @@ mod tests {
             7_000,
         );
         assert!(!record.verify_evidence(Some(500)));
-    }
-
-    #[test]
-    fn verify_evidence_rejects_a_fork_by_a_different_member() {
-        let member_kp = Keypair::generate();
-        let a = signed_entry(&member_kp, 0, &plain_spend(&member_kp, 100, 0));
-        let b = signed_entry(&member_kp, 0, &plain_spend(&member_kp, 200, 1));
-        // The entries are a genuine fork, but the record names a stranger as the
-        // member — `verify_outbox_fork` requires the fork's author to be the
-        // record's member.
-        let stranger = Address::from_public_key(Keypair::generate().public_key());
-        let record = EquivocationRecord::new(
-            stranger,
-            EquivocationBasis::OutboxFork,
-            None,
-            vec![EvidenceItem::from_signed(&a), EvidenceItem::from_signed(&b)],
-            7_000,
-        );
-        assert!(!record.verify_evidence(None));
     }
 
     #[test]

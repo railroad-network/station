@@ -783,7 +783,6 @@ dependencies = [
  "dcbor",
  "rrn-crypto",
  "rrn-identity",
- "rrn-protocol",
  "rrn-reason",
  "rrn-storage",
  "serde",
