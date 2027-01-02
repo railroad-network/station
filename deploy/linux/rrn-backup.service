@@ -1,0 +1,12 @@
+[Unit]
+Description=Back up the Railroad Network station
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=railroad
+Environment=RRN_PASSPHRASE_FILE=/etc/railroad/passphrase
+EnvironmentFile=-/etc/railroad/backup.conf
+ExecStart=/usr/local/libexec/rrn-backup
+TimeoutStartSec=1h
