@@ -41,5 +41,6 @@ mod restore_review;
 mod reticulum_spike;
 mod rpc_channel;
 mod sms_carrier;
+mod trouble;
 mod two_station_e2e;
 mod version;
