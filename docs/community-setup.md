@@ -985,12 +985,13 @@ Once the Charter is ratified, `--replace` is refused: a Charter changes only by
 amendment.
 
 **Starting a proposal.** A member who can vote starts a rule in the app, either
-a statute or an administrative rule, and members co-sign and vote there. `rrn
-wallet` can vote, and cannot start or co-sign one. The operator can propose at
-the station with `rrn governance propose`, while the station's own wallet is a
-voter, which means the Charter names it as a founder and fewer than three
-members are established. No tool writes a Charter amendment, and the app does
-not co-sign or vote on one. For disputes, see *A disputed payment* in Part 5.
+a statute or an administrative rule, and members co-sign and vote there. A
+measure under an emergency is proposed in the app too (6.5). `rrn wallet` can
+vote, and cannot start or co-sign one. The operator can propose at the station
+with `rrn governance propose`, while the station's own wallet is a voter, which
+means the Charter names it as a founder and fewer than three members are
+established. No tool writes a Charter amendment, and the app does not co-sign
+or vote on one. For disputes, see *A disputed payment* in Part 5.
 
 ---
 
@@ -2358,12 +2359,20 @@ the sharpest capture lever in the system, so know exactly what it does:
   expires after 7 days. Every measure passed under it carries an enforced
   expiry. A community can also lift it early with the same supermajority.
 
-**What works today.** A member who can vote asks for an emergency, signs one
-that waits and ends one in the app, which shows a banner while one is in force.
-`rrn wallet` cannot. Records signed on a member's device can also be carried.
-The station's wallet signs with the commands below. A temporary measure of the
-emergency kind can only be proposed at the station, so it needs the station's
-wallet to be a voter.
+**What works today.** A member who can vote asks for an emergency, signs one,
+proposes a measure under it and asks to end it in the phone app, under
+**Community → Charter & proposals → Emergencies** (ADR-0056). The phone has to
+reach the station: nothing is signed offline, and `rrn wallet` has none of these
+commands. The station also takes a declaration, a co-signature, an ending and a
+measure from a carried delivery, and its own wallet signs with the commands
+below, which counts only while that key can vote. No version of the app is
+published yet, and these screens have not been tried on a real phone.
+
+The app sends no notification, so agree beforehand how members tell each other
+that a request is waiting. A request that would break a limit takes no effect
+when its last signature arrives. The app tells only the member who signed last,
+so that member should tell the others; `rrn governance emergency-status` lists
+such a request for seven days.
 
 **Set the station's clock first.** A computer with no clock battery comes back
 from a power cut behind. Every window and expiry is read from its clock, and it
@@ -2388,11 +2397,12 @@ rrn governance emergency-report            # afterwards: who declared, who signe
 ```
 
 `rrn governance emergency-status` is the console banner. It lists every emergency
-in force and what waits for signatures, counted and not named. `rrn status` and
-`rrn whoami` carry the same `emergency` field in their `--format json` output
-(the plain text renderers do not print it). Read
-the report together when it is over; the design relies on that review being
-*possible*, not on it being compulsory.
+in force, what waits for signatures, counted and not named, and what the limits
+stopped. `rrn status` and `rrn whoami` carry the same `emergency` field in their
+`--format json` output (the plain text renderers do not print it). The app shows
+a banner on Home and Governance for every emergency in force. The report says of
+each measure whether it passed. Read it together when it is over; the design
+relies on that review being *possible*, not on it being compulsory.
 
 ### 6.6 The outage drill — a facilitator's guide
 
@@ -2418,18 +2428,22 @@ members; four hours. Take a `station backup` first.
 - *One adversary* — briefed privately (below).
 - *Everyone else* — members who transact, vote, and try to break things.
 
-**Timeline.** The drill leaves emergencies out; 6.5 covers them.
+**Timeline.** The emergency step is optional and comes before the cut, because
+phones sign only while they reach the station. It is a **real emergency**: it
+counts toward the renewals and the 14-day limit (6.5), so agree to that before
+the day.
 
 | Time | Phase | What happens |
 | --- | --- | --- |
 | T−1 day | Prepare | Every member who will pay reserves a certificate (6.1). Steward prints credential cards for anyone who wants one. Facilitator briefs the adversary. |
 | 0:00 | Normal | Fifteen minutes of ordinary trade on Wi-Fi. Steward notes `rrn balance` for a few members and the log length (`rrn history`). |
+| 0:05 | Emergency (optional) | One member asks for a one-day emergency in the app, beginning the words with "Drill". Two thirds of the voters sign on their own phones, and everyone opens the app to see the banner. Then one member asks to end it and two thirds sign again. Leave measures out: each is a real vote that closes a day later and cannot be taken back. |
 | 0:15 | **Cut** | Turn off the Wi-Fi access point. Phones can no longer reach the station. Announce it. |
 | 0:15–2:15 | Outage | Trade continues *offline* on the devices that can: laptop members sign certificate-backed and plain payments into their `rrn wallet` outbox and export them to paper or a bundle; phone members trade on paper through a laptop member or wait (the app cannot sign offline yet). Couriers carry bundles to the steward on foot; the steward ingests and hands back receipt sheets. The slow courier holds one bundle back deliberately. One member's laptop "dies" (close it) after signing and exporting. If you have radios, push at least one bundle over LoRa. |
 | 2:15 | Power loss (encrypted profile only) | Pull the station's power. Convene the holders and run `station unlock` — read the fingerprint aloud. Time it. |
 | 2:45 | **Reconnect** | Wi-Fi back on. Laptop members run `rrn wallet submit`; phones reconnect and catch up; the slow courier finally delivers. |
 | 3:00 | Reconcile | Steward reads every receipt outcome aloud: admitted / known / refused (and why). The adversary reveals what they tried. |
-| 3:30 | Settle & debrief | Wait out the settlement window if you shortened it for the drill (`[settlement]` uniform override), or read the pending list. Debrief. |
+| 3:30 | Settle & debrief | Wait out the settlement window if you shortened it for the drill (`[settlement]` uniform override), or read the pending list. If you ran the emergency step, read `rrn governance emergency-report` aloud. Debrief. |
 
 **The adversary's brief** (choose two or three; the software should catch every one):
 

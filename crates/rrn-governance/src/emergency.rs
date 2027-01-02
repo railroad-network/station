@@ -973,9 +973,7 @@ pub fn emergency_timeline(
 struct EmergencyDerivation {
     /// Legitimate activations, in log order (the public [`emergency_timeline`]).
     timeline: Vec<ActiveEmergency>,
-    /// Declarations killed by a validated [`EmergencyRefused`] at their first
-    /// crossing — they never activate and never revive.
-    dead: std::collections::HashSet<Hash>,
+    refused_at: std::collections::HashMap<Hash, i64>,
     /// Each declaration's station-signed admission instant, from the earliest
     /// (log-order) [`EmergencyDeclarationAdmitted`] anchor.
     anchors: std::collections::HashMap<Hash, i64>,
@@ -1031,7 +1029,7 @@ fn derive_emergencies(
     let mut timeline: Vec<ActiveEmergency> = Vec::new();
     let mut chain_pairs: Vec<(i64, i64)> = Vec::new();
     let mut seen_decls = std::collections::HashSet::new();
-    let mut dead: std::collections::HashSet<Hash> = std::collections::HashSet::new();
+    let mut refused_at: std::collections::HashMap<Hash, i64> = std::collections::HashMap::new();
     let mut anchors: std::collections::HashMap<Hash, i64> = std::collections::HashMap::new();
 
     // Re-derives the distinct-eligible crossing for `decl` at the pin
@@ -1094,7 +1092,7 @@ fn derive_emergencies(
         // activation or refusal for it stands).
         if let Ok(refused) = from_canonical_bytes::<EmergencyRefused>(bytes) {
             let dh = refused.declaration_hash;
-            if seen_decls.contains(&dh) || dead.contains(&dh) {
+            if seen_decls.contains(&dh) || refused_at.contains_key(&dh) {
                 continue;
             }
             let Some((decl, decl_seq)) = find_declaration(&log, &dh)? else {
@@ -1116,7 +1114,7 @@ fn derive_emergencies(
                 // marker is written only when they bind. Ignore a spurious one.
                 continue;
             }
-            dead.insert(dh);
+            refused_at.insert(dh, refused.refused_instant);
             continue;
         }
 
@@ -1138,7 +1136,9 @@ fn derive_emergencies(
         // validated refusal (ADR-0027 D1b) — ignores this attestation. The check is
         // *after* the declaration/community checks, so a gossiped bogus attestation
         // that fails the checks below never blocks the station's real one.
-        if seen_decls.contains(&act.declaration_hash) || dead.contains(&act.declaration_hash) {
+        if seen_decls.contains(&act.declaration_hash)
+            || refused_at.contains_key(&act.declaration_hash)
+        {
             continue;
         }
 
@@ -1214,7 +1214,7 @@ fn derive_emergencies(
     }
     Ok(EmergencyDerivation {
         timeline,
-        dead,
+        refused_at,
         anchors,
     })
 }
@@ -1357,7 +1357,7 @@ pub fn declaration_status(
     if d.timeline.iter().any(|e| e.declaration_hash == *decl_hash) {
         return Ok(DeclarationStatus::Activated);
     }
-    if d.dead.contains(decl_hash) {
+    if d.refused_at.contains_key(decl_hash) {
         return Ok(DeclarationStatus::Dead);
     }
     if let Some(&admitted_at) = d.anchors.get(decl_hash) {
@@ -1553,7 +1553,7 @@ impl<'a> SignatureCounter<'a> {
             if Address::from_public_key(entry.payload.signer) != decl.author
                 || !seen.insert(hash)
                 || self.activation(&hash).is_some()
-                || self.derived.dead.contains(&hash)
+                || self.derived.refused_at.contains_key(&hash)
             {
                 continue;
             }
@@ -1652,6 +1652,63 @@ pub fn waiting_requests(
         });
     }
     Ok(waiting)
+}
+
+/// A declaration the §4 caps stopped as its last signature arrived. Like
+/// [`Waiting`], it says who asked and not who signed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stopped {
+    /// The declaration.
+    pub declaration_hash: Hash,
+    /// Its author.
+    pub author: Address,
+    /// The station's admission of it.
+    pub admitted_at: i64,
+    /// The station's instant of the crossing the caps refused.
+    pub stopped_at: i64,
+    /// Whether the reader is among the signers.
+    pub signed_by_reader: bool,
+}
+
+/// The declarations the caps stopped within the last
+/// [`EMERGENCY_DECLARATION_TTL`] before `now`, in log order: what was waiting
+/// for a signature and no longer is (ADR-0056).
+pub fn stopped_requests(
+    db: &Database,
+    reader: &Address,
+    now: i64,
+    station: &PublicKey,
+) -> Result<Vec<Stopped>, EmergencyError> {
+    let counting = SignatureCounter::new(db, station)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut stopped = Vec::new();
+    for entry in counting.log.iter_kinds(1, &[DECLARATION_KIND]) {
+        let entry = entry?;
+        let Ok(decl) = from_canonical_bytes::<EmergencyDeclaration>(&entry.payload.bytes) else {
+            continue;
+        };
+        let hash = decl.hash();
+        let (Some(&stopped_at), Some(&admitted_at)) = (
+            counting.derived.refused_at.get(&hash),
+            counting.derived.anchors.get(&hash),
+        ) else {
+            continue;
+        };
+        if Address::from_public_key(entry.payload.signer) != decl.author
+            || !seen.insert(hash)
+            || now.saturating_sub(stopped_at) > EMERGENCY_DECLARATION_TTL
+        {
+            continue;
+        }
+        stopped.push(Stopped {
+            declaration_hash: hash,
+            author: decl.author,
+            admitted_at,
+            stopped_at,
+            signed_by_reader: declaration_cosigners(db, &hash)?.contains(reader),
+        });
+    }
+    Ok(stopped)
 }
 
 /// How far `target`, a declaration or a lapse, has got, or `None` if this log
@@ -1836,7 +1893,7 @@ pub fn inert_declarations(
         if derived.timeline.iter().any(|e| e.declaration_hash == dh) {
             continue;
         }
-        let disposition = if derived.dead.contains(&dh) {
+        let disposition = if derived.refused_at.contains_key(&dh) {
             InertDisposition::Refused
         } else if derived
             .anchors
@@ -2273,7 +2330,7 @@ fn try_activate(
     // attestation on the log, so a gossiped bogus marker cannot suppress or fake a
     // decision. The derivation's activation pairs are reused as the chain input.
     let derived = derive_emergencies(db, &station_pk)?;
-    if derived.dead.contains(decl_hash)
+    if derived.refused_at.contains_key(decl_hash)
         || derived
             .timeline
             .iter()

@@ -685,3 +685,127 @@ fn a_station_clock_behind_its_log_still_shows_what_is_in_force() {
     let waiting = &status(&mut core, &f[0])["waiting_endings"];
     assert_eq!(waiting.as_array().unwrap().len(), 1);
 }
+
+fn co_sign(core: &mut Core, by: &Keypair, record: &Proposal) -> Result<Value, Refusal> {
+    let cosign = ProposalCosign {
+        proposal_id: record.proposal_id,
+        cosigner: address(by),
+        cosigned_at: core.clock.now(),
+    };
+    send(
+        core,
+        by,
+        "governance_submit_cosign",
+        "signed_cosign",
+        cosign,
+    )
+}
+
+fn cast(core: &mut Core, by: &Keypair, record: &Proposal) -> Result<Value, Refusal> {
+    let ballot = Vote {
+        proposal_id: record.proposal_id,
+        voter: address(by),
+        choice: VoteChoice::Yes,
+        cast_at: core.clock.now(),
+    };
+    send(core, by, "governance_submit_vote", "signed_vote", ballot)
+}
+
+#[test]
+fn a_request_the_limits_stop_is_shown_to_everyone_for_seven_days() {
+    let (mut core, f) = founded(5);
+    for reason in ["first", "second", "third"] {
+        declared_by(&mut core, &f[..4], reason);
+        core.clock.advance(72 * 3600 + 1);
+    }
+    let record = declaration(&core, &f[0], "fourth");
+    let hash = record.hash();
+    let asked_at = core.clock.now();
+    declare(&mut core, &f[0], record).unwrap();
+    sign(&mut core, &f[1], hash).unwrap();
+    sign(&mut core, &f[2], hash).unwrap();
+    assert_eq!(status(&mut core, &f[4])["stopped_declarations"], json!([]));
+    core.clock.advance(60);
+    let last = sign(&mut core, &f[3], hash).unwrap();
+    assert_eq!(
+        (&last["signed"], &last["needed"], &last["active"]),
+        (&json!(4), &json!(4), &json!(false))
+    );
+
+    let stopped = |signed_by_me: bool| {
+        json!([{
+            "declaration_hash": hash.to_string(),
+            "author": address(&f[0]).to_string(),
+            "admitted_at": asked_at,
+            "stopped_at": asked_at + 60,
+            "signed_by_me": signed_by_me,
+        }])
+    };
+    for (member, signed) in [(&f[4], false), (&f[1], true)] {
+        let seen = status(&mut core, member);
+        assert_eq!(seen["waiting_declarations"], json!([]));
+        assert_eq!(seen["stopped_declarations"], stopped(signed));
+    }
+    core.clock.advance(7 * DAY);
+    assert_eq!(
+        status(&mut core, &f[4])["stopped_declarations"],
+        stopped(false)
+    );
+    core.clock.advance(1);
+    assert_eq!(status(&mut core, &f[4])["stopped_declarations"], json!([]));
+}
+
+#[test]
+fn the_report_says_how_each_measure_came_out() {
+    let (mut core, f) = founded(3);
+    declared_by(&mut core, &f[..2], "storm");
+    let passed = measure(&core, &f[0], "Open the hall", 5 * DAY);
+    let refused = measure(&core, &f[0], "Close the road", 5 * DAY);
+    let unseen = measure(&core, &f[1], "Share the pump", 5 * DAY);
+    for record in [&passed, &refused, &unseen] {
+        let author = f.iter().find(|k| address(k) == record.author).unwrap();
+        propose(&mut core, author, record.clone()).unwrap();
+    }
+    for record in [&passed, &refused] {
+        co_sign(&mut core, &f[1], record).unwrap();
+        co_sign(&mut core, &f[2], record).unwrap();
+    }
+    for member in &f {
+        cast(&mut core, member, &passed).unwrap();
+    }
+    let results = |core: &mut Core| -> BTreeMap<String, String> {
+        call(core, "governance_emergency_report", json!({}))["activations"][0]["measures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                let text = |field: &str| m[field].as_str().unwrap().to_string();
+                (text("title"), text("result"))
+            })
+            .collect()
+    };
+    let all = |pairs: [(&str, &str); 3]| -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(t, r)| (t.to_string(), r.to_string()))
+            .collect()
+    };
+
+    assert_eq!(
+        results(&mut core),
+        all([
+            ("Open the hall", "open"),
+            ("Close the road", "open"),
+            ("Share the pump", "open"),
+        ])
+    );
+    core.clock.advance(DAY + 1);
+    assert_eq!(
+        results(&mut core),
+        all([
+            ("Open the hall", "passed"),
+            ("Close the road", "failed"),
+            ("Share the pump", "not_published"),
+        ])
+    );
+}

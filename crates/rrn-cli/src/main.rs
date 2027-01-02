@@ -1737,6 +1737,14 @@ fn render_emergency_status(v: &serde_json::Value) -> String {
             ));
         }
     }
+    for s in v["stopped_declarations"].as_array().into_iter().flatten() {
+        out.push_str(&format!(
+            "stopped by the limits: {}\n  from {}  stopped_at: {}\n",
+            s["declaration_hash"].as_str().unwrap_or(""),
+            s["author"].as_str().unwrap_or(""),
+            s["stopped_at"].as_i64().unwrap_or(0),
+        ));
+    }
     let history = v["history"].as_array().cloned().unwrap_or_default();
     if !history.is_empty() {
         out.push_str(&format!("history ({}):\n", history.len()));
@@ -1787,8 +1795,15 @@ fn render_emergency_report(v: &serde_json::Value) -> String {
             out.push_str("  measures: none\n");
         } else {
             for m in measures {
+                let result = match m["result"].as_str().unwrap_or("") {
+                    "passed" => "passed",
+                    "failed" => "did not pass",
+                    "open" => "still open",
+                    "not_published" => "never opened for a vote: too few co-signers",
+                    _ => "result not reported",
+                };
                 out.push_str(&format!(
-                    "  measure {} — {} (expires {})\n",
+                    "  measure {} — {} [{result}] (expires {})\n",
                     m["proposal_id"].as_str().unwrap_or(""),
                     m["title"].as_str().unwrap_or(""),
                     m["expires_at"].as_i64().unwrap_or(0),
@@ -3571,5 +3586,41 @@ mod tests {
         assert!(out.contains("under 3.00 Commons"), "{out}");
         assert!(out.contains("(expired)"), "{out}");
         assert!(out.contains("no matches"), "{out}");
+    }
+
+    #[test]
+    fn the_emergency_report_says_how_each_measure_came_out() {
+        let measure = |title: &str, result: &str| json!({ "proposal_id": "p", "title": title, "expires_at": 0, "result": result });
+        let report = json!({ "activations": [{
+            "emergency": {},
+            "cosigners": [],
+            "measures": [
+                measure("Hall", "passed"),
+                measure("Road", "failed"),
+                measure("Pump", "not_published"),
+                measure("Well", "open"),
+            ],
+        }] });
+        let out = render_emergency_report(&report);
+        for line in [
+            "Hall [passed]",
+            "Road [did not pass]",
+            "Pump [never opened for a vote: too few co-signers]",
+            "Well [still open]",
+        ] {
+            assert!(out.contains(line), "{out}");
+        }
+    }
+
+    #[test]
+    fn the_emergency_status_lists_what_the_limits_stopped() {
+        let status = json!({ "stopped_declarations": [{
+            "declaration_hash": "abc", "author": "rrn1author", "stopped_at": 7,
+        }] });
+        let out = render_emergency_status(&status);
+        assert!(
+            out.contains("stopped by the limits: abc\n  from rrn1author  stopped_at: 7"),
+            "{out}"
+        );
     }
 }

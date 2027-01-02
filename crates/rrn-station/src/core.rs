@@ -4155,6 +4155,17 @@ impl Core {
         }
         let waiting =
             emergency::waiting_requests(&self.db, &reader, now, station).map_err(internal)?;
+        let stopped_declarations = emergency::stopped_requests(&self.db, &reader, now, station)
+            .map_err(internal)?
+            .into_iter()
+            .map(|s| rpc::StoppedDeclaration {
+                declaration_hash: s.declaration_hash.to_string(),
+                author: s.author.to_string(),
+                admitted_at: s.admitted_at,
+                stopped_at: s.stopped_at,
+                signed_by_me: s.signed_by_reader,
+            })
+            .collect();
         let waiting_declarations = waiting
             .declarations
             .iter()
@@ -4186,6 +4197,7 @@ impl Core {
             active: in_force.first().cloned(),
             in_force,
             waiting_declarations,
+            stopped_declarations,
             waiting_endings,
             history,
         })
@@ -4197,23 +4209,26 @@ impl Core {
     fn m_governance_emergency_report(&self) -> Result<serde_json::Value, Refusal> {
         let now = self.admission_instant().map_err(internal)?;
         let station = self.wallet.address.public_key();
-        let activations = emergency::emergency_report(&self.db, station)
-            .map_err(internal)?
-            .into_iter()
-            .map(|a| rpc::EmergencyReportEntry {
+        let state =
+            rrn_governance::derive::GovernanceState::derive(&self.db, station).map_err(internal)?;
+        let mut activations = Vec::new();
+        for a in emergency::emergency_report(&self.db, station).map_err(internal)? {
+            let mut measures = Vec::new();
+            for (id, title, expires_at) in a.measures {
+                let result = governance_view::measure_result(&state, &id, now).map_err(internal)?;
+                measures.push(rpc::EmergencyMeasure {
+                    proposal_id: id.to_string(),
+                    title,
+                    expires_at,
+                    result,
+                });
+            }
+            activations.push(rpc::EmergencyReportEntry {
                 emergency: self.emergency_status(&a.emergency, now),
                 cosigners: a.cosigners.iter().map(|c| c.to_string()).collect(),
-                measures: a
-                    .measures
-                    .into_iter()
-                    .map(|(id, title, expires_at)| rpc::EmergencyMeasure {
-                        proposal_id: id.to_string(),
-                        title,
-                        expires_at,
-                    })
-                    .collect(),
-            })
-            .collect();
+                measures,
+            });
+        }
         let inert_declarations = emergency::inert_declarations(&self.db, now, station)
             .map_err(internal)?
             .into_iter()

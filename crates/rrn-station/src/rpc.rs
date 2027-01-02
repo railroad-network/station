@@ -1472,6 +1472,22 @@ pub struct WaitingDeclaration {
     pub signed_by_me: bool,
 }
 
+/// A declaration the limits stopped as its last signature arrived: it says who
+/// asked and not who signed (ADR-0056).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoppedDeclaration {
+    /// The declaration's content hash, hex.
+    pub declaration_hash: String,
+    /// Who asked.
+    pub author: String,
+    /// The station's admission of the declaration.
+    pub admitted_at: i64,
+    /// When the limits stopped it.
+    pub stopped_at: i64,
+    /// Whether the reader had signed.
+    pub signed_by_me: bool,
+}
+
 /// A request to end an emergency in force that still wants signatures.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WaitingEnding {
@@ -1508,6 +1524,9 @@ pub struct GovEmergencyStatusResult {
     /// Declarations that still want signatures.
     #[serde(default)]
     pub waiting_declarations: Vec<WaitingDeclaration>,
+    /// Declarations the limits stopped in the last seven days.
+    #[serde(default)]
+    pub stopped_declarations: Vec<StoppedDeclaration>,
     /// Requests to end that still want signatures.
     #[serde(default)]
     pub waiting_endings: Vec<WaitingEnding>,
@@ -1516,7 +1535,8 @@ pub struct GovEmergencyStatusResult {
     pub history: Vec<EmergencyStatus>,
 }
 
-/// A measure passed under an emergency, for the post-emergency report (ADR-0023 §6).
+/// A measure put forward under an emergency, for the post-emergency report
+/// (ADR-0023 §6).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EmergencyMeasure {
     /// The proposal's content address, hex.
@@ -1525,10 +1545,30 @@ pub struct EmergencyMeasure {
     pub title: String,
     /// When the measure itself lapses (its `expires_at`).
     pub expires_at: i64,
+    /// How it came out.
+    #[serde(default)]
+    pub result: MeasureResult,
+}
+
+/// How an emergency measure came out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasureResult {
+    /// The reply is from a station that does not say.
+    #[default]
+    Unknown,
+    /// The vote carried it.
+    Passed,
+    /// The vote did not carry it.
+    Failed,
+    /// Still gathering co-signers or votes.
+    Open,
+    /// It closed without the co-signers to open a vote.
+    NotPublished,
 }
 
 /// One activation's full accountability record (ADR-0023 §6): the emergency, its
-/// co-signers, and every measure passed under it.
+/// co-signers, and every measure put forward under it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EmergencyReportEntry {
     /// The emergency itself.
