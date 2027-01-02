@@ -4613,6 +4613,20 @@ carried through the DTN/cert signers.
   into the binary; noted, and revisited if a lighter split of the ledger types is
   warranted.
 
+### `mobile` governance records and amendments (`rrn-mobile-ffi`)
+
+`signed_record_open` also opens an emergency declaration and an emergency
+ending: the id, the canonical encoding (a field this build does not read is
+refused, not dropped), the signature and the author. `charter_amendment_open`
+compares a proposal's replacement Charter with the bytes the caller supplies,
+after checking that they hash to the `previous_hash` the author signed and
+encode back the same, so a station cannot pass off another Charter or hide a
+field from an older phone. It refuses rather than return an empty list for two
+Charters that differ.
+
+*Residual:* the phone app calls neither yet. Until it does, it shows that a
+proposal replaces the Charter without showing what changes.
+
 ### `mobile` social-recovery UI surface
 
 *Implemented in the mobile app.* The wallet UI for Shamir social recovery

@@ -7,5 +7,6 @@
 mod cross_platform_canonical;
 mod cross_platform_dispute_statements;
 mod cross_platform_dtn_certs;
+mod cross_platform_governance_records;
 mod pairing_v2;
 mod recovery_ceremony;
