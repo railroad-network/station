@@ -78,7 +78,6 @@ pub const STAGING_PREFIX: &str = ".rrn-restore-";
 /// Name prefix of the owner-only directory a backup snapshots the ledger into,
 /// inside the data dir.
 pub const SNAPSHOT_PREFIX: &str = ".rrn-snap-";
-const BACKUP_LOCK_FILE: &str = "backup.lock";
 
 const ALLOWED_FILES: [&str; 4] = [DB_FILE, WALLET_FILE, PAIRED_FILE, CONFIG_FILE];
 
@@ -365,26 +364,42 @@ fn remove_stranded_snapshots(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn share_backup_lock(data_dir: &Path) -> Result<std::fs::File> {
-    let path = data_dir.join(BACKUP_LOCK_FILE);
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).truncate(false).write(true);
+/// A backup's scratch directory and its hold on the data directory. The fields
+/// drop in this order, so the directory is gone before the hold is.
+struct Scratch {
+    dir: tempfile::TempDir,
+    _in_use: std::fs::File,
+}
+
+/// Makes a scratch directory inside `data_dir`, holding a shared lock on
+/// `data_dir` itself: a lock file would belong to whoever first ran a backup.
+fn scratch_dir(data_dir: &Path) -> Result<Scratch> {
+    let in_use =
+        std::fs::File::open(data_dir).with_context(|| format!("open {}", data_dir.display()))?;
+    if in_use.try_lock().is_ok() {
+        remove_stranded_snapshots(data_dir)?;
+        in_use
+            .unlock()
+            .with_context(|| format!("unlock {}", data_dir.display()))?;
+    }
+    in_use
+        .lock_shared()
+        .with_context(|| format!("lock {}", data_dir.display()))?;
+
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(SNAPSHOT_PREFIX);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    let lock = options
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    if lock.try_lock().is_ok() {
-        remove_stranded_snapshots(data_dir)?;
-        lock.unlock()
-            .with_context(|| format!("unlock {}", path.display()))?;
-    }
-    lock.lock_shared()
-        .with_context(|| format!("lock {}", path.display()))?;
-    Ok(lock)
+    let dir = builder
+        .tempdir_in(data_dir)
+        .with_context(|| format!("create temp dir for db snapshot in {}", data_dir.display()))?;
+    Ok(Scratch {
+        dir,
+        _in_use: in_use,
+    })
 }
 
 /// Writes an encrypted, station-signed backup of the station at `data_dir` to
@@ -417,8 +432,6 @@ pub fn create_backup(
 
     let mut files = BTreeMap::new();
 
-    let _in_use = share_backup_lock(data_dir)?;
-
     // Consistent live snapshot of the ledger into a throwaway temp dir *inside
     // `data_dir`*, read into the bundle, then dropped. This is deliberate, not a
     // convenience: under the encrypted at-rest profile `data_dir` is the mounted
@@ -429,17 +442,8 @@ pub fn create_backup(
     // card — when `/dev/shm` was unavailable, defeating the invariant. Under the
     // plaintext profile the database already lives here unencrypted, so a transient
     // sibling snapshot leaks nothing new.
-    let mut snap_builder = tempfile::Builder::new();
-    snap_builder.prefix(SNAPSHOT_PREFIX);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        snap_builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    let snap_dir = snap_builder
-        .tempdir_in(data_dir)
-        .with_context(|| format!("create temp dir for db snapshot in {}", data_dir.display()))?;
-    let snap_path = snap_dir.path().join("snapshot.db");
+    let scratch = scratch_dir(data_dir)?;
+    let snap_path = scratch.dir.path().join("snapshot.db");
     rrn_storage::db::snapshot_to(&db_path, &snap_path).context("snapshot database")?;
     let tip = verified_log_tip(&snap_path, ChainCheck::Hashes)
         .context("refusing to archive this ledger")?;
@@ -1180,6 +1184,19 @@ mod tests {
     use super::testutil::*;
     use super::*;
     use crate::restore_review::RESTORE_REVIEW_FILE;
+
+    #[test]
+    fn a_scratch_directory_holds_the_data_directory_while_it_exists() {
+        let data = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir(data.path()).unwrap();
+        let other = std::fs::File::open(data.path()).unwrap();
+        assert!(other.try_lock().is_err(), "a second backup could sweep");
+
+        let made = scratch.dir.path().to_path_buf();
+        drop(scratch);
+        assert!(!made.exists());
+        other.try_lock().unwrap();
+    }
 
     const NOW: i64 = 1_700_000_000;
     const PASS: &str = "pw123";

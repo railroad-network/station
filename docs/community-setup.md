@@ -1089,8 +1089,8 @@ station restore <archive>
 
 Restore refuses to overwrite an existing station unless you add `--force`.
 It restores everything, pairings included. The ledger resumes from the
-snapshot: anything transacted after your last backup is gone, which is why a backup
-runs every night.
+snapshot: anything transacted after your last backup is gone, which is why the Linux
+install backs up every night. Elsewhere, back up by hand at least weekly.
 
 **Review who can act before members connect.** A backup also forgets every key
 you unpaired, retired or revoked after it was taken. Those keys are paired and
@@ -1703,7 +1703,7 @@ turning it on asks something of you first:
   else depends on it.
 - **Turn it on** in the `[sidecar]` section that `config.toml` already has: set
   `enabled = true` and `rnsd_path` as the script printed it, and optionally add
-  `tcp_listen` and `tcp_peers`. To carry traffic, also add `adapter_script` and
+  `tcp_listen` and change `tcp_peers`. To carry traffic, also add `adapter_script` and
   change `adapter_python` in the `[lora]` section that is there (see the LoRa
   guide). Do not add a second `[sidecar]` or `[lora]` section: the station does
   not start on a section written twice. The station generates a

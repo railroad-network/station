@@ -326,7 +326,7 @@ fn a_backup_clears_the_snapshot_a_killed_one_left() {
 #[test]
 fn a_backup_leaves_the_snapshot_another_one_is_using() {
     let (dir, snapshot, _) = with_a_stranded_snapshot();
-    let running_backup = std::fs::File::create(dir.path().join("backup.lock")).unwrap();
+    let running_backup = std::fs::File::open(dir.path()).unwrap();
     running_backup.lock_shared().unwrap();
     back_up(dir.path());
     assert!(snapshot.exists(), "a snapshot in use was removed");
@@ -334,4 +334,23 @@ fn a_backup_leaves_the_snapshot_another_one_is_using() {
     running_backup.unlock().unwrap();
     back_up(dir.path());
     assert!(!snapshot.exists(), "the stranded copy of the ledger stayed");
+}
+
+/// A file a backup created would belong to whoever ran it, and one run with
+/// `sudo` must not stop the nightly job.
+#[test]
+fn a_backup_leaves_no_file_of_its_own_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let names = || -> std::collections::BTreeSet<_> {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    };
+    let before = names();
+    let archive = elsewhere.path().join("station.rrnbak");
+    rrn_station::backup::create_backup(dir.path(), PASSPHRASE, &archive, 1_790_000_000).unwrap();
+    assert_eq!(names(), before);
 }

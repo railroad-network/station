@@ -60,7 +60,8 @@ Installed. Restart a station that is already running, so that it uses this insta
 For rnsd, rnstatus, rnodeconf and the other tools in this shell:
   export PATH="$dir/bin:\$PATH"
 
-For the station, in config.toml:
+For the station, change these lines in the sections config.toml already has
+(do not add the sections a second time):
   [sidecar]
   rnsd_path = "$dir/venv/bin/rnsd"
   [lora]
