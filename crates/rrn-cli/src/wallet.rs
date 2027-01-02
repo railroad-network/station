@@ -3713,8 +3713,6 @@ impl Wallet {
             .map_err(|e| self.channel_error(e))
     }
 
-    /// Sends one live request and remembers the time the station signed in an
-    /// answer it accepted.
     async fn send(
         &self,
         client: &ChannelClient,
@@ -3735,7 +3733,6 @@ impl Wallet {
         Ok(format!("{K_STATION_TIME}:{}", self.pin_address()?))
     }
 
-    /// The latest time the pinned station has signed for this wallet.
     fn station_time_seen(&self) -> Result<Option<i64>> {
         Ok(WalletMeta::new(&self.db)
             .get(&self.station_time_key()?)?
@@ -5120,8 +5117,6 @@ fn offline_error() -> anyhow::Error {
     )
 }
 
-/// What to tell a member whose request the station refused for its time.
-/// `seen` is the latest time the station had signed for this wallet before.
 fn clock_advice(mine: i64, station: i64, seen: Option<i64>) -> String {
     let skew = rrn_station::rpc_envelope::TIMESTAMP_SKEW_SECS;
     let verdict = match seen {

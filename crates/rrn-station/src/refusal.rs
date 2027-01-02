@@ -59,7 +59,6 @@ impl Refusal {
         Self::new(rpc::READ_REPLICA, message).explained_by(&StationReason::ReadOnly)
     }
 
-    /// A member with no write allowance left (ADR-0054).
     /// A member's request stamped too far from the station's clock, which
     /// reads `station_time`.
     pub fn clock_skew(station_time: i64) -> Self {

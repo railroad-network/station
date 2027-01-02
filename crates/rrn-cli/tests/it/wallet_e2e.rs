@@ -7509,13 +7509,11 @@ async fn a_wallet_refused_for_the_time_says_both_times_and_which_looks_wrong() {
     pair_and_confirm(&h, &home, &member).await;
     wjson(&home, &["sync"]).await;
 
-    // The station's clock goes back after this wallet has heard it.
     h.station.clock().set(now_secs() - 86_400);
     let stderr = wfail(&home, Some(PASS), &["sync"]).await;
     assert!(stderr.contains("the station says"), "{stderr}");
     assert!(stderr.contains("station's clock looks wrong"), "{stderr}");
 
-    // A wallet that never heard it cannot tell which is wrong.
     let (fresh, member) = init_wallet(dir.path(), "fresh", &h.station_addr).await;
     h.station.clock().set(now_secs());
     pair_and_confirm(&h, &fresh, &member).await;

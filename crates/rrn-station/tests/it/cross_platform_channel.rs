@@ -92,13 +92,9 @@ struct NegativeVector {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct StaleVector {
     status: u16,
-    /// The plain body, which any caller gets.
     body: String,
-    /// The response header a paired member also gets; its value is hex of the
-    /// sealed reply.
     header: String,
     reply: ReplyVector,
-    /// `reply.frame` sealed to the member; randomized, kept across regens.
     sealed_reply: String,
 }
 
@@ -167,8 +163,6 @@ fn reply_vector(station: &Keypair, response: &ResponseEnvelope) -> ReplyVector {
     }
 }
 
-/// The station's clock in the recorded replies, and an hour past the recorded
-/// request in the stale one.
 const ANSWERED_AT: i64 = 1_760_400_002;
 const STALE_AT: i64 = 1_760_403_600;
 
@@ -211,7 +205,7 @@ fn build_fixture(sealed_ok_reply: String, sealed_stale_reply: String) -> Fixture
     Fixture {
         comment: "Channel envelope v2: replies bound to their request and recipient \
             (ADR-0008 Clarification 2026-10-14, Part B). Byte strings are lowercase hex. \
-            Deterministic except sealed_ok_reply; regenerate with RRN_REGEN=1."
+            Deterministic except the two sealed samples; regenerate with RRN_REGEN=1."
             .to_string(),
         member_seed: hex(&derive("member-seed")),
         member_pk: hex(&member.public_key().to_bytes()),
@@ -353,7 +347,6 @@ fn committed_vectors_verify_through_the_client() {
         .expect("the ok reply answers the request");
     assert_eq!(reply.result.as_deref(), Some("{\"balance_centi\":2400}"));
 
-    // The stale request's sealed reply answers the same request, and says when.
     let stale = client
         .verify_reply(&member, &bytes(&f.stale_request.sealed_reply), &sent)
         .expect("the stale reply answers the request");

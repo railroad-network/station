@@ -1219,12 +1219,10 @@ impl Core {
                 let _ = reply.send(self.do_pair_finish(request));
             }
             Command::RpcRequest { sealed, reply } => {
-                let answer = self.do_rpc_request(&sealed);
-                let _ = reply.send(answer.map_err(|e| self.rejection(e, &sealed)));
+                let _ = reply.send(self.do_rpc_request(&sealed));
             }
             Command::Subscribe { sealed, reply } => {
-                let answer = self.do_subscribe(&sealed);
-                let _ = reply.send(answer.map_err(|e| self.rejection(e, &sealed)));
+                let _ = reply.send(self.do_subscribe(&sealed));
             }
             Command::CollectEvents {
                 member,
@@ -7061,10 +7059,10 @@ impl Core {
     /// The order is deliberate: cheap, stateless checks (open, signature, format)
     /// run before the stateful ones (recipient, paired, skew, nonce), and the
     /// nonce is consumed **before** dispatch so a request cannot be replayed even
-    /// if the method itself fails. Auth failures return a [`ChannelError`] with
-    /// no sealed body — the edge turns them into a 4xx; an authenticated request
+    /// if the method itself fails. Auth failures return a [`Rejection`], which the
+    /// edge turns into a 4xx with no sealed body; an authenticated request
     /// whose *method* fails still gets a sealed error response.
-    fn do_rpc_request(&mut self, sealed_bytes: &[u8]) -> Result<Vec<u8>, ChannelError> {
+    fn do_rpc_request(&mut self, sealed_bytes: &[u8]) -> Result<Vec<u8>, Rejection> {
         // Authenticate (open, verify, authorize, consume the nonce), then
         // dispatch through the mobile-permitted method surface and seal the reply
         // back to the mobile. A method-level failure still gets a sealed error
@@ -7072,30 +7070,18 @@ impl Core {
         let (envelope, binding) = self.authenticate_envelope(sealed_bytes)?;
         let response = self.dispatch_channel_call(&envelope, &binding);
         self.seal_reply(&binding, &response)
-            .ok_or(ChannelError::Sealed)
+            .ok_or_else(|| ChannelError::Sealed.into())
     }
 
-    /// `error` with the sealed reply that goes beside it. Only a request out of
-    /// time gets one, and [`Self::authenticate_envelope`] refuses for that only
-    /// after it has verified the signature of a paired member (ADR-0008
-    /// Clarification 2027-01-01).
-    fn rejection(&self, error: ChannelError, sealed_bytes: &[u8]) -> Rejection {
-        let sealed = (error == ChannelError::StaleTimestamp)
-            .then(|| self.station_time_reply(sealed_bytes))
-            .flatten();
-        Rejection { error, sealed }
-    }
-
-    fn station_time_reply(&self, sealed_bytes: &[u8]) -> Option<Vec<u8>> {
-        let request = self.open_request(sealed_bytes).ok()?;
-        let binding = ReplyBinding::for_request(&request);
+    /// The sealed reply that goes beside a refusal for the time. Called only
+    /// once the request's signer has been found paired.
+    fn station_time_reply(&self, binding: &ReplyBinding) -> Option<Vec<u8>> {
         let now = self.clock.now();
-        let mut response = ResponseEnvelope::err(&binding, Refusal::clock_skew(now));
+        let mut response = ResponseEnvelope::err(binding, Refusal::clock_skew(now));
         response.station_time = Some(now);
-        self.seal_reply(&binding, &response)
+        self.seal_reply(binding, &response)
     }
 
-    /// Opens the seal and verifies the signature. Authorizes nothing.
     fn open_request(&self, sealed_bytes: &[u8]) -> Result<AuthenticatedRequest, ChannelError> {
         let sealed = SealedBox::from_bytes(sealed_bytes).map_err(|_| ChannelError::Sealed)?;
         let frame = sealed::open(&sealed, &self.wallet.secret_key, TRANSPORT_CONTEXT)
@@ -7128,38 +7114,39 @@ impl Core {
     /// request's transport nonce is consumed and persisted, so a replay is
     /// rejected even if the caller never dispatches, and the [`ReplyBinding`]
     /// every reply to this request is built from is returned with the
-    /// envelope. Auth failures return a [`ChannelError`] the edge turns into a
+    /// envelope. Auth failures return a [`Rejection`] the edge turns into a
     /// 4xx.
     fn authenticate_envelope(
         &mut self,
         sealed_bytes: &[u8],
-    ) -> Result<(RequestEnvelope, ReplyBinding), ChannelError> {
+    ) -> Result<(RequestEnvelope, ReplyBinding), Rejection> {
         if self.awaits_restore_review() {
-            return Err(ChannelError::Unavailable);
+            return Err(ChannelError::Unavailable.into());
         }
 
-        // 1, 2. Open the seal and verify the signature over the exact payload.
         let request = self.open_request(sealed_bytes)?;
         let binding = ReplyBinding::for_request(&request);
         let envelope = request.envelope;
 
-        // 3. Stateful authorization.
         let station = self.station_keypair();
         if envelope.recipient.to_bytes() != station.public_key().to_bytes() {
-            return Err(ChannelError::WrongRecipient);
+            return Err(ChannelError::WrongRecipient.into());
         }
         let signer = Address::from_public_key(envelope.signer).to_string();
         if !self.paired.contains(&signer) {
-            return Err(ChannelError::NotPaired);
+            return Err(ChannelError::NotPaired.into());
         }
         let now = self.clock.now();
         if now.saturating_sub(envelope.timestamp).saturating_abs()
             > rpc_envelope::TIMESTAMP_SKEW_SECS
         {
-            return Err(ChannelError::StaleTimestamp);
+            return Err(Rejection {
+                error: ChannelError::StaleTimestamp,
+                sealed: self.station_time_reply(&binding),
+            });
         }
         if !self.paired.accept_nonce(&signer, envelope.nonce) {
-            return Err(ChannelError::Replay);
+            return Err(ChannelError::Replay.into());
         }
         // Persist the nonce high-water mark so the replay bound survives a
         // restart. If this fails, do not consume the request against a nonce we
@@ -7167,7 +7154,7 @@ impl Core {
         if let Err(e) = self.paired.save() {
             tracing::error!(error = %e, "failed to persist mobile request nonce");
             self.note_if_out_of_room(&format!("{e:#}"));
-            return Err(ChannelError::Unavailable);
+            return Err(ChannelError::Unavailable.into());
         }
         Ok((envelope, binding))
     }
@@ -7175,10 +7162,10 @@ impl Core {
     /// Authenticates a `/subscribe` request and either returns pending events
     /// (sealed, ready) or the context to long-poll on. The 30s wait
     /// itself lives in the async edge, not here — the core must not block.
-    fn do_subscribe(&mut self, sealed_bytes: &[u8]) -> Result<SubscribeOutcome, ChannelError> {
+    fn do_subscribe(&mut self, sealed_bytes: &[u8]) -> Result<SubscribeOutcome, Rejection> {
         let (envelope, binding) = self.authenticate_envelope(sealed_bytes)?;
         if envelope.method != "subscribe" {
-            return Err(ChannelError::Malformed);
+            return Err(ChannelError::Malformed.into());
         }
         let last_seen = parse_subscribe_cursor(&envelope.params);
         let member = Address::from_public_key(envelope.signer);

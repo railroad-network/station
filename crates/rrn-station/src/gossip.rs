@@ -260,8 +260,6 @@ struct HandshakeParams {
 struct HandshakeResult {
     their_address: String,
     their_log_tail_seq: u64,
-    /// The newest schema version the peer's ledger records; `None` from a peer
-    /// too old to say.
     #[serde(default)]
     schema: Option<i64>,
 }
@@ -498,7 +496,6 @@ pub async fn gossip_loop(
     let mut cursors: HashMap<String, u64> = HashMap::new();
     // Peers that refused us as a replica, so the refusal is warned once.
     let mut refused_by: HashSet<String> = HashSet::new();
-    // Peers found to be newer builds, likewise.
     let mut newer_peers: HashSet<String> = HashSet::new();
     loop {
         tokio::select! {
@@ -521,7 +518,6 @@ pub async fn gossip_loop(
                     let cursor = cursors.entry(peer.clone()).or_insert(1);
                     let outcome =
                         gossip_with_peer(peer, &our_address, &core, cursor, &shutdown).await;
-                    // A writer this build cannot follow is still reached.
                     let newer = outcome
                         .as_ref()
                         .err()
@@ -594,8 +590,6 @@ async fn gossip_with_peer(
         })?,
     )
     .await?;
-    // Records a newer build wrote would be copied and read wrongly (ADR-0020
-    // §7); the schema version does not travel with the log.
     if let Some(schema) = handshake
         .schema
         .filter(|schema| *schema > migrations::newest_known())
@@ -712,7 +706,6 @@ async fn peer_call_within<T: for<'de> Deserialize<'de>>(
 )]
 struct PeerRefused;
 
-/// The peer's ledger records a newer schema version than this build has.
 #[derive(Debug, thiserror::Error)]
 #[error("peer records schema version {0}, newer than this build has")]
 struct NewerPeer(i64);

@@ -229,7 +229,6 @@ async fn a_replica_stops_copying_a_writer_with_a_newer_ledger_format() {
     write_writer_config(dir_w.path());
     let writer = open(dir_w.path()).await;
 
-    // What an upgraded writer's ledger records.
     rusqlite::Connection::open(dir_w.path().join(DB_FILE))
         .unwrap()
         .execute(

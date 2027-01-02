@@ -297,9 +297,7 @@ pub struct ResponseEnvelope {
     /// checked like `recipient`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_hash: Option<String>,
-    /// The station's clock when it signed the reply, Unix seconds. A client
-    /// keeps the latest it has seen: a station that later says an earlier time
-    /// has had its clock go back.
+    /// The station's clock when it signed the reply, Unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub station_time: Option<i64>,
     /// The method result as a JSON string on success; absent on failure.

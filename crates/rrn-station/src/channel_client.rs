@@ -178,7 +178,6 @@ pub struct ChannelClient {
     /// The pinned station public key: reply signatures and the pair response are
     /// checked against this, never against a key the station hands over.
     station: PublicKey,
-    /// The latest station time in an accepted reply; `i64::MIN` before one.
     station_time: AtomicI64,
 }
 
@@ -439,10 +438,7 @@ impl ChannelClient {
         Ok(reply)
     }
 
-    /// POSTs raw `body` to `path` and returns `(status, the sealed reply in
-    /// [`SEALED_REPLY_HEADER`], body_bytes)`. Uses
-    /// `Connection: close` so the (possibly binary) response reads cleanly to EOF
-    /// without chunk parsing.
+    /// Uses `Connection: close` so the (possibly binary) response reads cleanly to EOF.
     async fn http_post(
         &self,
         path: &str,

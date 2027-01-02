@@ -295,8 +295,6 @@ fn channel_refusal(e: ChannelError) -> (StatusCode, String) {
     (channel_status(e), e.as_str().to_string())
 }
 
-/// A refusal on the member routes: the status and plain reason every reader
-/// gets, and the sealed reply beside them when there is one.
 struct MemberRefusal {
     status: StatusCode,
     reason: String,

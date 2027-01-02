@@ -1370,7 +1370,6 @@ async fn the_ending_preview_prints_what_leaves_the_market_and_who_is_waiting() {
     assert!(said.contains("nothing was changed"), "{said}");
 }
 
-/// `path` POSTed with `body`, as `(status, header of `name`, body)`.
 async fn post_for_header(
     port: u16,
     path: &str,
@@ -1437,7 +1436,6 @@ async fn a_paired_member_out_of_time_is_told_the_stations_time_and_nobody_else_i
             an_hour_slow,
         );
         let (status, sealed, body) = post_for_header(port, path, &req, SEALED_HEADER).await;
-        // What every reader saw before is unchanged.
         assert_eq!(status, 401);
         assert_eq!(body, "timestamp outside allowed clock skew");
         let sealed = sealed.unwrap_or_else(|| panic!("{path}: no sealed reply"));
@@ -1451,7 +1449,6 @@ async fn a_paired_member_out_of_time_is_told_the_stations_time_and_nobody_else_i
         assert!(near_now(&reply["station_time"]), "{reply}");
     }
 
-    // Every other sealed reply carries the station's time too.
     let req = sealed_request(
         &mobile,
         &station_pk,
@@ -1466,7 +1463,6 @@ async fn a_paired_member_out_of_time_is_told_the_stations_time_and_nobody_else_i
     let reply = serde_json::to_value(open_reply(&mobile, &station_pk, &body, &req.sent)).unwrap();
     assert!(near_now(&reply["station_time"]), "{reply}");
 
-    // A stranger, and a request for another station, learn nothing new.
     let stranger = Keypair::generate();
     let other = Keypair::generate().public_key();
     for req in [
