@@ -34,11 +34,7 @@ pub(super) fn said_no_key(tx_id: &str) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum OnStation {
     Closed,
-    /// With how long after a yes the payment could be contested, which a
-    /// station too old to say leaves out.
-    Waiting {
-        window_secs: Option<u64>,
-    },
+    Waiting { contest_window_secs: Option<u64> },
     Confirmed,
     Silent,
 }
@@ -318,7 +314,7 @@ impl Wallet {
 
     /// Stops before signing `reply` where the station no longer lists `tx_id` as
     /// waiting, whoever answered it: this home forgets what it has delivered,
-    /// and never knew what the phone did. A replica lists nobody's payments.
+    /// and never knew what the phone did.
     pub(super) async fn stop_unless_waiting(
         &self,
         keypair: &Keypair,
@@ -344,7 +340,7 @@ impl Wallet {
         let mine = ended(row, now()).and_then(|how| how.by_me(row)) == Some(true);
         match row.state.as_str() {
             "pending" => Ok(OnStation::Waiting {
-                window_secs: row.settlement_window_secs,
+                contest_window_secs: row.settlement_window_secs,
             }),
             "cancelled" if refusing && mine => Ok(OnStation::Closed),
             "cancelled" => bail!(

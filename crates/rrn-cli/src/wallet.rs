@@ -2555,8 +2555,6 @@ impl Wallet {
         if !cert_backed_spend && now > p.expires_at.saturating_add(CLOCK_SKEW_TOLERANCE_SECS) {
             bail!("this proposal has expired");
         }
-        // Confirming a payment request pays its sender under their number, so
-        // only confirming the same request again excludes a refused payment.
         let request_id = hex(&p.id.to_bytes());
         let listed = match &online_key {
             Some(keypair) => {
@@ -2567,7 +2565,7 @@ impl Wallet {
         };
         let mut summary = confirm_summary(p);
         if let OnStation::Waiting {
-            window_secs: Some(window),
+            contest_window_secs: Some(window),
         } = listed
         {
             summary.extend(contest_line(p.amount_centi, now, window));
@@ -2594,6 +2592,8 @@ impl Wallet {
             && !yes_queued
             && (delivered_no || self.meta(&said_no_key(&request_id))?.is_some());
         let mut pays = Vec::new();
+        // Confirming a payment request pays its sender under their number, so
+        // only confirming the same request again excludes a refused payment.
         if p.amount_centi < 0 {
             let sender = p.sender.to_string();
             let numbering = self.numbering()?;
@@ -6222,24 +6222,21 @@ fn open_served_proposal(served: &serde_json::Value, id: &TransactionId) -> Resul
         .map_err(|err| anyhow!("the station's copy of this proposal does not check out: {err}"))
 }
 
-/// What confirming `p` does, from the confirmer's side: who pays whom, then
-/// the memo, tier and expiry.
-/// Until when the payment could be contested if the member said yes at `now`,
-/// as a line of the summary. The station's window runs from when it takes the
-/// yes, so this is an estimate.
-fn contest_line(amount_centi: i64, now: i64, window_secs: u64) -> Option<String> {
+fn contest_line(amount_centi: i64, taken_at: i64, window_secs: u64) -> Option<String> {
     let whose = match amount_centi.signum() {
         1 => "yours",
         -1 => "paid",
         _ => return None,
     };
-    let until = now.saturating_add_unsigned(window_secs);
+    let until = taken_at.saturating_add_unsigned(window_secs);
     Some(format!(
-        "\n  if you confirm now: {whose} on {} unless contested",
+        "\n  if your station takes your yes now: {whose} on {} unless contested",
         refused::utc(until)
     ))
 }
 
+/// What confirming `p` does, from the confirmer's side: who pays whom, then
+/// the memo, tier and expiry.
 fn confirm_summary(p: &TransactionProposal) -> String {
     let head = match p.amount_centi.signum() {
         -1 => format!(

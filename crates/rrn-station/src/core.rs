@@ -1669,7 +1669,7 @@ impl Core {
         let log = AppendLog::new(&self.db);
         let snapshot = self.ledger().map_err(internal)?;
         let station_pk = self.station_keypair().public_key();
-        let transactions = transaction_view::member_transactions(
+        let mut transactions = transaction_view::member_transactions(
             &snapshot,
             &member,
             params.limit,
@@ -1678,6 +1678,12 @@ impl Core {
             &self.settlement(),
             &self.credit,
         );
+        // The window is the writer's setting, which a replica does not know.
+        if !self.role.admits() {
+            for row in &mut transactions {
+                row.settlement_window_secs = None;
+            }
+        }
         ok(&rpc::TransactionsResult { transactions })
     }
 
@@ -24480,6 +24486,24 @@ mod tests {
         core.clock.advance(1);
         assert_eq!(core.do_sweep(), 1);
         assert!(core.do_charge_contracts() > 0);
+    }
+
+    #[test]
+    fn a_replica_names_no_window_for_a_waiting_payment() {
+        let mut core = test_core();
+        let [payer, seller] = std::array::from_fn(|_| Keypair::generate());
+        let now = core.clock.now();
+        let proposal = member_proposal(&payer, &seller, 10, 0, now, now + 86_400);
+        AppendLog::new(&core.db).append(proposal, now).unwrap();
+        let window = |core: &mut Core| {
+            let params = serde_json::json!({ "address": addr_of(&seller).to_string() });
+            call(core, "transactions", params)["transactions"][0]["settlement_window_secs"].clone()
+        };
+        assert_eq!(window(&mut core), SettlementConfig::default().window_for(1));
+
+        // Its own config need not be the writer's, which is the one that counts.
+        let mut core = core.with_role(crate::config::StationRole::Replica);
+        assert_eq!(window(&mut core), serde_json::Value::Null);
     }
 
     #[test]

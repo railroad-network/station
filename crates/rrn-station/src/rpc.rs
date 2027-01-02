@@ -654,7 +654,8 @@ pub struct TransactionRow {
     pub settle_by: Option<i64>,
     /// How long after this station takes a yes the payment would settle, and so
     /// until when it could be contested: the window for this row's tier, present
-    /// while pending, in the `transactions` list. Seconds rather than a time,
+    /// while pending, in the writer's `transactions` list (a replica does not know
+    /// the writer's windows and leaves it out). Seconds rather than a time,
     /// because the time is the moment of the yes plus this, which a reply held
     /// for a while would otherwise state too early. An estimate: `settle_by`
     /// says, once the yes is admitted.

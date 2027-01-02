@@ -67,17 +67,15 @@ pub fn member_transactions(
                 .or_insert_with(|| listing_title(log, station, listing_hex))
                 .clone();
         }
+        if row.state == "pending" {
+            row.settlement_window_secs = Some(settlement.window_for(row.oracle_tier));
+        }
         // Once confirmed, the settlement window is the tier's window measured from
         // when this station *admitted* the confirmation (ADR-0022 §2), or from a
         // later restore's confirmation (ADR-0055), not from the receiver-claimed
         // `confirmed_at` the row still echoes for display.
         // The phone counts down to this instant; derived here, not stored, exactly
         // like the tier and the window itself (ADR-0011).
-        if row.state == "pending" {
-            row.settlement_window_secs = Some(settlement.window_for(row.oracle_tier));
-        }
-        // A settled row says when it did, from the record: today's windows and
-        // a later restore say nothing about a payment that has settled.
         row.settle_by = row.settled_at.or_else(|| {
             let admitted_at = snapshot.admission(id)?.confirmation_admitted_at?;
             Some(settlement.deadline(admitted_at, row.oracle_tier))
@@ -419,8 +417,7 @@ mod tests {
             .unwrap();
         let snapshot = LedgerSnapshot::derive(&log, &station.public_key()).unwrap();
 
-        // Windows the station has changed since that payment settled.
-        let config = SettlementConfig {
+        let windows_changed_since_settlement = SettlementConfig {
             tier1_window_seconds: 7_000,
             tier2_window_seconds: 9_000,
             reopened_at: Some(50_000),
@@ -431,7 +428,7 @@ mod tests {
             None,
             &log,
             &station.public_key(),
-            &config,
+            &windows_changed_since_settlement,
             &CreditConfig::default(),
         );
 
