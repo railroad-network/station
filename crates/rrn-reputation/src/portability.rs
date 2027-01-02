@@ -18,7 +18,10 @@
 //! signed one. Verification also re-checks every entry's own signature, so a
 //! bundle carries two independent guarantees — the station attests to the
 //! *selection*, and the original signers still attest to the *content*. A
-//! dishonest exporter can withhold a whole bundle, but it cannot forge one.
+//! dishonest exporter cannot forge an entry, but it chooses what goes in: it can
+//! leave entries out, and it can list a lost dispute in
+//! [`confirmer_raised`](HistoryRoot::confirmer_raised), which nothing in the
+//! bundle can check.
 //!
 //! Using a Merkle root rather than a flat hash over the concatenation is
 //! future-proofing: Phase 2 can prove one entry's membership without shipping the
@@ -38,13 +41,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dcbor::prelude::*;
 use rrn_crypto::hash::{Hash, Hasher};
 use rrn_crypto::keypair::{Keypair, PublicKey};
-use rrn_crypto::serialize::{decode_kinded, KindedCbor};
+use rrn_crypto::serialize::{decode_kinded, from_canonical_bytes_if_kind, KindedCbor};
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
 use rrn_identity::vouch::{Vouch, VOUCH_KIND_TAG};
+use rrn_ledger::cache::ledger;
 use rrn_ledger::enrollment::{EnrollmentRecord, ENROLLMENT_KIND};
 use rrn_ledger::settlement::{SettlementRecord, SETTLEMENT_KIND};
-use rrn_ledger::state::{CancellationRecord, CANCELLATION_KIND};
+use rrn_ledger::state::{CancelReason, CancellationRecord, TransactionState, CANCELLATION_KIND};
 use rrn_ledger::transaction::{
     TransactionConfirmation, TransactionId, TransactionProposal, CONFIRMATION_KIND, PROPOSAL_KIND,
 };
@@ -54,13 +58,12 @@ use rrn_storage::migrations;
 
 use crate::context::ScoringContext;
 use crate::model::ReputationProfile;
-use crate::scoring::ReputationScorer;
 use crate::Result;
 
 /// Discriminant string carried in a history root's canonical CBOR, and its
 /// schema version: a later root shape takes a new tag rather than silently
 /// reinterpreting these bytes.
-const HISTORY_ROOT_KIND: &str = "rrn.reputation.history_root.v1";
+const HISTORY_ROOT_KIND: &str = "rrn.reputation.history_root.v2";
 
 /// Domain separator for a Merkle leaf, keeping leaf hashes disjoint from
 /// interior-node hashes so no entry can be passed off as a subtree.
@@ -100,6 +103,10 @@ pub struct HistoryRoot {
     pub computed_at: i64,
     /// Merkle root over the included entries' content hashes, in order.
     pub merkle_root: Hash,
+    /// The payments among the entries whose upheld dispute was raised by the
+    /// member who had confirmed them, which costs nobody (ADR-0046). Every other
+    /// upheld dispute the entries carry costs its confirmer.
+    pub confirmer_raised: Vec<TransactionId>,
 }
 
 /// Why an exported history could not be trusted.
@@ -132,6 +139,9 @@ pub enum HistoryError {
     /// the root claims.
     #[error("the entries do not match the sequence range the root claims")]
     SequenceRange,
+    /// The root exempts a payment for which the entries carry no upheld dispute.
+    #[error("the signed root exempts a payment with no upheld dispute")]
+    Exemption,
     /// The entries do not reproduce the root's Merkle root — one was changed,
     /// dropped, added or reordered.
     #[error("the entries do not reproduce the signed Merkle root")]
@@ -169,6 +179,7 @@ pub fn export_history_at(
         to_seq: log_entries.last().map(|e| e.seq).unwrap_or(0),
         computed_at,
         merkle_root: merkle_root(&log_entries),
+        confirmer_raised: confirmer_raised(db, &log_entries, &signer.public_key())?,
     };
     Ok(PortableReputationHistory {
         address: *address,
@@ -221,6 +232,14 @@ pub fn verify_history(history: &PortableReputationHistory) -> Result<ReputationP
     if merkle_root(&history.log_entries) != root.merkle_root {
         return Err(HistoryError::MerkleRoot.into());
     }
+    let upheld: HashSet<TransactionId> = history
+        .log_entries
+        .iter()
+        .filter_map(|entry| upheld_payment(entry, &history.signed_root.signer))
+        .collect();
+    if !root.confirmer_raised.iter().all(|id| upheld.contains(id)) {
+        return Err(HistoryError::Exemption.into());
+    }
 
     replay_into_profile(history, root.computed_at)
 }
@@ -245,13 +264,51 @@ fn replay_into_profile(
             log.append_raw(entry.payload.clone(), computed_at)?;
         }
     }
+    let raised = &history.signed_root.payload.confirmer_raised;
     // A portable bundle carries records signed by the *exporting* station, which
     // is a different community than the verifier. The bundle's own attesting key
     // is `signed_root.signer` — already checked authentic by
     // [`verify_history`] before this runs — so it is what pins the station-signed
     // records on the verifier's replay, keeping the re-derived profile identical to
     // the one the exporter computed.
-    ReputationScorer::new(&db, &history.signed_root.signer).score_at(&history.address, computed_at)
+    let raised = raised.iter().copied().collect();
+    let context = ScoringContext::of_history(&db, &history.signed_root.signer, &raised)?;
+    Ok(context.score(&history.address, computed_at))
+}
+
+/// The upheld dispute `entry` records, if `station` signed it as one.
+fn upheld_payment(entry: &LogEntry, station: &PublicKey) -> Option<TransactionId> {
+    if entry.payload.signer != *station {
+        return None;
+    }
+    let record =
+        from_canonical_bytes_if_kind::<CancellationRecord>(&entry.payload.bytes, CANCELLATION_KIND);
+    let record = record.ok().flatten()?;
+    (record.reason == CancelReason::DisputeUpheld).then_some(record.proposal_id)
+}
+
+/// The payments among `entries` whose upheld dispute their confirmer raised, as
+/// the dispute records say, which stay behind: their words are for those with a
+/// part in the case (ADR-0044).
+fn confirmer_raised(
+    db: &Database,
+    entries: &[LogEntry],
+    station: &PublicKey,
+) -> Result<Vec<TransactionId>> {
+    let books = ledger(db, station)?;
+    let mut raised: Vec<TransactionId> = entries
+        .iter()
+        .filter_map(|entry| upheld_payment(entry, station))
+        .filter(|id| match books.get(id) {
+            Some(TransactionState::Cancelled { proposal, .. }) => books
+                .admission(id)
+                .is_some_and(|a| a.dispute_raiser == Some(proposal.payload.receiver)),
+            _ => false,
+        })
+        .collect();
+    raised.sort_unstable();
+    raised.dedup();
+    Ok(raised)
 }
 
 /// Everything a remote verifier needs to reach the exporter's profile
@@ -276,25 +333,33 @@ fn replay_into_profile(
 ///   each edge — of the chain that anchored its voucher when the edge formed
 ///   ([`ScoringContext::anchor_chain`]), down to the roots, whose `founder`
 ///   enrollments come with the enrollment records.
+/// - **An upheld dispute (ADR-0046)** costs the confirmer unless they raised it.
+///   The dispute record, which says who did, stays behind: its words are for
+///   those with a part in the case (ADR-0044). So the verifier charges every
+///   `dispute_upheld` cancellation of a payment its replay leaves confirmed,
+///   except for the payments the root lists as
+///   [`confirmer_raised`](HistoryRoot::confirmer_raised). Every dispute one of
+///   `people` lost is carried and charged.
 ///
 /// Withholding *positive* evidence can only lower a raw composite, so a verifier
 /// given less than this computes a capped profile rather than the exporter's.
-/// Penalties are a different matter: the bundle carries no equivocation
-/// records, and only the cancellations of the selected transactions. So for an
-/// identity whose history is only partly selected — a voucher off the chain who
-/// vouched for a chain member — a penalty the exporter counted can be missing,
-/// and the verifier can read that identity higher, and may then form an
-/// anchoring edge the exporter did not. The verdict that overturns an
-/// equivocation is not carried either, so an edge that formed at a verdict
-/// (ADR-0050) is formed again only if its voucher scored afterwards, and without
-/// that the subject reads lower. Closing both needs the penalty evidence of
-/// every voucher the bundle names. Nor are chains that had anchored a voucher
-/// earlier and are gone by the time an edge forms, so a verifier can form an
-/// edge at a different entry and leave one further down unformed, which also
-/// reads lower. These are recorded as residuals for the
-/// portable-standing work (ADR-0032). The cost of what is carried is
-/// disclosure: the chain members' trade histories travel inside someone else's
-/// bundle. A succinct proof of a voucher's standing is the later improvement.
+/// Penalties are a different matter. No equivocation record is carried, for
+/// anybody, the subject included: equivocation is outside what a history shows.
+/// And of a voucher off the chain the bundle has only their vouches for `people`
+/// and for keys later ended as fakes, and their payments with `people`, so a
+/// dispute they lost over a payment with somebody else is missing. Carrying it would show a third party's payment. A
+/// verifier can therefore read such an identity higher than the exporter does,
+/// and may then form an anchoring edge the exporter did not. The verdict that
+/// overturns an equivocation is not carried either, so an edge that formed at a
+/// verdict (ADR-0050) is formed again only if its voucher scored afterwards, and
+/// without that the subject reads lower. Nor are chains that had anchored a
+/// voucher earlier and are gone by the time an edge forms, so a verifier can
+/// form an edge at a different entry and leave one further down unformed, which
+/// also reads lower. These are recorded as residuals for the portable-standing
+/// work (ADR-0032). The cost of what is carried is disclosure: the chain
+/// members' trade histories travel inside someone else's bundle, and for each
+/// upheld dispute in it a reader learns which of the two parties raised it. A
+/// succinct proof of a voucher's standing is the later improvement.
 fn exportable_entries(
     db: &Database,
     address: &Address,
@@ -515,6 +580,7 @@ impl From<HistoryRoot> for CBOR {
             "merkle_root",
             CBOR::to_byte_string(r.merkle_root.to_bytes()),
         );
+        m.insert("confirmer_raised", r.confirmer_raised);
         m.into()
     }
 }
@@ -542,6 +608,7 @@ impl TryFrom<CBOR> for HistoryRoot {
             to_seq: map.extract::<&str, u64>("to_seq")?,
             computed_at: map.extract::<&str, i64>("computed_at")?,
             merkle_root: Hash::from_bytes(merkle_bytes),
+            confirmer_raised: map.extract::<&str, Vec<TransactionId>>("confirmer_raised")?,
         })
     }
 }
@@ -558,12 +625,13 @@ fn now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rrn_crypto::serialize::from_canonical_bytes_if_kind;
     use rrn_crypto::serialize::to_canonical_bytes;
+    use rrn_ledger::dispute::{DisputeRecord, DISPUTE_KIND};
     use rrn_ledger::enrollment::EnrollmentBasis;
     use rrn_storage::log::StoredPayload;
 
-    use crate::testutil::{establish_members, settle_trade, vouch, WEEK};
+    use crate::scoring::ReputationScorer;
+    use crate::testutil::{establish_members, settle_trade, upheld_dispute, vouch, WEEK};
 
     const MONTH: i64 = 30 * 86_400;
 
@@ -628,6 +696,84 @@ mod tests {
         assert!(
             expected.attestation_accuracy > 0.0,
             "the fixture must score"
+        );
+    }
+
+    /// A payer disputes a payment the member confirmed, and the dispute is upheld
+    /// (ADR-0046). The member's own history has to carry that penalty.
+    #[test]
+    fn a_history_carries_the_disputes_its_member_lost() {
+        let (member, payer, station) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let db = fresh_db();
+        enroll(&db, &station, &member);
+        enroll(&db, &station, &payer);
+        // Few enough that the unanchored cap of 1.0 hides nothing.
+        for w in 0..2 {
+            settle_trade(&db, &station, &payer, &member, w, (w as i64 + 1) * WEEK);
+        }
+
+        upheld_dispute(&db, &station, &payer, &member, &payer, 2, 5 * WEEK);
+
+        let now = 5 * WEEK;
+        let at_the_station = ScoringContext::unbounded(&db, &station.public_key())
+            .unwrap()
+            .score(&addr(&member), now);
+        let history = export_history_at(&db, &addr(&member), &station, now).unwrap();
+        assert_eq!(verify_history(&history).unwrap(), at_the_station);
+        // The words of a dispute are not the reader's to see (ADR-0044).
+        assert!(history.log_entries.iter().all(|entry| {
+            from_canonical_bytes_if_kind::<DisputeRecord>(&entry.payload.bytes, DISPUTE_KIND)
+                .unwrap()
+                .is_none()
+        }));
+    }
+
+    /// ADR-0046: one lost, one the member raised themself, and two lost to the
+    /// same payer in one week, which cost as one.
+    #[test]
+    fn a_history_charges_what_the_station_charges() {
+        let station = Keypair::generate();
+        let db = fresh_db();
+        let at = 12 * WEEK;
+        let [member, payer] = &establish_members(&db, &station, 2, at)[..] else {
+            unreachable!()
+        };
+        upheld_dispute(&db, &station, payer, member, payer, 100, at);
+        upheld_dispute(&db, &station, payer, member, member, 101, at + 2 * WEEK);
+        upheld_dispute(&db, &station, payer, member, payer, 102, at + 4 * WEEK);
+        let later = at + 4 * WEEK + 60;
+        upheld_dispute(&db, &station, payer, member, payer, 103, later);
+
+        let now = at + 5 * WEEK;
+        let at_the_station = ScoringContext::unbounded(&db, &station.public_key())
+            .unwrap()
+            .score(&addr(member), now);
+        assert!(at_the_station.attestation_accuracy < 4.1);
+        assert!(at_the_station.attestation_accuracy > 3.8);
+        let history = export_history_at(&db, &addr(member), &station, now).unwrap();
+        assert_eq!(verify_history(&history).unwrap(), at_the_station);
+    }
+
+    /// An exemption the history cannot show a dispute for is not one.
+    #[test]
+    fn a_root_exempting_a_payment_with_no_upheld_dispute_is_refused() {
+        let (alice, bob, station) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let db = populated_db(&alice, &bob, &station);
+        let mut history = export_history_at(&db, &addr(&alice), &station, 9 * MONTH).unwrap();
+        let mut root = history.signed_root.payload.clone();
+        root.confirmer_raised = vec![TransactionId(Hash::of(b"a payment"))];
+        history.signed_root = SignedPayload::sign(root, &station);
+        assert_eq!(
+            verify_history(&history).unwrap_err().to_string(),
+            failure(HistoryError::Exemption)
         );
     }
 
@@ -746,6 +892,7 @@ mod tests {
             to_seq: withheld.last().map_or(0, |e| e.seq),
             computed_at: now,
             merkle_root: merkle_root(&withheld),
+            confirmer_raised: Vec::new(),
         };
         let short = PortableReputationHistory {
             address: addr(&subject),
@@ -964,6 +1111,7 @@ mod tests {
             to_seq: 91,
             computed_at: 9 * MONTH,
             merkle_root: Hash::of(b"some entries"),
+            confirmer_raised: vec![TransactionId(Hash::of(b"a payment"))],
         };
         let cbor: CBOR = root.clone().into();
         assert_eq!(HistoryRoot::try_from(cbor).unwrap(), root);

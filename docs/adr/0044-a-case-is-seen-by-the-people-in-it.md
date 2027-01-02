@@ -121,3 +121,9 @@ No signed record or receipt changes. The replies gain `statements` and
 read a dispute after it closes (the result and the counts, no juror's name), and
 adds the `my_cases` read, which lists for a member the cases that §1 and §4 give
 them a part in.
+
+## Amended by ADR-0046 (Clarification, 2027-01-01)
+
+[ADR-0046](0046-only-a-false-confirmation-costs-standing.md) makes one exception
+to §1: a portable history tells its reader which party raised each upheld
+dispute in it. None of the dispute's words travel.

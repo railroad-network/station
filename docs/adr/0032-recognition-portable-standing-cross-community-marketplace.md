@@ -35,6 +35,16 @@ root's `computed_at`, so decay reproduces exactly. Since ADR-0009 locked one
 formula for every station, the receiving station's replay and the exporting
 station's are the same computation. What is missing is everything around it:
 
+> **Note (2027-01-01).** The root's kind is now
+> `rrn.reputation.history_root.v2`, and no history was ever exchanged under the
+> first. The replay is not quite the exporter's: a history carries no dispute
+> record, so the root also lists the upheld payments whose confirmer raised the
+> dispute, and the verifier charges every other one (ADR-0046, Clarification).
+> Still not carried: any equivocation record, and a dispute that a voucher off
+> the anchor chain lost over a payment with somebody outside the history. Both
+> can make a verifier read higher than the home station, and are this ADR's
+> work to close or accept before a history is relied on.
+
 - `verify_history` checks the root's signature but takes **no expected signer**.
   The caller has to compare `signed_root.signer` to the partner's writer key or
   any key at all can vouch for a history. And the scratch replay's station-signed
@@ -364,7 +374,8 @@ The `rrn-federation` section that ADR-0029 opens gains these entries, and the
 `rrn-reputation` and `rrn-marketplace` sections are extended:
 
 - **History withholding or selective export by a home station.** A home writer
-  attests to the *selection*; it can decline to export at all, or export a
+  attests to the *selection*, and to which upheld disputes cost nobody
+  (ADR-0046, Clarification of 2027-01-01); it can decline to export at all, or export a
   history that omits nothing it holds but was computed when the subject looked
   best. Mitigation: the Merkle root and per-entry signatures make *tampering*
   impossible; the `(subject, requested_by)` request on the home log makes

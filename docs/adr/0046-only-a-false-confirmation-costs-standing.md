@@ -107,3 +107,29 @@ data changes.
 
 [ADR-0051](0051-vouching-for-a-fake-costs-standing.md) adds a second thing that costs standing: having vouched for
 a key the operator ends as a fake. It costs what one upheld dispute does.
+
+## Clarification (2027-01-01): in a portable history
+
+1. A portable history (`rrn-reputation::portability`) carries no dispute record,
+   whose words are for those with a part in the case (ADR-0044). Its verifier
+   charges the confirmer for every `dispute_upheld` cancellation of a payment
+   its replay leaves confirmed.
+2. The station-signed history root lists, as `confirmer_raised`, the carried
+   payments whose dispute the confirmer raised, and those cost nobody (§1). A
+   root that lists a payment for which the history carries no `dispute_upheld`
+   cancellation is refused. The root's kind is
+   `rrn.reputation.history_root.v2`, and no other is read.
+3. The verifier takes the exporting station's word for the list, as it does for
+   what the history leaves out. An exemption left off the list reads lower; a
+   cancellation left out of the history reads higher.
+4. §2 holds at the verifier: the penalties of one pair in one week count once.
+5. A history carries every dispute lost by its member and their anchor chain. A
+   voucher off the chain is charged only for disputes over their payments with
+   those members.
+
+No log record changes.
+
+This is an exception to ADR-0044 §1. A reader of a history learns which party
+raised each upheld dispute in it. That covers the disputes on the payments of
+the member and of their anchor chain, so it reaches counterparties who did not
+ask for the history.
