@@ -120,7 +120,7 @@ impl PeerGate {
 pub struct PeerHealth {
     /// Whether the most recent gossip round with this peer succeeded.
     pub reachable: bool,
-    /// Clock time of the last successful round, if any.
+    /// Clock time of the last round that could copy from the peer, if any.
     pub last_success_at: Option<i64>,
     /// Clock time this peer was last attempted.
     pub last_attempt_at: Option<i64>,

@@ -835,9 +835,16 @@ async fn run(cli: Cli) -> Result<()> {
                                 "  {} — {} (last ok @ {})\n",
                                 p.address, state, t
                             )),
+                            // Reached and never copied from: a newer writer.
                             None => out.push_str(&format!(
-                                "  {} — {} (never reached)\n",
-                                p.address, state
+                                "  {} — {} ({})\n",
+                                p.address,
+                                state,
+                                if p.reachable {
+                                    "nothing copied yet"
+                                } else {
+                                    "never reached"
+                                }
                             )),
                         }
                     }

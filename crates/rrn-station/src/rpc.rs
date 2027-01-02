@@ -519,7 +519,8 @@ pub struct PeerStatus {
     pub address: String,
     /// Whether the most recent gossip round with this peer succeeded.
     pub reachable: bool,
-    /// Clock time (Unix seconds) of the last successful round, omitted if never.
+    /// Clock time (Unix seconds) of the last round that could copy from the
+    /// peer, omitted if never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_success_at: Option<i64>,
     /// Clock time (Unix seconds) this peer was last attempted, omitted if never.
