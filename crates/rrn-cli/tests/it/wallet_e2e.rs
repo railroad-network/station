@@ -53,6 +53,7 @@ use rrn_storage::wallet_meta::WalletMeta;
 
 mod money_only;
 mod restore_and_vouch;
+mod submit;
 mod two_copies;
 
 const RRN: &str = env!("CARGO_BIN_EXE_rrn");
@@ -198,17 +199,30 @@ async fn run_wallet_at(home: &Path, at: i64, args: &[&str]) -> (bool, String, St
         .unwrap()
 }
 
-/// A wallet command expected to succeed; returns parsed JSON stdout.
+/// `submit` exits with a failure exactly when it lists a record as refused;
+/// anything else run here is expected to succeed.
+fn assert_exit(args: &[String], ok: bool, stdout: &str, stderr: &str) {
+    let refused = args[0] == "submit"
+        && serde_json::from_str::<serde_json::Value>(stdout).is_ok_and(|v| {
+            v["records"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(|r| r["outcome"] == "refused"))
+        });
+    assert_eq!(ok, !refused, "wallet {args:?}: {stderr}");
+}
+
+/// A wallet command expected to run through; returns parsed JSON stdout.
 async fn wjson(home: &Path, args: &[&str]) -> serde_json::Value {
     let home = home.to_path_buf();
     let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let (ok, stdout, stderr) = tokio::task::spawn_blocking(move || {
+    let (ran, (ok, stdout, stderr)) = tokio::task::spawn_blocking(move || {
         let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-        run_wallet(&home, Some(PASS), &refs)
+        let out = run_wallet(&home, Some(PASS), &refs);
+        (owned.clone(), out)
     })
     .await
     .unwrap();
-    assert!(ok, "wallet {args:?} failed: {stderr}");
+    assert_exit(&ran, ok, &stdout, &stderr);
     serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("wallet {args:?} stdout not JSON ({e}): {stdout:?}"))
 }
@@ -681,7 +695,7 @@ async fn a_record_over_its_limit_is_named_and_never_signed() {
         tokio::task::spawn_blocking(move || run_wallet(&submit_home, Some(PASS), &["submit"]))
             .await
             .unwrap();
-    assert!(ok, "{stderr}");
+    assert!(!ok, "the station refused one: {stdout}");
     assert!(
         stdout.contains("\"applied\": 2") || stdout.contains("\"applied\":2"),
         "{stdout}"
@@ -1117,17 +1131,18 @@ async fn a_backup_carries_the_refused_payment() {
     r.h.shutdown().await;
 }
 
-/// A wallet command expected to succeed; returns what it said on stderr.
+/// A wallet command expected to run through; returns what it said on stderr.
 async fn wsaid(home: &Path, args: &[&str]) -> String {
     let home = home.to_path_buf();
     let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let (ok, _, stderr) = tokio::task::spawn_blocking(move || {
+    let (ran, (ok, stdout, stderr)) = tokio::task::spawn_blocking(move || {
         let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-        run_wallet(&home, Some(PASS), &refs)
+        let out = run_wallet(&home, Some(PASS), &refs);
+        (owned.clone(), out)
     })
     .await
     .unwrap();
-    assert!(ok, "{stderr}");
+    assert_exit(&ran, ok, &stdout, &stderr);
     stderr
 }
 
@@ -1300,7 +1315,8 @@ async fn an_oversize_dispute_names_abandon_only_while_it_is_held() {
     let said = wsaid(&home, &apply).await;
     assert!(said.contains("wallet abandon"), "got: {said}");
 
-    let said = wsaid(&home, &["submit"]).await;
+    let submitted = wjson(&home, &["submit"]).await;
+    let said = submitted["records"].to_string();
     assert!(said.contains("send a shorter one"), "got: {said}");
     assert!(!said.contains("wallet abandon"), "got: {said}");
     assert_eq!(pending_rows(&home, &member), 0);

@@ -3334,6 +3334,7 @@ impl Wallet {
         if count == 0 {
             return Err(self.nothing_to_send("submit")?);
         }
+        let sent = self.describe_sent(&bundle)?;
         let bundle_bytes = bundle.encode();
         let client = self.client()?;
         // The receipt of this submit may also come back sealed, by courier.
@@ -3361,13 +3362,12 @@ impl Wallet {
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("station reply had no receipt"))?;
         let (waiting, send_again_at) = waiting_records(&result)?;
-        let applied = self.apply_receipt_bytes(
-            &rrn_station::core::unhex(receipt_hex)
-                .ok_or_else(|| anyhow!("station returned a non-hex receipt"))?,
-            Answers::OwnSubmit,
-            &waiting,
-        )?;
+        let receipt_bytes = rrn_station::core::unhex(receipt_hex)
+            .ok_or_else(|| anyhow!("station returned a non-hex receipt"))?;
+        let applied = self.apply_receipt_bytes(&receipt_bytes, Answers::OwnSubmit, &waiting)?;
         self.keep_waiting_pending(&waiting)?;
+        let records = self.fates(sent, &receipt_bytes, &waiting)?;
+        let dropped = records.iter().filter(|r| r.dropped()).count();
         crate::emit(
             fmt,
             &json!({
@@ -3375,10 +3375,14 @@ impl Wallet {
                 "applied": applied,
                 "waiting": waiting.len(),
                 "send_again_at": send_again_at,
+                "records": records.iter().map(Sent::json).collect::<Vec<_>>(),
             }),
             |_| {
                 let mut text =
                     format!("submitted {count} entr(y/ies); {applied} receipt outcome(s) applied");
+                for record in &records {
+                    text.push_str(&format!("\n{}", record.line()));
+                }
                 if let Some(at) = send_again_at {
                     text.push_str(&format!(
                         "\n{} record(s) wait: you have sent your station as much as it takes from \
@@ -3390,7 +3394,81 @@ impl Wallet {
                 }
                 Ok(text)
             },
-        )
+        )?;
+        if dropped > 0 {
+            bail!(
+                "the station refused {dropped} record(s), and `rrn wallet submit` does not send \
+                 them again"
+            );
+        }
+        Ok(())
+    }
+
+    /// What each entry of `bundle` is, read before the receipt prunes its row.
+    fn describe_sent(&self, bundle: &Bundle) -> Result<Vec<Sent>> {
+        let hashes: BTreeSet<[u8; 32]> = bundle
+            .entries
+            .iter()
+            .filter_map(|e| Some(e.to_signed().ok()?.payload.record_hash().to_bytes()))
+            .collect();
+        let rows = OutboxStore::new(&self.db).all_rows(&self.author()?)?;
+        Ok(rows
+            .iter()
+            .filter(|r| r.acked_outcome.is_none() && hashes.contains(&r.record_hash))
+            .map(|r| Sent {
+                record_hash: r.record_hash,
+                record_kind: r.record_kind.clone(),
+                what: what_was_sent(r),
+                fate: Fate::Unanswered,
+                can_still_be_admitted: None,
+            })
+            .collect())
+    }
+
+    /// Fills in what became of each record, once `receipt_bytes` has been
+    /// checked and applied.
+    fn fates(
+        &self,
+        mut sent: Vec<Sent>,
+        receipt_bytes: &[u8],
+        waiting: &BTreeSet<[u8; 32]>,
+    ) -> Result<Vec<Sent>> {
+        let receipt = receipt::decode_signed(receipt_bytes)
+            .map_err(|_| anyhow!("malformed delivery receipt"))?;
+        let pending: BTreeSet<[u8; 32]> = OutboxStore::new(&self.db)
+            .pending(&self.author()?, None)?
+            .iter()
+            .map(|r| r.record_hash)
+            .collect();
+        let refused = self.numbering()?.refused;
+        let now = now();
+        for record in &mut sent {
+            let outcome = receipt
+                .payload()
+                .outcomes
+                .iter()
+                .find(|o| o.record_hash.to_bytes() == record.record_hash);
+            record.fate = match outcome.map(|o| o.disposition) {
+                _ if waiting.contains(&record.record_hash) => Fate::Waiting,
+                None => Fate::Unanswered,
+                Some(Disposition::Admitted { .. }) => Fate::Taken,
+                Some(Disposition::Known { .. }) => Fate::AlreadyHad,
+                Some(Disposition::Refused {
+                    reason: RefusalReason::WriteLimit,
+                }) => Fate::Waiting,
+                Some(Disposition::Refused { reason }) if pending.contains(&record.record_hash) => {
+                    Fate::Kept(reason)
+                }
+                Some(Disposition::Refused { reason }) => Fate::Dropped(reason),
+            };
+            if record.dropped() {
+                record.can_still_be_admitted = refused
+                    .iter()
+                    .find(|r| r.signed.record_hash == record.record_hash)
+                    .map(|r| refused_line(r, now));
+            }
+        }
+        Ok(sent)
     }
 
     /// Whatever their kind: the station noted nothing about them.
@@ -3650,7 +3728,7 @@ impl Wallet {
             }
             .filter(|_| held.is_none())
             .and_then(RefusalReason::from_slug)
-            .and_then(next_step);
+            .map(refusal_words);
             let (disposition, shown) = match held {
                 Some(held) => (held.clone(), held),
                 None => (disposition, shown),
@@ -4086,15 +4164,11 @@ impl Wallet {
                             )
                         } else if awaiting_carried.contains(&record_hash) {
                             "it stays pending and is retried on the next submit".to_string()
-                        } else if let Some(words) = next_step(*reason) {
-                            format!(
-                                "{words}. It stays pending and is retried on the next submit — \
-                                 run `rrn wallet abandon {short}` if it can never succeed"
-                            )
                         } else {
                             format!(
-                                "it stays pending and is retried on the next submit — run `rrn \
-                                 wallet abandon {short}` if it can never succeed"
+                                "{}. It stays pending and is retried on the next submit — run \
+                                 `rrn wallet abandon {short}` if it can never succeed",
+                                refusal_words(*reason)
                             )
                         };
                         eprintln!("{short}: refused for now ({}); {next}", reason.as_slug());
@@ -4112,12 +4186,14 @@ impl Wallet {
                 Ok(matched) => {
                     if matched && pending_before.contains(&record_hash) {
                         applied += 1;
+                        // `submit` lists every record it sent itself.
                         if let Disposition::Refused { reason } = outcome.disposition {
-                            if let Some(words) = next_step(reason) {
+                            if answers == Answers::Unknown {
                                 eprintln!(
-                                    "{}: refused ({}): {words}",
+                                    "{}: refused ({}): {}",
                                     short_hex(&record_hash),
-                                    reason.as_slug()
+                                    reason.as_slug(),
+                                    refusal_words(reason)
                                 );
                             }
                         }
@@ -5429,6 +5505,116 @@ fn carried_record(row: &OutboxRow) -> Option<Vec<u8>> {
         .map(|e| e.record_bytes)
 }
 
+/// One record `submit` sent, and what the station did with it.
+struct Sent {
+    record_hash: [u8; 32],
+    record_kind: String,
+    what: String,
+    fate: Fate,
+    /// For a refused payment: how [`refused_line`] says it stands.
+    can_still_be_admitted: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Fate {
+    Taken,
+    AlreadyHad,
+    Waiting,
+    /// Refused, and still in the outbox.
+    Kept(RefusalReason),
+    /// Refused, and not sent again.
+    Dropped(RefusalReason),
+    Unanswered,
+}
+
+impl Sent {
+    fn dropped(&self) -> bool {
+        matches!(self.fate, Fate::Dropped(_))
+    }
+
+    fn outcome(&self) -> (&'static str, Option<RefusalReason>, String) {
+        match self.fate {
+            Fate::Taken => ("taken", None, "the station took it".into()),
+            Fate::AlreadyHad => ("already_had", None, "the station already had it".into()),
+            Fate::Waiting => ("waiting", None, format!("waiting: {WRITE_LIMIT_WORDS}")),
+            Fate::Kept(reason) => (
+                "refused_for_now",
+                Some(reason),
+                format!(
+                    "refused for now ({}): {}. It stays in your outbox",
+                    reason.as_slug(),
+                    refusal_words(reason)
+                ),
+            ),
+            Fate::Dropped(reason) => (
+                "refused",
+                Some(reason),
+                format!("refused ({}): {}", reason.as_slug(), refusal_words(reason)),
+            ),
+            Fate::Unanswered => (
+                "unanswered",
+                None,
+                "the station did not answer for it. It stays in your outbox".into(),
+            ),
+        }
+    }
+
+    fn line(&self) -> String {
+        let mut line = format!(
+            "{} {}: {}",
+            short_hex(&self.record_hash),
+            self.what,
+            self.outcome().2
+        );
+        if let Some(standing) = &self.can_still_be_admitted {
+            line.push_str(&format!("\n  {standing}"));
+        }
+        line
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let (outcome, reason, words) = self.outcome();
+        json!({
+            "record_hash": hex(&self.record_hash),
+            "record_kind": self.record_kind,
+            "what": self.what,
+            "outcome": outcome,
+            "reason": reason.map(|r| r.as_slug()),
+            "words": words,
+        })
+    }
+}
+
+/// What the record in `row` is, as the member would call it.
+fn what_was_sent(row: &OutboxRow) -> String {
+    if let Some(p) = carried_proposal(row) {
+        return format!(
+            "payment of {} from {} that you deliver",
+            fmt_commons(p.amount_centi),
+            p.sender
+        );
+    }
+    if let Some(p) = proposal_of(row) {
+        return if p.amount_centi < 0 {
+            format!(
+                "your request for {} from {}",
+                fmt_commons(p.amount_centi.saturating_neg()),
+                p.receiver
+            )
+        } else {
+            format!(
+                "your payment of {} to {}",
+                fmt_commons(p.amount_centi),
+                p.receiver
+            )
+        };
+    }
+    if let Some(tx_id) = confirmed_id(row) {
+        return format!("your confirmation of {tx_id}");
+    }
+    format!("your {}", row.record_kind)
+}
+
 fn is_carried(row: &OutboxRow) -> bool {
     carried_record(row).is_some()
 }
@@ -5524,11 +5710,10 @@ fn signed_facts(row: &OutboxRow, proposal: &TransactionProposal) -> Signed {
     }
 }
 
-/// What a member does about a refusal whose slug names its reason (ADR-0053),
-/// or `None` for a slug that does not. A new slug has to choose.
-fn next_step(reason: RefusalReason) -> Option<&'static str> {
+/// What a refusal means to the member, and what they do about it.
+fn refusal_words(reason: RefusalReason) -> &'static str {
     use RefusalReason as R;
-    Some(match reason {
+    match reason {
         R::NotConfirmed => {
             "the station has no payment here to dispute: it is not confirmed yet, is already \
              disputed, or has settled or been cancelled (`rrn wallet transactions` shows which, \
@@ -5568,30 +5753,34 @@ fn next_step(reason: RefusalReason) -> Option<&'static str> {
         R::CharterChanged => {
             "the charter has changed since this was written, so write it again from the new one"
         }
-        R::BadSignature
-        | R::NonceGap
-        | R::DebtFloor
-        | R::NotEnrolled
-        | R::Expired
-        | R::UnroutableKind
-        | R::OutboxFork
-        | R::Duplicate
-        | R::TierUnsupported
-        | R::NotProposed
-        | R::TransactionClosed
-        | R::Tier2Stake
-        | R::CertMisuse
-        | R::CertUnknown
-        | R::CertReturned
-        | R::CertWrongMember
-        | R::CertExpired
-        | R::CertOverspent
-        | R::DeclarationDead
-        | R::DeclarationExpired
-        | R::AlreadyActivated
-        | R::Rejected
-        | R::Unrecognized => return None,
-    })
+        R::BadSignature => "a signature on it did not check out",
+        R::NonceGap => "it is out of order with your other payments: run `rrn wallet sync`",
+        R::DebtFloor => "it would leave you owing more than this community allows",
+        R::NotEnrolled => {
+            "you are not enrolled here, so for now you may spend only what you hold: ask your \
+             operator"
+        }
+        R::Expired => "it reached the station after it had expired",
+        R::UnroutableKind => "the station does not take this kind of record this way",
+        R::OutboxFork => "another copy of your key signed at the same place",
+        R::Duplicate => "the station already holds the same record",
+        R::TierUnsupported => "the amount is more than this community can take yet",
+        R::NotProposed => "the station has not received the payment it confirms yet",
+        R::TransactionClosed => "the payment it confirms is no longer open",
+        R::Tier2Stake => "you do not yet have the standing to confirm a payment this large",
+        R::CertMisuse => "a certificate cannot be used for this",
+        R::CertUnknown => "the station issued you no such certificate",
+        R::CertReturned => "the certificate has already been returned",
+        R::CertWrongMember => "the certificate is another member's",
+        R::CertExpired => "the certificate had expired",
+        R::CertOverspent => {
+            "it is more than the certificate had left, which the station records against you"
+        }
+        R::DeclarationDead | R::DeclarationExpired => "the emergency declaration has lapsed",
+        R::AlreadyActivated => "the emergency is already in force",
+        R::Rejected => "the station could not accept it",
+        R::Unrecognized => "the station gave a reason this version of `rrn` does not know",
+    }
 }
 
 fn lifts_when(blocker: &Refused) -> String {
