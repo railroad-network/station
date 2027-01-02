@@ -5,7 +5,12 @@
 //! A first record is the one its id names, so the phone checks it against the id
 //! it will sign over. A later record has no id the phone holds: what is checked
 //! is that it speaks of that listing, inquiry or contract and is signed by the
-//! side entitled to write it. A station can still withhold one.
+//! side entitled to write it.
+//!
+//! The order of the later records, and whether there are more, are the
+//! station's word (ADR-0022). It can withhold one. A listing's edit carries no
+//! time and does not name the edit before it, so a station that serves edits in
+//! another order shows terms the provider never offered.
 //!
 //! [`signed_record_open`]: crate::signed_record_open
 
@@ -45,6 +50,8 @@ pub struct AvailabilityRecord {
     pub status: String,
     /// Units offered, if counted.
     pub capacity: Option<u32>,
+    /// The next bookable time the provider named, Unix seconds.
+    pub next_slot: Option<i64>,
 }
 
 /// The cadence and notice of a recurring service.
@@ -62,7 +69,11 @@ pub struct CadenceRecord {
     pub early_termination_penalty_centi: i64,
 }
 
-/// A record written after a listing, an inquiry's opening or a contract.
+/// A record written after a listing, an inquiry's opening or a contract, served
+/// in the order the station admitted them.
+///
+/// An inquiry is judged by the listing as it read when the inquiry was opened
+/// (ADR-0010). An edit whose served `seq` is above the opening's came after.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifiedFollowUp {
     /// A provider's edit of their listing. What is absent is unchanged.
@@ -89,7 +100,8 @@ pub enum VerifiedFollowUp {
         /// Their clock — testimony (ADR-0022).
         sent_at: i64,
     },
-    /// The close of an inquiry: a yes at a price, a no, or its expiry.
+    /// The close of an inquiry: a yes at a price, a no, or its expiry. A
+    /// provider who takes back a yes closes it again, and the later one stands.
     InquiryClose {
         /// `agreed`, `declined_by_buyer`, `declined_by_seller` or `expired`.
         outcome: String,
@@ -98,7 +110,8 @@ pub enum VerifiedFollowUp {
         /// The signer's clock — testimony (ADR-0022).
         closed_at: i64,
     },
-    /// One party ending a contract.
+    /// One party ending a contract. There are two when the other side was put
+    /// out while a notice ran, and the second ended the contract at once.
     ContractTermination {
         /// `buyer` or `provider`.
         terminated_by: String,
@@ -153,6 +166,7 @@ pub(crate) fn open_first(
     if kind == LISTING_KIND {
         let (listing, signer) = served.read::<Listing>(LISTING_KIND)?;
         signed_by(signer, listing.provider)?;
+        listing.validate().map_err(|_| RecordError::Malformed)?;
         return Ok(VerifiedRecord::Listing {
             id,
             provider: listing.provider.to_string(),
@@ -182,6 +196,7 @@ pub(crate) fn open_first(
     }
     let (contract, signer) = served.read::<ServiceContract>(CONTRACT_KIND)?;
     signed_by(signer, contract.buyer)?;
+    contract.validate().map_err(|_| RecordError::Malformed)?;
     let terms = contract.terms;
     Ok(VerifiedRecord::ServiceContract {
         id,
@@ -207,7 +222,8 @@ pub(crate) fn open_first(
 /// Opens one of the records the station serves in `later`. Checks, in order:
 /// `kind` is one of them; `body` is a record of that kind; `signature` verifies
 /// over it; it speaks of `record_id`, the id of the listing, inquiry or contract
-/// the caller asked for; and its signer is the side entitled to write it.
+/// the caller asked for; its signer is the side entitled to write it; and a
+/// message is one replay would keep.
 ///
 /// `provider` is the listing's, from a listing the caller has opened, and
 /// `buyer` the inquiry's or contract's, which a listing edit does not need.
@@ -262,6 +278,7 @@ pub fn signed_followup_open(
             let (message, signer) = served.read::<InquiryMessage>(MESSAGE_KIND)?;
             about(message.inquiry_id.0.to_bytes())?;
             signed_by(signer, message.sender)?;
+            message.validate().map_err(|_| RecordError::Malformed)?;
             if message.sender != provider {
                 signed_by(message.sender, buyer()?)?;
             }
@@ -328,6 +345,7 @@ fn availability(a: Availability) -> AvailabilityRecord {
     AvailabilityRecord {
         status: a.status.tag().to_string(),
         capacity: a.capacity,
+        next_slot: a.next_slot,
     }
 }
 

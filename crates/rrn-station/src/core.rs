@@ -5638,9 +5638,10 @@ impl Core {
     /// kind.
     ///
     /// An inquiry and a contract are their two parties'. A listing is read by
-    /// any paired member while it has never been edited, which is what its view
-    /// shows; its earlier versions go only to its provider and to members with
-    /// an inquiry on it.
+    /// any paired member while its signed record says only what its view says:
+    /// never edited, and no counted unit sold. After that it goes to its
+    /// provider and to members with an inquiry on it, so earlier versions and
+    /// how many were first offered stay between them.
     fn market_records(
         &self,
         member: &Address,
@@ -5661,7 +5662,11 @@ impl Core {
                 let Some(created) = history.first() else {
                     return Ok(None);
                 };
-                let readable = history.len() == 1
+                let as_the_view_shows = history.len() == 1
+                    && !rrn_marketplace::lifecycle::listing_records(&log, &listing_id, station)
+                        .map_err(internal)?
+                        .has_sold_stock();
+                let readable = as_the_view_shows
                     || created.payload.signer == *member.public_key()
                     || rrn_marketplace::inquiry::all_inquiry_records(&log, station)
                         .map_err(internal)?
@@ -5687,9 +5692,9 @@ impl Core {
                     let record = to_canonical_bytes(message.clone());
                     entries.extend(signed_by(record, &message.sender)?);
                 }
-                if let Some(close) = &records.closed {
+                let station = Address::from_public_key(*station);
+                for close in records.taken_back.iter().chain(&records.closed) {
                     let record = to_canonical_bytes(*close);
-                    let station = Address::from_public_key(*station);
                     for closer in [provider, buyer, station] {
                         if let Some(entry) = signed_by(record.clone(), &closer)? {
                             entries.push(entry);
@@ -5712,7 +5717,11 @@ impl Core {
                 }
                 let mut entries = Vec::new();
                 entries.extend(signed_by(body.to_vec(), &records.buyer())?);
-                if let Some(termination) = &records.terminated {
+                let at_once = records
+                    .left_at_once
+                    .map(|left| left.record)
+                    .filter(|record| records.terminated != Some(*record));
+                for termination in records.terminated.iter().chain(&at_once) {
                     let ender = match termination.terminated_by {
                         TerminatedBy::Buyer => records.buyer(),
                         TerminatedBy::Provider => records.provider(),
@@ -26659,6 +26668,103 @@ mod tests {
         assert_eq!(
             served_kinds(&mut core, &buyer, inquiry.0),
             ["inquiry_opened", "inquiry_message", "inquiry_closed"]
+        );
+    }
+
+    #[test]
+    fn a_listing_that_has_sold_goes_to_those_who_deal_in_it() {
+        let mut core = test_core();
+        let (provider, buyer, stranger) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let counted = channel_listing(&provider, "Eggs by the dozen");
+        let uncounted = Listing::new(
+            counted.provider,
+            counted.community.clone(),
+            counted.surface,
+            counted.category.clone(),
+            "Honey".into(),
+            counted.description.clone(),
+            counted.pricing,
+            Availability {
+                capacity: None,
+                ..counted.availability
+            },
+            counted.requirements,
+            counted.oracle_tier,
+            counted.federation_visible,
+            counted.created_at,
+            counted.expires_at,
+        )
+        .unwrap();
+        publish_by_channel(&mut core, &provider, &counted);
+        publish_by_channel(&mut core, &provider, &uncounted);
+        inquire(&mut core, &buyer, &counted);
+        let station = core.station_keypair();
+        for listing in [&counted, &uncounted] {
+            let sale = StockConsumed {
+                listing_id: listing.id,
+                tx_id: TransactionId(Hash::of(&listing.id.0.to_bytes())),
+                consumed_at: NOW,
+            };
+            append_stock_consumed(
+                &mut AppendLog::new(&core.db),
+                SignedPayload::sign(sale, &station),
+                &station.public_key(),
+                NOW,
+            )
+            .unwrap();
+        }
+
+        // The signed record still counts what was offered, so the two together
+        // would tell how many have been bought.
+        hidden_from(&mut core, &stranger, counted.id.0);
+        for who in [&provider, &buyer] {
+            assert_eq!(served_kinds(&mut core, who, counted.id.0), ["listing"]);
+        }
+        assert_eq!(
+            served_kinds(&mut core, &stranger, uncounted.id.0),
+            ["listing"]
+        );
+    }
+
+    #[test]
+    fn signed_record_serves_a_yes_and_its_take_back() {
+        let mut core = test_core();
+        let (provider, buyer) = (Keypair::generate(), Keypair::generate());
+        let (_, inquiry) = seed_agreed_inquiry(&core, &provider, &buyer);
+        close_by_channel(
+            &mut core,
+            &provider,
+            inquiry,
+            InquiryOutcome::DeclinedBySeller,
+        )
+        .unwrap();
+
+        assert_eq!(
+            served_kinds(&mut core, &buyer, inquiry.0),
+            ["inquiry_opened", "inquiry_closed", "inquiry_closed"]
+        );
+    }
+
+    #[test]
+    fn signed_record_serves_the_termination_that_ended_a_contract_at_once() {
+        let mut core = test_core();
+        let deal = running_deal(&mut core);
+        leave(&mut core, &deal, Side::Buyer);
+        core.clock.advance(100);
+        PutOut::RevokedAsFake.apply(&mut core, &deal.provider);
+        leave(&mut core, &deal, Side::Buyer);
+
+        assert_eq!(
+            served_kinds(&mut core, &deal.buyer, deal.contract_id.0),
+            [
+                "service_contract",
+                "contract_termination",
+                "contract_termination"
+            ]
         );
     }
 }

@@ -421,6 +421,16 @@ impl ListingRecords {
         self.current.clone()
     }
 
+    /// Whether any unit has been sold from a listing that counts its stock. Its
+    /// view then counts down, while its signed creation record does not.
+    pub fn has_sold_stock(&self) -> bool {
+        let counted = self
+            .current
+            .as_ref()
+            .is_some_and(|l| l.availability.capacity.is_some());
+        counted && !self.consumed.is_empty()
+    }
+
     /// Units taken by settled sales, counted over **distinct** transactions so a
     /// duplicated [`StockConsumed`] (gossip, replay) never double-counts.
     fn units_consumed(&self) -> u32 {

@@ -100,7 +100,7 @@ fn listing() -> Listing {
         Availability {
             status: AvailabilityStatus::Available,
             capacity: Some(3),
-            next_slot: None,
+            next_slot: Some(AT + 86_400),
         },
         Requirements {
             min_reputation: 0.0,
@@ -160,7 +160,11 @@ fn price(record: PricingRecord) -> Value {
 }
 
 fn available(record: AvailabilityRecord) -> Value {
-    json!({ "status": record.status, "capacity": record.capacity })
+    json!({
+        "status": record.status,
+        "capacity": record.capacity,
+        "next_slot": record.next_slot.map(|at| at.to_string()),
+    })
 }
 
 fn cadenced(record: CadenceRecord) -> Value {
@@ -377,6 +381,14 @@ fn records() -> Vec<RecordVector> {
     let contract_body = to_canonical_bytes(contract.clone());
     let mut another_payee = contract.clone();
     another_payee.provider = address("stranger");
+    // Signed as they stand, and dropped by every replay.
+    let mut negative_price = listing.clone();
+    negative_price.pricing.amount_centi = -500;
+    let negative_price = to_canonical_bytes(negative_price);
+    let mut no_periods = contract.clone();
+    no_periods.terms.duration_periods = 0;
+    let no_periods = to_canonical_bytes(no_periods);
+    let id_of = |body: &[u8]| Hash::of(body).to_bytes();
     vec![
         record_vector(
             "a listing",
@@ -420,6 +432,20 @@ fn records() -> Vec<RecordVector> {
             "buyer",
             contract.contract_id.0.to_bytes(),
         ),
+        record_vector(
+            "a listing at a price below nothing",
+            LISTING,
+            negative_price.clone(),
+            "provider",
+            id_of(&negative_price),
+        ),
+        record_vector(
+            "a contract for no periods",
+            CONTRACT,
+            no_periods.clone(),
+            "buyer",
+            id_of(&no_periods),
+        ),
     ]
 }
 
@@ -451,6 +477,13 @@ fn follow_ups() -> Vec<FollowUpVector> {
             sent_at: AT + 90,
         })
     };
+    let empty_message = to_canonical_bytes(InquiryMessage {
+        inquiry_id: opening.inquiry_id,
+        sender: address("buyer"),
+        body: " ".into(),
+        counter_offer_centi: None,
+        sent_at: AT + 90,
+    });
     let close = |outcome| {
         to_canonical_bytes(InquiryClosed {
             inquiry_id: opening.inquiry_id,
@@ -495,6 +528,13 @@ fn follow_ups() -> Vec<FollowUpVector> {
             MESSAGE,
             message("stranger"),
             "stranger",
+            inquiry_id,
+        ),
+        follow_up_vector(
+            "a message that says nothing",
+            MESSAGE,
+            empty_message,
+            "buyer",
             inquiry_id,
         ),
         follow_up_vector(
@@ -587,9 +627,12 @@ fn only_a_record_signed_by_the_side_entitled_to_it_opens() {
             "a contract that names another payee than the one asked for",
             "IdMismatch",
         ),
+        ("a listing at a price below nothing", "Malformed"),
+        ("a contract for no periods", "Malformed"),
         ("an edit another key signed", "SignerNotAuthor"),
         ("another listing's edit", "OtherRecord"),
         ("a stranger's message in the thread", "SignerNotAuthor"),
+        ("a message that says nothing", "Malformed"),
         ("a yes the buyer signed", "SignerNotAuthor"),
         ("a termination the other side signed", "SignerNotAuthor"),
     ];

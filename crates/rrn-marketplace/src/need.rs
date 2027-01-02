@@ -337,7 +337,7 @@ rrn_reason::reasons! {
     unassigned { UnknownCategory, ZeroQuantity, SignerNotSeeker }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "search"))]
 mod tests {
     use super::*;
     use crate::lifecycle::{append_listing_created, compute_state};

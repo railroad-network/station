@@ -648,6 +648,7 @@ dictionary PricingRecord {
 dictionary AvailabilityRecord {
     string status;
     u32? capacity;
+    i64? next_slot;
 };
 
 dictionary CadenceRecord {
@@ -661,7 +662,8 @@ dictionary CadenceRecord {
 // A record written after a listing, an inquiry's opening or a contract. An edit
 // replaces what it names and leaves the rest; with `expiry_changed`, a null
 // `expires_at` means none. A close's `outcome` is `agreed`,
-// `declined_by_buyer`, `declined_by_seller` or `expired`.
+// `declined_by_buyer`, `declined_by_seller` or `expired`. Their order, and
+// whether there are more, are the station's word: see src/market.rs.
 [Enum]
 interface VerifiedFollowUp {
     ListingEdit(PricingRecord? pricing, string? description, AvailabilityRecord? availability, boolean expiry_changed, i64? expires_at);
