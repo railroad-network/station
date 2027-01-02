@@ -26209,4 +26209,153 @@ mod tests {
         assert!(each * 20 < DEFAULT_WRITE_BYTES_PER_DAY, "{each}");
         assert!(all < DEFAULT_WRITE_BURST_BYTES / 2, "{all}");
     }
+
+    // --- signed records of the market ------------------------------
+
+    fn signed_record(
+        core: &mut Core,
+        who: &Keypair,
+        id: Hash,
+    ) -> Result<serde_json::Value, Refusal> {
+        let params = serde_json::json!({ "id": hex(&id.to_bytes()) });
+        core.route_channel_method(&envelope(who, "signed_record", params))
+    }
+
+    /// The kinds of a served record and of those served after it, having checked
+    /// that the first hashes to `id` and each carries its signer's signature.
+    fn served_kinds(core: &mut Core, who: &Keypair, id: Hash) -> Vec<String> {
+        let served = signed_record(core, who, id).unwrap_or_else(|e| panic!("{}", e.message()));
+        let first = unhex(served["body_hex"].as_str().unwrap()).unwrap();
+        assert_eq!(Hash::of(&first), id);
+        let later = served["later"].as_array().unwrap().iter();
+        std::iter::once(&served)
+            .chain(later)
+            .map(|record| {
+                let bytes = |field: &str| unhex(record[field].as_str().unwrap()).unwrap();
+                let signer =
+                    PublicKey::from_bytes(bytes("signer_hex").try_into().unwrap()).unwrap();
+                let signature =
+                    Signature::from_bytes(bytes("signature_hex").try_into().unwrap()).unwrap();
+                signer.verify(&bytes("body_hex"), &signature).unwrap();
+                record["kind"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("rrn.marketplace.")
+                    .trim_end_matches(".v1")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// Asserts that `who` is told of `id` exactly what they are told of an id
+    /// nobody has.
+    fn hidden_from(core: &mut Core, who: &Keypair, id: Hash) {
+        let unknown = signed_record(core, who, Hash::of(b"nobody has this")).unwrap_err();
+        let refused = signed_record(core, who, id).unwrap_err();
+        assert_eq!(
+            (refused.code(), refused.message()),
+            (unknown.code(), unknown.message())
+        );
+    }
+
+    #[test]
+    fn signed_record_serves_an_inquiry_and_a_contract_to_their_parties_alone() {
+        let mut core = test_core();
+        let (provider, buyer, stranger) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let contract_id = seed_contract(&core, &provider, &buyer);
+        let records = rrn_marketplace::contract::contract_records(
+            &AppendLog::new(&core.db),
+            &contract_id,
+            &core.station_pubkey(),
+        )
+        .unwrap()
+        .unwrap();
+        let (inquiry, contract, listing) = (
+            records.contract.inquiry_id.0,
+            contract_id.0,
+            records.listing.id.0,
+        );
+
+        for party in [&provider, &buyer] {
+            assert_eq!(
+                served_kinds(&mut core, party, inquiry),
+                ["inquiry_opened", "inquiry_closed"]
+            );
+            assert_eq!(
+                served_kinds(&mut core, party, contract),
+                ["service_contract"]
+            );
+            assert_eq!(served_kinds(&mut core, party, listing), ["listing"]);
+        }
+        hidden_from(&mut core, &stranger, inquiry);
+        hidden_from(&mut core, &stranger, contract);
+        // Anyone paired reads the listing itself, as they read its view.
+        assert_eq!(served_kinds(&mut core, &stranger, listing), ["listing"]);
+
+        let termination = ContractTermination {
+            contract_id,
+            terminated_by: TerminatedBy::Buyer,
+            requested_at: NOW,
+        };
+        submit(
+            &mut core,
+            &buyer,
+            "submit_contract_termination",
+            "signed_termination",
+            termination,
+        )
+        .unwrap();
+        assert_eq!(
+            served_kinds(&mut core, &provider, contract),
+            ["service_contract", "contract_termination"]
+        );
+        hidden_from(&mut core, &stranger, contract);
+    }
+
+    #[test]
+    fn an_edited_listings_history_goes_to_those_who_deal_in_it() {
+        let mut core = test_core();
+        let (provider, buyer, stranger) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        let listing = channel_listing(&provider, "Eggs by the dozen");
+        publish_by_channel(&mut core, &provider, &listing);
+        let inquiry = inquire(&mut core, &buyer, &listing);
+        reprice(&mut core, &provider, &listing, 700);
+
+        // Earlier versions are something the listing view never showed.
+        hidden_from(&mut core, &stranger, listing.id.0);
+        for who in [&provider, &buyer] {
+            assert_eq!(
+                served_kinds(&mut core, who, listing.id.0),
+                ["listing", "listing_updated"]
+            );
+        }
+        let answer = rrn_marketplace::inquiry::InquiryMessage {
+            inquiry_id: inquiry,
+            sender: addr_of(&provider),
+            body: "Six left.".into(),
+            counter_offer_centi: None,
+            sent_at: NOW,
+        };
+        submit(
+            &mut core,
+            &provider,
+            "submit_inquiry_message",
+            "signed_message",
+            answer,
+        )
+        .unwrap();
+        grant(&mut core, &provider, inquiry, listing.pricing.amount_centi).unwrap();
+        assert_eq!(
+            served_kinds(&mut core, &buyer, inquiry.0),
+            ["inquiry_opened", "inquiry_message", "inquiry_closed"]
+        );
+    }
 }
