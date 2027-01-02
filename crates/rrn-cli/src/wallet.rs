@@ -1625,21 +1625,18 @@ impl Wallet {
         let pin = self.pin_address()?;
         let keypair = self.unlock()?;
         let client = ChannelClient::new(url.to_string(), *pin.public_key());
-        let signed_at = now();
-        let outcome = client
-            .pair(&keypair, signed_at)
-            .await
-            .map_err(|e| match e {
-                ChannelClientError::StationMismatch { .. } => anyhow!(
+        let at = now();
+        let outcome = client.pair(&keypair, at).await.map_err(|e| match e {
+            ChannelClientError::StationMismatch { .. } => anyhow!(
                 "{}. If this wallet names the wrong station, or your community moved, see `rrn \
                  wallet station`.",
                 display::one_line(&e.to_string())
             ),
-                ChannelClientError::ClockSkew { .. } => {
-                    anyhow!("{e}. This computer says it is {}.", refused::utc(signed_at))
-                }
-                other => map_channel_error(other),
-            })?;
+            ChannelClientError::ClockSkew { .. } => {
+                anyhow!("{e}. This computer says it is {}.", refused::utc(at))
+            }
+            other => map_channel_error(other),
+        })?;
         // The pair succeeded and verified against the pin; record the URL and
         // that we are awaiting the operator's confirmation.
         self.set_meta(K_STATION_URL, url)?;
@@ -3428,7 +3425,7 @@ impl Wallet {
                 record_kind: r.record_kind.clone(),
                 what: what_was_sent(r),
                 fate: Fate::Unanswered,
-                can_still_be_admitted: None,
+                listed: None,
             })
             .collect())
     }
@@ -3470,7 +3467,7 @@ impl Wallet {
                 Some(Disposition::Refused { reason }) => Fate::Dropped(reason),
             };
             if record.dropped() {
-                record.can_still_be_admitted = refused
+                record.listed = refused
                     .iter()
                     .find(|r| r.signed.record_hash == record.record_hash)
                     .map(|r| refused_line(r, now));
@@ -5519,8 +5516,8 @@ struct Sent {
     record_kind: String,
     what: String,
     fate: Fate,
-    /// For a refused payment: how [`refused_line`] says it stands.
-    can_still_be_admitted: Option<String>,
+    /// For a refused payment, how `status` lists it.
+    listed: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -5574,8 +5571,8 @@ impl Sent {
             self.what,
             self.outcome().2
         );
-        if let Some(standing) = &self.can_still_be_admitted {
-            line.push_str(&format!("\n  {standing}"));
+        if let Some(listed) = &self.listed {
+            line.push_str(&format!("\n  {listed}"));
         }
         line
     }
