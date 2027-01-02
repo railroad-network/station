@@ -810,3 +810,13 @@ treaties end to end rather than redefine them.
 - `crates/rrn-ledger/src/{transaction,settlement,credit,tier}.rs`,
   `crates/rrn-storage/src/replay.rs`, `docs/spec/dtn-bundles.md` (refusal
   slugs)
+
+## Amended by ADR-0057 (Accepted, 2027-01-02)
+
+- §10, "sender withdraws before confirmation", applies only to a request for
+  money. A federated payment is not withdrawn.
+- A receiver's close of a federated payment is carried to the payer's home,
+  which decides. The receiver's station does not cancel on it (§5).
+- A partner station's refusal needs a station-side door of its own, and a
+  cancellation reason other than `rejected_by_receiver`, which in one community
+  always follows the receiver's signed record ([ADR-0057](0057-a-receiver-can-say-no-to-a-payment.md)).

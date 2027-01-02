@@ -1,0 +1,3 @@
+-- No table changes. From this version a member's `rrn.tx.close` can be on the
+-- log (ADR-0057). A build from before it does not know the record, so it is
+-- refused this database.

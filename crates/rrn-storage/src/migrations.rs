@@ -109,6 +109,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "ended_keys_off_the_market",
         sql: include_str!("../migrations/0017_ended_keys_off_the_market.sql"),
     },
+    Migration {
+        version: 18,
+        name: "proposal_close",
+        sql: include_str!("../migrations/0018_proposal_close.sql"),
+    },
 ];
 
 /// The newest schema version this build has.

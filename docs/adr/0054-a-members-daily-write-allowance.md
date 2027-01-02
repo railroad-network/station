@@ -152,3 +152,11 @@ A record that waits is answered `write-limit` in a receipt where its presenter
 signed it ([ADR-0053](0053-a-receipt-is-read-as-the-station-signed-it.md)), and
 `rejected` where another member did. It is not final, and `rrn wallet` keeps such
 a payment pending however the receipt reaches it. A receipt still carries no time.
+
+## Amended by ADR-0057 (Accepted, 2027-01-02)
+
+The table of what is taken out of allowance gains a row ([ADR-0057](0057-a-receiver-can-say-no-to-a-payment.md)):
+
+| Record | Out of allowance | What bounds the number of them |
+|---|---|---|
+| Close of an unconfirmed proposal | taken | one for each proposal |

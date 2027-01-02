@@ -49,6 +49,7 @@ impl Default for WriteLimits {
 pub(crate) enum MemberRecord {
     Payment,
     Confirmation,
+    ProposalClose,
     Dispute,
     DisputeResponse,
     Verdict,
@@ -86,6 +87,7 @@ impl MemberRecord {
     pub(crate) fn taken_over_allowance(self, names_certificate: impl FnOnce() -> bool) -> bool {
         match self {
             Self::Confirmation
+            | Self::ProposalClose
             | Self::Dispute
             | Self::DisputeResponse
             | Self::Verdict

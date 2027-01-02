@@ -37,6 +37,7 @@ and each record is judged on its own (ADR-0052).
 
 The format carries any signed record. The station admits only some kinds this
 way and refuses the rest `unroutable-kind`; a vouch is one it refuses.
+The station also admits a member's `rrn.tx.close` this way (ADR-0057).
 `rrn wallet` puts proposals, confirmations, votes, dispute openings and
 certificate returns in its outbox. It sends a vouch only online, so it never
 carries one (ADR-0028).
@@ -246,7 +247,7 @@ compile until it does.
 | `duplicate` | final | a record content-identical to one already on the log was re-presented as a *new* admission (distinct from the benign `known` outcome) |
 | `tier-unsupported` | final | the record's oracle tier is above what this phase admits — blocked, never clamped (ADR-0011) |
 | `not-proposed` | transient | the referenced transaction is absent from the log — e.g. a confirmation whose proposal has not been admitted yet (couriers must keep outbox order, ADR-0020 §4); it may still arrive |
-| `tx-closed` | final | a confirmation names a transaction that exists but is no longer open to confirmation — settled, cancelled, or disputed, or already confirmed where the record is not the presenter's own (see `tx-confirmed` below); a transaction never returns to the proposed state (ADR-0020 Clarification, 2026-10-13) |
+| `tx-closed` | final | a confirmation or close names a transaction that exists but is no longer open to it — settled, cancelled, or disputed, or already confirmed where the record is not the presenter's own (see `tx-confirmed` below); a transaction never returns to the proposed state (ADR-0020 Clarification, 2026-10-13) |
 | `tier2-stake` | transient | a Tier-2 confirmer does not clear the Member band past bootstrap grace |
 | `cert-misuse` | final | a cert-backed proposal is not a positive-amount spend — a payment request cannot ride an escrow (ADR-0021 §3–§4) |
 | `cert-unknown` | final | a cert-backed proposal (or return) names a certificate the station has not issued to its signer: none exists, or it is another member's (ADR-0021 §3) |
@@ -264,7 +265,7 @@ compile until it does.
 code, so a reader says about it what it says about the same refusal from a live
 method. A station gives one only where the record's signer is the member who
 presented the entry; for another member's record the outcome is the slug of the
-table above (`rejected`, or `tx-closed` for a confirmation).
+table above (`rejected`, or `tx-closed` for a confirmation or close).
 
 | slug | reason code | Final? |
 |---|---|---|

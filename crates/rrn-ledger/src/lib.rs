@@ -192,6 +192,10 @@ pub enum Error {
     /// No transaction with the given id exists in the log.
     #[error("transaction not found")]
     UnknownTransaction,
+    /// The sender of a payment tried to end it. Only its receiver can
+    /// (ADR-0057).
+    #[error("a payment cannot be taken back; its receiver can say no to it, or it expires")]
+    PaymentNotTakenBack,
     /// The transaction is already `Confirmed`, so it cannot be confirmed again or
     /// cancelled.
     #[error("transaction has already been confirmed")]
@@ -367,6 +371,7 @@ rrn_reason::reasons! {
         NotEnrolled { projected_centi } => "not_enrolled",
         AlreadyConfirmed => "already_confirmed",
         NoLongerOpen => "no_longer_open",
+        PaymentNotTakenBack => "payment_not_taken_back",
         NotConfirmed => "not_confirmed",
         NotDisputed => "not_disputed",
         DisputeWindowClosed => "dispute_window_closed",

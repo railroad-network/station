@@ -962,6 +962,23 @@ transition; the derivability of all state from the log.
   retained in the log as signed payloads; the chained, append-only structure
   preserves a tamper-evident, attributable history of who agreed to what and
   when. `settled_at` and the station signature record who settled it.
+- *Threat: a "no" nobody signed, or one signed for another.* A payer is told the
+  receiver refused a payment the receiver never refused, or someone ends a
+  payment that is not theirs to end.
+- *Mitigation:* a proposal is ended on a party's signed `rrn.tx.close`
+  (ADR-0057), appended with the station's cancellation in one batch. The signer
+  must be the named closer and a party; to anyone else the proposal does not
+  exist, so a refusal says nothing about it (ADR-0044). The receiver may close
+  any proposal made to them and the sender only a request for money, so a payer
+  cannot take a payment back. A `rejected_by_receiver` cancellation with no close
+  signed by the receiver shows in the log.
+- *Residual risk:* the station signs cancellations and can append one on its own,
+  and the payer's device does not check the receiver's signature on a close, as
+  it does not check one on a confirmation. A stolen device can refuse its owner's
+  incoming payments, as it can already spend their balance. A no frees the
+  payer's credit at once, so a member can send again and again to someone who
+  keeps refusing; only the daily write allowance (ADR-0054) slows them, and a
+  member cannot block another.
 
 #### Information disclosure
 
@@ -1169,7 +1186,9 @@ transition; the derivability of all state from the log.
   headroom. An unconfirmed proposal past its expiry (plus clock-skew
   tolerance) stops counting: the engine refuses its confirmation by the
   station's own clock past that boundary, so a counterparty who ignores a
-  proposal cannot permanently consume the sender's headroom.
+  proposal cannot permanently consume the sender's headroom. A receiver's
+  signed no (ADR-0057) releases it at once; the station takes one, and no phone
+  or wallet signs one yet.
 - *Mitigation (shipped):* **contract charges are floor-checked** (ADR-0018
   Clarification (2026-10-12) point 2). A service contract is refused at
   signing, at both doors (operator RPC and the paired-member channel), unless
@@ -1596,8 +1615,8 @@ fixtures in `tests/fixtures/cross_platform_certificates.json`.
 - *Threat: replenishment understating exposure.* If a cancelled cert-backed spend
   gave its allowance back, a spender could commit more than the cap across
   receivers who each saw a valid spend.
-- *Mitigation:* consumption is **monotone** — a cancelled or rejected cert-backed
-  spend stops counting as a pending debit but its amount stays `consumed` (derive
+- *Mitigation:* consumption is **monotone** — a cert-backed spend its receiver
+  refuses (ADR-0057) stops counting as a pending debit but its amount stays `consumed` (derive
   only ever adds; the cancellation path never subtracts). So the cap is never
   spendable beyond its total. The committed position still drops on
   the cancel (the pending debit is gone), so headroom is not double-charged; the
@@ -2459,7 +2478,9 @@ it (ADR-0042 §2). *Residual:* a receiver who hands over goods against a note is
 trusting the payer. *Residual:* a note is a member-signed proposal, so whoever
 holds it can deliver it. The payment also stays signed when the receiver declines
 the note: a payer who then pays another way, or pays again after losing the
-wallet, can pay twice if the receiver confirms both.
+wallet, can pay twice if the receiver confirms both. A signed no (ADR-0057) ends
+that once the note and the no have both reached the station. Until the note
+reaches it, its payer can void it by using its number for another record.
 
 #### CLI member wallet (`rrn wallet`, ADR-0028)
 

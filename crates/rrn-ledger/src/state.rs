@@ -63,7 +63,8 @@ pub enum CancelReason {
 }
 
 impl CancelReason {
-    fn tag(self) -> &'static str {
+    /// The reason as the record and the member channel spell it.
+    pub fn tag(self) -> &'static str {
         match self {
             CancelReason::Expired => "expired",
             CancelReason::WithdrawnBySender => "withdrawn_by_sender",
@@ -93,8 +94,8 @@ impl TryFrom<CBOR> for CancelReason {
     }
 }
 
-/// The log record a cancellation appends. Signed by the station (no transacting
-/// party is necessarily present to withdraw/reject, and expiry is automatic).
+/// The log record a cancellation appends. Signed by the station; where a party
+/// asked for it, their own signed record is appended with it (ADR-0057).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CancellationRecord {
     /// The proposal being cancelled.
@@ -1052,10 +1053,8 @@ impl LedgerSnapshot {
         station: &PublicKey,
     ) -> Result<()> {
         let stored = &entry.payload;
-        // The station signs cancellations (no party need be present to
-        // withdraw/reject, and expiry is automatic). A cancellation signed by
-        // any other key is a forgery and is skipped, leaving the state
-        // unchanged.
+        // The station signs cancellations. One signed by any other key is a
+        // forgery and is skipped, leaving the state unchanged.
         if stored.signer != *station {
             return Ok(());
         }

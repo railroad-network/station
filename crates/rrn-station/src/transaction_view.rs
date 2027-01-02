@@ -127,6 +127,15 @@ pub(crate) fn row_for(
         return None;
     };
 
+    let (cancel_reason, cancelled_at) = match state {
+        TransactionState::Cancelled {
+            reason,
+            cancelled_at,
+            ..
+        } => (Some(reason.tag().to_string()), Some(*cancelled_at)),
+        _ => (None, None),
+    };
+
     let (state_str, confirmed_at, settled_at) = match state {
         TransactionState::Proposed { .. } => ("pending", None, None),
         TransactionState::Confirmed { confirmation, .. } => {
@@ -177,6 +186,8 @@ pub(crate) fn row_for(
         // event (events.rs) leaves it `None` and the phone's refetch supplies it.
         settle_by: None,
         settled_at,
+        cancel_reason,
+        cancelled_at,
         nonce: proposal.nonce,
     })
 }

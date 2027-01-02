@@ -26,7 +26,7 @@ root workspace); it never builds under `cargo build --workspace` on stable.
 | `canonical_roundtrip` | `from_canonical_bytes::<CBOR>` against arbitrary bytes (dCBOR decode).        |
 | `hash_chain`          | Folding an arbitrary sequence of buffers through `Hash::of(prev ‖ next)`.     |
 | `log_replay`          | Arbitrary signed buffers through `AppendLog::append_raw` → `verify_chain` → `replay_log` (the re-chaining + replay/derivation path). |
-| `state_machine`       | A fuzz-driven script of `submit_proposal` / `submit_confirmation` / `settle` / `cancel_proposal` against a real in-memory ledger, with amount/nonce/timestamps from the input (integer-overflow hunting in balance + window math). |
+| `state_machine`       | A fuzz-driven script of `submit_proposal` / `submit_confirmation` / `settle` / `close_proposal` against a real in-memory ledger, with amount/nonce/timestamps from the input (integer-overflow hunting in balance + window math). |
 | `shamir_reconstruct`  | Arbitrary bytes sliced into `RawShard`s and fed to `reconstruct_secret` (GF(256) interpolation, per ADR-0004). |
 | `wallet_decrypt`      | Arbitrary bytes decoded as an `EncryptedWallet`, then `decrypt` under an arbitrary passphrase. |
 | `address_parse`       | An arbitrary string parsed as an `Address` (bech32m decode + checksum + HRP + curve-point checks). |
