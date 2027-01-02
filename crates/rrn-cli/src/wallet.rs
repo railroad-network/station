@@ -3550,13 +3550,18 @@ impl Wallet {
         }
         // No prune here: the row stays until the next receipt application, so
         // a receipt saying it was admitted after all can still replace the mark.
-        if row.last_refusal_reason.is_none() {
-            // Never answered, so most likely never presented: the station has
-            // not seen this position and never will.
+        // Never answered, so most likely never presented, or left waiting for
+        // the write allowance: either way the station has not seen this
+        // position and never will.
+        let unseen = match row.last_refusal_reason.as_deref() {
+            None => Some("has had no answer from the station, so it may never have reached it"),
+            Some(WRITE_LIMIT) => Some("was waiting for room, so the station did not take it"),
+            Some(_) => None,
+        };
+        if let Some(why) = unseen {
             eprintln!(
-                "note: {short} has had no answer from the station, so it may never have \
-                 reached it. If so, its position in your chain stays empty there for good, \
-                 and `rrn wallet sync` will report a gap below your head; new records are \
+                "note: {short} {why}. If so, its position in your chain stays empty there for \
+                 good, and `rrn wallet sync` will report a gap below your head; new records are \
                  still admitted."
             );
         }
