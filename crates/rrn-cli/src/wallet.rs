@@ -101,9 +101,12 @@ use crate::wallet_guard::{
 };
 use crate::{ColorMode, Format};
 
+mod close;
 mod disputes;
 mod other_copy;
 
+pub(crate) use close::ended;
+use close::Reply;
 use disputes::WalletDisputeCmd;
 
 mod sheets;
@@ -376,7 +379,8 @@ pub enum WalletCmd {
         /// Optional memo recorded in the signed proposal.
         #[arg(long)]
         memo: Option<String>,
-        /// Spend against a held headroom certificate (id hex or prefix).
+        /// Spend against a held headroom certificate (id hex or prefix). If the
+        /// receiver says no, that part of the certificate stays used.
         #[arg(long)]
         cert: Option<String>,
         /// Override the proposal's validity window, in seconds.
@@ -446,6 +450,30 @@ pub enum WalletCmd {
         /// Sign even though the proposal debits you (a payment request).
         #[arg(long)]
         accept_debit: bool,
+    },
+    /// Say no to a payment or a payment request made to you (ADR-0057).
+    ///
+    /// The wallet checks the proposal as `confirm` does, shows who pays whom,
+    /// and asks before it signs. The other side is told that you said no and
+    /// nothing is paid. It is final. The no is queued: send it with `submit`,
+    /// or `export` and a courier.
+    Decline {
+        /// The hex transaction id. Optional with `--from` when the file carries
+        /// one payment; if given, it must match.
+        #[arg(required_unless_present = "from")]
+        tx_id: Option<String>,
+        /// Read the proposal from a carried voucher or payment note instead of
+        /// the station.
+        #[arg(long)]
+        from: Option<PathBuf>,
+    },
+    /// Take back a request for money you made, before it is confirmed (ADR-0057).
+    ///
+    /// Online only: the request is read from the station. A payment cannot be
+    /// taken back; its receiver can say no to it, or it expires.
+    TakeBack {
+        /// The hex transaction id of your request.
+        tx_id: String,
     },
     /// Cast a governance ballot.
     Vote {
@@ -771,6 +799,12 @@ async fn run_wallet_cmd(
                 )
                 .await
         }
+        WalletCmd::Decline { tx_id, from } => {
+            wallet
+                .cmd_decline(fmt, tx_id.as_deref(), from.as_deref())
+                .await
+        }
+        WalletCmd::TakeBack { tx_id } => wallet.cmd_take_back(fmt, &tx_id).await,
         WalletCmd::Vote {
             proposal_id,
             choice,
@@ -1945,6 +1979,7 @@ impl Wallet {
             }
             _ => Vec::new(),
         };
+        let ending_news = self.ending_news(&station_rows, now())?;
         if !numbering.refused.is_empty() {
             let rows = listed?;
             let settled = numbering.resolve(&StationWord {
@@ -2033,6 +2068,7 @@ impl Wallet {
                  attempt to fill the gap. New records still admit."
             ));
         }
+        text.push_str(&ending_news.text());
         let waiting_payments = match self.owes_other_copy_warning()? {
             true => Some(self.waiting_payments(&station_rows)?),
             false => None,
@@ -2082,9 +2118,11 @@ impl Wallet {
                 "blocked": blocked,
                 "other_copy": other_copy,
                 "waiting_payments": waiting_payments.unwrap_or_default(),
+                "ended": ending_news.json,
             }),
             |_| Ok(text),
         )?;
+        self.told_of_endings(&ending_news)?;
         // Last, once it has been printed.
         if other_copy.is_some() {
             if from_writer {
@@ -2378,6 +2416,12 @@ impl Wallet {
             bail!("not signed: this is the refused payment over again; run the command again");
         }
 
+        if proposal.cert_id.is_some() {
+            eprintln!(
+                "If they say no, this part of the certificate stays used; ask for a new one \
+                 when you are online."
+            );
+        }
         let signed = SignedProposal::sign(proposal.clone(), &keypair);
         let prop_env = signed_record_envelope(&signed);
         let open = self.open_payments(&numbering, now)?;
@@ -2423,6 +2467,55 @@ impl Wallet {
         )
     }
 
+    /// The proposal `verb` answers, checked: from the station by id, or from a
+    /// carried voucher or payment note. Also whether it came from a note, and
+    /// the key if fetching it took one.
+    async fn proposal_to_answer(
+        &self,
+        verb: &str,
+        expected: Option<TransactionId>,
+        from: Option<&Path>,
+        own: &Address,
+        now: i64,
+    ) -> Result<(SignedProposal, bool, Option<Keypair>)> {
+        if let Some(path) = from {
+            let (proposal, from_note) =
+                self.read_carried_proposal(path, expected.as_ref(), own, now, verb == "confirm")?;
+            return Ok((proposal, from_note, None));
+        }
+        let id = expected.ok_or_else(|| {
+            anyhow!("give a transaction id, or --from a carried voucher or payment note")
+        })?;
+        // No paired URL: the station's copy is out of reach, so point at the
+        // carried path rather than ask for a passphrase first.
+        let offline = format!(
+            "the station is not reachable (no paired URL); {verb} from the payer's carried \
+             voucher or payment note with `rrn wallet {verb} --from <file>`"
+        );
+        let (proposal, keypair) = self.fetch_proposal(&id, &offline).await?;
+        Ok((proposal, false, Some(keypair)))
+    }
+
+    /// Reads transaction `id`'s signed proposal from the station and checks it.
+    /// The request is signed by the member key, so this unlocks the wallet.
+    async fn fetch_proposal(
+        &self,
+        id: &TransactionId,
+        offline: &str,
+    ) -> Result<(SignedProposal, Keypair)> {
+        let client = self.client().map_err(|_| anyhow!("{offline}"))?;
+        let keypair = self.unlock()?;
+        let served = self
+            .call(
+                &client,
+                &keypair,
+                "signed_record",
+                &json!({ "id": hex(&id.to_bytes()) }),
+            )
+            .await?;
+        Ok((open_served_proposal(&served, id)?, keypair))
+    }
+
     /// Confirms a proposal only after checking it: the bytes hash to the id,
     /// are a proposal signed by its sender, name this wallet as receiver, and,
     /// unless they name a certificate, are unexpired — and, for a payment
@@ -2442,38 +2535,9 @@ impl Wallet {
         let expected = tx_id
             .map(|t| parse_hash(t).map(|h| TransactionId(Hash::from_bytes(h))))
             .transpose()?;
-        // Online, the channel request itself is signed by the member key, so the
-        // wallet unlocks before the fetch; the confirmation is still signed only
-        // after the checks below.
-        let mut online_key = None;
-        let (proposal, from_note) = match from {
-            Some(path) => self.read_carried_proposal(path, expected.as_ref(), &own, now)?,
-            None => {
-                let id = expected.ok_or_else(|| {
-                    anyhow!("give a transaction id, or --from a carried voucher or payment note")
-                })?;
-                // No paired URL: the station's copy is out of reach, so point at
-                // the carried path rather than ask for a passphrase first.
-                let client = self.client().map_err(|_| {
-                    anyhow!(
-                        "the station is not reachable (no paired URL); confirm from the \
-                         payer's carried voucher or payment note with `rrn wallet confirm \
-                         --from <file>`"
-                    )
-                })?;
-                let keypair = self.unlock()?;
-                let served = self
-                    .call(
-                        &client,
-                        &keypair,
-                        "signed_record",
-                        &json!({ "id": hex(&id.to_bytes()) }),
-                    )
-                    .await?;
-                online_key = Some(keypair);
-                (open_served_proposal(&served, &id)?, false)
-            }
-        };
+        let (proposal, from_note, online_key) = self
+            .proposal_to_answer("confirm", expected, from, &own, now)
+            .await?;
         let p = &proposal.payload;
         if p.receiver != own {
             bail!("this proposal is not addressed to you");
@@ -2506,6 +2570,7 @@ impl Wallet {
         // Confirming a payment request pays its sender under their number, so
         // only confirming the same request again excludes a refused payment.
         let request_id = hex(&p.id.to_bytes());
+        self.stop_if_answered(&request_id, Reply::No)?;
         let mut pays = Vec::new();
         if p.amount_centi < 0 {
             let sender = p.sender.to_string();
@@ -2677,6 +2742,7 @@ impl Wallet {
         expected: Option<&TransactionId>,
         own: &Address,
         now: i64,
+        confirming: bool,
     ) -> Result<(SignedProposal, bool)> {
         let raw = read_carried_file(path)?;
         let mut whole_delivery = SealedDelivery::parse(raw.clone()).is_ok();
@@ -2723,7 +2789,7 @@ impl Wallet {
         if found.is_empty() {
             bail!("no voucher or payment note found in {}", path.display());
         }
-        self.open_carried(found, expected, own, now)
+        self.open_carried(found, expected, own, now, confirming)
     }
 
     /// Picks the payment `expected` (or the only one) and opens its proposal. A
@@ -2735,6 +2801,7 @@ impl Wallet {
         expected: Option<&TransactionId>,
         own: &Address,
         now: i64,
+        confirming: bool,
     ) -> Result<(SignedProposal, bool)> {
         let mut opened = Vec::new();
         for (proposal, cert) in found {
@@ -2776,7 +2843,7 @@ impl Wallet {
                     verdict.slug()
                 )
             })?;
-        if expired {
+        if expired && confirming {
             eprintln!(
                 "warning: this voucher's certificate expired {}. The station takes a payment for \
                  a delivery grace after that, which this wallet cannot know, so it may refuse \
@@ -2784,8 +2851,10 @@ impl Wallet {
                 refused::utc(cert.payload.expires_at)
             );
         }
-        for line in crate::paper::certificate_limit_note(cert.payload.cap_centi) {
-            eprintln!("{line}");
+        if confirming {
+            for line in crate::paper::certificate_limit_note(cert.payload.cap_centi) {
+                eprintln!("{line}");
+            }
         }
         Ok((proposal, false))
     }
@@ -3699,7 +3768,8 @@ impl Wallet {
         crate::emit(fmt, &v, |v| {
             let rows: Vec<rrn_station::rpc::TransactionRow> =
                 serde_json::from_value(v["transactions"].clone()).context("decode transactions")?;
-            Ok(crate::render_transactions(&rows, color))
+            Ok(crate::render_transactions(&rows, now(), color)
+                + &close::waiting_for_you(&rows, now()))
         })
     }
 
@@ -3920,6 +3990,10 @@ impl Wallet {
             .filter_map(|o| carried.get(&o.record_hash.to_bytes()))
             .map(|p| hex(&p.id.to_bytes()))
             .collect();
+        let closes: std::collections::HashMap<[u8; 32], String> = rows
+            .iter()
+            .filter_map(|r| Some((r.record_hash, close::closed_id(r)?)))
+            .collect();
         let positions: std::collections::HashMap<[u8; 32], u64> =
             rows.iter().map(|r| (r.record_hash, r.position)).collect();
         let kind_of: std::collections::HashMap<[u8; 32], String> = rows
@@ -4113,7 +4187,17 @@ impl Wallet {
                     if matched && pending_before.contains(&record_hash) {
                         applied += 1;
                         if let Disposition::Refused { reason } = outcome.disposition {
-                            if let Some(words) = next_step(reason) {
+                            if let Some(tx_id) = closes.get(&record_hash) {
+                                eprintln!(
+                                    "{}: your no or take-back of {tx_id} was not taken ({}): \
+                                     {}. `rrn wallet transactions` shows how it stands.",
+                                    short_hex(&record_hash),
+                                    reason.as_slug(),
+                                    close::refused_words(reason)
+                                        .or_else(|| next_step(reason))
+                                        .unwrap_or("this delivery of it was refused")
+                                );
+                            } else if let Some(words) = next_step(reason) {
                                 eprintln!(
                                     "{}: refused ({}): {words}",
                                     short_hex(&record_hash),
@@ -5847,7 +5931,11 @@ fn confirm_summary(p: &TransactionProposal) -> String {
             fmt_commons(p.amount_centi.saturating_abs()),
             p.sender
         ),
-        1 => format!("{} pays you {}", p.sender, fmt_commons(p.amount_centi)),
+        1 => format!(
+            "{} pays you {}\n  accept before you hand anything over",
+            p.sender,
+            fmt_commons(p.amount_centi)
+        ),
         _ => format!("{}: no money moves (0.00)", p.sender),
     };
     format!(

@@ -1187,8 +1187,8 @@ transition; the derivability of all state from the log.
   tolerance) stops counting: the engine refuses its confirmation by the
   station's own clock past that boundary, so a counterparty who ignores a
   proposal cannot permanently consume the sender's headroom. A receiver's
-  signed no (ADR-0057) releases it at once; the station takes one, and no phone
-  or wallet signs one yet.
+  signed no (ADR-0057) releases it at once. `rrn wallet decline` signs one; the
+  phone app does not yet.
 - *Mitigation (shipped):* **contract charges are floor-checked** (ADR-0018
   Clarification (2026-10-12) point 2). A service contract is refused at
   signing, at both doors (operator RPC and the paired-member channel), unless
@@ -2481,6 +2481,16 @@ the note: a payer who then pays another way, or pays again after losing the
 wallet, can pay twice if the receiver confirms both. A signed no (ADR-0057) ends
 that once the note and the no have both reached the station. Until the note
 reaches it, its payer can void it by using its number for another record.
+
+*Threat: a no signed over the wrong payment, or both answers to one.*
+*Mitigation:* `rrn wallet decline` signs only over a proposal it checked as
+`confirm` does, addressed to the member, and `take-back` only over a request the
+member sent, so the wallet never signs a close of its member's own payment. Both
+ask first. The wallet refuses to sign a yes while it holds a no to the same
+proposal, queued or delivered, and the reverse. *Residual:* that check reads
+this home's outbox alone. Another copy of the key, or a copy of an abandoned
+answer that was already carried, can still deliver the other one, and the first
+the station admits stands.
 
 #### CLI member wallet (`rrn wallet`, ADR-0028)
 

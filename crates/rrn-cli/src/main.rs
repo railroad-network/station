@@ -957,7 +957,7 @@ async fn run(cli: Cli) -> Result<()> {
             let v = client.call("transactions", params).await?;
             emit(fmt, &v, |v| {
                 let r: TransactionsResult = parse(v)?;
-                Ok(render_transactions(&r.transactions, color))
+                Ok(render_transactions(&r.transactions, unix_now(), color))
             })
         }
         Command::Vouch { subject, statement } => {
@@ -2589,10 +2589,17 @@ fn render_my_listings(listings: &serde_json::Value, color: ColorMode) -> String 
         .join("\n")
 }
 
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// Renders `transactions` rows: id, state, the amount signed relative to the
 /// viewer, the counterparty, and — for a marketplace payment — the listing it
 /// settled (falling back to the memo). One greppable line each.
-fn render_transactions(rows: &[TransactionRow], color: ColorMode) -> String {
+fn render_transactions(rows: &[TransactionRow], now: i64, color: ColorMode) -> String {
     if rows.is_empty() {
         return "no transactions".to_string();
     }
@@ -2607,10 +2614,20 @@ fn render_transactions(rows: &[TransactionRow], color: ColorMode) -> String {
                 .clone()
                 .or_else(|| r.memo.clone())
                 .unwrap_or_default();
+            let ending = wallet::ended(r, now);
+            let state = match ending {
+                Some(how) => how.state(),
+                None => &r.state,
+            };
+            let by = match ending.and_then(|how| how.by_me(r)) {
+                Some(true) => "  (by you)",
+                Some(false) => "  (by them)",
+                None => "",
+            };
             format!(
-                "{}  {:<9} {:>14}  {}  {}",
+                "{}  {:<9} {:>14}  {}  {}{by}",
                 paint(color, DIM, &short),
-                r.state,
+                state,
                 fmt_commons(r.amount_centi),
                 paint(color, DIM, &party),
                 paint(color, BOLD, &for_),
@@ -3010,10 +3027,7 @@ fn parse_when(s: &str) -> Result<i64> {
         let days: i64 = days
             .parse()
             .with_context(|| format!("invalid day offset {s:?}"))?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let now = unix_now();
         return days
             .checked_mul(86_400)
             .and_then(|offset| now.checked_add(offset))
@@ -3528,7 +3542,7 @@ mod tests {
             "no needs announced"
         );
         assert_eq!(
-            render_transactions(&[], ColorMode::Never),
+            render_transactions(&[], 0, ColorMode::Never),
             "no transactions"
         );
     }
@@ -3556,7 +3570,7 @@ mod tests {
             nonce: 0,
         };
         // The resolved listing title wins over the memo.
-        let with_title = render_transactions(std::slice::from_ref(&base), ColorMode::Never);
+        let with_title = render_transactions(std::slice::from_ref(&base), 0, ColorMode::Never);
         assert!(with_title.contains("Fresh eggs"), "{with_title}");
         assert!(with_title.contains("-4.00 Commons"), "{with_title}");
         assert!(with_title.contains("abcdef012345"), "{with_title}");
@@ -3568,7 +3582,7 @@ mod tests {
             memo: Some("lunch".into()),
             ..base
         };
-        let out = render_transactions(&[direct], ColorMode::Never);
+        let out = render_transactions(&[direct], 0, ColorMode::Never);
         assert!(out.contains("lunch"), "{out}");
     }
 

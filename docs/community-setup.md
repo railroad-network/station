@@ -692,6 +692,19 @@ credit (§6.1).
 A certificate payment confirmed from its voucher travels with the confirmation,
 so it reaches the station even if the payer never delivers it (§6.1).
 That is not a revocation: a copy already carried can still be admitted.
+
+To refuse a payment or a request, say no to it:
+
+```sh
+rrn wallet decline <tx_id>                        # or: decline --from note.txt
+rrn wallet submit                                 # or export, and have it carried
+```
+
+It shows who pays whom and asks before it signs. Nothing is paid, the other
+member sees it in `sync` and `transactions`, and it cannot be undone. A member
+takes back a request of their own with `rrn wallet take-back <tx_id>`. A payment
+cannot be taken back by the member who made it. The phone app cannot say no yet.
+
 Before upgrading a station whose log already holds a certificate return or an
 unconfirmed certificate-backed payment, check that each such certificate has
 passed its expiry plus the delivery grace (`[credit]
