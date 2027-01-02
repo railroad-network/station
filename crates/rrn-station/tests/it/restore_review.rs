@@ -265,10 +265,13 @@ async fn a_restore_marks_what_a_money_only_pairing_would_lose() {
         .await
         .unwrap();
     running.station.shutdown().await;
-    let said = run(&dir, &["restore", paying_out, "--force"]);
-    assert!(said.contains("money only"), "{said}");
-    assert!(said.contains("was revoked as fake"), "{said}");
-    assert!(said.contains("--revoke-fake"), "{said}");
+    // A restore repeated before it is confirmed still says so.
+    for _ in 0..2 {
+        let said = run(&dir, &["restore", paying_out, "--force"]);
+        assert!(said.contains("money only"), "{said}");
+        assert!(said.contains("was revoked as fake"), "{said}");
+        assert!(said.contains("--revoke-fake"), "{said}");
+    }
 }
 
 #[test]

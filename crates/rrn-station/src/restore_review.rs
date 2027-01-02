@@ -62,7 +62,11 @@ impl ShutOut {
     fn merge(&mut self, other: ShutOut) {
         self.unpaired |= other.unpaired;
         self.money_only |= other.money_only;
-        self.ended = other.ended.or(self.ended);
+        // A restore brings back the retirement under a fake revocation, and
+        // the files it leaves then show only that.
+        if !matches!(self.ended, Some(Ending::RevokeFake)) {
+            self.ended = other.ended.or(self.ended);
+        }
     }
 }
 
