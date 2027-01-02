@@ -1483,8 +1483,9 @@ pub struct GovEmergencyStatusResult {
     /// The first emergency in force, if one holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<EmergencyStatus>,
-    /// Every emergency in force: more than one can be, and ending one leaves
-    /// the others.
+    /// Every emergency in force, in the order they took force: more than one
+    /// can be, ending one leaves the others, and a request to end is taken for
+    /// the first.
     #[serde(default)]
     pub in_force: Vec<EmergencyStatus>,
     /// Declarations that still want signatures.

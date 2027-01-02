@@ -4108,12 +4108,13 @@ then lapses* — and withhold every adjacent one.
 - *Information disclosure — who has signed a request that waits.* A paired member
   is shown who asked and how many have signed, not who (ADR-0056), so nobody is
   pressed for not having signed. `signed_record` serves no co-signature, and of
-  the requests to end one emergency only the first, besides the reader's own.
-  Names are shown once it is in force. *Residual:* whoever runs the station can
-  read the log; the operator's report names the signers of a declaration that
-  expired or was refused; and a member who co-signs a second member's request to
-  end, guessing that it exists, learns from its being taken that it does, at the
-  price of signing to end.
+  the requests to end one emergency only the first, besides the reader's own;
+  the live co-sign method answers any other as one it has never seen. Names are
+  shown once it is in force. *Residual:* whoever runs the station can read the
+  log; the operator's report names the signers of a declaration that expired or
+  was refused; and a voter who carries a co-signature of a second member's
+  request to end, guessing that it exists, learns from its being taken while the
+  emergency is in force that it does. It counts toward ending.
 - *Tampering — a durable measure from a fast vote.* An `Emergency` measure's
   `expires_at` is bounded and **enforced**: refused at admission with no emergency
   in force, if it is not after its own vote closes, or if it exceeds the

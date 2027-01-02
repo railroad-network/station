@@ -1346,7 +1346,7 @@ impl Core {
             bootstrap_in_grace: established < threshold,
             established_members: established as u64,
             grace_threshold: threshold as u64,
-            emergency: self.active_emergency_status(self.clock.now())?,
+            emergency: self.active_emergency_status()?,
         })
     }
 
@@ -1427,7 +1427,7 @@ impl Core {
             community: VOUCH_COMMUNITY.to_string(),
             bootstrap_in_grace: established < threshold,
             established_members: established as u64,
-            emergency: self.active_emergency_status(self.clock.now())?,
+            emergency: self.active_emergency_status()?,
             connectivity: rpc::ConnectivityBlock {
                 role: self.role.as_str().to_string(),
                 peers,
@@ -3848,7 +3848,8 @@ impl Core {
     /// The active emergency, if one holds now, in the banner shape (for `status`
     /// and `whoami`). Scans the derived timeline with the inclusive `is_active_at`
     /// state predicate so the banner appears from the activation instant.
-    fn active_emergency_status(&self, now: i64) -> Result<Option<rpc::EmergencyStatus>, Refusal> {
+    fn active_emergency_status(&self) -> Result<Option<rpc::EmergencyStatus>, Refusal> {
+        let now = self.admission_instant().map_err(internal)?;
         Ok(
             emergency::emergency_timeline(&self.db, self.wallet.address.public_key())
                 .map_err(internal)?
@@ -3917,17 +3918,18 @@ impl Core {
             now,
         )
         .map_err(governance_write_err)?;
-        let active = self.declaration_active_now(declaration_hash, now)?;
+        let active = self.declaration_active_now(declaration_hash)?;
         ok(&rpc::GovEmergencyActionResult {
             declaration_hash: declaration_hash.to_string(),
             active,
         })
     }
 
-    /// Whether the emergency for `declaration_hash` is in force as of `now`, using the
+    /// Whether the emergency for `declaration_hash` is in force now, using the
     /// inclusive `is_active_at` state predicate so the crossing action reports it
     /// active on its own tick (see `emergency_status`).
-    fn declaration_active_now(&self, declaration_hash: Hash, now: i64) -> Result<bool, Refusal> {
+    fn declaration_active_now(&self, declaration_hash: Hash) -> Result<bool, Refusal> {
+        let now = self.admission_instant().map_err(internal)?;
         Ok(
             emergency::emergency_timeline(&self.db, self.wallet.address.public_key())
                 .map_err(internal)?
@@ -3961,7 +3963,7 @@ impl Core {
             now,
         )
         .map_err(governance_write_err)?;
-        let active = self.declaration_active_now(target, now)?;
+        let active = self.declaration_active_now(target)?;
         ok(&rpc::GovEmergencyActionResult {
             declaration_hash: target.to_string(),
             active,
@@ -3994,7 +3996,7 @@ impl Core {
             now,
         )
         .map_err(governance_write_err)?;
-        let active = self.declaration_active_now(declaration_hash, now)?;
+        let active = self.declaration_active_now(declaration_hash)?;
         ok(&rpc::GovEmergencyActionResult {
             declaration_hash: lapse_hash.to_string(),
             active,
@@ -4003,7 +4005,7 @@ impl Core {
 
     /// `governance_emergency_status` for `reader`.
     fn m_governance_emergency_status(&self, reader: Address) -> Result<serde_json::Value, Refusal> {
-        let now = self.clock.now();
+        let now = self.admission_instant().map_err(internal)?;
         let station = self.wallet.address.public_key();
         let mut history = Vec::new();
         let mut in_force = Vec::new();
@@ -4619,7 +4621,7 @@ impl Core {
         let mut log = AppendLog::new(&self.db);
         emergency::append_declaration(&mut log, signed, &self.db, &station, now)
             .map_err(governance_write_err)?;
-        let progress = self.emergency_progress(declaration_hash, now)?;
+        let progress = self.emergency_progress(declaration_hash)?;
         Ok(serde_json::json!({
             "declaration_hash": progress.declaration_hash.to_string(),
             "signed": progress.signed,
@@ -4640,12 +4642,20 @@ impl Core {
             return Err(invalid_params("co-signer is not the authenticated mobile"));
         }
         let target = signed.payload.declaration_hash;
+        // Any other answer would say that a hidden request exists. A carried
+        // co-signature is still taken, and counts with the rest (ADR-0023).
+        let member = Address::from_public_key(envelope.signer);
+        if emergency::lapse_is_hidden(&self.db, &target, &member).map_err(internal)? {
+            return Err(governance_write_err(
+                emergency::EmergencyError::UnknownTarget(target),
+            ));
+        }
         let now = self.clock.now();
         let station = self.station_keypair();
         let mut log = AppendLog::new(&self.db);
         emergency::append_cosign(&mut log, signed, &self.db, &station, now)
             .map_err(governance_write_err)?;
-        let progress = self.emergency_progress(target, now)?;
+        let progress = self.emergency_progress(target)?;
         Ok(serde_json::json!({
             "declaration_hash": progress.declaration_hash.to_string(),
             "signed": progress.signed,
@@ -4672,7 +4682,7 @@ impl Core {
         let mut log = AppendLog::new(&self.db);
         emergency::append_lapse(&mut log, signed, &self.db, station, now)
             .map_err(governance_write_err)?;
-        let progress = self.emergency_progress(lapse_hash, now)?;
+        let progress = self.emergency_progress(lapse_hash)?;
         Ok(serde_json::json!({
             "lapse_hash": lapse_hash.to_string(),
             "signed": progress.signed,
@@ -4682,7 +4692,8 @@ impl Core {
     }
 
     /// How far a declaration or lapse this station just took part in has got.
-    fn emergency_progress(&self, target: Hash, now: i64) -> Result<emergency::Progress, Refusal> {
+    fn emergency_progress(&self, target: Hash) -> Result<emergency::Progress, Refusal> {
+        let now = self.admission_instant().map_err(internal)?;
         emergency::progress(&self.db, &target, now, self.wallet.address.public_key())
             .map_err(internal)?
             .ok_or_else(|| internal("an admitted emergency record is not on the log"))
@@ -5451,7 +5462,7 @@ impl Core {
                     && self.may_read_evidence(&EquivocationId(Hash::from_bytes(id)), &member)?
             }
             KIND_EMERGENCY_LAPSE => {
-                emergency::lapse_is_readable(&self.db, &Hash::from_bytes(id), &member)
+                !emergency::lapse_is_hidden(&self.db, &Hash::from_bytes(id), &member)
                     .map_err(internal)?
             }
             _ => true,

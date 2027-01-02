@@ -1675,9 +1675,9 @@ pub fn progress(
         .transpose()
 }
 
-/// Whether `reader` may be served the lapse `lapse_hash`. A second member's
-/// request to end is their signature, so it is named to them alone.
-pub fn lapse_is_readable(
+/// Whether `lapse_hash` is a request to end that `reader` is not shown. A second
+/// member's request is their signature, so it is shown to them alone.
+pub fn lapse_is_hidden(
     db: &Database,
     lapse_hash: &Hash,
     reader: &Address,
@@ -1686,9 +1686,9 @@ pub fn lapse_is_readable(
     let Some((lapse, _)) = find_lapse(&log, lapse_hash)? else {
         return Ok(false);
     };
-    Ok(lapse.author == *reader
-        || first_lapse(&log, &lapse.declaration_hash)?
-            .is_some_and(|(first, _)| first.hash() == *lapse_hash))
+    Ok(lapse.author != *reader
+        && first_lapse(&log, &lapse.declaration_hash)?
+            .is_none_or(|(first, _)| first.hash() != *lapse_hash))
 }
 
 // --- Derived accountability report (ADR-0023 §6) ----------------------------

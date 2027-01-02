@@ -40,11 +40,15 @@ before its own vote did, and so never be in force.
    taken back (ADR-0044 gives jurors the same). The text is read from the signed
    record alone, which `signed_record` serves. Raising a request to end an
    emergency is signing it, so the first request for an emergency is the one
-   listed and served, and a later member's own request is served to them alone.
-   A co-signature is never served.
+   listed and served, and a later member's own request is served to them alone,
+   and co-signed live by them alone. A co-signature is never served. A carried
+   co-signature of any request is still taken, and counts with the rest
+   (ADR-0023, clarification of 2026-09-10).
 
-3. **Every emergency in force is listed.** Two requests for one crisis can both
-   take force, and ending one leaves the other.
+3. **Every emergency in force is listed**, in the order they took force. Two
+   requests for one crisis can both take force, and ending one leaves the other.
+   A request to end is taken for the first listed, so the later one is ended
+   after it (ADR-0023, clarification of 2026-09-10).
 
 4. **An emergency measure is admitted only while an emergency is in force**, and
    is refused otherwise. The refusal is not final: the same signed record is

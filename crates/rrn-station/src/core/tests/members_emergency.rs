@@ -632,3 +632,54 @@ fn only_the_signer_sends_a_live_emergency_record_and_a_replica_takes_none() {
         assert_eq!(refused.code(), rpc::READ_REPLICA, "{method}");
     }
 }
+
+#[test]
+fn a_co_signature_does_not_say_who_else_asked_to_end() {
+    let (mut core, f) = founded(5);
+    let hash = declared_by(&mut core, &f[..4], "storm");
+    ask_to_end(&mut core, &f[0], hash).unwrap();
+    ask_to_end(&mut core, &f[1], hash).unwrap();
+    let request_of = |k: &Keypair| {
+        EmergencyLapse {
+            declaration_hash: hash,
+            author: address(k),
+        }
+        .hash()
+    };
+    let newcomer = Keypair::generate();
+    // f[1] did ask and f[2] did not; a probe cannot tell them apart.
+    let probe = |core: &mut Core, who: &Keypair| {
+        for asker in [&f[1], &f[2]] {
+            let target = request_of(asker);
+            let refused = sign(core, who, target).expect_err("not shown, not signed");
+            assert_eq!(
+                refused.message(),
+                format!("no emergency declaration/lapse {target} on this log")
+            );
+        }
+    };
+    probe(&mut core, &newcomer);
+    sign(&mut core, &f[2], request_of(&f[0])).unwrap();
+    probe(&mut core, &f[2]);
+    sign(&mut core, &f[3], request_of(&f[0])).unwrap();
+    probe(&mut core, &newcomer);
+    probe(&mut core, &f[4]);
+}
+
+#[test]
+fn a_station_clock_behind_its_log_still_shows_what_is_in_force() {
+    let (mut core, f) = founded(5);
+    let hash = declared_by(&mut core, &f[..3], "storm");
+    core.clock.set(core.clock.now() - 60);
+
+    assert_eq!(sign(&mut core, &f[3], hash).unwrap()["active"], json!(true));
+    let seen = status(&mut core, &f[4]);
+    assert_eq!(seen["in_force"].as_array().unwrap().len(), 1);
+    assert_eq!(seen["active"]["declaration_hash"], hash.to_string());
+    let whoami = ask(&mut core, &f[4], "whoami", json!({})).unwrap();
+    assert_eq!(whoami["emergency"]["active"], json!(true));
+
+    ask_to_end(&mut core, &f[4], hash).unwrap();
+    let waiting = &status(&mut core, &f[0])["waiting_endings"];
+    assert_eq!(waiting.as_array().unwrap().len(), 1);
+}
