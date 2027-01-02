@@ -2052,6 +2052,39 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_reads_the_units_left_in_every_state() {
+        let mut listing = listing_of(&Keypair::generate());
+        listing.availability.capacity = Some(2);
+        let one_sold = vec![consumed(&listing, tx(1), WHILE_OPEN)];
+        let both_sold = vec![
+            consumed(&listing, tx(1), WHILE_OPEN),
+            consumed(&listing, tx(2), WHILE_OPEN),
+        ];
+
+        for (sales, left) in [(one_sold, 1), (both_sold, 0)] {
+            let mut records = records_with(listing.clone(), sales);
+            let units = |records: &ListingRecords, now| {
+                let state = state_of(records, now).unwrap();
+                state.listing().unwrap().availability.capacity
+            };
+            assert_eq!(units(&records, WHILE_OPEN), Some(left));
+            assert_eq!(units(&records, i64::MAX), Some(left), "past its expiry");
+            for reason in [
+                CloseReason::ProviderClosed,
+                CloseReason::ExpirationReached,
+                CloseReason::StationCleanup,
+            ] {
+                records.closed = Some(ListingClosed {
+                    listing_id: listing.id,
+                    reason,
+                    closed_at: WHILE_OPEN,
+                });
+                assert_eq!(units(&records, WHILE_OPEN), Some(left), "{reason:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_duplicate_sale_takes_no_second_unit() {
         let mut listing = listing_of(&Keypair::generate());
         listing.availability.capacity = Some(2);
