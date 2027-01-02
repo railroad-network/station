@@ -100,7 +100,7 @@ use rrn_protocol::airtime::Priority;
 use rrn_protocol::binding::{self, TransportBinding};
 use rrn_protocol::bundle::Bundle;
 use rrn_protocol::delivery::{DeliveryError, SealedAnswer, SealedDelivery};
-use rrn_protocol::outbox;
+use rrn_protocol::outbox::{self, OutboxEntry};
 use rrn_protocol::receipt::{
     self, DeliveryReceipt, Disposition, Outcome, RefusalReason, SignedReceipt,
 };
@@ -118,7 +118,7 @@ use rrn_identity::sealed::{self, SealedBox, TRANSPORT_CONTEXT};
 use crate::clock::Clock;
 use crate::contract_view;
 use crate::dispute_view;
-use crate::events::{self, EventPage};
+use crate::events::{self, EventKind, EventPage};
 use crate::gossip::WireEntry;
 use crate::governance_view;
 use crate::inquiry_view;
@@ -2211,12 +2211,14 @@ impl Core {
     fn m_marketplace_my_listings(&self) -> Result<serde_json::Value, Refusal> {
         let now = self.clock.now();
         let station = self.wallet.address.public_key();
+        let ledger = self.ledger().map_err(internal)?;
         let listings = marketplace_view::my_listings(
             &self.db,
             &self.wallet.address,
             station,
             now,
             self.listings.standing_max_age(),
+            ledger.enrollments(),
         )
         .map_err(internal)?;
         ok(&serde_json::json!({ "listings": listings }))
@@ -5502,6 +5504,7 @@ impl Core {
             "entry_hash": highest.map(|h| hex(&h.entry_hash)),
             "contiguous_position": contiguous.map(|h| h.position),
             "station_role": self.role.as_str(),
+            "money_only": self.money_only(&envelope.signer),
         }))
     }
 
@@ -5842,7 +5845,9 @@ impl Core {
             ran_short |= !funded;
             let author = entry.author.public_key().to_bytes();
             attested.push((outcomes.len(), author));
-            match self.ingest_entry(pe, funded, now)? {
+            let pays_out_only =
+                matches!(payer, Payer::Presenter(m) if self.paired.is_money_only(&m.to_string()));
+            match self.ingest_entry(pe, funded, pays_out_only, now)? {
                 EntryResult::Unnoted(reason) => {
                     if reason != RefusalReason::UnroutableKind {
                         waiting.push(record_hash);
@@ -5959,6 +5964,7 @@ impl Core {
         &self,
         pe: &Prepared,
         funded: bool,
+        pays_out_only: bool,
         now: i64,
     ) -> Result<EntryResult, BundleIngestError> {
         let internal = |e: rrn_storage::Error| BundleIngestError::Internal(e.to_string());
@@ -6006,6 +6012,9 @@ impl Core {
         // engine front door for the record's kind.
         let disposition = match held {
             Some(held) => Disposition::Known { seq: held.seq },
+            None if pays_out_only && !entry_pays_out(entry) => {
+                refused_disposition(RefusalReason::NotEnrolled)
+            }
             None => self.route_dtn_record(&pe.signed, now)?,
         };
         if !funded && matches!(disposition, Disposition::Admitted { .. }) {
@@ -7115,6 +7124,20 @@ impl Core {
         }
     }
 
+    fn money_only(&self, signer: &PublicKey) -> bool {
+        self.paired
+            .is_money_only(&Address::from_public_key(*signer).to_string())
+    }
+
+    fn serves(&self, member: &Address) -> bool {
+        let address = member.to_string();
+        self.paired.contains(&address)
+            && (!self.paired.is_money_only(&address)
+                || self
+                    .ledger()
+                    .is_ok_and(|ledger| ledger.enrollments().is_retired(member)))
+    }
+
     /// Opens, verifies, and authorizes a sealed request envelope — the auth
     /// preamble shared by `/rpc` and `/subscribe`. On success the
     /// request's transport nonce is consumed and persisted, so a replay is
@@ -7138,10 +7161,11 @@ impl Core {
         if envelope.recipient.to_bytes() != station.public_key().to_bytes() {
             return Err(ChannelError::WrongRecipient.into());
         }
-        let signer = Address::from_public_key(envelope.signer).to_string();
-        if !self.paired.contains(&signer) {
+        let member = Address::from_public_key(envelope.signer);
+        if !self.serves(&member) {
             return Err(ChannelError::NotPaired.into());
         }
+        let signer = member.to_string();
         let now = self.clock.now();
         if now.saturating_sub(envelope.timestamp).saturating_abs()
             > rpc_envelope::TIMESTAMP_SKEW_SECS
@@ -7213,7 +7237,7 @@ impl Core {
         reported: bool,
         force: bool,
     ) -> Result<Option<Vec<u8>>, ChannelError> {
-        if !self.paired.contains(&member.to_string()) {
+        if !self.serves(&member) {
             return Err(ChannelError::NotPaired);
         }
         let page = self.event_page(&member, last_seen);
@@ -7231,7 +7255,21 @@ impl Core {
         match AppendLog::new(&self.db).tail() {
             Ok(entry) => {
                 let tail = entry.map_or(0, |e| e.seq);
-                events::events_since(&self.db, member, last_seen, tail, &self.station_pubkey())
+                let mut page =
+                    events::events_since(&self.db, member, last_seen, tail, &self.station_pubkey());
+                if self.paired.is_money_only(&member.to_string()) {
+                    page.events.retain(|event| match event.kind {
+                        EventKind::ProposalReceived
+                        | EventKind::ConfirmationReceived
+                        | EventKind::Settlement
+                        | EventKind::Cancellation => true,
+                        EventKind::VouchReceived
+                        | EventKind::ListingMatch
+                        | EventKind::GovernanceProposal
+                        | EventKind::VoteNeeded => false,
+                    });
+                }
+                page
             }
             // No tail to compare the cursor with, so it stays where it is.
             Err(e) => EventPage {
@@ -7305,6 +7343,10 @@ impl Core {
                 }
                 method => read_replica_refusal(method),
             });
+        }
+        if self.money_only(&envelope.signer) && !channel_method_is_money_only_safe(&envelope.method)
+        {
+            return Err(money_only_refusal());
         }
         if let Some((record, handler)) = channel_write_method(&envelope.method) {
             return self.channel_write(record, handler, envelope);
@@ -7521,6 +7563,9 @@ impl Core {
             return Err(invalid_params(
                 "proposal sender is not the authenticated mobile",
             ));
+        }
+        if self.money_only(&envelope.signer) && !pays_out(&signed.payload, &envelope.signer) {
+            return Err(money_only_refusal());
         }
         let now = self.clock.now();
         let tx_id = signed.payload.id;
@@ -7759,12 +7804,14 @@ impl Core {
         let address = Address::from_public_key(envelope.signer);
         let now = self.clock.now();
         let station = self.wallet.address.public_key();
+        let ledger = self.ledger().map_err(internal)?;
         let listings = marketplace_view::my_listings(
             &self.db,
             &address,
             station,
             now,
             self.listings.standing_max_age(),
+            ledger.enrollments(),
         )
         .map_err(internal)?;
         Ok(serde_json::json!({ "listings": listings }))
@@ -8431,6 +8478,8 @@ impl Core {
             code: String,
             #[serde(default)]
             enroll_again: bool,
+            #[serde(default)]
+            money_only: bool,
         }
         let params: Params = parse_params(req)?;
         let address = parse_addr(&params.address)?.to_string();
@@ -8463,14 +8512,21 @@ impl Core {
         // a crash between the two leaves a member enrolled but not paired, which
         // re-pairing repairs. A replica pairs a phone only to browse, and
         // appends nothing.
-        if self.role.admits() {
+        if params.money_only {
+            self.refuse_unless_retired(&parse_addr(&pending.mobile_address)?)?;
+        } else if self.role.admits() {
             let member = parse_addr(&pending.mobile_address)?;
             self.refuse_unagreed_enrollment(&member, params.enroll_again)?;
             self.ensure_enrolled(member, EnrollmentBasis::Pairing, now)
                 .map_err(internal)?;
         }
         self.pending.remove(&address);
-        self.paired.add(pending.mobile_address.clone(), now);
+        if params.money_only {
+            self.paired
+                .add_money_only(pending.mobile_address.clone(), now);
+        } else {
+            self.paired.add(pending.mobile_address.clone(), now);
+        }
         self.paired.save().map_err(internal)?;
         ok(&serde_json::json!({
             "address": pending.mobile_address,
@@ -8488,6 +8544,7 @@ impl Core {
                 serde_json::json!({
                     "address": m.address,
                     "paired_at": m.paired_at,
+                    "money_only": m.money_only,
                 })
             })
             .collect();
@@ -8512,6 +8569,30 @@ impl Core {
     }
 
     // --- Enrollment (ADR-0038 Part A) ---------------------------------------
+
+    fn refuse_unless_retired(&self, member: &Address) -> Result<(), Refusal> {
+        if !self.role.admits() {
+            return Err(invalid_params(
+                "this station only shows records and cannot tell which keys are retired",
+            ));
+        }
+        let ledger = self.ledger().map_err(internal)?;
+        if ledger.enrollments().is_retired(member) {
+            return Ok(());
+        }
+        let why = match ended(ledger.enrollments(), member).map(|ending| ending.how) {
+            Some("revoked_fake") => {
+                "was revoked as not a real, separate person, so what it holds is nobody's own \
+                 to take out; if that was a mistake, enroll it again"
+            }
+            Some(_) => "was revoked, not retired",
+            None if ledger.is_enrolled(member) => {
+                "is enrolled: pair it as usual, or retire it first"
+            }
+            None => "was never enrolled: a pairing for money only is for a retired key",
+        };
+        Err(invalid_params(format!("{member} {why}")))
+    }
 
     /// Refuses to enroll a key whose enrollment is ended unless the operator
     /// has agreed to it: it lets every copy of the key back in (ADR-0049).
@@ -8731,6 +8812,13 @@ impl Core {
         let appended = self
             .ensure_enrolled(member, EnrollmentBasis::Operator, now)
             .map_err(internal)?;
+        // A pairing for money only was of a retired key, and does not outlast
+        // that.
+        let address = member.to_string();
+        if self.paired.is_money_only(&address) {
+            self.paired.remove(&address);
+            self.paired.save().map_err(internal)?;
+        }
         let basis = self
             .ledger()
             .map_err(internal)?
@@ -9534,6 +9622,40 @@ fn operator_method_is_replica_safe(method: &str) -> bool {
             | "dtn_answers"
             | "receipts_fetch"
     )
+}
+
+fn channel_method_is_money_only_safe(method: &str) -> bool {
+    matches!(
+        method,
+        "whoami"
+            | "balance"
+            | "transactions"
+            | "next_nonce"
+            | "outbox_head"
+            | "receipts_fetch"
+            | "submit_proposal"
+            | "bundle_submit"
+    )
+}
+
+fn pays_out(proposal: &TransactionProposal, member: &PublicKey) -> bool {
+    let own = proposal.sender == Address::from_public_key(*member);
+    let request = proposal.amount_centi <= 0;
+    let certificate_backed = proposal.cert_id.is_some();
+    own && !request && !certificate_backed
+}
+
+fn entry_pays_out(entry: &OutboxEntry) -> bool {
+    from_canonical_bytes::<TransactionProposal>(&entry.record_bytes)
+        .is_ok_and(|proposal| pays_out(&proposal, entry.author.public_key()))
+}
+
+fn money_only_refusal() -> Refusal {
+    invalid_params(
+        "this device is paired for its money only: it reads its own balance and payments and \
+         pays out what it holds",
+    )
+    .explained_by(&StationReason::MoneyOnly)
 }
 
 /// Whether a mobile-channel `method` is safe to serve on a read-replica: the
@@ -24461,6 +24583,26 @@ mod tests {
                 browsed_searched_matched(&mut core, &viewer),
                 [(); 3].map(|_| both.clone())
             );
+            let own = |core: &mut Core| {
+                let reply = ask(
+                    core,
+                    &seller,
+                    "marketplace_my_listings",
+                    serde_json::json!({}),
+                );
+                let row = reply.unwrap()["listings"][0].clone();
+                (
+                    row["state"].clone(),
+                    row["close_reason"].clone(),
+                    row["closed_at"].clone(),
+                )
+            };
+            let active = (
+                "active".into(),
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+            );
+            assert_eq!(own(&mut core), active);
 
             core.clock.advance(1);
             let before = log_len(&core);
@@ -24477,6 +24619,12 @@ mod tests {
             assert_eq!(page["state"], "closed", "{ending}");
             assert_eq!(page["close_reason"], "station_cleanup");
             assert_eq!(page["closed_at"], core.clock.now());
+            let closed = (
+                "closed".into(),
+                "station_cleanup".into(),
+                core.clock.now().into(),
+            );
+            assert_eq!(own(&mut core), closed, "{ending}");
             core.reindex_listing(&gone.id);
             assert_eq!(browsed_searched_matched(&mut core, &viewer), left);
             core.rebuild_listing_index();
@@ -24488,6 +24636,7 @@ mod tests {
                 [(); 3].map(|_| both.clone())
             );
             assert_eq!(detail_of(&mut core, &viewer, &gone)["state"], "active");
+            assert_eq!(own(&mut core), active);
         }
     }
 
@@ -24830,6 +24979,318 @@ mod tests {
         assert_eq!(shown["listings"]["total"], 51);
         assert_eq!(shown["listings"]["first"].as_array().unwrap().len(), 50);
         assert_eq!(shown["listings"]["first"][0], "Item 00");
+    }
+
+    fn pair_for_money_only(core: &mut Core, member: &Keypair) {
+        let params = money_only_confirmation(core, member);
+        call(core, "pair_confirm", params);
+    }
+
+    fn money_only_confirmation(core: &mut Core, member: &Keypair) -> serde_json::Value {
+        let code = request_pairing(core, member);
+        serde_json::json!({
+            "address": addr_of(member).to_string(), "code": code, "money_only": true,
+        })
+    }
+
+    fn confirm_by_channel(core: &mut Core, who: &Keypair, id: TransactionId) {
+        let yes = TransactionConfirmation {
+            proposal_id: id,
+            confirmer: addr_of(who),
+            confirmed_at: core.clock.now(),
+        };
+        submit(core, who, "submit_confirmation", "signed_confirmation", yes).unwrap();
+    }
+
+    fn retired_key_paired_for_money_only(core: &mut Core) -> (Keypair, Keypair) {
+        let (member, other) = (Keypair::generate(), Keypair::generate());
+        pair(core, &member);
+        pair(core, &other);
+        let paid = propose(core, &other, &member, 300, DAY);
+        confirm_by_channel(core, &member, paid.id);
+        core.clock.advance(2 * DAY);
+        assert_eq!(core.do_sweep(), 1);
+        call(core, "enroll_retire", address_of(&member));
+        call(core, "unpair", address_of(&member));
+        pair_for_money_only(core, &member);
+        (member, other)
+    }
+
+    fn marked_money_only(core: &mut Core) -> Vec<String> {
+        call(core, "list_mobiles", serde_json::json!({}))["mobiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["money_only"] == true)
+            .map(|row| row["address"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_money_only_pairing_enrolls_nothing_and_stays_so_over_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = pairing_core(&dir);
+        let (member, _) = retired_key_paired_for_money_only(&mut core);
+        assert!(!snapshot_of(&core).is_enrolled(&addr_of(&member)));
+        assert_eq!(marked_money_only(&mut core), [addr_of(&member).to_string()]);
+
+        let tail = log_len(&core);
+        core.paired = PairedMobiles::load(dir.path()).unwrap();
+        assert_eq!(core.backfill_enrollments(core.clock.now()).unwrap(), 0);
+        assert_eq!(log_len(&core), tail);
+        assert_eq!(marked_money_only(&mut core), [addr_of(&member).to_string()]);
+
+        let code = request_pairing(&mut core, &member);
+        call(
+            &mut core,
+            "pair_confirm",
+            serde_json::json!({
+                "address": addr_of(&member).to_string(), "code": code, "enroll_again": true,
+            }),
+        );
+        assert!(marked_money_only(&mut core).is_empty());
+    }
+
+    #[test]
+    fn enrolling_the_key_again_ends_its_money_only_pairing_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = pairing_core(&dir);
+        let (member, _) = retired_key_paired_for_money_only(&mut core);
+        enroll_again(&mut core, &member);
+        call(&mut core, "enroll_retire", address_of(&member));
+        assert!(!core.paired.contains(&addr_of(&member).to_string()));
+        let saved = PairedMobiles::load(dir.path()).unwrap();
+        assert!(!saved.contains(&addr_of(&member).to_string()));
+    }
+
+    #[test]
+    fn only_a_retired_key_is_paired_for_its_money_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = pairing_core(&dir);
+        let [stranger, enrolled_now, fake] = std::array::from_fn(|_| Keypair::generate());
+        enroll(&core, &enrolled_now);
+        enroll(&core, &fake);
+        call(&mut core, "enroll_revoke_fake", address_of(&fake));
+        for (who, why) in [
+            (&stranger, "was never enrolled"),
+            (&enrolled_now, "is enrolled"),
+            (&fake, "not a real, separate person"),
+        ] {
+            let tail = log_len(&core);
+            let params = money_only_confirmation(&mut core, who);
+            let refused = call_err(&mut core, "pair_confirm", params);
+            assert!(refused.message.contains(why), "{refused:?}");
+            assert!(!core.paired.contains(&addr_of(who).to_string()));
+            assert_eq!(log_len(&core), tail);
+        }
+    }
+
+    #[test]
+    fn a_money_only_device_is_served_nothing_but_paying_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = pairing_core(&dir);
+        let (member, _) = retired_key_paired_for_money_only(&mut core);
+        let tail = log_len(&core);
+        for method in [
+            "submit_confirmation",
+            "cert_request",
+            "submit_vouch",
+            "submit_listing",
+            "submit_listing_update",
+            "submit_listing_close",
+            "submit_inquiry",
+            "submit_inquiry_message",
+            "submit_inquiry_close",
+            "submit_contract",
+            "submit_contract_termination",
+            "governance_submit_proposal",
+            "governance_submit_cosign",
+            "governance_submit_vote",
+            "governance_submit_emergency_declaration",
+            "governance_submit_emergency_cosign",
+            "governance_submit_emergency_lapse",
+            "governance_submit_charter_signature",
+            "submit_dispute",
+            "submit_dispute_response",
+            "submit_verdict",
+            "submit_escalation",
+            "submit_escalation_ballot",
+            "submit_equivocation_ballot",
+            "submit_equivocation_reseat",
+            "vouch_counts",
+            "list_vouches",
+            "reputation",
+            "reputation_band",
+            "marketplace_search",
+            "marketplace_listing",
+            "marketplace_my_listings",
+            "inquiry_thread",
+            "my_inquiries",
+            "marketplace_contracts",
+            "marketplace_contract_show",
+            "signed_record",
+            "governance_emergency_status",
+            "governance_charter",
+            "governance_pending_charter",
+            "governance_proposals",
+            "governance_proposal",
+            "governance_statutes",
+            "my_cases",
+            "dispute",
+            "equivocation_cases",
+            "equivocation_case",
+        ] {
+            let outcome = ask(&mut core, &member, method, serde_json::json!({}));
+            let refused = outcome.expect_err(method);
+            assert_eq!(slug(refused), "station.money_only", "{method}");
+        }
+        assert_eq!(log_len(&core), tail);
+        for method in [
+            "whoami",
+            "balance",
+            "transactions",
+            "next_nonce",
+            "outbox_head",
+            "receipts_fetch",
+        ] {
+            let params = match method {
+                "whoami" => serde_json::Value::Null,
+                _ => serde_json::json!({}),
+            };
+            ask(&mut core, &member, method, params).expect(method);
+        }
+    }
+
+    fn signed_payment(
+        core: &Core,
+        from: &Keypair,
+        to: &Keypair,
+        amount_centi: i64,
+    ) -> SignedProposal {
+        let now = core.clock.now();
+        let nonce = core
+            .ledger()
+            .unwrap()
+            .next_nonce(&from.public_key().to_bytes());
+        let proposal = TransactionProposal::new(
+            addr_of(from),
+            addr_of(to),
+            amount_centi,
+            None,
+            nonce,
+            now,
+            now + DAY,
+        );
+        SignedProposal::sign(proposal, from)
+    }
+
+    fn send(core: &mut Core, who: &Keypair, signed: &SignedProposal) -> Result<(), &'static str> {
+        submit(
+            core,
+            who,
+            "submit_proposal",
+            "signed_proposal",
+            signed.payload.clone(),
+        )
+        .map(drop)
+        .map_err(slug)
+    }
+
+    #[test]
+    fn a_money_only_device_pays_what_it_holds_and_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = pairing_core(&dir);
+        let (member, other) = retired_key_paired_for_money_only(&mut core);
+        let request = signed_payment(&core, &member, &other, -100);
+        assert_eq!(
+            send(&mut core, &member, &request),
+            Err("station.money_only")
+        );
+        let over = signed_payment(&core, &member, &other, 400);
+        assert_eq!(send(&mut core, &member, &over), Err("ledger.not_enrolled"));
+        let all = signed_payment(&core, &member, &other, 300);
+        assert_eq!(send(&mut core, &member, &all), Ok(()));
+        let more = signed_payment(&core, &member, &other, 1);
+        assert_eq!(send(&mut core, &member, &more), Err("ledger.not_enrolled"));
+        confirm_by_channel(&mut core, &other, all.payload.id);
+        core.clock.advance(2 * DAY);
+        core.do_sweep();
+        assert_eq!(
+            balance_of(&core.db, &addr_of(&member), &core.station_pubkey()).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_money_only_device_spends_no_certificate_it_still_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = pairing_core(&dir);
+        let (member, other) = (Keypair::generate(), Keypair::generate());
+        pair(&mut core, &member);
+        pair(&mut core, &other);
+        let certificate = issue_cert_for(&core, &member, 500, core.clock.now());
+        call(&mut core, "enroll_retire", address_of(&member));
+        pair_for_money_only(&mut core, &member);
+        let now = core.clock.now();
+        let backed = cert_backed_proposal(&member, &other, 100, certificate, 0, now, now + DAY);
+        assert_eq!(send(&mut core, &member, &backed), Err("station.money_only"));
+    }
+
+    #[test]
+    fn a_money_only_devices_delivery_is_taken_only_for_its_own_payments_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = pairing_core(&dir);
+        let (member, other) = retired_key_paired_for_money_only(&mut core);
+        let asked = propose(&mut core, &other, &member, -50, DAY);
+        let yes = member_confirmation(
+            &member,
+            &SignedProposal::sign(asked, &other),
+            core.clock.now(),
+        );
+        let mine = signed_payment(&core, &member, &other, 100);
+        let theirs = signed_payment(&core, &other, &member, 100);
+        let entries = [
+            next_entry(&member, &mine),
+            next_entry(&member, &yes),
+            next_entry(&member, &theirs),
+        ];
+        let bundle = encode_bundle(&entries, core.clock.now());
+        let reply = ask(
+            &mut core,
+            &member,
+            "bundle_submit",
+            serde_json::json!({ "bundle_hex": bundle }),
+        )
+        .unwrap();
+        let receipt = unhex(reply["receipt_hex"].as_str().unwrap()).unwrap();
+        let receipt = receipt::decode_signed(&receipt).unwrap();
+        let outcomes: Vec<Disposition> = receipt
+            .payload()
+            .outcomes
+            .iter()
+            .map(|o| o.disposition)
+            .collect();
+        let refused = refused_disposition(RefusalReason::NotEnrolled);
+        assert!(
+            matches!(outcomes[0], Disposition::Admitted { .. }),
+            "{outcomes:?}"
+        );
+        assert_eq!(outcomes[1..], [refused, refused]);
+        assert!(snapshot_of(&core).get(&theirs.payload.id).is_none());
+    }
+
+    #[test]
+    fn a_money_only_device_is_pushed_nothing_about_who_vouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = pairing_core(&dir);
+        let (member, other) = retired_key_paired_for_money_only(&mut core);
+        let vouch = create_vouch(&other, &addr_of(&member), VOUCH_COMMUNITY, "hi");
+        AppendLog::new(&core.db)
+            .append(vouch, core.clock.now())
+            .unwrap();
+        let events = core.event_page(&addr_of(&member), 0).events;
+        assert!(!events.is_empty(), "its payments are still pushed");
+        assert!(events.iter().all(|e| e.kind != EventKind::VouchReceived));
     }
 
     // --- write allowance (ADR-0054) -------------------------------

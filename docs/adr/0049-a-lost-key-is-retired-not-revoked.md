@@ -237,3 +237,42 @@ contracts and standing. What is on offer is now derived from the enrollments
 too, and an older build would offer an ended key's listings again, so the schema
 version goes up with an empty migration. A replica reads nobody as ended (§8):
 it goes on showing the listings, and admits nothing.
+
+## Clarification (2027-01-01): a retired key can pay out what it holds
+
+*In force with the change that appends this section.*
+
+A person who lost a device and later rebuilt the key could move nothing on it
+once it was retired: a rebuilt wallet signs nothing before it has synced, and an
+unpaired key cannot sync. Enrolling the key again lets every copy back in with
+its credit and its vouches.
+
+1. **The operator may pair a retired key for its money only** (`station
+   pair-mobile <address> --code <code> --money-only`). It writes nothing on the
+   log and enrolls nothing, so it needs no `enroll_again`. It is refused for a
+   key that was never enrolled, that is enrolled now, or that was revoked, and on
+   a replica. A key revoked as a fake is refused because the operator has stated
+   that it is no real, separate person, so what it holds is nobody's own to take
+   out. A mistake there is put right by enrolling it again.
+2. **The member channel serves such a device its own money and nothing else:**
+   `whoami`, `balance`, `transactions`, `next_nonce`, `outbox_head` and
+   `receipts_fetch`; `submit_proposal` and `bundle_submit` for a payment the key
+   sends itself, of a positive amount and backed by no certificate; and the push
+   feed, without vouches. Every other method, and any added later, is refused
+   (`station.money_only`; in a delivery, `not-enrolled`). So through it the key
+   accepts no payment, vouches for nobody, joins no electorate or jury, does
+   nothing in the market and, held to the unenrolled floor (ADR-0038 §4), goes
+   no lower than zero.
+3. **The pairing is served only while the key is retired.** Revoking the key
+   ends its use. Enrolling it again removes it, and a later retirement does not
+   bring it back. Pairing as usual replaces it.
+4. **It restricts the channel, not the key.** What §6 says a holder of the key
+   can still do by paper, bundle or radio is unchanged.
+5. **The mark is the station's, not the log's.** The list of paired devices
+   keeps these apart from the rest, so that a build from before this reads such
+   a device as not paired. A restart keeps it. A restore brings back the list as
+   it was backed up, and its review marks a key the replaced station had paired
+   this way that would come back with a full pairing. Neither enrolls the key.
+6. **Every copy of the key can use the pairing while it stands.** Holding the
+   key proves nothing, so the operator pairs it for the person it belonged to,
+   known to them, and unpairs it once they have paid.

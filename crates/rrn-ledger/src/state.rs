@@ -430,6 +430,14 @@ impl Enrollments {
             .is_some_and(|event| event.action.is_ending())
     }
 
+    /// Whether `member`'s enrollment is ended now by a retirement, the ending
+    /// that says the key was a real person's (ADR-0049).
+    pub fn is_retired(&self, member: &Address) -> bool {
+        self.events(member)
+            .last()
+            .is_some_and(|event| event.action == EnrollmentAction::Retire)
+    }
+
     /// Whether an `ending` recorded for `member` now would take effect: an
     /// enrolled member can be revoked or retired, and a retired one revoked
     /// (ADR-0049).

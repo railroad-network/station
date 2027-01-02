@@ -1667,6 +1667,7 @@ impl Wallet {
         let contiguous = head.get("contiguous_position").and_then(|v| v.as_u64());
         let entry_hash_hex = head.get("entry_hash").and_then(|v| v.as_str());
         let from_writer = head.get("station_role").and_then(|v| v.as_str()) == Some("writer");
+        let money_only = head.get("money_only").and_then(|v| v.as_bool()) == Some(true);
 
         let station_hash: Option<[u8; 32]> = entry_hash_hex
             .and_then(rrn_station::core::unhex)
@@ -2042,7 +2043,7 @@ impl Wallet {
         }
         // 6. The cases that ask something of this member. A replica derives
         // none.
-        let read = match from_writer {
+        let read = match from_writer && !money_only {
             true => self.waiting_cases(&client, &keypair).await.ok(),
             false => None,
         };
@@ -2052,7 +2053,10 @@ impl Wallet {
             cards
         });
         if waiting.is_none() {
-            text.push_str(if from_writer {
+            text.push_str(if money_only {
+                "\nnote: your station paired this wallet for its money only: it can pay out what \
+                 you hold, and nothing else."
+            } else if from_writer {
                 "\nnote: the cases that need you could not be read; ask with `rrn wallet dispute \
                  list`."
             } else {
@@ -2065,6 +2069,7 @@ impl Wallet {
             fmt,
             &json!({
                 "waiting": waiting,
+                "money_only": money_only,
                 "station_address": self.pin_address()?.to_string(),
                 "chain_state": self.chain_state()?,
                 "unknown_reason": self.meta(K_UNKNOWN_REASON)?,
