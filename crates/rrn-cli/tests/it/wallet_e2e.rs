@@ -54,6 +54,7 @@ use rrn_storage::wallet_meta::WalletMeta;
 mod money_only;
 mod pairing_words;
 mod restore_and_vouch;
+mod say_no;
 mod submit;
 mod two_copies;
 

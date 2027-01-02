@@ -421,9 +421,8 @@ impl ListingRecords {
         self.current.clone()
     }
 
-    /// Whether any unit has been sold from a listing that counts its stock.
-    /// While it is open its view then counts down, and its signed creation
-    /// record does not.
+    /// Whether any unit has been sold from a listing that counts its stock. Its
+    /// view then counts down, and its signed creation record does not.
     pub fn has_sold_stock(&self) -> bool {
         let counted = self
             .current
@@ -975,6 +974,13 @@ fn has_expired(listing: &Listing, now: i64) -> bool {
 /// Resolves records into the state they add up to at `now`.
 fn state_of(records: &ListingRecords, now: i64) -> Option<ListingState> {
     let mut listing = records.current()?;
+    // Sales consume stock. Only a listing that *tracks* stock
+    // (goods with a capacity) is affected; a service slot or a commons offer has
+    // `capacity == None` and sells indefinitely. Taken off first, so that a
+    // closed listing reads the units left too.
+    if let Some(capacity) = listing.availability.capacity.as_mut() {
+        *capacity = capacity.saturating_sub(records.units_consumed());
+    }
     // A signed close is terminal and records *why* the listing ended, so it wins
     // over a derived sold-out: a listing closed after its expiry passed reads as
     // `Closed`, not `Expired`, and the same holds for a provider close that
@@ -986,20 +992,14 @@ fn state_of(records: &ListingRecords, now: i64) -> Option<ListingState> {
             closed_at: closed.closed_at,
         });
     }
-    // Sales consume stock. Only a listing that *tracks* stock
-    // (goods with a capacity) is affected; a service slot or a commons offer has
-    // `capacity == None` and sells indefinitely. When the last unit goes, the
-    // listing is sold out — derived here, never a stored close.
-    if let Some(capacity) = listing.availability.capacity {
-        let remaining = capacity.saturating_sub(records.units_consumed());
-        listing.availability.capacity = Some(remaining);
-        if remaining == 0 {
-            return Some(ListingState::Closed {
-                listing,
-                reason: CloseReason::SoldOut,
-                closed_at: records.last_consumed_at().unwrap_or(now),
-            });
-        }
+    // When the last unit goes, the listing is sold out — derived here, never a
+    // stored close.
+    if listing.availability.capacity == Some(0) {
+        return Some(ListingState::Closed {
+            listing,
+            reason: CloseReason::SoldOut,
+            closed_at: records.last_consumed_at().unwrap_or(now),
+        });
     }
     if has_expired(&listing, now) {
         return Some(ListingState::Expired { listing });
@@ -2049,6 +2049,39 @@ mod tests {
             } if closed_at == WHILE_OPEN + 5
         ));
         assert_eq!(state.listing().unwrap().availability.capacity, Some(0));
+    }
+
+    #[test]
+    fn a_listing_reads_the_units_left_in_every_state() {
+        let mut listing = listing_of(&Keypair::generate());
+        listing.availability.capacity = Some(2);
+        let one_sold = vec![consumed(&listing, tx(1), WHILE_OPEN)];
+        let both_sold = vec![
+            consumed(&listing, tx(1), WHILE_OPEN),
+            consumed(&listing, tx(2), WHILE_OPEN),
+        ];
+
+        for (sales, left) in [(one_sold, 1), (both_sold, 0)] {
+            let mut records = records_with(listing.clone(), sales);
+            let units = |records: &ListingRecords, now| {
+                let state = state_of(records, now).unwrap();
+                state.listing().unwrap().availability.capacity
+            };
+            assert_eq!(units(&records, WHILE_OPEN), Some(left));
+            assert_eq!(units(&records, i64::MAX), Some(left), "past its expiry");
+            for reason in [
+                CloseReason::ProviderClosed,
+                CloseReason::ExpirationReached,
+                CloseReason::StationCleanup,
+            ] {
+                records.closed = Some(ListingClosed {
+                    listing_id: listing.id,
+                    reason,
+                    closed_at: WHILE_OPEN,
+                });
+                assert_eq!(units(&records, WHILE_OPEN), Some(left), "{reason:?}");
+            }
+        }
     }
 
     #[test]
