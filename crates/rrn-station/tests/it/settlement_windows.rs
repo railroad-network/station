@@ -1,6 +1,3 @@
-//! A station whose settlement windows are outside ADR-0011's bounds says so
-//! when it starts, and runs all the same.
-
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -10,8 +7,6 @@ use rrn_station::station::Station;
 
 use crate::data_dir_lock::{station, write_config, PASSPHRASE};
 
-/// Starts a station with `settlement` as its `[settlement]` section and returns
-/// what it logged up to the line that says it listens for mobiles.
 fn start_up_log(settlement: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     Station::init(dir.path(), PASSPHRASE).unwrap();

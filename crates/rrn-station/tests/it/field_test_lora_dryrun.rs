@@ -116,3 +116,34 @@ fn unknown_argument_is_rejected() {
     // Usage error exit code, not a silent success.
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn the_run_uses_the_installed_rrn_where_the_checkout_has_none() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let scripts = dir.path().join("checkout/scripts");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::copy(script_path(), scripts.join("field-test-lora.sh")).unwrap();
+    std::fs::write(bin.join("rrn"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(bin.join("rrn"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = Command::new("bash")
+        .arg(scripts.join("field-test-lora.sh"))
+        .args(["--role", "sender", "--peer", "ab", "--bundle", "none"])
+        .arg("--data-dir")
+        .arg(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "there is no radio here: {stdout}");
+    assert!(
+        stdout.contains("[PASS] the station daemon is up"),
+        "{stdout}"
+    );
+}

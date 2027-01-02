@@ -1001,9 +1001,19 @@ impl StationConfig {
 
     /// Parses `text` as a `config.toml`, attributing errors to `path`.
     pub fn parse(text: &str, path: &Path) -> Result<Self, ConfigError> {
-        toml::from_str(text).map_err(|e| ConfigError::Parse {
-            path: path.display().to_string(),
-            message: e.to_string(),
+        toml::from_str(text).map_err(|e| {
+            let mut message = e.to_string();
+            if e.message() == "duplicate key" {
+                message.push_str(
+                    "The section or line it points at is there twice. `station init` already \
+                     writes most sections, so change the lines in the one that is there rather \
+                     than adding another.",
+                );
+            }
+            ConfigError::Parse {
+                path: path.display().to_string(),
+                message,
+            }
         })
     }
 
@@ -1077,6 +1087,18 @@ mod tests {
 
     fn p() -> PathBuf {
         PathBuf::from("config.toml")
+    }
+
+    #[test]
+    fn a_section_written_twice_is_said_in_words() {
+        let written = toml::to_string_pretty(&StationConfig::default_config()).unwrap();
+        for again in ["[sidecar]\nenabled = true\n", "[settlement]\n"] {
+            let error = StationConfig::parse(&format!("{written}\n{again}"), &p()).unwrap_err();
+            let said = error.to_string();
+            assert!(said.contains("is there twice"), "{said}");
+        }
+        let other = StationConfig::parse("[settlement]\ntier1_window_seconds = x", &p());
+        assert!(!other.unwrap_err().to_string().contains("twice"));
     }
 
     #[test]

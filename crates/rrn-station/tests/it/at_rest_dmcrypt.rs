@@ -56,12 +56,15 @@ fn require_dmcrypt() {
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
-    assert!(ok("cryptsetup", &["--version"]), "cryptsetup not installed");
+    assert!(ok("sudo", &["-n", "true"]), "passwordless sudo required");
     assert!(
-        ok("losetup", &["-f"]),
+        ok("sudo", &["-n", "cryptsetup", "--version"]),
+        "cryptsetup not installed"
+    );
+    assert!(
+        ok("sudo", &["-n", "losetup", "-f"]),
         "no free loop device (losetup -f failed)"
     );
-    assert!(ok("sudo", &["-n", "true"]), "passwordless sudo required");
     // Ensure the dm_crypt module is available (load it; ignore already-loaded).
     let _ = Command::new("sudo")
         .args(["-n", "modprobe", "dm_crypt"])
@@ -171,7 +174,10 @@ impl Drop for TestVolume {
 }
 
 fn loop_devices(container: &Path) -> Vec<String> {
-    let out = Command::new("losetup").arg("-j").arg(container).output();
+    let out = Command::new("sudo")
+        .args(["-n", "losetup", "-j"])
+        .arg(container)
+        .output();
     match out {
         Ok(o) => String::from_utf8_lossy(&o.stdout)
             .lines()
@@ -1061,4 +1067,24 @@ fn dir_contains_marker(dir: &Path, marker: &str, skip: Option<&Path>) -> bool {
         }
     }
     false
+}
+
+/// Debian's login shells give an account other than root no `sbin` folder on its
+/// `PATH`, so the station reaches every privileged tool through `sudo`.
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn the_volume_reopens_with_no_sbin_on_the_path() {
+    require_dmcrypt();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "--nocapture"])
+        .arg("at_rest_dmcrypt::remount_cycle_preserves_and_verifies_the_chain")
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("1 passed"),
+        "{said}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

@@ -78,6 +78,7 @@ pub const STAGING_PREFIX: &str = ".rrn-restore-";
 /// Name prefix of the owner-only directory a backup snapshots the ledger into,
 /// inside the data dir.
 pub const SNAPSHOT_PREFIX: &str = ".rrn-snap-";
+const BACKUP_LOCK_FILE: &str = "backup.lock";
 
 const ALLOWED_FILES: [&str; 4] = [DB_FILE, WALLET_FILE, PAIRED_FILE, CONFIG_FILE];
 
@@ -344,6 +345,48 @@ fn verified_log_tip(db_path: &Path, check: ChainCheck) -> Result<LogTip> {
     Ok(LogTip { seq, head })
 }
 
+fn remove_stranded_snapshots(data_dir: &Path) -> Result<()> {
+    let entries = std::fs::read_dir(data_dir)
+        .with_context(|| format!("look for old snapshots in {}", data_dir.display()))?;
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(SNAPSHOT_PREFIX)
+        {
+            if let Err(e) = std::fs::remove_dir_all(entry.path()) {
+                tracing::warn!(
+                    "could not remove the old snapshot {}: {e}",
+                    entry.path().display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn share_backup_lock(data_dir: &Path) -> Result<std::fs::File> {
+    let path = data_dir.join(BACKUP_LOCK_FILE);
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    if lock.try_lock().is_ok() {
+        remove_stranded_snapshots(data_dir)?;
+        lock.unlock()
+            .with_context(|| format!("unlock {}", path.display()))?;
+    }
+    lock.lock_shared()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(lock)
+}
+
 /// Writes an encrypted, station-signed backup of the station at `data_dir` to
 /// `out_path`.
 ///
@@ -373,6 +416,8 @@ pub fn create_backup(
     }
 
     let mut files = BTreeMap::new();
+
+    let _in_use = share_backup_lock(data_dir)?;
 
     // Consistent live snapshot of the ledger into a throwaway temp dir *inside
     // `data_dir`*, read into the bundle, then dropped. This is deliberate, not a

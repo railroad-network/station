@@ -917,7 +917,7 @@ fn cmd_init(fmt: Format, home: &Path, station: &str, restore: Option<&Path>) -> 
         }
         Some(src) => {
             let passphrase = read_passphrase(true)?;
-            let mut c = read_backup_wallet(src)?
+            let mut c = read_wallet_file_or_phone_export(src)?
                 .decrypt(&passphrase)
                 .map_err(|e| anyhow!("could not open the backup wallet: {e}"))?;
             adopt_restored_metadata(&mut c, &station_addr)?;
@@ -972,9 +972,7 @@ fn cmd_init(fmt: Format, home: &Path, station: &str, restore: Option<&Path>) -> 
     )
 }
 
-/// Reads the sealed wallet in `path`: the file's bytes as they are, or else the
-/// base64 text of them that the phone app shows, however it was wrapped.
-fn read_backup_wallet(path: &Path) -> Result<EncryptedWallet> {
+fn read_wallet_file_or_phone_export(path: &Path) -> Result<EncryptedWallet> {
     let bytes = std::fs::read(path)
         .with_context(|| format!("could not open the backup wallet {}", path.display()))?;
     if let Ok(sealed) = from_canonical_bytes(&bytes) {

@@ -298,3 +298,40 @@ fn a_restore_forgets_the_nightly_backup_record() {
         "status would report a backup of the ledger the restore replaced"
     );
 }
+
+fn with_a_stranded_snapshot() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    let snapshot = dir.path().join(".rrn-snap-killed");
+    std::fs::create_dir(&snapshot).unwrap();
+    std::fs::write(snapshot.join("snapshot.db"), b"a copy of the ledger").unwrap();
+    let staging = dir.path().join(".rrn-restore-half");
+    std::fs::create_dir(&staging).unwrap();
+    (dir, snapshot, staging)
+}
+
+fn back_up(dir: &Path) {
+    let archive = dir.join("station.rrnbak");
+    rrn_station::backup::create_backup(dir, PASSPHRASE, &archive, 1_790_000_000).unwrap();
+}
+
+#[test]
+fn a_backup_clears_the_snapshot_a_killed_one_left() {
+    let (dir, snapshot, staging) = with_a_stranded_snapshot();
+    back_up(dir.path());
+    assert!(!snapshot.exists(), "the stranded copy of the ledger stayed");
+    assert!(staging.exists(), "a backup removes only its own kind");
+}
+
+#[test]
+fn a_backup_leaves_the_snapshot_another_one_is_using() {
+    let (dir, snapshot, _) = with_a_stranded_snapshot();
+    let running_backup = std::fs::File::create(dir.path().join("backup.lock")).unwrap();
+    running_backup.lock_shared().unwrap();
+    back_up(dir.path());
+    assert!(snapshot.exists(), "a snapshot in use was removed");
+
+    running_backup.unlock().unwrap();
+    back_up(dir.path());
+    assert!(!snapshot.exists(), "the stranded copy of the ledger stayed");
+}

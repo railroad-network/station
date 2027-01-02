@@ -1,5 +1,3 @@
-//! Restoring a phone's export, and what a vouch that waits tells its giver.
-
 use base64::Engine as _;
 
 use super::*;
@@ -11,7 +9,6 @@ fn the_text_a_phone_export_shows_restores_the_wallet() {
     let member = Address::from_public_key(key.public_key()).to_string();
     let station = Address::from_public_key(Keypair::generate().public_key()).to_string();
     let sealed = std::fs::read(phone_export(dir.path(), &key)).unwrap();
-    // The app shows the sealed file as base64. A paste may wrap and pad it.
     let text = base64::engine::general_purpose::STANDARD.encode(sealed);
     let pasted: Vec<&str> = text
         .as_bytes()

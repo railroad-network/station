@@ -265,7 +265,9 @@ On the
 **writer**, bind the station-to-station port to the LAN address the replica will
 dial (the loopback default only serves the same machine) **and** list the
 replica's IP address under `replicas` — the writer serves its chain only to
-loopback and the addresses listed there, and refuses everyone else:
+loopback and the addresses listed there, and refuses everyone else. `station
+init` already wrote the `[network]` and `[peers]` sections on both machines, so
+change the lines in them rather than adding a second section:
 
 ```toml
 [network]
@@ -1087,8 +1089,8 @@ station restore <archive>
 
 Restore refuses to overwrite an existing station unless you add `--force`.
 It restores everything, pairings included. The ledger resumes from the
-snapshot: anything transacted after your last backup is gone, which is why the
-routine is weekly, not yearly.
+snapshot: anything transacted after your last backup is gone, which is why a backup
+runs every night.
 
 **Review who can act before members connect.** A backup also forgets every key
 you unpaired, retired or revoked after it was taken. Those keys are paired and
@@ -1323,9 +1325,7 @@ echo 'kernel.core_pattern=|/bin/false' | sudo tee /etc/sysctl.d/50-no-cores.conf
 `cryptsetup`/`losetup`/`mount`/`mkfs.ext4`/`chown` via `sudo -n` (the daemon itself
 stays unprivileged). The Linux install (§1.1) runs the station as `railroad`, so
 give that user a **scoped** sudoers rule for exactly those tools — do not grant
-blanket sudo. Debian's login shells leave `/usr/sbin` off the `PATH`, and the
-station looks up `losetup` there, so run `export PATH="$PATH:/usr/sbin"` in the
-station shell before the commands below.
+blanket sudo:
 
 ```
 # /etc/sudoers.d/rrn-station  (visudo -f), for user "railroad":
@@ -1429,7 +1429,6 @@ can read or delete the copies in that account.
 station will not start until K holders help:
 
 ```sh
-export PATH="$PATH:/usr/sbin"   # Debian: unlock needs losetup
 station status          # shows "state volume: LOCKED (not mounted)"
 station unlock          # prints a request QR + a 16-character fingerprint (XXXX-XXXX-XXXX-XXXX)
 #   Read all four groups aloud. Each holder confirms it matches on their end,
@@ -1702,10 +1701,12 @@ turning it on asks something of you first:
   it as a separate program — but by enabling the sidecar you choose to run that
   software. If that is a problem for your community, leave the sidecar off; nothing
   else depends on it.
-- **Turn it on** by adding a `[sidecar]` block to `config.toml` (`enabled = true`,
-  `rnsd_path` as the script printed it, optionally `tcp_listen`, `tcp_peers`). To
-  carry traffic, also set `[lora] adapter_script` and `adapter_python` (see the
-  LoRa guide). The station generates a
+- **Turn it on** in the `[sidecar]` section that `config.toml` already has: set
+  `enabled = true` and `rnsd_path` as the script printed it, and optionally add
+  `tcp_listen` and `tcp_peers`. To carry traffic, also add `adapter_script` and
+  change `adapter_python` in the `[lora]` section that is there (see the LoRa
+  guide). Do not add a second `[sidecar]` or `[lora]` section: the station does
+  not start on a section written twice. The station generates a
   Reticulum config under `<data_dir>/reticulum/` on first run and never overwrites
   your edits.
 
