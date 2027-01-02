@@ -1625,14 +1625,21 @@ impl Wallet {
         let pin = self.pin_address()?;
         let keypair = self.unlock()?;
         let client = ChannelClient::new(url.to_string(), *pin.public_key());
-        let outcome = client.pair(&keypair, now()).await.map_err(|e| match e {
-            ChannelClientError::StationMismatch { .. } => anyhow!(
+        let signed_at = now();
+        let outcome = client
+            .pair(&keypair, signed_at)
+            .await
+            .map_err(|e| match e {
+                ChannelClientError::StationMismatch { .. } => anyhow!(
                 "{}. If this wallet names the wrong station, or your community moved, see `rrn \
                  wallet station`.",
                 display::one_line(&e.to_string())
             ),
-            other => map_channel_error(other),
-        })?;
+                ChannelClientError::ClockSkew { .. } => {
+                    anyhow!("{e}. This computer says it is {}.", refused::utc(signed_at))
+                }
+                other => map_channel_error(other),
+            })?;
         // The pair succeeded and verified against the pin; record the URL and
         // that we are awaiting the operator's confirmation.
         self.set_meta(K_STATION_URL, url)?;
@@ -1643,7 +1650,8 @@ impl Wallet {
         let text = format!(
             "paired with {} (pending operator confirmation)\n\
              code: {code}\n\
-             have the operator run: station pair-mobile {my_addr} --code {code}",
+             have the operator run: station pair-mobile {my_addr} --code {code}\n\
+             (for a retired key that is only to pay out what it holds, add --money-only)",
             outcome.station_address
         );
         crate::emit(

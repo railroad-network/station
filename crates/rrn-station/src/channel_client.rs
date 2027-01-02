@@ -288,10 +288,11 @@ impl ChannelClient {
     ) -> Result<T, ChannelClientError> {
         let (status, _, resp) = self.http_post(path, "application/json", body).await?;
         if status != 200 {
-            return Err(ChannelClientError::Http {
-                status,
-                message: String::from_utf8_lossy(&resp).into_owned(),
-            });
+            let message = String::from_utf8_lossy(&resp).into_owned();
+            if message == crate::pairing::PairError::StaleTimestamp.as_str() {
+                return Err(ChannelClientError::ClockSkew { station_time: None });
+            }
+            return Err(ChannelClientError::Http { status, message });
         }
         serde_json::from_slice(&resp).map_err(|_| ChannelClientError::Malformed)
     }
