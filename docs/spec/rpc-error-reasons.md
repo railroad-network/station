@@ -21,6 +21,7 @@ sends.
 | `station.internal` |  | `any` | Your station had a problem. Tell whoever runs it. |
 | `station.read_only` |  | `any write` | This station only shows records. Connect to your community’s main station to send this. |
 | `station.listing_not_on_offer` |  | `submit_inquiry` | This listing is no longer on offer. |
+| `station.member_ended` |  | `submit_listing`, `submit_listing_update`, `submit_inquiry`, `submit_inquiry_close`, `submit_contract` | A membership this needs has ended, so it can’t be done. Ask whoever runs your station. |
 | `station.confirmation_needs_standing` |  | `submit_confirmation` | Confirming a payment this large needs Member standing. Build your standing first. |
 | `station.charter_already_published` |  | `governance_submit_charter_signature` | The charter already has enough signatures. |
 | `station.own_ledger_only` |  | `balance`, `transactions`, `next_nonce` | You can only see your own balance and payments. |

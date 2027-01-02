@@ -8,7 +8,7 @@ use rrn_crypto::keypair::PublicKey;
 use rrn_identity::address::Address;
 use rrn_storage::log::LogEntry;
 
-use crate::enrollment::{EnrollmentAction, ENROLLMENT_KIND};
+use crate::enrollment::ENROLLMENT_KIND;
 use crate::escrow::{
     CERTIFICATE_KIND, CERT_REQUEST_KIND, EQUIVOCATION_KIND, EQUIVOCATION_VERDICT_KIND,
 };
@@ -61,13 +61,7 @@ impl Removals {
 
     /// Why `member` is put out, if they are.
     pub fn of(&self, member: &Address) -> Option<Removal> {
-        let last = self.ledger.enrollments().events(member).last();
-        if last.is_some_and(|event| {
-            matches!(
-                event.action,
-                EnrollmentAction::Revoke | EnrollmentAction::Retire
-            )
-        }) {
+        if self.ledger.enrollments().has_ended(member) {
             return Some(Removal::MembershipEnded);
         }
         self.ledger
@@ -79,7 +73,7 @@ impl Removals {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enrollment::{append_enrollment, EnrollmentBasis};
+    use crate::enrollment::{append_enrollment, EnrollmentAction, EnrollmentBasis};
     use rrn_crypto::keypair::Keypair;
     use rrn_storage::{db::Database, log::AppendLog, migrations};
 

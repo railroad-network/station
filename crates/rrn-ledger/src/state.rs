@@ -422,6 +422,14 @@ impl Enrollments {
             .map_or(&[], |(_, events)| events.as_slice())
     }
 
+    /// Whether `member`'s enrollment is ended now: revoked or retired, and not
+    /// begun again. False for a key that was never enrolled.
+    pub fn has_ended(&self, member: &Address) -> bool {
+        self.events(member)
+            .last()
+            .is_some_and(|event| event.action.is_ending())
+    }
+
     /// Whether an `ending` recorded for `member` now would take effect: an
     /// enrolled member can be revoked or retired, and a retired one revoked
     /// (ADR-0049).

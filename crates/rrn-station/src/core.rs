@@ -2212,6 +2212,15 @@ impl Core {
         ok(&serde_json::json!({ "needs": needs }))
     }
 
+    fn refuse_new_tie_to_ended_key(&self, parties: &[Address]) -> Result<(), Refusal> {
+        let ledger = self.ledger().map_err(internal)?;
+        if parties.iter().any(|p| ledger.enrollments().has_ended(p)) {
+            return Err(invalid_params("a membership this needs has ended")
+                .explained_by(&StationReason::MemberEnded));
+        }
+        Ok(())
+    }
+
     /// `marketplace_inquire` — open a station-signed inquiry against a listing.
     ///
     /// The station wallet is the buyer, which on the operator's socket is the
@@ -2326,6 +2335,13 @@ impl Core {
                 )))
             }
         };
+
+        if matches!(
+            outcome,
+            rrn_marketplace::inquiry::InquiryOutcome::Agreed { .. }
+        ) {
+            self.refuse_new_tie_to_ended_key(&[records.buyer(), records.provider()])?;
+        }
 
         let record = rrn_marketplace::inquiry::InquiryClosed {
             inquiry_id,
@@ -2510,6 +2526,7 @@ impl Core {
         // the agreement itself is refused.
         check_service_contract(&AppendLog::new(&self.db), &signed, &station_pk, now)
             .map_err(marketplace_err)?;
+        self.refuse_new_tie_to_ended_key(&[signed.payload.buyer, signed.payload.provider])?;
         self.first_period_fits(&signed.payload, now)
             .map_err(|e| ledger_err(e).answered_as_invalid_params())?;
 
@@ -2824,8 +2841,9 @@ impl Core {
 
     /// Rebuilds the listing index from a full log replay.
     ///
-    /// Run once at startup, unconditionally. Nothing appends to the log while the
-    /// station is down, so the index a previous run left behind is *usually*
+    /// Run at startup, unconditionally, and again at an ending or an enrolling
+    /// again, which change what a provider has on offer all at once (ADR-0049).
+    /// Nothing appends to the log while the station is down, so the index a previous run left behind is *usually*
     /// still correct — but "usually" is the wrong standard for a derived view
     /// with no transaction binding it to the log (ADR-0010 accepted exactly this
     /// drift when it chose tantivy over FTS5), and the log is the only thing that
@@ -2836,11 +2854,21 @@ impl Core {
     /// every other thing the station does is unaffected. The index is
     /// authoritative over nothing, so it must never be able to keep a station
     /// from starting.
-    fn rebuild_listing_index(&mut self) {
+    fn rebuild_listing_index(&self) {
         let now = self.clock.now();
         let station = self.wallet.address.public_key();
         let log = AppendLog::new(&self.db);
-        match self.listings.rebuild(&self.db, &log, station, now) {
+        let ledger = match self.ledger() {
+            Ok(ledger) => ledger,
+            Err(e) => {
+                tracing::warn!(error = %e, "marketplace index not rebuilt: unreadable ledger");
+                return;
+            }
+        };
+        match self
+            .listings
+            .rebuild(&self.db, &log, station, now, ledger.enrollments())
+        {
             Ok(0) => {}
             Ok(n) => tracing::info!(listings = n, "rebuilt the marketplace index"),
             Err(e) => tracing::warn!(
@@ -2876,12 +2904,19 @@ impl Core {
             }
         };
 
-        let result = match (&state, state.listing()) {
-            (ListingState::Active(_), Some(listing)) => {
+        let ledger = match self.ledger() {
+            Ok(ledger) => ledger,
+            Err(e) => {
+                tracing::error!(error = %e, "could not read the ledger for reindex");
+                return;
+            }
+        };
+        let result = match state.offered_listing(ledger.enrollments()) {
+            Some(listing) => {
                 self.listings
                     .upsert(&self.db, listing, &state, &self.station_pubkey())
             }
-            _ => self.listings.remove(&self.db, listing_id),
+            None => self.listings.remove(&self.db, listing_id),
         };
         if let Err(e) = result {
             tracing::error!(error = %e, "could not update the marketplace index");
@@ -7360,6 +7395,7 @@ impl Core {
                 signed.payload.community
             )));
         }
+        self.refuse_new_tie_to_ended_key(&[Address::from_public_key(signed.signer)])?;
         let listing_id = signed.payload.id;
         let oracle_tier = signed.payload.oracle_tier;
         let mut log = AppendLog::new(&self.db);
@@ -7428,6 +7464,7 @@ impl Core {
         signed
             .verify()
             .map_err(|_| invalid_params("update signature does not verify"))?;
+        self.refuse_new_tie_to_ended_key(&[Address::from_public_key(signed.signer)])?;
         let listing_id = signed.payload.listing_id;
         let station_pk = self.station_keypair().public_key();
         let mut log = AppendLog::new(&self.db);
@@ -7488,6 +7525,7 @@ impl Core {
 
         let now = self.clock.now();
         let listing = self.active_listing_for_inquiry(&signed.payload.listing_id, now)?;
+        self.refuse_new_tie_to_ended_key(&[signed.payload.buyer])?;
         let composite = self.capped_composite(&signed.payload.buyer, now);
         // Phase 1: any paired member is in this station's single community.
         let in_community = listing.community == VOUCH_COMMUNITY;
@@ -7524,13 +7562,18 @@ impl Core {
         let log = AppendLog::new(&self.db);
         let state = rrn_marketplace::lifecycle::compute_state(&log, listing_id, station_pk, now)
             .map_err(internal)?;
-        match state {
-            Some(ListingState::Active(listing)) => Ok(listing),
-            Some(_) => Err(invalid_params("listing is not on offer")
-                .explained_by(&StationReason::ListingNotOnOffer)),
-            None => Err(invalid_params("no such listing on this station")
-                .explained_by(&StationReason::ListingNotOnOffer)),
-        }
+        let ledger = self.ledger().map_err(internal)?;
+        let Some(state) = state else {
+            return Err(invalid_params("no such listing on this station")
+                .explained_by(&StationReason::ListingNotOnOffer));
+        };
+        state
+            .offered_listing(ledger.enrollments())
+            .cloned()
+            .ok_or_else(|| {
+                invalid_params("listing is not on offer")
+                    .explained_by(&StationReason::ListingNotOnOffer)
+            })
     }
 
     /// `submit_inquiry_message` — a mobile-signed message in an open inquiry the
@@ -7578,6 +7621,17 @@ impl Core {
         let station_pk = self.wallet.address.public_key();
         let inquiry_id = signed.payload.inquiry_id;
         let mut log = AppendLog::new(&self.db);
+        if matches!(
+            signed.payload.outcome,
+            rrn_marketplace::inquiry::InquiryOutcome::Agreed { .. }
+        ) {
+            if let Some(records) =
+                rrn_marketplace::inquiry::inquiry_records(&log, &inquiry_id, station_pk)
+                    .map_err(internal)?
+            {
+                self.refuse_new_tie_to_ended_key(&[records.buyer(), records.provider()])?;
+            }
+        }
         rrn_marketplace::inquiry::append_inquiry_closed(&mut log, signed, station_pk, now)
             .map_err(marketplace_write_err)?;
         Ok(serde_json::json!({ "inquiry_id": hex(&inquiry_id.to_bytes()) }))
@@ -7641,6 +7695,7 @@ impl Core {
         }
         check_service_contract(&AppendLog::new(&self.db), &signed, station_pk, now)
             .map_err(marketplace_write_err)?;
+        self.refuse_new_tie_to_ended_key(&[signed.payload.buyer, signed.payload.provider])?;
         self.first_period_fits(&signed.payload, now)
             .map_err(|e| ledger_err(e).answered_as_invalid_params())?;
         let mut log = AppendLog::new(&self.db);
@@ -7895,12 +7950,14 @@ impl Core {
         let listing_id = parse_listing_id(listing_id)?;
         let now = self.clock.now();
         let station = self.wallet.address.public_key();
+        let ledger = self.ledger().map_err(internal)?;
         match marketplace_view::detail(
             &self.db,
             &listing_id,
             station,
             now,
             self.listings.standing_max_age(),
+            ledger.enrollments(),
         )
         .map_err(internal)?
         {
@@ -8240,6 +8297,7 @@ impl Core {
         if !self.enrollment_owed(&snapshot, &member, basis) {
             return Ok(false);
         }
+        let again = snapshot.enrollments().has_ended(&member);
         let record = sign_enrollment(
             &self.station_keypair(),
             member,
@@ -8249,6 +8307,9 @@ impl Core {
         )?;
         AppendLog::new(&self.db).append(record, now)?;
         tracing::info!(%member, basis = basis.as_str(), "enrolled member");
+        if again {
+            self.rebuild_listing_index();
+        }
         Ok(true)
     }
 
@@ -8457,6 +8518,7 @@ impl Core {
             .append(record, now)
             .map_err(internal)?;
         tracing::info!(%member, seq = entry.seq, ending = ending.as_str(), "ended enrollment");
+        self.rebuild_listing_index();
         ok(&serde_json::json!({
             "address": member.to_string(),
             "ending": ending.as_str(),
@@ -9501,13 +9563,13 @@ impl ChargeFloor {
 }
 
 #[derive(Clone, Default)]
-struct ChargedPeriods {
+pub(crate) struct ChargedPeriods {
     first_charge_seq_by_period: BTreeMap<u32, u64>,
     penalty_charged: bool,
 }
 
 impl ChargedPeriods {
-    fn periods(&self, total: u32) -> u32 {
+    pub(crate) fn periods(&self, total: u32) -> u32 {
         self.first_charge_seq_by_period.range(..total).count() as u32
     }
 
@@ -9535,7 +9597,7 @@ impl ChargedPeriods {
 /// genuine charge the sweep owes (the station would see the period already charged
 /// and never debit the buyer), the inverse of the inert behavior the pin exists to
 /// give. Mirrors the pin in [`LedgerSnapshot`], which folds the same record.
-fn charged_periods_by_contract(
+pub(crate) fn charged_periods_by_contract(
     log: &AppendLog,
     station: &PublicKey,
 ) -> BTreeMap<ContractRef, ChargedPeriods> {
@@ -9560,7 +9622,10 @@ fn charged_periods_by_contract(
     map
 }
 
-fn charged_of(charged: &BTreeMap<ContractRef, ChargedPeriods>, id: &ContractId) -> ChargedPeriods {
+pub(crate) fn charged_of(
+    charged: &BTreeMap<ContractRef, ChargedPeriods>,
+    id: &ContractId,
+) -> ChargedPeriods {
     charged
         .get(&ContractRef(id.to_bytes()))
         .cloned()
@@ -23843,6 +23908,418 @@ mod tests {
             .db
             .with_cache(|cache: &mut rrn_ledger::cache::LedgerCache| cache.entries_folded());
         assert_eq!(folded, Some(core.tail_seq()));
+    }
+
+    fn enrolled<const N: usize>(core: &Core) -> [Keypair; N] {
+        std::array::from_fn(|_| {
+            let member = Keypair::generate();
+            enroll(core, &member);
+            member
+        })
+    }
+
+    fn listing_ids(rows: &serde_json::Value) -> BTreeSet<String> {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["listing_id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn browsed_searched_matched(core: &mut Core, viewer: &Keypair) -> [BTreeSet<String>; 3] {
+        let none = serde_json::json!({});
+        let text = serde_json::json!({ "text": "clean" });
+        let browsed = ask(core, viewer, "marketplace_search", none).unwrap();
+        let searched = ask(core, viewer, "marketplace_search", text).unwrap();
+        let matched = call(core, "marketplace_matches", serde_json::Value::Null);
+        [
+            listing_ids(&browsed["listings"]),
+            listing_ids(&searched["listings"]),
+            listing_ids(&matched["needs"][0]["listings"]),
+        ]
+    }
+
+    fn offer(provider: &Keypair, title: &str) -> Listing {
+        let base = recurring_listing(provider);
+        Listing::new(
+            base.provider,
+            base.community,
+            base.surface,
+            base.category,
+            title.into(),
+            base.description,
+            base.pricing,
+            base.availability,
+            base.requirements,
+            base.oracle_tier,
+            false,
+            NOW,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn detail_of(core: &mut Core, viewer: &Keypair, listing: &Listing) -> serde_json::Value {
+        let params = serde_json::json!({ "listing_id": hex(&listing.id.to_bytes()) });
+        ask(core, viewer, "marketplace_listing", params).unwrap()
+    }
+
+    fn enroll_again(core: &mut Core, who: &Keypair) {
+        let params = serde_json::json!({
+            "address": addr_of(who).to_string(),
+            "enroll_again": true,
+        });
+        call(core, "enroll", params);
+    }
+
+    #[test]
+    fn an_ended_keys_listing_is_off_the_market_until_it_is_enrolled_again() {
+        for ending in ["enroll_retire", "enroll_revoke_fake"] {
+            let mut core = test_core();
+            let [seller, other, viewer] = enrolled(&core);
+            let (gone, stays) = (recurring_listing(&seller), recurring_listing(&other));
+            publish_by_channel(&mut core, &seller, &gone);
+            publish_by_channel(&mut core, &other, &stays);
+            let need = serde_json::json!({
+                "category": "education",
+                "quantity_needed": 1,
+                "valid_until": NOW + WEEK_SECS,
+            });
+            call(&mut core, "marketplace_announce_need", need);
+            let only = |l: &Listing| hex(&l.id.to_bytes());
+            let both = BTreeSet::from([only(&gone), only(&stays)]);
+            let the_other = BTreeSet::from([only(&stays)]);
+            assert_eq!(
+                browsed_searched_matched(&mut core, &viewer),
+                [(); 3].map(|_| both.clone())
+            );
+
+            core.clock.advance(1);
+            let before = log_len(&core);
+            call(&mut core, ending, address_of(&seller));
+            assert_eq!(log_len(&core), before + 1, "{ending} writes only itself");
+
+            let left = [(); 3].map(|_| the_other.clone());
+            assert_eq!(
+                browsed_searched_matched(&mut core, &viewer),
+                left,
+                "{ending}"
+            );
+            let page = detail_of(&mut core, &viewer, &gone);
+            assert_eq!(page["state"], "closed", "{ending}");
+            assert_eq!(page["close_reason"], "station_cleanup");
+            assert_eq!(page["closed_at"], core.clock.now());
+            core.reindex_listing(&gone.id);
+            assert_eq!(browsed_searched_matched(&mut core, &viewer), left);
+            core.rebuild_listing_index();
+            assert_eq!(browsed_searched_matched(&mut core, &viewer), left);
+
+            enroll_again(&mut core, &seller);
+            assert_eq!(
+                browsed_searched_matched(&mut core, &viewer),
+                [(); 3].map(|_| both.clone())
+            );
+            assert_eq!(detail_of(&mut core, &viewer, &gone)["state"], "active");
+        }
+    }
+
+    fn assert_refused_as_ended<T: std::fmt::Debug>(outcome: Result<T, Refusal>) {
+        assert_eq!(slug(outcome.unwrap_err()), "station.member_ended");
+    }
+
+    #[test]
+    fn nothing_new_is_tied_to_a_seller_whose_key_is_ended() {
+        let mut core = test_core();
+        let [seller, buyer] = enrolled(&core);
+        let listing = recurring_listing(&seller);
+        publish_by_channel(&mut core, &seller, &listing);
+        let agreed = inquire(&mut core, &buyer, &listing);
+        grant(&mut core, &seller, agreed, CONTRACT_PRICE).unwrap();
+        core.clock.advance(1);
+        let waiting = inquire(&mut core, &buyer, &listing);
+        call(&mut core, "enroll_retire", address_of(&seller));
+
+        let tail = log_len(&core);
+        let second = offer(&seller, "A second offer");
+        assert_refused_as_ended(submit(
+            &mut core,
+            &seller,
+            "submit_listing",
+            "signed_listing",
+            second.clone(),
+        ));
+        let update = ListingUpdated {
+            listing_id: listing.id,
+            patch: ListingPatch {
+                description: Some("Every Friday.".into()),
+                ..ListingPatch::empty()
+            },
+            signed_by: addr_of(&seller),
+        };
+        assert_refused_as_ended(submit(
+            &mut core,
+            &seller,
+            "submit_listing_update",
+            "signed_listing_update",
+            update.clone(),
+        ));
+        assert_refused_as_ended(grant(&mut core, &seller, waiting, CONTRACT_PRICE));
+        assert_refused_as_ended(try_sign_up(
+            &mut core,
+            &buyer,
+            addr_of(&seller),
+            &listing,
+            agreed,
+        ));
+        core.clock.advance(1);
+        let opened = InquiryOpened::new(
+            listing.id,
+            addr_of(&buyer),
+            "Still there?".into(),
+            None,
+            core.clock.now(),
+        )
+        .unwrap();
+        let refusal = submit(
+            &mut core,
+            &buyer,
+            "submit_inquiry",
+            "signed_inquiry",
+            opened,
+        )
+        .unwrap_err();
+        assert_eq!(slug(refusal), "station.listing_not_on_offer");
+        assert_eq!(log_len(&core), tail);
+
+        enroll_again(&mut core, &seller);
+        submit(
+            &mut core,
+            &seller,
+            "submit_listing",
+            "signed_listing",
+            second,
+        )
+        .unwrap();
+        submit(
+            &mut core,
+            &seller,
+            "submit_listing_update",
+            "signed_listing_update",
+            update,
+        )
+        .unwrap();
+        grant(&mut core, &seller, waiting, CONTRACT_PRICE).unwrap();
+        sign_up(&mut core, &buyer, addr_of(&seller), &listing, agreed);
+    }
+
+    #[test]
+    fn nothing_new_is_tied_to_a_buyer_whose_key_is_ended() {
+        let mut core = test_core();
+        let [seller, buyer] = enrolled(&core);
+        let listing = recurring_listing(&seller);
+        publish_by_channel(&mut core, &seller, &listing);
+        let agreed = inquire(&mut core, &buyer, &listing);
+        grant(&mut core, &seller, agreed, CONTRACT_PRICE).unwrap();
+        core.clock.advance(1);
+        let waiting = inquire(&mut core, &buyer, &listing);
+        call(&mut core, "enroll_retire", address_of(&buyer));
+
+        let tail = log_len(&core);
+        assert_refused_as_ended(grant(&mut core, &seller, waiting, CONTRACT_PRICE));
+        assert_refused_as_ended(try_sign_up(
+            &mut core,
+            &buyer,
+            addr_of(&seller),
+            &listing,
+            agreed,
+        ));
+        core.clock.advance(1);
+        let opened = InquiryOpened::new(
+            listing.id,
+            addr_of(&buyer),
+            "One more.".into(),
+            None,
+            core.clock.now(),
+        )
+        .unwrap();
+        assert_refused_as_ended(submit(
+            &mut core,
+            &buyer,
+            "submit_inquiry",
+            "signed_inquiry",
+            opened,
+        ));
+        assert_eq!(log_len(&core), tail);
+        close_by_channel(
+            &mut core,
+            &seller,
+            waiting,
+            InquiryOutcome::DeclinedBySeller,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_operators_socket_ties_nothing_new_to_an_ended_key() {
+        let mut core = test_core();
+        let [member] = enrolled(&core);
+        let mine = operator_lists(
+            &mut core,
+            serde_json::json!({
+                "surface": "services", "category": "education",
+                "title": "Lessons", "description": "Saturdays.",
+                "amount_centi": CONTRACT_PRICE, "every": "weekly", "periods": 4,
+            }),
+        );
+        let asked = inquire(&mut core, &member, &mine);
+        let theirs = recurring_listing(&member);
+        publish_by_channel(&mut core, &member, &theirs);
+        let params = serde_json::json!({
+            "listing_id": hex(&theirs.id.to_bytes()), "message": "Me.",
+        });
+        let reply = call(&mut core, "marketplace_inquire", params.clone());
+        let agreed = parse_inquiry_id(reply["inquiry_id"].as_str().unwrap()).unwrap();
+        grant(&mut core, &member, agreed, CONTRACT_PRICE).unwrap();
+        call(&mut core, "enroll_retire", address_of(&member));
+
+        let tail = log_len(&core);
+        for (method, params) in [
+            (
+                "marketplace_inquiry_close",
+                serde_json::json!({ "inquiry_id": hex(&asked.to_bytes()), "outcome": "agreed" }),
+            ),
+            (
+                "marketplace_contract",
+                serde_json::json!({ "inquiry_id": hex(&agreed.to_bytes()) }),
+            ),
+        ] {
+            let refused = call_err(&mut core, method, params);
+            assert_eq!(
+                refused.reason.as_deref(),
+                Some("station.member_ended"),
+                "{method}: {refused:?}"
+            );
+        }
+        assert_eq!(log_len(&core), tail);
+    }
+
+    fn propose(
+        core: &mut Core,
+        from: &Keypair,
+        to: &Keypair,
+        amount_centi: i64,
+        expires_in: i64,
+    ) -> TransactionProposal {
+        let now = core.clock.now();
+        let nonce = core
+            .ledger()
+            .unwrap()
+            .next_nonce(&from.public_key().to_bytes());
+        let proposal = TransactionProposal::new(
+            addr_of(from),
+            addr_of(to),
+            amount_centi,
+            None,
+            nonce,
+            now,
+            now + expires_in,
+        );
+        submit(
+            core,
+            from,
+            "submit_proposal",
+            "signed_proposal",
+            proposal.clone(),
+        )
+        .unwrap();
+        proposal
+    }
+
+    fn names(members: &[&Keypair]) -> BTreeSet<String> {
+        members.iter().map(|k| addr_of(k).to_string()).collect()
+    }
+
+    #[test]
+    fn the_preview_of_an_ending_names_what_leaves_the_market_and_whom_to_tell() {
+        let mut core = test_core();
+        let [gone, payer, asked, accepted, late, owed] = enrolled(&core);
+        let [subscriber, cleaner, left] = enrolled(&core);
+        let offer = recurring_listing(&gone);
+        publish_by_channel(&mut core, &gone, &offer);
+
+        // Contracts: one that has run out its notice, one it provides, one it buys.
+        let asks = inquire(&mut core, &left, &offer);
+        grant(&mut core, &gone, asks, CONTRACT_PRICE).unwrap();
+        let over = sign_up(&mut core, &left, addr_of(&gone), &offer, asks);
+        end_by_channel(&mut core, &left, over, TerminatedBy::Buyer);
+        core.clock
+            .advance(i64::from(CONTRACT_NOTICE_DAYS) * DAY + 1);
+        let asks = inquire(&mut core, &subscriber, &offer);
+        grant(&mut core, &gone, asks, CONTRACT_PRICE).unwrap();
+        sign_up(&mut core, &subscriber, addr_of(&gone), &offer, asks);
+        let theirs = recurring_listing(&cleaner);
+        publish_by_channel(&mut core, &cleaner, &theirs);
+        let asks = inquire(&mut core, &gone, &theirs);
+        grant(&mut core, &cleaner, asks, CONTRACT_PRICE).unwrap();
+        sign_up(&mut core, &gone, addr_of(&cleaner), &theirs, asks);
+
+        // Payments: two open that would pay the key, one it accepted, one
+        // expired, and one it sent.
+        propose(&mut core, &payer, &gone, 300, DAY);
+        propose(&mut core, &gone, &asked, -200, DAY);
+        let taken = propose(&mut core, &accepted, &gone, 100, DAY);
+        let yes = TransactionConfirmation {
+            proposal_id: taken.id,
+            confirmer: addr_of(&gone),
+            confirmed_at: core.clock.now(),
+        };
+        submit(
+            &mut core,
+            &gone,
+            "submit_confirmation",
+            "signed_confirmation",
+            yes,
+        )
+        .unwrap();
+        propose(&mut core, &late, &gone, 100, 10);
+        propose(&mut core, &gone, &owed, 100, DAY);
+        core.clock.advance(11);
+
+        let tail = log_len(&core);
+        let shown = preview(&mut core, &gone, "retire");
+        assert_eq!(log_len(&core), tail);
+        assert_eq!(
+            shown["listings"],
+            serde_json::json!({ "first": ["Weekly house clean"], "total": 1 })
+        );
+        assert_eq!(
+            strings(&shown["waiting_payers"]["first"]),
+            names(&[&payer, &asked])
+        );
+        assert_eq!(shown["waiting_payers"]["total"], 2);
+        assert_eq!(
+            strings(&shown["contract_partners"]["first"]),
+            names(&[&subscriber, &cleaner])
+        );
+
+        call(&mut core, "enroll_retire", address_of(&gone));
+        let again = preview(&mut core, &gone, "revoke_fake");
+        assert_eq!(again["listings"]["total"], 0);
+        assert_eq!(again["contract_partners"]["total"], 2);
+    }
+
+    #[test]
+    fn a_long_list_in_an_ending_preview_is_cut_with_a_count() {
+        let mut core = test_core();
+        let [seller] = enrolled(&core);
+        for number in 0..51 {
+            let listing = offer(&seller, &format!("Item {number:02}"));
+            publish_by_channel(&mut core, &seller, &listing);
+        }
+        let shown = preview(&mut core, &seller, "retire");
+        assert_eq!(shown["listings"]["total"], 51);
+        assert_eq!(shown["listings"]["first"].as_array().unwrap().len(), 50);
+        assert_eq!(shown["listings"]["first"][0], "Item 00");
     }
 
     // --- write allowance (ADR-0054) -------------------------------

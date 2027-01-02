@@ -48,6 +48,7 @@ use rrn_crypto::keypair::PublicKey;
 use rrn_crypto::serialize::{decode_kinded, from_canonical_bytes_if_kind, KindedCbor};
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
+use rrn_ledger::state::Enrollments;
 use rrn_ledger::transaction::TransactionId;
 use rrn_storage::log::{AppendLog, LogEntry};
 use serde::{Deserialize, Serialize};
@@ -890,7 +891,18 @@ impl ListingState {
         }
     }
 
-    /// Whether the listing is on offer right now.
+    /// The listing, if it can be bought: on offer, and the enrollment of its
+    /// provider not ended (ADR-0049).
+    pub fn offered_listing(&self, enrollments: &Enrollments) -> Option<&Listing> {
+        match self {
+            ListingState::Active(listing) if !enrollments.has_ended(&listing.provider) => {
+                Some(listing)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the listing is on offer right now, as far as its own records say.
     ///
     /// The one question most callers actually have, answered in one place so
     /// that "expired but not yet swept" cannot be read as purchasable by a

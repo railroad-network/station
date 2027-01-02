@@ -23,6 +23,10 @@ use rrn_identity::vouch::{VouchBody, VouchKind};
 use rrn_ledger::transaction::{
     SignedConfirmation, SignedProposal, TransactionConfirmation, TransactionProposal,
 };
+use rrn_marketplace::listing::{
+    Availability, AvailabilityStatus, Listing, Pricing, PricingModel, Requirements, SignedListing,
+    Surface,
+};
 use rrn_station::channel_client::{ChannelClient, ChannelClientError, SentRequest};
 use rrn_station::core::hex;
 use rrn_station::rpc::INVALID_PARAMS;
@@ -1274,4 +1278,94 @@ async fn search_text_means_the_same_over_the_socket_and_the_channel() {
     );
 
     station.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ending_preview_prints_what_leaves_the_market_and_who_is_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    Station::init(dir.path(), PASSPHRASE).unwrap();
+    write_config(dir.path());
+    let station = open_station(dir.path()).await;
+    let socket = station.socket_path().to_path_buf();
+    let station_pk = *station
+        .address()
+        .to_string()
+        .parse::<Address>()
+        .unwrap()
+        .public_key();
+    let port = mobile_port(&station);
+    let (seller, payer) = (Keypair::generate(), Keypair::generate());
+    for member in [&seller, &payer] {
+        pair_mobile_on(port, &socket, &station_pk, member).await;
+    }
+    let seller_addr = Address::from_public_key(seller.public_key());
+    let payer_addr = Address::from_public_key(payer.public_key()).to_string();
+    let client = ChannelClient::new(format!("127.0.0.1:{port}"), station_pk);
+    let send = |member: &Keypair, method: &'static str, params: String, nonce| {
+        let params: serde_json::Value = serde_json::from_str(&params).unwrap();
+        let (client, member) = (&client, member.clone());
+        async move {
+            client
+                .call(&member, method, &params, nonce, now_secs())
+                .await
+                .expect(method)
+        }
+    };
+    let listing = Listing::new(
+        seller_addr,
+        "rrn-phase0".into(),
+        Surface::Goods,
+        "food".into(),
+        "Eggs\u{1b}[31m, by the dozen".into(),
+        "From the yard.".into(),
+        Pricing {
+            amount_centi: 100,
+            model: PricingModel::Fixed,
+            negotiable: false,
+        },
+        Availability {
+            status: AvailabilityStatus::Available,
+            capacity: Some(3),
+            next_slot: None,
+        },
+        Requirements {
+            min_reputation: 0.0,
+            community_member_only: false,
+            federation_only: false,
+        },
+        1,
+        false,
+        now_secs(),
+        None,
+    )
+    .unwrap();
+    let signed = SignedListing::sign(listing.clone(), &seller);
+    let frame = frame_signed_record(
+        &to_canonical_bytes(listing),
+        &seller.public_key(),
+        &signed.signature,
+    );
+    let params = format!("{{\"signed_listing\":\"{}\"}}", hex(&frame));
+    send(&seller, "submit_listing", params, 1).await;
+    let pay = proposal_params(&payer, &seller_addr, 300, 0, now_secs());
+    send(&payer, "submit_proposal", pay, 1).await;
+
+    let data_dir = dir.path().to_path_buf();
+    let address = seller_addr.to_string();
+    let said = tokio::task::spawn_blocking(move || {
+        let mut command = crate::data_dir_lock::station(&data_dir, &["enroll", &address]);
+        command.arg("--retire-key").output().unwrap().stderr
+    })
+    .await
+    .unwrap();
+    let said = String::from_utf8(said).unwrap();
+    let listed = concat!(
+        "Taken off the market, until the key is enrolled again:\n",
+        r"  Eggs\u{1b}[31m, by the dozen",
+    );
+    assert!(said.contains(listed), "{said}");
+    assert!(said.contains(&format!("  {payer_addr}\n")), "{said}");
+    assert!(said.contains("stop that yes, so tell them:"), "{said}");
+    assert!(!said.contains("regular service"), "{said}");
+    assert!(said.contains("nothing was changed"), "{said}");
 }

@@ -1092,6 +1092,25 @@ fn print_ending_preview(address: &str, ending: Ending, preview: &serde_json::Val
         );
     }
 
+    print_market_list(
+        &preview["listings"],
+        match ending {
+            Ending::Retire => "Taken off the market, until the key is enrolled again:",
+            Ending::RevokeFake => "Taken off the market:",
+        },
+    );
+    print_market_list(
+        &preview["waiting_payers"],
+        "A payment to it from each of these is still waiting for a yes. An ending does not\n\
+         stop that yes, so tell them:",
+    );
+    print_market_list(
+        &preview["contract_partners"],
+        "Each of these has a regular service with it still running. It goes on until they end\n\
+         it, which they may now do at once, with no notice and no fee. Nothing tells them, so\n\
+         you should:",
+    );
+
     let proposals = list("open_proposals");
     if preview["emergency_vote"] == true {
         eprintln!(
@@ -1115,6 +1134,21 @@ fn print_ending_preview(address: &str, ending: Ending, preview: &serde_json::Val
                 ""
             }
         );
+    }
+}
+
+fn print_market_list(list: &serde_json::Value, heading: &str) {
+    let first = list["first"].as_array().cloned().unwrap_or_default();
+    if first.is_empty() {
+        return;
+    }
+    eprintln!("\n{heading}");
+    for name in &first {
+        eprintln!("  {}", name.as_str().unwrap_or("?").escape_debug());
+    }
+    let unlisted = list["total"].as_u64().unwrap_or(0) - first.len() as u64;
+    if unlisted > 0 {
+        eprintln!("  (and {unlisted} more)");
     }
 }
 

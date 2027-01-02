@@ -8,6 +8,10 @@ pub enum StationReason {
     ReadOnly,
     /// An inquiry names a listing that is closed, expired or unknown.
     ListingNotOnOffer,
+    /// A listing, inquiry, yes or contract would tie a key whose enrollment is
+    /// ended, on either side. It does not say which side, or how it ended
+    /// (ADR-0049).
+    MemberEnded,
     /// A Tier-2 confirmation by a member below the Member band.
     ConfirmationNeedsStanding,
     /// A founder signature for a charter that already has enough.
@@ -27,6 +31,7 @@ rrn_reason::reasons! {
     coded {
         ReadOnly => "read_only",
         ListingNotOnOffer => "listing_not_on_offer",
+        MemberEnded => "member_ended",
         ConfirmationNeedsStanding => "confirmation_needs_standing",
         CharterAlreadyPublished => "charter_already_published",
         OwnLedgerOnly => "own_ledger_only",

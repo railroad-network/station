@@ -44,6 +44,7 @@ use std::path::Path;
 use rrn_crypto::keypair::PublicKey;
 use rrn_crypto::serialize::{from_canonical_bytes, to_canonical_bytes};
 use rrn_identity::address::Address;
+use rrn_ledger::state::Enrollments;
 use rrn_reputation::model::public_composite;
 use rrn_reputation::snapshot::get_cached_profile;
 use rrn_storage::db::Database;
@@ -226,6 +227,9 @@ impl SearchIndex {
     /// not on whatever the index happened to hold — which is what lets a rebuild
     /// be compared against incremental maintenance and be expected to match.
     ///
+    /// A provider whose enrollment in `enrollments` is ended has nothing on
+    /// offer, so none of their listings is indexed (ADR-0049).
+    ///
     /// Returns how many listings were indexed.
     pub fn rebuild(
         &self,
@@ -233,21 +237,27 @@ impl SearchIndex {
         log: &AppendLog,
         station: &PublicKey,
         now: i64,
+        enrollments: &Enrollments,
     ) -> Result<usize> {
         store::clear(db)?;
         let mut writer: IndexWriter = self.index.writer(INDEX_WRITER_HEAP_BYTES)?;
         writer.delete_all_documents()?;
 
         let states = compute_all(log, station, now)?;
+        let mut indexed = 0;
         // `station` is threaded on to per-listing writes so the provider's
         // reputation-at-creation is scored under the community-pinned scorer.
         for state in states.values() {
             if let Some(listing) = state.listing() {
+                if enrollments.has_ended(&listing.provider) {
+                    continue;
+                }
                 self.write_listing(db, &mut writer, listing, state, station)?;
+                indexed += 1;
             }
         }
         writer.commit()?;
-        Ok(states.len())
+        Ok(indexed)
     }
 
     /// Puts one listing into both halves, replacing whatever was there.
@@ -1109,7 +1119,12 @@ mod tests {
 
         // Throw both halves away and derive them again from the log alone.
         let rebuilt = SearchIndex::in_memory();
-        assert_eq!(rebuilt.rebuild(&db, &log, &station, NOW).unwrap(), 4);
+        assert_eq!(
+            rebuilt
+                .rebuild(&db, &log, &station, NOW, &Enrollments::default())
+                .unwrap(),
+            4
+        );
 
         let after: Vec<Vec<SearchHit>> = queries
             .iter()
@@ -1140,12 +1155,14 @@ mod tests {
 
         let once = {
             let i = SearchIndex::in_memory();
-            i.rebuild(&db, &log, &station, NOW).unwrap();
+            i.rebuild(&db, &log, &station, NOW, &Enrollments::default())
+                .unwrap();
             i.search(&db, &SearchQuery::default(), NOW).unwrap()
         };
         let twice = {
             let i = SearchIndex::in_memory();
-            i.rebuild(&db, &log, &station, NOW).unwrap();
+            i.rebuild(&db, &log, &station, NOW, &Enrollments::default())
+                .unwrap();
             i.search(&db, &SearchQuery::default(), NOW).unwrap()
         };
         assert_eq!(once, twice);

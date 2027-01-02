@@ -2,27 +2,35 @@
 //! name, and what one would do, to be read before doing it. The preview is an
 //! operator's view; no member method returns it.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use rrn_crypto::keypair::Keypair;
+use rrn_crypto::keypair::{Keypair, PublicKey};
 use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_governance::charter::root_founder_charter;
 use rrn_governance::derive::GovernanceState;
 use rrn_identity::address::Address;
 use rrn_identity::vouch::{Vouch, VOUCH_KIND_TAG};
+use rrn_ledger::cache::ledger;
 use rrn_ledger::enrollment::{
     sign_enrollment, sign_fake_revocation, EnrollmentAction, EnrollmentBasis, SignedEnrollment,
 };
-use rrn_ledger::state::Enrollments;
+use rrn_ledger::state::{Enrollments, TransactionState};
+use rrn_marketplace::contract::{all_contract_records, ContractState};
+use rrn_marketplace::lifecycle::compute_all;
 use rrn_reputation::context::{ScoringContext, VouchEffect, FAKE_VOUCH_PENALTY};
 use rrn_reputation::staking::{composite_to_centi, BOOTSTRAP_GRACE_THRESHOLD};
 use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
+use crate::core::{charged_of, charged_periods_by_contract};
+
 /// How far back [`EndingPreview::recent_vouches`] reaches.
 pub const RECENT_VOUCH_SECS: i64 = 30 * 86_400;
+
+/// How many names a [`Cut`] list carries.
+pub const PREVIEW_LIST_LEN: usize = 50;
 
 /// How the operator ends an enrollment. Nothing chooses for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,17 +92,38 @@ pub struct Ended {
 
 /// How `member`'s enrollment was ended, if it is ended now.
 pub fn ended(enrollments: &Enrollments, member: &Address) -> Option<Ended> {
-    let last = enrollments.events(member).last()?;
+    let last = enrollments
+        .events(member)
+        .last()
+        .filter(|_| enrollments.has_ended(member))?;
     let how = match last.action {
-        EnrollmentAction::Enroll => return None,
         EnrollmentAction::Retire => "retired",
-        EnrollmentAction::Revoke if last.fake => "revoked_fake",
-        EnrollmentAction::Revoke => "revoked",
+        _ if last.fake => "revoked_fake",
+        _ => "revoked",
     };
     Some(Ended {
         how,
         at: last.recorded_at,
     })
+}
+
+/// A list of names, cut to the first [`PREVIEW_LIST_LEN`].
+#[derive(Debug, Clone, Serialize)]
+pub struct Cut {
+    /// The names that are listed, in order.
+    pub first: Vec<String>,
+    /// How many there are in all.
+    pub total: usize,
+}
+
+impl Cut {
+    fn of(names: impl IntoIterator<Item = String>) -> Self {
+        let mut first: Vec<String> = names.into_iter().collect();
+        first.sort();
+        let total = first.len();
+        first.truncate(PREVIEW_LIST_LEN);
+        Cut { first, total }
+    }
 }
 
 /// What one ending would do, read before it is recorded.
@@ -141,6 +170,14 @@ pub struct EndingPreview {
     /// How many of all their vouches have not started (ADR-0050). After the
     /// ending they do not start, unless a retired key is enrolled again.
     pub waiting_vouches: usize,
+    /// The titles of the member's listings the ending takes off the market.
+    pub listings: Cut,
+    /// The other members of the payments still waiting for a yes that would pay
+    /// the member. The ending does not stop that yes.
+    pub waiting_payers: Cut,
+    /// The other parties of the member's running contracts, who may leave them
+    /// at once afterwards (ADR-0010).
+    pub contract_partners: Cut,
 }
 
 /// An open proposal the member is in the electorate of.
@@ -244,6 +281,7 @@ pub fn ending_preview(
 
     let charter_founder = root_founder_charter(db)?
         .is_some_and(|charter| charter.charter().founders.contains(&member));
+    let market = MarketEffect::of(db, &station_key, member, now)?;
 
     Ok(EndingPreview {
         address: member.to_string(),
@@ -262,7 +300,70 @@ pub fn ending_preview(
         recent_vouches,
         older_vouches,
         waiting_vouches,
+        listings: market.listings,
+        waiting_payers: market.waiting_payers,
+        contract_partners: market.contract_partners,
     })
+}
+
+struct MarketEffect {
+    listings: Cut,
+    waiting_payers: Cut,
+    contract_partners: Cut,
+}
+
+impl MarketEffect {
+    fn of(db: &Database, station: &PublicKey, member: Address, now: i64) -> anyhow::Result<Self> {
+        let log = AppendLog::new(db);
+        let snapshot = ledger(db, station)?;
+
+        let mut titles = Vec::new();
+        for state in compute_all(&log, station, now)?.values() {
+            if let Some(listing) = state.offered_listing(snapshot.enrollments()) {
+                if listing.provider == member {
+                    titles.push(listing.title.clone());
+                }
+            }
+        }
+
+        let mut payers = BTreeSet::new();
+        for (_, state) in snapshot.iter() {
+            let TransactionState::Proposed { proposal } = state else {
+                continue;
+            };
+            let p = &proposal.payload;
+            let (paid, payer) = if p.amount_centi < 0 {
+                (p.sender, p.receiver)
+            } else {
+                (p.receiver, p.sender)
+            };
+            if paid == member && now <= p.expires_at {
+                payers.insert(payer.to_string());
+            }
+        }
+
+        let charged = charged_periods_by_contract(&log, station);
+        let mut partners = BTreeSet::new();
+        for (id, records) in all_contract_records(&log, station)? {
+            let partner = if records.buyer() == member {
+                records.provider()
+            } else if records.provider() == member {
+                records.buyer()
+            } else {
+                continue;
+            };
+            let periods = charged_of(&charged, &id).periods(records.total_periods());
+            if !matches!(records.state(now, periods), ContractState::Ended { .. }) {
+                partners.insert(partner.to_string());
+            }
+        }
+
+        Ok(MarketEffect {
+            listings: Cut::of(titles),
+            waiting_payers: Cut::of(payers),
+            contract_partners: Cut::of(partners),
+        })
+    }
 }
 
 fn sorted<'a>(addresses: impl Iterator<Item = &'a Address>) -> Vec<String> {

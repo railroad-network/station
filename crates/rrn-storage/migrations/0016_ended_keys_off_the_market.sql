@@ -1,0 +1,4 @@
+-- No table changes. From this version a listing of a key whose enrollment is
+-- ended is not on offer (ADR-0049). A build from before it would offer those
+-- listings again and admit new records with the key, so it is refused this
+-- database.
