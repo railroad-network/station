@@ -1186,8 +1186,9 @@ transition; the derivability of all state from the log.
   headroom. An unconfirmed proposal past its expiry (plus clock-skew
   tolerance) stops counting: the engine refuses its confirmation by the
   station's own clock past that boundary, so a counterparty who ignores a
-  proposal cannot permanently consume the sender's headroom. A receiver who says
-  no (ADR-0057) releases it at once.
+  proposal cannot permanently consume the sender's headroom. A receiver's
+  signed no (ADR-0057) releases it at once; the station takes one, and no phone
+  or wallet signs one yet.
 - *Mitigation (shipped):* **contract charges are floor-checked** (ADR-0018
   Clarification (2026-10-12) point 2). A service contract is refused at
   signing, at both doors (operator RPC and the paired-member channel), unless

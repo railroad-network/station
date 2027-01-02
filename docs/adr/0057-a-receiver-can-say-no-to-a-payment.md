@@ -27,7 +27,8 @@ who was asking.
 1. **A party ends a proposal nobody has confirmed with a signed `rrn.tx.close`**,
    the canonical map `{kind, proposal_id, closer}`. `closer` is the signer. It
    carries no time and no words, so two devices of one member sign the same
-   bytes, and the second to arrive is `known`.
+   bytes. Carried, the second to arrive is `known`; the live method refuses it
+   `ledger.no_longer_open`.
 2. **The receiver may close any proposal made to them.** The sender may close
    only one that asks for money or moves none (an amount of zero or below).
 3. **A payment cannot be taken back by its payer, for now.** This departs from
@@ -41,7 +42,7 @@ who was asking.
 6. **A close needs no standing and no credit.** It is taken after the proposal
    has expired, from a key whose enrollment has ended, and from a member whose
    write allowance is used up. A device paired for its money only cannot send
-   one.
+   one over its channel. One its key signed and another delivers is taken.
 7. **A close of a certificate-backed payment** returns its amount to the payer's
    ordinary credit and leaves it counted as used on the certificate
    (ADR-0021 §5).

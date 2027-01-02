@@ -281,4 +281,5 @@ its credit and its vouches.
 
 A close of an unconfirmed proposal ([ADR-0057](0057-a-receiver-can-say-no-to-a-payment.md)) is among the
 declines taken from a key whose enrollment has ended. A device paired for its
-money only cannot send one.
+money only cannot send one over its channel. One the key signed and another
+delivers is taken.
