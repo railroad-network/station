@@ -20,11 +20,15 @@ use dcbor::prelude::*;
 use rrn_crypto::serialize::from_canonical_bytes;
 use rrn_crypto::signed::SignedPayload;
 use rrn_identity::address::Address;
+#[cfg(feature = "search")]
 use rrn_storage::db::Database;
 use rrn_storage::log::{AppendLog, LogEntry};
 use serde::{Deserialize, Serialize};
 
-use crate::listing::{AvailabilityStatus, Listing, CATEGORIES};
+use crate::listing::CATEGORIES;
+#[cfg(feature = "search")]
+use crate::listing::{AvailabilityStatus, Listing};
+#[cfg(feature = "search")]
 use crate::search::{SearchIndex, SearchQuery, DEFAULT_LIMIT};
 use crate::Result;
 
@@ -219,6 +223,7 @@ pub fn announced_needs(log: &AppendLog, seeker: &Address) -> Result<Vec<Announce
     Ok(found)
 }
 
+#[cfg(feature = "search")]
 /// How well an offer's stock covers what was asked for: `1.0` when it fills the
 /// need outright, the fraction it could cover when it falls short.
 ///
@@ -236,6 +241,7 @@ fn fill_fraction(capacity: Option<u32>, quantity_needed: u32) -> f32 {
     }
 }
 
+#[cfg(feature = "search")]
 /// Whether an offer can be taken up at all, whatever its rank would be.
 ///
 /// Sold out and explicitly unavailable are exclusions, not penalties: a match
@@ -257,6 +263,7 @@ fn is_obtainable(listing: &Listing) -> bool {
 /// Takes the index and the database rather than the database alone (as the task
 /// sketch had it), for the same reason the rest of the marketplace search does: the tantivy half
 /// of the index is not reachable from a `Database` handle.
+#[cfg(feature = "search")]
 pub fn find_matches(
     index: &SearchIndex,
     db: &Database,
