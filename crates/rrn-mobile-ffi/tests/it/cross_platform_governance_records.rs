@@ -6,10 +6,10 @@ use std::path::PathBuf;
 
 use rrn_crypto::hash::Hash;
 use rrn_crypto::keypair::{Keypair, SecretKey};
-use rrn_crypto::serialize::to_canonical_bytes;
+use rrn_crypto::serialize::{from_canonical_bytes, to_canonical_bytes};
 use rrn_governance::charter::{AmendmentRules, Charter, GovernanceStructure};
 use rrn_governance::emergency::{EmergencyDeclaration, EmergencyLapse};
-use rrn_governance::proposal::{Proposal, ProposalKind};
+use rrn_governance::proposal::{Proposal, ProposalId, ProposalKind};
 use rrn_identity::address::Address;
 use rrn_mobile_ffi::{
     charter_amendment_open, signed_record_open, CharterAmendment, CharterEffect, CharterValue,
@@ -189,7 +189,7 @@ fn opened_amendment(amendment: CharterAmendment) -> Value {
             })
         })
         .collect();
-    json!({ "chains": amendment.chains, "changes": changes })
+    json!({ "can_take_effect": amendment.can_take_effect, "changes": changes })
 }
 
 fn founding() -> Charter {
@@ -206,17 +206,25 @@ fn founding() -> Charter {
     }
 }
 
+/// A proposal body, encoded without `Proposal::new`'s checks: a station could
+/// serve one that never passed them.
 fn proposal(kind: ProposalKind) -> Vec<u8> {
-    to_canonical_bytes(
-        Proposal::new(
-            address("author"),
-            "Fix a spelling mistake".into(),
-            "Only the spelling.".into(),
-            kind,
-            2_000,
-        )
-        .unwrap(),
-    )
+    to_canonical_bytes(Proposal {
+        proposal_id: ProposalId(Hash::from_bytes([0; 32])),
+        author: address("author"),
+        title: "Fix a spelling mistake".into(),
+        body: "Only the spelling.".into(),
+        kind,
+        created_at: 2_000,
+        voting_ends_at: 0,
+        implementation_at: 0,
+    })
+}
+
+fn untitled(body: Vec<u8>) -> Vec<u8> {
+    let mut proposal: Proposal = from_canonical_bytes(&body).unwrap();
+    proposal.title = String::new();
+    to_canonical_bytes(proposal)
 }
 
 /// The founding charter amended by `edit`, as a proposal body.
@@ -364,6 +372,18 @@ fn amendments() -> Vec<AmendmentVector> {
             old.clone(),
         ),
         amendment_vector(
+            "a-proposal-with-no-title",
+            untitled(amendment(|c| {
+                c.governance_structure.statute_quorum_pct = 40
+            })),
+            old.clone(),
+        ),
+        amendment_vector(
+            "a-value-no-charter-may-hold",
+            amendment(|c| c.governance_structure.statute_quorum_pct = 0),
+            old.clone(),
+        ),
+        amendment_vector(
             "nothing-to-list",
             amendment(|c| c.created_at += 1),
             old.clone(),
@@ -394,11 +414,11 @@ fn amendments() -> Vec<AmendmentVector> {
 
 fn build_fixture() -> Fixture {
     Fixture {
-        comment: "Governance records as the station's `signed_record` read serves them, with \
-            what signed_record_open makes of each, and charter amendments with what \
-            charter_amendment_open makes of them. Integers are text. Bodies are canonical \
-            dCBOR (rrn_crypto::serialize, ADR-0002). Deterministic (blake3 seeds, RFC \
-            8032); regenerate with RRN_REGEN=1."
+        comment: "Governance records in the parts signed_record_open takes, as the station's \
+            `signed_record` read answers them, with what it makes of each; and charter \
+            amendments with what charter_amendment_open makes of them. Integers are text. \
+            Bodies are canonical dCBOR (rrn_crypto::serialize, ADR-0002). Deterministic \
+            (blake3 seeds, RFC 8032); regenerate with RRN_REGEN=1."
             .into(),
         records: records(),
         amendments: amendments(),
@@ -480,6 +500,8 @@ fn an_amendment_opens_only_against_the_charter_its_author_named() {
             ("a-zero-width-space", None),
             ("emergency-bars-below-the-floor", None),
             ("founders-changed", None),
+            ("a-proposal-with-no-title", None),
+            ("a-value-no-charter-may-hold", None),
             ("nothing-to-list", Some("NothingToShow")),
             ("another-charter", Some("WrongCharter")),
             (
@@ -506,6 +528,11 @@ fn an_amendment_opens_only_against_the_charter_its_author_named() {
             "effect": "AsWritten",
         })
     );
-    assert_eq!(opened("quorum-and-approval-cut")["chains"], true);
-    assert_eq!(opened("founders-changed")["chains"], false);
+    assert_eq!(opened("quorum-and-approval-cut")["can_take_effect"], true);
+    assert_eq!(opened("founders-changed")["can_take_effect"], false);
+    assert_eq!(opened("a-proposal-with-no-title")["can_take_effect"], false);
+    assert_eq!(
+        opened("a-value-no-charter-may-hold")["can_take_effect"],
+        false
+    );
 }

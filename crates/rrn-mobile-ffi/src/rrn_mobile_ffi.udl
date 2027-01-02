@@ -134,8 +134,9 @@ namespace rrn_mobile_ffi {
     // one it replaces. `proposal_body` is the body `signed_record_open` opened.
     // `replaced_charter_body` is the founding Charter's `body_hex`, or the
     // `new_charter_body` of the amendment that put the replaced Charter in
-    // force; it must hash to the `previous_hash` the author signed. On any
-    // error, show no button that signs.
+    // force; it must hash to the `previous_hash` the author signed. Whether it
+    // is still the Charter in force is the caller's to check. On any error,
+    // show no button that signs.
     [Throws=AmendmentError]
     CharterAmendment charter_amendment_open(bytes proposal_body, bytes replaced_charter_body);
 
@@ -647,6 +648,8 @@ interface CharterValue {
 
 // What a written change does for members. `InForce` and `NoEffect` give the
 // values in force where the software limits the written number.
+// `FixedAtFounding` means the founding Charter's value stands, whatever either
+// Charter here says.
 [Enum]
 interface CharterEffect {
     AsWritten();
@@ -656,8 +659,9 @@ interface CharterEffect {
     Reordered();
 };
 
-// One field an amendment changes. Text that looks like other text but differs
-// has the odd characters written out as ⟨U+XXXX⟩.
+// One field an amendment changes. In its text, a character that could pass for
+// another or that a reader would not see is written out as ⟨U+XXXX⟩. A short
+// rule decides which; it does not catch every confusable character.
 dictionary CharterChange {
     string field;
     CharterValue from;
@@ -665,8 +669,10 @@ dictionary CharterChange {
     CharterEffect effect;
 };
 
-// `chains` is false for a replacement that can never take effect.
+// `can_take_effect` is false for a replacement that no vote can put in force:
+// say so, and offer no button that signs it. True does not say the replaced
+// Charter is still the one in force.
 dictionary CharterAmendment {
-    boolean chains;
+    boolean can_take_effect;
     sequence<CharterChange> changes;
 };

@@ -4063,12 +4063,20 @@ channel.
   field-by-field change list, so a member sees what they are voting in. That list
   (`rrn_governance::compare`) compares what members would have: a number the
   software limits by the value in force, a setting fixed at founding as having no
-  effect, a list in another order as reordered, and text that looks like other
-  text with the odd characters written as code points. Two charters that differ
-  in nothing it can list are said to, not shown as unchanged.
-- *Residual risk (reading the change):* a word written wholly in look-alike
-  letters can pass unmarked, and so can two ASCII characters that look alike in
-  some typefaces (`l` and `I`). The change is still listed.
+  effect, and a list in another order as reordered. In changed text, a character
+  that draws nothing or passes for a plain one, and a letter out of place in its
+  word, are written as code points. Two charters that differ in nothing it can
+  list are said to, not shown as unchanged.
+- *Residual risk (reading the change):* the marking is a short rule, not a
+  table of every confusable character. It does not catch two ASCII characters
+  that look alike in some typefaces (`l` and `I`), another Latin letter that
+  nearly matches (a dotless i), punctuation variants, look-alikes from other
+  alphabets (Armenian, Lisu) written as whole words or set in a Greek or
+  Cyrillic word, Chinese characters or symbols that resemble a letter (丨, 〇)
+  set in a Latin word, or a whole word of Latin letters in a charter mostly
+  written in Cyrillic. The change is still listed. Some ordinary text is written
+  out too: fullwidth digits and Roman numerals, as in Japanese, and a short
+  Russian clause made only of letters that resemble Latin ones.
 - *Residual risk (TOFU):* founding is **trust-on-first-use** — the first Charter
   that clears its own founder threshold defines who the founders are, with no
   prior authority to check it against. Whoever publishes the genesis Charter for a
@@ -4683,9 +4691,11 @@ ending: the id, the canonical encoding (a field this build does not read is
 refused, not dropped), the signature and the author. `charter_amendment_open`
 compares a proposal's replacement Charter with the bytes the caller supplies,
 after checking that they hash to the `previous_hash` the author signed and
-encode back the same, so a station cannot pass off another Charter or hide a
-field from an older phone. It refuses rather than return an empty list for two
-Charters that differ.
+encode back the same, so a station cannot compare against a Charter the author
+did not name, or hide a field from an older phone. It refuses rather than return
+an empty list for two Charters that differ. Which Charter is in force is not in
+either argument: the caller checks that. The work grows in step with the size of
+the two Charters, which a hostile station chooses.
 
 *Residual:* the phone app calls neither yet. Until it does, it shows that a
 proposal replaces the Charter without showing what changes.
