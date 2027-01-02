@@ -285,6 +285,10 @@ jobs:
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' /tmp/dmcrypt.log
       - name: Run the encrypted-profile seizure-recovery drill
         run: ./scripts/drill-seizure-recovery.sh --profile encrypted
+      - name: Type the runbook's encrypted-profile commands
+        run: |
+          cargo build -p rrn-station -p rrn-cli --bins --example holder_phone
+          scripts/ci/check-encrypted-profile.py
 
   linux-install:
     name: linux-install

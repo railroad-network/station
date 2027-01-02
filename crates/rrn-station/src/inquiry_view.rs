@@ -124,6 +124,9 @@ pub struct MyInquiryRow {
     /// price), in centicommons — what the row previews.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_offer_centi: Option<i64>,
+    /// The `rrn1…` address that wrote the latest message, the opening one
+    /// counting. A close is not a message.
+    pub last_sender: String,
     /// Unix seconds of the latest activity — the rows sort by this, newest first.
     pub last_activity_at: i64,
 }
@@ -213,6 +216,11 @@ where
                 state: state.tag(),
                 outcome,
                 latest_offer_centi: latest_offer(&records),
+                last_sender: records
+                    .messages
+                    .last()
+                    .map_or_else(|| records.buyer(), |message| message.sender)
+                    .to_string(),
                 last_activity_at: records.last_activity_at(),
             })
         })

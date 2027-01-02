@@ -2898,7 +2898,8 @@ core, a panic restarts the station (see the denial-of-service entry below).
   commands that shut one out. Where a forced restore replaces station files that
   are still readable, keys they had unpaired or ended are marked. The operator
   lifts the hold with `station restore-review --confirm`, which is refused while
-  a restore is half done; `station encrypt-in-place` refuses until then.
+  a restore is half done. `station encrypt-in-place` moves a pending review into
+  the volume with the ledger, where it goes on holding members out.
 - *Residual:* the station cannot know what it has forgotten, so on a new machine
   nothing is marked and the operator works from memory. The list names keys, not
   people. A confirmation is not checked against anything. A new pairing is still taken
@@ -5116,7 +5117,7 @@ pipeline enforces.
 
   | Read | About another member |
   |---|---|
-  | `balance`, `transactions`, `next_nonce` | nothing |
+  | `balance` (with what is committed and the floor that applies), `transactions`, `next_nonce` | nothing |
   | `signed_record`, a payment by its id | nothing, unless the reader is a juror or voter on its open dispute |
   | `signed_record`, an inquiry or a service contract by its id | nothing, unless the reader is a party: then the opening, messages and close, or the contract and its termination, as signed |
   | `signed_record`, a listing by its id | while it has never been edited, what its view shows, as signed. An edited listing's creation and edits, which show what it said and asked before, go only to its provider and to members with an inquiry on it |

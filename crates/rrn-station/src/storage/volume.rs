@@ -512,18 +512,19 @@ impl SudoCryptsetupHelper {
         Ok(())
     }
 
-    /// Finds the loop device currently backing `container_path`, if any.
+    /// Finds a loop device backing `container_path` that is not already marked
+    /// to go. One that is may be another file's by the time it is detached.
     fn loop_for(container_path: &Path) -> Result<Option<String>> {
-        let out = Self::sudo(&["losetup", "-j"])
+        let out = Self::sudo(&["losetup", "--list", "--noheadings"])
+            .args(["-O", "NAME,AUTOCLEAR", "-j"])
             .arg(container_path)
             .output()?;
         let text = String::from_utf8_lossy(&out.stdout);
-        Ok(text
-            .lines()
-            .next()
-            .and_then(|l| l.split(':').next())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()))
+        Ok(text.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let name = fields.next()?;
+            (fields.next()? == "0").then(|| name.to_string())
+        }))
     }
 }
 
@@ -539,24 +540,6 @@ impl MountHelper for SudoCryptsetupHelper {
         use std::io::Write;
         use std::process::Stdio;
 
-        // Attach a loop device to the container file (idempotent: reuse an existing
-        // attachment).
-        let loop_dev = match Self::loop_for(container_path)? {
-            Some(dev) => dev,
-            None => {
-                let out = Self::sudo(&["losetup", "--find", "--show"])
-                    .arg(container_path)
-                    .output()?;
-                if !out.status.success() {
-                    bail!(
-                        "losetup failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
-                }
-                String::from_utf8_lossy(&out.stdout).trim().to_string()
-            }
-        };
-
         // Open the LUKS container keyslot-lessly: the VMK *is* the volume key, read
         // from the child's stdin (fd) rather than any on-disk path. If the mapping
         // already exists (a prior run whose mount was dropped), skip straight to the
@@ -564,6 +547,9 @@ impl MountHelper for SudoCryptsetupHelper {
         // `--key-size 256` is required: a keyslot-less LUKS2 header has no key-size
         // metadata, so cryptsetup cannot infer the volume-key length and refuses to
         // open without it. Our VMK is 256-bit (matches provisioning).
+        // `cryptsetup` is handed the container file and attaches its own loop
+        // device, which goes when the mapping closes. A device that `losetup -j`
+        // lists can be on its way out, and gone by the time it is read.
         let mapper = format!("/dev/mapper/{mapping}");
         if !Path::new(&mapper).exists() {
             let mut child = Self::sudo(&[
@@ -575,9 +561,9 @@ impl MountHelper for SudoCryptsetupHelper {
                 "256",
                 "--volume-key-file",
                 "/dev/stdin",
-                &loop_dev,
-                mapping,
             ])
+            .arg(container_path)
+            .arg(mapping)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()?;
@@ -609,14 +595,11 @@ impl MountHelper for SudoCryptsetupHelper {
 
     fn close(&self, mapping: &str, container_path: &Path, state_dir: &Path) -> Result<()> {
         // Best-effort teardown in reverse order; tolerate already-closed pieces.
-        // Resolve the backing loop device *before* closing the crypt mapping (once
-        // detached, losetup -j can no longer find it), then unmount, drop the crypt
-        // device, and detach the loop — otherwise every open/close cycle leaks a
-        // loop device until reboot.
-        let loop_dev = Self::loop_for(container_path).ok().flatten();
         let _ = Self::sudo(&["umount"]).arg(state_dir).output();
         let _ = Self::sudo(&["cryptsetup", "close", mapping]).output();
-        if let Some(dev) = loop_dev {
+        // Looked up after the close, so what is left is the device provisioning
+        // attached and not the one `cryptsetup` frees by itself.
+        if let Some(dev) = Self::loop_for(container_path).ok().flatten() {
             let _ = Self::sudo(&["losetup", "-d", &dev]).output();
         }
         Ok(())
@@ -627,13 +610,11 @@ impl MountHelper for SudoCryptsetupHelper {
     }
 
     fn keyslot_count(&self, container_path: &Path) -> Result<usize> {
-        let loop_dev = Self::loop_for(container_path)?;
-        let mut cmd = Self::sudo(&["cryptsetup", "luksDump", "--dump-json-metadata"]);
-        match &loop_dev {
-            Some(dev) => cmd.arg(dev),
-            None => cmd.arg(container_path),
-        };
-        let out = cmd.output()?;
+        // The header is read from the file, not from an attached device, which
+        // could be gone by now.
+        let out = Self::sudo(&["cryptsetup", "luksDump", "--dump-json-metadata"])
+            .arg(container_path)
+            .output()?;
         if !out.status.success() {
             bail!(
                 "cryptsetup luksDump failed: {}",

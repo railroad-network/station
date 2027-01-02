@@ -33,9 +33,11 @@ use rrn_storage::db::Database;
 use rrn_storage::log::AppendLog;
 
 use rrn_station::config::AtRestProfile;
+use rrn_station::core::{hex, unhex};
 use rrn_station::recovery::{HolderShard, REQUEST_QR_PREFIX, RESPONSE_PREFIX, SHARD_QR_PREFIX};
 use rrn_station::storage::vmk::{self, Vmk};
 use rrn_station::storage::volume::{self, DmCryptVolume, MountHelper, SudoCryptsetupHelper};
+use zeroize::Zeroizing;
 
 /// A minimal signed value for populating a real hash-chained log.
 #[derive(Clone)]
@@ -173,17 +175,22 @@ impl Drop for TestVolume {
     }
 }
 
+/// The loop devices backing `container` that are not already marked to go. A
+/// marked one can be another test's by the time it is detached.
 fn loop_devices(container: &Path) -> Vec<String> {
     let out = Command::new("sudo")
-        .args(["-n", "losetup", "-j"])
+        .args(["-n", "losetup", "--list", "--noheadings"])
+        .args(["-O", "NAME,AUTOCLEAR", "-j"])
         .arg(container)
         .output();
     match out {
         Ok(o) => String::from_utf8_lossy(&o.stdout)
             .lines()
-            .filter_map(|l| l.split(':').next())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let name = fields.next()?;
+                (fields.next()? == "0").then(|| name.to_string())
+            })
             .collect(),
         Err(_) => Vec::new(),
     }
@@ -1097,5 +1104,167 @@ fn the_volume_reopens_with_no_sbin_on_the_path() {
         out.status.success() && said.contains("1 passed"),
         "{said}\n{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+const REOPEN_CONTAINER: &str = "RRN_TEST_REOPEN_CONTAINER";
+const REOPEN_STATE_DIR: &str = "RRN_TEST_REOPEN_STATE_DIR";
+const REOPEN_MAPPING: &str = "RRN_TEST_REOPEN_MAPPING";
+const REOPEN_KEY: &str = "RRN_TEST_REOPEN_KEY";
+
+/// `losetup -d` on a held device only marks it to go once it is released.
+struct LoopDeviceHolder {
+    pid_file: PathBuf,
+    sudo: std::process::Child,
+}
+
+impl LoopDeviceHolder {
+    fn of(device: &str, dir: &Path) -> LoopDeviceHolder {
+        let pid_file = dir.join("holder.pid");
+        let sudo = Command::new("sudo")
+            .args(["-n", "sh", "-c"])
+            .arg(format!(
+                "echo $$ > {}; exec sleep 300 < {device}",
+                pid_file.display()
+            ))
+            .spawn()
+            .unwrap();
+        let holder = LoopDeviceHolder { pid_file, sudo };
+        for _ in 0..100 {
+            if std::fs::read_to_string(&holder.pid_file).is_ok_and(|pid| pid.ends_with('\n')) {
+                return holder;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the holder never started");
+    }
+
+    fn pid(&self) -> String {
+        std::fs::read_to_string(&self.pid_file)
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+}
+
+impl Drop for LoopDeviceHolder {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(&self.pid_file) {
+            let _ = Command::new("sudo")
+                .args(["-n", "kill", pid.trim()])
+                .output();
+        }
+        let _ = self.sudo.wait();
+    }
+}
+
+/// Writes a `sudo` into `dir` that lets `holder` go after any listing of the
+/// devices of `container`.
+fn sudo_that_releases_after_listing(dir: &Path, container: &Path, holder: &LoopDeviceHolder) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let sudo = dir.join("sudo");
+    std::fs::write(
+        &sudo,
+        format!(
+            "#!/bin/sh\n\
+             /usr/bin/sudo \"$@\"\n\
+             status=$?\n\
+             case \"$*\" in *losetup*{container}*) /usr/bin/sudo kill {pid}; sleep 1 ;; esac\n\
+             exit $status\n",
+            container = container.display(),
+            pid = holder.pid(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A listed loop device can be on its way out. Here one is released between the
+/// moment the station could list it and its next command.
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn a_loop_device_on_its_way_out_does_not_stop_a_reopen() {
+    require_dmcrypt();
+    let helper = SudoCryptsetupHelper;
+    if let Ok(container) = std::env::var(REOPEN_CONTAINER) {
+        let container = Path::new(&container);
+        let state_dir = PathBuf::from(std::env::var(REOPEN_STATE_DIR).unwrap());
+        let mapping = std::env::var(REOPEN_MAPPING).unwrap();
+        let key = unhex(&std::env::var(REOPEN_KEY).unwrap()).unwrap();
+        let key = Zeroizing::new(<[u8; 32]>::try_from(key).unwrap());
+        assert_eq!(helper.keyslot_count(container).unwrap(), 0);
+        helper.open(container, &key, &mapping, &state_dir).unwrap();
+        helper.close(&mapping, container, &state_dir).unwrap();
+        return;
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let boot = work.path().join("boot");
+    std::fs::create_dir(&boot).unwrap();
+    let vol = TestVolume::at(work, boot);
+    let vmk = Vmk::generate();
+    helper
+        .provision(
+            &vol.container,
+            64 * 1024 * 1024,
+            &vmk.key_bytes(),
+            &vol.mapping,
+            &vol.state_dir,
+        )
+        .unwrap();
+    let device = loop_devices(&vol.container).remove(0);
+    let work = vol.boot_dir.parent().unwrap();
+    let holder = LoopDeviceHolder::of(&device, work);
+    helper
+        .close(&vol.mapping, &vol.container, &vol.state_dir)
+        .unwrap();
+
+    let fake = work.join("fake");
+    std::fs::create_dir(&fake).unwrap();
+    sudo_that_releases_after_listing(&fake, &vol.container, &holder);
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "--nocapture"])
+        .arg("at_rest_dmcrypt::a_loop_device_on_its_way_out_does_not_stop_a_reopen")
+        .env(REOPEN_CONTAINER, &vol.container)
+        .env(REOPEN_STATE_DIR, &vol.state_dir)
+        .env(REOPEN_MAPPING, &vol.mapping)
+        .env(REOPEN_KEY, hex(&vmk.key_bytes()[..]))
+        .env(
+            "PATH",
+            format!("{}:{}", fake.display(), std::env::var("PATH").unwrap()),
+        )
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("1 passed"),
+        "{said}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[ignore = "needs dm-crypt + loop + passwordless sudo; run in the at-rest-dmcrypt CI lane"]
+fn a_restore_awaiting_review_is_migrated_and_still_awaits_it() {
+    use rrn_station::restore_review::{is_pending, RESTORE_REVIEW_FILE};
+    use rrn_station::storage::admin;
+    require_dmcrypt();
+    let (_kps, holders) = holder_set(3);
+    let work = tempfile::tempdir().unwrap();
+    let boot = work.path().join("boot");
+    rrn_station::Station::init(&boot, "old-pass").unwrap();
+    std::fs::write(boot.join(RESTORE_REVIEW_FILE), b"{}").unwrap();
+    let _vol = TestVolume::at(work, boot.clone());
+
+    admin::encrypt_in_place(&boot, "old-pass", "new-pass", &holders, 2, &mut |_| Ok(())).unwrap();
+
+    let encrypted = admin::status(&boot).unwrap().encrypted.unwrap();
+    assert!(
+        is_pending(Path::new(&encrypted.state_dir)),
+        "members would be let in before the review"
+    );
+    assert!(
+        !boot.join(RESTORE_REVIEW_FILE).exists(),
+        "the list of members' keys stayed outside the volume"
     );
 }

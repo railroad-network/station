@@ -130,6 +130,14 @@ pub struct BalanceParams {
 pub struct BalanceResult {
     /// The balance in centicommons (may be negative — members can hold debt).
     pub balance_centi: i64,
+    /// What the member has signed for that has not settled, certificates
+    /// included ([`rrn_ledger::credit::Position`]).
+    #[serde(default)]
+    pub committed_centi: i64,
+    /// The debt floor that applies to this member: zero where they are not
+    /// enrolled.
+    #[serde(default)]
+    pub floor_centi: i64,
 }
 
 /// `propose` params.
