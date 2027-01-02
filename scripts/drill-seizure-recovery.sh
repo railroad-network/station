@@ -153,7 +153,11 @@ require_linux_tools() {
   for t in cryptsetup losetup mkfs.ext4; do
     command -v "$t" >/dev/null 2>&1 || fail "missing required tool: $t"
   done
-  sudo -n true 2>/dev/null || fail "passwordless sudo is required for the encrypted drill"
+  # Asked per tool: the runbook's sudoers rule allows these and nothing broader.
+  for t in cryptsetup losetup mount umount mkfs.ext4 chown; do
+    sudo -n -l "$t" >/dev/null 2>&1 || fail \
+      "sudo cannot run $t without asking for a password: run 'sudo -v' first, then the drill again"
+  done
 }
 
 drill_encrypted() {
