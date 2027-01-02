@@ -1,8 +1,5 @@
-//! What `rrn wallet submit` tells the member.
-
 use super::*;
 
-/// `submit` as a member reads it: whether it succeeded, stdout, stderr.
 async fn submit_text(home: &Path) -> (bool, String, String) {
     let mut cmd = wallet_command(home, "text", &["submit"]);
     cmd.env("RRN_WALLET_PASSPHRASE", PASS);

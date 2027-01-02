@@ -3369,9 +3369,10 @@ impl Wallet {
         let (waiting, send_again_at) = waiting_records(&result)?;
         let receipt_bytes = rrn_station::core::unhex(receipt_hex)
             .ok_or_else(|| anyhow!("station returned a non-hex receipt"))?;
-        let applied = self.apply_receipt_bytes(&receipt_bytes, Answers::OwnSubmit, &waiting)?;
+        let (applied, outcomes) =
+            self.apply_receipt_bytes(&receipt_bytes, Answers::OwnSubmit, &waiting)?;
         self.keep_waiting_pending(&waiting)?;
-        let records = self.fates(sent, &receipt_bytes, &waiting)?;
+        let records = self.fates(sent, &outcomes, &waiting)?;
         let dropped = records.iter().filter(|r| r.dropped()).count();
         crate::emit(
             fmt,
@@ -3409,7 +3410,6 @@ impl Wallet {
         Ok(())
     }
 
-    /// What each entry of `bundle` is, read before the receipt prunes its row.
     fn describe_sent(&self, bundle: &Bundle) -> Result<Vec<Sent>> {
         let hashes: BTreeSet<[u8; 32]> = bundle
             .entries
@@ -3425,21 +3425,17 @@ impl Wallet {
                 record_kind: r.record_kind.clone(),
                 what: what_was_sent(r),
                 fate: Fate::Unanswered,
-                listed: None,
+                status_line: None,
             })
             .collect())
     }
 
-    /// Fills in what became of each record, once `receipt_bytes` has been
-    /// checked and applied.
     fn fates(
         &self,
         mut sent: Vec<Sent>,
-        receipt_bytes: &[u8],
+        outcomes: &[receipt::Outcome],
         waiting: &BTreeSet<[u8; 32]>,
     ) -> Result<Vec<Sent>> {
-        let receipt = receipt::decode_signed(receipt_bytes)
-            .map_err(|_| anyhow!("malformed delivery receipt"))?;
         let pending: BTreeSet<[u8; 32]> = OutboxStore::new(&self.db)
             .pending(&self.author()?, None)?
             .iter()
@@ -3448,9 +3444,7 @@ impl Wallet {
         let refused = self.numbering()?.refused;
         let now = now();
         for record in &mut sent {
-            let outcome = receipt
-                .payload()
-                .outcomes
+            let outcome = outcomes
                 .iter()
                 .find(|o| o.record_hash.to_bytes() == record.record_hash);
             record.fate = match outcome.map(|o| o.disposition) {
@@ -3462,12 +3456,12 @@ impl Wallet {
                     reason: RefusalReason::WriteLimit,
                 }) => Fate::Waiting,
                 Some(Disposition::Refused { reason }) if pending.contains(&record.record_hash) => {
-                    Fate::Kept(reason)
+                    Fate::RefusedKept(reason)
                 }
-                Some(Disposition::Refused { reason }) => Fate::Dropped(reason),
+                Some(Disposition::Refused { reason }) => Fate::RefusedDropped(reason),
             };
             if record.dropped() {
-                record.listed = refused
+                record.status_line = refused
                     .iter()
                     .find(|r| r.signed.record_hash == record.record_hash)
                     .map(|r| refused_line(r, now));
@@ -3506,11 +3500,12 @@ impl Wallet {
                     }
                 };
                 self.note_unknown_delivery(&answer, &receipt.receipt)?;
-                applied += self.apply_receipt_bytes(
+                let (newly, _) = self.apply_receipt_bytes(
                     &receipt.receipt_bytes,
                     Answers::Unknown,
                     &BTreeSet::new(),
                 )?;
+                applied += newly;
                 if let Some(delivery) = answer.delivery_id() {
                     self.sheet_answered(&delivery, &receipt.receipt)?;
                 }
@@ -3868,8 +3863,9 @@ impl Wallet {
             for item in arr {
                 if let Some(h) = item.as_str() {
                     if let Some(bytes) = rrn_station::core::unhex(h) {
-                        applied +=
+                        let (newly, _) =
                             self.apply_receipt_bytes(&bytes, Answers::Unknown, &BTreeSet::new())?;
+                        applied += newly;
                     }
                 }
             }
@@ -3884,7 +3880,7 @@ impl Wallet {
         bytes: &[u8],
         answers: Answers,
         waiting: &BTreeSet<[u8; 32]>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, Vec<receipt::Outcome>)> {
         let pin = self.pin_address()?;
         let signed =
             receipt::decode_signed(bytes).map_err(|_| anyhow!("malformed delivery receipt"))?;
@@ -3893,7 +3889,7 @@ impl Wallet {
             || signed.verify().is_err()
         {
             if self.read_previous_receipt(&signed)? {
-                return Ok(0);
+                return Ok((0, Vec::new()));
             }
             bail!("receipt is not signed by the pinned station");
         }
@@ -4191,9 +4187,8 @@ impl Wallet {
                 Ok(matched) => {
                     if matched && pending_before.contains(&record_hash) {
                         applied += 1;
-                        // `submit` lists every record it sent itself.
                         if let Disposition::Refused { reason } = outcome.disposition {
-                            if answers == Answers::Unknown {
+                            if !answers.caller_lists_refusals() {
                                 eprintln!(
                                     "{}: refused ({}): {}",
                                     short_hex(&record_hash),
@@ -4302,7 +4297,7 @@ impl Wallet {
                  then pay them again, oldest first; `pay` says if one must wait."
             );
         }
-        Ok(applied)
+        Ok((applied, signed.payload().outcomes.clone()))
     }
 
     /// Tells a receiver when the station refuses for good a payment they
@@ -5419,6 +5414,12 @@ enum Answers {
     Unknown,
 }
 
+impl Answers {
+    fn caller_lists_refusals(self) -> bool {
+        self == Answers::OwnSubmit
+    }
+}
+
 struct Payment {
     signed: Signed,
     unanswered: bool,
@@ -5510,14 +5511,12 @@ fn carried_record(row: &OutboxRow) -> Option<Vec<u8>> {
         .map(|e| e.record_bytes)
 }
 
-/// One record `submit` sent, and what the station did with it.
 struct Sent {
     record_hash: [u8; 32],
     record_kind: String,
     what: String,
     fate: Fate,
-    /// For a refused payment, how `status` lists it.
-    listed: Option<String>,
+    status_line: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -5525,16 +5524,14 @@ enum Fate {
     Taken,
     AlreadyHad,
     Waiting,
-    /// Refused, and still in the outbox.
-    Kept(RefusalReason),
-    /// Refused, and not sent again.
-    Dropped(RefusalReason),
+    RefusedKept(RefusalReason),
+    RefusedDropped(RefusalReason),
     Unanswered,
 }
 
 impl Sent {
     fn dropped(&self) -> bool {
-        matches!(self.fate, Fate::Dropped(_))
+        matches!(self.fate, Fate::RefusedDropped(_))
     }
 
     fn outcome(&self) -> (&'static str, Option<RefusalReason>, String) {
@@ -5542,7 +5539,7 @@ impl Sent {
             Fate::Taken => ("taken", None, "the station took it".into()),
             Fate::AlreadyHad => ("already_had", None, "the station already had it".into()),
             Fate::Waiting => ("waiting", None, format!("waiting: {WRITE_LIMIT_WORDS}")),
-            Fate::Kept(reason) => (
+            Fate::RefusedKept(reason) => (
                 "refused_for_now",
                 Some(reason),
                 format!(
@@ -5551,7 +5548,7 @@ impl Sent {
                     refusal_words(reason)
                 ),
             ),
-            Fate::Dropped(reason) => (
+            Fate::RefusedDropped(reason) => (
                 "refused",
                 Some(reason),
                 format!("refused ({}): {}", reason.as_slug(), refusal_words(reason)),
@@ -5571,8 +5568,8 @@ impl Sent {
             self.what,
             self.outcome().2
         );
-        if let Some(listed) = &self.listed {
-            line.push_str(&format!("\n  {listed}"));
+        if let Some(status_line) = &self.status_line {
+            line.push_str(&format!("\n  {status_line}"));
         }
         line
     }
@@ -5590,7 +5587,6 @@ impl Sent {
     }
 }
 
-/// What the record in `row` is, as the member would call it.
 fn what_was_sent(row: &OutboxRow) -> String {
     if let Some(p) = carried_proposal(row) {
         return format!(
@@ -5715,7 +5711,6 @@ fn signed_facts(row: &OutboxRow, proposal: &TransactionProposal) -> Signed {
     }
 }
 
-/// What a refusal means to the member, and what they do about it.
 fn refusal_words(reason: RefusalReason) -> &'static str {
     use RefusalReason as R;
     match reason {

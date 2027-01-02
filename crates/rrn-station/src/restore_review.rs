@@ -46,14 +46,13 @@ struct Review {
     station: String,
     backup_taken_at: Option<i64>,
     newest_record_at: Option<i64>,
-    /// What the station itself had shut out, on the files a restore replaced.
     shut_out_before: BTreeMap<String, ShutOut>,
-    /// The archives restored since the last confirmation, this one last.
     #[serde(default)]
-    archives: Vec<Archive>,
+    came_with: BTreeMap<String, ShutOut>,
+    #[serde(default)]
+    earlier_archives: Vec<Archive>,
 }
 
-/// What an archive had already shut out when it was taken.
 #[derive(Serialize, Deserialize)]
 struct Archive {
     taken_at: Option<i64>,
@@ -70,9 +69,7 @@ struct ShutOut {
 }
 
 impl ShutOut {
-    /// What this says beyond `archive`: what was shut out after the files were
-    /// restored from it.
-    fn since(mut self, archive: &ShutOut) -> ShutOut {
+    fn beyond(mut self, archive: &ShutOut) -> ShutOut {
         self.unpaired &= !archive.unpaired;
         self.money_only &= !archive.money_only;
         if self.ended == archive.ended {
@@ -146,29 +143,30 @@ pub(crate) fn prepare(
         backup_taken_at,
         newest_record_at,
         shut_out_before: BTreeMap::new(),
-        archives: Vec::new(),
+        came_with: shut_out_by(staging, station),
+        earlier_archives: Vec::new(),
     };
+    let mut on_dest = shut_out_by(dest, station);
     if let Some(earlier) = earlier {
-        review.shut_out_before = earlier.shut_out_before;
-        review.archives = earlier.archives;
-    }
-    // Files an unconfirmed restore put there repeat what its archive had shut
-    // out, which says nothing against a newer archive.
-    let restored = review.archives.last();
-    for (address, mut seen) in shut_out_by(dest, station) {
-        if let Some(had) = restored.and_then(|a| a.shut_out.get(&address)) {
-            seen = seen.since(had);
+        for (address, seen) in &mut on_dest {
+            if let Some(had) = earlier.came_with.get(address) {
+                *seen = std::mem::take(seen).beyond(had);
+            }
         }
+        review.shut_out_before = earlier.shut_out_before;
+        review.earlier_archives = earlier.earlier_archives;
+        review.earlier_archives.push(Archive {
+            taken_at: earlier.backup_taken_at,
+            shut_out: earlier.came_with,
+        });
+    }
+    for (address, seen) in on_dest {
         review
             .shut_out_before
             .entry(address)
             .or_default()
             .merge(seen);
     }
-    review.archives.push(Archive {
-        taken_at: backup_taken_at,
-        shut_out: shut_out_by(staging, station),
-    });
     Ok(serde_json::to_vec_pretty(&review)?)
 }
 
@@ -240,17 +238,14 @@ fn shut_out_by(dir: &Path, station: Address) -> BTreeMap<String, ShutOut> {
 }
 
 impl Review {
-    /// What the operator may have to shut out again: what the station had, and
-    /// what any archive taken after this one had.
     fn marks(&self) -> BTreeMap<String, ShutOut> {
         let mut marks = self.shut_out_before.clone();
-        let newer =
-            self.archives
-                .iter()
-                .filter(|archive| match (archive.taken_at, self.backup_taken_at) {
-                    (Some(other), Some(this)) => other > this,
-                    _ => true,
-                });
+        let newer = self.earlier_archives.iter().filter(|archive| {
+            match (archive.taken_at, self.backup_taken_at) {
+                (Some(other), Some(this)) => other > this,
+                _ => true,
+            }
+        });
         for (address, seen) in newer.flat_map(|archive| &archive.shut_out) {
             marks
                 .entry(address.clone())

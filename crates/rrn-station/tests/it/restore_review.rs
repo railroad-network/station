@@ -342,6 +342,10 @@ fn the_windows_are_counted_from_the_answer_not_from_the_question() {
     assert!(confirmed >= answered, "{confirmed} is before {answered}");
 }
 
+async fn next_backup_second() {
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_older_backup_restored_first_leaves_no_mark_against_a_newer_one() {
     let work = tempfile::tempdir().unwrap();
@@ -366,13 +370,11 @@ async fn an_older_backup_restored_first_leaves_no_mark_against_a_newer_one() {
         .unwrap();
     run(&dir, &["backup", "--out", older]);
     running.pair(&member).await;
-    // Backup times are whole seconds.
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    next_backup_second().await;
     run(&dir, &["backup", "--out", newer]);
     running.station.shutdown().await;
 
     run(&dir, &["restore", older, "--force"]);
-    // What the operator does before restoring the right one still counts.
     let running = Running::open(&dir).await;
     running
         .operator
@@ -388,7 +390,6 @@ async fn an_older_backup_restored_first_leaves_no_mark_against_a_newer_one() {
     );
     assert!(said.contains(&format!("unpair {other_address}")), "{said}");
 
-    // Going back, what the newer backup had is what the older one lacks.
     run(&dir, &["restore-review", "--confirm", "--yes"]);
     let running = Running::open(&dir).await;
     running.pair(&other).await;
@@ -424,14 +425,13 @@ async fn an_older_backup_restored_second_marks_what_the_newer_one_had_shut_out()
     let running = Running::open(&dir).await;
     running.pair(&member).await;
     run(&dir, &["backup", "--out", older]);
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    next_backup_second().await;
     running
         .operator
         .call("unpair", json!({ "address": member_address }))
         .await
         .unwrap();
     run(&dir, &["backup", "--out", newer]);
-    // Paired again since, so the station itself marks nothing.
     running.pair(&member).await;
     running.station.shutdown().await;
 

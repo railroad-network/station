@@ -200,8 +200,6 @@ async fn run_wallet_at(home: &Path, at: i64, args: &[&str]) -> (bool, String, St
         .unwrap()
 }
 
-/// `submit` exits with a failure exactly when it lists a record as refused;
-/// anything else run here is expected to succeed.
 fn assert_exit(args: &[String], ok: bool, stdout: &str, stderr: &str) {
     let refused = args[0] == "submit"
         && serde_json::from_str::<serde_json::Value>(stdout).is_ok_and(|v| {
@@ -212,7 +210,6 @@ fn assert_exit(args: &[String], ok: bool, stdout: &str, stderr: &str) {
     assert_eq!(ok, !refused, "wallet {args:?}: {stderr}");
 }
 
-/// A wallet command expected to run through; returns parsed JSON stdout.
 async fn wjson(home: &Path, args: &[&str]) -> serde_json::Value {
     let home = home.to_path_buf();
     let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
@@ -1132,7 +1129,6 @@ async fn a_backup_carries_the_refused_payment() {
     r.h.shutdown().await;
 }
 
-/// A wallet command expected to run through; returns what it said on stderr.
 async fn wsaid(home: &Path, args: &[&str]) -> String {
     let home = home.to_path_buf();
     let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();

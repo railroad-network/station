@@ -153,10 +153,12 @@ require_linux_tools() {
   for t in cryptsetup losetup mkfs.ext4; do
     command -v "$t" >/dev/null 2>&1 || fail "missing required tool: $t"
   done
-  # Asked per tool: the runbook's sudoers rule allows these and nothing broader.
-  for t in cryptsetup losetup mount umount mkfs.ext4 chown; do
-    sudo -n -l "$t" >/dev/null 2>&1 || fail \
-      "sudo cannot run $t without asking for a password: run 'sudo -v' first, then the drill again"
+  # Each is run, because `sudo -l` also lists what would ask for a password.
+  for t in "cryptsetup --version" "losetup --version" "mount --version" \
+           "umount --version" "mkfs.ext4 -V" "chown --version"; do
+    # shellcheck disable=SC2086
+    sudo -n $t >/dev/null 2>&1 || fail \
+      "sudo cannot run ${t%% *} without asking for a password: run 'sudo -v' first, then the drill again"
   done
 }
 
