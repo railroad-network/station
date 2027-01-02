@@ -5116,7 +5116,7 @@ pipeline enforces.
 
   | Read | About another member |
   |---|---|
-  | `balance`, `transactions`, `next_nonce` | nothing |
+  | `balance` (with what is committed and the floor that applies), `transactions`, `next_nonce` | nothing |
   | `signed_record`, a payment by its id | nothing, unless the reader is a juror or voter on its open dispute |
   | `subscribe` events | nothing: a member's events are their own |
   | contracts and inquiries | nothing, unless the reader is a party |

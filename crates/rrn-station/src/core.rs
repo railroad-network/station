@@ -1527,8 +1527,13 @@ impl Core {
             Some(s) => parse_addr(&s)?,
             None => self.wallet.address,
         };
-        let balance_centi = self.ledger().map_err(internal)?.balance_of(&who);
-        ok(&rpc::BalanceResult { balance_centi })
+        let ledger = self.ledger().map_err(internal)?;
+        let at = rrn_ledger::credit::position(&ledger, &who, self.clock.now(), &self.credit);
+        ok(&rpc::BalanceResult {
+            balance_centi: at.balance_centi,
+            committed_centi: at.committed_centi,
+            floor_centi: at.floor_centi,
+        })
     }
 
     fn m_propose(&mut self, req: &rpc::Request) -> Result<serde_json::Value, Refusal> {
@@ -26208,5 +26213,166 @@ mod tests {
         eprintln!("72 h outage: {each} bytes for one author, {all} for all twenty");
         assert!(each * 20 < DEFAULT_WRITE_BYTES_PER_DAY, "{each}");
         assert!(all < DEFAULT_WRITE_BURST_BYTES / 2, "{all}");
+    }
+
+    // --- what a member can spend, and who wrote last -------------
+
+    /// What `balance` says of `who`, as `(balance, committed, floor)`.
+    fn position(core: &mut Core, who: &Keypair) -> (i64, i64, i64) {
+        let env = envelope(who, "balance", serde_json::json!({}));
+        let said = core.route_channel_method(&env).unwrap();
+        let field = |name: &str| said[name].as_i64().unwrap_or_else(|| panic!("{said}"));
+        (
+            field("balance_centi"),
+            field("committed_centi"),
+            field("floor_centi"),
+        )
+    }
+
+    /// Asserts that `who` may send exactly what their position leaves, and not
+    /// one centicommon more.
+    fn spends_exactly_what_balance_allows(core: &mut Core, who: &Keypair, nonce: u64) -> i64 {
+        let (balance, committed, floor) = position(core, who);
+        let most = balance - committed - floor;
+        let other = Keypair::generate();
+        let now = core.clock.now();
+        let pay = |core: &mut Core, amount| {
+            let proposal = member_proposal(who, &other, amount, nonce, now, now + 86_400);
+            submit(
+                core,
+                who,
+                "submit_proposal",
+                "signed_proposal",
+                proposal.payload.clone(),
+            )
+        };
+        assert!(pay(core, most + 1).is_err(), "{} was admitted", most + 1);
+        if most > 0 {
+            pay(core, most).unwrap_or_else(|e| panic!("{most} was refused: {}", e.message()));
+        }
+        most
+    }
+
+    #[test]
+    fn the_largest_payment_balance_allows_is_admitted_and_no_more() {
+        let mut core = test_core();
+        let (member, friend, stranger) = (
+            Keypair::generate(),
+            Keypair::generate(),
+            Keypair::generate(),
+        );
+        enroll(&core, &member);
+        enroll(&core, &friend);
+        let now = core.clock.now();
+
+        // A payment still pending and a certificate both hold headroom.
+        let pending = member_proposal(&member, &friend, 300, 0, now, now + 86_400);
+        submit(
+            &mut core,
+            &member,
+            "submit_proposal",
+            "signed_proposal",
+            pending.payload.clone(),
+        )
+        .unwrap();
+        let frame = framed_cert_request(&member, 500, 1, now);
+        let env = envelope(
+            &member,
+            "cert_request",
+            serde_json::json!({ "signed_request": hex(&frame) }),
+        );
+        core.route_channel_method(&env).unwrap();
+        assert_eq!(position(&mut core, &member), (0, 800, -2_000));
+        assert_eq!(
+            spends_exactly_what_balance_allows(&mut core, &member, 2),
+            1_200
+        );
+
+        // A key nobody enrolled holds only what it is paid.
+        assert_eq!(position(&mut core, &stranger), (0, 0, 0));
+        assert_eq!(
+            spends_exactly_what_balance_allows(&mut core, &stranger, 0),
+            0
+        );
+        let gift = member_proposal(&friend, &stranger, 400, 0, now, now + 86_400);
+        let id = gift.payload.id;
+        submit(
+            &mut core,
+            &friend,
+            "submit_proposal",
+            "signed_proposal",
+            gift.payload.clone(),
+        )
+        .unwrap();
+        let confirmation = TransactionConfirmation {
+            proposal_id: id,
+            confirmer: addr_of(&stranger),
+            confirmed_at: now,
+        };
+        submit(
+            &mut core,
+            &stranger,
+            "submit_confirmation",
+            "signed_confirmation",
+            confirmation,
+        )
+        .unwrap();
+        core.clock.set(now + 30 * 86_400);
+        assert_eq!(core.do_sweep(), 1);
+        assert_eq!(position(&mut core, &stranger), (400, 0, 0));
+        assert_eq!(
+            spends_exactly_what_balance_allows(&mut core, &stranger, 0),
+            400
+        );
+    }
+
+    #[test]
+    fn my_inquiries_says_who_wrote_last() {
+        let mut core = test_core();
+        let (provider, buyer) = (Keypair::generate(), Keypair::generate());
+        let listing = channel_listing(&provider, "Eggs by the dozen");
+        publish_by_channel(&mut core, &provider, &listing);
+        let opened = rrn_marketplace::inquiry::InquiryOpened::new(
+            listing.id,
+            addr_of(&buyer),
+            "Any left?".into(),
+            None,
+            NOW,
+        )
+        .unwrap();
+        let inquiry_id = opened.inquiry_id;
+        submit(
+            &mut core,
+            &buyer,
+            "submit_inquiry",
+            "signed_inquiry",
+            opened,
+        )
+        .unwrap();
+
+        let last = |core: &mut Core, who: &Keypair| {
+            let env = envelope(who, "my_inquiries", serde_json::json!({}));
+            core.route_channel_method(&env).unwrap()["inquiries"][0]["last_sender"].clone()
+        };
+        assert_eq!(last(&mut core, &provider), addr_of(&buyer).to_string());
+
+        let answer = rrn_marketplace::inquiry::InquiryMessage {
+            inquiry_id,
+            sender: addr_of(&provider),
+            body: "Six.".into(),
+            counter_offer_centi: None,
+            sent_at: NOW,
+        };
+        submit(
+            &mut core,
+            &provider,
+            "submit_inquiry_message",
+            "signed_message",
+            answer,
+        )
+        .unwrap();
+        for who in [&buyer, &provider] {
+            assert_eq!(last(&mut core, who), addr_of(&provider).to_string());
+        }
     }
 }

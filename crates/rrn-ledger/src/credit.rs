@@ -198,6 +198,42 @@ pub fn committed_debits_centi(
     total
 }
 
+/// What the debt floor is checked against for one member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Position {
+    /// The settled balance ([`LedgerSnapshot::balance_of`]).
+    pub balance_centi: i64,
+    /// What the member has signed for that has not settled
+    /// ([`committed_debits_centi`]).
+    pub committed_centi: i64,
+    /// The lowest projected balance this member may sign themselves down to: the
+    /// configured floor for an enrolled identity, and
+    /// [`UNENROLLED_FLOOR_CENTI`] for any other key.
+    pub floor_centi: i64,
+}
+
+/// `member`'s position as of `now`, at the end of `snapshot`'s prefix. The
+/// largest new debit [`check_floor`] admits is what this gives, where it is
+/// above zero:
+///
+/// `balance_centi - committed_centi - floor_centi`
+pub fn position(
+    snapshot: &LedgerSnapshot,
+    member: &Address,
+    now: i64,
+    config: &CreditConfig,
+) -> Position {
+    Position {
+        balance_centi: snapshot.balance_of(member),
+        committed_centi: committed_debits_centi(snapshot, member, now, config),
+        floor_centi: if snapshot.is_enrolled(member) {
+            config.debt_floor_centi
+        } else {
+            UNENROLLED_FLOOR_CENTI.max(config.debt_floor_centi)
+        },
+    }
+}
+
 /// Rejects a new `debit_centi` (> 0) against `debtor` that would commit them
 /// below the debt floor: their settled balance, minus the pending debits they
 /// have already signed, minus this one (ADR-0018).
@@ -218,23 +254,24 @@ pub fn check_floor(
     now: i64,
     config: &CreditConfig,
 ) -> Result<()> {
-    let projected = snapshot
-        .balance_of(debtor)
-        .saturating_sub(committed_debits_centi(snapshot, debtor, now, config))
+    let at = position(snapshot, debtor, now, config);
+    let projected = at
+        .balance_centi
+        .saturating_sub(at.committed_centi)
         .saturating_sub(debit_centi);
-    if snapshot.is_enrolled(debtor) {
-        if projected < config.debt_floor_centi {
-            return Err(Error::DebtFloorExceeded {
-                floor_centi: config.debt_floor_centi,
-                projected_centi: projected,
-            });
-        }
-    } else if projected < UNENROLLED_FLOOR_CENTI.max(config.debt_floor_centi) {
-        return Err(Error::NotEnrolled {
-            projected_centi: projected,
-        });
+    if projected >= at.floor_centi {
+        return Ok(());
     }
-    Ok(())
+    Err(if snapshot.is_enrolled(debtor) {
+        Error::DebtFloorExceeded {
+            floor_centi: at.floor_centi,
+            projected_centi: projected,
+        }
+    } else {
+        Error::NotEnrolled {
+            projected_centi: projected,
+        }
+    })
 }
 
 #[cfg(test)]
