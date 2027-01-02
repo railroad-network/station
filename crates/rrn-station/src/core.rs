@@ -759,7 +759,7 @@ pub struct Core {
     /// no daemon around it — `status` then reports the configured surface with no
     /// live reachability. Purely derived degradation-legibility state.
     connectivity: Option<std::sync::Arc<crate::gossip::ConnectivityState>>,
-    data_dir: Option<PathBuf>,
+    ledger_dir: Option<PathBuf>,
     out_of_room_at: Option<i64>,
     /// The wake channel to the Reticulum DTN outbound loop. `Some` only
     /// when a DTN transport is configured (`[lora] adapter_script` set); `None`
@@ -822,7 +822,7 @@ impl Core {
             listings,
             dtn_receipt_retention_secs: DEFAULT_RECEIPT_RETENTION_SECS,
             connectivity: None,
-            data_dir: None,
+            ledger_dir: None,
             out_of_room_at: None,
             dtn_outbound: None,
             binding_dir: None,
@@ -905,11 +905,11 @@ impl Core {
 
     /// Has `status` watch the room left where the ledger is kept.
     pub fn with_ledger_dir(mut self, dir: PathBuf) -> Self {
-        self.data_dir = Some(dir);
+        self.ledger_dir = Some(dir);
         self
     }
 
-    fn note_failure(&mut self, cause: &str) {
+    fn note_if_out_of_room(&mut self, cause: &str) {
         if crate::trouble::is_out_of_room(cause) {
             self.out_of_room_at = Some(self.clock.now());
         }
@@ -918,10 +918,13 @@ impl Core {
     fn warnings(&self) -> Vec<String> {
         let now = self.clock.now();
         let mut warnings = self
-            .data_dir
+            .ledger_dir
             .as_deref()
             .map_or_else(Vec::new, |dir| crate::trouble::standing(&self.db, now, dir));
         warnings.extend(self.out_of_room_at.map(crate::trouble::failed_write));
+        if self.awaits_restore_review() {
+            warnings.insert(0, crate::trouble::RESTORE_NOT_REVIEWED.to_string());
+        }
         warnings
     }
 
@@ -1008,7 +1011,7 @@ impl Core {
                 match std::panic::catch_unwind(AssertUnwindSafe(|| self.handle_call(&request))) {
                     Ok(result) => {
                         if let Some(cause) = result.as_ref().err().and_then(Refusal::fault) {
-                            self.note_failure(cause);
+                            self.note_if_out_of_room(cause);
                         }
                         let _ = reply.send(result.map_err(Into::into));
                     }
@@ -1111,7 +1114,7 @@ impl Core {
                         // Nothing goes back to the sender to say why, so log it
                         // (a transient DB error must not vanish silently).
                         tracing::warn!(error = %e, "a carried delivery was not ingested");
-                        self.note_failure(&e.to_string());
+                        self.note_if_out_of_room(&e.to_string());
                         Vec::new()
                     });
                 let _ = reply.send(answers);
@@ -6877,7 +6880,7 @@ impl Core {
         // could not record — surface it as unavailable so the mobile retries.
         if let Err(e) = self.paired.save() {
             tracing::error!(error = %e, "failed to persist mobile request nonce");
-            self.note_failure(&format!("{e:#}"));
+            self.note_if_out_of_room(&format!("{e:#}"));
             return Err(ChannelError::Unavailable);
         }
         Ok((envelope, binding))
@@ -6987,7 +6990,7 @@ impl Core {
                         %cause,
                         "the station failed a member's request"
                     );
-                    self.note_failure(cause);
+                    self.note_if_out_of_room(cause);
                 }
                 ResponseEnvelope::err(binding, refusal)
             }

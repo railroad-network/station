@@ -14,21 +14,26 @@ const MIB: u64 = 1024 * 1024;
 /// Free room under which `status` says the disk is nearly full.
 pub const LITTLE_ROOM_BYTES: u64 = 256 * MIB;
 
+/// The warning while a restore still holds members out.
+pub const RESTORE_NOT_REVIEWED: &str =
+    "restored from a backup and not yet reviewed: members are refused until you run `station \
+     restore-review` and confirm it.";
+
 /// The warnings that hold now, for a station whose ledger is `db`, kept in
-/// `data_dir`. A ledger that cannot be read has no newest record to compare
+/// `ledger_dir`. A ledger that cannot be read has no newest record to compare
 /// with.
-pub fn standing(db: &Database, now: i64, data_dir: &Path) -> Vec<String> {
+pub fn standing(db: &Database, now: i64, ledger_dir: &Path) -> Vec<String> {
     let newest = AppendLog::new(db).tail().ok().flatten();
     [
-        newest.and_then(|entry| clock(now, entry.created_at)),
-        free_bytes(data_dir).and_then(|free| little_room(free, data_dir)),
+        newest.and_then(|entry| clock_behind_newest_record(now, entry.created_at)),
+        free_bytes(ledger_dir).and_then(|free| little_room(free, ledger_dir)),
     ]
     .into_iter()
     .flatten()
     .collect()
 }
 
-fn clock(now: i64, newest_record: i64) -> Option<String> {
+fn clock_behind_newest_record(now: i64, newest_record: i64) -> Option<String> {
     if newest_record.saturating_sub(now) <= TIMESTAMP_SKEW_SECS {
         return None;
     }
@@ -41,13 +46,13 @@ fn clock(now: i64, newest_record: i64) -> Option<String> {
     ))
 }
 
-fn little_room(free: u64, data_dir: &Path) -> Option<String> {
+fn little_room(free: u64, ledger_dir: &Path) -> Option<String> {
     (free < LITTLE_ROOM_BYTES).then(|| {
         format!(
             "only {} MiB free for the ledger in {}. Free some room: when it runs out, members are \
              refused and the station cannot start.",
             free / MIB,
-            data_dir.display()
+            ledger_dir.display()
         )
     })
 }
@@ -76,16 +81,16 @@ pub fn is_out_of_room(error: &str) -> bool {
 /// A failed start, saying first that it is the disk when it is. SQLite reports a
 /// full disk in more than one way, so a volume with under 1 MiB left counts
 /// whatever the error says.
-pub fn blame_the_disk(error: anyhow::Error, data_dir: &Path) -> anyhow::Error {
+pub fn blame_the_disk(error: anyhow::Error, ledger_dir: &Path) -> anyhow::Error {
     let full = is_out_of_room(&format!("{error:#}"))
-        || free_bytes(data_dir).is_some_and(|free| free < MIB);
+        || free_bytes(ledger_dir).is_some_and(|free| free < MIB);
     if !full {
         return error;
     }
     error.context(format!(
         "the disk is full, so the station cannot start. Free some room on the volume holding {} \
          and start it again",
-        data_dir.display()
+        ledger_dir.display()
     ))
 }
 

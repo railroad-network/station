@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use rrn_station::restore_review::RESTORE_REVIEW_FILE;
 use rrn_station::rpc_client::UnixClient;
 use rrn_station::station::{Station, StationParams, DB_FILE};
 use rrn_station::Clock;
@@ -37,7 +38,7 @@ async fn warnings(client: &UnixClient) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn status_warns_while_the_clock_is_behind_the_newest_record() {
+async fn a_clock_behind_the_newest_record_is_a_warning_and_writes_go_on() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Clock::manual(WRITTEN);
     let station = open(dir.path(), clock.clone()).await;
@@ -80,5 +81,19 @@ async fn status_says_a_write_failed_for_lack_of_room() {
         "{said}"
     );
     assert!(said.contains("2027-01-15 08:00 UTC"), "{said}");
+    station.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_says_a_restore_is_still_holding_members_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let station = open(dir.path(), Clock::manual(WRITTEN)).await;
+    let client = UnixClient::new(station.socket_path());
+    assert!(!warnings(&client).await.contains("restore-review"));
+
+    std::fs::write(dir.path().join(RESTORE_REVIEW_FILE), "{}").unwrap();
+
+    let said = warnings(&client).await;
+    assert!(said.contains("station restore-review"), "{said}");
     station.shutdown().await;
 }

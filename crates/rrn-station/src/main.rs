@@ -650,7 +650,10 @@ fn cmd_run(data_dir: &std::path::Path) -> Result<()> {
             clock: Clock::system(),
         })
         .await
-        .map_err(|error| rrn_station::trouble::blame_the_disk(error, data_dir))?;
+        .map_err(|error| {
+            let ledger_dir = ops_dir(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+            rrn_station::trouble::blame_the_disk(error, &ledger_dir)
+        })?;
 
         wait_for_shutdown().await;
         station.shutdown().await;

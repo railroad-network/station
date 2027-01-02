@@ -50,5 +50,8 @@ async fn status_leads_with_the_clock_warning() {
 
     let first = status.lines().next().unwrap();
     assert!(first.starts_with("WARNING: station clock "), "{status}");
-    assert!(!status.contains('\\'), "{status}");
+    assert!(
+        !status.contains('\\'),
+        "a warning shows an escaped line break: {status}"
+    );
 }
