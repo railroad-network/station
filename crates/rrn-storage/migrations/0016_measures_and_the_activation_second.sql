@@ -1,0 +1,3 @@
+-- A record admitted in the second an emergency takes force is under it by log
+-- order, and receipts carry new refusal slugs (ADR-0056). No table changes: an
+-- older build must not read over a ledger derived this way.

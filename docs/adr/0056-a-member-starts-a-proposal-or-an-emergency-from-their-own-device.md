@@ -84,6 +84,8 @@ before its own vote did, and so never be in force.
   electorate and quorum, and can differ. Its window is signed and does not
   change. A replica derives no emergencies in either version. No station runs,
   so no log needs care.
+- It is a new rule for deriving state from the log, so it takes a schema
+  migration: an older build refuses a database this one has opened.
 
 ## Alternatives Considered
 
