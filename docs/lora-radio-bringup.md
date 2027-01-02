@@ -97,14 +97,14 @@ Reticulum interface for you. Set `[lora.rnode]` in `config.toml`:
 enabled = true
 # The path install.sh printed. The default, "rnsd", is searched for on the
 # station process's PATH, which a service manager does not extend for you.
-rnsd_path = "/home/railroad/.local/share/rrn-reticulum/venv/bin/rnsd"
+rnsd_path = "/var/lib/railroad/.local/share/rrn-reticulum/venv/bin/rnsd"
 
 [lora]
 # Use an ABSOLUTE path — the station resolves it against its working directory,
 # which is "/" under systemd and other service managers.
 adapter_script = "/opt/railroad/station/scripts/reticulum/lxmf_adapter.py"
 # The Python install.sh printed: it has rns and lxmf. The default is "python3".
-adapter_python = "/home/railroad/.local/share/rrn-reticulum/venv/bin/python"
+adapter_python = "/var/lib/railroad/.local/share/rrn-reticulum/venv/bin/python"
 # Leave raw_bytes_per_sec out: the station works its pace out from the radio
 # settings below (see "How fast the station sends").
 

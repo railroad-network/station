@@ -114,11 +114,21 @@ sudo -iu railroad
 ```
 
 **On Linux, type every `station` and `rrn` command in this guide in that
-shell.** The station's files belong to `railroad`, so the same command in your
+shell**, except `rrn wallet`, which is a member's own and runs on their
+computer. The station's files belong to `railroad`, so the same command in your
 own shell does not find them. Commands that use `sudo`, `git` or `cargo` go in
-your own shell (`exit` returns to it). `railroad` cannot read your home folder,
-so move files in and out with `sudo`. To let a command write straight to a USB
-stick, mount the stick so that `railroad` can write to it.
+your own shell (`exit` returns to it).
+
+`railroad` cannot read your home folder. From your own shell, hand it a file or
+take one back like this:
+
+```sh
+sudo install -o railroad -g railroad -m 600 <file> /var/lib/railroad/   # in
+sudo install -o "$USER" -m 600 /var/lib/railroad/<file> .               # out
+```
+
+To let a command write straight to a FAT or exFAT USB stick, mount the stick for
+it: `sudo mkdir -p /mnt/stick && sudo mount -o uid=railroad /dev/<partition> /mnt/stick`.
 
 **On macOS:**
 
@@ -318,6 +328,11 @@ systemctl status rrn-station      # should say "active (running)"
 
 If it does not, `sudo journalctl -u rrn-station -n 20` says why; after fixing
 it, `sudo systemctl reset-failed rrn-station && sudo systemctl restart rrn-station`.
+
+`station restore`, `station recovery restore` and `station encrypt-in-place` are
+refused while the station runs: `sudo systemctl stop rrn-station` first, and
+`sudo systemctl start rrn-station` afterwards. If the passphrase changed, store
+it again with the first two commands above before you start it.
 
 That file holds the passphrase on disk, readable by root and by `railroad`,
 whose process holds the opened key anyway — an accepted pilot-grade trade-off so
@@ -793,15 +808,16 @@ on their phone (`rrn wallet` cannot sign one). A proposal is published only
 when three eligible members besides its author co-sign it, or all the others
 where fewer than four are eligible. While the founders hold the vote, a founder
 keeps their seat and counts towards that number even when their key is lost for
-good, and no command takes the seat away. So with three founders, one lost key
-leaves one person to co-sign where two are needed; with four, two where three
-are needed. Such a community can publish no proposal until other members become
-established, which takes at least 49 days. Five founders survive one lost key,
-not two. Have each founder set up their recovery circle at once (§2.2), so that
-a lost phone need not mean a lost key. The station's own address, if you add it
-so that proposals can be started (below), is a sixth seat and not one of the
-five: with it writing the proposal, the five and the station can still publish
-one with two keys lost.
+good, and no command takes the seat away. So where the Charter names three, one
+lost key leaves one person to co-sign where two are needed, and where it names
+four, two where three are needed. Such a community can publish no proposal
+until other members become established, which takes at least 49 days. Five
+survive one lost key, not two. The station's own address, if you add it so that
+proposals can be started (below), is one of those names: then five people and
+the station survive two lost keys, and four and the station only one. Name five
+people all the same, so that one lost phone does not leave you leaning on the
+operator. Have each founder set up their recovery circle at once (§2.2), so
+that a lost phone need not mean a lost key.
 
 **Vouch early.** A vouch from someone who has no standing yet waits, and
 starts by itself once they are vouched for and reach 2.0 (ADR‑0050), so nobody
@@ -1007,8 +1023,10 @@ rebuilds the station key. So after changing the roster:
   them, treat the station key as exposed. No command changes a station's key,
   so the only way off it is a new station with a new key and a new ledger.
 
-**Use it** the day the passphrase is gone. Gather a threshold of holders in
-one room:
+**Use it** the day the passphrase is gone. On a Linux station with the
+plaintext profile, look first in `/etc/railroad/passphrase` (`sudo cat`).
+Otherwise gather a threshold of holders in one room. Stop the service before you
+run either command, and afterwards store the new passphrase and start it (§1.4):
 
 ```sh
 station recovery restore                        # passphrase lost, data dir intact
@@ -1155,7 +1173,9 @@ echo 'kernel.core_pattern=|/bin/false' | sudo tee /etc/sysctl.d/50-no-cores.conf
 `cryptsetup`/`losetup`/`mount`/`mkfs.ext4`/`chown` via `sudo -n` (the daemon itself
 stays unprivileged). The Linux install (§1.1) runs the station as `railroad`, so
 give that user a **scoped** sudoers rule for exactly those tools — do not grant
-blanket sudo:
+blanket sudo. Debian's login shells leave `/usr/sbin` off the `PATH`, and the
+station looks up `losetup` there, so run `export PATH="$PATH:/usr/sbin"` in the
+station shell before the commands below.
 
 ```
 # /etc/sudoers.d/rrn-station  (visudo -f), for user "railroad":
@@ -1234,24 +1254,28 @@ lines:
 Environment=RRN_PASSPHRASE_FILE=<state-dir>/station.passphrase
 ```
 
-Then remove the old file if it exists: `sudo shred -u /etc/railroad/passphrase`.
-The new file must belong to the `railroad` user, which is why the command above
-runs as that user. `station run` refuses a passphrase file outside the mounted volume,
-and `station backup` refuses a destination on the boot directory's filesystem
-or the root filesystem. You can also leave the variable unset and type the
-passphrase after each unlock.
+Then remove the old file if it exists: `sudo shred -u
+/etc/railroad/passphrase`. The new file must belong to the `railroad` user,
+which is why the command above runs as that user. Then `sudo systemctl start
+rrn-station`. `station run` refuses a passphrase file outside the mounted
+volume, and `station backup` refuses a destination on the boot directory's
+filesystem or the root filesystem. You can also skip the service (`sudo
+systemctl disable rrn-station`) and type the passphrase at `station run` after
+each unlock.
 
 **Every boot from now on — the unlock ceremony.** After any power loss the
 station will not start until K holders help:
 
 ```sh
+export PATH="$PATH:/usr/sbin"   # Debian: unlock needs losetup
 station status          # shows "state volume: LOCKED (not mounted)"
 station unlock          # prints a request QR + a 16-character fingerprint (XXXX-XXXX-XXXX-XXXX)
 #   Read all four groups aloud. Each holder confirms it matches on their end,
 #   THEN scans the request in their wallet's "help recover" flow and reads you
 #   back a response line. Paste K responses or more; the volume mounts.
 #   A wrong response is named and left out, so one spare holder helps.
-station run             # now the daemon starts normally
+exit                    # leave the station shell, then start the service:
+sudo systemctl reset-failed rrn-station && sudo systemctl start rrn-station
 ```
 
 The fingerprint is the safety check: it stops anyone who stole a copy of the
@@ -1326,14 +1350,11 @@ keyslot-less container and re-arm the VMK to your (possibly changed) holder set,
 then the `station unlock` ceremony. The unlock ceremony and the ledger's
 durability across a remount are exercised by the `at-rest-dmcrypt` test lane.
 
-> **Heads-up for `systemd`:** under the encrypted profile `station run` exits until
-> the volume is unlocked, so a unit with `Restart=always` will crash-loop after a
-> reboot until someone runs `station unlock`. That is expected — unlock is a
-> deliberate human step. Use `Restart=on-failure` (as
-> `deploy/linux/rrn-station.service` does) and start the service *after* the ceremony, or leave it enabled and simply expect
-> the restart backoff until K holders have gathered. With
-> `RRN_PASSPHRASE_FILE` pointing inside the volume, the unit also fails until
-> unlock because the passphrase file is not there yet — also expected.
+> **Heads-up for `systemd`:** under the encrypted profile `station run` exits
+> until the volume is unlocked (with `RRN_PASSPHRASE_FILE` inside the volume,
+> the passphrase file is not there yet either), so after a reboot the service
+> tries a few times and gives up. That is expected — unlock is a deliberate
+> human step, and the ceremony above ends by starting the service.
 
 ---
 
@@ -1375,6 +1396,7 @@ phone is on the right Wi‑Fi is what's worth investigating.
   ```sh
   git pull && cargo build --release -p rrn-station -p rrn-cli
   sudo deploy/linux/install.sh    # Linux: copies the new programs in, restarts the service
+  systemctl status rrn-station    # Linux: should say "active (running)"
   ```
 
   On macOS, stop the station, copy the programs as in §1.1, and start it again.
@@ -1499,7 +1521,8 @@ turning it on asks something of you first:
 
 - **Install the daemon yourself.** `rnsd` is not bundled with the station — you
   install it separately, as the user that runs the station (on Linux, in the
-  station shell of §1.1, with its own clone of the repository), with
+  station shell of §1.1, with its own clone of the repository, which you also
+  `git pull` when you update), with
   `scripts/reticulum/install.sh` from a checkout of this repository. It installs
   only the packages listed with their hashes in
   [`scripts/reticulum/requirements.txt`](../scripts/reticulum/requirements.txt),
