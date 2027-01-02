@@ -3347,6 +3347,43 @@ async fn a_damaged_confirmation_of_a_request_is_not_exported() {
     h.shutdown().await;
 }
 
+/// A carried answer that a payment waits for the write allowance leaves it as
+/// the channel does: pending, keeping its number, guarding nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_that_waits_by_courier_is_not_given_up() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (home, member) = init_wallet(dir.path(), "w", &h.station_addr).await;
+    let (_, seller) = init_wallet(dir.path(), "s", &h.station_addr).await;
+    pair_and_confirm(&h, &home, &member).await;
+    wjson(&home, &["sync"]).await;
+    wjson(&home, &["pay", &seller, "1.00"]).await;
+    let record = pending_hashes(&home).await.remove(0);
+    let cursor = wjson(&home, &["status"]).await["nonce_cursor"].clone();
+
+    let receipt = station_refusal(&h, &home, &record, "write-limit", now_secs());
+    let apply = ["receipts", "apply", "--in", receipt.to_str().unwrap()];
+    let said = wsaid(&home, &apply).await;
+
+    // Nothing here may read as a call to pay again, and a key that is not yet a
+    // member shares its allowance, so nothing says who used it up.
+    for needed in ["no room for more", "do not pay it again", "cannot say when"] {
+        assert!(said.contains(needed), "no {needed:?} in: {said}");
+    }
+    let status = wjson(&home, &["status"]).await;
+    assert_eq!(
+        status["refused_payments"],
+        serde_json::json!([]),
+        "{status}"
+    );
+    assert_eq!(status["nonce_cursor"], cursor, "{status}");
+    assert_eq!(pending_hashes(&home).await, [record]);
+    let shown = wshow(&home).await;
+    assert!(shown.contains("do not pay it again"), "got: {shown}");
+    wjson(&home, &["pay", &seller, "1.00"]).await;
+    h.shutdown().await;
+}
+
 /// Each refusal the station names by its reason is told in words, when the
 /// receipt is read and by `show`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

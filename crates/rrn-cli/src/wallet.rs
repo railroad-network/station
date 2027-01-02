@@ -3765,6 +3765,25 @@ impl Wallet {
         outcomes.retain(|o| !waiting.contains(&o.record_hash.to_bytes()));
         let author = self.author()?;
         let mut store = OutboxStore::new(&self.db);
+        // The channel reply names what waits and says until when. A carried
+        // receipt has only the slug.
+        let (waits, outcomes): (Vec<_>, Vec<_>) = outcomes.into_iter().partition(|o| {
+            matches!(
+                o.disposition,
+                Disposition::Refused {
+                    reason: RefusalReason::WriteLimit
+                }
+            )
+        });
+        for outcome in waits {
+            let record_hash = outcome.record_hash.to_bytes();
+            if store.note_transient_refusal(&author, &record_hash, WRITE_LIMIT, now())? {
+                eprintln!(
+                    "{}: waiting ({WRITE_LIMIT}): {WRITE_LIMIT_WORDS}. A receipt cannot say when.",
+                    short_hex(&record_hash)
+                );
+            }
+        }
         // Which rows are still pending *before* this receipt, so a re-applied
         // (idempotent) receipt reports zero newly-applied outcomes.
         // Also each row's record kind, for the transient-refusal retry rule.
@@ -5066,8 +5085,12 @@ fn map_channel_error(e: ChannelClientError) -> anyhow::Error {
     }
 }
 
-/// What a pending row is noted with when the station had no allowance for it.
+/// What a pending row is noted with when the station had no allowance for it:
+/// the slug a receipt answers it with.
 const WRITE_LIMIT: &str = "write-limit";
+
+const WRITE_LIMIT_WORDS: &str = "your station has no room for more from you for now. It stays \
+     queued, and a later `rrn wallet submit` or export sends it, so do not pay it again";
 
 /// Where a pending record stands when one bundle cannot take them all.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -5444,6 +5467,7 @@ fn next_step(reason: RefusalReason) -> Option<&'static str> {
         R::AlreadyCosigned => {
             "you have already co-signed this proposal, so there is nothing more to send"
         }
+        R::WriteLimit => WRITE_LIMIT_WORDS,
         R::BadSignature
         | R::NonceGap
         | R::DebtFloor

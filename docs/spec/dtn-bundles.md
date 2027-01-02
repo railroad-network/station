@@ -280,6 +280,7 @@ table above (`rejected`, or `tx-closed` for a confirmation).
 | `cosign-closed` | `governance.proposal.window_closed` | transient |
 | `not-a-cosigner` | `governance.proposal.cosigner_not_established` | final |
 | `already-cosigned` | `governance.proposal.already_cosigned` | final |
+| `write-limit` | `station.write_allowance_exhausted` | transient |
 
 The three window slugs are transient because the station's clock judges the
 window: one that ran ahead and is set back would admit the same record. `expired`
@@ -293,9 +294,10 @@ station records its chain position. It can never be admitted. Later entries of
 the same chain are processed as usual; as after any refused proposal, a payment
 signed for the nonce after a refused one answers `nonce-gap`.
 
-`rejected` also answers a record its author has no write allowance for
-(ADR-0054). The station has not examined it and has noted nothing, so the same
-bytes can be presented again. On the member's sealed channel the reply to
+`write-limit` answers a record its author has no write allowance for
+(ADR-0054), or `rejected` where another member signed it. The station has not
+examined it and has noted nothing, so the same bytes can be presented again. A
+receipt cannot carry the time to do so. On the member's sealed channel the reply to
 `bundle_submit` names those records in a `write_allowance` field
 (`{"reason", "params": {"retry_after_secs"}, "records": [<record hash hex>]}`)
 beside `receipt_hex`.
