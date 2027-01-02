@@ -156,7 +156,6 @@ mod tests {
         )
     }
 
-    /// Puts an emergency in force: members[0] declares and two of the others sign.
     fn declare_emergency(db: &Database, members: &[Keypair], at: i64) {
         use crate::emergency::{
             append_cosign, append_declaration, EmergencyCosign, EmergencyDeclaration,
@@ -563,6 +562,29 @@ mod tests {
     ) -> Proposal {
         let p = Proposal::new(addr(author), title.into(), "Details.".into(), kind, at).unwrap();
         with_window(p, governing, at)
+    }
+
+    /// Appends a measure and its ordinary window with no admission guard, as a
+    /// log holds one from before a measure needed an emergency (ADR-0056).
+    fn append_as_an_old_log_holds_it(
+        db: &Database,
+        author: &Keypair,
+        measure: &Proposal,
+        governing: &Charter,
+    ) {
+        let mut log = AppendLog::new(db);
+        let entry = log
+            .append(SignedPayload::sign(measure.clone(), author), NOW)
+            .unwrap();
+        let window = crate::window::build_window(
+            &test_station(),
+            measure.proposal_id,
+            &measure.kind,
+            governing,
+            entry.created_at,
+            None,
+        );
+        log.append(window, NOW).unwrap();
     }
 
     fn cosign_and_vote(
@@ -1369,21 +1391,7 @@ mod tests {
             &v1,
             NOW,
         );
-        // As a log holds a measure admitted before an emergency was required
-        // (ADR-0056), which replay still accepts.
-        let mut log = AppendLog::new(&db);
-        let entry = log
-            .append(SignedPayload::sign(measure.clone(), &members[0]), NOW)
-            .unwrap();
-        let window = crate::window::build_window(
-            &station,
-            measure.proposal_id,
-            &measure.kind,
-            &v1,
-            entry.created_at,
-            None,
-        );
-        log.append(window, NOW).unwrap();
+        append_as_an_old_log_holds_it(&db, &members[0], &measure, &v1);
         cosign_and_vote(&db, &members, &measure, NOW, &[Yes, Yes]);
 
         let concluded = measure.voting_ends_at + 1;

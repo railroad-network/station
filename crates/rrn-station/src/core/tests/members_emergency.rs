@@ -1,11 +1,8 @@
-//! A member starts a proposal or an emergency from their own device (ADR-0056).
-
 use super::*;
 use serde_json::{json, Value};
 
 const DAY: i64 = 86_400;
 
-/// A founding of `n` founders whose keys are not the station's.
 fn founded(n: usize) -> (Core, Vec<Keypair>) {
     let mut core = test_core();
     let founders: Vec<Keypair> = (0..n).map(|_| Keypair::generate()).collect();
@@ -87,8 +84,6 @@ fn ask_to_end(core: &mut Core, by: &Keypair, declaration_hash: Hash) -> Result<V
     )
 }
 
-/// Declares and collects `signers` by carried delivery, returning the
-/// declaration's hash.
 fn declared_by(core: &mut Core, signers: &[Keypair], reason: &str) -> Hash {
     let record = declaration(core, &signers[0], reason);
     let hash = record.hash();
@@ -490,7 +485,6 @@ fn a_refused_proposal_says_why() {
         [("too-many-open", false)]
     );
 
-    // Over-long text cannot be built with `Proposal::new`.
     let mut long = proposal(&core, &f[1], "long", ProposalKind::Statute);
     long.title = "a".repeat(201);
     assert_eq!(
@@ -545,7 +539,6 @@ fn a_refused_amendment_or_measure_says_why() {
         carried(&mut core, &[alone(&f[0], stale)]),
         [("charter-changed", true)]
     );
-    // One written ahead of the charter in force could still chain later.
     let ahead = proposal(&core, &f[0], "ahead", amend(base.version + 2, replaced));
     assert_eq!(
         carried(&mut core, &[alone(&f[0], ahead)]),
@@ -597,7 +590,6 @@ fn a_refused_emergency_signature_says_why() {
 #[test]
 fn a_proposal_row_says_when_it_was_admitted_and_how_many_must_co_sign() {
     let (mut core, f) = founded(3);
-    // The author's clock is testimony; the station's is what is shown.
     let dated = Proposal::new(
         address(&f[0]),
         "t".into(),

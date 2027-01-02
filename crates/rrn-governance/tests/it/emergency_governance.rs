@@ -270,7 +270,6 @@ fn an_emergency_measure_is_refused_with_no_emergency_in_force() {
     let err = append_proposal(&mut log, signed.clone(), &db, &st, &charter, t0).unwrap_err();
     assert!(matches!(err, ProposalError::NoEmergency), "{err:?}");
 
-    // The same signed record is taken once an emergency is in force.
     activate(&db, &st, &founders, t0);
     append_proposal(&mut log, signed, &db, &st, &charter, t0).unwrap();
 }
@@ -1757,9 +1756,6 @@ fn an_ineligible_cosigner_is_refused_at_append() {
     assert!(matches!(err, EmergencyError::NotEligible { .. }));
 }
 
-/// The state predicate `is_active_at` is inclusive at the activation instant — the
-/// action that crosses the threshold reads active on its own tick — and the
-/// record-positioning `governs` takes the same second by log order.
 #[test]
 fn is_active_at_is_inclusive_at_the_activation_instant() {
     let (db, founders, st) = three_founder_community();
@@ -1776,7 +1772,17 @@ fn is_active_at_is_inclusive_at_the_activation_instant() {
     assert!(e.is_active_at(e.scheduled_expiry), "active through expiry");
     assert!(!e.is_active_at(e.activation_instant - 1));
     assert!(!e.is_active_at(e.scheduled_expiry + 1));
-    // Within the activation second, log order decides.
+}
+
+#[test]
+fn log_order_decides_what_is_governed_in_the_activation_second() {
+    let (db, founders, st) = three_founder_community();
+    let t0 = 1_000_000;
+    activate(&db, &st, &founders, t0);
+    let e = emergency::active_emergency_at(&db, t0, u64::MAX, &station().public_key())
+        .unwrap()
+        .unwrap();
+
     assert!(e.governs(e.activation_instant, u64::MAX));
     assert!(!e.governs(e.activation_instant, e.activation_seq));
 }

@@ -718,8 +718,7 @@ impl ActiveEmergency {
     /// Whether a record admitted at log position `seq` and station-admission
     /// instant `admitted_at` falls under this emergency: after the activation in
     /// log order, the same second included (ADR-0056), at or before the scheduled
-    /// expiry, and before any early lapse. Both bounds that come from another
-    /// record are log **positions** (replica-identical).
+    /// expiry, and before any early lapse.
     pub fn governs(&self, admitted_at: i64, seq: u64) -> bool {
         seq > self.activation_seq
             && self.activation_instant <= admitted_at
@@ -1189,7 +1188,6 @@ fn derive_emergencies(
         // same activation position (the lapse answers to the same electorate and bar).
         let n = grace_electorate_asof(db, &founders, pin_time, activation_seq, station)?.len();
         let threshold = declaration_threshold(n, declaration_pct);
-        // The lift answers to the same electorate and bar as the declaration.
         let lifts = lapse_signatures(
             &log,
             db,
@@ -1243,12 +1241,9 @@ fn lapse_signatures(
     pin_seq: u64,
     station: &PublicKey,
 ) -> Result<Vec<(u64, Address)>, EmergencyError> {
-    // Keep each distinct *eligible* signer at the first position it appears (a
-    // signer who both authored a lapse and co-signed another is counted once, at
-    // whichever came first). The crossing is the threshold-th.
     let mut seen = std::collections::HashSet::new();
     let mut sigs: Vec<(u64, Address)> = Vec::new();
-    for (seq, addr) in lapse_signers(log, decl_hash)? {
+    for (seq, addr) in all_lapse_signatures(log, decl_hash)? {
         if !is_eligible_asof(db, founders, &addr, pin_time, pin_seq, station)? {
             continue;
         }
@@ -1259,9 +1254,10 @@ fn lapse_signatures(
     Ok(sigs)
 }
 
-/// Every self-signed signature toward lifting the emergency of `decl_hash`,
-/// eligibility aside, in log order.
-fn lapse_signers(log: &AppendLog, decl_hash: &Hash) -> Result<Vec<(u64, Address)>, EmergencyError> {
+fn all_lapse_signatures(
+    log: &AppendLog,
+    decl_hash: &Hash,
+) -> Result<Vec<(u64, Address)>, EmergencyError> {
     // Pass 1: every self-signed lapse record for this declaration — collect its hash
     // (a valid co-sign target) and count its author as a candidate signature.
     let mut lapse_targets = std::collections::HashSet::new();
@@ -1444,14 +1440,13 @@ pub struct Waiting {
 /// Everything that waits for signatures, in log order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WaitingRequests {
-    /// Declarations not yet in force, dead or expired.
+    /// Declarations still gathering signatures.
     pub declarations: Vec<Waiting>,
     /// One request per emergency in force that a member has asked to end.
     pub endings: Vec<Waiting>,
 }
 
-/// What an emergency electorate, its bar and its signatures are read from.
-struct Counting<'a> {
+struct SignatureCounter<'a> {
     db: &'a Database,
     log: AppendLog<'a>,
     founders: Vec<Address>,
@@ -1460,9 +1455,15 @@ struct Counting<'a> {
     derived: EmergencyDerivation,
 }
 
-impl<'a> Counting<'a> {
+struct PendingDeclaration {
+    declaration: EmergencyDeclaration,
+    seq: u64,
+    admitted_at: i64,
+}
+
+impl<'a> SignatureCounter<'a> {
     fn new(db: &'a Database, station: &PublicKey) -> Result<Self, EmergencyError> {
-        Ok(Counting {
+        Ok(SignatureCounter {
             db,
             log: AppendLog::new(db),
             founders: founder_set(db)?,
@@ -1484,8 +1485,6 @@ impl<'a> Counting<'a> {
             .find(|e| e.declaration_hash == *decl_hash)
     }
 
-    /// A declaration counts at its activation, or at the next admission while
-    /// it has none.
     fn declaration(
         &self,
         decl: &EmergencyDeclaration,
@@ -1541,8 +1540,7 @@ impl<'a> Counting<'a> {
         })
     }
 
-    /// Declarations still gathering signatures, each with its seq and admission.
-    fn pending(&self, now: i64) -> Result<Vec<(EmergencyDeclaration, u64, i64)>, EmergencyError> {
+    fn pending(&self, now: i64) -> Result<Vec<PendingDeclaration>, EmergencyError> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for entry in self.log.iter_kinds(1, &[DECLARATION_KIND]) {
@@ -1559,21 +1557,22 @@ impl<'a> Counting<'a> {
             {
                 continue;
             }
-            // One with no anchor can never activate.
             let Some(&admitted_at) = self.derived.anchors.get(&hash) else {
                 continue;
             };
             if now.saturating_sub(admitted_at) > EMERGENCY_DECLARATION_TTL {
                 continue;
             }
-            out.push((decl, entry.seq, admitted_at));
+            out.push(PendingDeclaration {
+                declaration: decl,
+                seq: entry.seq,
+                admitted_at,
+            });
         }
         Ok(out)
     }
 }
 
-/// The first self-signed lapse for `decl_hash`, and its log entry's admission
-/// instant. It is the request to end that members are shown.
 fn first_lapse(
     log: &AppendLog,
     decl_hash: &Hash,
@@ -1598,10 +1597,10 @@ fn waiting_declarations_by(
     now: i64,
     station: &PublicKey,
 ) -> Result<usize, EmergencyError> {
-    Ok(Counting::new(db, station)?
+    Ok(SignatureCounter::new(db, station)?
         .pending(now)?
         .iter()
-        .filter(|(decl, _, _)| decl.author == *author)
+        .filter(|p| p.declaration.author == *author)
         .count())
 }
 
@@ -1612,13 +1611,18 @@ pub fn waiting_requests(
     now: i64,
     station: &PublicKey,
 ) -> Result<WaitingRequests, EmergencyError> {
-    let counting = Counting::new(db, station)?;
+    let counting = SignatureCounter::new(db, station)?;
     let mut waiting = WaitingRequests::default();
-    for (decl, seq, admitted_at) in counting.pending(now)? {
-        let progress = counting.declaration(&decl, seq, now)?;
+    for PendingDeclaration {
+        declaration,
+        seq,
+        admitted_at,
+    } in counting.pending(now)?
+    {
+        let progress = counting.declaration(&declaration, seq, now)?;
         waiting.declarations.push(Waiting {
             target: progress.declaration_hash,
-            author: decl.author,
+            author: declaration.author,
             admitted_at,
             signs_until: admitted_at.saturating_add(EMERGENCY_DECLARATION_TTL),
             progress,
@@ -1635,8 +1639,7 @@ pub fn waiting_requests(
         let Some((lapse, admitted_at)) = first_lapse(&counting.log, &e.declaration_hash)? else {
             continue;
         };
-        // Eligibility aside: a signer who no longer counts cannot sign again.
-        let signed_by_reader = lapse_signers(&counting.log, &e.declaration_hash)?
+        let signed_by_reader = all_lapse_signatures(&counting.log, &e.declaration_hash)?
             .iter()
             .any(|(_, signer)| signer == reader);
         waiting.endings.push(Waiting {
@@ -1659,7 +1662,7 @@ pub fn progress(
     now: i64,
     station: &PublicKey,
 ) -> Result<Option<Progress>, EmergencyError> {
-    let counting = Counting::new(db, station)?;
+    let counting = SignatureCounter::new(db, station)?;
     if let Some((decl, seq)) = find_declaration(&counting.log, target)? {
         return Ok(Some(counting.declaration(&decl, seq, now)?));
     }

@@ -188,8 +188,9 @@ pub fn effective_charter_hash(
 /// emergency approval bar. On the **compressed path** (`under_emergency`) the
 /// emergency's quorum rises to a majority of the pinned electorate
 /// (`emergency_quorum_pct`, floored), so speed does not shrink the deciding body
-/// (ADR-0023 §3, "measure quorum"); an `Emergency` proposal raised with no active
-/// declaration keeps the ordinary statute quorum (its Phase-1 behaviour).
+/// (ADR-0023 §3, "measure quorum"). Only a log from before ADR-0056 holds an
+/// `Emergency` proposal raised with no active declaration; it keeps the ordinary
+/// statute quorum.
 pub(crate) fn thresholds(
     kind: &ProposalKind,
     charter: &Charter,

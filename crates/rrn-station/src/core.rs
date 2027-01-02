@@ -3840,10 +3840,6 @@ impl Core {
             scheduled_expiry: e.scheduled_expiry,
             renewal_count: e.renewal_count,
             signed_by: Vec::new(),
-            // Inclusive at the activation instant (`is_active_at`), so the action
-            // that crosses the threshold reports `active: true` on its own tick — not
-            // the strict record-positioning `governs`, which would read false until
-            // the next second.
             active: e.is_active_at(now),
             lapsed: e.lapsed_at_seq.is_some(),
         }
@@ -4005,9 +4001,7 @@ impl Core {
         })
     }
 
-    /// `governance_emergency_status` — every emergency in force, what waits for
-    /// `reader`'s or another member's signature, and the full derived timeline.
-    /// A waiting request is counted and not named (ADR-0056).
+    /// `governance_emergency_status` for `reader`.
     fn m_governance_emergency_status(&self, reader: Address) -> Result<serde_json::Value, Refusal> {
         let now = self.clock.now();
         let station = self.wallet.address.public_key();
@@ -4606,9 +4600,6 @@ impl Core {
     }
 
     // --- emergency mobile writes (ADR-0056) --------------------------
-    //
-    // The same append guards as a carried record. The member's device signs;
-    // the station builds nothing.
 
     /// `governance_submit_emergency_declaration`.
     fn channel_governance_submit_emergency_declaration(
@@ -6459,8 +6450,6 @@ impl Core {
             // Not final: the same record can be admitted once there is one.
             return Ok(refused_disposition(RefusalReason::Rejected));
         };
-        // An amendment written ahead of the charter in force can still chain
-        // later, so it is not answered as one whose place is taken.
         let ahead = matches!(
             &signed.payload.kind,
             ProposalKind::CharterAmendment { new_charter }
@@ -13226,8 +13215,6 @@ mod tests {
             "the DTN-carried declaration is admitted through admit_emergency_declaration"
         );
 
-        // The station wrote the activation attestation on admission: the emergency
-        // is live, surfaced over the status RPC.
         core.clock.advance(1); // clock = 1001
         let status = call(
             &mut core,

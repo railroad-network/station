@@ -74,7 +74,7 @@ use rrn_storage::log::{AppendLog, LogEntry};
 
 use crate::charter::{founder_charter, Charter, CharterError, VotingMechanism};
 use crate::derive::GovernanceState;
-use crate::emergency::{active_emergency_at, EmergencyError};
+use crate::emergency::{active_emergency_at, ActiveEmergency, EmergencyError};
 use crate::window::WINDOW_KIND;
 use crate::window::{build_window, ProposalWindow};
 
@@ -634,8 +634,6 @@ pub fn append_proposal(
         });
     }
 
-    // Emergency-governance gates (ADR-0023, ADR-0056), evaluated on the
-    // proposal's admission `(open_time, open_seq)`.
     let active = active_emergency_at(db, open_time, open_seq, &station_pk)
         .map_err(|e| ProposalError::Emergency(Box::new(e)))?;
 
@@ -643,31 +641,13 @@ pub fn append_proposal(
         return Err(ProposalError::CharterFrozenByEmergency);
     }
 
-    // A measure is admitted only under an emergency, runs the compressed window
-    // (§3a), and ends neither before its own vote nor long after the emergency
-    // (§1). Refused with a typed error, never silently changed; the expiry is
-    // enforced kind-wide in `statute::enacted_statutes`.
     let emergency_window_secs = match proposal.kind {
-        ProposalKind::Emergency { expires_at } => {
-            let Some(emergency) = &active else {
-                return Err(ProposalError::NoEmergency);
-            };
-            let window = charter
-                .governance_structure
-                .effective_emergency_window_secs();
-            let voting_ends_at = open_time.saturating_add(window);
-            if expires_at <= voting_ends_at {
-                return Err(ProposalError::EmergencyMeasureEndsBeforeVote {
-                    expires_at,
-                    voting_ends_at,
-                });
-            }
-            let max_at = emergency.scheduled_expiry + crate::emergency::EMERGENCY_MEASURE_GRACE;
-            if expires_at > max_at {
-                return Err(ProposalError::EmergencyMeasureTooLong { expires_at, max_at });
-            }
-            Some(window)
-        }
+        ProposalKind::Emergency { expires_at } => Some(measure_window_secs(
+            charter,
+            active.as_ref(),
+            open_time,
+            expires_at,
+        )?),
         _ => None,
     };
 
@@ -687,6 +667,36 @@ pub fn append_proposal(
     );
     log.append(window, now)?;
     Ok(entry)
+}
+
+/// The compressed window of an emergency measure admitted at `open_time`
+/// (ADR-0023 §1, §3a). Refuses one with no emergency in force, one that would
+/// end before its vote closes, and one that would outlast the emergency by more
+/// than the grace (ADR-0056).
+fn measure_window_secs(
+    charter: &Charter,
+    active: Option<&ActiveEmergency>,
+    open_time: i64,
+    expires_at: i64,
+) -> Result<i64, ProposalError> {
+    let Some(emergency) = active else {
+        return Err(ProposalError::NoEmergency);
+    };
+    let window = charter
+        .governance_structure
+        .effective_emergency_window_secs();
+    let voting_ends_at = open_time.saturating_add(window);
+    if expires_at <= voting_ends_at {
+        return Err(ProposalError::EmergencyMeasureEndsBeforeVote {
+            expires_at,
+            voting_ends_at,
+        });
+    }
+    let max_at = emergency.scheduled_expiry + crate::emergency::EMERGENCY_MEASURE_GRACE;
+    if expires_at > max_at {
+        return Err(ProposalError::EmergencyMeasureTooLong { expires_at, max_at });
+    }
+    Ok(window)
 }
 
 fn open_proposals_by(

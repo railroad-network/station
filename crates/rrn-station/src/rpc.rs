@@ -1428,8 +1428,8 @@ pub struct EmergencyStatus {
     pub active: bool,
     /// Whether it was ended early by a lapse.
     pub lapsed: bool,
-    /// Who signed the declaration. Filled by `governance_emergency_status`
-    /// alone: a request names nobody until it is in force (ADR-0056).
+    /// Who signed the declaration, which is in force or has been. Filled by
+    /// `governance_emergency_status` alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signed_by: Vec<String>,
 }
