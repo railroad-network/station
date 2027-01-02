@@ -341,3 +341,40 @@ fn the_windows_are_counted_from_the_answer_not_from_the_question() {
     let confirmed = rrn_station::restore_review::confirmed_at(&dir).unwrap();
     assert!(confirmed >= answered, "{confirmed} is before {answered}");
 }
+
+/// An older backup restored first leaves files that show a key unpaired which
+/// the newer one has paired again. Nothing on disk can say whether it was shut
+/// out once more in between, so the mark stays and says since when.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mark_on_a_paired_key_says_since_when_it_has_been_paired() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("station");
+    let older = work.path().join("older.rrnbak");
+    let older = older.to_str().unwrap();
+    let newer = work.path().join("newer.rrnbak");
+    let newer = newer.to_str().unwrap();
+    Station::init(&dir, PASSPHRASE).unwrap();
+    write_config(&dir, 0);
+
+    let member = Keypair::generate();
+    let member_address = address(&member);
+    let running = Running::open(&dir).await;
+    running.pair(&member).await;
+    running
+        .operator
+        .call("unpair", json!({ "address": member_address }))
+        .await
+        .unwrap();
+    run(&dir, &["backup", "--out", older]);
+    running.pair(&member).await;
+    run(&dir, &["backup", "--out", newer]);
+    running.station.shutdown().await;
+
+    run(&dir, &["restore", older, "--force"]);
+    let said = run(&dir, &["restore", newer, "--force"]);
+
+    assert!(said.contains(&format!("unpair {member_address}")), "{said}");
+    let since = "It is paired here since 20";
+    assert!(said.contains(since), "{said}");
+    assert!(said.contains("leave it"), "{said}");
+}

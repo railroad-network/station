@@ -81,6 +81,7 @@ struct ActingKey {
     fake: bool,
     paired: bool,
     money_only: bool,
+    paired_at: i64,
     last_seen: Option<i64>,
 }
 
@@ -223,6 +224,7 @@ fn keys(
                 fake: ending.is_some_and(|ending| ending.how == "revoked_fake"),
                 paired: false,
                 money_only: false,
+                paired_at: 0,
                 last_seen: None,
             }
         });
@@ -257,6 +259,7 @@ fn keys(
         };
         key.paired = true;
         key.money_only = mobile.money_only;
+        key.paired_at = mobile.paired_at;
         key.last_seen = key.last_seen.max(Some(mobile.paired_at));
         let latest =
             backup_taken_at.map_or(i64::MAX, |t| t.saturating_add(DEVICE_CLOCK_SLACK_SECS));
@@ -434,6 +437,14 @@ pub fn report(state_dir: &Path, station: &str, now: i64) -> Result<Option<String
                 Ending::RevokeFake => "--revoke-fake",
             };
             writeln!(out, "        {station} enroll {address} {flag}")?;
+        } else if before.unpaired && !more_than_money {
+            // The files may be an older backup's, from before it was let back.
+            writeln!(
+                out,
+                "      It is paired here since {}: if you let it back in yourself after you\n      \
+                 last shut it out, leave it.",
+                utc(key.paired_at)
+            )?;
         }
     }
 

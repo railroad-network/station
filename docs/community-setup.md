@@ -1066,7 +1066,9 @@ until one succeeds. A restart of the machine ends those tries, so look at
 before the timer existed: `sudo systemctl enable --now rrn-backup.timer`.)
 
 A backup that stays on the station machine is lost with it, and nothing is sent
-anywhere until you **name a second place**. Use one of these.
+anywhere until you **name a second place**. Use one of these. Each adds a line to
+`/etc/railroad/backup.conf`, and of two lines with the same name the last one
+counts.
 
 *A drive mounted on this machine*, such as a USB stick formatted FAT or exFAT.
 These lines mount it for `railroad`, now and after every reboot:
@@ -1076,7 +1078,7 @@ lsblk -f                        # find the stick's UUID
 sudo umount /dev/<partition>    # if the desktop opened it; "not mounted" is fine
 echo 'UUID=<uuid> /mnt/stick auto uid=railroad,nofail 0 0' | sudo tee -a /etc/fstab
 sudo mkdir -p /mnt/stick && sudo systemctl daemon-reload && sudo mount -a
-echo 'RRN_BACKUP_COPY_TO=/mnt/stick' | sudo tee /etc/railroad/backup.conf
+echo 'RRN_BACKUP_COPY_TO=/mnt/stick' | sudo tee -a /etc/railroad/backup.conf
 ```
 
 *Another machine you reach over SSH*, with `rsync` installed on it. The timer
@@ -1086,7 +1088,7 @@ cannot type anything, so the key it logs in with has no passphrase:
 sudo -u railroad -H ssh-keygen -t ed25519 -N ''        # press Enter at the file name
 sudo -u railroad -H ssh-copy-id <user>@<host>          # check the fingerprint; asks for that account's password
 sudo -u railroad -H ssh <user>@<host> mkdir -p rrn-backups
-echo 'RRN_BACKUP_COPY_TO=<user>@<host>:rrn-backups' | sudo tee /etc/railroad/backup.conf
+echo 'RRN_BACKUP_COPY_TO=<user>@<host>:rrn-backups' | sudo tee -a /etc/railroad/backup.conf
 ```
 
 Then run it once and look:
@@ -1378,13 +1380,18 @@ its vouches back:
    Then run `rrn wallet --home <old-folder> pair --url <host:port>`. Do not pass
    `--force`, which overwrites a wallet.
 2. On the station: `station pair-mobile <old-addr> --code <code> --money-only`.
-   It says what this allows and asks.
+   It says what this allows and asks. The wallet prints this command without
+   `--money-only`: add it.
 3. `rrn wallet --home <old-folder> sync`. If it says the station has no record
    of this wallet's outbox (a key that was only ever used from a phone), run it
    again with `--start-new-chain`.
 4. `rrn wallet --home <old-folder> pay <their-new-addr> <amount>`, then
    `rrn wallet --home <old-folder> submit`. They confirm it with the new key,
    and it settles as any payment does.
+
+   Once the community is past bootstrap grace (section 2.3), a new key cannot
+   confirm a payment of 5 Commons or more until it is established (ADR-0011).
+   Pay in parts of 4.99 or less, and have them confirm each one.
 5. On the station: `station unpair <old-addr>`.
 
 **Check before step 2.** Do it only for the person the key belonged to, known to
@@ -1663,6 +1670,10 @@ scripts/drill-seizure-recovery.sh --profile plaintext   # runs anywhere
 scripts/drill-seizure-recovery.sh --profile encrypted   # Linux, exercises the brick
 ```
 
+Run them from your own shell, in your copy of the repository, because they build
+the programs first. The encrypted one uses `sudo`, and stops if `sudo` would ask
+for a password: run `sudo -v` first.
+
 What each profile actually checks:
 
 - `--profile plaintext` rehearses the **community-continues** path end to end:
@@ -1677,11 +1688,13 @@ What each profile actually checks:
 **Recovering onto new hardware** is a manual sequence, not something the drill
 runs for you. The archive holds no `config.toml`, and until `encrypt-in-place`
 the ledger is on the new disk in the clear. Install the software (§1.1), do the
-hardening and the sudoers rule above, and put the archive and your saved
-`config.toml` where `railroad` can read them (§1.1). Then, in the station shell:
+hardening and the sudoers rule above, and hand your saved `config.toml` to
+`railroad` (§1.1). Leave the archive on its stick, so that no copy of it stays on
+the new disk: mount the stick for `railroad` as §1.1 shows. Then, in the station
+shell:
 
 ```sh
-station restore <archive>
+station restore /mnt/stick/<archive>
 awk '/^\[/ {skip = /^\[storage/} !skip' <saved-config.toml> > ~/.railroad/station/config.toml
 station encrypt-in-place \
     --holder … --holder … --holder … --holder … --holder … --threshold 3

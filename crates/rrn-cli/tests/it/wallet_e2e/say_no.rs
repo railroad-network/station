@@ -243,6 +243,16 @@ async fn a_no_after_a_delivered_yes_is_not_taken() {
     let refused = format!("your no or take-back of {late}");
     assert!(submitted.contains(&refused), "{submitted}");
     assert!(submitted.contains("tx-confirmed"), "{submitted}");
+    let words = "it had already been confirmed, and if that was a mistake";
+    assert!(submitted.contains(words), "{submitted}");
+    assert!(
+        submitted.contains("`rrn wallet transactions` shows how it stands"),
+        "{submitted}"
+    );
+    assert!(
+        !submitted.contains("do not confirm it again"),
+        "{submitted}"
+    );
     assert_eq!(pending_rows(&bob, &bob_addr), 0);
     h.shutdown().await;
 }
@@ -385,5 +395,33 @@ async fn a_no_to_a_certificate_payment_says_what_stays_used() {
     let synced = read(&alice, &["sync"]).await;
     let kept = "2.00 Commons stays used on your certificate";
     assert!(synced.contains(kept), "{synced}");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_no_from_a_wallet_paired_for_paying_out_says_to_have_it_carried() {
+    let h = Harness::start(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, _) = member(&h, dir.path(), "alice").await;
+    let (bob, bob_addr) = member(&h, dir.path(), "bob").await;
+    let tx_id = pay(&alice, &bob_addr, "1.00").await;
+    let note = note_from(&alice, &tx_id, &dir.path().join("note.txt")).await;
+    wjson(&alice, &["submit"]).await;
+    let named = serde_json::json!({ "address": bob_addr });
+    for method in ["unpair", "enroll_retire"] {
+        socket_call(&h.client(), method, named.clone()).await;
+    }
+    let code = wjson(&bob, &["pair", "--url", &h.url]).await["code"].clone();
+    let mut confirm = named.clone();
+    confirm["code"] = code;
+    confirm["money_only"] = true.into();
+    socket_call(&h.client(), "pair_confirm", confirm).await;
+    let (ok, said) = answer(&bob, &["decline", "--from", &note], "say no").await;
+    assert!(ok, "{said}");
+
+    let submitted = everything_said(&bob, &["submit"]).await;
+
+    assert!(submitted.contains("have it carried"), "{submitted}");
+    assert!(!submitted.contains("ask your operator"), "{submitted}");
     h.shutdown().await;
 }
