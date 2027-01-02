@@ -1877,6 +1877,31 @@ a member is being asked to judge or vote; that a payment is contested.
   which depends on background sync that phones often stop; an app built before
   2027-01-01 does not ask.
 
+#### What waits for a member in governance (ADR-0056)
+
+`my_decisions` lists the proposals the signer can co-sign or vote on, the
+requests for an emergency or to end one that they can sign, and every emergency
+in force. **Assets:** that a member learns in time that their signature or vote
+is wanted; who has and has not acted.
+
+- *Threat: information disclosure — the list tells more than the screens would.*
+- *Mitigation:* the signer is the authenticated member. A card holds a record id,
+  its kind, the move and a date: no text, name or count. A move is listed only
+  where the write door would take it from the signer, judged at the same log
+  position. A replica answers `read_replica`.
+- *Residual:* a card says that the signer has not yet acted, to the signer. The
+  operator's machine can derive every member's list.
+- *Threat: denial of service — members ask often.*
+- *Mitigation:* a proposal whose vote has closed is passed over without scoring
+  anyone, a member may hold only five open at once, and a reply lists at most 50
+  cards.
+- *Residual:* each read passes over the governance records, scores the
+  electorate of every open proposal again, and replays every emergency that has
+  taken force, so the cost grows with past emergencies even when nothing is
+  open. Reads have no rate limit.
+- *Threat: a member is never told.*
+- *Residual:* nothing is pushed, and no app yet calls it.
+
 #### Appealing a ruling to the community (ADR-0045)
 
 The side a jury ruled against may put the ruling to the established members.
@@ -5129,6 +5154,7 @@ pipeline enforces.
   | `dispute` | nothing, unless the reader is a juror or voter on it: then both parties, the reason and responses, their own seat, the count once the jury has ruled, and a community vote's counts. Nothing once it has closed |
   | `equivocation_cases`, `equivocation_case` | the member accused, the basis and where the case stands; no juror but the reader |
   | `my_cases` | nothing: the ids of the reader's own cases and what each asks of them ([What waits for a member](#what-waits-for-a-member-adr-0048)) |
+  | `my_decisions` | nothing: ids of proposals and emergency records, and what each asks of the reader |
   | `signed_record`, an equivocation record | nothing, unless the reader was to be paid or is a juror of the current round: then the evidence in full, conflicting payments with amounts and notes |
   | proposals, tallies, the charter, `whoami` | no money; `whoami` counts the established members |
 

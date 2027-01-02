@@ -685,3 +685,229 @@ fn a_station_clock_behind_its_log_still_shows_what_is_in_force() {
     let waiting = &status(&mut core, &f[0])["waiting_endings"];
     assert_eq!(waiting.as_array().unwrap().len(), 1);
 }
+
+fn decisions(core: &mut Core, reader: &Keypair) -> Value {
+    ask(core, reader, "my_decisions", json!({})).unwrap()
+}
+
+fn cards(core: &mut Core, reader: &Keypair) -> Vec<(String, String, Value, i64)> {
+    decisions(core, reader)["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|card| {
+            (
+                card["kind"].as_str().unwrap().to_string(),
+                card["id"].as_str().unwrap().to_string(),
+                card["your_move"].clone(),
+                card["move_by"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn co_sign(core: &mut Core, by: &Keypair, record: &Proposal) -> Result<Value, Refusal> {
+    let cosign = ProposalCosign {
+        proposal_id: record.proposal_id,
+        cosigner: address(by),
+        cosigned_at: core.clock.now(),
+    };
+    send(
+        core,
+        by,
+        "governance_submit_cosign",
+        "signed_cosign",
+        cosign,
+    )
+}
+
+fn cast(core: &mut Core, by: &Keypair, record: &Proposal) -> Result<Value, Refusal> {
+    let ballot = Vote {
+        proposal_id: record.proposal_id,
+        voter: address(by),
+        choice: VoteChoice::Yes,
+        cast_at: core.clock.now(),
+    };
+    send(core, by, "governance_submit_vote", "signed_vote", ballot)
+}
+
+fn newcomer(core: &Core) -> Keypair {
+    let member = Keypair::generate();
+    enroll(core, &member);
+    member
+}
+
+#[test]
+fn a_member_is_told_of_a_proposal_to_co_sign_and_then_to_vote_on() {
+    let (mut core, f) = founded(3);
+    let stranger = newcomer(&core);
+    let rule = proposal(&core, &f[0], "Quiet hours", ProposalKind::Statute);
+    propose(&mut core, &f[0], rule.clone()).unwrap();
+    let closes = read_proposal(&mut core, &f[0], &rule)["voting_ends_at"]
+        .as_i64()
+        .unwrap();
+    let card = |your_move: &str| {
+        let id = rule.proposal_id.to_string();
+        ("proposal".to_string(), id, json!(your_move), closes)
+    };
+
+    assert_eq!(cards(&mut core, &f[0]), []);
+    assert_eq!(cards(&mut core, &f[1]), [card("cosign")]);
+    assert_eq!(cards(&mut core, &stranger), []);
+    co_sign(&mut core, &f[1], &rule).unwrap();
+    assert_eq!(cards(&mut core, &f[1]), []);
+    co_sign(&mut core, &f[2], &rule).unwrap();
+
+    for member in &f {
+        assert_eq!(cards(&mut core, member), [card("vote")]);
+        cast(&mut core, member, &rule).unwrap();
+        assert_eq!(cards(&mut core, member), []);
+    }
+    assert_eq!(cards(&mut core, &stranger), []);
+}
+
+#[test]
+fn a_proposal_whose_window_has_closed_asks_nothing() {
+    let (mut core, f) = founded(3);
+    let rule = proposal(&core, &f[0], "Quiet hours", ProposalKind::Statute);
+    propose(&mut core, &f[0], rule.clone()).unwrap();
+    let closes = read_proposal(&mut core, &f[0], &rule)["voting_ends_at"]
+        .as_i64()
+        .unwrap();
+    core.clock.set(closes);
+    assert_eq!(cards(&mut core, &f[1]).len(), 1);
+    co_sign(&mut core, &f[1], &rule).unwrap();
+    core.clock.advance(1);
+    assert_eq!(cards(&mut core, &f[2]), []);
+}
+
+#[test]
+fn a_member_is_told_of_a_request_to_sign_and_of_an_emergency_in_force() {
+    let (mut core, f) = founded(5);
+    let stranger = newcomer(&core);
+    let record = declaration(&core, &f[0], "storm");
+    let hash = record.hash();
+    declare(&mut core, &f[0], record).unwrap();
+    let signs_until = core.clock.now() + 7 * DAY;
+    let waiting = |your_move: &str| {
+        let id = hash.to_string();
+        ("emergency".to_string(), id, json!(your_move), signs_until)
+    };
+
+    assert_eq!(cards(&mut core, &f[0]), []);
+    assert_eq!(cards(&mut core, &stranger), []);
+    for member in &f[1..4] {
+        assert_eq!(cards(&mut core, member), [waiting("cosign")]);
+        sign(&mut core, member, hash).unwrap();
+    }
+
+    let ends = core.clock.now() + 72 * 3600;
+    let in_force = (
+        "emergency_in_force".to_string(),
+        hash.to_string(),
+        Value::Null,
+        ends,
+    );
+    for reader in [&f[0], &f[4], &stranger] {
+        assert_eq!(cards(&mut core, reader), std::slice::from_ref(&in_force));
+    }
+
+    let asked = ask_to_end(&mut core, &f[4], hash).unwrap();
+    let lapse = asked["lapse_hash"].as_str().unwrap().to_string();
+    let end = (
+        "emergency_end".to_string(),
+        lapse.clone(),
+        json!("cosign"),
+        ends,
+    );
+    assert_eq!(cards(&mut core, &f[0]), [end, in_force.clone()]);
+    assert_eq!(cards(&mut core, &f[4]), std::slice::from_ref(&in_force));
+    assert_eq!(cards(&mut core, &stranger), std::slice::from_ref(&in_force));
+    sign(&mut core, &f[0], Hash::from_hex(&lapse).unwrap()).unwrap();
+    assert_eq!(cards(&mut core, &f[0]), [in_force]);
+
+    core.clock.set(ends + 1);
+    assert_eq!(cards(&mut core, &f[1]), []);
+}
+
+#[test]
+fn a_request_past_its_seven_days_asks_nothing() {
+    let (mut core, f) = founded(5);
+    declared_by(&mut core, &f[..1], "storm");
+    core.clock.advance(7 * DAY);
+    assert_eq!(cards(&mut core, &f[1]).len(), 1);
+    core.clock.advance(1);
+    assert_eq!(cards(&mut core, &f[1]), []);
+}
+
+#[test]
+fn moves_come_soonest_first_and_none_is_out_of_reach() {
+    let (mut core, f) = founded(13);
+    for number in 0..55 {
+        let title = format!("Rule {number:02}");
+        let author = &f[number / rrn_governance::proposal::MAX_OPEN_PROPOSALS_PER_AUTHOR];
+        let rule = proposal(&core, author, &title, ProposalKind::Statute);
+        propose(&mut core, author, rule).unwrap();
+        core.clock.advance(1);
+    }
+    declared_by(&mut core, &f[..1], "storm");
+
+    let first = decisions(&mut core, &f[12]);
+    assert_eq!(first["cards"].as_array().unwrap().len(), 50);
+    assert_eq!(first["more"], 6);
+    let rest = ask(&mut core, &f[12], "my_decisions", json!({ "skip": 50 })).unwrap();
+    assert_eq!(rest["cards"].as_array().unwrap().len(), 6);
+    assert_eq!(rest["more"], 0);
+
+    let dates: Vec<i64> = [&first, &rest]
+        .iter()
+        .flat_map(|page| page["cards"].as_array().unwrap())
+        .map(|card| card["move_by"].as_i64().unwrap())
+        .collect();
+    assert!(dates.is_sorted(), "{dates:?}");
+}
+
+#[test]
+fn a_replica_says_it_cannot_tell_what_waits() {
+    let (mut core, f) = founded(3);
+    core.role = crate::config::StationRole::Replica;
+    let refused = ask(&mut core, &f[0], "my_decisions", json!({})).unwrap_err();
+    assert_eq!(refused.code(), rpc::READ_REPLICA);
+}
+
+#[test]
+fn a_measure_under_an_emergency_asks_a_vote_and_a_second_request_to_end_asks_nothing() {
+    let (mut core, f) = founded(5);
+    let hash = declared_by(&mut core, &f[..4], "storm");
+    let hall = measure(&core, &f[0], "Open the hall", 3 * DAY);
+    propose(&mut core, &f[0], hall.clone()).unwrap();
+    for member in &f[1..] {
+        if cards(&mut core, member)[0].2 != json!("cosign") {
+            break;
+        }
+        co_sign(&mut core, member, &hall).unwrap();
+    }
+    for member in &f {
+        let first = cards(&mut core, member).remove(0);
+        assert_eq!(
+            (first.0.as_str(), first.2),
+            ("proposal", json!("vote")),
+            "{:?}",
+            address(member)
+        );
+        cast(&mut core, member, &hall).unwrap();
+    }
+
+    let asked = ask_to_end(&mut core, &f[4], hash).unwrap();
+    let first = asked["lapse_hash"].as_str().unwrap().to_string();
+    ask_to_end(&mut core, &f[0], hash).unwrap();
+    let ends = |core: &mut Core, who: &Keypair| -> Vec<String> {
+        cards(core, who)
+            .into_iter()
+            .filter(|card| card.0 == "emergency_end")
+            .map(|card| card.1)
+            .collect()
+    };
+    assert_eq!(ends(&mut core, &f[1]), [first]);
+    assert_eq!(ends(&mut core, &f[0]), Vec::<String>::new());
+}

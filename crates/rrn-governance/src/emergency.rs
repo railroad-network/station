@@ -1654,6 +1654,41 @@ pub fn waiting_requests(
     Ok(waiting)
 }
 
+/// The requests waiting at station instant `now` that `reader` can sign and has
+/// not: only those the co-sign door would count for them.
+pub fn requests_to_sign(
+    db: &Database,
+    reader: &Address,
+    now: i64,
+    station: &PublicKey,
+) -> Result<WaitingRequests, EmergencyError> {
+    let founders = founder_set(db)?;
+    let may_sign = |time, seq| is_eligible_asof(db, &founders, reader, time, seq, station);
+    let mut waiting = waiting_requests(db, reader, now, station)?;
+
+    let (seq, time) = next_admission(&AppendLog::new(db), now)?;
+    if may_sign(time, seq)? {
+        waiting.declarations.retain(|w| !w.signed_by_reader);
+    } else {
+        waiting.declarations.clear();
+    }
+
+    let timeline = emergency_timeline(db, station)?;
+    let mut endings = Vec::new();
+    for w in std::mem::take(&mut waiting.endings) {
+        let of = timeline
+            .iter()
+            .find(|e| e.declaration_hash == w.progress.declaration_hash);
+        if let Some(e) = of.filter(|_| !w.signed_by_reader) {
+            if may_sign(e.activation_instant, e.activation_seq)? {
+                endings.push(w);
+            }
+        }
+    }
+    waiting.endings = endings;
+    Ok(waiting)
+}
+
 /// How far `target`, a declaration or a lapse, has got, or `None` if this log
 /// holds neither.
 pub fn progress(

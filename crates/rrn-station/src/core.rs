@@ -4855,7 +4855,7 @@ impl Core {
     }
 
     fn channel_my_cases(&self, envelope: &RequestEnvelope) -> Result<serde_json::Value, Refusal> {
-        let MyCasesParams { skip } = json_params(&envelope.params)?;
+        let SkipParams { skip } = json_params(&envelope.params)?;
         let (params, anchor) = (dispute_params(), dispute_anchor());
         let station = self.station_pubkey();
         let docket =
@@ -4876,6 +4876,27 @@ impl Core {
             .cases_for(&self.db, &station, &member, now, skip)
             .map_err(dispute_err)?;
         ok(&cases)
+    }
+
+    fn channel_my_decisions(
+        &self,
+        envelope: &RequestEnvelope,
+    ) -> Result<serde_json::Value, Refusal> {
+        let SkipParams { skip } = json_params(&envelope.params)?;
+        let now = self.admission_instant().map_err(internal)?;
+        let station = self.station_pubkey();
+        let member = Address::from_public_key(envelope.signer);
+        let mut memo = self.governance_memo();
+        let page = governance_view::decisions_view(
+            &self.db,
+            &member,
+            now,
+            &station,
+            memo.as_deref_mut(),
+            skip,
+        )
+        .map_err(internal)?;
+        ok(&page)
     }
 
     /// `dispute` (member channel): the case as the signer may read it. One they
@@ -7438,9 +7459,8 @@ impl Core {
             && !channel_method_is_replica_safe(&envelope.method)
         {
             return Err(match envelope.method.as_str() {
-                "my_cases" | "dispute" | "equivocation_cases" | "equivocation_case" => {
-                    replica_cannot_tell()
-                }
+                "my_cases" | "my_decisions" | "dispute" | "equivocation_cases"
+                | "equivocation_case" => replica_cannot_tell(),
                 method => read_replica_refusal(method),
             });
         }
@@ -7488,6 +7508,7 @@ impl Core {
                 self.m_governance_emergency_status(Address::from_public_key(envelope.signer))
             }
             "my_cases" => self.channel_my_cases(envelope),
+            "my_decisions" => self.channel_my_decisions(envelope),
             "dispute" => self.channel_dispute(envelope),
             "equivocation_cases" => self.channel_equivocation_cases(envelope),
             "equivocation_case" => self.channel_equivocation_case(envelope),
@@ -10368,7 +10389,7 @@ pub(crate) fn stored_from_parts(
 }
 
 #[derive(serde::Deserialize)]
-struct MyCasesParams {
+struct SkipParams {
     #[serde(default)]
     skip: usize,
 }
@@ -25251,6 +25272,7 @@ mod tests {
             "governance_proposal",
             "governance_statutes",
             "my_cases",
+            "my_decisions",
             "dispute",
             "equivocation_cases",
             "equivocation_case",
