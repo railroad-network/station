@@ -73,12 +73,15 @@ pub fn member_transactions(
         // `confirmed_at` the row still echoes for display.
         // The phone counts down to this instant; derived here, not stored, exactly
         // like the tier and the window itself (ADR-0011).
-        if let Some(admitted_at) = snapshot
-            .admission(id)
-            .and_then(|a| a.confirmation_admitted_at)
-        {
-            row.settle_by = Some(settlement.deadline(admitted_at, row.oracle_tier));
+        if row.state == "pending" {
+            row.settlement_window_secs = Some(settlement.window_for(row.oracle_tier));
         }
+        // A settled row says when it did, from the record: today's windows and
+        // a later restore say nothing about a payment that has settled.
+        row.settle_by = row.settled_at.or_else(|| {
+            let admitted_at = snapshot.admission(id)?.confirmation_admitted_at?;
+            Some(settlement.deadline(admitted_at, row.oracle_tier))
+        });
     }
     rows.into_iter().map(|(_, row)| row).collect()
 }
@@ -185,6 +188,7 @@ pub(crate) fn row_for(
         // Filled by `member_transactions`, which has the settlement config; a push
         // event (events.rs) leaves it `None` and the phone's refetch supplies it.
         settle_by: None,
+        settlement_window_secs: None,
         settled_at,
         cancel_reason,
         cancelled_at,
@@ -366,6 +370,81 @@ mod tests {
             tier2.settle_by,
             Some(admitted_at + DEFAULT_TIER2_WINDOW_SECONDS as i64)
         );
+    }
+
+    #[test]
+    fn a_pending_row_says_how_long_a_yes_would_leave_and_a_settled_one_when_it_did() {
+        use rrn_ledger::settlement::{SettlementConfig, SettlementRecord};
+        use rrn_ledger::transaction::{SignedConfirmation, TransactionConfirmation};
+
+        let db = rrn_storage::db::Database::open_in_memory().unwrap();
+        rrn_storage::migrations::run(&db).unwrap();
+        let station = Keypair::generate();
+        let sender = Keypair::generate();
+        let receiver = Keypair::generate();
+        let sender_addr = Address::from_public_key(sender.public_key());
+        let receiver_addr = Address::from_public_key(receiver.public_key());
+        let mut log = AppendLog::new(&db);
+        let mut ids = Vec::new();
+        for (nonce, amount) in [300i64, 500, 100].into_iter().enumerate() {
+            let proposal = TransactionProposal::new(
+                sender_addr,
+                receiver_addr,
+                amount,
+                None,
+                nonce as u64,
+                1_000,
+                1_000 + 86_400,
+            );
+            ids.push(proposal.id);
+            log.append(SignedProposal::sign(proposal, &sender), 1_000)
+                .unwrap();
+        }
+        let settled = ids[2];
+        let confirmation = TransactionConfirmation {
+            proposal_id: settled,
+            confirmer: receiver_addr,
+            confirmed_at: 1_100,
+        };
+        log.append(SignedConfirmation::sign(confirmation, &receiver), 2_000)
+            .unwrap();
+        let record = SettlementRecord {
+            proposal_id: settled,
+            sender: sender_addr,
+            receiver: receiver_addr,
+            amount_centi: 100,
+            settled_at: 2_500,
+        };
+        log.append(SignedPayload::sign(record, &station), 2_500)
+            .unwrap();
+        let snapshot = LedgerSnapshot::derive(&log, &station.public_key()).unwrap();
+
+        // Windows the station has changed since that payment settled.
+        let config = SettlementConfig {
+            tier1_window_seconds: 7_000,
+            tier2_window_seconds: 9_000,
+            reopened_at: Some(50_000),
+        };
+        let rows = member_transactions(
+            &snapshot,
+            &receiver_addr,
+            None,
+            &log,
+            &station.public_key(),
+            &config,
+            &CreditConfig::default(),
+        );
+
+        let row = |id: TransactionId| {
+            let id = hex(&id.to_bytes());
+            rows.iter().find(|r| r.id == id).expect("a row")
+        };
+        assert_eq!(row(ids[0]).settlement_window_secs, Some(7_000));
+        assert_eq!(row(ids[1]).settlement_window_secs, Some(9_000));
+        assert_eq!(row(ids[0]).settle_by, None);
+        assert_eq!(row(settled).settlement_window_secs, None);
+        assert_eq!(row(settled).settle_by, Some(2_500));
+        assert_eq!(row(settled).settled_at, Some(2_500));
     }
 
     #[test]

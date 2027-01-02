@@ -1071,8 +1071,10 @@ transition; the derivability of all state from the log.
   can stamp any non-future, internally consistent value. It decides nothing
   zero-sum, but a UI that presented it as "when the community learned of this"
   would mislead; displays that need an authoritative instant should prefer the
-  admission time (`settle_by` is derived from it) or the station-signed
-  settlement record. The window-integrity residual is now the station-clock
+  admission time (`settle_by` is derived from it until the payment settles,
+  and is then the settlement record's time) or the station-signed settlement
+  record. Before a yes, the member's list gives only the window's length, which
+  is the station's setting and an estimate until the yes is admitted. The window-integrity residual is now the station-clock
   trust root recorded in the admission-clock section above, not a per-member
   timestamp attack.
 - *Resolution-layer re-anchoring (was a follow-up owed; now closed):* the
