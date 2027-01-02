@@ -1570,9 +1570,7 @@ The record kinds are `rrn.credit.equivocation` and
   on the same log); for cert-return (ADR-0040 §3), that exactly one item is the
   member's return of the named certificate carrying `spent_centi` and the member's
   distinct spends against it sum past that declaration, with nothing read from the
-  log; for an outbox-fork record from before ADR-0052, that two entries validate
-  under `outbox::is_fork` at one position by the named member. No station writes
-  that basis now. A station cannot forge
+  log. A station cannot forge
   member signatures, so it cannot manufacture the evidence. **Both reputation
   scoring and `LedgerSnapshot` derivation call `verify_evidence` on replay** and
   ignore any record that fails it, so a hostile or peer-gossiped log copy's bogus
@@ -1943,10 +1941,9 @@ distinct discriminators, canonical dCBOR, and cross-platform fixtures.
   where each stands, but of a jury only their own seat (ADR-0044). The evidence
   goes to the accused, the members who were to be paid and the current round's
   jurors alone. For a certificate it embeds the conflicting spends with their
-  memos. An outbox-fork record from before ADR-0052 embeds both conflicting
-  entries with the records they carry, of any kind: a vote or a dispute as much
-  as a payment, including a payment proposal that another member signed and the
-  accused was carrying.
+  memos. An `outbox-fork` record written before ADR-0052 is on no case: nothing
+  decodes it, so it is served to nobody, though it stays on the log and on every
+  copy of it, with both entries it embeds.
 - *Known limitation:* the per-`(member, certificate)` dedup is first-wins, so after a case is **overturned** a *later*
   genuine overspend on the same certificate is refused by the engine (no ledger
   loss) but records no fresh `EquivocationRecord` — hence no new penalty, gate, or
@@ -4852,9 +4849,7 @@ pipeline enforces.
   certificate. A payment proposal is served to its sender and receiver, and
   while it is disputed to its called jurors and open voters, who sign over its
   id; an equivocation record to those with a part in the case (ADR-0044).
-  *Residual:* any paired member may read a governance proposal. An outbox-fork
-  record's evidence names, for each entry, the record it carries (`record_kind`,
-  `record_signer`), whose signature the opener checks.
+  *Residual:* any paired member may read a governance proposal.
 - **Unsigned refusals.** *Threat:* a refusal from `/rpc`, `/subscribe` or a
   pairing route is plain text over plain HTTP, so whoever answers at the saved
   address writes it, and a client that shows it lends it the app's voice. The
@@ -4932,7 +4927,7 @@ pipeline enforces.
   | `dispute` | nothing, unless the reader is a juror or voter on it: then both parties, the reason and responses, their own seat, the count once the jury has ruled, and a community vote's counts. Nothing once it has closed |
   | `equivocation_cases`, `equivocation_case` | the member accused, the basis and where the case stands; no juror but the reader |
   | `my_cases` | nothing: the ids of the reader's own cases and what each asks of them ([What waits for a member](#what-waits-for-a-member-adr-0048)) |
-  | `signed_record`, an equivocation record | nothing, unless the reader was to be paid or is a juror of the current round: then the evidence in full, conflicting payments with amounts and notes, or, for an outbox fork, whatever two records the entries carry |
+  | `signed_record`, an equivocation record | nothing, unless the reader was to be paid or is a juror of the current round: then the evidence in full, conflicting payments with amounts and notes |
   | proposals, tallies, the charter, `whoami` | no money; `whoami` counts the established members |
 
   The operator, anyone hosting a read-replica, and anyone who can open a backup or

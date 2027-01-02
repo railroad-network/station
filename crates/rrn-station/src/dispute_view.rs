@@ -472,8 +472,6 @@ pub enum EquivocationBasisView {
     CertOverspend,
     /// Spends against one certificate past what its return declared spent.
     CertReturn,
-    /// Two entries at one outbox chain position.
-    OutboxFork,
 }
 
 impl From<EquivocationBasis> for EquivocationBasisView {
@@ -481,7 +479,6 @@ impl From<EquivocationBasis> for EquivocationBasisView {
         match b {
             EquivocationBasis::CertOverspend => Self::CertOverspend,
             EquivocationBasis::CertReturn => Self::CertReturn,
-            EquivocationBasis::OutboxFork => Self::OutboxFork,
         }
     }
 }
@@ -523,12 +520,9 @@ pub struct EquivocationCaseView {
     pub subject: String,
     /// What proved the equivocation.
     pub basis: EquivocationBasisView,
-    /// The certificate concerned, hex, for a certificate basis.
+    /// The certificate concerned, hex.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_id: Option<String>,
-    /// The forked chain position, for an outbox-fork case.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<u64>,
     /// Every equivocation record id attached to the case, hex. A ballot or
     /// re-seat may name any of them.
     pub attached: Vec<String>,
@@ -609,7 +603,6 @@ fn equivocation_case_view(case: &EquivCase, status: EquivCaseStatus) -> Equivoca
         subject: case.subject.to_string(),
         basis: case.basis.into(),
         cert_id: case.cert_id.map(|c| c.0.to_string()),
-        position: case.position,
         attached: case.attached.iter().map(|id| id.0.to_string()).collect(),
         round: status.round,
         round_opened_at: status.round_opened_at,

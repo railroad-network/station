@@ -2345,9 +2345,6 @@ fn render_equivocation_case(c: &serde_json::Value) -> String {
     if let Some(cert_id) = c.get("cert_id").and_then(|x| x.as_str()) {
         out.push_str(&format!("\n  cert:       {cert_id}"));
     }
-    if let Some(position) = c.get("position").and_then(|x| x.as_u64()) {
-        out.push_str(&format!("\n  position:   {position}"));
-    }
     for id in c["attached"]
         .as_array()
         .map(Vec::as_slice)
@@ -3052,7 +3049,6 @@ mod tests {
             shown.contains(&format!("\n  cert:       {}", "cd".repeat(32))),
             "{shown}"
         );
-        assert!(!shown.contains("position:"), "{shown}");
         assert!(shown.contains("\n  re-seat:    round 1"), "{shown}");
         assert!(
             shown.ends_with("\n  juror:      rrn1juror  overturn  (called 1000)"),

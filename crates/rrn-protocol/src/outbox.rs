@@ -205,8 +205,8 @@ pub fn validate(signed: &SignedOutboxEntry) -> Result<()> {
 /// author claiming the same [`position`](OutboxEntry::position) with different
 /// content ([`entry_hash`](OutboxEntry::entry_hash)).
 ///
-/// Proof against a partner station (ADR-0029 §3), and against a member only in
-/// a record from before ADR-0052. Two entries with the same position *and* the
+/// Proof against a partner station (ADR-0029 §3), never against a member
+/// (ADR-0052). Two entries with the same position *and* the
 /// same hash are a duplicate (the same entry carried twice), **not** a fork.
 /// Both entries must independently [`validate`]; an entry that does not verify
 /// is not evidence of anything.

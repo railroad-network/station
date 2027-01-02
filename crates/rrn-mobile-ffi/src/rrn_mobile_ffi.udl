@@ -586,17 +586,12 @@ dictionary DisputeStatement {
 
 // One subject-signed record embedded in an equivocation record: its signer
 // (`rrn1…`, always the subject), its kind, and the amount and receiver of the
-// spend it is or carries (a certificate return's amount is what it declares
-// spent). For an outbox entry (`rrn.dtn.outbox`, the `outbox_fork` basis),
-// `record_kind` and `record_signer` name the record it carries, whose signature
-// is checked; both are absent for any other evidence.
+// spend (a certificate return's amount is what it declares spent).
 dictionary EquivocationEvidence {
     string signer;
     string kind;
     i64? amount_centi;
     string? receiver;
-    string? record_kind;
-    string? record_signer;
 };
 
 // A verified record's display fields. Addresses are `rrn1…`, ids/hashes are
@@ -604,12 +599,11 @@ dictionary EquivocationEvidence {
 // amount is a payment request: confirming it debits the receiver). A governance
 // proposal's voting window is not part of the signed record; read it from the
 // `governance_proposal` view. An EquivocationRecord's `basis` is
-// `cert_overspend`, `cert_return` or `outbox_fork`; `cert_id` is set for the two
-// certificate bases and `position` for `outbox_fork`; `recorded_at` is the
-// station's admission clock.
+// `cert_overspend` or `cert_return`; `cert_id` names the certificate;
+// `recorded_at` is the station's admission clock.
 [Enum]
 interface VerifiedRecord {
     TransactionProposal(string id, string sender, string receiver, i64 amount_centi, string? memo, string? listing_id, string? cert_id, u8 effective_tier, u64 nonce, i64 proposed_at, i64 expires_at);
     GovernanceProposal(string id, string author, string title, string body, string kind, string? scope, i64? emergency_expires_at, i64 created_at);
-    EquivocationRecord(string id, string subject, string basis, string? cert_id, u64? position, i64 recorded_at, sequence<EquivocationEvidence> evidence);
+    EquivocationRecord(string id, string subject, string basis, string? cert_id, i64 recorded_at, sequence<EquivocationEvidence> evidence);
 };

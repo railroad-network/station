@@ -2987,7 +2987,6 @@ impl Wallet {
             subject: &case.subject,
             basis: case.basis,
             cert_id: case.cert_id.as_deref(),
-            position: case.position,
         };
         // A member is sent only their own seat, so one in the panel is theirs.
         let own = self.address()?.to_string();
@@ -5891,9 +5890,8 @@ mod tests {
         let case = EquivocationCaseView {
             case_id: opening.clone(),
             subject: String::new(),
-            basis: rrn_station::dispute_view::EquivocationBasisView::OutboxFork,
+            basis: rrn_station::dispute_view::EquivocationBasisView::CertReturn,
             cert_id: None,
-            position: Some(0),
             attached: vec![opening.clone(), attached.clone()],
             round: 0,
             round_opened_at: 0,
