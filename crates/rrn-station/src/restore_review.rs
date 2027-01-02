@@ -53,11 +53,15 @@ struct Review {
 struct ShutOut {
     unpaired: bool,
     ended: Option<Ending>,
+    /// Paired, but for its money only: a full pairing would be more.
+    #[serde(default)]
+    money_only: bool,
 }
 
 impl ShutOut {
     fn merge(&mut self, other: ShutOut) {
         self.unpaired |= other.unpaired;
+        self.money_only |= other.money_only;
         self.ended = other.ended.or(self.ended);
     }
 }
@@ -70,7 +74,9 @@ struct Confirmation {
 struct ActingKey {
     founder: bool,
     ended: bool,
+    fake: bool,
     paired: bool,
+    money_only: bool,
     last_seen: Option<i64>,
 }
 
@@ -140,7 +146,16 @@ impl Review {
                         address,
                         ShutOut {
                             unpaired: true,
-                            ended: None,
+                            ..ShutOut::default()
+                        },
+                    );
+                }
+                for mobile in paired.list().into_iter().filter(|m| m.money_only) {
+                    self.mark(
+                        &mobile.address,
+                        ShutOut {
+                            money_only: true,
+                            ..ShutOut::default()
                         },
                     );
                 }
@@ -170,8 +185,8 @@ impl Review {
                 self.mark(
                     &record.member.to_string(),
                     ShutOut {
-                        unpaired: false,
                         ended,
+                        ..ShutOut::default()
                     },
                 );
             }
@@ -196,13 +211,17 @@ fn keys(
 
     let mut keys = BTreeMap::new();
     let mut add = |address: Address| {
-        keys.entry(address.to_string())
-            .or_insert_with(|| ActingKey {
+        keys.entry(address.to_string()).or_insert_with(|| {
+            let ending = ended(snapshot.enrollments(), &address);
+            ActingKey {
                 founder: founders.contains(&address),
-                ended: ended(snapshot.enrollments(), &address).is_some(),
+                ended: ending.is_some(),
+                fake: ending.is_some_and(|ending| ending.how == "revoked_fake"),
                 paired: false,
+                money_only: false,
                 last_seen: None,
-            });
+            }
+        });
     };
     for (address, _, _) in snapshot.enrolled() {
         add(*address);
@@ -233,6 +252,7 @@ fn keys(
             continue;
         };
         key.paired = true;
+        key.money_only = mobile.money_only;
         key.last_seen = key.last_seen.max(Some(mobile.paired_at));
         let latest =
             backup_taken_at.map_or(i64::MAX, |t| t.saturating_add(DEVICE_CLOCK_SLACK_SECS));
@@ -362,16 +382,29 @@ pub fn report(state_dir: &Path, station: &str, now: i64) -> Result<Option<String
             } else {
                 "member"
             },
-            if key.paired { "paired" } else { "not paired" },
+            match (key.paired, key.money_only) {
+                (true, true) => "money only",
+                (true, false) => "paired",
+                (false, _) => "not paired",
+            },
             key.last_seen.map_or_else(|| "not known".into(), utc),
         )?;
         let Some(before) = review.shut_out_before.get(address) else {
             continue;
         };
-        let unpair = before.unpaired && key.paired;
-        let end = before.ended.filter(|_| !key.ended);
+        let more_than_money = before.money_only && !key.money_only;
+        let unpair = key.paired && (before.unpaired || more_than_money);
+        // A fake stays one: a restore that only brings back the retirement
+        // still loses it.
+        let end = before
+            .ended
+            .filter(|how| !key.ended || (matches!(how, Ending::RevokeFake) && !key.fake));
         let was = [
-            unpair.then_some("unpaired"),
+            unpair.then_some(if before.unpaired {
+                "unpaired"
+            } else {
+                "paired for its money only"
+            }),
             end.map(|how| match how {
                 Ending::Retire => "retired",
                 Ending::RevokeFake => "revoked as fake",

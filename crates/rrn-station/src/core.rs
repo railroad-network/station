@@ -8778,6 +8778,13 @@ impl Core {
         let appended = self
             .ensure_enrolled(member, EnrollmentBasis::Operator, now)
             .map_err(internal)?;
+        // A pairing for money only was of a retired key, and does not outlast
+        // that.
+        let address = member.to_string();
+        if self.paired.is_money_only(&address) {
+            self.paired.remove(&address);
+            self.paired.save().map_err(internal)?;
+        }
         let basis = self
             .ledger()
             .map_err(internal)?
@@ -25008,6 +25015,18 @@ mod tests {
             }),
         );
         assert!(marked_money_only(&mut core).is_empty());
+    }
+
+    #[test]
+    fn enrolling_the_key_again_ends_its_money_only_pairing_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = pairing_core(&dir);
+        let (member, _) = retired_key_paired_for_money_only(&mut core);
+        enroll_again(&mut core, &member);
+        call(&mut core, "enroll_retire", address_of(&member));
+        assert!(!core.paired.contains(&addr_of(&member).to_string()));
+        let saved = PairedMobiles::load(dir.path()).unwrap();
+        assert!(!saved.contains(&addr_of(&member).to_string()));
     }
 
     #[test]

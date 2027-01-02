@@ -1347,6 +1347,12 @@ could mint credit by generating throwaway keys, each taken to the floor
   pairings are kept in a list of their own in `paired_mobiles.json`, which an
   older build ignores, so it serves them nothing; if it saves the file, the
   pairing is gone.
+- *Elevation of privilege — a restore turns a money-only pairing into a full
+  one.* A backup from before the retirement pairs the key in full.
+  *Mitigation:* the restore review marks it, as it marks a retirement or a fake
+  revocation the backup lacks, and members are held out until the operator
+  confirms. *Residual:* the operator can confirm without acting, and a review
+  reads only the files the restore replaced.
 - *Elevation of privilege — an ended key goes on trading.* Its listings stayed
   on offer for good, and whoever held it could publish, say yes and be signed up
   to. *Mitigation:* the station's views read the ending, so browse, search,

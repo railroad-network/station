@@ -263,14 +263,16 @@ its credit and its vouches.
    accepts no payment, vouches for nobody, joins no electorate or jury, does
    nothing in the market and, held to the unenrolled floor (ADR-0038 §4), goes
    no lower than zero.
-3. **The pairing is served only while the key is retired.** Enrolling the key
-   again or revoking it ends its use. Pairing as usual replaces it.
+3. **The pairing is served only while the key is retired.** Revoking the key
+   ends its use. Enrolling it again removes it, and a later retirement does not
+   bring it back. Pairing as usual replaces it.
 4. **It restricts the channel, not the key.** What §6 says a holder of the key
    can still do by paper, bundle or radio is unchanged.
 5. **The mark is the station's, not the log's.** The list of paired devices
    keeps these apart from the rest, so that a build from before this reads such
    a device as not paired. A restart keeps it. A restore brings back the list as
-   it was backed up. Neither enrolls the key.
+   it was backed up, and its review marks a key the replaced station had paired
+   this way that would come back with a full pairing. Neither enrolls the key.
 6. **Every copy of the key can use the pairing while it stands.** Holding the
    key proves nothing, so the operator pairs it for the person it belonged to,
    known to them, and unpairs it once they have paid.
