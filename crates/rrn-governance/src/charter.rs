@@ -722,6 +722,11 @@ pub fn store_pending_charter_in(
     Ok(batch.append(SignedPayload::sign(charter, publisher), now)?)
 }
 
+/// What a community with no charter is called (ADR-0032 §7). The phone shows it
+/// as no name at all, so founding under it would have founders shown something
+/// other than what they sign.
+pub const UNNAMED_COMMUNITY: &str = "rrn-phase0";
+
 /// Checks a community name where a charter is founded, before anyone signs it.
 /// No amendment can change the name (ADR-0012, Clarification 2026-12-08), and
 /// vouches carry it (ADR-0032 §7). [`Charter::validate`] does not apply this
@@ -739,6 +744,11 @@ pub fn check_community_name(name: &str) -> Result<(), CharterError> {
         .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
     {
         "holds a control or line-break character".to_string()
+    } else if name
+        .trim_matches(blank)
+        .eq_ignore_ascii_case(UNNAMED_COMMUNITY)
+    {
+        format!("{UNNAMED_COMMUNITY} stands for a community with no name: choose another")
     } else {
         return Ok(());
     };

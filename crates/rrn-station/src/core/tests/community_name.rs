@@ -245,6 +245,8 @@ fn a_name_is_checked_where_a_charter_is_founded() {
         "Maple\nStreet",
         "Maple\u{2028}Street",
         "Maple\u{7}",
+        "rrn-phase0",
+        " RRN-Phase0\u{200b} ",
     ] {
         let mut core = test_core();
         for (method, params) in [

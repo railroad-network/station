@@ -366,7 +366,7 @@ fn a_community_name_is_checked_before_anything_is_sent() {
     let nobody = dir.path().join("no-station.sock");
     let long = "a".repeat(65);
     for begin in ["charter-init", "charter-begin"] {
-        for name in ["", "Maple\nStreet", &long] {
+        for name in ["", "Maple\nStreet", &long, " Rrn-Phase0 "] {
             let out = Command::new(RRN)
                 .arg("--socket")
                 .arg(&nobody)
