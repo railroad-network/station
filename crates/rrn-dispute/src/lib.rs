@@ -51,6 +51,8 @@
 //! identically on replay. Rulings are ordered by log position, never by a time
 //! inside a record.
 
+#![forbid(unsafe_code)]
+
 pub mod case;
 pub mod docket;
 pub mod equivocation;

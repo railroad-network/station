@@ -78,6 +78,7 @@ done
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RRN="$REPO_ROOT/target/release/rrn"
+[ -x "$RRN" ] || RRN="$(command -v rrn || echo "$RRN")"
 
 # In dry-run the role is a rehearsal of the sender path (the fuller of the two).
 if [ "$DRY_RUN" = 1 ]; then

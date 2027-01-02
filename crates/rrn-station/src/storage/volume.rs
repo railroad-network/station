@@ -514,8 +514,7 @@ impl SudoCryptsetupHelper {
 
     /// Finds the loop device currently backing `container_path`, if any.
     fn loop_for(container_path: &Path) -> Result<Option<String>> {
-        let out = std::process::Command::new("losetup")
-            .args(["-j"])
+        let out = Self::sudo(&["losetup", "-j"])
             .arg(container_path)
             .output()?;
         let text = String::from_utf8_lossy(&out.stdout);

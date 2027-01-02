@@ -147,8 +147,8 @@ The rows above marked **accepted residual**, in one place, each with its record:
 3. Hidden certificate history — ADR-0021 Consequences.
 4. ~~Overturn gate is a record-author gate, not a community-key pin~~ — CLOSED: pinned to the community station key.
 5. No re-recording after an Overturn — threat model `rrn-ledger`, known limitation.
-6. Ledger station-signed records unpinned on replay — threat model `rrn-governance`, residual list.
-7. ~~Gossip ingest bypasses the front door~~ — CLOSED (ADR-0020 §7 Clarification): a writer never pulls, a replica never admits. Surviving residual is a replica's empty derived views (see item 6 / `rrn-governance` residual list).
+6. ~~Ledger station-signed records unpinned on replay~~ — CLOSED: every ledger reader trusts them only under the community station key (threat model `rrn-governance`, residual list). What remains is a replica's empty derived views (item 7).
+7. ~~Gossip ingest bypasses the front door~~ — CLOSED (ADR-0020 §7 Clarification): a writer never pulls, a replica never admits. Surviving residual is a replica's empty derived views (`rrn-governance` residual list).
 8. Config floors are operator-set — ADR-0018, ADR-0021.
 9. A forward clock step is not self-correcting — threat model `rrn-storage`, admission clock.
 10. Station liveness is a single point of failure — ADR-0020 Consequences.

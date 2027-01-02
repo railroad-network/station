@@ -1979,9 +1979,9 @@ fn say_what_a_vouch_does(fmt: Format, reply: &serde_json::Value) {
     }
     let why = match reply.get("effect").and_then(|e| e.as_str()) {
         Some("waiting") => {
-            "This vouch does not count yet. It starts by itself once you are vouched for\n\
-             and your standing reaches 2.0; if both are true already, with your next\n\
-             settled trade or vouch. Nobody has to do anything again."
+            "This vouch does not count yet. It starts by itself once your standing reaches\n\
+             2.0 and, unless you are a founder, once you are vouched for; if that is true\n\
+             already, with your next settled trade or vouch. Nobody has to do anything again."
         }
         Some("not_enrolled") => {
             "This vouch never counts: one of you was not enrolled when it was given. Once\n\

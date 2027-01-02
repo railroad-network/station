@@ -90,7 +90,10 @@ rnstatus                      # should list the RNode interface, up.
 ## 3. Configure the radio interface
 
 Configure the radio in the **station** config — the station templates the matching
-Reticulum interface for you. Set `[lora.rnode]` in `config.toml`:
+Reticulum interface for you. `config.toml` already has `[sidecar]` and `[lora]`
+sections: change or add the lines below inside them, and add `[lora.rnode]` after
+the `[lora]` lines. A second `[sidecar]` or `[lora]` section stops the station
+from starting.
 
 ```toml
 [sidecar]
@@ -257,10 +260,13 @@ spawn a station or a radio — start a station on each machine yourself (per §3
 then point the script at the running one with `--data-dir`.
 
 ```sh
-# From the repo root, on each machine. The script drives the release `rrn`, takes
-# `rnstatus` from PATH, and reads the station's radio identity with a Python that
-# has RNS: set both to what install.sh put in place.
-cargo build --release --bin station --bin rrn
+# From the repo root, on each machine. The script drives this checkout's release
+# `rrn`, or else the installed one, takes `rnstatus` from PATH, and reads the
+# station's radio identity with a Python that has RNS: set both to what
+# install.sh put in place. On a Linux station that runs as the service, run it in
+# the station shell (`sudo -iu railroad`) from that account's clone, which has
+# nothing to build.
+cargo build --release --bin station --bin rrn   # skip on a service station
 export PATH="$HOME/.local/share/rrn-reticulum/bin:$PATH"
 export RRN_ADAPTER_PYTHON="$HOME/.local/share/rrn-reticulum/venv/bin/python"
 

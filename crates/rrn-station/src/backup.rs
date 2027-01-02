@@ -344,6 +344,74 @@ fn verified_log_tip(db_path: &Path, check: ChainCheck) -> Result<LogTip> {
     Ok(LogTip { seq, head })
 }
 
+fn remove_stranded_snapshots(data_dir: &Path) -> Result<()> {
+    let entries = std::fs::read_dir(data_dir)
+        .with_context(|| format!("look for old snapshots in {}", data_dir.display()))?;
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(SNAPSHOT_PREFIX)
+        {
+            if let Err(e) = std::fs::remove_dir_all(entry.path()) {
+                tracing::warn!(
+                    "could not remove the old snapshot {}: {e}",
+                    entry.path().display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A backup's scratch directory and its hold on the data directory. The fields
+/// drop in this order, so the directory is gone before the hold is.
+struct Scratch {
+    dir: tempfile::TempDir,
+    _in_use: Hold,
+}
+
+struct Hold(std::fs::File);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        // Closing is not enough: a child that another thread is starting holds
+        // a copy of the file, and with it the lock, until it execs.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Makes a scratch directory inside `data_dir`, holding a shared lock on
+/// `data_dir` itself: a lock file would belong to whoever first ran a backup.
+fn scratch_dir(data_dir: &Path) -> Result<Scratch> {
+    let in_use =
+        std::fs::File::open(data_dir).with_context(|| format!("open {}", data_dir.display()))?;
+    if in_use.try_lock().is_ok() {
+        remove_stranded_snapshots(data_dir)?;
+        in_use
+            .unlock()
+            .with_context(|| format!("unlock {}", data_dir.display()))?;
+    }
+    in_use
+        .lock_shared()
+        .with_context(|| format!("lock {}", data_dir.display()))?;
+
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(SNAPSHOT_PREFIX);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder
+        .tempdir_in(data_dir)
+        .with_context(|| format!("create temp dir for db snapshot in {}", data_dir.display()))?;
+    Ok(Scratch {
+        dir,
+        _in_use: Hold(in_use),
+    })
+}
+
 /// Writes an encrypted, station-signed backup of the station at `data_dir` to
 /// `out_path`.
 ///
@@ -384,17 +452,8 @@ pub fn create_backup(
     // card — when `/dev/shm` was unavailable, defeating the invariant. Under the
     // plaintext profile the database already lives here unencrypted, so a transient
     // sibling snapshot leaks nothing new.
-    let mut snap_builder = tempfile::Builder::new();
-    snap_builder.prefix(SNAPSHOT_PREFIX);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        snap_builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    let snap_dir = snap_builder
-        .tempdir_in(data_dir)
-        .with_context(|| format!("create temp dir for db snapshot in {}", data_dir.display()))?;
-    let snap_path = snap_dir.path().join("snapshot.db");
+    let scratch = scratch_dir(data_dir)?;
+    let snap_path = scratch.dir.path().join("snapshot.db");
     rrn_storage::db::snapshot_to(&db_path, &snap_path).context("snapshot database")?;
     let tip = verified_log_tip(&snap_path, ChainCheck::Hashes)
         .context("refusing to archive this ledger")?;
@@ -1135,6 +1194,19 @@ mod tests {
     use super::testutil::*;
     use super::*;
     use crate::restore_review::RESTORE_REVIEW_FILE;
+
+    #[test]
+    fn a_scratch_directory_holds_the_data_directory_while_it_exists() {
+        let data = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir(data.path()).unwrap();
+        let other = std::fs::File::open(data.path()).unwrap();
+        assert!(other.try_lock().is_err(), "a second backup could sweep");
+
+        let made = scratch.dir.path().to_path_buf();
+        drop(scratch);
+        assert!(!made.exists());
+        other.try_lock().unwrap();
+    }
 
     const NOW: i64 = 1_700_000_000;
     const PASS: &str = "pw123";
